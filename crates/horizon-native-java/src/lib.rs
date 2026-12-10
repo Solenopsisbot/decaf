@@ -17,6 +17,8 @@ use std::{
     time::Instant,
 };
 
+use builder_settings::{BuilderRow, BuilderSettings};
+
 #[cfg(test)]
 static TEST_STDOUT_TRACE: Mutex<String> = Mutex::new(String::new());
 
@@ -30,6 +32,7 @@ mod annotation_values;
 mod array_copy;
 mod array_data;
 mod array_deque;
+mod builder_settings;
 mod class_bytes;
 mod compact_linked;
 mod interner;
@@ -4366,28 +4369,47 @@ const INFERRED_BLOCK_TEMPLATE: &str = "minecraft:stone";
 /// holds at once. It is not what bounds them in practice (review14 R15-1): a row lives exactly as
 /// long as its object (the heap collector traces and prunes both tables with the builder, block
 /// or item that keys the row, `heap.rs` `keyed_table_keys`), and both tables count toward the
-/// collection trigger (`heap_entry_counts`) and the resident byte bound (`heap_bytes`,
-/// `MAX_RESIDENT_BYTES`), so between calls they hold only what the jar still reaches. The
-/// collector cannot run inside one call, so a single static initializer keeps every row it makes
-/// until it returns: a block or item built from a fresh builder takes two (the builder's and the
-/// constructed object's). This cap only stops one such call from growing the host without bound:
-/// 131,072 rows is 65,536 blocks (or items) in one call, far past any content mod measured
-/// (Runes builds well under 1,000). A row with settings costs well under 1 KB (its marker text and
-/// one B-tree node for the settings map), so a call at the cap holds on the order of 100 MB per
-/// table until it returns; `heap_bytes` counts only the text, as it does for every table. Past it
-/// nothing is dropped silently: a builder the table cannot open is untracked, so its
-/// `setId` is not recorded and its `Block`/`Item` constructor is counted, and a constructor whose
-/// object's row cannot be stored is counted rather than answered.
-pub const MAX_PROPERTY_BUILDER_ROWS: usize = 1 << 17;
+/// collection trigger (`heap_entry_counts`) and, at their real size, the resident byte bound
+/// (`heap_bytes`, `MAX_RESIDENT_BYTES`), so between calls they hold only what the jar still
+/// reaches. The collector cannot run inside one call, so a single static initializer keeps every
+/// row it makes until it returns: a block or item built from a fresh builder takes two (the
+/// builder's and the constructed object's, which share one settings record,
+/// `builder_settings.rs`). This cap only stops one such call from growing the host without
+/// bound: 65,536 rows is 32,768 blocks (or items) built from fresh builders in one call, past
+/// Chipped-scale mods (~10k blocks and their items in one `<clinit>`). Review15 measured the old
+/// `BTreeMap` rows at ~693 B plus a ~138 B id row each; a builder row and its object's row now
+/// take a few hundred bytes together (measured in review16's report), so a call at the cap holds
+/// on the order of 15 MB per table until it returns.
+///
+/// Past the cap nothing is answered from a partial chain (review15 F1). A builder the table
+/// cannot open is counted where it is made (`of`, `ofFullCopy`, `Item$Properties.<init>`) and
+/// stays untracked for its life: no later call gives it a row (setters only update an existing
+/// row, [`builder_row_mut`]), so every setter on it and every constructor given it is counted.
+/// A constructor whose object's row cannot be stored is counted too.
+pub const MAX_PROPERTY_BUILDER_ROWS: usize = 1 << 16;
+
+#[cfg(test)]
+thread_local! {
+    /// A lib test's own backstop ([`property_builder_row_cap`]): the F1 tests overflow a small
+    /// table instead of building 65,536 rows.
+    static TEST_PROPERTY_BUILDER_ROW_CAP: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The backstop in force: [`MAX_PROPERTY_BUILDER_ROWS`], or a lib test's own.
+fn property_builder_row_cap() -> usize {
+    #[cfg(test)]
+    if let Some(cap) = TEST_PROPERTY_BUILDER_ROW_CAP.with(std::cell::Cell::get) {
+        return cap;
+    }
+    MAX_PROPERTY_BUILDER_ROWS
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StatePropertyInfo {
     field: String,
     kind: String,
     values: Vec<String>,
 }
-/// Settings kept per builder. Builders in the wild set a handful; past this
-/// the extras are dropped rather than growing host state.
-const MAX_BUILDER_PROPERTIES: usize = 16;
 /// Mixin's callback-info classes. `cancel()`/`isCancelled()` resolve against
 /// the runtime's own table, never a host capability, so the interpreter names
 /// them here.
@@ -4689,19 +4711,14 @@ pub struct StdHost {
     /// to infer a typed item declaration from bytecode alone. Keyed by object identity: each row
     /// is traced and pruned with the object that keys it (`heap.rs`), so a builder or item the jar
     /// no longer reaches loses its row at the next collection; see [`MAX_PROPERTY_BUILDER_ROWS`].
-    item_property_builders: BTreeMap<String, BTreeMap<String, String>>,
-    /// `BlockBehaviour.Properties` chains, keyed and released the same way.
-    block_property_builders: BTreeMap<String, BTreeMap<String, String>>,
-    /// Property builders / blocks created from `ofFullCopy` / `ofLegacyCopy` / `copy` whose
-    /// source block's `hasCollision` is unknown (cleared if `.noCollision()` is called).
-    block_copied_properties: BTreeSet<String>,
-    /// The `ResourceKey` each `Item$Properties` / `BlockBehaviour$Properties` builder's last
-    /// `setId(ResourceKey)` stored, by builder marker (MC 26.3: `putfield id`; `setId(null)`
-    /// clears it; neither `of()`, `ofLegacyCopy` nor `ofFullCopy` copies it), and the key the
-    /// `Item` / `Block` built from that builder was constructed with, by the constructed object's
-    /// marker. `Item.<init>` (`itemIdOrThrow`: "Item id not set") and `BlockBehaviour.<init>`
+    /// A constructed object's row shares its builder's record (`builder_settings.rs`).
+    ///
+    /// Each row also holds the `ResourceKey` its builder's last `setId(ResourceKey)` stored (MC
+    /// 26.3: `putfield id`; `setId(null)` clears it; neither `of()`, `ofLegacyCopy` nor
+    /// `ofFullCopy` copies it), and an object's row the key its constructor read.
+    /// `Item.<init>` (`itemIdOrThrow`: "Item id not set") and `BlockBehaviour.<init>`
     /// (`effectiveDrops`: "Block id not set") throw NPE without one, so their constructors are
-    /// answered only for a builder with a row here and counted otherwise (review13 BL4).
+    /// answered only for a builder whose row has a key and counted otherwise (review13 BL4).
     ///
     /// The key itself is kept, not just its presence (review14 R15-2): in 26.3 the constructors
     /// derive the item's `descriptionId` (`effectiveDescriptionId`: `Util.makeDescriptionId(
@@ -4709,9 +4726,20 @@ pub struct StdHost {
     /// loot table (`effectiveDrops`: `id.identifier().withPrefix("blocks/")`) from this key, which
     /// need not be the id the object is later registered under. Nothing reads it yet; any future
     /// model of `getDescriptionId`, `getLootTable`/`drops`, or another value 26.3 derives from the
-    /// properties' id must read the key stored here, never the registration id. Rows are traced
-    /// (the key value is an edge of the row's object) and pruned with their object (`heap.rs`).
-    property_builder_ids: BTreeMap<String, Value>,
+    /// properties' id must read the key stored here, never the registration id. The key alone is
+    /// that answer only while the builder's own overrides are at their defaults (review15 F4):
+    /// 26.3's `BlockBehaviour$Properties` also holds `drops` and `descriptionId` as
+    /// `DependantName`s, which `noLootTable()` and `dropsLike(Block)` replace (`drops`) and
+    /// `overrideDescription(String)` replaces (`descriptionId`), and which `ofFullCopy` copies
+    /// from its source block's builder (javap offsets 60-71; `ofLegacyCopy` does not); and
+    /// `Item$Properties.overrideDescription(String)` replaces the item's. Such a model must also
+    /// record those overrides (and what `ofFullCopy` copied), or count when one is set.
+    item_property_builders: BTreeMap<String, BuilderRow>,
+    /// `BlockBehaviour.Properties` chains and ids, keyed, shared and released the same way.
+    block_property_builders: BTreeMap<String, BuilderRow>,
+    /// Property builders / blocks created from `ofFullCopy` / `ofLegacyCopy` / `copy` whose
+    /// source block's `hasCollision` is unknown (cleared if `.noCollision()` is called).
+    block_copied_properties: BTreeSet<String>,
     /// Properties captured from each mod block's virtual state-definition hook.
     block_state_properties: BTreeMap<String, BTreeMap<String, StatePropertyInfo>>,
     state_definition_builders: BTreeMap<String, String>,
@@ -5222,7 +5250,6 @@ impl StdHost {
             item_property_builders: BTreeMap::new(),
             block_property_builders: BTreeMap::new(),
             block_copied_properties: BTreeSet::new(),
-            property_builder_ids: BTreeMap::new(),
             block_state_properties: BTreeMap::new(),
             state_definition_builders: BTreeMap::new(),
             block_states: BTreeMap::new(),
@@ -5543,16 +5570,31 @@ impl StdHost {
         self.unknown_host_calls.total()
     }
 
-    /// The rows the `Properties` builder tables hold now: `(item, block, id)` for
-    /// `item_property_builders`, `block_property_builders` and `property_builder_ids`. A
-    /// diagnostic for tests and probes of the builder rows' lifetime
+    /// The rows the `Properties` builder tables hold now: `(item, block, keyed)`, the rows of
+    /// `item_property_builders` and `block_property_builders` and how many of all those rows hold
+    /// a `setId` key. A diagnostic for tests and probes of the builder rows' lifetime
     /// ([`MAX_PROPERTY_BUILDER_ROWS`]); nothing reads it to decide anything.
     pub fn property_builder_rows(&self) -> (usize, usize, usize) {
+        let keyed = self
+            .item_property_builders
+            .values()
+            .chain(self.block_property_builders.values())
+            .filter(|row| row.id().is_some())
+            .count();
         (
             self.item_property_builders.len(),
             self.block_property_builders.len(),
-            self.property_builder_ids.len(),
+            keyed,
         )
+    }
+
+    /// The `setId` key the builder or constructed object `marker` holds (see
+    /// `item_property_builders`). For tests and probes; nothing reads it to decide anything.
+    pub fn property_builder_id(&self, marker: &str) -> Option<&Value> {
+        self.item_property_builders
+            .get(marker)
+            .or_else(|| self.block_property_builders.get(marker))
+            .and_then(|row| row.id())
     }
 
     /// The counted-call record as it stands, for an embedder that runs a call once to learn
@@ -5683,15 +5725,8 @@ impl StdHost {
         self.block_items.get(key)
     }
 
-    pub(crate) fn item_properties_for_marker(
-        &self,
-        marker: &str,
-    ) -> Option<&BTreeMap<String, String>> {
-        self.item_property_builders.get(marker)
-    }
-
-    pub(crate) fn is_constructed_item_marker(&self, marker: &str) -> bool {
-        self.constructed_items.contains(marker)
+    pub(crate) fn item_properties_for_marker(&self, marker: &str) -> Option<&BuilderSettings> {
+        self.item_property_builders.get(marker).map(|row| &**row)
     }
 
     pub(crate) fn resource_generation(&self) -> u64 {
@@ -7811,14 +7846,18 @@ impl StdHost {
     /// Inference exports only the keys the content loader accepts; this is
     /// the full record, so an adapter can still read a setting inference had
     /// no key for.
-    pub fn item_properties(&self, marker: &str) -> Option<&BTreeMap<String, String>> {
-        self.item_property_builders.get(marker)
+    pub fn item_properties(&self, marker: &str) -> Option<BTreeMap<String, String>> {
+        self.item_property_builders
+            .get(marker)
+            .map(|row| row.to_map())
     }
 
     /// The property chain recorded for a constructed block marker
     /// (`destroyTime`, `explosionResistance`, `friction`, ...).
-    pub fn block_properties(&self, marker: &str) -> Option<&BTreeMap<String, String>> {
-        self.block_property_builders.get(marker)
+    pub fn block_properties(&self, marker: &str) -> Option<BTreeMap<String, String>> {
+        self.block_property_builders
+            .get(marker)
+            .map(|row| row.to_map())
     }
 
     /// Decode a canonical Java `BlockState` into the registered block id and
@@ -8867,7 +8906,7 @@ impl StdHost {
     /// `ComponentSerialization.CODEC`, as they are when the item is registered. `None` when the
     /// lore is not one [`Self::item_lore_init`] answered, a line is not a component the host can
     /// encode, or there are more lines than the codec's 256 (`sizeLimitedListOf(256)` fails).
-    fn recorded_lore_json(&self, builder: &BTreeMap<String, String>) -> Option<String> {
+    fn recorded_lore_json(&self, builder: &BuilderSettings) -> Option<String> {
         let lore = builder.get(LORE_SETTING)?;
         let lines = self.item_lores.get(lore)?;
         let lines = self.mutable_collection_values(lines)?;
@@ -9385,24 +9424,23 @@ impl StdHost {
                         BLOCK_PROPERTIES_DESC
                     })
                 {
-                    let tracked = if item {
-                        self.item_property_builders.contains_key(marker)
-                    } else {
-                        self.block_property_builders.contains_key(marker)
+                    let id = match args.first() {
+                        Some(Value::Ref(None)) | None => None,
+                        Some(key) => Some(key.clone()),
                     };
-                    match args.first() {
-                        Some(Value::Ref(None)) | None => {
-                            self.property_builder_ids.remove(marker);
-                        }
-                        // Only a builder the host tracks (it has a row: every builder does, up to
-                        // the `MAX_PROPERTY_BUILDER_ROWS` backstop); an untracked one's
-                        // constructor is counted anyway.
-                        Some(key) if tracked => {
-                            self.property_builder_ids
-                                .insert(marker.to_owned(), key.clone());
-                        }
-                        Some(_) => {}
-                    }
+                    let builders = if item {
+                        &mut self.item_property_builders
+                    } else {
+                        &mut self.block_property_builders
+                    };
+                    // Only a builder the host tracks (it has a row: every builder does, up to
+                    // the `MAX_PROPERTY_BUILDER_ROWS` backstop). An untracked one's `setId` is
+                    // counted, and so is its constructor (review15 F1).
+                    let Some(row) = builder_row_mut(builders, marker) else {
+                        self.unknown_host_call(r)?;
+                        return Ok(Some(receiver.clone()));
+                    };
+                    row.set_id(id);
                     return Ok(Some(receiver.clone()));
                 }
                 let builders = if item {
@@ -9411,34 +9449,63 @@ impl StdHost {
                     &mut self.block_property_builders
                 };
                 if r.name == "<init>" {
-                    open_inferred_builder(builders, marker);
+                    // Past the backstop the builder gets no row, now or later: counted here, so
+                    // the run cannot read as clean (review15 F1).
+                    if !open_inferred_builder(builders, marker) {
+                        self.unknown_host_call(r)?;
+                    }
                     return Ok(Some(Value::Void));
                 }
-                let settings = if item {
+                let returns_self = r.descriptor.ends_with(if item {
+                    ITEM_PROPERTIES_DESC
+                } else {
+                    BLOCK_PROPERTIES_DESC
+                });
+                // An untracked builder (it overflowed the backstop when it was made) never gets
+                // a row: a setter would otherwise rebuild one from only the settings made after
+                // the overflow, and its constructor would answer from that partial chain
+                // (review15 F1). Every call on it is counted.
+                if !builders.contains_key(marker) {
+                    let counted = self.unknown_host_call(r)?;
+                    return Ok(Some(if returns_self {
+                        receiver.clone()
+                    } else {
+                        counted
+                    }));
+                }
+                let mut settings: Vec<(Cow<'static, str>, String)> = if item {
                     item_builder_settings(&r.name, &r.descriptor, args)
                 } else {
                     block_builder_settings(&r.name, &r.descriptor, args)
-                };
-                for (key, value) in settings {
-                    record_inferred_property(builders, marker, key, Some(value));
                 }
+                .into_iter()
+                .map(|(setting, text)| (Cow::Borrowed(setting), text))
+                .collect();
                 // `component(type, value)` with a type the jar built: its value, encoded with the
                 // type's own codec once the type is registered (`jar_components.rs`).
                 if item
-                    && let Some((key, value)) =
+                    && let Some((setting, text)) =
                         jar_components::component_setting(&r.name, &r.descriptor, args)
                 {
-                    record_inferred_property(builders, marker, &key, Some(value));
+                    settings.push((Cow::Owned(setting), text));
+                }
+                // Copy-on-write: an object already built from this builder keeps its own record.
+                let mut dropped = false;
+                if !settings.is_empty()
+                    && let Some(row) = builder_row_mut(builders, marker)
+                {
+                    for (setting, text) in settings {
+                        dropped |= !row.insert(setting, text);
+                    }
+                }
+                // Past `MAX_BUILDER_PROPERTIES` the record misses a setting the game holds.
+                if dropped {
+                    self.unknown_host_call(r)?;
                 }
                 if !item && r.name == "noCollision" {
                     self.block_copied_properties.remove(marker);
                 }
-                let returns_self = if item {
-                    ITEM_PROPERTIES_DESC
-                } else {
-                    BLOCK_PROPERTIES_DESC
-                };
-                if r.descriptor.ends_with(returns_self) {
+                if returns_self {
                     return Ok(Some(receiver.clone()));
                 }
                 Ok(None)
@@ -9453,12 +9520,15 @@ impl StdHost {
                 };
                 // `CraftingTableBlock.<init>` is `super(properties)` → `BlockBehaviour.<init>`,
                 // which throws "Block id not set" without `setId` (review13 BL4): counted.
-                let Some(id) = self.property_builder_ids.get(builder).cloned() else {
-                    return self.unknown_host_call(r).map(Some);
-                };
-                let Some(mut properties) = self.block_property_builders.get(builder).cloned()
+                // A builder with no row (untracked) is counted as well: nothing is answered
+                // from a chain the host does not hold (review15 F1).
+                let Some(mut properties) = self
+                    .block_property_builders
+                    .get(builder)
+                    .filter(|row| row.id().is_some())
+                    .cloned()
                 else {
-                    return Ok(None);
+                    return self.unknown_host_call(r).map(Some);
                 };
                 // Past the row backstop the block's row cannot be kept: counted, not answered
                 // with a chain the registration would then miss.
@@ -9475,11 +9545,16 @@ impl StdHost {
                 if crate::jar_object::key_class(marker)
                     == Some("net/minecraft/world/level/block/CraftingTableBlock")
                 {
-                    properties.insert("__template".into(), "minecraft:crafting_table".into());
+                    // A full record keeps no template: counted, never answered without it.
+                    if !Arc::make_mut(&mut properties)
+                        .insert("__template".into(), "minecraft:crafting_table".into())
+                    {
+                        return self.unknown_host_call(r).map(Some);
+                    }
                 }
+                // The block shares its builder's record (and so its id).
                 self.block_property_builders
                     .insert(marker.to_owned(), properties);
-                self.property_builder_ids.insert(marker.to_owned(), id);
                 if copied {
                     self.block_copied_properties.insert(marker.to_owned());
                 } else {
@@ -9505,11 +9580,14 @@ impl StdHost {
                 };
                 // `Item.<init>` throws "Item id not set" (`itemIdOrThrow`) without `setId`, after
                 // `createIntrusiveHolder` already ran (review13 BL4): counted, nothing recorded.
-                let Some(id) = self.property_builder_ids.get(builder).cloned() else {
+                // A builder with no row (untracked) is counted as well (review15 F1).
+                let Some(properties) = self
+                    .item_property_builders
+                    .get(builder)
+                    .filter(|row| row.id().is_some())
+                    .cloned()
+                else {
                     return self.unknown_host_call(r).map(Some);
-                };
-                let Some(properties) = self.item_property_builders.get(builder).cloned() else {
-                    return Ok(None);
                 };
                 // Past the row backstop: counted (see `MAX_PROPERTY_BUILDER_ROWS`).
                 if !has_builder_row_room(&self.item_property_builders, marker) {
@@ -9521,7 +9599,6 @@ impl StdHost {
                 }
                 self.item_property_builders
                     .insert(marker.to_owned(), properties);
-                self.property_builder_ids.insert(marker.to_owned(), id);
                 Ok(Some(Value::Void))
             }
             ITEM_CLASS | BLOCK_CLASS if r.name == "<init>" => {
@@ -9534,17 +9611,19 @@ impl StdHost {
                 // when the builder never got a non-null `setId`. `Item.<init>` has already made
                 // its intrusive holder by then. Without a recorded id: counted, nothing recorded
                 // (review13 BL4; these used to answer `void` with 0 counts).
-                let Some(id) = self.property_builder_ids.get(builder).cloned() else {
-                    return self.unknown_host_call(r).map(Some);
-                };
+                // A builder with no row (untracked) is counted as well (review15 F1).
                 let is_block = r.owner == BLOCK_CLASS;
                 let builders = if is_block {
                     &self.block_property_builders
                 } else {
                     &self.item_property_builders
                 };
-                let Some(properties) = builders.get(builder).cloned() else {
-                    return Ok(None);
+                let Some(properties) = builders
+                    .get(builder)
+                    .filter(|row| row.id().is_some())
+                    .cloned()
+                else {
+                    return self.unknown_host_call(r).map(Some);
                 };
                 // Past the row backstop the constructed object's row cannot be kept: counted
                 // (see `MAX_PROPERTY_BUILDER_ROWS`), never answered with the chain dropped.
@@ -9562,7 +9641,8 @@ impl StdHost {
                     && self.block_copied_properties.contains(builder)
                     && !properties.contains_key("noCollision");
                 // Hand the finished chain, and the id it was built with, to the value the mod
-                // registers, so the registration's marker names them.
+                // registers, so the registration's marker names them. The object shares its
+                // builder's record; a later setter on the builder copies it first.
                 if is_block {
                     self.block_property_builders
                         .insert(marker.to_owned(), properties);
@@ -9575,7 +9655,6 @@ impl StdHost {
                     self.item_property_builders
                         .insert(marker.to_owned(), properties);
                 }
-                self.property_builder_ids.insert(marker.to_owned(), id);
                 Ok(Some(Value::Void))
             }
             _ => Ok(None),
@@ -13372,7 +13451,10 @@ impl Host for StdHost {
                 }
                 let marker = format!("block/properties/{}", self.next_property_builder);
                 self.next_property_builder = self.next_property_builder.saturating_add(1);
-                open_inferred_builder(&mut self.block_property_builders, &marker);
+                // Past the backstop the builder is untracked for life: counted here (review15 F1).
+                if !open_inferred_builder(&mut self.block_property_builders, &marker) {
+                    self.unknown_host_call(r)?;
+                }
                 if r.name != "of" {
                     self.block_copied_properties.insert(marker.clone());
                 }
@@ -19243,44 +19325,34 @@ pub(crate) fn allocation_numbers_exhausted(class: &str) -> NativeError {
 /// Open the builder chain a `new` site or static factory just made. The entry
 /// is what makes an otherwise opaque registration inferable: an item built
 /// from default properties is still a declaration, with no properties.
-fn open_inferred_builder(builders: &mut BTreeMap<String, BTreeMap<String, String>>, marker: &str) {
-    if has_builder_row_room(builders, marker) {
-        builders.entry(marker.to_owned()).or_default();
+///
+/// `false` when the table is at the backstop: the builder then has no row, and nothing ever
+/// gives it one (setters only update a row, [`builder_row_mut`]), so the caller counts the call
+/// that made it (review15 F1).
+fn open_inferred_builder(builders: &mut BTreeMap<String, BuilderRow>, marker: &str) -> bool {
+    if !has_builder_row_room(builders, marker) {
+        return false;
     }
+    builders.entry(marker.to_owned()).or_default();
+    true
 }
 
 /// Whether a builder table can hold `marker`'s row: it already has one, or it is under the
 /// [`MAX_PROPERTY_BUILDER_ROWS`] backstop.
-fn has_builder_row_room(
-    builders: &BTreeMap<String, BTreeMap<String, String>>,
-    marker: &str,
-) -> bool {
-    builders.contains_key(marker) || builders.len() < MAX_PROPERTY_BUILDER_ROWS
+fn has_builder_row_room(builders: &BTreeMap<String, BuilderRow>, marker: &str) -> bool {
+    builders.contains_key(marker) || builders.len() < property_builder_row_cap()
 }
 
-/// Record one builder setting for declaration inference.
-///
-/// The chain lives under the builder's own marker, so two items built from
-/// separate builders never share settings. Past the [`MAX_PROPERTY_BUILDER_ROWS`]
-/// backstop a builder without a row gets none: the setting is dropped and the
-/// builder stays untracked (its constructor is counted) instead of silently
-/// borrowing another builder's chain.
-fn record_inferred_property(
-    builders: &mut BTreeMap<String, BTreeMap<String, String>>,
+/// The builder `marker`'s own record, to write a setting or its id into: `None` for a builder
+/// with no row, which is never given one here (review15 F1: a setter used to create the row,
+/// rebuilding an overflowed builder's chain from only its later settings). An object already
+/// built from this builder shares the record; [`Arc::make_mut`] copies it first, so the object
+/// keeps what its constructor read.
+fn builder_row_mut<'a>(
+    builders: &'a mut BTreeMap<String, BuilderRow>,
     marker: &str,
-    key: &str,
-    value: Option<String>,
-) {
-    let Some(value) = value else {
-        return;
-    };
-    if !has_builder_row_room(builders, marker) {
-        return;
-    }
-    let properties = builders.entry(marker.to_owned()).or_default();
-    if properties.len() < MAX_BUILDER_PROPERTIES {
-        properties.insert(key.to_owned(), value);
-    }
+) -> Option<&'a mut BuilderSettings> {
+    builders.get_mut(marker).map(Arc::make_mut)
 }
 
 /// The text a builder setting records.
@@ -19445,7 +19517,7 @@ fn block_builder_settings(
 /// loader accepts. A setting with no loader key (`durability`, the
 /// component-level `fireResistant`) stays in [`StdHost::item_properties`]:
 /// emitting an unknown key would make the whole declaration fail validation.
-fn item_declaration_properties(builder: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+fn item_declaration_properties(builder: &BuilderSettings) -> BTreeMap<String, String> {
     let mut properties = BTreeMap::new();
     if let Some(stacks) = builder.get("stacksTo")
         && let Ok(stacks) = stacks.parse::<u8>()
@@ -19471,7 +19543,7 @@ fn item_declaration_properties(builder: &BTreeMap<String, String>) -> BTreeMap<S
 /// loader accepts. `speedFactor`, `jumpFactor`, `randomTicks` and
 /// `noOcclusion` have no loader key yet and stay in
 /// [`StdHost::block_properties`].
-fn block_declaration_properties(builder: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+fn block_declaration_properties(builder: &BuilderSettings) -> BTreeMap<String, String> {
     let mut properties = BTreeMap::new();
     if let Some(destroy_time) = builder.get("destroyTime") {
         properties.insert("hardness".to_owned(), destroy_time.clone());
@@ -51662,10 +51734,10 @@ mod tests {
             captured["facing"].values,
             ["north", "south", "west", "east"]
         );
-        host.block_property_builders.insert(
-            "runes/RuneCraftingBlock#1".into(),
-            BTreeMap::from([(String::from("destroyTime"), String::from("2.0"))]),
-        );
+        let mut settings = BuilderSettings::default();
+        assert!(settings.insert("destroyTime".into(), "2.0".into()));
+        host.block_property_builders
+            .insert("runes/RuneCraftingBlock#1".into(), Arc::new(settings));
         let declaration = host
             .inferred_declaration("minecraft:block", &block)
             .unwrap();
@@ -51738,7 +51810,7 @@ mod tests {
         host.block_state_builder_add(&builder, &property);
         host.finish_block_state_definition(&block, &builder);
         host.block_property_builders
-            .insert("lamps/LampBlock#1".into(), BTreeMap::new());
+            .insert("lamps/LampBlock#1".into(), BuilderRow::default());
         let declaration = host
             .inferred_declaration("minecraft:block", &block)
             .unwrap();
@@ -66583,7 +66655,7 @@ mandatory = true
         // Both values carry the builder chain inference types a block from.
         for marker in ["@block-unnamed", "@block-named"] {
             host.block_property_builders
-                .insert(marker.to_owned(), BTreeMap::new());
+                .insert(marker.to_owned(), BuilderRow::default());
         }
         for (id, marker) in [
             (identifier_value("minecraft", ""), "@block-unnamed"),
@@ -68011,7 +68083,7 @@ mandatory = true
         // Review14 R15-2: the key itself is stored, on the builder and on what was built from
         // it, for any future model of what 26.3 derives from it (`descriptionId`, loot table).
         let key_of = |value: &Value| {
-            expect_ref(value).and_then(|marker| host.property_builder_ids.get(marker).cloned())
+            expect_ref(value).and_then(|marker| host.property_builder_id(marker).cloned())
         };
         assert_eq!(key_of(&with_id), Some(block_key.clone()));
         assert_eq!(key_of(&block), Some(block_key.clone()));
@@ -68083,5 +68155,287 @@ mandatory = true
                 "BL4: {label} without setId must be counted (real game: NPE)"
             );
         }
+    }
+
+    /// Sets the builder tables' backstop for one test ([`TEST_PROPERTY_BUILDER_ROW_CAP`]) and
+    /// restores it when dropped.
+    struct RowCapGuard;
+
+    impl RowCapGuard {
+        fn set(cap: usize) -> Self {
+            TEST_PROPERTY_BUILDER_ROW_CAP.with(|cell| cell.set(Some(cap)));
+            RowCapGuard
+        }
+    }
+
+    impl Drop for RowCapGuard {
+        fn drop(&mut self) {
+            TEST_PROPERTY_BUILDER_ROW_CAP.with(|cell| cell.set(None));
+        }
+    }
+
+    /// Round 16 (review15 F1): a builder made past the row backstop stays untracked for its
+    /// whole life. Its setters used to recreate its row (`entry().or_default()`) once a
+    /// collection freed room, and its constructor then answered from only the settings made
+    /// after the overflow with 0 counts: a `noCollision()` block came back with collision and a
+    /// `stacksTo(1)` item with 64. Every call on it is counted now, in the call that overflowed and
+    /// in every later one, and nothing built from it gets a row.
+    #[test]
+    fn r16_f1_overflowed_builder_stays_untracked_after_a_collection() {
+        const BLOCK_PROPS: &str = "net/minecraft/world/level/block/state/BlockBehaviour$Properties";
+        const ITEM_PROPS: &str = "net/minecraft/world/item/Item$Properties";
+        const BLOCK_PROPS_DESC: &str =
+            "Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
+        const ITEM_PROPS_DESC: &str = "Lnet/minecraft/world/item/Item$Properties;";
+        const CAP: usize = 4;
+        let _cap = RowCapGuard::set(CAP);
+        let collect_now = crate::heap::collect_unreached;
+        let object = |text: String| Value::Host(HostRef::new(HostKind::JarObject, text));
+        let call = |host: &mut StdHost,
+                    owner: &str,
+                    name: &str,
+                    desc: String,
+                    receiver: &Value,
+                    args: &[Value]| {
+            host.invoke_instance(&r14_call(owner, name, &desc), receiver, args)
+                .unwrap();
+        };
+
+        // Blocks: the table is full, so `of()` makes an untracked builder (counted).
+        let mut host = StdHost::new();
+        let of = r14_call(BLOCK_PROPS, "of", &format!("(){BLOCK_PROPS_DESC}"));
+        for _ in 0..CAP {
+            host.invoke(&of, &[]).unwrap();
+        }
+        assert_eq!(host.unknown_host_call_count(), 0);
+        let builder = host.invoke(&of, &[]).unwrap();
+        assert_eq!(
+            host.unknown_host_call_count(),
+            1,
+            "overflowing `of()` is counted"
+        );
+        call(
+            &mut host,
+            BLOCK_PROPS,
+            "noCollision",
+            format!("(){BLOCK_PROPS_DESC}"),
+            &builder,
+            &[],
+        );
+        assert_eq!(
+            host.unknown_host_call_count(),
+            2,
+            "a setter on it is counted"
+        );
+        // The mod keeps the builder; the filler builders die and free the table.
+        host.retain(&builder);
+        collect_now(&mut host);
+        assert_eq!(host.property_builder_rows(), (0, 0, 0));
+        // A later call reuses it: no setter recreates its row, and the block is counted.
+        let before = host.unknown_host_call_count();
+        call(
+            &mut host,
+            BLOCK_PROPS,
+            "strength",
+            format!("(F){BLOCK_PROPS_DESC}"),
+            &builder,
+            &[Value::Float(2.0)],
+        );
+        call(
+            &mut host,
+            BLOCK_PROPS,
+            "setId",
+            format!("(Lnet/minecraft/resources/ResourceKey;){BLOCK_PROPS_DESC}"),
+            &builder,
+            &[host_ids::resource_key_named(
+                "minecraft:block",
+                "demo:thing",
+            )],
+        );
+        let block = object("demo/MyBlock#900".into());
+        call(
+            &mut host,
+            "net/minecraft/world/level/block/Block",
+            "<init>",
+            format!("({BLOCK_PROPS_DESC})V"),
+            &block,
+            std::slice::from_ref(&builder),
+        );
+        assert_eq!(host.unknown_host_call_count(), before + 3);
+        assert_eq!(host.property_builder_rows(), (0, 0, 0));
+        assert_eq!(host.block_properties("demo/MyBlock#900"), None);
+        assert_eq!(host.block_has_collision_by_marker("demo/MyBlock#900"), None);
+
+        // Items: `new Item$Properties()` past the cap is counted, and so is everything after.
+        let mut host = StdHost::new();
+        let item_props = |host: &mut StdHost, serial: usize| {
+            let receiver = object(format!("{ITEM_PROPS}#{serial}"));
+            host.invoke_instance(&r14_call(ITEM_PROPS, "<init>", "()V"), &receiver, &[])
+                .unwrap();
+            receiver
+        };
+        for serial in 0..CAP {
+            item_props(&mut host, serial);
+        }
+        assert_eq!(host.unknown_host_call_count(), 0);
+        let builder = item_props(&mut host, 77);
+        assert_eq!(
+            host.unknown_host_call_count(),
+            1,
+            "overflowing `<init>` is counted"
+        );
+        call(
+            &mut host,
+            ITEM_PROPS,
+            "stacksTo",
+            format!("(I){ITEM_PROPS_DESC}"),
+            &builder,
+            &[Value::Int(1)],
+        );
+        assert_eq!(host.unknown_host_call_count(), 2);
+        host.retain(&builder);
+        collect_now(&mut host);
+        assert_eq!(host.property_builder_rows(), (0, 0, 0));
+        let before = host.unknown_host_call_count();
+        call(
+            &mut host,
+            ITEM_PROPS,
+            "setId",
+            format!("(Lnet/minecraft/resources/ResourceKey;){ITEM_PROPS_DESC}"),
+            &builder,
+            &[host_ids::resource_key_named("minecraft:item", "demo:thing")],
+        );
+        let item = object("demo/MyItem#901".into());
+        call(
+            &mut host,
+            "net/minecraft/world/item/Item",
+            "<init>",
+            format!("({ITEM_PROPS_DESC})V"),
+            &item,
+            std::slice::from_ref(&builder),
+        );
+        assert_eq!(host.unknown_host_call_count(), before + 2);
+        assert_eq!(host.item_properties("demo/MyItem#901"), None);
+    }
+
+    /// Round 16 (review15 F2): a block or item shares its builder's settings record instead of a
+    /// copy, and a builder changed after it built something copies the record first, so the
+    /// object keeps what its constructor read (26.3's constructors read the builder once).
+    #[test]
+    fn r16_f2_built_object_shares_its_builders_record_copy_on_write() {
+        const BLOCK_PROPS: &str = "net/minecraft/world/level/block/state/BlockBehaviour$Properties";
+        const BLOCK_PROPS_DESC: &str =
+            "Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
+        let mut host = StdHost::new();
+        let builder = host
+            .invoke(
+                &r14_call(BLOCK_PROPS, "of", &format!("(){BLOCK_PROPS_DESC}")),
+                &[],
+            )
+            .unwrap();
+        let set = |host: &mut StdHost, name: &str, desc: String, args: &[Value]| {
+            host.invoke_instance(&r14_call(BLOCK_PROPS, name, &desc), &builder, args)
+                .unwrap();
+        };
+        let first = host_ids::resource_key_named("minecraft:block", "demo:one");
+        let second = host_ids::resource_key_named("minecraft:block", "demo:two");
+        set(
+            &mut host,
+            "noCollision",
+            format!("(){BLOCK_PROPS_DESC}"),
+            &[],
+        );
+        set(
+            &mut host,
+            "setId",
+            format!("(Lnet/minecraft/resources/ResourceKey;){BLOCK_PROPS_DESC}"),
+            std::slice::from_ref(&first),
+        );
+        let block = Value::Host(HostRef::new(HostKind::JarObject, "demo/MyBlock#1"));
+        host.invoke_instance(
+            &r14_call(
+                "net/minecraft/world/level/block/Block",
+                "<init>",
+                &format!("({BLOCK_PROPS_DESC})V"),
+            ),
+            &block,
+            std::slice::from_ref(&builder),
+        )
+        .unwrap();
+        assert_eq!(host.unknown_host_call_count(), 0);
+        let builder_key = expect_ref(&builder).unwrap().to_owned();
+        assert!(Arc::ptr_eq(
+            &host.block_property_builders[&builder_key],
+            &host.block_property_builders["demo/MyBlock#1"],
+        ));
+        // Reusing the builder for another block changes only the builder's own record.
+        set(
+            &mut host,
+            "strength",
+            format!("(F){BLOCK_PROPS_DESC}"),
+            &[Value::Float(3.0)],
+        );
+        set(
+            &mut host,
+            "setId",
+            format!("(Lnet/minecraft/resources/ResourceKey;){BLOCK_PROPS_DESC}"),
+            std::slice::from_ref(&second),
+        );
+        assert!(!Arc::ptr_eq(
+            &host.block_property_builders[&builder_key],
+            &host.block_property_builders["demo/MyBlock#1"],
+        ));
+        assert_eq!(host.property_builder_id("demo/MyBlock#1"), Some(&first));
+        assert_eq!(host.property_builder_id(&builder_key), Some(&second));
+        assert_eq!(
+            host.block_properties("demo/MyBlock#1"),
+            Some(BTreeMap::from([
+                ("noCollision".into(), "true".into()),
+                ("noOcclusion".into(), "true".into()),
+            ]))
+        );
+        assert!(
+            host.block_properties(&builder_key)
+                .is_some_and(|settings| settings.contains_key("destroyTime"))
+        );
+    }
+
+    /// Round 16: a builder holds at most `MAX_BUILDER_PROPERTIES` distinct settings. A setter
+    /// past that used to be dropped silently, so the constructor answered from a chain missing
+    /// it; it is counted now (a held setting is still updated: `builder_settings.rs` test).
+    #[test]
+    fn r16_setting_past_the_per_builder_bound_is_counted() {
+        const ITEM_PROPS: &str = "net/minecraft/world/item/Item$Properties";
+        let stacks_to = r14_call(
+            ITEM_PROPS,
+            "stacksTo",
+            "(I)Lnet/minecraft/world/item/Item$Properties;",
+        );
+        let mut host = StdHost::new();
+        let builder = Value::Host(HostRef::new(HostKind::JarObject, format!("{ITEM_PROPS}#1")));
+        host.invoke_instance(&r14_call(ITEM_PROPS, "<init>", "()V"), &builder, &[])
+            .unwrap();
+        let mut full = BuilderSettings::default();
+        for index in 0..crate::builder_settings::MAX_BUILDER_PROPERTIES {
+            assert!(full.insert(
+                format!("component:object:demo/T#{index}").into(),
+                String::new()
+            ));
+        }
+        host.item_property_builders
+            .insert(format!("{ITEM_PROPS}#1"), Arc::new(full));
+        host.invoke_instance(&stacks_to, &builder, &[Value::Int(1)])
+            .unwrap();
+        assert_eq!(
+            host.unknown_host_call_count(),
+            1,
+            "a dropped setting is counted"
+        );
+        assert_eq!(
+            host.item_properties(&format!("{ITEM_PROPS}#1"))
+                .unwrap()
+                .get("stacksTo"),
+            None
+        );
     }
 }

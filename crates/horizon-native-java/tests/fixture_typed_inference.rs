@@ -371,7 +371,7 @@ fn fabric_fixture_infers_typed_item_and_block_declarations() {
     let wand_marker = wand_handle.key();
     assert_eq!(
         host.item_properties(wand_marker),
-        Some(&BTreeMap::from([
+        Some(BTreeMap::from([
             ("durability".into(), "32".into()),
             ("rarity".into(), "rare".into()),
             ("stacksTo".into(), "16".into()),
@@ -397,7 +397,7 @@ fn fabric_fixture_infers_typed_item_and_block_declarations() {
     let lamp_marker = lamp_handle.key();
     assert_eq!(
         host.block_properties(lamp_marker),
-        Some(&BTreeMap::from([
+        Some(BTreeMap::from([
             ("destroyTime".into(), "2".into()),
             ("explosionResistance".into(), "6".into()),
             ("requiresCorrectToolForDrops".into(), "true".into()),
@@ -548,10 +548,10 @@ fn inference_records_a_plain_item_with_no_properties() {
         "(I)Lnet/minecraft/world/item/Item$Properties;",
         &[Value::Int(1)],
     );
-    assert_eq!(host.item_properties(properties), Some(&BTreeMap::new()));
+    assert_eq!(host.item_properties(properties), Some(BTreeMap::new()));
     assert_eq!(
         host.item_properties(second),
-        Some(&BTreeMap::from([("stacksTo".into(), "1".into())]))
+        Some(BTreeMap::from([("stacksTo".into(), "1".into())]))
     );
     assert_eq!(
         host.item_properties("net/minecraft/world/item/Item$Properties#9"),
@@ -993,7 +993,7 @@ fn rss_kib() -> Option<u64> {
 }
 
 /// A content mod that builds 1,200 blocks and 1,200 items, each from its own keyed builder,
-/// in one static call, then churns 1,500 unregistered items in another.
+/// in one static call, then churns 3,000 unregistered items in another.
 fn many_mod() -> BTreeMap<&'static str, &'static str> {
     sources! {
         "demo/ManyMod.java" => r#"
@@ -1025,7 +1025,7 @@ public final class ManyMod implements ModInitializer {
 
     public static void churnItems() {
         ResourceKey<Registry<Item>> items = ResourceKey.createRegistryKey(Identifier.withDefaultNamespace("item"));
-        for (int i = 0; i < 1500; i++) {
+        for (int i = 0; i < 3000; i++) {
             new Item(new Item.Properties()
                     .setId(ResourceKey.create(items, Identifier.fromNamespaceAndPath("fixture", "tmp")))
                     .stacksTo(8));
@@ -1041,9 +1041,11 @@ public final class ManyMod implements ModInitializer {
 /// counted. Rows are now tracked by object identity with no fixed capacity (only a documented
 /// `MAX_PROPERTY_BUILDER_ROWS` backstop far above any mod) and released with their objects: all
 /// 2,400 constructors here are answered with 0 counts, every registration is typed, and the
-/// rows a second call's 1,500 unregistered items made are gone once it returns while the
+/// rows a second call's 3,000 unregistered items made are gone once it returns while the
 /// registered items keep theirs. Restoring the 512 cap fails the count; making item rows roots
-/// again (as before round 15) fails the row count after the churn.
+/// again (as before round 15) fails the row count after the churn. Round 16 keeps a builder's
+/// `setId` key in its row rather than a row of its own, so an item pair is two collector entries
+/// where it was four: the churn is 3,000 items (it was 1,500) to pass the same doubling trigger.
 #[test]
 fn r15_one_call_builds_1200_blocks_and_1200_items_all_answered() {
     run_on_large_stack(r15_one_call_builds_1200_blocks_and_1200_items_body);
@@ -1116,7 +1118,7 @@ fn r15_one_call_builds_1200_blocks_and_1200_items_body() {
     assert_eq!(
         host.property_builder_rows(),
         rows,
-        "1500 unregistered items' builder and item rows must be collected with them"
+        "3000 unregistered items' builder and item rows must be collected with them"
     );
     let last_item = &host.registrations()[2 * COUNT - 1];
     let Value::Host(handle) = &last_item.value else {
@@ -1124,7 +1126,7 @@ fn r15_one_call_builds_1200_blocks_and_1200_items_body() {
     };
     assert_eq!(
         host.item_properties(handle.key()),
-        Some(&BTreeMap::from([("stacksTo".into(), "16".into())]))
+        Some(BTreeMap::from([("stacksTo".into(), "16".into())]))
     );
 
     let _ = fs::remove_dir_all(root);

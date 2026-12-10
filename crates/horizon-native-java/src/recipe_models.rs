@@ -1027,8 +1027,9 @@ fn base_max_stack_size(host: &StdHost, item_id: &str) -> Option<i32> {
         }
         return Some(64);
     }
-    // Constructed via `new Item(...)` or `new BlockItem(...)` with no custom properties override.
-    host.is_constructed_item_marker(marker).then_some(64)
+    // No recorded chain: the item's constructor was counted (its builder had no row or no id,
+    // review15 F1), so its stack size is not known either.
+    None
 }
 
 fn base_max_damage(host: &StdHost, item_id: &str) -> Option<Option<i32>> {
@@ -1047,7 +1048,8 @@ fn base_max_damage(host: &StdHost, item_id: &str) -> Option<Option<i32>> {
         }
         return Some(None);
     }
-    host.is_constructed_item_marker(marker).then_some(None)
+    // No recorded chain: counted, as `base_max_stack_size`.
+    None
 }
 
 /// Exact prototype value of `comp_id` on `item_id`, or `None` when the prototype value is not
@@ -4235,6 +4237,33 @@ pub(crate) fn item_stack_template_illegal_state(message: &str) -> NativeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round 16 (review15 F1): an item whose constructor ran but whose builder chain the host
+    /// does not hold (its builder was untracked, so the constructor was counted) has no known
+    /// base stack size or damage. These used to answer 64 / none from `constructed_items` alone,
+    /// which is how an overflowed `stacksTo(1)` item read as 64.
+    #[test]
+    fn r16_item_without_a_recorded_chain_has_no_base_stack_size() {
+        let mut host = StdHost::new();
+        host.constructed_items.insert("demo/MyItem#1".into());
+        host.registrations.push(crate::RegistryEntry {
+            registry: "minecraft:item".into(),
+            id: "demo:thing".into(),
+            value: Value::Ref(Some("demo/MyItem#1".into())),
+            declaration: None,
+        });
+        let patch = ComponentPatch::default();
+        assert_eq!(max_stack_size_for_item(&host, "demo:thing", &patch), None);
+        assert_eq!(base_max_damage(&host, "demo:thing"), None);
+        // With its chain recorded (default properties): answered.
+        host.item_property_builders
+            .insert("demo/MyItem#1".into(), crate::BuilderRow::default());
+        assert_eq!(
+            max_stack_size_for_item(&host, "demo:thing", &patch),
+            Some(64)
+        );
+        assert_eq!(base_max_damage(&host, "demo:thing"), Some(None));
+    }
 
     #[test]
     fn item_tags_support_nested_vanilla_replace_optional_and_cycles() {
