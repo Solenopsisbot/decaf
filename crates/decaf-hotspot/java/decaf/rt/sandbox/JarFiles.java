@@ -97,9 +97,11 @@ final class JarFiles {
 
         @Override public FileSystem getFileSystem() { return FILE_SYSTEM; }
         @Override public boolean isAbsolute() { return true; }
-        @Override public Path getRoot() { return null; }
-        @Override public Path getFileName() { return null; }
-        @Override public Path getParent() { return null; }
+        // JDK 25's zip file system asks its archive path for these only when it writes the
+        // archive back (`sync`'s temporary file), which a read-only one never does.
+        @Override public Path getRoot() { throw new UnsupportedOperationException(); }
+        @Override public Path getFileName() { throw new UnsupportedOperationException(); }
+        @Override public Path getParent() { throw new UnsupportedOperationException(); }
         @Override public int getNameCount() { throw new UnsupportedOperationException(); }
         @Override public Path getName(int index) { throw new UnsupportedOperationException(); }
         @Override public Path subpath(int begin, int end) { throw new UnsupportedOperationException(); }
@@ -114,16 +116,22 @@ final class JarFiles {
                 WatchEvent.Modifier... modifiers) {
             throw new UnsupportedOperationException();
         }
-        @Override public int compareTo(Path other) { return shown.compareTo(((JarPath) other).shown); }
+        /** Ordered as {@link #equals}: by the presented path, then the host file. */
+        @Override public int compareTo(Path other) {
+            JarPath that = (JarPath) other;
+            int order = shown.compareTo(that.shown);
+            return order != 0 ? order : file.toString().compareTo(that.file.toString());
+        }
 
         /**
-         * The URI a default-file-system path of this name has on Linux ({@code UnixUriUtils}):
-         * {@code file://} and the percent-encoded path, with no trailing slash, since the jar is a
-         * file. The JDK builds it for a path that does not exist on this host the same way it
-         * does for the game's jar, so it asks the JDK.
+         * The URI the game's jar has: what {@code UnixUriUtils.toUri} builds for a Linux path of
+         * this name in a UTF-8 locale. realpack-r9: built here, never by asking the JDK for
+         * {@code Path.of(shown).toUri()}, which looks the path up on this host and adds a
+         * trailing {@code /} if a directory happens to be there. A jar is a file, so there is
+         * none.
          */
         @Override public synchronized URI toUri() {
-            if (uri == null) uri = Path.of(shown).toUri();
+            if (uri == null) uri = URI.create(fileUri(shown));
             return uri;
         }
 
@@ -132,6 +140,41 @@ final class JarFiles {
             return other instanceof JarPath that && shown.equals(that.shown) && file.equals(that.file);
         }
         @Override public int hashCode() { return Objects.hash(shown, file); }
+    }
+
+    /**
+     * {@code UnixUriUtils.toUri} (JDK 25) for absolute {@code path}, without the directory check:
+     * {@code file://} and the path's UTF-8 bytes, each kept if it is an RFC 2396 path character
+     * (unreserved, {@code :@&=+$,}, {@code ;} and {@code /}) and {@code %XX} (upper-case hex)
+     * otherwise.
+     */
+    static String fileUri(String path) {
+        byte[] bytes = path.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        StringBuilder out = new StringBuilder("file://");
+        for (byte b : bytes) {
+            int c = b & 0xff;
+            boolean keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                    || (c < 0x80 && "-_.!~*'():@&=+$,;/".indexOf(c) >= 0);
+            if (keep) {
+                out.append((char) c);
+            } else {
+                out.append('%').append(HEX[c >> 4]).append(HEX[c & 0xf]);
+            }
+        }
+        return out.toString();
+    }
+
+    private static final char[] HEX = "0123456789ABCDEF".toCharArray();
+
+    /**
+     * {@code io}, with the host file's path replaced by the presented one: the zip file system
+     * only opens the jar when {@code JarRoots} does, which refuses on any failure, and a refusal's
+     * text should not name the host either.
+     */
+    private static IOException presented(IOException io, Path path) {
+        if (io instanceof java.nio.file.NoSuchFileException) return new java.nio.file.NoSuchFileException(path.toString());
+        if (io instanceof AccessDeniedException) return new AccessDeniedException(path.toString());
+        return new IOException(path + ": " + io.getClass().getName());
     }
 
     private static Path file(Path path) {
@@ -152,7 +195,11 @@ final class JarFiles {
                 if (option != StandardOpenOption.READ) throw new ReadOnlyFileSystemException();
             }
             if (attrs.length != 0) throw new ReadOnlyFileSystemException();
-            return Files.newByteChannel(file(path), StandardOpenOption.READ);
+            try {
+                return Files.newByteChannel(file(path), StandardOpenOption.READ);
+            } catch (IOException e) {
+                throw presented(e, path);
+            }
         }
 
         @Override public DirectoryStream<Path> newDirectoryStream(Path dir, DirectoryStream.Filter<? super Path> filter) {
@@ -172,7 +219,11 @@ final class JarFiles {
                 if (mode != AccessMode.READ) throw new AccessDeniedException(path.toString());
             }
             Path file = file(path);
-            file.getFileSystem().provider().checkAccess(file, AccessMode.READ);
+            try {
+                file.getFileSystem().provider().checkAccess(file, AccessMode.READ);
+            } catch (IOException e) {
+                throw presented(e, path);
+            }
         }
 
         @Override public <V extends FileAttributeView> V getFileAttributeView(Path path, Class<V> type,
@@ -184,7 +235,11 @@ final class JarFiles {
         @Override public <A extends BasicFileAttributes> A readAttributes(Path path, Class<A> type,
                 LinkOption... options) throws IOException {
             if (type != BasicFileAttributes.class) throw new UnsupportedOperationException();
-            return Files.readAttributes(file(path), type);
+            try {
+                return Files.readAttributes(file(path), type);
+            } catch (IOException e) {
+                throw presented(e, path);
+            }
         }
 
         @Override public Map<String, Object> readAttributes(Path path, String attributes, LinkOption... options) {

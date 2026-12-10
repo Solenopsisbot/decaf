@@ -573,6 +573,42 @@ fn presented_root_jars(root_paths: &[&str]) -> Vec<Option<FabricExactJar>> {
         .collect()
 }
 
+/// Fabric's own folder in the presented game folder: `FabricLoaderImpl.setup`'s
+/// `gameDir.resolve(".fabric")`, which holds `processedMods` ([`HORIZON_PROCESSED_MODS`]).
+const HORIZON_FABRIC: &str = "/horizon/game/.fabric";
+
+/// realpack-r9: the presented install's paths that hold files the file model does not, each to
+/// be marked unknown (`StdHost::mark_presented_paths_unknown`): every launch jar where the mods
+/// folder shows it (`/horizon/mods/<file>`, whether or not its roots are answered), and Fabric's
+/// `.fabric` folder, where it extracts the Jar-in-Jar mods. A default-file-system call on one of
+/// them, below one, or listing `/horizon/mods` or `/horizon/game`, is then counted: the real
+/// loader's install holds those files, and the model would answer "absent" or write over them.
+fn presented_unknown_paths(root_paths: &[&str]) -> Vec<String> {
+    let mut paths: BTreeSet<String> = root_paths
+        .iter()
+        .filter_map(|path| Path::new(path).file_name()?.to_str())
+        .map(|name| format!("{HORIZON_MODS}/{name}"))
+        .collect();
+    paths.insert(HORIZON_FABRIC.to_owned());
+    paths.into_iter().collect()
+}
+
+/// realpack-r9: two Jar-in-Jar mods whose copies Fabric would give the same file name. 0.20.1's
+/// `ModCandidateImpl.copyToDir` keeps an existing file of that name when its size matches the
+/// candidate's and copies over it otherwise, so one of the two reads the other's bytes. Neither
+/// mod's roots are answered: both are left counted.
+fn drop_colliding_nested(jars: &mut [Option<FabricExactJar>], nested_from: usize) {
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for jar in jars[nested_from..].iter().flatten() {
+        *seen.entry(jar.shown.clone()).or_default() += 1;
+    }
+    for jar in &mut jars[nested_from..] {
+        if jar.as_ref().is_some_and(|jar| seen[&jar.shown] > 1) {
+            *jar = None;
+        }
+    }
+}
+
 /// A root jar's origin: what Fabric's `ModDiscoverer` makes of a jar in its mods folder, a
 /// `PATH` origin over its real path, which in the presented install is the path
 /// [`presented_root_jars`] shows (realpack-r8; it was the host's real path before).
@@ -750,6 +786,7 @@ fn resolve(
         );
     }
     drop(selection);
+    drop_colliding_nested(&mut exact_jars, root_paths.len());
     steps.mark("nested");
     let mut nodes = providers
         .iter()
@@ -837,6 +874,12 @@ fn resolve(
     if loader_exact {
         host.set_exact_fabric_mods(exact_fabric_mods(&providers, &exact_origins, &exact_jars));
     }
+    // realpack-r9: the presented install holds these files and the file model does not, in
+    // either mode (`getModsDir` answers `/horizon/mods` in both). Every launch jar is in the
+    // mods folder, the ones Fabric leaves out on this side too.
+    let launched: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let unknown = presented_unknown_paths(&launched);
+    host.mark_presented_paths_unknown(unknown.iter().map(String::as_str));
     steps.mark("seed");
     let mut refused_classes = BTreeSet::new();
     let mut counted_classes = BTreeSet::new();
@@ -1337,6 +1380,51 @@ mod tests {
             Some(FabricExactOrigin::Path("/horizon/mods/a.jar".to_owned()))
         );
         assert_eq!(root_origin(&jars[1]), None);
+    }
+
+    #[test]
+    fn the_presented_mod_files_and_fabric_folder_are_unknown() {
+        assert_eq!(
+            presented_unknown_paths(&["/srv/a b.jar", "/other/c.jar", "/srv/dup/c.jar"]),
+            [
+                "/horizon/game/.fabric",
+                "/horizon/mods/a b.jar",
+                "/horizon/mods/c.jar"
+            ]
+        );
+        assert_eq!(presented_unknown_paths(&[]), ["/horizon/game/.fabric"]);
+    }
+
+    #[test]
+    fn nested_copies_fabric_would_name_alike_are_counted() {
+        let jar = |shown: &str| {
+            Some(FabricExactJar {
+                file: format!("/tmp/{shown}"),
+                shown: shown.to_owned(),
+            })
+        };
+        let mut jars = vec![
+            jar("/horizon/mods/x.jar"),
+            jar("/p/a.jar"),
+            jar("/p/b.jar"),
+            jar("/p/a.jar"),
+            None,
+        ];
+        drop_colliding_nested(&mut jars, 1);
+        assert_eq!(
+            jars,
+            [
+                jar("/horizon/mods/x.jar"),
+                None,
+                jar("/p/b.jar"),
+                None,
+                None
+            ]
+        );
+        // A root jar is never one of them.
+        let mut jars = vec![jar("/p/a.jar"), jar("/p/a.jar")];
+        drop_colliding_nested(&mut jars, 1);
+        assert_eq!(jars, [jar("/p/a.jar"), jar("/p/a.jar")]);
     }
 
     /// A class file with no members, padded by one large pool string so its jar entry is

@@ -194,6 +194,28 @@ prints when `fabric.modsFolder` is set to it, so root jars and the mods folder a
 `getConfigDir` is `/horizon/config`, which 0.20.1 cannot produce with the game at `/horizon/game` (it is always
 `<gameDir>/config`). That is outside this round and unchanged.
 
+**Those files on the default file system (realpack-r9).** The real install holds `/horizon/mods/<file>.jar` and the
+`/horizon/game/.fabric` tree; Decaf's file model holds neither. Before r9 a mod that turned a printed path back into a
+default-file-system path (`Path.of(origin.toString())`, `Path.of(String.valueOf(fs))`) was told it was absent
+(`Files.exists` false, `File#exists` false) and `Files.createFile` there succeeded, all `ran-clean`. `loader/fabric.rs` now
+marks every launch jar's `/horizon/mods/<file>` and the whole `/horizon/game/.fabric` folder unknown
+(`StdHost::mark_presented_paths_unknown`, the model's `?unknown-path:` marks), for every launch, exact or not. So every read,
+attribute probe, listing and change of those paths is counted, never answered absent and never silently written; and
+because the marks sit under `/horizon/mods` and `/horizon/game`, a listing of either folder (`Files.list`, `walk`,
+`newDirectoryStream`, `File#list`, `#listFiles`) is counted too. That listing lie predates r8: `getModsDir` has handed mods
+`/horizon/mods` since before the presented install, and listing it answered an empty folder. `/horizon/mods` itself is
+not marked: its own existence and type are answered as before. Nothing is made exact: the files' sizes and bytes would have to be
+served from Decaf's copies, which this round does not oracle-check.
+
+Two nested jars whose `getDefaultFileName()` agree would share one `processedMods` file in 0.20.1: `copyToDir` reuses an
+existing file when its size equals the candidate's, else deletes and copies over it, so one mod reads the other's bytes,
+depending on order. Decaf does not reproduce that: both mods' roots are counted (`drop_colliding_nested`).
+
+`JarRoots`' open file systems and per-mod lists are JVM-global. `Entrypoints.resetLaunchState`, which every launch's
+`Entrypoints.open` runs first, closes them and clears them with the rest of the per-launch state, so a later launch in the
+same JVM (the embed path) reads its own jars. They are not closed earlier: mods keep their paths past their entrypoints and
+Fabric never closes them.
+
 `fabric_exact.rs` (horizon-native-java) answers the four members as a `FabricExactRoot` handle for every exact jar mod, root
 or nested, carrying two paths (`FabricExactJar`): `file`, the jar Decaf reads (a root jar's real path, a nested jar's private
 copy of Fabric's own extraction), and `shown`, its path in the install. A root jar is `/horizon/mods/` plus its launch file
@@ -206,11 +228,14 @@ The bridge answers the handle with `decaf/rt/sandbox/JarRoots.java`, which does 
 it opens the JDK's own read-only zip file system (`accessMode=readOnly`), keeps one list per mod, and runs `findPath` and
 `getPath` as 0.20.1 does, so a mod gets real `ZipPath`s. The zip file system is opened not over a host path but over a
 `JarFiles` path: a one-file read-only file system (`decaf/rt/sandbox/JarFiles.java`) whose only path prints `shown`,
-answers `Path.of(shown).toUri()` as its URI, and is its own absolute and real path. Its provider opens the host file for
+answers `file://` plus `shown` as its URI (built by `JarFiles.fileUri` without touching the host, percent-encoding as the JDK's
+`UnixUriUtils` does: UTF-8 bytes, with every byte other than ASCII letters, digits and `-_.!~*'():@&=+$,;/` as upper-case
+`%XX`; the JDK would add a trailing slash if a host directory sat at that path, which this does not ask), and is its own absolute and real path. Its provider opens the host file for
 reading and refuses every change (`ReadOnlyFileSystemException`, `AccessDeniedException` for write access); its attributes are
 the host file's. The JDK's zipfs keeps that path as its archive path, so everything zipfs prints from it prints the install's
-path. The oracle compares the text, byte for byte, with what the real loader prints over a real file at that path (spaces and
-non-ASCII names were checked by hand too, including `toASCIIString`).
+path. The oracle compares the text, byte for byte, with what the real loader prints over a real file at that path; since r9
+the probe's file name holds a space, a non-ASCII letter and a `%` (`roots probe café 100%.jar`), and the oracle checks both
+`toUri` and `toASCIIString`.
 
 Every channel that could hand a mod a host path for a mod jar:
 
@@ -221,7 +246,8 @@ Every channel that could hand a mod a host path for a mod jar:
 | `ZipPath#toAbsolutePath`, `#toRealPath` | exact as before: paths inside the archive (`/fabric.mod.json`) |
 | exception messages (`NoSuchFileException`, `ReadOnlyFileSystemException`, ...) from the archive | exact: entry paths inside the archive, or nothing |
 | `FileSystem#provider` | counted: the zipfs provider's open file systems are keyed by archive real paths |
-| `Files.getFileStore` over a jar path | counted: zipfs's store asks the default file system for the archive's volume |
+| `Files.getFileStore` over a jar path, `FileSystem#getFileStores` | counted: zipfs's store asks the default file system for the archive's volume |
+| times and attributes of a jar path (`getLastModifiedTime`, `readAttributes`, `getAttribute`, `getPosixFilePermissions`, `walkFileTree`, `find`) | counted since r9: zipfs answers the root's and synthetic folders' times from the JVM's clock at open, converts entry DOS times in the host's time zone, and `Entry#toString` formats with the host's locale |
 | `ModOrigin#toString` of a root jar | fixed: `/horizon/mods/<file>` |
 | `ModOrigin#getPaths`, `ModContainer#getCodeSourcePaths` | counted: they hand out default-file-system `Path`s the VFS does not hold |
 | `Class#getProtectionDomain` (and so `CodeSource#getLocation`) | counted since r8 (was passed): its `toString` reaches the location with no countable call |
@@ -239,17 +265,23 @@ The built-ins stay counted:
   certain, so they stay counted rather than invent paths.
 
 The sandbox lets the JDK's own code run on these paths and on nothing else:
-- every `Files` member is modelled (`Policy`). One whose path operands are all paths of a file system `JarRoots` opened
-  (`JarRoots.onlyOurs`; `ZipPath` is a final JDK class, so asking runs no mod code) is called as the JDK's own. Reads answer
+- every `Files` member is modelled (`Policy`). Since r9 an allow-list (`Models.JAR_FILES`, exact `java/nio/file/Files` plus
+  member name) decides which run on jar paths: content reads (`readAllBytes`, `readString`, `readAllLines`, `lines`,
+  `newInputStream`, `newBufferedReader`), `exists`, `notExists`, `isDirectory`, `isRegularFile`, `isSymbolicLink`,
+  `isReadable`, `size`, the name listings (`list`, `walk`, `newDirectoryStream`), and the changes, which throw. None of
+  their answers depends on the host's clock, time zone or locale. One of those whose path operands are all paths of a file
+  system `JarRoots` opened (`JarRoots.onlyOurs`; `ZipPath` is a final JDK class, so asking runs no mod code) is called as
+  the JDK's own. Any other `Files` member with a jar path among its operands is counted (`JarRoots.anyOurs`). Reads answer
   the jar's bytes. Changes throw `ReadOnlyFileSystemException`. Exceptions reach the mod unchanged.
 - such a call never touches the file model or its epoch, and the jar's contents cannot change;
-- `Path#toAbsolutePath`, `#toRealPath`, `#toUri` and `#getFileSystem` on such a path are the JDK's too;
+- `Path#toAbsolutePath`, `#toRealPath`, `#toUri` and `#getFileSystem` on such a path are the JDK's too (`Models.JAR_PATH`);
 - the file system's lexical members (`getSeparator`, `getRootDirectories`, `getPath`, `isOpen`, `isReadOnly`) run on it, and so
   do the members of a `DirectoryStream` that `Files.newDirectoryStream` opened over it (`iterator`, `close`, `forEach`,
   `spliterator`).
 
 Everything else stays counted:
-- `provider`, `close`, `Files.getFileStore` and `getCodeSourcePaths`, as above;
+- `provider`, `close`, `getFileStores`, `newWatchService`, `Files.getFileStore` and `getCodeSourcePaths`, as above;
+- every time and attribute call on a jar path, as above;
 - `Files.probeContentType`, even over a jar path: the JDK asks the host's installed type detectors (`/etc/mime.types`);
 - a `Files` call that also names a default-file-system path (a copy out of the jar), which keeps the file model's rule. A
   `Files` member outside the model's list (`walk`, `size`, `newDirectoryStream`, …) over any other path is counted as before;
@@ -265,7 +297,14 @@ Jar-in-Jar mod, extracted under `<install>/horizon/game/.fabric/processedMods/` 
 `tests/roots/RootLines.java` with the host folder cut out. On HotSpot the probe renders the same lines for both mods, and they
 must be equal. It then gathers the text of every uncounted channel in the table and fails if any holds the test's folder, the
 temp folder or Decaf's private copies (`decaf-fabric-`). The launch must be `ran-clean` with nothing counted. A second
-entrypoint makes each counted call above once and checks the counts.
+entrypoint makes each counted call above once and checks the counts. Since r9 the same test also launches the probe with a
+one-operation marker mod per presented-path call (`exists`, `isRegularFile`, `size`, `newInputStream`, `createFile` on the
+root jar's path, the nested jar's path and `processedMods`, `File#exists`, and the three listings of `/horizon/mods`): each
+must be counted, alone, since the first counted call makes later file calls counted anyway. Under `TZ=UTC` and
+`TZ=America/New_York`, one launch renders every uncounted jar-path answer (the texts must be equal) and another makes the
+time and attribute calls (the counts must be equal, with three `getLastModifiedTime` among them). They are two launches
+because a counted `FileTime` cannot be a placeholder: it is a refusal, and the report keeps the entrypoint's first one. `a_second_launch_in_the_jvm_reads_its_own_jar` plays two launches' resets in one JVM
+around a jar replaced in between, and expects the new bytes and the old file system closed.
 
 ## Per-jar comparison
 

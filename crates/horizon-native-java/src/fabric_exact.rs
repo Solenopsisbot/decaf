@@ -675,6 +675,20 @@ impl StdHost {
         self.fabric_exact = Some(mods);
     }
 
+    /// realpack-r9: paths of the presented install that hold files the file model does not
+    /// (`docs/hotspot/fabric.md`, "The presented install"): the mod jars in `/horizon/mods` and
+    /// Fabric's `/horizon/game/.fabric` tree, where the real loader keeps its extracted
+    /// Jar-in-Jar copies. Each is marked unknown (`?unknown-path:`, as a counted call that may
+    /// have created it marks a path), so a default-file-system call naming it, or anything
+    /// below it, or listing a directory above it, is counted: never answered "absent" and never
+    /// written as if it were. `path` is canonical and absolute.
+    pub fn mark_presented_paths_unknown<'a>(&mut self, paths: impl IntoIterator<Item = &'a str>) {
+        for path in paths {
+            self.io_paths
+                .insert(format!("?unknown-path:{path}"), path.to_owned());
+        }
+    }
+
     pub(crate) fn fabric_exact_mode(&self) -> bool {
         self.fabric_exact.is_some()
     }

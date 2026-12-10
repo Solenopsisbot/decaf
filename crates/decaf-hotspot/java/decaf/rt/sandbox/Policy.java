@@ -198,8 +198,12 @@ final class Policy {
                 yield pathLexical(name) ? Action.PASS : Action.COUNT;
             }
             // realpack-r7: on a jar root's file system (`JarRoots.ownsFileSystem`) its lexical
-            // members run (Boundary's GUARD); on any other, and every other member (`toString`
-            // names the host jar, `provider` opens archives, `close`), counted as before.
+            // members run (Boundary's GUARD); on any other, and every other member (`provider`
+            // opens archives and keys them by host paths, `close`, `getFileStores` the host's
+            // volumes, `newWatchService`), counted as before. Its `toString` prints the presented
+            // install's path (realpack-r8, `JarFiles`) and is reached through `Object#toString`,
+            // which javac names for `fs.toString()`; an explicit `FileSystem#toString` owner, which
+            // javac never emits, stays counted.
             case "java/nio/file/FileSystem" -> switch (name) {
                 case "getSeparator", "getRootDirectories", "getPath", "isOpen", "isReadOnly" -> Action.GUARD;
                 case "<init>" -> Action.REFUSE;

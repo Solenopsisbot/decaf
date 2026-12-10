@@ -34,10 +34,13 @@ import java.util.WeakHashMap;
  * inside the sandbox JVM, over the bytes of the file the launcher names (the real jar, or Decaf's
  * private copy of Fabric's extracted copy of a nested jar), presented at the path the game's own
  * install would use ({@link JarFiles}, realpack-r8). So a mod's root and the paths
- * under it are {@code jdk.nio.zipfs.ZipPath}s of a read-only {@code ZipFileSystem}, and every
- * {@code Files} call over them only (the sandbox's {@code Models} asks {@link #ours}) runs the
- * JDK's own code over those bytes: reads answer the jar's contents, writes throw {@code
- * ReadOnlyFileSystemException}, as in the real game. Nothing here reaches another file: a zip
+ * under it are {@code jdk.nio.zipfs.ZipPath}s of a read-only {@code ZipFileSystem}, and a
+ * {@code Files} call over them only (the sandbox's {@code Models} asks {@link #onlyOurs}) whose
+ * answer depends on the archive's bytes alone (realpack-r9: {@code Models}' allow-list) runs
+ * the JDK's own code over those bytes: reads answer the jar's contents, changes throw {@code
+ * ReadOnlyFileSystemException}, as in the real game. Every other call naming one of them is
+ * counted, times and attributes included (the zip file system's are this host's clock and time
+ * zone). Nothing here reaches another file: a zip
  * path names an entry of its archive, never a host file ({@code toFile} throws). What names the
  * archive itself ({@code Path#toUri}, the file system's {@code toString}) prints the presented
  * path, as the game's would; {@code provider}, {@code close} and the file stores stay counted by
@@ -50,14 +53,47 @@ import java.util.WeakHashMap;
 public final class JarRoots {
     private JarRoots() {}
 
-    /** One list per mod and jar: {@code ModContainerImpl.roots}. */
-    private static final Map<String, List<Path>> ROOTS = new HashMap<>();
+    /** A mod, the host file Decaf reads for it, and where the presented install shows it. */
+    private record Key(String id, String jar, String shown) {}
+
+    /**
+     * One list per mod and jar: {@code ModContainerImpl.roots}. Per launch: {@link #reset} closes
+     * and drops them when the next launch in this JVM starts.
+     */
+    private static final Map<Key, List<Path>> ROOTS = new HashMap<>();
     /** The file systems this class opened: the only ones {@link #ours} answers for. */
     private static final Set<FileSystem> FILE_SYSTEMS = Collections.newSetFromMap(new IdentityHashMap<>());
-    /** Directory streams the JDK opened over {@link #FILE_SYSTEMS} for a mod (weak, identity). */
+    /**
+     * Directory streams the JDK opened over {@link #FILE_SYSTEMS} for a mod. Weak, so a stream the
+     * mod dropped goes. Every key is a JDK zip directory stream, whose {@code equals} and {@code
+     * hashCode} are {@code Object}'s, and {@link #ownsStream} looks a value up only once its class
+     * is exactly that one: the map is an identity map, and no mod code runs to ask.
+     */
     private static final Map<DirectoryStream<?>, Boolean> STREAMS = Collections.synchronizedMap(new WeakHashMap<>());
     /** {@code jdk.nio.zipfs.ZipPath}, once a file system is open. */
     private static volatile Class<?> zipPath;
+    /** {@code jdk.nio.zipfs.ZipDirectoryStream}, once one is open. */
+    private static volatile Class<?> zipStream;
+
+    /**
+     * realpack-r9: a new launch in this JVM starts (`Entrypoints.resetLaunchState`). The last
+     * launch's roots belong to it: each file system is closed (its host file handle with it) and
+     * forgotten, so this launch opens its jars afresh and never reads the last one's bytes. Not
+     * earlier: a launch's mods keep their paths past their entrypoints (a tick handler may read a
+     * resource), and Fabric never closes them.
+     */
+    public static synchronized void reset() {
+        for (FileSystem fs : FILE_SYSTEMS) {
+            try {
+                fs.close();
+            } catch (IOException | RuntimeException ignored) {
+                // A read-only zip file system has nothing to write back; closing only frees it.
+            }
+        }
+        FILE_SYSTEMS.clear();
+        ROOTS.clear();
+        STREAMS.clear();
+    }
 
     /**
      * The answer to {@code member} of mod {@code id} over the host file {@code jar}, which the
@@ -95,7 +131,7 @@ public final class JarRoots {
     }
 
     private static synchronized List<Path> roots(String id, String jar, String shown) {
-        String key = id + '\n' + jar + '\n' + shown;
+        Key key = new Key(id, jar, shown);
         List<Path> roots = ROOTS.get(key);
         // `ModContainerImpl.getRootPaths` opens the roots again once a file system was closed
         // (`checkFsOpen`); the sandbox counts `close`, so this only keeps the same rule.
@@ -154,7 +190,8 @@ public final class JarRoots {
 
     /** Whether {@code value} is a directory stream {@link #call} opened over one of them. */
     public static boolean ownsStream(Object value) {
-        return value instanceof DirectoryStream<?> stream && STREAMS.containsKey(stream);
+        Class<?> type = zipStream;
+        return type != null && value != null && value.getClass() == type && STREAMS.containsKey(value);
     }
 
     /**
@@ -174,6 +211,14 @@ public final class JarRoots {
         return any;
     }
 
+    /** Whether any operand in {@code args} is a path {@link #ours}. */
+    public static boolean anyOurs(Object[] args) {
+        for (Object arg : args) {
+            if (ours(arg)) return true;
+        }
+        return false;
+    }
+
     /**
      * The JDK's own {@code owner#name desc} over {@code args} ({@code Files}' static members,
      * {@code Path}'s instance members with the receiver first). Whatever the JDK throws reaches
@@ -187,7 +232,10 @@ public final class JarRoots {
                 ? lookup.findStatic(Files.class, name, type)
                 : lookup.findVirtual(Path.class, name, type);
         Object result = handle.asFixedArity().invokeWithArguments(args);
-        if (result instanceof DirectoryStream<?> stream) STREAMS.put(stream, Boolean.TRUE);
+        if (result instanceof DirectoryStream<?> stream) {
+            zipStream = stream.getClass();
+            STREAMS.put(stream, Boolean.TRUE);
+        }
         return result;
     }
 }
