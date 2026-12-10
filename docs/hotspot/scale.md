@@ -1872,10 +1872,10 @@ greedy files equal the `7e30d95e0` run's. The settled report differs from it onl
 
     A stored heap continues from the floor too.
   - `with_host_io` also pauses collections while those runs store, because their roots miss the session's objects.
-  - What they store joins the session, except the counted-reachability sentinel (below).
+  - What they store and numbered themselves joins the session, by allow-list; their sentinels do not (below).
   - Tested by `a_run_inside_an_open_session_numbers_past_its_objects` (`fixture_hotspot_routes.rs`), which fails if the
-    floor, the pause or the merge is reverted, and by `a_nested_runs_saturation_sentinel_stays_out_of_the_session`.
-    The bridge counter's change has no test of its own.
+    floor, the pause or the merge is reverted, and by four `hotspot_api.rs` unit tests on the merge (below). The bridge
+    counter's change is tested by `an_upcall_numbers_past_the_sessions_objects_and_the_session_past_it`.
 - **`Charset#encode(CharBuffer)` passes on a JDK charset** ([parity.md](parity.md), "Charset transcoding").
   zfastnoise's Mixin plugin saves its zconfig defaults while it is built. In this pack that save is nightconfig 3.6's
   `WriteAsyncFileConfig.save(boolean)`, which Iceberg ships unshaded and GlitchCore, BiomesOPlenty, SereneSeasons,
@@ -1901,7 +1901,10 @@ The only other per-mod difference is one number in oh-the-trees-youll-grow's sto
 expected now that numbers are not reused. It appears in both packs.
 
 **packet-fixer comes back**, and so do kiwi and snow-real-magic (which needs kiwi). kiwi's old stop, a counted
-`File#listFiles(FileFilter)`, no longer happens. Which r14 change removed it was not traced.
+`File#listFiles(FileFilter)`, no longer happens. It is r14's code, not the prefix: on r14's greedy prefix before kiwi with
+packet-fixer left out, `7e30d95e0` still stops kiwi there and r14 does not. It is not the file epoch either: the first
+epoch setter (`DECAF_EPOCH_TRACE`) is the same call on both trees, `MixinService#getService`, well before ferritecore.
+Which of r14's changes removed it (most likely the floor, since a reused number taints a fresh object) was not isolated.
 
 **Two greedy stop texts change, both because of the prefix.** Greedy tries do-a-barrel-roll and zfastnoise after
 packet-fixer and kiwi are kept. On r14's prefix without those three mods, each stops where the base does:
@@ -1913,9 +1916,38 @@ With them, both stop first on a counted `Files#newInputStream` read.
 **A regression found and fixed before these numbers.** The first r14 round took a nested run's whole deposit,
 including `reachable_taint`'s `ALL_UNCERTAIN` sentinel. One of distanthorizons' counted file calls truncated its walk,
 and the sentinel then made every collection the session built afterwards uncertain. lithium's `FabricMixinOverrides`
-had its mod list's iterator counted, and DH's greedy stop text changed. The walk had already marked the shared host's
-collections, so the sentinel is now left out. With that, DH on its greedy prefix counts the same 123 calls, in the same
-order, as `7e30d95e0`, and stops where it does.
+had its mod list's iterator counted, and DH's greedy stop text changed. The sentinel is now left out. With that, DH on its greedy prefix
+counts the same 123 calls, in the same order, as `7e30d95e0`, and stops where it does.
+
+**The r14 review's fixes to that merge** (it found the deny-list incomplete):
+- **Allow-list (B1).** A nested run's other sentinel, `STATICS_SCANNED`, caches *its* static-graph walk. Taken into the
+  session, it made the session's next counted call skip the session's own statics, so a list held only by a session
+  static read as certain after an opaque call: an uncounted wrong answer. The session now takes in only rows of objects
+  and arrays the nested runs numbered (at or past the floor when `with_host_io` began) and per-collection uncertain
+  marks; every `<...>` sentinel stays out. Tests: `a_nested_runs_static_walk_does_not_stand_for_the_sessions`,
+  `only_what_the_nested_runs_numbered_joins_the_session`.
+- **What the sentinel covered (M1).** A truncated walk marks only the shared host's mutable collections. `ALL_UNCERTAIN`
+  also covered arrays, mutable map entries and multimaps, which have no host mark, so an array a saturated nested run
+  made and the session took in read as certain. When the nested deposit carries the sentinel, each such value it
+  deposits or names now gets a per-key uncertain mark, never the session-wide sentinel. Test, both directions (the
+  nested run's array and list stay uncertain, a list the session builds afterwards stays certain):
+  `a_saturated_nested_run_leaves_its_own_values_uncertain_and_the_sessions_certain`.
+- **Pack answers after these fixes:** unchanged. Both packs were re-run on the fixed tree. The verdicts and greedy files
+  equal the raw results above byte for byte. The one launch of the greedy set (197 / 112 / 987 / 41) and the settled
+  report's counts are the same. The parity board was not re-run.
+
+**`with_host_io`'s cost (review L2, measured, not changed).** Release build, 2,000 `Path#toFile` calls through one open
+session, timed in chunks of 500. Per call, chunk 1 → chunk 4:
+
+| session's virtual files / open paths | `7e30d95e0` | r14 with the review fixes |
+|---|---|---|
+| 0 / 0 | 73 µs → 543 µs | 76 µs → 579 µs |
+| 1,000 / 250 | 655 µs → 1.24 ms | 681 µs → 1.25 ms |
+
+r14 does not change it. It does grow, on both trees, with the session's file state (`with_host_io` clones `io_paths`,
+`io_files` and their bytes both ways on every call) and with the number of calls already made. 10,000 files is past the
+4,096-entry cap on persistent virtual files, so the bench stops there. Follow-up: copy only what changed, and find what
+accumulates per call.
 
 **Not done.**
 - distanthorizons (parked, the r13 `ThreadPoolExecutor#execute` stop).

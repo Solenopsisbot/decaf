@@ -294,6 +294,19 @@ impl<H: Host> Runtime<'_, H> {
             || self.host.has_uncertain_collections()
     }
 
+    /// Whether a truncated counted-reachability walk's `ALL_UNCERTAIN` sentinel makes
+    /// `collection` uncertain: a host collection, a mutable map entry, an array or a multimap
+    /// whose contents can change.
+    pub(crate) fn saturation_covers(&self, collection: &Value) -> bool {
+        (self.host_collection_kind(collection).is_some()
+            || self.host.holds_collection(collection)
+            || self.mutable_entry_reachable(collection)
+            || crate::runtime::host_array::array_key(collection).is_some()
+            || matches!(collection, Value::Host(handle) if handle.kind() == HostKind::GuavaMultimap))
+            && !expect_ref(collection)
+                .is_some_and(|marker| self.host.collection_contents_fixed(marker))
+    }
+
     /// Whether a counted call may have changed `collection` (#464), either
     /// directly, via a host fallback taint, or via a runtime-wide identity
     /// epoch bump.
@@ -308,13 +321,7 @@ impl<H: Host> Runtime<'_, H> {
             && self
                 .fields
                 .contains_key(crate::runtime::reachable_taint::ALL_UNCERTAIN)
-            && (self.host_collection_kind(collection).is_some()
-                || self.host.holds_collection(collection)
-                || self.mutable_entry_reachable(collection)
-                || crate::runtime::host_array::array_key(collection).is_some()
-                || matches!(collection, Value::Host(handle) if handle.kind() == HostKind::GuavaMultimap))
-            && !expect_ref(collection)
-                .is_some_and(|marker| self.host.collection_contents_fixed(marker))
+            && self.saturation_covers(collection)
         {
             return true;
         }
