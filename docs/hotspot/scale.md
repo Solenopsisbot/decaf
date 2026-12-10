@@ -1657,6 +1657,58 @@ the F1 refusal never fires, and no stop text changes. Moving `getConfigDir()` ch
 - `fabric_runes` (`RUNES_JAR` set) fails on `42dbaf918` and on this branch alike: "Mod 'Runes' requires any version of
   fabric-api, which is missing". CI never sets `RUNES_JAR`, and the r8 and r9 gates did not either.
 
+#### On `3ff5d116f` (realpack-r11)
+
+*Branch `hotspot-realpack-r11`, cut from `6254b20c7` and rebased onto `3ff5d116f` (gamemodels r13 and r14 merged). Same
+agentbox host class, same pinned jars and shims, 2026-12-10, untimed. The "before" is a fresh same-day run on `3ff5d116f`.
+Raw results: `verdicts-r11.json`, `greedy-r11.json`, `vanilla/verdicts-settled-r11.json`, `vanilla/greedy-settled-r11.json`,
+`vanilla/report-settled-r11.json`. The first four are byte-identical to the `3ff5d116f` run's. The settled report differs
+from it only in wall time, RSS and memory fields.*
+
+**What changed** ([fabric.md](fabric.md), "Those files on the default file system"; [sandbox.md](sandbox.md), rule 2):
+- NeoForge's `FMLPaths.CONFIGDIR` answers `/horizon/game/config`, Fabric's folder. FML 12.0.8 and 12.0.12 build it as
+  `gameDir.resolve("config").toAbsolutePath().normalize()` (read from the bytecode; `neoforge_loader.rs` pins the rule).
+- `/horizon/config` and `/horizon/defaultconfigs` are no longer modelled folders. Nothing hands either out, so a mod naming
+  one gets what `/horizon/x` gets: counted.
+- `fabric_runes` launches Runes with its real dependency, the pinned Fabric API jar (below).
+
+| | `3ff5d116f` | realpack-r11 |
+|---|---:|---:|
+| settled 198: clean / hollow / partial / refused / no-entrypoint | 24 / 26 / 98 / 28 / 22 | the same |
+| settled 198: entrypoints / failed / counted | 225 / 111 / 1025 | 225 / 111 / 1025 |
+| settled 198: greedy subset | 183 | 183 (same set) |
+| 200-pack: clean / hollow / partial / refused / no-entrypoint | 24 / 26 / 100 / 28 / 22 | the same |
+| 200-pack: entrypoints / failed / counted | 228 / 113 / 1028 | 228 / 113 / 1028 |
+| 200-pack: greedy subset | 185 | 185 (same set) |
+| one launch of the 185 kept: entrypoints / failed / counted / bridge refusals | 194 / 111 / 978 / 40 | the same, key for key |
+| parity board classes (3 runs) | MATCH 11, UNVERIFIED 9, WORSE 5, NOT_REACHED 7, DIVERGENT 37, CENSUS_BUG 1 | the same, every stop |
+
+**Nothing moves.** The real pack is Fabric only, and the board's NeoForge jars change no class or stop.
+
+**`fabric_runes`, bisected.** The test is `#[ignore]`d and needs `RUNES_JAR`; it was red long before anyone looked.
+- It last passed on `940334306`. `d575d19aa` (the session bridge, 2026-12-04) refuses bundle-api's use of a counted
+  `ContainerComponentManipulators#ALL_MANIPULATORS`; Runes' own 15 registrations survived that.
+- Nobody saw it. Before `85a18a560` (2026-12-08) `build.sh` exported no `DECAF_FABRIC_CP`, so the test printed "skipped"
+  and passed in every gate. After it, no gate set `RUNES_JAR` until realpack-r10.
+- `716c02855` (the real resolver) then refused the launch: Runes depends on `fabric-api`, and Fabric Loader 0.20.1
+  refuses it alone. That refusal is the real loader's answer, so the test was what was wrong.
+- The test now launches Runes with the pinned Fabric API jar (`DECAF_FABRIC_API_JAR`, sha512-checked against
+  `realpack.manifest.json`; with `RUNES_JAR` set it is required, not skipped). It pins the resolver's entrypoint order
+  (bundle-api, Fabric API's 19 `main` entrypoints, Runes), bundle-api's two registrations, and the two counted-call
+  refusals that stop bundle-api (`ItemStackTemplate#CODEC`) and Runes (`BuiltInRegistries#SOUND_EVENT`).
+- What it no longer covers: Runes' 15 registrations. With Fabric API in the launch Runes stops on the counted
+  sound-event registry before it registers anything. That is an honest refusal, not a wrong answer, and it is the next
+  thing to model if Runes matters.
+
+**Not done.**
+- FML's `MODSDIR` is `<gameDir>/mods` by the same bytecode rule. Decaf answers `/horizon/mods`, the presented mods folder,
+  for both loaders.
+- A real NeoForge game folder likely holds `defaultconfigs/`; `/horizon/game/defaultconfigs` is answered as missing
+  unless the run makes it, as before this round. No oracle covers it.
+- In `fabric_runes` most Fabric API entrypoints stop on `NoSuchMethodError` for rewritten getters (`$g$...`), which the
+  board's launches of the same jar do not show. The test's harness (`facts/fabric.txt` and `DECAF_FABRIC_CP`) is not the
+  board's; not chased.
+
 ### Reproduce
 
 ```
