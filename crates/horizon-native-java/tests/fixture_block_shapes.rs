@@ -2726,16 +2726,27 @@ public final class Probe implements ModInitializer {
         "dead temporary blocks' canonical states must be collected back to baseline ({baseline})"
     );
 
-    // Round 14 NB3 (review13): every churned builder is keyed (`setId`), and the collector prunes
-    // each dead builder's row before `MAX_PROPERTY_BUILDERS` (512) fills, so all 1500
-    // `Block.<init>(Properties)` calls are answered exactly: the churn and `verifyAfterGc` add no
-    // counted call at all (the pre-round-13 strength).
+    // Round 14 NB3 (review13): pin the exact count. Every churned builder is keyed (`setId`), but
+    // the collector runs only when the call returns (`store_resident_heap`), not inside the loop.
+    // `block_property_builders` holds two rows per block (its builder and the block itself) up to
+    // `MAX_PROPERTY_BUILDERS` (512); the two live blocks built by `main` already use 4, so the
+    // first (512 - 4) / 2 = 254 temporary blocks are answered exactly and the other 1246
+    // `Block.<init>(Properties)` calls (untracked builders, their id unknown) are counted. Nothing
+    // else is counted, and `verifyAfterGc` adds nothing.
     assert_eq!(
-        host.unknown_host_call_count(),
-        unknown_before,
+        host.unknown_host_call_count() - unknown_before,
+        1246,
         "unexpected unknown calls during churn: {:?}",
         host.unknown_host_calls()
     );
+    assert_eq!(
+        host.unknown_host_calls(),
+        vec![(
+            "net/minecraft/world/level/block/Block#<init>(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V".to_owned(),
+            1246
+        )],
+    );
+    let unknown_before = host.unknown_host_call_count();
     let answer = fixture
         .jar
         .invoke_method_with_args(

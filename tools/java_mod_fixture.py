@@ -286,13 +286,28 @@ public final class Registries {
 package net.minecraft.resources;
 public final class Identifier {
     public static Identifier fromNamespaceAndPath(String namespace, String path) { return null; }
+    public static Identifier withDefaultNamespace(String path) { return null; }
+}
+""",
+    # MC 26.3 `Item.<init>`/`BlockBehaviour.<init>` throw NPE ".. id not set" unless the builder's
+    # `setId` stored a key, so the fixtures key every builder (gamemodels round 14 BL4).
+    "net/minecraft/resources/ResourceKey.java": """
+package net.minecraft.resources;
+public final class ResourceKey<T> {
+    public static <T> ResourceKey<T> create(
+        ResourceKey<? extends net.minecraft.core.Registry<T>> registry, Identifier id) { return null; }
+    public static <T> ResourceKey<net.minecraft.core.Registry<T>> createRegistryKey(Identifier id) {
+        return null;
+    }
 }
 """,
     "net/minecraft/world/item/Item.java": """
 package net.minecraft.world.item;
 public class Item {
     public Item(Item.Properties properties) {}
-    public static class Properties {}
+    public static class Properties {
+        public Properties setId(net.minecraft.resources.ResourceKey<Item> id) { return this; }
+    }
 }
 """,
     "net/minecraft/world/level/block/state/BlockBehaviour.java": """
@@ -300,6 +315,7 @@ package net.minecraft.world.level.block.state;
 public class BlockBehaviour {
     public static class Properties {
         public static BlockBehaviour.Properties of() { return null; }
+        public Properties setId(net.minecraft.resources.ResourceKey<?> id) { return this; }
     }
 }
 """,
@@ -487,6 +503,7 @@ package m3fixture;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockBehaviour;
@@ -498,10 +515,14 @@ public final class Content {
         // property chain and the bridge turns it into the game's content.
         Registry.register(Registries.ITEM,
             Identifier.fromNamespaceAndPath("m3_fixture", "ruby"),
-            new Item(new Item.Properties()));
+            new Item(new Item.Properties().setId(ResourceKey.create(
+                ResourceKey.createRegistryKey(Identifier.withDefaultNamespace("item")),
+                Identifier.fromNamespaceAndPath("m3_fixture", "ruby")))));
         Registry.register(Registries.BLOCK,
             Identifier.fromNamespaceAndPath("m3_fixture", "ruby_block"),
-            new Block(BlockBehaviour.Properties.of()));
+            new Block(BlockBehaviour.Properties.of().setId(ResourceKey.create(
+                ResourceKey.createRegistryKey(Identifier.withDefaultNamespace("block")),
+                Identifier.fromNamespaceAndPath("m3_fixture", "ruby_block")))));
     }
 }
 """,
@@ -741,6 +762,7 @@ package owncontent;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockBehaviour;
@@ -749,10 +771,14 @@ public final class Content {
     public void onInitialize() {
         Registry.register(Registries.ITEM,
             Identifier.fromNamespaceAndPath("horizon_java", "proof_item"),
-            new Item(new Item.Properties()));
+            new Item(new Item.Properties().setId(ResourceKey.create(
+                ResourceKey.createRegistryKey(Identifier.withDefaultNamespace("item")),
+                Identifier.fromNamespaceAndPath("horizon_java", "proof_item")))));
         Registry.register(Registries.BLOCK,
             Identifier.fromNamespaceAndPath("horizon_java", "proof_block"),
-            new Block(BlockBehaviour.Properties.of()));
+            new Block(BlockBehaviour.Properties.of().setId(ResourceKey.create(
+                ResourceKey.createRegistryKey(Identifier.withDefaultNamespace("block")),
+                Identifier.fromNamespaceAndPath("horizon_java", "proof_block")))));
     }
 }
 """,
