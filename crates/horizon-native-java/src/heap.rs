@@ -2379,34 +2379,78 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     /// Realpack-r14: take in what runs nested inside this one stored on the host while this
-    /// runtime held the resident heap (an open HotSpot session's `with_host_io`). Their keys are
-    /// distinct from this runtime's by the host's allocation floor; if one were not, this
-    /// runtime's entry wins. Costs what the nested runs stored, not this runtime's heap. A
-    /// nested run's counted-reachability sentinel is not taken in (see the loop).
-    pub(crate) fn adopt_nested_deposits(&mut self) {
+    /// runtime held the resident heap (an open HotSpot session's `with_host_io`). `floor` is
+    /// the host's allocation floor when those runs started, `(objects, arrays)`.
+    ///
+    /// An allow-list (r14 review B1), never "everything but":
+    /// - an entry keyed by an object or array **the nested runs numbered** (at or past
+    ///   `floor`): its fields, elements, builder text or enum identity. Rows of anything else
+    ///   are dropped, as every deposit was before r14;
+    /// - a per-collection uncertain mark (`marker|#collectionUncertain`), for any marker: more
+    ///   uncertainty is never a wrong answer;
+    /// - never a `<...>` sentinel. Those describe the nested runtime's own state: a
+    ///   `STATICS_SCANNED` cache taken in would make this runtime's next counted call skip its
+    ///   own static graph (review probe P1), and `ALL_UNCERTAIN` would make every collection
+    ///   this runtime builds later uncertain (distanthorizons' greedy launch).
+    ///
+    /// A nested run whose counted-reachability walk was truncated (`ALL_UNCERTAIN`) marked the
+    /// shared host's mutable collections uncertain, but its sentinel also covered its arrays,
+    /// mutable map entries and multimaps, which have no host mark (review M1). Each one it
+    /// deposits, or that a deposited value names, gets a per-key mark here instead.
+    ///
+    /// Costs what the nested runs stored, not this runtime's heap.
+    pub(crate) fn adopt_nested_deposits(&mut self, floor: (usize, usize)) {
         let Some(heap) = self.host.take_persistent_heap() else {
             return;
         };
+        let saturated = heap
+            .fields
+            .contains_key(crate::reachable_taint::ALL_UNCERTAIN);
+        // Under a saturated nested walk: every value the deposit holds or is, checked once
+        // the deposit is in (an array's element may be an array deposited after it).
+        let mut covered: Vec<Value> = Vec::new();
         for (key, value) in heap.fields {
-            // A nested run's saturation sentinel stays its own. Its truncated walk already
-            // marked every host collection uncertain on the shared host
-            // (`mark_all_host_collections_uncertain`), this session's included. Taken in here,
-            // the sentinel would make every collection the session ever builds after it
-            // uncertain (realpack-r14: lithium's mod list once distanthorizons' counted file
-            // calls ran), which no run before r14 did: their deposits were dropped.
-            if key == crate::reachable_taint::ALL_UNCERTAIN {
+            if key.starts_with('<') {
                 continue;
+            }
+            if key.ends_with(NESTED_UNCERTAIN_SUFFIX) {
+                self.fields.entry(key).or_insert(value);
+                continue;
+            }
+            let owner = nested_row_owner(&key);
+            if !nested_owned(owner, floor) {
+                continue;
+            }
+            if saturated {
+                covered.push(crate::jar_object::stored_value(owner));
+                covered.push(value.clone());
             }
             self.fields.entry(key).or_insert(value);
         }
         for (key, value) in heap.arrays {
+            if !nested_owned(&key, floor) {
+                continue;
+            }
+            if saturated {
+                covered.extend(value.values().iter().cloned());
+                covered.push(crate::host_array::handle(key.clone()));
+            }
             self.arrays.entry(key).or_insert(value);
         }
         for (key, value) in heap.string_builders {
-            self.string_builders.entry(key).or_insert(value);
+            if nested_owned(&key, floor) {
+                self.string_builders.entry(key).or_insert(value);
+            }
         }
         for (key, value) in heap.enum_constants {
-            self.enum_constants.entry(key).or_insert(value);
+            if nested_owned(&key, floor) {
+                self.enum_constants.entry(key).or_insert(value);
+            }
+        }
+        for value in covered {
+            if self.saturation_covers(&value) {
+                self.mark_collection_uncertain(&value);
+            }
         }
         self.next_object = self.next_object.max(heap.next_object);
         self.next_array = self.next_array.max(heap.next_array);
@@ -2460,6 +2504,34 @@ impl<H: Host> Runtime<'_, H> {
         };
         self.host.store_persistent_heap(heap)
     }
+}
+
+/// The suffix of a per-collection uncertain mark in a runtime's `fields`
+/// (`immutable_collections.rs`'s `uncertain_key`).
+const NESTED_UNCERTAIN_SUFFIX: &str = "|#collectionUncertain";
+
+/// The object a `fields` row belongs to: its key up to the first `|` (`Foo#3|Foo.x:I`), or the
+/// marker after a `thread-local|` prefix.
+fn nested_row_owner(key: &str) -> &str {
+    let key = key.strip_prefix("thread-local|").unwrap_or(key);
+    key.split_once('|').map_or(key, |(owner, _)| owner)
+}
+
+/// Whether `marker` (`class#n`, an array's `[I#n`, a colour collection's
+/// `color-collection#n`) was numbered at or past `floor`, `(objects, arrays)`: made by the
+/// nested runs, not this runtime. Anything not numbered so is not theirs.
+fn nested_owned(marker: &str, floor: (usize, usize)) -> bool {
+    let Some((class, number)) = marker.rsplit_once('#') else {
+        return false;
+    };
+    if class.is_empty() || number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(number) = number.parse::<usize>() else {
+        return false;
+    };
+    let arrays = class.starts_with('[') || class == "color-collection";
+    number >= if arrays { floor.1 } else { floor.0 }
 }
 
 #[cfg(test)]
