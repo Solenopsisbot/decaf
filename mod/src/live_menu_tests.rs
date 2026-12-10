@@ -1717,15 +1717,15 @@ pub(crate) const DEMO_SOURCES: &[(&str, &str)] = &[
            public static Block DRAW_BENCH;\n\
            @Override public void onInitialize() {\n\
              Registry.register(BuiltInRegistries.MENU, Identifier.fromNamespaceAndPath(\"demo\", \"bench\"), BenchMenu.TYPE);\n\
-             BENCH = new Bench(BlockBehaviour.Properties.of());\n\
+             BENCH = new Bench(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"fixture\", \"block\"))));\n\
              Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"bench\"), BENCH);\n\
-             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"null_bench\"), new NullBench(BlockBehaviour.Properties.of()));\n\
+             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"null_bench\"), new NullBench(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"fixture\", \"block\")))));\n\
              Registry.register(BuiltInRegistries.MENU, Identifier.fromNamespaceAndPath(\"demo\", \"data\"), DataMenu.TYPE);\n\
-             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"data_bench\"), new DataBench(BlockBehaviour.Properties.of()));\n\
-             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"odd_bench\"), new OddBench(BlockBehaviour.Properties.of()));\n\
-             CHAIN_BENCH = new ChainBench(BlockBehaviour.Properties.of());\n\
+             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"data_bench\"), new DataBench(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"fixture\", \"block\")))));\n\
+             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"odd_bench\"), new OddBench(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"fixture\", \"block\")))));\n\
+             CHAIN_BENCH = new ChainBench(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"fixture\", \"block\"))));\n\
              Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"chain_bench\"), CHAIN_BENCH);\n\
-             DRAW_BENCH = new DrawBench(BlockBehaviour.Properties.of());\n\
+             DRAW_BENCH = new DrawBench(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"fixture\", \"block\"))));\n\
              Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"draw_bench\"), DRAW_BENCH);\n\
            }\n\
          }",
@@ -2111,6 +2111,16 @@ pub(crate) const STUBS: &[(&str, &str)] = &[
            static <V, T extends V> T register(Registry<V> reg, Identifier id, T val) { return val; }\n\
          }",
     ),
+    // Round 14 BL4: MC 26.3 `Block.<init>` throws NPE "Block id not set" unless the builder's
+    // `setId` stored a key, so the fixture's blocks are built from keyed builders.
+    (
+        "net/minecraft/resources/ResourceKey.java",
+        "package net.minecraft.resources; public final class ResourceKey<T> { public static <T> ResourceKey<T> create(ResourceKey<? extends net.minecraft.core.Registry<T>> r, Identifier id) { return null; } }",
+    ),
+    (
+        "net/minecraft/core/registries/Registries.java",
+        "package net.minecraft.core.registries; import net.minecraft.core.Registry; import net.minecraft.resources.ResourceKey; import net.minecraft.world.level.block.Block; public final class Registries { public static final ResourceKey<Registry<Block>> BLOCK = null; }",
+    ),
     (
         "net/minecraft/core/registries/BuiltInRegistries.java",
         "package net.minecraft.core.registries;\n\
@@ -2358,7 +2368,7 @@ pub(crate) const STUBS: &[(&str, &str)] = &[
          import net.minecraft.world.level.Level;\n\
          import net.minecraft.world.phys.BlockHitResult;\n\
          public abstract class BlockBehaviour {\n\
-           public static class Properties { public static Properties of() { return new Properties(); } }\n\
+           public static class Properties { public static Properties of() { return new Properties(); } public Properties setId(net.minecraft.resources.ResourceKey<?> k) { return this; } }\n\
            protected BlockBehaviour(Properties props) {}\n\
            protected InteractionResult useWithoutItem(BlockState state, Level level, BlockPos pos, Player player, BlockHitResult hit) {\n\
              return InteractionResult.PASS;\n\
@@ -2926,7 +2936,7 @@ const LEAVE_SOURCES: &[(&str, &str)] = &[
          public final class LeaveProbe implements ModInitializer {\n\
            @Override public void onInitialize() {\n\
              new Probe().onInitialize();\n\
-             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"flag_bench\"), new FlagBench(BlockBehaviour.Properties.of()));\n\
+             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"flag_bench\"), new FlagBench(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"fixture\", \"block\")))));\n\
              ServerPlayerEvents.LEAVE.register(player -> System.out.println(\"mod: leave saw removed=\" + FlagMenu.REMOVED));\n\
            }\n\
          }",

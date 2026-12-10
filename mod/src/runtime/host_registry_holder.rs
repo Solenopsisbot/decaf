@@ -933,7 +933,7 @@ fn identity_equals(
             }
             handle.same_object(other)
         }
-        // Symmetric with `host_registry::holder_equals`: distinct known keys (or direct/intrusive
+        // Symmetric with `host_registry::holder_equals`: distinct named keys (or direct/intrusive
         // `Holder$Reference`) are `false` on both loaders; same-key or unknown-key comparisons
         // against `DeferredHolder` stay counted (`None`).
         Value::Host(other) if other.kind() == HostKind::Holder => {
@@ -944,7 +944,7 @@ fn identity_equals(
             if let (Some(k1), Some(k2)) = (
                 reference_entry_key(&lhs),
                 crate::runtime::host_registry::holder_key(other),
-            ) && k1 != k2
+            ) && crate::runtime::host_ids::named_keys_differ(&k1, &k2)
             {
                 return Ok(Some(false));
             }
@@ -2305,6 +2305,158 @@ mod tests {
                 host.unknown_host_call_count(),
                 before + 1,
                 "B5: {label} for same key must be counted symmetrically"
+            );
+        }
+    }
+
+    /// Round 14 BL3: `ItemStackTemplate.components()` is the record accessor of the field the
+    /// canonical constructor stored verbatim (MC 26.3 `putfield components`), so it answers the
+    /// very patch object the mod passed, the same object on every call, and `withCount` carries
+    /// it (`new ItemStackTemplate(item, count, this.components)`). Round 13 allocated a fresh
+    /// `recipe-patch/N` per call (`c1 == c2` false, `c1 == passed` false, 0 counts).
+    #[test]
+    fn r14_bl3_item_stack_template_components_keep_identity() {
+        const TEMPLATE: &str = "net/minecraft/world/item/ItemStackTemplate";
+        let components = MethodRef {
+            owner: TEMPLATE.into(),
+            name: "components".into(),
+            descriptor: "()Lnet/minecraft/core/component/DataComponentPatch;".into(),
+        };
+        let with_count = MethodRef {
+            owner: TEMPLATE.into(),
+            name: "withCount".into(),
+            descriptor: "(I)Lnet/minecraft/world/item/ItemStackTemplate;".into(),
+        };
+        let mut host = StdHost::new();
+        let stone_bound = item_holder_for_id(&host, "minecraft:stone");
+        let mut contents = crate::runtime::recipe_models::ComponentPatch::default();
+        contents
+            .entries
+            .insert("minecraft:max_stack_size".into(), Some(Value::Int(16)));
+        let passed = host.recipes.alloc_patch(contents.clone());
+        let tpl = crate::runtime::recipe_models::random_new(&mut host, TEMPLATE).unwrap();
+        host.invoke_instance(
+            &MethodRef {
+                owner: TEMPLATE.into(),
+                name: "<init>".into(),
+                descriptor: "(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V".into(),
+            },
+            &tpl,
+            &[stone_bound, Value::Int(1), passed.clone()],
+        )
+        .unwrap();
+        let c1 = host.invoke_instance(&components, &tpl, &[]).unwrap();
+        let c2 = host.invoke_instance(&components, &tpl, &[]).unwrap();
+        assert_eq!(c1, passed, "components() == the patch the mod passed");
+        assert_eq!(c2, c1, "components() == components()");
+        let tpl3 = host
+            .invoke_instance(&with_count, &tpl, &[Value::Int(3)])
+            .unwrap();
+        assert_ne!(tpl3, tpl);
+        assert_eq!(
+            host.invoke_instance(&components, &tpl3, &[]).unwrap(),
+            passed,
+            "withCount keeps this.components"
+        );
+
+        // A template the host built from decoded contents: one handle, kept for every call,
+        // and the one `withCount` carries.
+        let decoded = host
+            .recipes
+            .alloc_template(crate::runtime::recipe_models::TemplateData::bound(
+                "minecraft:stone".into(),
+                1,
+                contents,
+            ));
+        let d1 = host.invoke_instance(&components, &decoded, &[]).unwrap();
+        let d2 = host.invoke_instance(&components, &decoded, &[]).unwrap();
+        assert_eq!(d1, d2);
+        let decoded2 = host
+            .invoke_instance(&with_count, &decoded, &[Value::Int(2)])
+            .unwrap();
+        assert_eq!(
+            host.invoke_instance(&components, &decoded2, &[]).unwrap(),
+            d1
+        );
+        assert!(
+            host.unknown_host_calls().is_empty(),
+            "{:?}",
+            host.unknown_host_calls()
+        );
+    }
+
+    /// Round 14 NB2: a `DeferredHolder`/`Holder$Reference` `equals` answers `false` from keys only
+    /// when both keys are *named* and differ (`ResourceKey.create` interns, so distinct named keys
+    /// are distinct objects). A key whose registry the host couldn't name may be the very key on
+    /// the other side under another representation: counted. Round 13 compared the `Value`s.
+    #[test]
+    fn r14_nb2_holder_equals_answers_false_only_for_named_keys() {
+        let named_stone = host_ids::resource_key_named("minecraft:item", "minecraft:stone");
+        let named_dirt = host_ids::resource_key_named("minecraft:item", "minecraft:dirt");
+        let unnamed_stone = host_ids::resource_key(
+            &Value::Ref(Some("demo/UnresolvedRegistry".into())),
+            &host_ids::identifier_of_text("minecraft:stone"),
+            Some("minecraft:stone".into()),
+        );
+        assert!(host_ids::resource_key_parts(&unnamed_stone).is_none());
+        assert!(host_ids::named_keys_differ(&named_stone, &named_dirt));
+        assert!(!host_ids::named_keys_differ(&named_stone, &named_stone));
+        assert!(!host_ids::named_keys_differ(&named_stone, &unnamed_stone));
+        assert!(!host_ids::named_keys_differ(&unnamed_stone, &named_dirt));
+
+        let mut host =
+            StdHost::new().with_run_loader(crate::runtime::class_precedence::RunLoader::NeoForge);
+        let item_registry = host_ids::registry_key_of("minecraft:item");
+        let (dh_named_dirt, _) = host.new_holder(
+            "demo:items",
+            false,
+            Some((
+                item_registry.clone(),
+                host_ids::identifier_of_text("minecraft:dirt"),
+            )),
+        );
+        let (dh_unnamed_stone, _) = host.new_holder(
+            "demo:unresolved",
+            false,
+            Some((
+                Value::Ref(Some("demo/UnresolvedRegistry".into())),
+                host_ids::identifier_of_text("minecraft:stone"),
+            )),
+        );
+        let ref_stone = host
+            .invoke(
+                &MethodRef {
+                    owner: OWNER.into(),
+                    name: "createStandAlone".into(),
+                    descriptor: "(Lnet/minecraft/core/HolderOwner;Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/core/Holder$Reference;".into(),
+                },
+                &[Value::Ref(None), named_stone],
+            )
+            .unwrap();
+        let eq = MethodRef {
+            owner: "java/lang/Object".into(),
+            name: "equals".into(),
+            descriptor: "(Ljava/lang/Object;)Z".into(),
+        };
+        // Named and distinct: still exactly `false`.
+        assert_eq!(
+            host.invoke_instance(&eq, &dh_named_dirt, std::slice::from_ref(&ref_stone))
+                .unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+        for (label, lhs, rhs) in [
+            ("unnamed dh.equals(named hRef)", &dh_unnamed_stone, &ref_stone),
+            ("named hRef.equals(unnamed dh)", &ref_stone, &dh_unnamed_stone),
+            ("unnamed dh.equals(named dh)", &dh_unnamed_stone, &dh_named_dirt),
+            ("named dh.equals(unnamed dh)", &dh_named_dirt, &dh_unnamed_stone),
+        ] {
+            let before = host.unknown_host_call_count();
+            let _ = host.invoke_instance(&eq, lhs, std::slice::from_ref(rhs));
+            assert_eq!(
+                host.unknown_host_call_count(),
+                before + 1,
+                "NB2: {label} must be counted"
             );
         }
     }

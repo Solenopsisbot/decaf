@@ -4,7 +4,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
 import net.minecraft.ChatFormatting;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.TooltipFlag;
@@ -57,7 +60,13 @@ public final class Probe {
   }
 
   public static Item item() {
-    item = new HintItem(new Item.Properties());
+    // MC 26.3 `Item.<init>` needs the builder's id ("Item id not set").
+    item =
+        new HintItem(
+            new Item.Properties()
+                .setId(
+                    ResourceKey.create(
+                        Registries.ITEM, Identifier.fromNamespaceAndPath("demo", "hint"))));
     return item;
   }
 

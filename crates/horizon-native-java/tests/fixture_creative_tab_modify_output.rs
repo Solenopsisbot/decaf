@@ -693,12 +693,12 @@ public final class EdgeProbe {
         // listener 2 allocates enough temporary objects to force a resident heap collection.
         ResourceKey<CreativeModeTab> gcKey = tabKey("demo:gc_tab");
         CreativeModeTabEvents.modifyOutputEvent(gcKey).register(o -> {
-            TaggedItem ephem = new TaggedItem(new Item.Properties(), "survived-gc");
+            TaggedItem ephem = new TaggedItem(new Item.Properties().setId(ResourceKey.create(Registries.ITEM, Identifier.parse("demo:tagged"))), "survived-gc");
             o.accept(ephem);
         });
         CreativeModeTabEvents.modifyOutputEvent(gcKey).register(o -> {
             for (int i = 0; i < 600; i++) {
-                new TaggedItem(new Item.Properties(), "garbage-" + i);
+                new TaggedItem(new Item.Properties().setId(ResourceKey.create(Registries.ITEM, Identifier.parse("demo:tagged"))), "garbage-" + i);
             }
         });
     }
@@ -1149,15 +1149,15 @@ public final class PlacementProbe {
     }
 
     public static void setup() {
-        Item a = Registry.register(BuiltInRegistries.ITEM, Identifier.parse("demo:a"), new Item(new Item.Properties()));
-        Item b = Registry.register(BuiltInRegistries.ITEM, Identifier.parse("demo:b"), new Item(new Item.Properties()));
-        Item c = Registry.register(BuiltInRegistries.ITEM, Identifier.parse("demo:c"), new Item(new Item.Properties()));
-        Item d = Registry.register(BuiltInRegistries.ITEM, Identifier.parse("demo:d"), new Item(new Item.Properties()));
-        Item e = Registry.register(BuiltInRegistries.ITEM, Identifier.parse("demo:e"), new Item(new Item.Properties()));
+        Item a = Registry.register(BuiltInRegistries.ITEM, Identifier.parse("demo:a"), new Item(new Item.Properties().setId(ResourceKey.create(Registries.ITEM, Identifier.parse("demo:a")))));
+        Item b = Registry.register(BuiltInRegistries.ITEM, Identifier.parse("demo:b"), new Item(new Item.Properties().setId(ResourceKey.create(Registries.ITEM, Identifier.parse("demo:b")))));
+        Item c = Registry.register(BuiltInRegistries.ITEM, Identifier.parse("demo:c"), new Item(new Item.Properties().setId(ResourceKey.create(Registries.ITEM, Identifier.parse("demo:c")))));
+        Item d = Registry.register(BuiltInRegistries.ITEM, Identifier.parse("demo:d"), new Item(new Item.Properties().setId(ResourceKey.create(Registries.ITEM, Identifier.parse("demo:d")))));
+        Item e = Registry.register(BuiltInRegistries.ITEM, Identifier.parse("demo:e"), new Item(new Item.Properties().setId(ResourceKey.create(Registries.ITEM, Identifier.parse("demo:e")))));
         Item disabled = Registry.register(
             BuiltInRegistries.ITEM,
             Identifier.parse("demo:disabled"),
-            new Item(new Item.Properties().requiredFeatures(FeatureFlags.TRADE_REBALANCE))
+            new Item(new Item.Properties().setId(ResourceKey.create(Registries.ITEM, Identifier.parse("demo:disabled"))).requiredFeatures(FeatureFlags.TRADE_REBALANCE))
         );
 
         ResourceKey<CreativeModeTab> mainTab = ResourceKey.create(Registries.CREATIVE_MODE_TAB, Identifier.parse("demo:placement"));
@@ -1414,7 +1414,7 @@ public final class ComponentAnchorProbe {
         Item marker = Registry.register(
             BuiltInRegistries.ITEM,
             Identifier.parse("demo:marker"),
-            new Item(new Item.Properties())
+            new Item(new Item.Properties().setId(ResourceKey.create(Registries.ITEM, Identifier.parse("demo:marker"))))
         );
 
         ResourceKey<CreativeModeTab> tab = ResourceKey.create(
@@ -1615,7 +1615,7 @@ public final class TooltipDisplaySetProbe {
         Item marker = Registry.register(
             BuiltInRegistries.ITEM,
             Identifier.parse("demo:td_marker"),
-            new Item(new Item.Properties())
+            new Item(new Item.Properties().setId(ResourceKey.create(Registries.ITEM, Identifier.parse("demo:td_marker"))))
         );
         ResourceKey<CreativeModeTab> tab = ResourceKey.create(
             Registries.CREATIVE_MODE_TAB,

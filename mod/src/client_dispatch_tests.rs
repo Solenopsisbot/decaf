@@ -605,6 +605,12 @@ const CLIENT_DISPATCH_STUBS: &[(&str, &str)] = &[
         "net/minecraft/core/Registry.java",
         "package net.minecraft.core; import net.minecraft.resources.Identifier; public interface Registry<T> { static <V, T extends V> T register(Registry<V> registry, Identifier id, T value) { throw new AssertionError(); } }",
     ),
+    // Round 14 BL4: MC 26.3 `Item.<init>` throws NPE "Item id not set" unless the builder's
+    // `setId` stored a key, so the fixture's items are built from keyed builders.
+    (
+        "net/minecraft/core/registries/Registries.java",
+        "package net.minecraft.core.registries; import net.minecraft.core.Registry; import net.minecraft.resources.ResourceKey; import net.minecraft.world.item.Item; public final class Registries { public static final ResourceKey<Registry<Item>> ITEM = null; }",
+    ),
     (
         "net/minecraft/core/DefaultedRegistry.java",
         "package net.minecraft.core; public interface DefaultedRegistry<T> extends Registry<T> {}",
@@ -700,6 +706,7 @@ public class Item implements ItemLike {
         public Properties() {}
         public Properties durability(int maxDamage) { throw new AssertionError(); }
         public Properties requiredFeatures(FeatureFlag... flags) { throw new AssertionError(); }
+        public Properties setId(net.minecraft.resources.ResourceKey<Item> key) { throw new AssertionError(); }
     }
     public interface TooltipContext {}
     public Item(Properties properties) {}
@@ -841,19 +848,19 @@ public final class FixtureMod implements ModInitializer {
 
     @Override
     public void onInitialize() {
-        Item beforeAnchor = register("before_anchor", new Item(new Item.Properties()));
-        Item afterAnchor = register("after_anchor", new Item(new Item.Properties()));
-        Item followsBefore = register("follows_before", new Item(new Item.Properties()));
+        Item beforeAnchor = register("before_anchor", new Item(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item")))));
+        Item afterAnchor = register("after_anchor", new Item(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item")))));
+        Item followsBefore = register("follows_before", new Item(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item")))));
         Item tradeItem = register(
             "trade_flag_item",
-            new Item(new Item.Properties().requiredFeatures(FeatureFlags.TRADE_REBALANCE))
+            new Item(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item"))).requiredFeatures(FeatureFlags.TRADE_REBALANCE))
         );
-        Item missingAnchor = register("missing_anchor_item", new Item(new Item.Properties()));
-        Item prepended = register("prepended_item", new Item(new Item.Properties()));
-        Item combatParent = register("combat_parent_only", new Item(new Item.Properties()));
-        Item combatSearch = register("combat_search_only", new Item(new Item.Properties()));
-        Item combatAll = register("combat_all_tabs", new Item(new Item.Properties()));
-        register("tooltip_item", new StyledTooltipItem(new Item.Properties()));
+        Item missingAnchor = register("missing_anchor_item", new Item(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item")))));
+        Item prepended = register("prepended_item", new Item(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item")))));
+        Item combatParent = register("combat_parent_only", new Item(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item")))));
+        Item combatSearch = register("combat_search_only", new Item(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item")))));
+        Item combatAll = register("combat_all_tabs", new Item(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item")))));
+        register("tooltip_item", new StyledTooltipItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item")))));
 
         CreativeModeTabEvents.modifyOutputEvent(CreativeModeTabs.FUNCTIONAL_BLOCKS).register(entries -> {
             entries.insertBefore(
@@ -1432,17 +1439,17 @@ public final class EdgeBridgeMod implements ModInitializer {
         Item unmapped = Registry.register(
             BuiltInRegistries.ITEM,
             Identifier.fromNamespaceAndPath("demo", "not_in_sunrise"),
-            new Item(new Item.Properties())
+            new Item(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item"))))
         );
         Item afterCustom = Registry.register(
             BuiltInRegistries.ITEM,
             Identifier.fromNamespaceAndPath("demo", "after_custom"),
-            new Item(new Item.Properties())
+            new Item(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item"))))
         );
         Item allTabExtra = Registry.register(
             BuiltInRegistries.ITEM,
             Identifier.fromNamespaceAndPath("demo", "all_tab_extra"),
-            new Item(new Item.Properties())
+            new Item(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item"))))
         );
 
         CreativeModeTabEvents.modifyOutputEvent(CreativeModeTabs.FUNCTIONAL_BLOCKS).register(entries -> {
@@ -1952,12 +1959,12 @@ public final class TooltipRealStateMod implements ModInitializer {
         Registry.register(
             BuiltInRegistries.ITEM,
             Identifier.fromNamespaceAndPath("demo", "probe_item"),
-            new StateProbeItem(new Item.Properties().durability(100))
+            new StateProbeItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item"))).durability(100))
         );
         Registry.register(
             BuiltInRegistries.ITEM,
             Identifier.fromNamespaceAndPath("demo", "opaque_probe_item"),
-            new OpaqueProbeItem(new Item.Properties())
+            new OpaqueProbeItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item"))))
         );
     }
 }
@@ -2834,7 +2841,7 @@ public final class SoundTooltipMod implements ModInitializer {
         Registry.register(
             BuiltInRegistries.ITEM,
             Identifier.fromNamespaceAndPath("demo", "chime_item"),
-            new ChimeItem(new Item.Properties())
+            new ChimeItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item"))))
         );
     }
 }

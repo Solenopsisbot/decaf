@@ -213,6 +213,18 @@ pub(crate) fn resource_key_parts(value: &Value) -> Option<(String, String)> {
     }
 }
 
+/// Whether `a` and `b` are provably distinct `ResourceKey` objects: both are *named* keys
+/// (`registry`/`location` known) and their names differ. `ResourceKey.create` interns every key
+/// through `VALUES.computeIfAbsent`, so two named keys with different names are two objects and
+/// `==` between them is `false`. An unnamed key (its registry unresolved) may be the same key
+/// as the other side under a different host representation, so it proves nothing (review13 NB2).
+pub(crate) fn named_keys_differ(a: &Value, b: &Value) -> bool {
+    match (resource_key_parts(a), resource_key_parts(b)) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
+}
+
 /// Whether `value` is a `ResourceKey` handle, named or not.
 pub(crate) fn is_resource_key(value: &Value) -> bool {
     matches!(value, Value::Host(handle) if handle.kind() == HostKind::ResourceKey)

@@ -729,6 +729,7 @@ impl StdHost {
             .chain(self.block_property_builders.keys())
             .chain(self.block_state_properties.keys())
             .chain(self.block_copied_properties.iter())
+            .chain(self.property_builders_with_id.iter())
             .chain(self.state_definition_builders.keys())
             .chain(self.block_default_states.keys())
             .chain(self.unknown_block_state_definitions.iter())
@@ -769,6 +770,7 @@ impl StdHost {
         self.block_property_builders.retain(|key, _| keep(key));
         self.block_state_properties.retain(|key, _| keep(key));
         self.block_copied_properties.retain(|key| keep(key));
+        self.property_builders_with_id.retain(|key| keep(key));
         self.state_definition_builders.retain(|key, _| keep(key));
         self.block_default_states.retain(|key, _| keep(key));
         self.unknown_block_state_definitions.retain(|key| keep(key));
@@ -3289,6 +3291,7 @@ mod tests {
             "item_property_builders",
             "block_property_builders",
             "block_copied_properties",
+            "property_builders_with_id",
             "block_state_properties",
             "state_definition_builders",
             "block_states",

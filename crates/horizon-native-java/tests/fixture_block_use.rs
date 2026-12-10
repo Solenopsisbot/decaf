@@ -47,6 +47,16 @@ const MC_STUBS: &[(&str, &str)] = &[
            public static final Registry<MenuType<?>> MENU = null;\n\
          }",
     ),
+    // Round 14 BL4: MC 26.3 `BlockBehaviour.<init>` throws NPE "Block id not set" unless the
+    // builder's `setId` stored a key, so every block here is built from a keyed builder.
+    (
+        "net/minecraft/resources/ResourceKey.java",
+        "package net.minecraft.resources; public final class ResourceKey<T> { public static <T> ResourceKey<T> create(ResourceKey<? extends net.minecraft.core.Registry<T>> r, Identifier id) { return null; } }",
+    ),
+    (
+        "net/minecraft/core/registries/Registries.java",
+        "package net.minecraft.core.registries; import net.minecraft.core.Registry; import net.minecraft.resources.ResourceKey; import net.minecraft.world.level.block.Block; public final class Registries { public static final ResourceKey<Registry<Block>> BLOCK = null; }",
+    ),
     (
         "net/minecraft/core/Direction.java",
         "package net.minecraft.core;\n\
@@ -335,7 +345,7 @@ const MC_STUBS: &[(&str, &str)] = &[
          import net.minecraft.world.level.Level;\n\
          import net.minecraft.world.phys.BlockHitResult;\n\
          public abstract class BlockBehaviour {\n\
-           public static class Properties { public static Properties of() { return new Properties(); } }\n\
+           public static class Properties { public static Properties of() { return new Properties(); } public Properties setId(net.minecraft.resources.ResourceKey<?> k) { return this; } }\n\
            protected BlockBehaviour(Properties props) {}\n\
            protected InteractionResult useWithoutItem(BlockState state, Level level, BlockPos pos, Player player, BlockHitResult hit) {\n\
              return InteractionResult.PASS;\n\
@@ -505,7 +515,7 @@ fn block_use_opens_combiner_menu_via_simple_menu_provider() {
          public class Probe implements ModInitializer {\n\
            @Override public void onInitialize() {\n\
              Registry.register(BuiltInRegistries.MENU, Identifier.fromNamespaceAndPath(\"demo\", \"combiner\"), DemoCombinerMenu.TYPE);\n\
-             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"altar\"), new AltarBlock(BlockBehaviour.Properties.of()));\n\
+             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"altar\"), new AltarBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"demo\", \"block\")))));\n\
            }\n\
          }",
     ));
@@ -701,7 +711,7 @@ fn block_use_returns_every_interaction_result_kind() {
          import net.minecraft.world.level.block.state.BlockBehaviour;\n\
          public class Probe implements ModInitializer {\n\
            @Override public void onInitialize() {\n\
-             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"results\"), new ResultBlock(BlockBehaviour.Properties.of()));\n\
+             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"results\"), new ResultBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"demo\", \"block\")))));\n\
            }\n\
          }",
     ));
@@ -842,7 +852,7 @@ fn block_use_client_side_only_and_client_open_menu_noop() {
          import net.minecraft.world.level.block.state.BlockBehaviour;\n\
          public class Probe implements ModInitializer {\n\
            @Override public void onInitialize() {\n\
-             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"client_only\"), new ClientOnlyBlock(BlockBehaviour.Properties.of()));\n\
+             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"client_only\"), new ClientOnlyBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"demo\", \"block\")))));\n\
            }\n\
          }",
     ));
@@ -967,10 +977,10 @@ fn block_use_counts_unmodelled_calls_and_unmodelled_superclasses() {
          import net.minecraft.world.level.block.state.BlockBehaviour;\n\
          public class Probe implements ModInitializer {\n\
            @Override public void onInitialize() {\n\
-             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"unknown_call\"), new UnmodelledCallBlock(BlockBehaviour.Properties.of()));\n\
-             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"crafting_sub\"), new UnoverriddenCraftingBlock(BlockBehaviour.Properties.of()));\n\
-             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"plain\"), new PlainBlock(BlockBehaviour.Properties.of()));\n\
-             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"null_menu\"), new NullMenuBlock(BlockBehaviour.Properties.of()));\n\
+             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"unknown_call\"), new UnmodelledCallBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"demo\", \"block\")))));\n\
+             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"crafting_sub\"), new UnoverriddenCraftingBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"demo\", \"block\")))));\n\
+             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"plain\"), new PlainBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"demo\", \"block\")))));\n\
+             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"null_menu\"), new NullMenuBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"demo\", \"block\")))));\n\
            }\n\
          }",
     ));
@@ -1163,7 +1173,7 @@ const ORDER_SOURCES: &[(&str, &str)] = &[
          public class Probe implements ModInitializer {\n\
            @Override public void onInitialize() {\n\
              Registry.register(BuiltInRegistries.MENU, Identifier.fromNamespaceAndPath(\"demo\", \"order\"), OrderMenu.TYPE);\n\
-             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"order\"), new OrderBlock(BlockBehaviour.Properties.of()));\n\
+             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"order\"), new OrderBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"demo\", \"block\")))));\n\
            }\n\
          }",
     ),
@@ -1518,10 +1528,10 @@ fn inherited_block_methods_follow_the_vanilla_declaring_class() {
          import net.minecraft.world.level.block.state.BlockBehaviour;\n\
          public class Probe implements ModInitializer {\n\
            @Override public void onInitialize() {\n\
-             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"furnace_probe\"), new FurnaceProbe(BlockBehaviour.Properties.of()));\n\
-             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"crafting_probe\"), new CraftingProbe(BlockBehaviour.Properties.of()));\n\
-             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"plain_probe\"), new PlainProbe(BlockBehaviour.Properties.of()));\n\
-             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"plain_furnace\"), new PlainFurnace(BlockBehaviour.Properties.of()));\n\
+             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"furnace_probe\"), new FurnaceProbe(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"demo\", \"block\")))));\n\
+             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"crafting_probe\"), new CraftingProbe(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"demo\", \"block\")))));\n\
+             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"plain_probe\"), new PlainProbe(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"demo\", \"block\")))));\n\
+             Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"plain_furnace\"), new PlainFurnace(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"demo\", \"block\")))));\n\
            }\n\
          }",
     ));
@@ -1749,7 +1759,7 @@ const NESTED_SOURCES: &[(&str, &str)] = &[
              Registry.register(BuiltInRegistries.MENU, Identifier.fromNamespaceAndPath(\"demo\", \"throwing\"), ThrowingMenu.TYPE);\n\
              String[] ids = { \"plain_block\", \"reentrant_block\", \"throwing_block\", \"catching_block\" };\n\
              for (int kind = 0; kind < ids.length; kind++) {\n\
-               Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", ids[kind]), new MenuBlock(BlockBehaviour.Properties.of(), kind));\n\
+               Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", ids[kind]), new MenuBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath(\"demo\", \"block\"))), kind));\n\
              }\n\
            }\n\
          }",

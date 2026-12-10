@@ -204,6 +204,17 @@ fn walk(value: &Value, depth: usize, stats: &mut GraphStats) {
     }
 }
 
+/// A bare `RecordCodecBuilder.create` node (`kind == "record"`), for tests that need a codec
+/// handle exactly as the runtime's DFU model makes one.
+#[cfg(test)]
+pub(crate) fn node_for_test(host: &mut dyn Host, kind: &str) -> Value {
+    let tag = match kind {
+        "record" => RECORD,
+        other => panic!("no test node kind {other}"),
+    };
+    node(host, tag, Vec::new()).expect("a bare DFU node fits every budget")
+}
+
 fn node(host: &mut dyn Host, tag: &str, values: Vec<Value>) -> Result<Value, String> {
     let mut stats = GraphStats::default();
     for value in &values {

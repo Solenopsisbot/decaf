@@ -14,7 +14,7 @@
 //!   and honouring supplied `TooltipFlag` (`isAdvanced`, `isCreative`).
 
 use horizon_native_java::{
-    ExecutionBudget, HostKind, HostRef, NativeJar, StdHost, Value,
+    ExecutionBudget, Host, HostKind, HostRef, MethodRef, NativeJar, StdHost, Value,
     client_surface::{
         ClientLevel, ClientPlayer, ClientSnapshot, tooltip_context, tooltip_context_empty,
         tooltip_display, tooltip_flag, tooltip_stack,
@@ -72,9 +72,27 @@ const TOOLTIP_STUBS: &[(&str, &str)] = &[
         "net/minecraft/world/level/block/Block.java",
         "package net.minecraft.world.level.block; public class Block {}",
     ),
+    // Round 14 BL4: MC 26.3 `Item.<init>` throws NPE "Item id not set" unless the builder's
+    // `setId` stored a key, so every item here is built from a keyed builder.
+    (
+        "net/minecraft/resources/Identifier.java",
+        "package net.minecraft.resources; public final class Identifier { public static Identifier fromNamespaceAndPath(String ns, String p) { return null; } }",
+    ),
+    (
+        "net/minecraft/core/Registry.java",
+        "package net.minecraft.core; public interface Registry<T> {}",
+    ),
+    (
+        "net/minecraft/resources/ResourceKey.java",
+        "package net.minecraft.resources; public final class ResourceKey<T> { public static <T> ResourceKey<T> create(ResourceKey<? extends net.minecraft.core.Registry<T>> r, Identifier id) { return null; } }",
+    ),
+    (
+        "net/minecraft/core/registries/Registries.java",
+        "package net.minecraft.core.registries; import net.minecraft.core.Registry; import net.minecraft.resources.ResourceKey; import net.minecraft.world.item.Item; public final class Registries { public static final ResourceKey<Registry<Item>> ITEM = null; }",
+    ),
     (
         "net/minecraft/world/item/Item.java",
-        "package net.minecraft.world.item; import java.util.function.Consumer; import net.minecraft.core.HolderLookup; import net.minecraft.network.chat.Component; import net.minecraft.world.item.component.TooltipDisplay; import net.minecraft.world.level.Level; import net.minecraft.world.level.saveddata.maps.MapId; import net.minecraft.world.level.saveddata.maps.MapItemSavedData; public class Item { public static class Properties {} public interface TooltipContext { TooltipContext EMPTY = null; static TooltipContext of(Level level) { return null; } float tickRate(); HolderLookup.Provider registries(); MapItemSavedData mapData(MapId id); boolean isPeaceful(); Object level(); Object player(); } public Item(Properties p) {} public void appendHoverText(ItemStack s, TooltipContext c, TooltipDisplay d, Consumer<Component> o, TooltipFlag f) {} }",
+        "package net.minecraft.world.item; import java.util.function.Consumer; import net.minecraft.core.HolderLookup; import net.minecraft.network.chat.Component; import net.minecraft.world.item.component.TooltipDisplay; import net.minecraft.world.level.Level; import net.minecraft.world.level.saveddata.maps.MapId; import net.minecraft.world.level.saveddata.maps.MapItemSavedData; public class Item { public static class Properties { public Properties setId(net.minecraft.resources.ResourceKey<Item> k) { return this; } } public interface TooltipContext { TooltipContext EMPTY = null; static TooltipContext of(Level level) { return null; } float tickRate(); HolderLookup.Provider registries(); MapItemSavedData mapData(MapId id); boolean isPeaceful(); Object level(); Object player(); } public Item(Properties p) {} public void appendHoverText(ItemStack s, TooltipContext c, TooltipDisplay d, Consumer<Component> o, TooltipFlag f) {} }",
     ),
     (
         "net/minecraft/world/item/BlockItem.java",
@@ -133,25 +151,25 @@ public final class TooltipProbe {
 
   record Pair(int x, String y) {}
 
-  public static Item codecCases() { return new CodecCasesItem(new Item.Properties()); }
-  public static Item blockItem() { return new BlockOverride(null, new Item.Properties()); }
-  public static Item plainItem() { return new PlainItem(new Item.Properties()); }
-  public static Item plainBlockItem() { return new PlainBlockItem(null, new Item.Properties()); }
-  public static Item linkedSubItem() { return new LinkedSubItem(new Item.Properties()); }
-  public static Item unlinkedSubItem() { return new UnlinkedSubItem(new Item.Properties()); }
-  public static Item consumerChecks() { return new ConsumerChecksItem(new Item.Properties()); }
-  public static Item consumerObjectMethod(int which) { return new ConsumerObjectMethodItem(new Item.Properties(), which); }
-  public static Item handleChecks() { return new HandleChecksItem(new Item.Properties()); }
-  public static Item handleObjectMethod(int target, int which) { return new HandleObjectMethodItem(new Item.Properties(), target, which); }
-  public static Item flagReader() { return new FlagReaderItem(new Item.Properties()); }
-  public static Item flagDefaultOracle() { return new FlagDefaultOracleItem(new Item.Properties()); }
-  public static Item emptyContextOracle() { return new EmptyContextOracleItem(new Item.Properties()); }
-  public static Item emptyContextObjectMethod(int which) { return new EmptyContextObjectMethodItem(new Item.Properties(), which); }
-  public static Item tickRateReader() { return new TickRateReaderItem(new Item.Properties()); }
-  public static Item contextMethodCaller(int which) { return new ContextMethodCallerItem(new Item.Properties(), which); }
-  public static Item badArgItem(int which) { return new BadArgItem(new Item.Properties(), which); }
-  public static Item badArgGetString(int which) { return new BadArgGetStringItem(new Item.Properties(), which); }
-  public static Item escapeEdgeItem(int which) { return new EscapeEdgeItem(new Item.Properties(), which); }
+  public static Item codecCases() { return new CodecCasesItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item")))); }
+  public static Item blockItem() { return new BlockOverride(null, new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item")))); }
+  public static Item plainItem() { return new PlainItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item")))); }
+  public static Item plainBlockItem() { return new PlainBlockItem(null, new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item")))); }
+  public static Item linkedSubItem() { return new LinkedSubItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item")))); }
+  public static Item unlinkedSubItem() { return new UnlinkedSubItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item")))); }
+  public static Item consumerChecks() { return new ConsumerChecksItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item")))); }
+  public static Item consumerObjectMethod(int which) { return new ConsumerObjectMethodItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item"))), which); }
+  public static Item handleChecks() { return new HandleChecksItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item")))); }
+  public static Item handleObjectMethod(int target, int which) { return new HandleObjectMethodItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item"))), target, which); }
+  public static Item flagReader() { return new FlagReaderItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item")))); }
+  public static Item flagDefaultOracle() { return new FlagDefaultOracleItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item")))); }
+  public static Item emptyContextOracle() { return new EmptyContextOracleItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item")))); }
+  public static Item emptyContextObjectMethod(int which) { return new EmptyContextObjectMethodItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item"))), which); }
+  public static Item tickRateReader() { return new TickRateReaderItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item")))); }
+  public static Item contextMethodCaller(int which) { return new ContextMethodCallerItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item"))), which); }
+  public static Item badArgItem(int which) { return new BadArgItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item"))), which); }
+  public static Item badArgGetString(int which) { return new BadArgGetStringItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item"))), which); }
+  public static Item escapeEdgeItem(int which) { return new EscapeEdgeItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item"))), which); }
 
   static final class CodecCasesItem extends Item {
     CodecCasesItem(Properties p) { super(p); }
@@ -468,6 +486,57 @@ fn make_item(jar: &NativeJar, host: &mut StdHost, method: &str) -> Value {
     .unwrap()
 }
 
+/// A fresh `new Item$Properties().setId(ResourceKey.create(Registries.ITEM, id))`, built
+/// through the host the way a jar's bytecode builds it.
+fn keyed_item_properties(host: &mut StdHost, id: &str) -> Value {
+    const PROPERTIES: &str = "net/minecraft/world/item/Item$Properties";
+    let method = |owner: &str, name: &str, descriptor: &str| MethodRef {
+        owner: owner.into(),
+        name: name.into(),
+        descriptor: descriptor.into(),
+    };
+    let builder = Value::Ref(Some(format!("{PROPERTIES}#0")));
+    host.invoke_instance(&method(PROPERTIES, "<init>", "()V"), &builder, &[])
+        .unwrap();
+    let registry = host
+        .get_static(&method(
+            "net/minecraft/core/registries/Registries",
+            "ITEM",
+            "Lnet/minecraft/resources/ResourceKey;",
+        ))
+        .unwrap();
+    let id = host
+        .invoke(
+            &method(
+                "net/minecraft/resources/Identifier",
+                "parse",
+                "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+            ),
+            &[Value::Ref(Some(id.into()))],
+        )
+        .unwrap();
+    let key = host
+        .invoke(
+            &method(
+                "net/minecraft/resources/ResourceKey",
+                "create",
+                "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;",
+            ),
+            &[registry, id],
+        )
+        .unwrap();
+    host.invoke_instance(
+        &method(
+            PROPERTIES,
+            "setId",
+            "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/item/Item$Properties;",
+        ),
+        &builder,
+        &[key],
+    )
+    .unwrap()
+}
+
 #[test]
 fn runes_altar_item_appends_its_translatable_styled_line() {
     let Some(path) = std::env::var_os("RUNES_JAR").map(PathBuf::from) else {
@@ -484,12 +553,16 @@ fn runes_altar_item_appends_its_translatable_styled_line() {
         "net/runes/crafting/RuneCraftingBlock$1#0",
     ));
     let mut host = StdHost::new();
+    // Round 14 BL4: `BlockItem.<init>` reaches `Item.<init>`, which throws "Item id not set"
+    // on MC 26.3 unless the builder's `setId` stored a key, so the altar's item gets a keyed
+    // `Item$Properties` (the block stays null: `BlockItem.<init>` only stores it).
+    let properties = keyed_item_properties(&mut host, "runes:crafting_altar");
     jar.invoke_method_with_args(
         "net/runes/crafting/RuneCraftingBlock$1",
         "<init>",
         "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V",
         Some(item.clone()),
-        &[Value::Ref(None), Value::Ref(None)],
+        &[Value::Ref(None), properties],
         &mut host,
     )
     .unwrap();
@@ -904,7 +977,7 @@ fn override_lookup_resolves_linked_superclasses_checks_flags_and_counts_unresolv
             .collect();
         non_override_stubs.push((
             "net/minecraft/world/item/Item.java",
-            "package net.minecraft.world.item; public class Item { public static class Properties {} public interface TooltipContext {} public Item(Properties p) {} }",
+            "package net.minecraft.world.item; public class Item { public static class Properties { public Properties setId(net.minecraft.resources.ResourceKey<Item> k) { return this; } } public interface TooltipContext {} public Item(Properties p) {} }",
         ));
         non_override_stubs.push((
             "lib/BaseTooltipItem.java",
@@ -919,10 +992,10 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.*;
 import net.minecraft.world.item.component.TooltipDisplay;
 public final class NonOverrides {
-  public static Item privateOverBlock() { return new PrivateOverBlock(null, new Item.Properties()); }
-  public static Item staticOverItem() { return new StaticOverItem(new Item.Properties()); }
-  public static Item privateOverBase() { return new PrivateOverBase(new Item.Properties()); }
-  public static Item staticOverBase() { return new StaticOverBase(new Item.Properties()); }
+  public static Item privateOverBlock() { return new PrivateOverBlock(null, new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item")))); }
+  public static Item staticOverItem() { return new StaticOverItem(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item")))); }
+  public static Item privateOverBase() { return new PrivateOverBase(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item")))); }
+  public static Item staticOverBase() { return new StaticOverBase(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ITEM, net.minecraft.resources.Identifier.fromNamespaceAndPath("demo", "item")))); }
   static final class PrivateOverBlock extends BlockItem {
     PrivateOverBlock(net.minecraft.world.level.block.Block b, Properties p) { super(b, p); }
     private void appendHoverText(ItemStack s, TooltipContext c, TooltipDisplay d, Consumer<Component> out, TooltipFlag f) {

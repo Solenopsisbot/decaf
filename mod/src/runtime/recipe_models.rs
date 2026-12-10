@@ -224,6 +224,13 @@ pub(crate) struct TemplateData {
     pub(crate) item_id: String,
     pub(crate) count: i32,
     pub(crate) patch: ComponentPatch,
+    /// The `DataComponentPatch` object the record's `components` field holds, when known: the
+    /// exact handle a mod passed to the canonical constructor (MC 26.3 `ItemStackTemplate.<init>`
+    /// stores it verbatim, `putfield components`), carried unchanged by `withCount`, or the one
+    /// handle `components()` allocated the first time it was asked (review13 BL3: a fresh
+    /// handle per call broke `components() == components()` and `== passedPatch`). `patch`
+    /// keeps the decoded contents for `get`/`apply`.
+    pub(crate) patch_object: Option<Value>,
 }
 
 impl TemplateData {
@@ -232,6 +239,7 @@ impl TemplateData {
             item_id,
             count,
             patch,
+            patch_object: None,
         }
     }
 }
@@ -382,6 +390,9 @@ impl RecipeState {
             }
         }
         if let Some(template) = self.templates.get(key) {
+            if let Some(patch) = &template.patch_object {
+                visit(patch);
+            }
             for value in template.patch.entries.values().flatten() {
                 visit(value);
             }
@@ -594,6 +605,9 @@ impl RecipeState {
             .filter(|(key, _)| root(key))
             .map(|(_, tpl)| tpl)
         {
+            if let Some(patch) = &tpl.patch_object {
+                push_val(patch, out);
+            }
             for val in tpl.patch.entries.values().flatten() {
                 push_val(val, out);
             }

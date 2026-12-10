@@ -4680,6 +4680,13 @@ pub struct StdHost {
     /// Property builders / blocks created from `ofFullCopy` / `ofLegacyCopy` / `copy` whose
     /// source block's `hasCollision` is unknown (cleared if `.noCollision()` is called).
     block_copied_properties: BTreeSet<String>,
+    /// `Item$Properties` / `BlockBehaviour$Properties` builder markers whose `setId(ResourceKey)`
+    /// last stored a non-null key (MC 26.3: `putfield id`; `setId(null)` clears it; neither
+    /// `of()`, `ofLegacyCopy` nor `ofFullCopy` copies it). `Item.<init>` (`itemIdOrThrow`:
+    /// "Item id not set") and `BlockBehaviour.<init>` (`effectiveDrops`: "Block id not set")
+    /// throw NPE without one, so their constructors are answered only for a builder listed here
+    /// and counted otherwise (review13 BL4).
+    property_builders_with_id: BTreeSet<String>,
     /// Properties captured from each mod block's virtual state-definition hook.
     block_state_properties: BTreeMap<String, BTreeMap<String, StatePropertyInfo>>,
     state_definition_builders: BTreeMap<String, String>,
@@ -5189,6 +5196,7 @@ impl StdHost {
             item_property_builders: BTreeMap::new(),
             block_property_builders: BTreeMap::new(),
             block_copied_properties: BTreeSet::new(),
+            property_builders_with_id: BTreeSet::new(),
             block_state_properties: BTreeMap::new(),
             state_definition_builders: BTreeMap::new(),
             block_states: BTreeMap::new(),
@@ -8353,42 +8361,43 @@ impl StdHost {
         }
         // Fabric API `PayloadTypeRegistryImpl.register` rejects duplicate `type.id()` within
         // the same direction with `IllegalArgumentException("Packet type " + type + " is already registered!")`.
-        // A `Type(null)` whose recorded id has an empty path (`"minecraft:"`) stays counted.
-        let new_id = expect_ref(&payload_type)
-            .and_then(|marker| self.packet_types.get(marker))
-            .cloned();
-        if new_id.as_deref().is_some_and(|id| id.ends_with(':')) {
+        // The duplicate check compares `type.id()`, so it is answerable only when this type's
+        // id and the id of every registered row in the same direction were recorded by
+        // `Type.<init>` (an `Identifier` handle, never null). Review13 NB1: two distinct
+        // `Type`s whose ids were never recorded could share a real id and both registered
+        // cleanly, where Fabric throws on the second. Any unrecorded id on either side: counted
+        // (`None` sends the call to the counted fallback).
+        let recorded_id = |value: &Value| {
+            expect_ref(value)
+                .and_then(|marker| self.packet_types.get(marker))
+                .cloned()
+        };
+        let new_id = recorded_id(&payload_type)?;
+        let same_direction_unrecorded = self.payload_registrations.iter().any(|row| {
+            row.direction == direction && recorded_id(&row.payload_type).is_none()
+        });
+        if same_direction_unrecorded {
             return None;
         }
         let duplicate = self.payload_registrations.iter().any(|row| {
             row.direction == direction
                 && !matches!(row.codec, Value::Ref(None))
-                && match &new_id {
-                    Some(id) => expect_ref(&row.payload_type)
-                        .and_then(|m| self.packet_types.get(m))
-                        .is_some_and(|existing| existing == id),
-                    None => row.payload_type == payload_type,
-                }
+                && recorded_id(&row.payload_type).is_some_and(|existing| existing == new_id)
         });
         if duplicate {
-            // Without a recorded `packet_types` id, `type.toString()` is unknown -> count.
-            return new_id.map(|id| {
-                Err(NativeError::UncaughtException {
-                    class: "java/lang/IllegalArgumentException".into(),
-                    message: Some(format!("Packet type Type[id={id}] is already registered!")),
-                    frame: None,
-                })
-            });
+            return Some(Err(NativeError::UncaughtException {
+                class: "java/lang/IllegalArgumentException".into(),
+                message: Some(format!("Packet type Type[id={new_id}] is already registered!")),
+                frame: None,
+            }));
         }
         match self.payload_registrations.iter_mut().find(|row| {
             row.direction == direction
                 && matches!(row.codec, Value::Ref(None))
                 && (row.payload_type == payload_type
-                    || new_id.as_ref().is_some_and(|id| {
-                        expect_ref(&row.payload_type)
-                            .and_then(|m| self.packet_types.get(m))
-                            .is_some_and(|existing| existing == id)
-                    }))
+                    || expect_ref(&row.payload_type)
+                        .and_then(|m| self.packet_types.get(m))
+                        .is_some_and(|existing| *existing == new_id))
         }) {
             Some(row) => row.codec = codec,
             None => self.payload_registrations.push(PayloadRegistration {
@@ -9318,6 +9327,35 @@ impl StdHost {
                         self.item_required_features.insert(marker.to_owned(), None);
                     }
                 }
+                // `setId(ResourceKey)` (MC 26.3, both builders): `putfield id; areturn this`.
+                // Recorded so `Item.<init>`/`Block.<init>` can tell whether the real
+                // constructor's `requireNonNull(id, ".. id not set")` passes (review13 BL4).
+                if r.name == "setId"
+                    && r.descriptor.starts_with("(Lnet/minecraft/resources/ResourceKey;)")
+                    && r.descriptor.ends_with(if item {
+                        ITEM_PROPERTIES_DESC
+                    } else {
+                        BLOCK_PROPERTIES_DESC
+                    })
+                {
+                    let tracked = if item {
+                        self.item_property_builders.contains_key(marker)
+                    } else {
+                        self.block_property_builders.contains_key(marker)
+                    };
+                    match args.first() {
+                        Some(Value::Ref(None)) | None => {
+                            self.property_builders_with_id.remove(marker);
+                        }
+                        // Only a builder the host tracks (bounded by `MAX_PROPERTY_BUILDERS`);
+                        // an untracked one's constructor is counted anyway.
+                        Some(_) if tracked => {
+                            self.property_builders_with_id.insert(marker.to_owned());
+                        }
+                        Some(_) => {}
+                    }
+                    return Ok(Some(receiver.clone()));
+                }
                 let builders = if item {
                     &mut self.item_property_builders
                 } else {
@@ -9364,6 +9402,11 @@ impl StdHost {
                 let Some(builder) = args.first().and_then(expect_ref) else {
                     return Ok(None);
                 };
+                // `CraftingTableBlock.<init>` is `super(properties)` → `BlockBehaviour.<init>`,
+                // which throws "Block id not set" without `setId` (review13 BL4): counted.
+                if !self.property_builders_with_id.contains(builder) {
+                    return self.unknown_host_call(r).map(Some);
+                }
                 let Some(mut properties) = self.block_property_builders.get(builder).cloned()
                 else {
                     return Ok(None);
@@ -9409,6 +9452,11 @@ impl StdHost {
                 let Some(builder) = args.get(1).and_then(expect_ref) else {
                     return Ok(None);
                 };
+                // `Item.<init>` throws "Item id not set" (`itemIdOrThrow`) without `setId`, after
+                // `createIntrusiveHolder` already ran (review13 BL4): counted, nothing recorded.
+                if !self.property_builders_with_id.contains(builder) {
+                    return self.unknown_host_call(r).map(Some);
+                }
                 if let Some(&features) = self.item_required_features.get(builder) {
                     self.item_required_features
                         .insert(marker.to_owned(), features);
@@ -9428,6 +9476,15 @@ impl StdHost {
                 let Some(builder) = args.first().and_then(expect_ref) else {
                     return Ok(None);
                 };
+                // MC 26.3 (`javap -c`): `BlockBehaviour.<init>` calls `properties.effectiveDrops()`
+                // (`requireNonNull(id, "Block id not set")`) and `Item.<init>` calls
+                // `effectiveDescriptionId()` → `itemIdOrThrow()` ("Item id not set"), each an NPE
+                // when the builder never got a non-null `setId`. `Item.<init>` has already made
+                // its intrusive holder by then. Without a recorded id: counted, nothing recorded
+                // (review13 BL4; these used to answer `void` with 0 counts).
+                if !self.property_builders_with_id.contains(builder) {
+                    return self.unknown_host_call(r).map(Some);
+                }
                 if r.owner == ITEM_CLASS
                     && let Some(&features) = self.item_required_features.get(builder)
                 {
@@ -15277,9 +15334,23 @@ impl Host for StdHost {
                     "(Lnet/minecraft/resources/Identifier;Lnet/minecraft/network/codec/StreamCodec;)V"
                     | "(Lnet/minecraft/resources/Identifier;)V",
                 ) => {
-                    let (namespace, path) = identifier_parts(Self::argument(r, args, 0)?);
-                    self.packet_types
-                        .insert(marker.to_owned(), format!("{namespace}:{path}"));
+                    // MC 26.3 `Type.<init>(Identifier)` is `Record.<init>()` then
+                    // `putfield id` (no null check), so the constructor itself always
+                    // succeeds. Only an `Identifier` handle names an id this host can
+                    // answer `id()`/`toString()`/`hashCode()`/`equals` from. A null id
+                    // (real answers: `null`, `"Type[id=null]"`, `0`) or any other value
+                    // records nothing, so every later question about this `Type` is
+                    // counted (review13 BL2: `identifier_parts(null)` used to record
+                    // `"minecraft:"` and answer `"Type[id=minecraft:]"`/`72432627`).
+                    match host_ids::identifier_key(Self::argument(r, args, 0)?) {
+                        Some(id) => {
+                            let id = id.to_owned();
+                            self.packet_types.insert(marker.to_owned(), id);
+                        }
+                        None => {
+                            self.packet_types.remove(marker);
+                        }
+                    }
                     return Ok(Value::Void);
                 }
                 // Every answer below is the real record's (`javap -c -p` on the 26.3
@@ -18047,6 +18118,41 @@ impl Host for StdHost {
                 });
                 Ok(receiver.clone())
             }
+            // Review13 BL1: two game constructors whose whole body is verified against MC 26.3
+            // bytecode (`javap -p -c`, `server-26.3.jar`) and has no effect the host could ever
+            // be asked about except through the new object's own members, none of which is
+            // modelled (each is counted by the fallback below). Recording nothing is therefore
+            // exact; any other overload, owner or argument shape falls through and is counted.
+            (
+                "net/minecraft/world/level/storage/loot/ContainerComponentManipulator",
+                "<init>",
+                "(Lnet/minecraft/core/component/DataComponentType;Lnet/minecraft/world/item/component/ContainerComponent;)V",
+            ) => {
+                // `public final record ContainerComponentManipulator(DataComponentType type,
+                // ContainerComponent empty)`: `Record.<init>()`, `putfield type`,
+                // `putfield empty`, `return`. No null check, no validation, no other call.
+                Ok(Value::Void)
+            }
+            (
+                "net/minecraft/core/component/predicates/DataComponentPredicate$ConcreteType",
+                "<init>",
+                "(Lcom/mojang/serialization/Codec;)V",
+            ) if args.first().is_some_and(is_host_dfu_codec) => {
+                // `public final class ConcreteType extends TypeBase`: `<init>(Codec)` is only
+                // `super(codec)`. `TypeBase.<init>(Codec)`: `Object.<init>()`, `putfield codec`,
+                // then `Single.wrapCodec(this, codec)` = `RecordCodecBuilder.mapCodec(i ->
+                // i.group(codec.fieldOf("value").forGetter(Single::value)).apply(i, ..))`, which
+                // DFU 10.0.21 applies eagerly, and `ByteBufCodecs.fromCodecWithRegistries(codec)
+                // .map(..)` (`new ByteBufCodecs$18`/`$20`/`StreamCodec$4`: field stores only).
+                // The one call that can throw or run foreign code is `codec.fieldOf("value")`:
+                // a null codec throws NPE inside the lambda, and a jar's own `Codec` class may
+                // override `fieldOf`. No class in DataFixerUpper 10.0.21 or `server-26.3.jar`
+                // overrides `Codec.fieldOf(String)` (only the `Codec`/`MapCodec`/`Encoder`/
+                // `Decoder` interfaces declare it), so for a codec the host itself made (DFU,
+                // opaque game, or modelled codec handle) the default runs and succeeds. Null,
+                // a jar object, or anything else: counted by the fallback.
+                Ok(Value::Void)
+            }
             // A builder the runtime constructed reaches the host only when
             // its model left the call counted (`jdk_string_builder.rs`); its
             // text is not its marker, so even `toString` is counted here.
@@ -18525,6 +18631,26 @@ fn identifier_parse(value: &str) -> Value {
 /// `namespace:path` text where an API takes the id as a string (a bare path
 /// is `minecraft`'s). A `String` spelled like the old `identifier/` marker is
 /// just that text.
+/// Whether `value` is a `com.mojang.serialization.Codec` object the host itself made and whose
+/// class is DataFixerUpper's or the game's, never a jar's: a modelled DFU codec node
+/// (`dfu_codec.rs`, declared `Codec`), the value of a real `static final` codec field
+/// (`host_codec::static_codec_field`, `Codec`/`PrimitiveCodec`), or a modelled attachment codec
+/// that is not a `MapCodec`. An opaque codec a *counted* call answered is a placeholder, not an
+/// object Java would have produced, so it is excluded, as are null and jar objects (a jar's own
+/// `Codec` class may override `fieldOf`).
+fn is_host_dfu_codec(value: &Value) -> bool {
+    const CODEC: &str = "com/mojang/serialization/Codec";
+    if crate::runtime::dfu_codec::codec_type(value) == Some(CODEC) {
+        return true;
+    }
+    if crate::runtime::host_codec::static_codec_field(value).is_some_and(|(declared, ..)| {
+        declared == CODEC || declared == "com/mojang/serialization/codecs/PrimitiveCodec"
+    }) {
+        return true;
+    }
+    crate::runtime::host_codec::modelled_codec_key(value).is_some_and(|key| !key.starts_with("map:"))
+}
+
 fn identifier_parts(value: &Value) -> (&str, &str) {
     let raw = host_ids::identifier_key(value).unwrap_or_else(|| expect_string(value));
     raw.split_once(':').unwrap_or(("minecraft", raw))
@@ -67373,6 +67499,385 @@ mandatory = true
             "B4: Type(null) must be counted, not throw {res:?}"
         );
         assert_eq!(host.unknown_host_call_count(), before + 1);
+    }
+
+    fn r14_call(owner: &str, name: &str, descriptor: &str) -> MethodRef {
+        MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        }
+    }
+
+    /// Round 14 BL1: `ContainerComponentManipulator.<init>(DataComponentType, ContainerComponent)`
+    /// (record: `Record.<init>`, two `putfield`s) and `DataComponentPredicate$ConcreteType.<init>
+    /// (Codec)` with a codec the host made are answered exactly (0 counts), as bundle-api's
+    /// `BundleAPI.<clinit>` (nested in Runes) builds them. A null, jar-object or counted-placeholder
+    /// codec (whose `fieldOf` may throw or run jar code), and any other owner/overload, are counted.
+    #[test]
+    fn r14_bl1_runes_constructors_are_exact_only_for_verified_shapes() {
+        const MANIPULATOR: &str = "net/minecraft/world/level/storage/loot/ContainerComponentManipulator";
+        const MANIPULATOR_INIT: &str = "(Lnet/minecraft/core/component/DataComponentType;Lnet/minecraft/world/item/component/ContainerComponent;)V";
+        const CONCRETE: &str = "net/minecraft/core/component/predicates/DataComponentPredicate$ConcreteType";
+        const CODEC: &str = "com/mojang/serialization/Codec";
+        let mut host = StdHost::new();
+        let new_object = |owner: &str, n: usize| {
+            Value::Host(HostRef::new(HostKind::JarObject, format!("{owner}#{n}")))
+        };
+        // The record stores both fields verbatim, null included: no validation to model.
+        for (n, args) in [
+            (
+                1,
+                vec![
+                    new_object("demo/ComponentType", 1),
+                    new_object("demo/Contents", 1),
+                ],
+            ),
+            (2, vec![Value::Ref(None), Value::Ref(None)]),
+        ] {
+            host.invoke_instance(
+                &r14_call(MANIPULATOR, "<init>", MANIPULATOR_INIT),
+                &new_object(MANIPULATOR, n),
+                &args,
+            )
+            .unwrap();
+        }
+        // `RecordCodecBuilder.create`'s node (bundle-api's predicate CODEC) and a real static
+        // codec field: DFU's default `fieldOf` runs and succeeds.
+        let record_codec = crate::runtime::dfu_codec::node_for_test(&mut host, "record");
+        let static_codec = host_codec::static_codec(CODEC, CODEC, "INT");
+        for (n, codec) in [(1, record_codec), (2, static_codec)] {
+            host.invoke_instance(
+                &r14_call(CONCRETE, "<init>", "(Lcom/mojang/serialization/Codec;)V"),
+                &new_object(CONCRETE, n),
+                &[codec],
+            )
+            .unwrap();
+        }
+        assert!(
+            host.unknown_host_calls().is_empty(),
+            "BL1 verified shapes must answer with 0 counts: {:?}",
+            host.unknown_host_calls()
+        );
+
+        for (label, owner, descriptor, args) in [
+            (
+                "ConcreteType(null): NPE inside the wrapCodec lambda",
+                CONCRETE,
+                "(Lcom/mojang/serialization/Codec;)V",
+                vec![Value::Ref(None)],
+            ),
+            (
+                "ConcreteType(jar Codec): its own fieldOf may run",
+                CONCRETE,
+                "(Lcom/mojang/serialization/Codec;)V",
+                vec![new_object("demo/MyCodec", 1)],
+            ),
+            (
+                "ConcreteType(counted placeholder codec)",
+                CONCRETE,
+                "(Lcom/mojang/serialization/Codec;)V",
+                vec![host_codec::opaque_codec(CODEC)],
+            ),
+            (
+                "TypeBase is abstract and runs a jar subclass's super call",
+                "net/minecraft/core/component/predicates/DataComponentPredicate$TypeBase",
+                "(Lcom/mojang/serialization/Codec;)V",
+                vec![host_codec::static_codec(CODEC, CODEC, "INT")],
+            ),
+            (
+                "ContainerComponentManipulator: no other overload exists",
+                MANIPULATOR,
+                "(Lnet/minecraft/core/component/DataComponentType;)V",
+                vec![Value::Ref(None)],
+            ),
+        ] {
+            let before = host.unknown_host_call_count();
+            host.invoke_instance(
+                &r14_call(owner, "<init>", descriptor),
+                &new_object(owner, 9),
+                &args,
+            )
+            .unwrap();
+            assert_eq!(
+                host.unknown_host_call_count(),
+                before + 1,
+                "BL1: {label} must be counted"
+            );
+        }
+    }
+
+    /// Round 14 BL2: `new CustomPacketPayload.Type(null)` succeeds (MC 26.3: `Record.<init>`,
+    /// `putfield id`, no check) but records no id, so `id()`, `toString()` (real:
+    /// `"Type[id=null]"`), `hashCode()` (real: `0`) and `equals` are all counted. Round 13
+    /// answered `"Type[id=minecraft:]"` and `72432627` with 0 counts. A real `Identifier` still
+    /// answers exactly.
+    #[test]
+    fn r14_bl2_type_with_null_id_counts_every_answer() {
+        const TYPE: &str = "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type";
+        let mut host = StdHost::new();
+        let t_null = Value::Host(HostRef::new(HostKind::JarObject, format!("{TYPE}#1")));
+        let t_id = Value::Host(HostRef::new(HostKind::JarObject, format!("{TYPE}#2")));
+        let init = r14_call(TYPE, "<init>", "(Lnet/minecraft/resources/Identifier;)V");
+        host.invoke_instance(&init, &t_null, &[Value::Ref(None)])
+            .unwrap();
+        host.invoke_instance(
+            &init,
+            &t_id,
+            &[host_ids::identifier_of_text("demo:ping")],
+        )
+        .unwrap();
+        assert_eq!(host.unknown_host_call_count(), 0, "the constructor itself is exact");
+
+        assert_eq!(
+            host.invoke_instance(&r14_call(TYPE, "toString", "()Ljava/lang/String;"), &t_id, &[])
+                .unwrap(),
+            Value::Ref(Some("Type[id=demo:ping]".into()))
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+
+        for (name, descriptor, args) in [
+            ("toString", "()Ljava/lang/String;", vec![]),
+            ("hashCode", "()I", vec![]),
+            ("id", "()Lnet/minecraft/resources/Identifier;", vec![]),
+            ("equals", "(Ljava/lang/Object;)Z", vec![t_id.clone()]),
+        ] {
+            let before = host.unknown_host_call_count();
+            let answer = host
+                .invoke_instance(&r14_call(TYPE, name, descriptor), &t_null, &args)
+                .unwrap();
+            assert_ne!(
+                answer,
+                Value::Ref(Some("Type[id=minecraft:]".into())),
+                "BL2: never the invented id"
+            );
+            assert_eq!(
+                host.unknown_host_call_count(),
+                before + 1,
+                "BL2: Type(null).{name} must be counted, answered {answer:?}"
+            );
+        }
+    }
+
+    /// Round 14 NB1: Fabric's duplicate check compares `type.id()`. A `Type` whose id this host
+    /// never recorded (built elsewhere, or `Type(null)`) can't be checked, so `register` with it
+    /// is counted, and so is any later `register` in a direction holding such a row. Round 13
+    /// registered two such types cleanly (0 counts) where Fabric throws on a duplicate.
+    #[test]
+    fn r14_nb1_payload_register_with_unrecorded_type_ids_is_counted() {
+        const REGISTRY: &str = "net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry";
+        const TYPE: &str = "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type";
+        const REGISTER: &str = "(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$TypeAndCodec;";
+        let mut host = StdHost::new();
+        let reg = host
+            .invoke(
+                &r14_call(
+                    REGISTRY,
+                    "serverboundPlay",
+                    "()Lnet/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry;",
+                ),
+                &[],
+            )
+            .unwrap();
+        let codec = Value::Host(HostRef::new(HostKind::JarObject, "demo/Codec#1"));
+        // Two distinct `Type` objects this host never saw built: their real ids may be equal.
+        let unseen_1 = Value::Host(HostRef::new(HostKind::JarObject, format!("{TYPE}#11")));
+        let unseen_2 = Value::Host(HostRef::new(HostKind::JarObject, format!("{TYPE}#12")));
+        for t in [&unseen_1, &unseen_2] {
+            let before = host.unknown_host_call_count();
+            host.invoke_instance(
+                &r14_call(REGISTRY, "register", REGISTER),
+                &reg,
+                &[t.clone(), codec.clone()],
+            )
+            .unwrap();
+            assert_eq!(
+                host.unknown_host_call_count(),
+                before + 1,
+                "NB1: register with an unrecorded Type id must be counted"
+            );
+        }
+        // A recorded id still registers cleanly, then throws Fabric's exact duplicate error.
+        let t1 = Value::Host(HostRef::new(HostKind::JarObject, format!("{TYPE}#1")));
+        let t2 = Value::Host(HostRef::new(HostKind::JarObject, format!("{TYPE}#2")));
+        for t in [&t1, &t2] {
+            host.invoke_instance(
+                &r14_call(TYPE, "<init>", "(Lnet/minecraft/resources/Identifier;)V"),
+                t,
+                &[host_ids::identifier_of_text("demo:ping")],
+            )
+            .unwrap();
+        }
+        let before = host.unknown_host_call_count();
+        host.invoke_instance(
+            &r14_call(REGISTRY, "register", REGISTER),
+            &reg,
+            &[t1, codec.clone()],
+        )
+        .unwrap();
+        assert_eq!(host.unknown_host_call_count(), before);
+        let duplicate = host.invoke_instance(
+            &r14_call(REGISTRY, "register", REGISTER),
+            &reg,
+            &[t2, codec],
+        );
+        assert!(
+            matches!(
+                &duplicate,
+                Err(NativeError::UncaughtException { class, message: Some(message), .. })
+                    if class == "java/lang/IllegalArgumentException"
+                        && message == "Packet type Type[id=demo:ping] is already registered!"
+            ),
+            "{duplicate:?}"
+        );
+        assert_eq!(host.unknown_host_call_count(), before);
+    }
+
+    /// Round 14 BL4: `Block.<init>(Properties)` and `Item.<init>(Properties)` (and the
+    /// `BlockItem`/`CraftingTableBlock` constructors that reach them) are answered only when the
+    /// builder's `setId` stored a non-null key. MC 26.3 throws NPE "Block id not set" /
+    /// "Item id not set" otherwise; round 13 answered `void` with 0 counts. Copies
+    /// (`ofFullCopy`/`ofLegacyCopy`) never copy the id, and `setId(null)` clears it.
+    #[test]
+    fn r14_bl4_block_and_item_constructors_need_set_id() {
+        const BLOCK_PROPS: &str = "net/minecraft/world/level/block/state/BlockBehaviour$Properties";
+        const ITEM_PROPS: &str = "net/minecraft/world/item/Item$Properties";
+        let block_init = r14_call(
+            "net/minecraft/world/level/block/Block",
+            "<init>",
+            "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V",
+        );
+        let item_init = r14_call(
+            "net/minecraft/world/item/Item",
+            "<init>",
+            "(Lnet/minecraft/world/item/Item$Properties;)V",
+        );
+        let block_item_init = r14_call(
+            "net/minecraft/world/item/BlockItem",
+            "<init>",
+            "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V",
+        );
+        let crafting_init = r14_call(
+            "net/minecraft/world/level/block/CraftingTableBlock",
+            "<init>",
+            "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V",
+        );
+        let block_set_id = r14_call(
+            BLOCK_PROPS,
+            "setId",
+            "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+        );
+        let item_set_id = r14_call(
+            ITEM_PROPS,
+            "setId",
+            "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/item/Item$Properties;",
+        );
+        let block_key = host_ids::resource_key_named("minecraft:block", "demo:thing");
+        let item_key = host_ids::resource_key_named("minecraft:item", "demo:thing");
+        let mut host = StdHost::new();
+        let mut serial = 0usize;
+        let mut object = |owner: &str| {
+            serial += 1;
+            Value::Host(HostRef::new(HostKind::JarObject, format!("{owner}#{serial}")))
+        };
+        let block_props = |host: &mut StdHost| {
+            host.invoke(
+                &r14_call(BLOCK_PROPS, "of", "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"),
+                &[],
+            )
+            .unwrap()
+        };
+        let item_props = |host: &mut StdHost, receiver: &Value| {
+            host.invoke_instance(&r14_call(ITEM_PROPS, "<init>", "()V"), receiver, &[])
+                .unwrap();
+            receiver.clone()
+        };
+
+        // With an id: answered, 0 counts.
+        let with_id = block_props(&mut host);
+        assert_eq!(
+            host.invoke_instance(&block_set_id, &with_id, std::slice::from_ref(&block_key))
+                .unwrap(),
+            with_id
+        );
+        let block = object("demo/MyBlock");
+        host.invoke_instance(&block_init, &block, std::slice::from_ref(&with_id))
+            .unwrap();
+        let crafting_props = block_props(&mut host);
+        host.invoke_instance(&block_set_id, &crafting_props, std::slice::from_ref(&block_key))
+            .unwrap();
+        host.invoke_instance(
+            &crafting_init,
+            &object("net/minecraft/world/level/block/CraftingTableBlock"),
+            &[crafting_props],
+        )
+        .unwrap();
+        let item_with_id = item_props(&mut host, &object(ITEM_PROPS));
+        host.invoke_instance(&item_set_id, &item_with_id, std::slice::from_ref(&item_key))
+            .unwrap();
+        host.invoke_instance(&item_init, &object("demo/MyItem"), &[item_with_id])
+            .unwrap();
+        let block_item_props = item_props(&mut host, &object(ITEM_PROPS));
+        host.invoke_instance(&item_set_id, &block_item_props, std::slice::from_ref(&item_key))
+            .unwrap();
+        host.invoke_instance(
+            &block_item_init,
+            &object("net/minecraft/world/item/BlockItem"),
+            &[block.clone(), block_item_props],
+        )
+        .unwrap();
+        assert!(
+            host.unknown_host_calls().is_empty(),
+            "BL4: constructors with an id must answer with 0 counts: {:?}",
+            host.unknown_host_calls()
+        );
+
+        // Without an id: counted.
+        let no_id = block_props(&mut host);
+        let cleared = block_props(&mut host);
+        host.invoke_instance(&block_set_id, &cleared, std::slice::from_ref(&block_key))
+            .unwrap();
+        host.invoke_instance(&block_set_id, &cleared, &[Value::Ref(None)])
+            .unwrap();
+        let copied = host
+            .invoke(
+                &r14_call(
+                    BLOCK_PROPS,
+                    "ofFullCopy",
+                    "(Lnet/minecraft/world/level/block/state/BlockBehaviour;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+                ),
+                std::slice::from_ref(&block),
+            )
+            .unwrap();
+        let item_no_id = item_props(&mut host, &object(ITEM_PROPS));
+        let block_item_no_id = item_props(&mut host, &object(ITEM_PROPS));
+        let crafting_no_id = block_props(&mut host);
+        for (label, init, receiver, args) in [
+            ("Block(of())", &block_init, object("demo/MyBlock"), vec![no_id]),
+            ("Block(setId(null))", &block_init, object("demo/MyBlock"), vec![cleared]),
+            ("Block(ofFullCopy(b))", &block_init, object("demo/MyBlock"), vec![copied]),
+            ("Item(new Properties())", &item_init, object("demo/MyItem"), vec![item_no_id]),
+            (
+                "BlockItem(block, new Properties())",
+                &block_item_init,
+                object("net/minecraft/world/item/BlockItem"),
+                vec![block.clone(), block_item_no_id],
+            ),
+            (
+                "CraftingTableBlock(of())",
+                &crafting_init,
+                object("net/minecraft/world/level/block/CraftingTableBlock"),
+                vec![crafting_no_id],
+            ),
+        ] {
+            let before = host.unknown_host_call_count();
+            host.invoke_instance(init, &receiver, &args).unwrap();
+            assert_eq!(
+                host.unknown_host_call_count(),
+                before + 1,
+                "BL4: {label} without setId must be counted (real game: NPE)"
+            );
+        }
     }
 }
 

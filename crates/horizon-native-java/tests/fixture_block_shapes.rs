@@ -248,6 +248,7 @@ public abstract class BlockBehaviour {
         public static Properties ofLegacyCopy(BlockBehaviour other) { return new Properties(); }
         public Properties noCollision() { return this; }
         public Properties noOcclusion() { return this; }
+        public Properties setId(net.minecraft.resources.ResourceKey<?> key) { return this; }
     }
     protected VoxelShape getShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext context) {
         return Shapes.block();
@@ -256,6 +257,16 @@ public abstract class BlockBehaviour {
         return Shapes.block();
     }
 }"#,
+        ),
+        // Round 14 BL4: MC 26.3 `Block.<init>` throws NPE "Block id not set" unless the builder's
+        // `setId` stored a key, so every block these fixtures build comes from a keyed builder.
+        (
+            "net/minecraft/resources/ResourceKey.java",
+            "package net.minecraft.resources; public final class ResourceKey<T> { public static <T> ResourceKey<T> create(ResourceKey<? extends net.minecraft.core.Registry<T>> registry, Identifier id) { return null; } }",
+        ),
+        (
+            "net/minecraft/core/registries/Registries.java",
+            "package net.minecraft.core.registries; import net.minecraft.core.Registry; import net.minecraft.resources.ResourceKey; import net.minecraft.world.level.block.Block; public final class Registries { public static final ResourceKey<Registry<Block>> BLOCK = null; }",
         ),
         (
             "net/minecraft/world/level/block/Block.java",
@@ -445,13 +456,13 @@ public final class Probe implements ModInitializer {
     private static Identifier id(String path) { return Identifier.fromNamespaceAndPath("fixture", path); }
     @Override
     public void onInitialize() {
-        Registry.register(BuiltInRegistries.BLOCK, id("static_or"), new StaticOrBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("facing_array"), new FacingArrayBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("plain"), new PlainBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("inherited_table"), new InheritedTableBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("world_reading"), new WorldReadingBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("context_reading"), new ContextReadingBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("vanilla_overriding"), new VanillaOverridingSuperBlock(BlockBehaviour.Properties.of()));
+        Registry.register(BuiltInRegistries.BLOCK, id("static_or"), new StaticOrBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("facing_array"), new FacingArrayBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("plain"), new PlainBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("inherited_table"), new InheritedTableBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("world_reading"), new WorldReadingBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("context_reading"), new ContextReadingBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("vanilla_overriding"), new VanillaOverridingSuperBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
     }
 }"#,
         ),
@@ -986,24 +997,24 @@ public final class Probe implements ModInitializer {
     private static Identifier id(String path) { return Identifier.fromNamespaceAndPath("fixture", path); }
     @Override
     public void onInitialize() {
-        NoCollisionPlainBlock plain = new NoCollisionPlainBlock(BlockBehaviour.Properties.of().noCollision());
+        NoCollisionPlainBlock plain = new NoCollisionPlainBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block"))).noCollision());
         Registry.register(BuiltInRegistries.BLOCK, id("no_collision_plain"), plain);
         Registry.register(BuiltInRegistries.BLOCK, id("no_collision_shaped"),
-            new NoCollisionShapedBlock(BlockBehaviour.Properties.of().noCollision()));
+            new NoCollisionShapedBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block"))).noCollision()));
         Registry.register(BuiltInRegistries.BLOCK, id("separate_collision"),
-            new SeparateCollisionBlock(BlockBehaviour.Properties.of()));
+            new SeparateCollisionBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
         Registry.register(BuiltInRegistries.BLOCK, id("delegating_collision"),
-            new DelegatingCollisionBlock(BlockBehaviour.Properties.of()));
+            new DelegatingCollisionBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
         Registry.register(BuiltInRegistries.BLOCK, id("copied_props_shaped"),
-            new NoCollisionShapedBlock(BlockBehaviour.Properties.ofFullCopy(plain)));
+            new NoCollisionShapedBlock(BlockBehaviour.Properties.ofFullCopy(plain).setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
         Registry.register(BuiltInRegistries.BLOCK, id("pos_getter"),
-            new PosGetterBlock(BlockBehaviour.Properties.of()));
+            new PosGetterBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
         Registry.register(BuiltInRegistries.BLOCK, id("pos_equals"),
-            new PosEqualsBlock(BlockBehaviour.Properties.of()));
+            new PosEqualsBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
         Registry.register(BuiltInRegistries.BLOCK, id("pos_ref_eq"),
-            new PosRefEqBlock(BlockBehaviour.Properties.of()));
+            new PosRefEqBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
         Registry.register(BuiltInRegistries.BLOCK, id("collision_pos"),
-            new CollisionPosBlock(BlockBehaviour.Properties.of()));
+            new CollisionPosBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
     }
 }"#,
         ),
@@ -1195,7 +1206,7 @@ public final class Probe implements ModInitializer {
         BLOCK = Registry.register(
             BuiltInRegistries.BLOCK,
             Identifier.fromNamespaceAndPath("fixture", "state_block"),
-            new StateBlock(BlockBehaviour.Properties.of())
+            new StateBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block"))))
         );
     }
 
@@ -1558,20 +1569,20 @@ public final class Probe implements ModInitializer {
     private static Identifier id(String path) { return Identifier.fromNamespaceAndPath("fixture", path); }
     @Override
     public void onInitialize() {
-        Registry.register(BuiltInRegistries.BLOCK, id("level_eq_null"), new LevelEqualsNullBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("level_eq_self"), new LevelEqualsSelfBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("level_instanceof"), new LevelInstanceOfBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("level_checkcast"), new LevelCheckCastBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("pos_instanceof"), new PosInstanceOfBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("pos_checkcast"), new PosCheckCastBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("context_instanceof"), new ContextInstanceOfBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("context_checkcast"), new ContextCheckCastBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("context_getclass"), new ContextGetClassBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("objects_eq_null"), new ObjectsEqualsNullBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("objects_eq_self"), new ObjectsEqualsSelfBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("context_ref_eq"), new ContextRefEqBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("level_ref_eq_other"), new LevelRefEqOtherBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("clean_forwarding"), new CleanForwardingBlock(BlockBehaviour.Properties.of()));
+        Registry.register(BuiltInRegistries.BLOCK, id("level_eq_null"), new LevelEqualsNullBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("level_eq_self"), new LevelEqualsSelfBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("level_instanceof"), new LevelInstanceOfBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("level_checkcast"), new LevelCheckCastBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("pos_instanceof"), new PosInstanceOfBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("pos_checkcast"), new PosCheckCastBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("context_instanceof"), new ContextInstanceOfBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("context_checkcast"), new ContextCheckCastBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("context_getclass"), new ContextGetClassBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("objects_eq_null"), new ObjectsEqualsNullBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("objects_eq_self"), new ObjectsEqualsSelfBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("context_ref_eq"), new ContextRefEqBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("level_ref_eq_other"), new LevelRefEqOtherBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("clean_forwarding"), new CleanForwardingBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
     }
 }"#,
         ),
@@ -1707,7 +1718,7 @@ public final class Probe implements ModInitializer {
         BLOCK = Registry.register(
             BuiltInRegistries.BLOCK,
             Identifier.fromNamespaceAndPath("fixture", "identity_block"),
-            new IdentityBlock(BlockBehaviour.Properties.of())
+            new IdentityBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block"))))
         );
     }
 
@@ -2074,17 +2085,17 @@ public final class Probe implements ModInitializer {
     private static Identifier id(String path) { return Identifier.fromNamespaceAndPath("fixture", path); }
     @Override
     public void onInitialize() {
-        Registry.register(BuiltInRegistries.BLOCK, id("sync"), new SyncBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("static_field"), new StaticFieldBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("instance_field"), new InstanceFieldBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("list_add"), new ListAddBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("array_store"), new ArrayStoreBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("lambda_capture"), new LambdaCaptureBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("string_concat"), new StringConcatBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("jar_helper"), new JarHelperBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("null_check"), new NullCheckBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("return_probe"), new ReturnProbeBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("throw_probe"), new ThrowProbeBlock(BlockBehaviour.Properties.of()));
+        Registry.register(BuiltInRegistries.BLOCK, id("sync"), new SyncBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("static_field"), new StaticFieldBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("instance_field"), new InstanceFieldBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("list_add"), new ListAddBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("array_store"), new ArrayStoreBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("lambda_capture"), new LambdaCaptureBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("string_concat"), new StringConcatBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("jar_helper"), new JarHelperBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("null_check"), new NullCheckBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("return_probe"), new ReturnProbeBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("throw_probe"), new ThrowProbeBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
     }
 }"#,
         ),
@@ -2230,7 +2241,7 @@ public final class Probe implements ModInitializer {
         BLOCK = Registry.register(
             BuiltInRegistries.BLOCK,
             Identifier.fromNamespaceAndPath("fixture", "caching_state"),
-            new CachingStateBlock(BlockBehaviour.Properties.of())
+            new CachingStateBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block"))))
         );
     }
 
@@ -2483,14 +2494,14 @@ public final class Probe implements ModInitializer {
     private static Identifier id(String path) { return Identifier.fromNamespaceAndPath("fixture", path); }
     @Override
     public void onInitialize() {
-        Block delegate = Registry.register(BuiltInRegistries.BLOCK, id("delegate"), new DelegateBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("static_replay"), new StaticReplayBlock(BlockBehaviour.Properties.of(), delegate));
-        Registry.register(BuiltInRegistries.BLOCK, id("cross_static_reader"), new CrossBlockStaticReader(BlockBehaviour.Properties.of(), delegate));
-        Registry.register(BuiltInRegistries.BLOCK, id("typed_array_replay"), new TypedArrayReplayBlock(BlockBehaviour.Properties.of(), delegate));
-        Registry.register(BuiltInRegistries.BLOCK, id("object_array_replay"), new ObjectArrayReplayBlock(BlockBehaviour.Properties.of(), delegate));
-        Registry.register(BuiltInRegistries.BLOCK, id("instance_field_replay"), new InstanceFieldReplayBlock(BlockBehaviour.Properties.of(), delegate));
-        Registry.register(BuiltInRegistries.BLOCK, id("list_replay"), new ListReplayBlock(BlockBehaviour.Properties.of(), delegate));
-        Registry.register(BuiltInRegistries.BLOCK, id("clean_forward"), new CleanForwardBlock(BlockBehaviour.Properties.of(), delegate));
+        Block delegate = Registry.register(BuiltInRegistries.BLOCK, id("delegate"), new DelegateBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("static_replay"), new StaticReplayBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block"))), delegate));
+        Registry.register(BuiltInRegistries.BLOCK, id("cross_static_reader"), new CrossBlockStaticReader(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block"))), delegate));
+        Registry.register(BuiltInRegistries.BLOCK, id("typed_array_replay"), new TypedArrayReplayBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block"))), delegate));
+        Registry.register(BuiltInRegistries.BLOCK, id("object_array_replay"), new ObjectArrayReplayBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block"))), delegate));
+        Registry.register(BuiltInRegistries.BLOCK, id("instance_field_replay"), new InstanceFieldReplayBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block"))), delegate));
+        Registry.register(BuiltInRegistries.BLOCK, id("list_replay"), new ListReplayBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block"))), delegate));
+        Registry.register(BuiltInRegistries.BLOCK, id("clean_forward"), new CleanForwardBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block"))), delegate));
     }
 }"#,
         ),
@@ -2654,18 +2665,18 @@ public final class Probe implements ModInitializer {
         LIVE_BLOCK = Registry.register(
             BuiltInRegistries.BLOCK,
             Identifier.fromNamespaceAndPath("fixture", "live_stateful"),
-            new StatefulBlock(BlockBehaviour.Properties.of())
+            new StatefulBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block"))))
         );
         LIVE_EAST_BEFORE = LIVE_BLOCK.defaultBlockState().setValue(BlockStateProperties.HORIZONTAL_FACING, Direction.EAST);
         // Detached block: never registered and never stored directly — reachable ONLY via DETACHED_EAST.
-        DETACHED_EAST = new StatefulBlock(BlockBehaviour.Properties.of())
+        DETACHED_EAST = new StatefulBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block"))))
             .defaultBlockState()
             .setValue(BlockStateProperties.HORIZONTAL_FACING, Direction.EAST);
     }
 
     public static void churnTemporaryBlocks() {
         for (int i = 0; i < 1500; i++) {
-            Block tmp = new StatefulBlock(BlockBehaviour.Properties.of());
+            Block tmp = new StatefulBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block"))));
             tmp.defaultBlockState().setValue(BlockStateProperties.HORIZONTAL_FACING, Direction.SOUTH);
         }
     }
@@ -2694,6 +2705,7 @@ public final class Probe implements ModInitializer {
     // Baseline: only LIVE_BLOCK's (north + east) and DETACHED's (north + east) canonical states.
     let baseline = host.block_state_count();
     assert_eq!(baseline, 4, "expected 4 live canonical states before churn");
+    let unknown_before = host.unknown_host_call_count();
 
     fixture
         .jar
@@ -2714,17 +2726,16 @@ public final class Probe implements ModInitializer {
         "dead temporary blocks' canonical states must be collected back to baseline ({baseline})"
     );
 
-    // Round 13: `churnTemporaryBlocks` allocates 1500 `BlockBehaviour.Properties.of()` builders,
-    // exceeding `MAX_PROPERTY_BUILDERS` (256), so the excess `Block.<init>(Properties)` calls
-    // are now counted; verify that only that constructor was counted and `verifyAfterGc` adds 0.
-    assert!(
-        host.unknown_host_calls().iter().all(|(call, _)| {
-            call == "net/minecraft/world/level/block/Block#<init>(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V"
-        }),
+    // Round 14 NB3 (review13): every churned builder is keyed (`setId`), and the collector prunes
+    // each dead builder's row before `MAX_PROPERTY_BUILDERS` (512) fills, so all 1500
+    // `Block.<init>(Properties)` calls are answered exactly: the churn and `verifyAfterGc` add no
+    // counted call at all (the pre-round-13 strength).
+    assert_eq!(
+        host.unknown_host_call_count(),
+        unknown_before,
         "unexpected unknown calls during churn: {:?}",
         host.unknown_host_calls()
     );
-    let unknown_before_verify = host.unknown_host_call_count();
     let answer = fixture
         .jar
         .invoke_method_with_args(
@@ -2736,7 +2747,7 @@ public final class Probe implements ModInitializer {
             &mut host,
         )
         .unwrap();
-    assert_eq!(host.unknown_host_call_count(), unknown_before_verify);
+    assert_eq!(host.unknown_host_call_count(), unknown_before);
     assert_eq!(answer, Value::Ref(Some("true|EAST|true".to_owned())));
 }
 
@@ -2811,8 +2822,8 @@ public final class Probe implements ModInitializer {
     private static Identifier id(String path) { return Identifier.fromNamespaceAndPath("fixture", path); }
     @Override
     public void onInitialize() {
-        Registry.register(BuiltInRegistries.BLOCK, id("clean"), new CleanBlock(BlockBehaviour.Properties.of()));
-        Registry.register(BuiltInRegistries.BLOCK, id("leaky"), new LeakyBlock(BlockBehaviour.Properties.of()));
+        Registry.register(BuiltInRegistries.BLOCK, id("clean"), new CleanBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
+        Registry.register(BuiltInRegistries.BLOCK, id("leaky"), new LeakyBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
     }
 
     public static void clearLeaked() {

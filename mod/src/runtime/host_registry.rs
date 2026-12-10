@@ -426,7 +426,7 @@ pub(crate) fn holder_key(handle: &HostRef) -> Option<Value> {
 /// `DeferredHolder` extends `Holder$Reference` (NeoForge 26.3.0.101), which patches
 /// `Holder$Reference.equals` to compare `key()` across `Holder$Reference` subclasses,
 /// and Forge's `RegistryObject.equals` compares `name`. Symmetric with
-/// `host_registry_holder::identity_equals`: answer `false` when both sides have known
+/// `host_registry_holder::identity_equals`: answer `false` when both sides have named
 /// distinct keys (or the other is `Holder$Direct`/intrusive), and count same-key,
 /// unknown-key, or `JarObject` comparisons.
 fn holder_equals(
@@ -443,7 +443,7 @@ fn holder_equals(
     match other_h.kind() {
         HostKind::Holder => {
             if let (Some(k1), Some(k2)) = (holder_key(handle), holder_key(other_h))
-                && k1 != k2
+                && crate::runtime::host_ids::named_keys_differ(&k1, &k2)
             {
                 return Ok(Some(false));
             }
@@ -456,7 +456,7 @@ fn holder_equals(
             if let (Some(k1), Some(k2)) = (
                 holder_key(handle),
                 crate::runtime::host_registry_holder::reference_entry_key(other),
-            ) && k1 != k2
+            ) && crate::runtime::host_ids::named_keys_differ(&k1, &k2)
             {
                 return Ok(Some(false));
             }

@@ -141,6 +141,16 @@ fn game_stubs() -> BTreeMap<&'static str, &'static str> {
 public final class Identifier {
     private Identifier() { }
     public static Identifier fromNamespaceAndPath(String namespace, String path) { return null; }
+    public static Identifier withDefaultNamespace(String path) { return null; }
+}"#,
+        // Round 14 BL4: MC 26.3 `Item.<init>`/`BlockBehaviour.<init>` throw NPE ".. id not set"
+        // unless the builder's `setId` stored a key, so every builder here is keyed.
+        "net/minecraft/resources/ResourceKey.java" => r#"package net.minecraft.resources;
+import net.minecraft.core.Registry;
+public final class ResourceKey<T> {
+    private ResourceKey() { }
+    public static <T> ResourceKey<T> create(ResourceKey<? extends Registry<T>> registry, Identifier id) { return null; }
+    public static <T> ResourceKey<Registry<T>> createRegistryKey(Identifier id) { return null; }
 }"#,
         "net/minecraft/world/item/Rarity.java" => r#"package net.minecraft.world.item;
     public enum Rarity { COMMON, UNCOMMON, RARE, EPIC }"#,
@@ -149,6 +159,7 @@ public class Item {
     public Item(Properties properties) { }
     public static class Properties {
         public Properties() { }
+        public Properties setId(net.minecraft.resources.ResourceKey<Item> id) { return this; }
         public Properties stacksTo(int count) { return this; }
         public Properties durability(int maxDamage) { return this; }
         public Properties rarity(Rarity rarity) { return this; }
@@ -161,6 +172,7 @@ public class BlockBehaviour {
     public static class Properties {
         public Properties() { }
         public static Properties of() { return new Properties(); }
+        public Properties setId(net.minecraft.resources.ResourceKey<?> id) { return this; }
         public Properties strength(float destroyTime) { return this; }
         public Properties strength(float destroyTime, float explosionResistance) { return this; }
         public Properties friction(float friction) { return this; }
@@ -217,17 +229,17 @@ public final class TypedInferenceMod implements ModInitializer {
     public void onInitialize() {
         // 16 per stack, 32 durability, rare: only max_stack_size and rarity
         // have a content-loader key, so durability stays in the host record.
-        Item wand = new Item(new Item.Properties().stacksTo(16).durability(32).rarity(Rarity.RARE));
+        Item wand = new Item(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.resources.ResourceKey.createRegistryKey(net.minecraft.resources.Identifier.withDefaultNamespace("item")), net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item"))).stacksTo(16).durability(32).rarity(Rarity.RARE));
         Registry.register(Registries.ITEM, Identifier.fromNamespaceAndPath("fixture", "wand"), wand);
 
-        Block lamp = new Block(BlockBehaviour.Properties.of()
+        Block lamp = new Block(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.resources.ResourceKey.createRegistryKey(net.minecraft.resources.Identifier.withDefaultNamespace("block")), net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))
                 .strength(2.0F, 6.0F).requiresCorrectToolForDrops());
         Registry.register(Registries.BLOCK, Identifier.fromNamespaceAndPath("fixture", "lamp"), lamp);
 
         // No template vocabulary for a sound event: the row must stay opaque.
         Registry.register(Registries.SOUND_EVENT,
                 Identifier.fromNamespaceAndPath("fixture", "chime"),
-                new Item(new Item.Properties()));
+                new Item(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.resources.ResourceKey.createRegistryKey(net.minecraft.resources.Identifier.withDefaultNamespace("item")), net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item")))));
     }
 }
 "#,
@@ -274,6 +286,36 @@ fn parsed_id(text: &str) -> Value {
     StdHost::new()
         .invoke(&parse, &[Value::Ref(Some(text.into()))])
         .unwrap()
+}
+
+/// Round 14 BL4: `Item$Properties.setId(key)` on `marker` with a real host key, as every MC 26.3
+/// item builder needs before `Item.<init>` (which throws "Item id not set" otherwise).
+fn set_item_id(host: &mut StdHost, marker: &str, id: &str) {
+    let registry = StdHost::new()
+        .get_static(&MethodRef {
+            owner: "net/minecraft/core/registries/Registries".into(),
+            name: "ITEM".into(),
+            descriptor: "Lnet/minecraft/resources/ResourceKey;".into(),
+        })
+        .unwrap();
+    let key = StdHost::new()
+        .invoke(
+            &MethodRef {
+                owner: "net/minecraft/resources/ResourceKey".into(),
+                name: "create".into(),
+                descriptor: "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;".into(),
+            },
+            &[registry, parsed_id(id)],
+        )
+        .unwrap();
+    construct(
+        host,
+        ITEM_PROPERTIES,
+        marker,
+        "setId",
+        "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/item/Item$Properties;",
+        &[key],
+    );
 }
 
 #[test]
@@ -380,6 +422,11 @@ fn explicit_declaration_replaces_an_inferred_one() {
         "()V",
         &[],
     );
+    set_item_id(
+        &mut host,
+        "net/minecraft/world/item/Item$Properties#0",
+        "ruby:wand",
+    );
     construct(
         &mut host,
         ITEM_PROPERTIES,
@@ -457,6 +504,7 @@ fn inference_records_a_plain_item_with_no_properties() {
     let mut host = StdHost::new();
     let properties = "net/minecraft/world/item/Item$Properties#0";
     construct(&mut host, ITEM_PROPERTIES, properties, "<init>", "()V", &[]);
+    set_item_id(&mut host, properties, "ruby:plain");
     construct(
         &mut host,
         ITEM,
@@ -586,9 +634,9 @@ public final class TableMod implements ModInitializer {
     @Override
     public void onInitialize() {
         Registry.register(Registries.BLOCK, Identifier.fromNamespaceAndPath("fixture", "table"),
-                new CraftingTableBlock(BlockBehaviour.Properties.of().strength(2.5F)));
+                new CraftingTableBlock(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.resources.ResourceKey.createRegistryKey(net.minecraft.resources.Identifier.withDefaultNamespace("block")), net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block"))).strength(2.5F)));
         Registry.register(Registries.BLOCK, Identifier.fromNamespaceAndPath("fixture", "altar"),
-                new Altar(BlockBehaviour.Properties.of().strength(2.0F)));
+                new Altar(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.resources.ResourceKey.createRegistryKey(net.minecraft.resources.Identifier.withDefaultNamespace("block")), net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block"))).strength(2.0F)));
     }
 }"#,
     };
@@ -772,15 +820,15 @@ public final class StateMod implements ModInitializer {
     @Override
     public void onInitialize() {
         Registry.register(Registries.BLOCK, Identifier.fromNamespaceAndPath("fixture", "altar"),
-                new Altar(BlockBehaviour.Properties.of().strength(2.0F)));
+                new Altar(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.resources.ResourceKey.createRegistryKey(net.minecraft.resources.Identifier.withDefaultNamespace("block")), net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block"))).strength(2.0F)));
         Registry.register(Registries.BLOCK, Identifier.fromNamespaceAndPath("fixture", "lamp"),
-                new Lamp(BlockBehaviour.Properties.of()));
+                new Lamp(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.resources.ResourceKey.createRegistryKey(net.minecraft.resources.Identifier.withDefaultNamespace("block")), net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
         Registry.register(Registries.BLOCK, Identifier.fromNamespaceAndPath("fixture", "inherited"),
-                new Inherited(BlockBehaviour.Properties.of()));
+                new Inherited(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.resources.ResourceKey.createRegistryKey(net.minecraft.resources.Identifier.withDefaultNamespace("block")), net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
         Registry.register(Registries.BLOCK, Identifier.fromNamespaceAndPath("fixture", "smelter"),
-                new Smelter(BlockBehaviour.Properties.of()));
+                new Smelter(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.resources.ResourceKey.createRegistryKey(net.minecraft.resources.Identifier.withDefaultNamespace("block")), net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
         Registry.register(Registries.BLOCK, Identifier.fromNamespaceAndPath("fixture", "pusher"),
-                new Pusher(BlockBehaviour.Properties.of()));
+                new Pusher(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.resources.ResourceKey.createRegistryKey(net.minecraft.resources.Identifier.withDefaultNamespace("block")), net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))));
     }
 }"#,
     };
@@ -904,7 +952,7 @@ import net.fabricmc.api.ModInitializer;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 public final class BadMod implements ModInitializer {
     @Override public void onInitialize() {
-        try { new Bad(BlockBehaviour.Properties.of()); }
+        try { new Bad(BlockBehaviour.Properties.of().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.resources.ResourceKey.createRegistryKey(net.minecraft.resources.Identifier.withDefaultNamespace("block")), net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "block")))); }
         catch (IllegalArgumentException error) { System.out.println(error.getMessage()); }
     }
 }"#,

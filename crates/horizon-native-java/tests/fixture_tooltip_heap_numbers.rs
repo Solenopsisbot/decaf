@@ -44,6 +44,24 @@ const STUBS: &[(&str, &str)] = &[
         "net/minecraft/network/chat/MutableComponent.java",
         "package net.minecraft.network.chat; import net.minecraft.ChatFormatting; public interface MutableComponent extends Component { MutableComponent withStyle(ChatFormatting... formats); }",
     ),
+    // Round 14 BL4: MC 26.3 `Item.<init>` throws NPE "Item id not set" unless the builder's
+    // `setId` stored a key, so `Probe.item()` keys its builder.
+    (
+        "net/minecraft/resources/Identifier.java",
+        "package net.minecraft.resources; public final class Identifier { public static Identifier fromNamespaceAndPath(String ns, String p) { return null; } }",
+    ),
+    (
+        "net/minecraft/core/Registry.java",
+        "package net.minecraft.core; public interface Registry<T> {}",
+    ),
+    (
+        "net/minecraft/resources/ResourceKey.java",
+        "package net.minecraft.resources; public final class ResourceKey<T> { public static <T> ResourceKey<T> create(ResourceKey<? extends net.minecraft.core.Registry<T>> r, Identifier id) { return null; } }",
+    ),
+    (
+        "net/minecraft/core/registries/Registries.java",
+        "package net.minecraft.core.registries; import net.minecraft.core.Registry; import net.minecraft.resources.ResourceKey; import net.minecraft.world.item.Item; public final class Registries { public static final ResourceKey<Registry<Item>> ITEM = null; }",
+    ),
     (
         "net/minecraft/world/item/ItemStack.java",
         "package net.minecraft.world.item; public class ItemStack {}",
@@ -58,7 +76,7 @@ const STUBS: &[(&str, &str)] = &[
     ),
     (
         "net/minecraft/world/item/Item.java",
-        "package net.minecraft.world.item; import java.util.function.Consumer; import net.minecraft.network.chat.Component; import net.minecraft.world.item.component.TooltipDisplay; public class Item { public static class Properties {} public interface TooltipContext {} public Item(Properties properties) {} public void appendHoverText(ItemStack stack, TooltipContext context, TooltipDisplay display, Consumer<Component> out, TooltipFlag flag) {} }",
+        "package net.minecraft.world.item; import java.util.function.Consumer; import net.minecraft.network.chat.Component; import net.minecraft.world.item.component.TooltipDisplay; public class Item { public static class Properties { public Properties setId(net.minecraft.resources.ResourceKey<Item> key) { return this; } } public interface TooltipContext {} public Item(Properties properties) {} public void appendHoverText(ItemStack stack, TooltipContext context, TooltipDisplay display, Consumer<Component> out, TooltipFlag flag) {} }",
     ),
 ];
 

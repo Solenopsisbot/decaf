@@ -151,7 +151,7 @@ pub(crate) fn instance_call(
         // Everything else (direct holders, unbound standalone/intrusive holders, null item/holder,
         // null/unmodelled patch, NeoForge's 4 extra constructors, unknown overloads) returns `None`
         // so `StdHost`'s `<init>` fallback counts it without hand-modelling exception order.
-        let (item_id, count, patch) = match r.descriptor.as_str() {
+        let (item_id, count, patch, patch_object) = match r.descriptor.as_str() {
             "(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V" => {
                 let count = match expect_int(r, args.get(1)?) {
                     Ok(n) => n,
@@ -175,20 +175,24 @@ pub(crate) fn instance_call(
                     host.recipes.templates.remove(&key);
                     return None;
                 };
-                (item_id, count, patch)
+                (item_id, count, patch, patch_arg.clone())
             }
             "(Lnet/minecraft/world/item/Item;)V"
             | "(Lnet/minecraft/world/item/Item;I)V"
             | "(Lnet/minecraft/world/item/Item;Lnet/minecraft/core/component/DataComponentPatch;)V" =>
             {
-                let (count, patch) = match r.descriptor.as_str() {
-                    "(Lnet/minecraft/world/item/Item;)V" => (1, ComponentPatch::default()),
+                // `(Item)`/`(Item,int)` delegate with `DataComponentPatch.EMPTY` (one canonical
+                // object, `empty_patch()`); `(Item,Patch)` with the mod's own patch object.
+                let (count, patch, patch_object) = match r.descriptor.as_str() {
+                    "(Lnet/minecraft/world/item/Item;)V" => {
+                        (1, ComponentPatch::default(), empty_patch())
+                    }
                     "(Lnet/minecraft/world/item/Item;I)V" => {
                         let count = match expect_int(r, args.get(1)?) {
                             Ok(n) => n,
                             Err(e) => return Some(Err(e)),
                         };
-                        (count, ComponentPatch::default())
+                        (count, ComponentPatch::default(), empty_patch())
                     }
                     _ => {
                         let Some(patch_arg) = args.get(1) else {
@@ -203,7 +207,7 @@ pub(crate) fn instance_call(
                             host.recipes.templates.remove(&key);
                             return None;
                         };
-                        (1, patch)
+                        (1, patch, patch_arg.clone())
                     }
                 };
                 let Some(item_arg) = args.first() else {
@@ -218,7 +222,7 @@ pub(crate) fn instance_call(
                     host.recipes.templates.remove(&key);
                     return None;
                 };
-                (item_id, count, patch)
+                (item_id, count, patch, patch_object)
             }
             _ => {
                 host.recipes.templates.remove(&key);
@@ -230,9 +234,9 @@ pub(crate) fn instance_call(
                 "Item must be non-empty",
             )));
         }
-        host.recipes
-            .templates
-            .insert(key, TemplateData::bound(item_id, count, patch));
+        let mut data = TemplateData::bound(item_id, count, patch);
+        data.patch_object = Some(patch_object);
+        host.recipes.templates.insert(key, data);
         return Some(Ok(Value::Void));
     }
 
@@ -249,11 +253,18 @@ pub(crate) fn instance_call(
             Some(Ok(item_holder_for_id(host, &data.item_id)))
         }
         ("components", "()Lnet/minecraft/core/component/DataComponentPatch;") => {
-            if data.patch.is_empty() {
-                Some(Ok(empty_patch()))
-            } else {
-                Some(Ok(host.recipes.alloc_patch(data.patch)))
+            // The record accessor returns the `components` field: the same object on every
+            // call. A template built from a mod's patch answers that exact handle; one the host
+            // built from decoded contents (codec, `fromNonEmptyStack`) gets one handle the first
+            // time, kept for every later call (nothing else can hold the original object).
+            if let Some(patch) = data.patch_object {
+                return Some(Ok(patch));
             }
+            let patch = host.recipes.alloc_patch(data.patch);
+            if let Some(row) = host.recipes.templates.get_mut(&key) {
+                row.patch_object = Some(patch.clone());
+            }
+            Some(Ok(patch))
         }
         ("withCount", "(I)Lnet/minecraft/world/item/ItemStackTemplate;") => {
             let count = match expect_int(r, args.first()?) {
@@ -268,10 +279,24 @@ pub(crate) fn instance_call(
                     "Item must be non-empty",
                 )));
             }
+            // `withCount`: `new ItemStackTemplate(this.item, count, this.components)`, the same
+            // patch object (allocated now if the receiver never answered `components()`, so
+            // both templates agree on it afterwards).
+            let patch_object = match data.patch_object {
+                Some(patch) => patch,
+                None => {
+                    let patch = host.recipes.alloc_patch(data.patch.clone());
+                    if let Some(row) = host.recipes.templates.get_mut(&key) {
+                        row.patch_object = Some(patch.clone());
+                    }
+                    patch
+                }
+            };
             Some(Ok(host.recipes.alloc_template(TemplateData {
                 item_id: data.item_id,
                 count,
                 patch: data.patch,
+                patch_object: Some(patch_object),
             })))
         }
         ("create", "()Lnet/minecraft/world/item/ItemStack;") => {
