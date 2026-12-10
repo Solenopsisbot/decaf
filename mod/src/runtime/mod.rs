@@ -4375,8 +4375,10 @@ const INFERRED_BLOCK_TEMPLATE: &str = "minecraft:stone";
 /// until it returns: a block or item built from a fresh builder takes two (the builder's and the
 /// constructed object's). This cap only stops one such call from growing the host without bound:
 /// 131,072 rows is 65,536 blocks (or items) in one call, far past any content mod measured
-/// (Runes builds well under 1,000), at roughly 100 bytes a row plus its settings, so ~15 MB at the
-/// cap. Past it nothing is dropped silently: a builder the table cannot open is untracked, so its
+/// (Runes builds well under 1,000). A row with settings costs well under 1 KB (its marker text and
+/// one B-tree node for the settings map), so a call at the cap holds on the order of 100 MB per
+/// table until it returns; `heap_bytes` counts only the text, as it does for every table. Past it
+/// nothing is dropped silently: a builder the table cannot open is untracked, so its
 /// `setId` is not recorded and its `Block`/`Item` constructor is counted, and a constructor whose
 /// object's row cannot be stored is counted rather than answered.
 pub const MAX_PROPERTY_BUILDER_ROWS: usize = 1 << 17;
