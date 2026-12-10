@@ -476,7 +476,8 @@ fn file_streams_stay_open_across_collection_points() {
 /// `new ArrayList()` landed on a row the session had marked uncertain and was counted, and its
 /// `add`s went into the session's lists. Every allocator now numbers past the host session's
 /// allocation floor. The run's store also must not collect: its roots miss the session's
-/// objects. On JDK 25 `Nested.fill()` gives 21 and `Nested.churn()` gives 1.
+/// objects, and what it stored joins the session. On JDK 25 `Nested.fill()` gives 21,
+/// `Nested.churn()` gives 1 and `Nested.box().value` is 42.
 #[test]
 fn a_run_inside_an_open_session_numbers_past_its_objects() {
     use horizon_native_java::Host;
@@ -538,7 +539,7 @@ fn a_run_inside_an_open_session_numbers_past_its_objects() {
     let counted = session.host_mut().unknown_host_call_count();
     let collections = session.host_mut().collection_count();
 
-    let (filled, churned) = session
+    let (filled, churned, boxed) = session
         .with_host_io(|host| {
             let fill =
                 fixture
@@ -548,11 +549,38 @@ fn a_run_inside_an_open_session_numbers_past_its_objects() {
                 fixture
                     .jar
                     .invoke_method_with_args("demo/Nested", "churn", "()I", None, &[], host);
-            (fill, churn)
+            let boxed = fixture.jar.invoke_method_with_args(
+                "demo/Nested",
+                "box",
+                "()Ldemo/Nested$Box;",
+                None,
+                &[],
+                host,
+            );
+            (fill, churn, boxed)
         })
         .unwrap();
     assert_eq!(filled.unwrap(), Value::Int(21));
     assert_eq!(churned.unwrap(), Value::Int(1));
+    // What the nested run stored joins the session's heap: its object's field reads back.
+    let boxed = boxed.unwrap();
+    {
+        let mut ctx = session.enter();
+        ctx.retain(&boxed);
+        let value = ctx
+            .call_member(
+                Access::GetField,
+                MethodRef {
+                    owner: "demo/Nested$Box".into(),
+                    name: "value".into(),
+                    descriptor: "I".into(),
+                },
+                Some(&boxed),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(value, Value::Int(42), "{boxed:?}");
+    }
     assert_eq!(
         session.host_mut().unknown_host_call_count(),
         counted,

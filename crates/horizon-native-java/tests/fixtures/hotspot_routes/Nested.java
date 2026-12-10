@@ -7,7 +7,8 @@ import java.util.List;
  * Realpack-r14: a run made over the host while a HotSpot model session holds the resident heap
  * (the sandbox's whole-file calls, `with_host_io`). It allocates the classes the session holds,
  * so a run numbering from zero would take the session's `ArrayList` keys. On JDK 25 `fill()`
- * gives 21 (two elements in the first list, one in the second) and `churn()` gives 1.
+ * gives 21 (two elements in the first list, one in the second), `churn()` gives 1 and
+ * `box().value` is 42.
  */
 public class Nested {
     public static int fill() {
@@ -31,8 +32,20 @@ public class Nested {
         return keep.length;
     }
 
+    /** An object a nested run makes and hands back: the session must still read its field. */
+    public static class Box {
+        public int value;
+    }
+
+    public static Box box() {
+        Box box = new Box();
+        box.value = 42;
+        return box;
+    }
+
     public static void main(String[] args) {
         System.out.println(fill());
         System.out.println(churn());
+        System.out.println(box().value);
     }
 }
