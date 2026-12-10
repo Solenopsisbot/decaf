@@ -17,7 +17,7 @@ use std::{
     time::Instant,
 };
 
-use builder_settings::{BuilderRow, BuilderSettings};
+use builder_settings::{BuilderRow, BuilderSettings, facet};
 
 #[cfg(test)]
 static TEST_STDOUT_TRACE: Mutex<String> = Mutex::new(String::new());
@@ -4744,17 +4744,19 @@ pub struct StdHost {
     /// properties' id must read the key stored here, never the registration id. The key alone is
     /// that answer only while the builder's own overrides are at their defaults (review15 F4):
     /// 26.3's `BlockBehaviour$Properties` also holds `drops` and `descriptionId` as
-    /// `DependantName`s, which `noLootTable()` and `dropsLike(Block)` replace (`drops`) and
-    /// `overrideDescription(String)` replaces (`descriptionId`), and which `ofFullCopy` copies
-    /// from its source block's builder (javap offsets 60-71; `ofLegacyCopy` does not); and
-    /// `Item$Properties.overrideDescription(String)` replaces the item's. Such a model must also
-    /// record those overrides (and what `ofFullCopy` copied), or count when one is set.
+    /// `DependantName`s, which `noLootTable()` and `overrideLootTable(Optional)` replace
+    /// (`drops`; review16 R4: there is no `dropsLike` in 26.3) and `overrideDescription(String)`
+    /// replaces (`descriptionId`), and which `ofFullCopy` copies from its source block's builder
+    /// (javap offsets 60-71; `ofLegacyCopy` does not); and `Item$Properties` holds the item's
+    /// `descriptionId`, which `overrideDescription(String)`, `useBlockDescriptionPrefix()` and
+    /// `useItemDescriptionPrefix()` replace. Such a model must also record those overrides (and
+    /// what `ofFullCopy` copied), or count when one is set: today they are setters that write
+    /// nothing a reader reads (`item_setter_effect`, `block_setter_effect`).
     item_property_builders: BTreeMap<String, BuilderRow>,
-    /// `BlockBehaviour.Properties` chains and ids, keyed, shared and released the same way.
+    /// `BlockBehaviour.Properties` chains and ids, keyed, shared and released the same way. A
+    /// copy (`ofFullCopy` / `ofLegacyCopy`) records the fields it copied as unknown
+    /// (`builder_settings::facet`), until a setter writes them.
     block_property_builders: BTreeMap<String, BuilderRow>,
-    /// Property builders / blocks created from `ofFullCopy` / `ofLegacyCopy` / `copy` whose
-    /// source block's `hasCollision` is unknown (cleared if `.noCollision()` is called).
-    block_copied_properties: BTreeSet<String>,
     /// Properties captured from each mod block's virtual state-definition hook.
     block_state_properties: BTreeMap<String, BTreeMap<String, StatePropertyInfo>>,
     state_definition_builders: BTreeMap<String, String>,
@@ -5268,7 +5270,6 @@ impl StdHost {
             declared_registrations: BTreeSet::new(),
             item_property_builders: BTreeMap::new(),
             block_property_builders: BTreeMap::new(),
-            block_copied_properties: BTreeSet::new(),
             block_state_properties: BTreeMap::new(),
             state_definition_builders: BTreeMap::new(),
             block_states: BTreeMap::new(),
@@ -8042,13 +8043,11 @@ impl StdHost {
 
     pub(crate) fn block_has_collision_by_marker(&self, block_marker: &str) -> Option<bool> {
         let props = self.block_property_builders.get(block_marker)?;
-        if props.contains_key("noCollision") {
-            return Some(false);
-        }
-        if self.block_copied_properties.contains(block_marker) {
+        // A copy's `hasCollision` (or one an unmodelled setter may have written) is unknown.
+        if props.unknown(facet::COLLISION) {
             return None;
         }
-        Some(true)
+        Some(!props.contains_key("noCollision"))
     }
 
     pub(crate) fn block_to_string(&self, block_marker: &str) -> String {
@@ -8644,6 +8643,12 @@ impl StdHost {
         let declaration = if !named || self.declared_registrations.contains(&key) {
             None
         } else {
+            // A builder record that does not know a value its declaration carries declares
+            // nothing, and is counted: a declaration with the template's default there would be
+            // content the mod never declared (review16 R1).
+            if let Some(unknown) = self.undeclarable_builder_record(registry, &value) {
+                self.unknown_host_calls.count(unknown);
+            }
             self.inferred_declaration(registry, &value)
         };
         if declaration.is_some() {
@@ -8672,7 +8677,48 @@ impl StdHost {
     /// (`declarations_content`); every other registry stays opaque, because
     /// the host has no template for it and an invented one would be content
     /// the mod never declared.
+    /// The unknown-call key of a registration whose builder record does not know a value its
+    /// inferred declaration carries (`item_declaration_properties`,
+    /// `block_declaration_properties`): a facet an unmodelled setter or a copy left unknown, or
+    /// an item whose components 26.3 rejects. `None` when the declaration can be inferred, or
+    /// there is no record (nothing is inferred then).
+    fn undeclarable_builder_record(&self, registry: &str, value: &Value) -> Option<&'static str> {
+        let marker = expect_ref(value)?;
+        match registry {
+            "minecraft:item" => {
+                let row = self.item_property_builders.get(marker)?;
+                (row.unknown(
+                    facet::MAX_STACK_SIZE
+                        | facet::RARITY
+                        | facet::CRAFT_REMAINDER
+                        | facet::LORE
+                        | facet::JAR_COMPONENTS,
+                ) || item_components_invalid(row) != Some(false))
+                .then_some(
+                    "net/minecraft/core/Registry#register minecraft:item: Item$Properties settings the declaration carries are not known",
+                )
+            }
+            "minecraft:block" => {
+                let row = self.block_property_builders.get(marker)?;
+                row.unknown(
+                    facet::DESTROY_TIME
+                        | facet::EXPLOSION_RESISTANCE
+                        | facet::FRICTION
+                        | facet::REQUIRES_TOOL
+                        | facet::OCCLUSION,
+                )
+                .then_some(
+                    "net/minecraft/core/Registry#register minecraft:block: BlockBehaviour$Properties settings the declaration carries are not known",
+                )
+            }
+            _ => None,
+        }
+    }
+
     fn inferred_declaration(&self, registry: &str, value: &Value) -> Option<RegistryDeclaration> {
+        if self.undeclarable_builder_record(registry, value).is_some() {
+            return None;
+        }
         let marker = expect_ref(value)?;
         match registry {
             "minecraft:item" => {
@@ -8947,6 +8993,16 @@ impl StdHost {
     /// has no `minecraft:lore`, so the run must not read as clean (#668 review).
     /// Only an item declared from its builder is asked: one with no inferred declaration (an
     /// id the jar's metadata adapts, or one the host could not name) declares no components.
+    /// Counts an item built from a record whose data components MC 26.3 will reject when it
+    /// builds them ([`ITEM_COMPONENTS_INVALID`]). The constructor itself succeeds in 26.3 (the
+    /// components are built later, from `DataComponentInitializers`), so it is still answered,
+    /// but the game fails once it initializes them: the run cannot read as clean.
+    fn count_invalid_item_components(&mut self, properties: &BuilderSettings) {
+        if item_components_invalid(properties) == Some(true) {
+            self.unknown_host_calls.count(ITEM_COMPONENTS_INVALID);
+        }
+    }
+
     fn count_unencoded_lore(&mut self, item: &Value, declaration: Option<&RegistryDeclaration>) {
         let Some(RegistryDeclaration::Item { properties, .. }) = declaration else {
             return;
@@ -9493,37 +9549,44 @@ impl StdHost {
                         counted
                     }));
                 }
-                let mut settings: Vec<(Cow<'static, str>, String)> = if item {
-                    item_builder_settings(&r.name, &r.descriptor, args)
+                // A method that does not return the builder (`effectiveDrops`, …) writes nothing.
+                if !returns_self {
+                    return Ok(None);
+                }
+                let effect = if item {
+                    item_setter_effect(&self.tool_material, &r.name, &r.descriptor, args)
                 } else {
-                    block_builder_settings(&r.name, &r.descriptor, args)
-                }
-                .into_iter()
-                .map(|(setting, text)| (Cow::Borrowed(setting), text))
-                .collect();
-                // `component(type, value)` with a type the jar built: its value, encoded with the
-                // type's own codec once the type is registered (`jar_components.rs`).
-                if item
-                    && let Some((setting, text)) =
-                        jar_components::component_setting(&r.name, &r.descriptor, args)
-                {
-                    settings.push((Cow::Owned(setting), text));
-                }
+                    block_setter_effect(&r.name, &r.descriptor, args)
+                };
+                let builders = if item {
+                    &mut self.item_property_builders
+                } else {
+                    &mut self.block_property_builders
+                };
+                let refused = effect == SetterEffect::Refused;
+                let (writes, unknown) = match effect {
+                    SetterEffect::Writes { writes, unknown } => (writes, unknown),
+                    SetterEffect::Refused => (Vec::new(), facet::ALL),
+                };
                 // Copy-on-write: an object already built from this builder keeps its own record.
+                // A call that changes nothing the readers read leaves the record shared.
                 let mut dropped = false;
-                if !settings.is_empty()
+                if (!writes.is_empty() || unknown != 0)
                     && let Some(row) = builder_row_mut(builders, marker)
                 {
-                    for (setting, text) in settings {
+                    for (setting, text) in writes {
                         dropped |= !row.insert(setting, text);
                     }
+                    row.mark_unknown(unknown);
                 }
-                // Past `MAX_BUILDER_PROPERTIES` the record misses a setting the game holds.
+                // Past `MAX_BUILDER_PROPERTIES` the record would miss a setting the game holds:
+                // the builder becomes untracked, as one past the row backstop (review16 R3), so
+                // this call, every later one and its constructor are counted.
                 if dropped {
-                    self.unknown_host_call(r)?;
+                    builders.remove(marker);
                 }
-                if !item && r.name == "noCollision" {
-                    self.block_copied_properties.remove(marker);
+                if dropped || refused {
+                    self.unknown_host_call(r)?;
                 }
                 if returns_self {
                     return Ok(Some(receiver.clone()));
@@ -9555,8 +9618,6 @@ impl StdHost {
                 if !has_builder_row_room(&self.block_property_builders, marker) {
                     return self.unknown_host_call(r).map(Some);
                 }
-                let copied = self.block_copied_properties.contains(builder)
-                    && !properties.contains_key("noCollision");
                 // Only a vanilla `CraftingTableBlock` itself behaves as the crafting table (its
                 // `useWithoutItem` opens the 3x3 grid). This constructor is also the super call of
                 // a jar's subclass (Runes' altar), whose own `useWithoutItem` opens its own menu:
@@ -9572,14 +9633,10 @@ impl StdHost {
                         return self.unknown_host_call(r).map(Some);
                     }
                 }
-                // The block shares its builder's record (and so its id).
+                // The block shares its builder's record (and so its id and what it does not
+                // know, a copy's fields).
                 self.block_property_builders
                     .insert(marker.to_owned(), properties);
-                if copied {
-                    self.block_copied_properties.insert(marker.to_owned());
-                } else {
-                    self.block_copied_properties.remove(marker);
-                }
                 Ok(Some(Value::Void))
             }
             // Vanilla subclass constructors carry class-specific arguments
@@ -9617,6 +9674,7 @@ impl StdHost {
                     self.item_required_features
                         .insert(marker.to_owned(), features);
                 }
+                self.count_invalid_item_components(&properties);
                 self.item_property_builders
                     .insert(marker.to_owned(), properties);
                 Ok(Some(Value::Void))
@@ -9657,21 +9715,14 @@ impl StdHost {
                     self.item_required_features
                         .insert(marker.to_owned(), features);
                 }
-                let copied = is_block
-                    && self.block_copied_properties.contains(builder)
-                    && !properties.contains_key("noCollision");
                 // Hand the finished chain, and the id it was built with, to the value the mod
                 // registers, so the registration's marker names them. The object shares its
                 // builder's record; a later setter on the builder copies it first.
                 if is_block {
                     self.block_property_builders
                         .insert(marker.to_owned(), properties);
-                    if copied {
-                        self.block_copied_properties.insert(marker.to_owned());
-                    } else {
-                        self.block_copied_properties.remove(marker);
-                    }
                 } else {
+                    self.count_invalid_item_components(&properties);
                     self.item_property_builders
                         .insert(marker.to_owned(), properties);
                 }
@@ -13452,10 +13503,10 @@ impl Host for StdHost {
             ),
             // A block's property builder normally comes from a static
             // factory rather than `new`. Give it a bounded marker so the
-            // chain is observable; a copy variant keeps only the settings the
-            // mod applies afterwards, since the template's own settings live
+            // chain is observable; a copy variant's copied fields stay unknown
+            // until a setter writes them, since the template's own settings live
             // in a game registry the host cannot read.
-            (BLOCK_PROPERTIES_CLASS, "of" | "ofFullCopy" | "copy" | "ofLegacyCopy", descriptor)
+            (BLOCK_PROPERTIES_CLASS, "of" | "ofFullCopy" | "ofLegacyCopy", descriptor)
                 if descriptor.ends_with(BLOCK_PROPERTIES_DESC) =>
             {
                 // MC 26.3 `ofFullCopy` calls `ofLegacyCopy` (offset 1), which reads
@@ -13475,8 +13526,18 @@ impl Host for StdHost {
                 if !open_inferred_builder(&mut self.block_property_builders, &marker) {
                     self.unknown_host_call(r)?;
                 }
-                if r.name != "of" {
-                    self.block_copied_properties.insert(marker.clone());
+                // A copy holds its source block's fields, which the host cannot read (a vanilla
+                // block's live in the game's registry; a jar block's builder may have changed
+                // since): unknown until a setter writes them (review16 R1).
+                let copied = match r.name.as_str() {
+                    "ofLegacyCopy" => facet::LEGACY_COPY,
+                    "ofFullCopy" => facet::FULL_COPY,
+                    _ => 0,
+                };
+                if copied != 0
+                    && let Some(row) = builder_row_mut(&mut self.block_property_builders, &marker)
+                {
+                    row.mark_unknown(copied);
                 }
                 Ok(Value::Ref(Some(marker)))
             }
@@ -19388,28 +19449,6 @@ fn builder_row_mut<'a>(
     builders.get_mut(marker).map(Arc::make_mut)
 }
 
-/// The text a builder setting records.
-///
-/// A floating-point argument keeps its real value now that the model stores
-/// `Value::Float`: `strength(2.0F)` records `2` and `friction(0.6F)` records
-/// `0.6`. The text is plain decimal (no forced `.0`) because it lands in the
-/// declaration's JSON-like properties; an `F` argument prints its `f32`
-/// shortest form so a stored `0.6F` is not `0.6000000238418579`.
-fn builder_number(descriptor: &str, value: &Value) -> Option<String> {
-    match descriptor
-        .strip_prefix('(')
-        .and_then(|args| args.chars().next())
-    {
-        Some('F') => boxed_float(value).map(|value| (value as f32).to_string()),
-        Some('D') => boxed_float(value).map(|value| value.to_string()),
-        _ => match value {
-            Value::Int(value) => Some(value.to_string()),
-            Value::Long(value) => Some(value.to_string()),
-            _ => None,
-        },
-    }
-}
-
 const ITEM_LORE_CLASS: &str = "net/minecraft/world/item/component/ItemLore";
 /// The builder setting holding the `ItemLore` object `component(LORE, ..)` was given.
 const LORE_SETTING: &str = "component:minecraft:lore";
@@ -19419,53 +19458,140 @@ const LORE_UNKNOWN: &str = "?";
 /// `minecraft:lore` is what `ItemLore.CODEC` would write, and the host could not write it.
 const LORE_UNENCODED: &str = "net/minecraft/world/item/component/ItemLore#CODEC";
 
-/// The settings one `Item.Properties` method records, under the builder's own
-/// marker. An unknown method records nothing; the caller still answers with
-/// the receiver, so a chain is never broken by a setting the host cannot name.
-fn item_builder_settings(
-    method: &str,
-    descriptor: &str,
-    args: &[Value],
-) -> Vec<(&'static str, String)> {
-    let first = args.first();
-    let setting = match method {
-        "stacksTo" => (
-            "stacksTo",
-            first.and_then(|value| builder_number(descriptor, value)),
-        ),
-        "durability" => (
-            "durability",
-            first.and_then(|value| builder_number(descriptor, value)),
-        ),
-        "rarity" => (
-            "rarity",
-            first.map(|value| {
-                let marker = expect_string(value);
-                marker.strip_prefix("rarity/").unwrap_or(marker).to_owned()
-            }),
-        ),
-        "craftingRemainingItem" | "craftingRemainder" => (
-            "craftingRemainingItem",
-            first.map(|value| expect_string(value).to_owned()),
-        ),
-        "fireResistant" => (
-            "fireResistant",
-            Some(match first {
-                Some(Value::Int(flag)) if *flag == 0 => "false".to_owned(),
-                _ => "true".to_owned(),
-            }),
-        ),
+/// What one `Item$Properties` / `BlockBehaviour$Properties` call that returns the builder does to
+/// its record (review16 R1). Every method is matched by exact name and descriptor against MC 26.3
+/// (`javap -c`); a method not listed is a setter the host does not model, and may have written
+/// anything the readers answer.
+#[derive(Debug, PartialEq)]
+enum SetterEffect {
+    /// The settings the call writes, in the order 26.3 writes them, and the [`facet`]s it leaves
+    /// with values the host does not know.
+    Writes {
+        writes: Vec<(Cow<'static, str>, String)>,
+        unknown: u32,
+    },
+    /// A `null` reference argument, which 26.3 may dereference: counted, and the record knows
+    /// nothing after it.
+    Refused,
+}
+
+impl SetterEffect {
+    fn none() -> Self {
+        SetterEffect::Writes {
+            writes: Vec::new(),
+            unknown: 0,
+        }
+    }
+
+    fn unknown(facets: u32) -> Self {
+        SetterEffect::Writes {
+            writes: Vec::new(),
+            unknown: facets,
+        }
+    }
+}
+
+/// The unknown-call key of an item whose data components MC 26.3 rejects when it builds them:
+/// `Item$Properties.finalizeInitializer`'s validator (`lambda$finalizeInitializer$1`) throws
+/// `IllegalStateException("Item cannot have both durability and be stackable")` once `DAMAGE` is
+/// set and `MAX_STACK_SIZE` is over 1, e.g. `durability(250).stacksTo(16)`.
+const ITEM_COMPONENTS_INVALID: &str = "net/minecraft/world/item/Item$Properties#finalizeInitializer: Item cannot have both durability and be stackable";
+
+/// Whether the data components MC 26.3 builds from an item record fail their validator (see
+/// [`ITEM_COMPONENTS_INVALID`]): `None` when `DAMAGE` or `MAX_STACK_SIZE` is not known. The
+/// component map starts from `DataComponents.COMMON_ITEM_COMPONENTS` (`Item$Properties.<init>`),
+/// whose `MAX_STACK_SIZE` is 64 and which has no `DAMAGE`.
+pub(crate) fn item_components_invalid(row: &BuilderSettings) -> Option<bool> {
+    if row.unknown(facet::DAMAGE | facet::MAX_STACK_SIZE) {
+        return None;
+    }
+    let stack = match row.get("stacksTo") {
+        Some(text) => text.parse::<i32>().ok()?,
+        None => 64,
+    };
+    Some(row.contains_key("damage") && stack > 1)
+}
+
+/// `Item$Properties.durability(int)` (26.3 offsets 0..37): `MAX_DAMAGE`, then `MAX_STACK_SIZE = 1`,
+/// then `DAMAGE = 0`. `max_damage` is `None` when the host does not know the value: the tool and
+/// armour helpers pass their material's durability, known only for the vanilla `ToolMaterial`
+/// constants.
+fn durability_effect(max_damage: Option<i32>) -> SetterEffect {
+    let mut writes: Vec<(Cow<'static, str>, String)> = Vec::new();
+    let mut unknown = 0;
+    match max_damage {
+        Some(max_damage) => writes.push(("durability".into(), max_damage.to_string())),
+        None => unknown |= facet::MAX_DAMAGE,
+    }
+    writes.push(("stacksTo".into(), "1".into()));
+    writes.push(("damage".into(), "0".into()));
+    SetterEffect::Writes { writes, unknown }
+}
+
+/// An `int` component value (`Integer.valueOf(n)` boxed or not).
+fn component_int(value: Option<&Value>) -> Option<i32> {
+    match value {
+        Some(Value::Int(n) | Value::Boxed(Boxed::Integer(n))) => Some(*n),
+        _ => None,
+    }
+}
+
+/// One `setting = int` write, or its facet unknown when the value is not an `int`.
+fn int_write(setting: &'static str, value: Option<i32>) -> SetterEffect {
+    match value {
+        Some(value) => SetterEffect::Writes {
+            writes: vec![(setting.into(), value.to_string())],
+            unknown: 0,
+        },
+        None => SetterEffect::unknown(facet::of_setting(setting)),
+    }
+}
+
+/// The facet a data component type value is: a jar-built type, a vanilla type (its facet, `0`
+/// when nothing reads it), or [`facet::ALL`] for a value the host cannot name.
+fn component_type_facet(kind: Option<&Value>) -> u32 {
+    let Some(kind) = kind else {
+        return facet::ALL;
+    };
+    if jar_components::is_jar_component_type(kind) {
+        return facet::JAR_COMPONENTS;
+    }
+    match game_object::handle_key(kind)
+        .and_then(|key| key.strip_prefix("game/data-component-type/"))
+    {
+        Some(id) => facet::of_component(id),
+        None => facet::ALL,
+    }
+}
+
+/// `Item$Properties.component(type, value)` (26.3: `componentInitializer.add(type, value)`, the
+/// last value per type wins when the map is built).
+fn item_component_effect(descriptor: &str, args: &[Value]) -> SetterEffect {
+    // A type the jar built: its value, encoded with the type's own codec once the type is
+    // registered (`jar_components.rs`).
+    if let Some((setting, text)) = jar_components::component_setting("component", descriptor, args)
+    {
+        return SetterEffect::Writes {
+            writes: vec![(Cow::Owned(setting), text)],
+            unknown: 0,
+        };
+    }
+    let kind = args.first();
+    if matches!(kind, None | Some(Value::Ref(None))) {
+        return SetterEffect::Refused;
+    }
+    let value = args.get(1);
+    match kind
+        .and_then(game_object::handle_key)
+        .and_then(|key| key.strip_prefix("game/data-component-type/"))
+    {
         // `component(DataComponents.LORE, lore)`: the lore object, whose lines are encoded when
         // the item is registered (`StdHost::recorded_lore_json`). A `null` removes the component
         // (`DataComponentMap.Builder.set`): an empty marker, nothing declared, nothing counted.
         // Any other value is one the host did not build: [`LORE_UNKNOWN`], counted when the item
         // is registered (`StdHost::count_unencoded_lore`).
-        "component"
-            if first
-                .and_then(game_object::handle_key)
-                .is_some_and(|key| key == "game/data-component-type/minecraft:lore") =>
-        {
-            let lore = match args.get(1) {
+        Some("minecraft:lore") => {
+            let lore = match value {
                 Some(Value::Ref(None)) => String::new(),
                 Some(value) => jar_object::instance_key(value)
                     .filter(|key| jar_object::key_class(key) == Some(ITEM_LORE_CLASS))
@@ -19473,77 +19599,244 @@ fn item_builder_settings(
                     .to_owned(),
                 None => LORE_UNKNOWN.to_owned(),
             };
-            (LORE_SETTING, Some(lore))
+            SetterEffect::Writes {
+                writes: vec![(LORE_SETTING.into(), lore)],
+                unknown: 0,
+            }
         }
-        "component"
-            if first
-                .and_then(game_object::handle_key)
-                .is_some_and(|key| key == "game/data-component-type/minecraft:max_stack_size") =>
-        {
-            (
-                "stacksTo",
-                args.get(1).and_then(|value| match value {
-                    Value::Int(n) | Value::Boxed(Boxed::Integer(n)) => Some(n.to_string()),
-                    _ => None,
-                }),
-            )
-        }
-        _ => return Vec::new(),
-    };
-    setting
-        .1
-        .map(|value| vec![(setting.0, value)])
-        .unwrap_or_default()
+        // An `int`; a `null` removes the component, which no setting here spells: unknown.
+        Some("minecraft:max_stack_size") => int_write("stacksTo", component_int(value)),
+        Some("minecraft:max_damage") => int_write("durability", component_int(value)),
+        Some("minecraft:damage") => int_write("damage", component_int(value)),
+        Some(id) => SetterEffect::unknown(facet::of_component(id)),
+        None => SetterEffect::unknown(facet::ALL),
+    }
 }
 
-/// The settings one `BlockBehaviour.Properties` method records. `strength`
-/// writes both of its settings, and the one-argument form feeds both from the
-/// same value the way vanilla does; `instabreak` is `strength(0.0F)`.
-fn block_builder_settings(
+/// What one `Item$Properties` method returning the builder does (see [`SetterEffect`]). Every
+/// component-writing setter in 26.3 goes through `component(type, value)` or
+/// `delayedComponent` / `delayedHolderComponent`; the ones listed as writing nothing here write
+/// only components no reader answers (javap: `FOOD`, `CONSUMABLE`, `EQUIPPABLE`, `TOOL`, …) or
+/// fields nothing reads (`descriptionId`, `requiredFeatures`, kept in `item_required_features`).
+fn item_setter_effect(
+    tools: &tool_material::State,
     method: &str,
     descriptor: &str,
     args: &[Value],
-) -> Vec<(&'static str, String)> {
-    let first = args.first();
-    let number = |value: Option<&Value>| value.and_then(|value| builder_number(descriptor, value));
-    let mut settings = Vec::new();
-    let mut push = |key: &'static str, value: Option<String>| {
-        if let Some(value) = value {
-            settings.push((key, value));
-        }
+) -> SetterEffect {
+    let Some(params) = descriptor
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(ITEM_PROPERTIES_DESC))
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return SetterEffect::unknown(facet::ALL);
     };
-    match method {
-        "destroyTime" => push("destroyTime", number(first)),
-        "strength" if descriptor.starts_with("(FF") => {
-            push("destroyTime", number(first));
-            push("explosionResistance", number(args.get(1)));
-        }
-        "strength" => {
-            let strength = number(first);
-            push("destroyTime", strength.clone());
-            push("explosionResistance", strength);
-        }
-        "instabreak" => {
-            push("destroyTime", Some("0".to_owned()));
-            push("explosionResistance", Some("0".to_owned()));
-        }
-        "friction" => push("friction", number(first)),
-        "speedFactor" => push("speedFactor", number(first)),
-        "jumpFactor" => push("jumpFactor", number(first)),
-        "randomTicks" => push("randomTicks", Some("true".to_owned())),
-        "noOcclusion" => push("noOcclusion", Some("true".to_owned())),
-        // MC 26.3 `BlockBehaviour$Properties.noCollision()` sets both `hasCollision = false` and
-        // `canOcclude = false` (offsets 0..10).
-        "noCollision" => {
-            push("noCollision", Some("true".to_owned()));
-            push("noOcclusion", Some("true".to_owned()));
-        }
-        "requiresCorrectToolForDrops" => {
-            push("requiresCorrectToolForDrops", Some("true".to_owned()))
-        }
-        _ => {}
+    if method == "component"
+        && params == "Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;"
+    {
+        return item_component_effect(descriptor, args);
     }
-    settings
+    if args.iter().any(|arg| matches!(arg, Value::Ref(None))) {
+        return SetterEffect::Refused;
+    }
+    const ARMOR_MATERIAL: &str = "Lnet/minecraft/world/item/equipment/ArmorMaterial;";
+    let first = args.first();
+    match (method, params) {
+        ("stacksTo", "I") => int_write("stacksTo", component_int(first)),
+        ("durability", "I") => durability_effect(component_int(first)),
+        // `rarity(Rarity)`: the `Rarity` constants are `rarity/<name>` markers.
+        ("rarity", "Lnet/minecraft/world/item/Rarity;") => match first
+            .and_then(expect_ref)
+            .and_then(|marker| marker.strip_prefix("rarity/"))
+        {
+            Some(rarity) => SetterEffect::Writes {
+                writes: vec![("rarity".into(), rarity.to_owned())],
+                unknown: 0,
+            },
+            None => SetterEffect::unknown(facet::RARITY),
+        },
+        // `DAMAGE_RESISTANT` (a delayed component nothing answers); recorded for the declaration
+        // vocabulary's readers.
+        ("fireResistant", "") => SetterEffect::Writes {
+            writes: vec![("fireResistant".into(), "true".into())],
+            unknown: 0,
+        },
+        // `craftingRemainingItem = new ItemStackTemplate(item)`: not a value the declaration
+        // can name yet.
+        (
+            "craftRemainder",
+            "Lnet/minecraft/world/item/Item;" | "Lnet/minecraft/world/item/ItemStackTemplate;",
+        ) => SetterEffect::unknown(facet::CRAFT_REMAINDER),
+        (
+            "delayedComponent",
+            "Lnet/minecraft/core/component/DataComponentType;Lnet/minecraft/core/component/DataComponentInitializers$SingleComponentInitializer;",
+        )
+        | (
+            "delayedHolderComponent",
+            "Lnet/minecraft/core/component/DataComponentType;Lnet/minecraft/resources/ResourceKey;",
+        ) => SetterEffect::unknown(component_type_facet(first)),
+        // `ToolMaterial.applyToolProperties` / `applySwordProperties` → `applyCommonProperties`:
+        // `durability(this.durability)`, then `repairable`, `enchantable`, `TOOL`, `WEAPON` and
+        // `attributes`; `spear` calls `durability(material.durability())` itself. Known for the
+        // vanilla constants only.
+        ("tool", "Lnet/minecraft/world/item/ToolMaterial;Lnet/minecraft/tags/TagKey;FFF")
+        | (
+            "pickaxe" | "axe" | "hoe" | "shovel" | "sword",
+            "Lnet/minecraft/world/item/ToolMaterial;FF",
+        )
+        | ("spear", "Lnet/minecraft/world/item/ToolMaterial;FFFFFFFFF") => durability_effect(
+            first.and_then(|material| tool_material::constant_durability(tools, material)),
+        ),
+        // `humanoidArmor`: `durability(type.getDurability(material.durability()))`; `wolfArmor`:
+        // `durability(ArmorType.BODY.getDurability(material.durability()))` and later
+        // `stacksTo(1)`. No `ArmorMaterial` durability is modelled: the stack size and damage
+        // are known, the maximum damage is not.
+        (
+            "humanoidArmor",
+            "Lnet/minecraft/world/item/equipment/ArmorMaterial;Lnet/minecraft/world/item/equipment/ArmorType;",
+        )
+        | ("wolfArmor", ARMOR_MATERIAL) => durability_effect(None),
+        // `horseArmor` / `nautilusArmor`: `attributes`, `EQUIPPABLE`, then `stacksTo(1)`.
+        ("horseArmor" | "nautilusArmor", ARMOR_MATERIAL) => int_write("stacksTo", Some(1)),
+        ("food", "Lnet/minecraft/world/food/FoodProperties;")
+        | (
+            "food",
+            "Lnet/minecraft/world/food/FoodProperties;Lnet/minecraft/world/item/component/Consumable;",
+        )
+        | ("villagerFood", "I")
+        | ("usingConvertsTo", "Lnet/minecraft/world/item/Item;")
+        | ("useCooldown", "F")
+        | ("jukeboxPlayable", "Lnet/minecraft/resources/ResourceKey;")
+        | ("enchantable", "I")
+        | ("potPattern", "Lnet/minecraft/resources/ResourceKey;")
+        | ("repairable", "Lnet/minecraft/world/item/Item;" | "Lnet/minecraft/tags/TagKey;")
+        | ("equippable" | "equippableUnswappable", "Lnet/minecraft/world/entity/EquipmentSlot;")
+        | ("spawnEgg", "Lnet/minecraft/world/entity/EntityType;")
+        | ("trimMaterial", "Lnet/minecraft/resources/ResourceKey;")
+        | ("signText", "")
+        | (
+            "cookingFuel" | "brewingFuel" | "compostable",
+            "Lnet/minecraft/resources/ResourceKey;",
+        )
+        | (
+            "requiredFeatures",
+            "[Lnet/minecraft/world/flag/FeatureFlag;" | "Lnet/minecraft/world/flag/FeatureFlagSet;",
+        )
+        | ("overrideDescription", "Ljava/lang/String;")
+        | ("useBlockDescriptionPrefix" | "useItemDescriptionPrefix", "")
+        | ("attributes", "Lnet/minecraft/world/item/component/ItemAttributeModifiers;")
+        | ("loweredMobVisibility", "[Lnet/minecraft/resources/ResourceKey;") => {
+            SetterEffect::none()
+        }
+        _ => SetterEffect::unknown(facet::ALL),
+    }
+}
+
+/// `Math.max(0.0F, value)` as `explosionResistance(float)` applies it (26.3): `NaN` stays `NaN`,
+/// `-0.0F` and every negative value become `0.0F`.
+fn java_max_zero(value: f32) -> f32 {
+    if value.is_nan() || value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// What one `BlockBehaviour$Properties` method returning the builder does (see [`SetterEffect`]).
+/// The fields a reader reads (`hasCollision`, `canOcclude`, `destroyTime`, `explosionResistance`,
+/// `friction`, `speedFactor`, `jumpFactor`, `isRandomlyTicking`, `requiresCorrectToolForDrops`)
+/// are written only by the setters modelled here and the copies (26.3 javap `putfield`); the
+/// methods listed as writing nothing write only fields nothing here reads. A `float` is recorded
+/// as its `f32` shortest text (`strength(2.0F)` records `2`, `friction(0.6F)` `0.6`, never
+/// `0.6000000238418579`): it lands in the declaration's properties.
+fn block_setter_effect(method: &str, descriptor: &str, args: &[Value]) -> SetterEffect {
+    let Some(params) = descriptor
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(BLOCK_PROPERTIES_DESC))
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return SetterEffect::unknown(facet::ALL);
+    };
+    if args.iter().any(|arg| matches!(arg, Value::Ref(None))) {
+        return SetterEffect::Refused;
+    }
+    let float = |index: usize| {
+        args.get(index)
+            .and_then(boxed_float)
+            .map(|value| value as f32)
+    };
+    let mut writes: Vec<(Cow<'static, str>, String)> = Vec::new();
+    let mut unknown = 0;
+    let mut write = |setting: &'static str, value: Option<f32>| match value {
+        Some(value) => writes.push((setting.into(), value.to_string())),
+        None => unknown |= facet::of_setting(setting),
+    };
+    match (method, params) {
+        ("destroyTime", "F") => write("destroyTime", float(0)),
+        ("explosionResistance", "F") => write("explosionResistance", float(0).map(java_max_zero)),
+        // `strength(a, b)`: `destroyTime(a).explosionResistance(b)`; `strength(a)` is
+        // `strength(a, a)`; `instabreak()` is `strength(0.0F)`.
+        ("strength", "FF") => {
+            write("destroyTime", float(0));
+            write("explosionResistance", float(1).map(java_max_zero));
+        }
+        ("strength", "F") => {
+            write("destroyTime", float(0));
+            write("explosionResistance", float(0).map(java_max_zero));
+        }
+        ("instabreak", "") => {
+            write("destroyTime", Some(0.0));
+            write("explosionResistance", Some(0.0));
+        }
+        ("friction", "F") => write("friction", float(0)),
+        ("speedFactor", "F") => write("speedFactor", float(0)),
+        ("jumpFactor", "F") => write("jumpFactor", float(0)),
+        ("randomTicks", "") => writes.push(("randomTicks".into(), "true".into())),
+        ("noOcclusion", "") => writes.push(("noOcclusion".into(), "true".into())),
+        // `noCollision()`: `hasCollision = false`, `canOcclude = false` (offsets 0..10).
+        ("noCollision", "") => {
+            writes.push(("noCollision".into(), "true".into()));
+            writes.push(("noOcclusion".into(), "true".into()));
+        }
+        ("requiresCorrectToolForDrops", "") => {
+            writes.push(("requiresCorrectToolForDrops".into(), "true".into()))
+        }
+        (
+            "mapColor",
+            "Lnet/minecraft/world/item/DyeColor;"
+            | "Lnet/minecraft/world/level/material/MapColor;"
+            | "Ljava/util/function/Function;",
+        )
+        | ("bounceRestitution" | "fallDistanceReduction", "F")
+        | ("sound", "Lnet/minecraft/world/level/block/SoundType;")
+        | ("lightLevel", "Ljava/util/function/ToIntFunction;")
+        | (
+            "dynamicShape" | "noLootTable" | "ignitedByLava" | "liquid" | "forceSolidOn"
+            | "forceSolidOff" | "air" | "noTerrainParticles" | "replaceable",
+            "",
+        )
+        | ("overrideLootTable", "Ljava/util/Optional;")
+        | ("pushReaction", "Lnet/minecraft/world/level/material/PushReaction;")
+        | (
+            "isValidSpawn" | "isViewBlocking",
+            "Lnet/minecraft/world/level/block/state/BlockBehaviour$StateArgumentPredicate;",
+        )
+        | (
+            "isRedstoneConductor" | "isSuffocating",
+            "Lnet/minecraft/world/level/block/state/BlockBehaviour$StatePredicate;",
+        )
+        | ("postProcess", "Lnet/minecraft/world/level/block/state/BlockBehaviour$PostProcess;")
+        | ("emissiveRendering", "Ljava/util/function/Predicate;")
+        | ("offsetType", "Lnet/minecraft/world/level/block/state/BlockBehaviour$OffsetType;")
+        | ("requiredFeatures", "[Lnet/minecraft/world/flag/FeatureFlag;")
+        | (
+            "instrument",
+            "Lnet/minecraft/world/level/block/state/properties/NoteBlockInstrument;",
+        )
+        | ("overrideDescription", "Ljava/lang/String;") => {}
+        _ => unknown = facet::ALL,
+    }
+    SetterEffect::Writes { writes, unknown }
 }
 
 /// Translate a recorded item chain into the property vocabulary the content
@@ -68556,6 +68849,9 @@ mandatory = true
     /// Round 16: a builder holds at most `MAX_BUILDER_PROPERTIES` distinct settings. A setter
     /// past that used to be dropped silently, so the constructor answered from a chain missing
     /// it; it is counted now (a held setting is still updated: `builder_settings.rs` test).
+    /// Round 17 (review16 R3): the call that overflows drops the builder's row, so the builder is
+    /// untracked as one past the row backstop: its constructor is counted too, instead of
+    /// answering from the record that missed the 17th setting.
     #[test]
     fn r16_setting_past_the_per_builder_bound_is_counted() {
         const ITEM_PROPS: &str = "net/minecraft/world/item/Item$Properties";
@@ -68584,11 +68880,580 @@ mandatory = true
             1,
             "a dropped setting is counted"
         );
+        // The builder is untracked now: no record answers for it.
+        assert_eq!(host.item_properties(&format!("{ITEM_PROPS}#1")), None);
+        host.invoke_instance(
+            &r14_call(
+                ITEM_PROPS,
+                "setId",
+                "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/item/Item$Properties;",
+            ),
+            &builder,
+            &[host_ids::resource_key_named("minecraft:item", "demo:full")],
+        )
+        .unwrap();
+        let item = Value::Host(HostRef::new(HostKind::JarObject, "demo/MyItem#1"));
+        host.invoke_instance(
+            &r14_call(
+                "net/minecraft/world/item/Item",
+                "<init>",
+                "(Lnet/minecraft/world/item/Item$Properties;)V",
+            ),
+            &item,
+            std::slice::from_ref(&builder),
+        )
+        .unwrap();
         assert_eq!(
-            host.item_properties(&format!("{ITEM_PROPS}#1"))
-                .unwrap()
-                .get("stacksTo"),
+            host.unknown_host_call_count(),
+            3,
+            "the untracked builder's `setId` and its item's constructor are counted"
+        );
+        assert_eq!(host.item_properties("demo/MyItem#1"), None);
+    }
+
+    const R17_ITEM_PROPS: &str = "net/minecraft/world/item/Item$Properties";
+    const R17_ITEM_PROPS_DESC: &str = "Lnet/minecraft/world/item/Item$Properties;";
+    const R17_BLOCK_PROPS: &str = "net/minecraft/world/level/block/state/BlockBehaviour$Properties";
+    const R17_BLOCK_PROPS_DESC: &str =
+        "Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
+    const R17_REGISTER: &str = "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;";
+
+    fn r17_register(host: &mut StdHost, registry: &str, id: &str, value: &Value) {
+        let registry = Host::get_static(
+            host,
+            &r14_call(
+                "net/minecraft/core/registries/BuiltInRegistries",
+                registry,
+                "Lnet/minecraft/core/DefaultedRegistry;",
+            ),
+        )
+        .unwrap();
+        Host::invoke(
+            host,
+            &r14_call("net/minecraft/core/Registry", "register", R17_REGISTER),
+            &[registry, identifier_value("demo", id), value.clone()],
+        )
+        .unwrap();
+    }
+
+    /// `new Item(new Item.Properties().setId(demo:<id>).<chain>)`, registered as `demo:<id>`.
+    /// Each chain step is `(name, parameter descriptors, arguments)`.
+    fn r17_item(host: &mut StdHost, serial: usize, id: &str, chain: &[(&str, &str, Vec<Value>)]) {
+        let builder = Value::Host(HostRef::new(
+            HostKind::JarObject,
+            format!("{R17_ITEM_PROPS}#{serial}"),
+        ));
+        host.invoke_instance(&r14_call(R17_ITEM_PROPS, "<init>", "()V"), &builder, &[])
+            .unwrap();
+        host.invoke_instance(
+            &r14_call(
+                R17_ITEM_PROPS,
+                "setId",
+                &format!("(Lnet/minecraft/resources/ResourceKey;){R17_ITEM_PROPS_DESC}"),
+            ),
+            &builder,
+            &[host_ids::resource_key_named(
+                "minecraft:item",
+                &format!("demo:{id}"),
+            )],
+        )
+        .unwrap();
+        for (name, params, args) in chain {
+            host.invoke_instance(
+                &r14_call(
+                    R17_ITEM_PROPS,
+                    name,
+                    &format!("({params}){R17_ITEM_PROPS_DESC}"),
+                ),
+                &builder,
+                args,
+            )
+            .unwrap();
+        }
+        let item = Value::Host(HostRef::new(
+            HostKind::JarObject,
+            format!("demo/MyItem#{serial}"),
+        ));
+        host.invoke_instance(
+            &r14_call(ITEM_CLASS, "<init>", &format!("({R17_ITEM_PROPS_DESC})V")),
+            &item,
+            std::slice::from_ref(&builder),
+        )
+        .unwrap();
+        r17_register(host, "ITEM", id, &item);
+    }
+
+    /// `prototype_component` of `demo:<id>` as an `int`: `Some(Some(n))`, `Some(None)` for
+    /// absent, `None` when it is not known (a read counts).
+    fn r17_int_component(host: &StdHost, id: &str, component: &str) -> Option<Option<i32>> {
+        crate::recipe_models::prototype_component(host, &format!("demo:{id}"), component).map(
+            |value| {
+                value.map(|value| match value {
+                    Value::Boxed(Boxed::Integer(n)) | Value::Int(n) => n,
+                    other => panic!("{component} is not an int: {other:?}"),
+                })
+            },
+        )
+    }
+
+    fn r17_declaration<'a>(
+        host: &'a StdHost,
+        registry: &str,
+        id: &str,
+    ) -> Option<&'a RegistryDeclaration> {
+        host.registrations()
+            .iter()
+            .rev()
+            .find(|entry| entry.registry == registry && entry.id == format!("demo:{id}"))
+            .and_then(|entry| entry.declaration.as_ref())
+    }
+
+    /// Round 17 (review16 R1): `Item$Properties.sword/pickaxe/axe/…(ToolMaterial, …)` call
+    /// `durability(material.durability())`, which writes `MAX_DAMAGE`, `MAX_STACK_SIZE` 1 and
+    /// `DAMAGE` 0 (26.3 bytecode). These setters used to return the builder with nothing
+    /// recorded: `sword(IRON, …)` answered max stack 64 and no damage (real: 1 and 250) with 0
+    /// counts. A vanilla `ToolMaterial` constant's durability is known; a jar's own material's
+    /// is not, so its maximum damage is counted while its stack size (1) stays exact.
+    #[test]
+    fn r17_r1_tool_helpers_run_durability() {
+        const TOOL_MATERIAL: &str = "Lnet/minecraft/world/item/ToolMaterial;";
+        let mut host = StdHost::new();
+        let iron = Value::Host(HostRef::new(
+            HostKind::JarObject,
+            "net/minecraft/world/item/ToolMaterial#7",
+        ));
+        tool_material::set_constant_for_test(&mut host.tool_material, "IRON", iron.clone());
+        r17_item(
+            &mut host,
+            1,
+            "iron_sword",
+            &[(
+                "sword",
+                &format!("{TOOL_MATERIAL}FF"),
+                vec![iron.clone(), Value::Float(3.0), Value::Float(-2.4)],
+            )],
+        );
+        r17_item(
+            &mut host,
+            2,
+            "iron_pick",
+            &[(
+                "pickaxe",
+                &format!("{TOOL_MATERIAL}FF"),
+                vec![iron.clone(), Value::Float(1.0), Value::Float(-2.8)],
+            )],
+        );
+        assert_eq!(
+            host.unknown_host_call_count(),
+            0,
+            "{:?}",
+            host.unknown_host_calls()
+        );
+        for id in ["iron_sword", "iron_pick"] {
+            assert_eq!(
+                r17_int_component(&host, id, "minecraft:max_stack_size"),
+                Some(Some(1))
+            );
+            assert_eq!(
+                r17_int_component(&host, id, "minecraft:max_damage"),
+                Some(Some(250))
+            );
+            assert_eq!(
+                r17_int_component(&host, id, "minecraft:damage"),
+                Some(Some(0))
+            );
+            assert_eq!(
+                r17_declaration(&host, "minecraft:item", id),
+                Some(&RegistryDeclaration::Item {
+                    template: "minecraft:stick".into(),
+                    properties: BTreeMap::from([("max_stack_size".into(), "1".into())]),
+                })
+            );
+        }
+
+        // A jar's own `new ToolMaterial(..)`: stack size 1 and damage 0 are known, the maximum
+        // damage is not.
+        let jar_material = Value::Host(HostRef::new(HostKind::JarObject, "demo/Materials#3"));
+        r17_item(
+            &mut host,
+            3,
+            "ruby_sword",
+            &[(
+                "sword",
+                &format!("{TOOL_MATERIAL}FF"),
+                vec![jar_material, Value::Float(3.0), Value::Float(-2.4)],
+            )],
+        );
+        assert_eq!(
+            r17_int_component(&host, "ruby_sword", "minecraft:max_stack_size"),
+            Some(Some(1))
+        );
+        assert_eq!(
+            r17_int_component(&host, "ruby_sword", "minecraft:damage"),
+            Some(Some(0))
+        );
+        assert_eq!(
+            r17_int_component(&host, "ruby_sword", "minecraft:max_damage"),
             None
+        );
+    }
+
+    /// Round 17 (review16 R1): `durability(n)` writes `MAX_STACK_SIZE` 1 after `MAX_DAMAGE`, and
+    /// the last write of a component wins. `stacksTo(16).durability(250)` stacks to 1 (it used to
+    /// answer 16). `durability(250).stacksTo(16)` builds components 26.3 rejects
+    /// (`finalizeInitializer`: "Item cannot have both durability and be stackable"): its
+    /// constructor and every settings answer are counted, and nothing is declared.
+    #[test]
+    fn r17_r1_durability_and_stacks_to_last_write_wins() {
+        let mut host = StdHost::new();
+        r17_item(
+            &mut host,
+            1,
+            "then_durability",
+            &[
+                ("stacksTo", "I", vec![Value::Int(16)]),
+                ("durability", "I", vec![Value::Int(250)]),
+            ],
+        );
+        assert_eq!(
+            host.unknown_host_call_count(),
+            0,
+            "{:?}",
+            host.unknown_host_calls()
+        );
+        assert_eq!(
+            r17_int_component(&host, "then_durability", "minecraft:max_stack_size"),
+            Some(Some(1))
+        );
+        assert_eq!(
+            r17_int_component(&host, "then_durability", "minecraft:max_damage"),
+            Some(Some(250))
+        );
+        assert_eq!(
+            r17_declaration(&host, "minecraft:item", "then_durability"),
+            Some(&RegistryDeclaration::Item {
+                template: "minecraft:stick".into(),
+                properties: BTreeMap::from([("max_stack_size".into(), "1".into())]),
+            })
+        );
+
+        r17_item(
+            &mut host,
+            2,
+            "then_stacks",
+            &[
+                ("durability", "I", vec![Value::Int(250)]),
+                ("stacksTo", "I", vec![Value::Int(16)]),
+            ],
+        );
+        let calls = host.unknown_host_calls();
+        assert!(
+            calls.iter().any(|(key, _)| key == ITEM_COMPONENTS_INVALID),
+            "the constructor of an invalid item is counted: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(key, _)| key
+                    .starts_with("net/minecraft/core/Registry#register minecraft:item")),
+            "its declaration is counted: {calls:?}"
+        );
+        assert_eq!(
+            r17_declaration(&host, "minecraft:item", "then_stacks"),
+            None
+        );
+        assert_eq!(
+            r17_int_component(&host, "then_stacks", "minecraft:max_stack_size"),
+            None
+        );
+        assert_eq!(
+            r17_int_component(&host, "then_stacks", "minecraft:max_damage"),
+            None
+        );
+        assert_eq!(
+            r17_int_component(&host, "then_stacks", "minecraft:repair_cost"),
+            None
+        );
+    }
+
+    /// Round 17 (review16 R1): `horseArmor` / `nautilusArmor` end in `stacksTo(1)`;
+    /// `humanoidArmor` / `wolfArmor` run `durability(..)` with the armour material's durability,
+    /// which the host does not model (stack size 1 known, maximum damage counted).
+    #[test]
+    fn r17_r1_armour_helpers_stack_to_one() {
+        const ARMOR_MATERIAL: &str = "Lnet/minecraft/world/item/equipment/ArmorMaterial;";
+        let mut host = StdHost::new();
+        let material = Value::Host(HostRef::new(HostKind::JarObject, "demo/Armor#1"));
+        r17_item(
+            &mut host,
+            1,
+            "horse_armor",
+            &[("horseArmor", ARMOR_MATERIAL, vec![material.clone()])],
+        );
+        let helmet = Value::Ref(Some(
+            "net/minecraft/world/item/equipment/ArmorType.HELMET".into(),
+        ));
+        r17_item(
+            &mut host,
+            2,
+            "helmet",
+            &[(
+                "humanoidArmor",
+                &format!("{ARMOR_MATERIAL}Lnet/minecraft/world/item/equipment/ArmorType;"),
+                vec![material, helmet],
+            )],
+        );
+        assert_eq!(
+            host.unknown_host_call_count(),
+            0,
+            "{:?}",
+            host.unknown_host_calls()
+        );
+        assert_eq!(
+            r17_int_component(&host, "horse_armor", "minecraft:max_stack_size"),
+            Some(Some(1))
+        );
+        assert_eq!(
+            r17_int_component(&host, "horse_armor", "minecraft:max_damage"),
+            Some(None)
+        );
+        assert_eq!(
+            r17_int_component(&host, "helmet", "minecraft:max_stack_size"),
+            Some(Some(1))
+        );
+        assert_eq!(
+            r17_int_component(&host, "helmet", "minecraft:max_damage"),
+            None
+        );
+    }
+
+    /// Round 17 (review16 R1): a setter the host does not model may write any component, so the
+    /// record it ran on knows nothing any more: every settings answer is counted (it used to
+    /// return the builder and answer the defaults with 0 counts), and the item is not declared.
+    /// A setter that writes only components no reader answers (`food`) changes nothing.
+    #[test]
+    fn r17_r1_unmodelled_item_setter_counts_its_readers() {
+        let mut host = StdHost::new();
+        r17_item(
+            &mut host,
+            1,
+            "mystery",
+            &[
+                ("stacksTo", "I", vec![Value::Int(16)]),
+                ("setNoCombineRepair", "", vec![]),
+            ],
+        );
+        assert_eq!(r17_declaration(&host, "minecraft:item", "mystery"), None);
+        assert_eq!(
+            host.unknown_host_call_count(),
+            1,
+            "{:?}",
+            host.unknown_host_calls()
+        );
+        for component in [
+            "minecraft:max_stack_size",
+            "minecraft:max_damage",
+            "minecraft:damage",
+            "minecraft:repair_cost",
+        ] {
+            assert_eq!(
+                r17_int_component(&host, "mystery", component),
+                None,
+                "{component}"
+            );
+        }
+        assert_eq!(
+            crate::recipe_models::prototype_component(
+                &host,
+                "demo:mystery",
+                "minecraft:custom_name"
+            ),
+            None
+        );
+
+        let food = Value::Host(HostRef::new(HostKind::JarObject, "demo/Foods#1"));
+        r17_item(
+            &mut host,
+            2,
+            "snack",
+            &[
+                ("stacksTo", "I", vec![Value::Int(16)]),
+                (
+                    "food",
+                    "Lnet/minecraft/world/food/FoodProperties;",
+                    vec![food],
+                ),
+            ],
+        );
+        assert_eq!(
+            host.unknown_host_call_count(),
+            1,
+            "{:?}",
+            host.unknown_host_calls()
+        );
+        assert_eq!(
+            r17_int_component(&host, "snack", "minecraft:max_stack_size"),
+            Some(Some(16))
+        );
+        assert_eq!(
+            r17_int_component(&host, "snack", "minecraft:repair_cost"),
+            Some(Some(0))
+        );
+    }
+
+    /// `new Block(<factory>.setId(demo:<id>).<chain>)`, registered as `demo:<id>`; the factory is
+    /// `of()` or a copy of `source`.
+    fn r17_block(
+        host: &mut StdHost,
+        serial: usize,
+        id: &str,
+        factory: (&str, Option<&Value>),
+        chain: &[(&str, &str, Vec<Value>)],
+    ) -> String {
+        let (factory, source) = factory;
+        let builder = match source {
+            None => host
+                .invoke(
+                    &r14_call(R17_BLOCK_PROPS, factory, &format!("(){R17_BLOCK_PROPS_DESC}")),
+                    &[],
+                )
+                .unwrap(),
+            Some(source) => host
+                .invoke(
+                    &r14_call(
+                        R17_BLOCK_PROPS,
+                        factory,
+                        &format!(
+                            "(Lnet/minecraft/world/level/block/state/BlockBehaviour;){R17_BLOCK_PROPS_DESC}"
+                        ),
+                    ),
+                    std::slice::from_ref(source),
+                )
+                .unwrap(),
+        };
+        let mut steps = vec![(
+            "setId",
+            "Lnet/minecraft/resources/ResourceKey;".to_owned(),
+            vec![host_ids::resource_key_named(
+                "minecraft:block",
+                &format!("demo:{id}"),
+            )],
+        )];
+        steps.extend(
+            chain
+                .iter()
+                .map(|(name, params, args)| (*name, (*params).to_owned(), args.clone())),
+        );
+        for (name, params, args) in steps {
+            host.invoke_instance(
+                &r14_call(
+                    R17_BLOCK_PROPS,
+                    name,
+                    &format!("({params}){R17_BLOCK_PROPS_DESC}"),
+                ),
+                &builder,
+                &args,
+            )
+            .unwrap();
+        }
+        let marker = format!("demo/MyBlock#{serial}");
+        let block = Value::Host(HostRef::new(HostKind::JarObject, marker.clone()));
+        host.invoke_instance(
+            &r14_call(BLOCK_CLASS, "<init>", &format!("({R17_BLOCK_PROPS_DESC})V")),
+            &block,
+            std::slice::from_ref(&builder),
+        )
+        .unwrap();
+        r17_register(host, "BLOCK", id, &block);
+        marker
+    }
+
+    /// Round 17 (review16 R1), block side: a copy (`ofFullCopy` / `ofLegacyCopy`) holds its
+    /// source's `hasCollision`, `destroyTime`, … which the host cannot read, and an unmodelled
+    /// setter may write any field: what they leave unknown is counted (collision, the
+    /// declaration), and a setter that writes a field makes that field known again.
+    /// `explosionResistance` applies `Math.max(0.0F, v)`.
+    #[test]
+    fn r17_r1_block_copies_and_unmodelled_setters_are_counted() {
+        let mut host = StdHost::new();
+        let stone = crate::game_object::server_value("game/block/minecraft:stone".to_owned());
+
+        let full = r17_block(&mut host, 1, "full", ("ofFullCopy", Some(&stone)), &[]);
+        assert_eq!(host.block_has_collision_by_marker(&full), None);
+        assert_eq!(r17_declaration(&host, "minecraft:block", "full"), None);
+        assert_eq!(
+            host.unknown_host_call_count(),
+            1,
+            "{:?}",
+            host.unknown_host_calls()
+        );
+
+        let legacy = r17_block(
+            &mut host,
+            2,
+            "legacy",
+            ("ofLegacyCopy", Some(&stone)),
+            &[
+                ("noCollision", "", vec![]),
+                ("strength", "F", vec![Value::Float(1.0)]),
+                ("friction", "F", vec![Value::Float(0.6)]),
+                ("requiresCorrectToolForDrops", "", vec![]),
+            ],
+        );
+        // `noCollision` wrote `hasCollision` and `canOcclude`; `speedFactor` and `randomTicks`
+        // (copied, not written) are read by nothing the declaration carries.
+        assert_eq!(host.block_has_collision_by_marker(&legacy), Some(false));
+        assert!(r17_declaration(&host, "minecraft:block", "legacy").is_some());
+        assert_eq!(
+            host.unknown_host_call_count(),
+            1,
+            "{:?}",
+            host.unknown_host_calls()
+        );
+
+        let mystery = r17_block(
+            &mut host,
+            3,
+            "mystery",
+            ("of", None),
+            &[
+                ("strength", "F", vec![Value::Float(1.0)]),
+                ("setFlammable", "", vec![]),
+            ],
+        );
+        assert_eq!(host.block_has_collision_by_marker(&mystery), None);
+        assert_eq!(r17_declaration(&host, "minecraft:block", "mystery"), None);
+        assert_eq!(
+            host.unknown_host_call_count(),
+            2,
+            "{:?}",
+            host.unknown_host_calls()
+        );
+
+        let plain = r17_block(
+            &mut host,
+            4,
+            "plain",
+            ("of", None),
+            &[
+                ("explosionResistance", "F", vec![Value::Float(-3.0)]),
+                (
+                    "sound",
+                    "Lnet/minecraft/world/level/block/SoundType;",
+                    vec![Value::Ref(Some("sound/stone".into()))],
+                ),
+            ],
+        );
+        assert_eq!(host.block_has_collision_by_marker(&plain), Some(true));
+        assert_eq!(
+            host.block_properties(&plain),
+            Some(BTreeMap::from([("explosionResistance".into(), "0".into())]))
+        );
+        assert_eq!(
+            host.unknown_host_call_count(),
+            2,
+            "{:?}",
+            host.unknown_host_calls()
         );
     }
 }

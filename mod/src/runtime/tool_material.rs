@@ -105,6 +105,26 @@ pub(crate) fn static_field(
     state.handles.insert(r.name.clone(), v.clone());
     Some(Ok(v))
 }
+/// The `durability()` of `value` when it is a constant this model handed out (`ToolMaterial.IRON`
+/// is 250, from the 26.3 `<clinit>`): what `Item$Properties.sword(material, ..)` and the other
+/// tool helpers pass to `durability(int)` (review16 R1). `None` for a jar's own
+/// `new ToolMaterial(..)` or any other value.
+pub(crate) fn constant_durability(state: &State, value: &Value) -> Option<i32> {
+    let name = state
+        .handles
+        .iter()
+        .find_map(|(name, handle)| (handle == value).then_some(name))?;
+    row(name).map(|row| row.durability)
+}
+
+/// Hand out `value` as the constant `name` (tests: a constant normally needs the heap's
+/// allocator, `static_field`).
+#[cfg(test)]
+pub(crate) fn set_constant_for_test(state: &mut State, name: &str, value: Value) {
+    assert!(row(name).is_some(), "not a ToolMaterial constant: {name}");
+    state.handles.insert(name.to_owned(), value);
+}
+
 pub(crate) fn instance_call(
     state: &mut State,
     r: &MethodRef,

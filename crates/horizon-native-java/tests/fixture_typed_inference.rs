@@ -227,8 +227,10 @@ import net.minecraft.world.level.block.state.BlockBehaviour;
 public final class TypedInferenceMod implements ModInitializer {
     @Override
     public void onInitialize() {
-        // 16 per stack, 32 durability, rare: only max_stack_size and rarity
-        // have a content-loader key, so durability stays in the host record.
+        // 32 durability, rare. `durability` writes `MAX_STACK_SIZE` 1 after
+        // `stacksTo(16)` (26.3 `Item$Properties.durability`), so the wand stacks
+        // to 1. Only max_stack_size and rarity have a content-loader key, so
+        // durability stays in the host record.
         Item wand = new Item(new Item.Properties().setId(net.minecraft.resources.ResourceKey.create(net.minecraft.resources.ResourceKey.createRegistryKey(net.minecraft.resources.Identifier.withDefaultNamespace("item")), net.minecraft.resources.Identifier.fromNamespaceAndPath("fixture", "item"))).stacksTo(16).durability(32).rarity(Rarity.RARE));
         Registry.register(Registries.ITEM, Identifier.fromNamespaceAndPath("fixture", "wand"), wand);
 
@@ -357,7 +359,8 @@ fn fabric_fixture_infers_typed_item_and_block_declarations() {
         Some(RegistryDeclaration::Item {
             template: "minecraft:stick".into(),
             properties: BTreeMap::from([
-                ("max_stack_size".into(), "16".into()),
+                // Not 16: `durability(32)` came after `stacksTo(16)` (review16 R1).
+                ("max_stack_size".into(), "1".into()),
                 ("rarity".into(), "rare".into()),
             ]),
         })
@@ -372,9 +375,10 @@ fn fabric_fixture_infers_typed_item_and_block_declarations() {
     assert_eq!(
         host.item_properties(wand_marker),
         Some(BTreeMap::from([
+            ("damage".into(), "0".into()),
             ("durability".into(), "32".into()),
             ("rarity".into(), "rare".into()),
-            ("stacksTo".into(), "16".into()),
+            ("stacksTo".into(), "1".into()),
         ]))
     );
 
@@ -1107,8 +1111,16 @@ fn r15_one_call_builds_1200_blocks_and_1200_items_body() {
          RSS {rss_before:?} -> {rss_after:?} KiB"
     );
 
+    // Unchanged row counts alone would also pass if the churn's items never got rows: a
+    // collection must actually have run during the call (review16 R5).
+    let collections = host.collection_count();
     jar.invoke_method_with_args("demo/ManyMod", "churnItems", "()V", None, &[], &mut host)
         .unwrap();
+    assert!(
+        host.collection_count() > collections,
+        "the churn must trigger a collection ({collections} before, {} after)",
+        host.collection_count()
+    );
     assert_eq!(
         host.unknown_host_call_count(),
         0,
