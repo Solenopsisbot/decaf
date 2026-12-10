@@ -3976,8 +3976,10 @@ mod tests {
         );
 
         let mut host = StdHost::new();
-        let mut heap = JavaHeap::default();
-        heap.next_object = 10_000;
+        let mut heap = JavaHeap {
+            next_object: 10_000,
+            ..Default::default()
+        };
         // A live item (a static names it), its lore component and its id key.
         let live = "net/minecraft/world/item/Item#1";
         std::sync::Arc::make_mut(&mut host.persistent_static_fields).insert(
