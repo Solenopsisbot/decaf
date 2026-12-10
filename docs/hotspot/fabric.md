@@ -202,8 +202,10 @@ marks every launch jar's `/horizon/mods/<file>` and the whole `/horizon/game/.fa
 (`StdHost::mark_presented_paths_unknown`, the model's `?unknown-path:` marks), for every launch, exact or not. So every read,
 attribute probe, listing and change of those paths is counted, never answered absent and never silently written; and
 because the marks sit under `/horizon/mods` and `/horizon/game`, a listing of either folder (`Files.list`, `walk`,
-`newDirectoryStream`, `File#list`, `#listFiles`) is counted too. That listing lie predates r8: `getModsDir` has handed mods
-`/horizon/mods` since before the presented install, and listing it answered an empty folder. `/horizon/mods` itself is
+`newDirectoryStream`, `File#list`, `#listFiles`) is counted too. Part of that listing lie predates r8: `getModsDir` has
+handed mods `/horizon/mods` since before the presented install. `Files.list` (lazy, always counted) and
+`newDirectoryStream` (outside the model) were already counted, but `File#list` and `#listFiles` were answered from the
+model, which holds none of the launch's jars (read from the code; not run with the marks reverted). `/horizon/mods` itself is
 not marked: its own existence and type are answered as before. Nothing is made exact: the files' sizes and bytes would have to be
 served from Decaf's copies, which this round does not oracle-check.
 
