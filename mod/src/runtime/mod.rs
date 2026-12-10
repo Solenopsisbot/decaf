@@ -20,7 +20,7 @@ use std::{
     time::Instant,
 };
 
-use builder_settings::{BuilderRow, BuilderSettings, facet};
+use builder_settings::{BuilderRow, BuilderSettings, facet, uncarried};
 
 #[cfg(test)]
 static TEST_STDOUT_TRACE: Mutex<String> = Mutex::new(String::new());
@@ -336,6 +336,9 @@ pub use parked_threads::ParkedThread;
 #[cfg(test)]
 #[path = "allocation_numbers_tests.rs"]
 mod allocation_numbers_tests;
+#[cfg(test)]
+#[path = "builder_models_jar_tests.rs"]
+mod builder_models_jar_tests;
 mod fx_hash;
 #[cfg(test)]
 #[path = "host_minted_keys_tests.rs"]
@@ -343,6 +346,7 @@ mod host_minted_keys_tests;
 #[cfg(test)]
 #[path = "memo_cache_tests.rs"]
 mod memo_cache_tests;
+mod primitive_origin;
 mod priority_queue;
 mod pure_helpers;
 mod random_source;
@@ -4391,6 +4395,10 @@ const INFERRED_BLOCK_TEMPLATE: &str = "minecraft:stone";
 /// A constructor whose object's row cannot be stored is counted too.
 pub const MAX_PROPERTY_BUILDER_ROWS: usize = 1 << 16;
 
+/// Interpreter call sites [`StdHost`] records as having counted something
+/// (`primitive_origin.rs`) before it treats every call result as possibly a placeholder.
+const MAX_COUNTED_SITES: usize = 1 << 14;
+
 #[cfg(test)]
 thread_local! {
     /// A lib test's own backstop ([`property_builder_row_cap`]): the F1 tests overflow a small
@@ -4745,6 +4753,24 @@ pub struct StdHost {
     /// copy (`ofFullCopy` / `ofLegacyCopy`) records the fields it copied as unknown
     /// (`builder_settings::facet`), until a setter writes them.
     block_property_builders: BTreeMap<String, BuilderRow>,
+    /// Whether a counted call has answered a numeric primitive (`int`, `long`, `float`,
+    /// `double`, `short`, `byte`, `char`) in this session (review17 F2). The answer is the
+    /// host's neutral `0`, and a primitive carries no mark of where it came from, so from then
+    /// on any numeric builder-setter argument may be (or be derived from) that placeholder: it
+    /// is written unknown unless the interpreter proved it is made only of constants and of
+    /// call results that were not counted ([`Self::clean_primitive_args`]). `boolean`s are not
+    /// numeric here: one reaches a number only through a branch (an implicit flow, which this
+    /// does not follow).
+    counted_numeric_answered: bool,
+    /// The call the interpreter is about to dispatch and the numeric arguments it proved do not
+    /// come from a counted call (bit `i` for argument `i`, `primitive_origin.rs`): the one call
+    /// that may write them as known after [`Self::counted_numeric_answered`]. Taken by the call.
+    clean_primitive_args: Option<(MethodRef, u64)>,
+    /// Interpreter call sites, as (frame id, invoke pc), at which a call counted something
+    /// (`primitive_origin.rs`): a result of one may be a placeholder. Kept for the session up to
+    /// [`MAX_COUNTED_SITES`]; past it every call site reads as counted.
+    counted_sites: std::collections::HashSet<(u64, u32)>,
+    counted_sites_overflowed: bool,
     /// Properties captured from each mod block's virtual state-definition hook.
     block_state_properties: BTreeMap<String, BTreeMap<String, StatePropertyInfo>>,
     state_definition_builders: BTreeMap<String, String>,
@@ -5254,6 +5280,10 @@ impl StdHost {
             declared_registrations: BTreeSet::new(),
             item_property_builders: BTreeMap::new(),
             block_property_builders: BTreeMap::new(),
+            counted_numeric_answered: false,
+            clean_primitive_args: None,
+            counted_sites: std::collections::HashSet::new(),
+            counted_sites_overflowed: false,
             block_state_properties: BTreeMap::new(),
             state_definition_builders: BTreeMap::new(),
             block_states: BTreeMap::new(),
@@ -5869,6 +5899,11 @@ impl StdHost {
         if result_descriptor(&r.descriptor).starts_with(['L', '[']) {
             self.has_unknown_values = true;
             self.last_unknown_reference_call = Some((r.clone(), self.unknown_host_call_count()));
+        }
+        // Its answer is the neutral `0` (or the caller's stand-in): from here a builder setter
+        // needs a proof for its numbers (review17 F1/F2 rule (a)).
+        if is_numeric_descriptor(result_descriptor(&r.descriptor)) {
+            self.counted_numeric_answered = true;
         }
     }
 
@@ -8639,6 +8674,7 @@ impl StdHost {
         }
         if registry == "minecraft:item" {
             self.count_unencoded_lore(&value, declaration.as_ref());
+            self.count_uncarried_item_components(&value, declaration.as_ref());
         }
         self.registrations.push(RegistryEntry {
             registry: registry.to_owned(),
@@ -8652,14 +8688,6 @@ impl StdHost {
         Some(holder_return.unwrap_or(value))
     }
 
-    /// Infer a typed declaration from the builder chain a registration's
-    /// value carries.
-    ///
-    /// Items and blocks have a template vocabulary here, and a data component
-    /// type the interpreter built names its builder flags
-    /// (`declarations_content`); every other registry stays opaque, because
-    /// the host has no template for it and an invented one would be content
-    /// the mod never declared.
     /// The unknown-call key of a registration whose builder record does not know a value its
     /// inferred declaration carries (`item_declaration_properties`,
     /// `block_declaration_properties`): a facet an unmodelled setter or a copy left unknown, or
@@ -8698,6 +8726,14 @@ impl StdHost {
         }
     }
 
+    /// Infer a typed declaration from the builder chain a registration's
+    /// value carries.
+    ///
+    /// Items and blocks have a template vocabulary here, and a data component
+    /// type the interpreter built names its builder flags
+    /// (`declarations_content`); every other registry stays opaque, because
+    /// the host has no template for it and an invented one would be content
+    /// the mod never declared.
     fn inferred_declaration(&self, registry: &str, value: &Value) -> Option<RegistryDeclaration> {
         if self.undeclarable_builder_record(registry, value).is_some() {
             return None;
@@ -8969,13 +9005,6 @@ impl StdHost {
         Some(format!("[{}]", encoded.join(",")))
     }
 
-    /// Counts a registered item whose builder set a lore its declaration does not carry: the
-    /// value was not an `ItemLore` the host built, the lore's list fell through its constructor
-    /// model (opaque, or over 256 lines), or a line holds content `ComponentSerialization.CODEC`
-    /// is not modelled for ([`Self::recorded_lore_json`] answered `None`). The declaration then
-    /// has no `minecraft:lore`, so the run must not read as clean (#668 review).
-    /// Only an item declared from its builder is asked: one with no inferred declaration (an
-    /// id the jar's metadata adapts, or one the host could not name) declares no components.
     /// Counts an item built from a record whose data components MC 26.3 will reject when it
     /// builds them ([`ITEM_COMPONENTS_INVALID`]). The constructor itself succeeds in 26.3 (the
     /// components are built later, from `DataComponentInitializers`), so it is still answered,
@@ -8986,6 +9015,279 @@ impl StdHost {
         }
     }
 
+    /// Apply one modelled setter's effect to the tracked builder `marker`'s record (an item
+    /// builder when `item`): its writes, the facets it leaves unknown and the [`uncarried`]
+    /// kinds it sets. A refused effect (a `null` argument) leaves the whole record unknown and
+    /// counts `r`. Copy-on-write: an object already built from this builder keeps its own
+    /// record. Past `MAX_BUILDER_PROPERTIES` the record would miss a setting the game holds:
+    /// the builder becomes untracked, as one past the row backstop (review16 R3), so this call,
+    /// every later one and its constructor are counted.
+    fn apply_builder_effect(
+        &mut self,
+        item: bool,
+        marker: &str,
+        effect: SetterEffect,
+        uncarried: u32,
+        r: &MethodRef,
+    ) -> Result<(), NativeError> {
+        let builders = if item {
+            &mut self.item_property_builders
+        } else {
+            &mut self.block_property_builders
+        };
+        let refused = effect == SetterEffect::Refused;
+        let (writes, unknown) = match effect {
+            SetterEffect::Writes { writes, unknown } => (writes, unknown),
+            SetterEffect::Refused => (Vec::new(), facet::ALL),
+        };
+        // A call that changes nothing leaves the record shared.
+        let changes = builders.get(marker).is_some_and(|row| {
+            !writes.is_empty()
+                || unknown & !row.unknown_bits() != 0
+                || uncarried & !row.uncarried() != 0
+        });
+        let mut dropped = false;
+        if changes && let Some(row) = builder_row_mut(builders, marker) {
+            for (setting, text) in writes {
+                dropped |= !row.insert(setting, text);
+            }
+            row.mark_unknown(unknown);
+            row.mark_uncarried(uncarried);
+        }
+        if dropped {
+            builders.remove(marker);
+        }
+        if dropped || refused {
+            self.unknown_host_call(r)?;
+        }
+        Ok(())
+    }
+
+    /// `ArmorType.getDurability(int)` and `ToolMaterial.applyToolProperties` /
+    /// `applySwordProperties` on the vanilla constants, from 26.3 bytecode (review17 F1/F2).
+    ///
+    /// * `getDurability(n)` is `this.unitDurability * n` (`imul`, so it wraps); the
+    ///   `<clinit>` gives HELMET 11, CHESTPLATE 16, LEGGINGS 15, BOOTS 13, BODY 16.
+    /// * `apply*Properties(props, ..)` run `applyCommonProperties(props)`
+    ///   (`durability(this.durability).repairable(..).enchantable(..)`), then add `TOOL`,
+    ///   `attributes` and `WEAPON`, and return `props` (every setter returns its builder): the
+    ///   same effect as `Item$Properties.tool` / `sword`, which call them.
+    ///
+    /// Anything else (a jar's own `ToolMaterial`, an untracked builder, a `null` argument) is
+    /// not answered here: it is counted, and a builder the counted call could reach becomes
+    /// unknown (`counted_call_reached`).
+    fn equipment_material_call(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Option<Result<Value, NativeError>> {
+        const TOOL_PROPERTIES: &str = "(Lnet/minecraft/world/item/Item$Properties;Lnet/minecraft/tags/TagKey;FFF)Lnet/minecraft/world/item/Item$Properties;";
+        const SWORD_PROPERTIES: &str = "(Lnet/minecraft/world/item/Item$Properties;FF)Lnet/minecraft/world/item/Item$Properties;";
+        match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
+            ("net/minecraft/world/item/equipment/ArmorType", "getDurability", "(I)I") => {
+                let unit = match expect_ref(receiver)?
+                    .strip_prefix("enum/net/minecraft/world/item/equipment/ArmorType/")?
+                {
+                    "HELMET" => 11,
+                    "CHESTPLATE" => 16,
+                    "LEGGINGS" => 15,
+                    "BOOTS" => 13,
+                    "BODY" => 16,
+                    _ => return None,
+                };
+                let Some(Value::Int(n)) = args.first() else {
+                    return None;
+                };
+                Some(Ok(Value::Int(i32::wrapping_mul(unit, *n))))
+            }
+            ("net/minecraft/world/item/ToolMaterial", "applyToolProperties", TOOL_PROPERTIES)
+            | ("net/minecraft/world/item/ToolMaterial", "applySwordProperties", SWORD_PROPERTIES) =>
+            {
+                let durability = tool_material::constant_durability(&self.tool_material, receiver)?;
+                if args.iter().any(|arg| matches!(arg, Value::Ref(None))) {
+                    return None;
+                }
+                let props = args.first()?;
+                let marker = expect_ref(props)?.clone();
+                if !self.item_property_builders.contains_key(&marker)
+                    || self.constructed_items.contains(&marker)
+                {
+                    return None;
+                }
+                let kinds = uncarried::MAX_DAMAGE
+                    | uncarried::TOOL
+                    | uncarried::ATTRIBUTES
+                    | uncarried::ENCHANT_REPAIR;
+                if let Err(error) = self.apply_builder_effect(
+                    true,
+                    &marker,
+                    durability_effect(Some(durability)),
+                    kinds,
+                    r,
+                ) {
+                    return Some(Err(error));
+                }
+                Some(Ok(props.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The interpreter's proof for the call it dispatches next (`None` clears it).
+    pub(crate) fn set_clean_primitive_args(&mut self, call: Option<(MethodRef, u64)>) {
+        self.clean_primitive_args = call;
+    }
+
+    /// Note that the interpreter's call at `pc` in frame `frame_id` counted something: a result
+    /// it returned may be a placeholder (`primitive_origin.rs`).
+    pub(crate) fn note_counted_site(&mut self, frame_id: u64, pc: u32) {
+        if self.counted_sites.len() >= MAX_COUNTED_SITES {
+            self.counted_sites_overflowed = true;
+        } else {
+            self.counted_sites.insert((frame_id, pc));
+        }
+    }
+
+    /// Whether the interpreter's call at `pc` in frame `frame_id` has counted something (or the
+    /// sites stopped being recorded).
+    pub(crate) fn counted_site(&self, frame_id: u64, pc: u32) -> bool {
+        self.counted_sites_overflowed || self.counted_sites.contains(&(frame_id, pc))
+    }
+
+    /// Whether a builder setter on `receiver` would want the interpreter's constant proof for
+    /// its numeric arguments: a counted call has answered a number in this session and
+    /// `receiver` is a property builder the host records.
+    pub(crate) fn wants_clean_primitive_args(&self, receiver: Option<&Value>) -> bool {
+        self.counted_numeric_answered
+            && receiver.and_then(expect_ref).is_some_and(|marker| {
+                self.item_property_builders.contains_key(marker)
+                    || self.block_property_builders.contains_key(marker)
+            })
+    }
+
+    /// `args` as a builder setter `r` may record them (review17 F1/F2 rule (a)): once a counted
+    /// call has answered a numeric primitive in this session, each numeric argument the
+    /// interpreter did not prove is made only of constants may be that placeholder (or derived
+    /// from it), so it is replaced with an opaque value the setter effects read as "not known".
+    /// The setting it writes is then unknown, and its readers are counted.
+    fn counted_primitive_args<'a>(
+        &mut self,
+        r: &MethodRef,
+        args: &'a [Value],
+    ) -> std::borrow::Cow<'a, [Value]> {
+        let proof = self.clean_primitive_args.take();
+        if !self.counted_numeric_answered {
+            return std::borrow::Cow::Borrowed(args);
+        }
+        let clean = proof
+            .filter(|(call, _)| call == r)
+            .map_or(0, |(_, mask)| mask);
+        let mut out: Option<Vec<Value>> = None;
+        for (index, parameter) in descriptor_arguments(&r.descriptor).iter().enumerate() {
+            if is_numeric_descriptor(parameter)
+                && (index >= 64 || clean & (1u64 << index) == 0)
+                && index < args.len()
+            {
+                out.get_or_insert_with(|| args.to_vec())[index] = unknown_value(r);
+            }
+        }
+        match out {
+            Some(args) => std::borrow::Cow::Owned(args),
+            None => std::borrow::Cow::Borrowed(args),
+        }
+    }
+
+    /// A counted call could reach `value` (review17 F1 rule (b), `reachable_taint.rs`): when it
+    /// is a tracked property builder, the call may have run any setter on it, so its whole
+    /// record becomes unknown. An item or block already built keeps the record its constructor
+    /// read (26.3's constructors read the builder once).
+    pub(crate) fn counted_call_reached(&mut self, value: &Value) {
+        let Some(marker) = expect_ref(value) else {
+            return;
+        };
+        if !self.constructed_items.contains(marker)
+            && let Some(row) = builder_row_mut(&mut self.item_property_builders, marker)
+        {
+            row.mark_unknown(facet::ALL);
+        }
+        if !self.constructed_blocks.contains(marker)
+            && let Some(row) = builder_row_mut(&mut self.block_property_builders, marker)
+        {
+            row.mark_unknown(facet::ALL);
+        }
+    }
+
+    /// A counted call's reachable set could not be bounded (the walk saturated): every tracked
+    /// property builder may have been changed, so every builder's record becomes unknown.
+    pub(crate) fn counted_call_reached_everything(&mut self) {
+        let builders = self
+            .item_property_builders
+            .keys()
+            .filter(|key| !self.constructed_items.contains(*key))
+            .cloned()
+            .collect::<Vec<_>>();
+        for marker in builders {
+            if let Some(row) = builder_row_mut(&mut self.item_property_builders, &marker) {
+                row.mark_unknown(facet::ALL);
+            }
+        }
+        let builders = self
+            .block_property_builders
+            .keys()
+            .filter(|key| !self.constructed_blocks.contains(*key))
+            .cloned()
+            .collect::<Vec<_>>();
+        for marker in builders {
+            if let Some(row) = builder_row_mut(&mut self.block_property_builders, &marker) {
+                row.mark_unknown(facet::ALL);
+            }
+        }
+    }
+
+    /// Counts a registered item declared from a builder record that set what the declaration
+    /// cannot carry ([`uncarried`]: a `FOOD`, an `EQUIPPABLE`, a tool's `MAX_DAMAGE`, a
+    /// description id, required features other than vanilla's), once per kind, as
+    /// [`Self::count_unencoded_lore`] counts a lore it cannot encode (review17 F5). The loader
+    /// would otherwise make a plain `minecraft:stick` of a food or a sword with 0 counts.
+    fn count_uncarried_item_components(
+        &mut self,
+        item: &Value,
+        declaration: Option<&RegistryDeclaration>,
+    ) {
+        let Some(RegistryDeclaration::Item { .. }) = declaration else {
+            return;
+        };
+        let Some(marker) = expect_ref(item) else {
+            return;
+        };
+        let Some(builder) = self.item_property_builders.get(marker) else {
+            return;
+        };
+        let mut kinds = builder.uncarried();
+        // `Item$Properties.<init>` sets `FeatureFlags.VANILLA_SET`; anything else (a mod's flag,
+        // or one the host could not read) gates the item in a way the declaration cannot say.
+        if self
+            .item_required_features
+            .get(marker)
+            .is_some_and(|features| *features != Some(host_creative_tab::FEATURE_VANILLA_SET))
+        {
+            kinds |= uncarried::FEATURES;
+        }
+        for (kind, key) in uncarried::KEYS {
+            if kinds & kind != 0 {
+                self.unknown_host_calls.count(key);
+            }
+        }
+    }
+
+    /// Counts a registered item whose builder set a lore its declaration does not carry: the
+    /// value was not an `ItemLore` the host built, the lore's list fell through its constructor
+    /// model (opaque, or over 256 lines), or a line holds content `ComponentSerialization.CODEC`
+    /// is not modelled for ([`Self::recorded_lore_json`] answered `None`). The declaration then
+    /// has no `minecraft:lore`, so the run must not read as clean (#668 review).
+    /// Only an item declared from its builder is asked: one with no inferred declaration (an
+    /// id the jar's metadata adapts, or one the host could not name) declares no components.
     fn count_unencoded_lore(&mut self, item: &Value, declaration: Option<&RegistryDeclaration>) {
         let Some(RegistryDeclaration::Item { properties, .. }) = declaration else {
             return;
@@ -9536,45 +9838,19 @@ impl StdHost {
                 if !returns_self {
                     return Ok(None);
                 }
-                let effect = if item {
-                    item_setter_effect(&self.tool_material, &r.name, &r.descriptor, args)
+                // A numeric argument that may be a counted call's placeholder is not a value
+                // the setter can record (review17 F2 rule (a)).
+                let args = self.counted_primitive_args(r, args);
+                let (effect, uncarried) = if item {
+                    (
+                        item_setter_effect(&self.tool_material, &r.name, &r.descriptor, &args),
+                        item_setter_uncarried(&r.name, &r.descriptor, &args),
+                    )
                 } else {
-                    block_setter_effect(&r.name, &r.descriptor, args)
+                    (block_setter_effect(&r.name, &r.descriptor, &args), 0)
                 };
-                let builders = if item {
-                    &mut self.item_property_builders
-                } else {
-                    &mut self.block_property_builders
-                };
-                let refused = effect == SetterEffect::Refused;
-                let (writes, unknown) = match effect {
-                    SetterEffect::Writes { writes, unknown } => (writes, unknown),
-                    SetterEffect::Refused => (Vec::new(), facet::ALL),
-                };
-                // Copy-on-write: an object already built from this builder keeps its own record.
-                // A call that changes nothing the readers read leaves the record shared.
-                let mut dropped = false;
-                if (!writes.is_empty() || unknown != 0)
-                    && let Some(row) = builder_row_mut(builders, marker)
-                {
-                    for (setting, text) in writes {
-                        dropped |= !row.insert(setting, text);
-                    }
-                    row.mark_unknown(unknown);
-                }
-                // Past `MAX_BUILDER_PROPERTIES` the record would miss a setting the game holds:
-                // the builder becomes untracked, as one past the row backstop (review16 R3), so
-                // this call, every later one and its constructor are counted.
-                if dropped {
-                    builders.remove(marker);
-                }
-                if dropped || refused {
-                    self.unknown_host_call(r)?;
-                }
-                if returns_self {
-                    return Ok(Some(receiver.clone()));
-                }
-                Ok(None)
+                self.apply_builder_effect(item, marker, effect, uncarried, r)?;
+                Ok(Some(receiver.clone()))
             }
             "net/minecraft/world/level/block/CraftingTableBlock"
                 if r.name == "<init>"
@@ -13610,6 +13886,9 @@ impl Host for StdHost {
             return value;
         }
         if let Some(value) = self.item_stack_and_item_instance_call(r, receiver, args) {
+            return value;
+        }
+        if let Some(value) = self.equipment_material_call(r, receiver, args) {
             return value;
         }
         if let Some(value) =
@@ -19702,6 +19981,76 @@ fn item_setter_effect(
     }
 }
 
+/// The [`uncarried`] kinds one `Item$Properties` method returning the builder sets: the
+/// components (and fields) an inferred declaration cannot carry (review17 F5). Read from 26.3
+/// bytecode with [`item_setter_effect`]'s arms: `food` writes `FOOD` and `CONSUMABLE`, the tool
+/// helpers `MAX_DAMAGE`, `TOOL`, `WEAPON`, `attributes`, `enchantable` and `repairable`, and so on.
+/// `stacksTo` and `rarity` are carried; `craftRemainder` leaves `CRAFT_REMAINDER` unknown (no
+/// declaration at all); a jar's own component type is declared with the item
+/// (`declare_jar_component_defaults`). A `null` value written through `component` removes the
+/// component and is not counted here. An unmodelled method already leaves the record unknown,
+/// so no declaration is made from it.
+fn item_setter_uncarried(method: &str, descriptor: &str, args: &[Value]) -> u32 {
+    use builder_settings::uncarried as u;
+    let Some(params) = descriptor
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(ITEM_PROPERTIES_DESC))
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return 0;
+    };
+    let vanilla_type = |kind: Option<&Value>| match kind {
+        Some(kind) if jar_components::is_jar_component_type(kind) => 0,
+        Some(kind) => game_object::handle_key(kind)
+            .and_then(|key| key.strip_prefix("game/data-component-type/"))
+            .map_or(u::OTHER, u::of_component),
+        None => 0,
+    };
+    let tool = u::MAX_DAMAGE | u::TOOL | u::ATTRIBUTES | u::ENCHANT_REPAIR;
+    match (method, params) {
+        ("component", "Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;") => {
+            if matches!(args.get(1), Some(Value::Ref(None))) {
+                0
+            } else {
+                vanilla_type(args.first())
+            }
+        }
+        ("delayedComponent" | "delayedHolderComponent", _) => vanilla_type(args.first()),
+        ("durability", "I") => u::MAX_DAMAGE,
+        ("fireResistant", "") => u::FIRE_RESISTANT,
+        ("tool" | "pickaxe" | "axe" | "hoe" | "shovel" | "sword", _) => tool,
+        // `spear` adds the kinetic and piercing weapon components and more.
+        ("spear", _) => tool | u::OTHER,
+        ("humanoidArmor", _) => u::MAX_DAMAGE | u::ATTRIBUTES | u::ENCHANT_REPAIR | u::EQUIPPABLE,
+        // `wolfArmor` adds `BREAK_SOUND`.
+        ("wolfArmor", _) => {
+            u::MAX_DAMAGE | u::ATTRIBUTES | u::ENCHANT_REPAIR | u::EQUIPPABLE | u::OTHER
+        }
+        ("horseArmor" | "nautilusArmor", _) => u::ATTRIBUTES | u::EQUIPPABLE,
+        ("food" | "villagerFood" | "usingConvertsTo" | "useCooldown", _) => u::FOOD,
+        ("enchantable" | "repairable", _) => u::ENCHANT_REPAIR,
+        ("equippable" | "equippableUnswappable", _) => u::EQUIPPABLE,
+        ("attributes", _) => u::ATTRIBUTES,
+        // `ENTITY_DATA`; the required features it copies are `item_required_features`'.
+        ("spawnEgg", _) => u::OTHER,
+        ("overrideDescription" | "useBlockDescriptionPrefix" | "useItemDescriptionPrefix", _) => {
+            u::DESCRIPTION
+        }
+        (
+            "jukeboxPlayable"
+            | "potPattern"
+            | "trimMaterial"
+            | "signText"
+            | "cookingFuel"
+            | "brewingFuel"
+            | "compostable"
+            | "loweredMobVisibility",
+            _,
+        ) => u::OTHER,
+        _ => 0,
+    }
+}
+
 /// `Math.max(0.0F, value)` as `explosionResistance(float)` applies it (26.3): `NaN` stays `NaN`,
 /// `-0.0F` and every negative value become `0.0F`.
 fn java_max_zero(value: f32) -> f32 {
@@ -19905,6 +20254,11 @@ fn game_enum_constants(owner: &str) -> Option<&'static [&'static str]> {
     Some(match owner {
         "net/minecraft/core/Direction" => &["DOWN", "UP", "NORTH", "SOUTH", "WEST", "EAST"],
         "net/minecraft/world/level/EmptyBlockGetter" => &["INSTANCE"],
+        // 26.3 `<clinit>`: `new ArmorType(name, ordinal, unitDurability, serializedName)` for each,
+        // no constant-specific bodies (`equipment_material_call` answers `getDurability`).
+        "net/minecraft/world/item/equipment/ArmorType" => {
+            &["HELMET", "CHESTPLATE", "LEGGINGS", "BOOTS", "BODY"]
+        }
         "net/minecraft/core/FrontAndTop" => &[
             "DOWN_EAST",
             "DOWN_NORTH",
@@ -45006,6 +45360,33 @@ impl<H: Host> Runtime<'_, H> {
         // the token. A baseline taken after that count would hide it, so
         // `finish_invoke_dispatch` would skip the reachable taint and leave
         // the sub-list's parent exact after the callee cleared it (#603 F1).
+        // Review17 F1/F2 rule (a): once a counted call has answered a number, a builder setter
+        // records a numeric argument only when this frame's bytecode proves it is made only of
+        // constants and of results of call sites that never counted in this frame
+        // (`primitive_origin.rs`); the host takes the proof in its setter arm, and the run loop
+        // clears an untaken one when this instruction finishes.
+        if self
+            .host
+            .as_std_host()
+            .is_some_and(|host| host.wants_clean_primitive_args(receiver.as_ref()))
+            && descriptor_arguments(&r.descriptor)
+                .iter()
+                .any(|argument| is_numeric_descriptor(argument))
+        {
+            let host = self.host.as_std_host();
+            let mask = primitive_origin::clean_arguments(
+                file,
+                method,
+                desc,
+                target.is_static(),
+                code,
+                at,
+                |pc| host.is_none_or(|host| host.counted_site(frame_id, pc)),
+            );
+            if let Some(host) = self.host.as_std_host_mut() {
+                host.set_clean_primitive_args(Some((r.clone().into_owned(), mask)));
+            }
+        }
         let unknown_before = self.host.counted_unknown_calls();
         let method_unknown_before = self.counted_boundary_calls(&r, op, receiver.as_ref());
         // A call that may move a host collection's `modCount`
@@ -47904,29 +48285,49 @@ impl<H: Host> Runtime<'_, H> {
                     }
                 }
                 0xb6..=0xb9 => {
-                    let (step, next_pc, next_frame_modified_identity) = self
-                        .invoke_method_instruction(
-                            op,
-                            file,
-                            class,
-                            method,
-                            desc,
-                            target,
-                            code,
-                            frame_id,
-                            at,
-                            &mut stack,
-                            &mut locals,
-                            pc,
-                            frame_modified_identity,
-                        )?;
+                    let counted_before = self.host.counted_unknown_calls();
+                    let invoked = self.invoke_method_instruction(
+                        op,
+                        file,
+                        class,
+                        method,
+                        desc,
+                        target,
+                        code,
+                        frame_id,
+                        at,
+                        &mut stack,
+                        &mut locals,
+                        pc,
+                        frame_modified_identity,
+                    );
+                    // A constant proof no setter took must not reach a later call
+                    // (`primitive_origin.rs`).
+                    if let Some(host) = self.host.as_std_host_mut() {
+                        host.set_clean_primitive_args(None);
+                    }
+                    let (step, next_pc, next_frame_modified_identity) = invoked?;
                     pc = next_pc;
                     frame_modified_identity = next_frame_modified_identity;
-                    match step {
-                        InvokeFrameStep::Continue => continue,
-                        InvokeFrameStep::Next => {}
+                    let value = match step {
+                        InvokeFrameStep::Continue => None,
+                        InvokeFrameStep::Next => Some(None),
                         InvokeFrameStep::Invoke(pending) => {
-                            let value = invoke_or_catch!(at, self.invoke_pending(pending));
+                            Some(Some(invoke_or_catch!(at, self.invoke_pending(pending))))
+                        }
+                    };
+                    // A call here that counted anything (itself, or anything it ran) may have
+                    // answered a placeholder: its results are not proven from now on in this
+                    // frame (`primitive_origin.rs`).
+                    if self.host.counted_unknown_calls() != counted_before
+                        && let Some(host) = self.host.as_std_host_mut()
+                    {
+                        host.note_counted_site(frame_id, at as u32);
+                    }
+                    match value {
+                        None => continue,
+                        Some(None) => {}
+                        Some(Some(value)) => {
                             if value != Value::Void {
                                 stack.push(value);
                             }
@@ -48441,6 +48842,13 @@ pub fn is_jdk_owner(owner: &str) -> bool {
 
 /// The value type a host call answers: a method descriptor's return or a bare
 /// field descriptor, the same shape [`Value::default_for`] accepts.
+/// Whether a field or result descriptor is a numeric primitive (`I`, `J`, `F`, `D`, `S`, `B`,
+/// `C`): the counted answers that are a neutral `0` with no mark of where they came from
+/// (`StdHost::counted_numeric_answered`). `Z` is not numeric here.
+pub(crate) fn is_numeric_descriptor(desc: &str) -> bool {
+    matches!(desc, "I" | "J" | "F" | "D" | "S" | "B" | "C")
+}
+
 fn result_descriptor(desc: &str) -> &str {
     if desc.contains('(') {
         return_desc(desc)
@@ -52426,7 +52834,7 @@ mod tests {
     /// A class with one static `m()V` that returns, the smallest shape the
     /// weaver accepts. Pool: 1 name, 2 Class 1, 3 `java/lang/Object`, 4 Class 3,
     /// 5 `m`, 6 `()V`, 7 `Code`.
-    fn weavable_class_bytes(name: &str) -> Vec<u8> {
+    pub(crate) fn weavable_class_bytes(name: &str) -> Vec<u8> {
         fn utf8(out: &mut Vec<u8>, value: &str) {
             out.push(1);
             out.extend_from_slice(&(value.len() as u16).to_be_bytes());
@@ -68943,6 +69351,15 @@ mandatory = true
             .and_then(|entry| entry.declaration.as_ref())
     }
 
+    /// The calls counted so far other than round 18's (review17 F5) counts of a declaration that
+    /// cannot carry what its builder set.
+    fn r18_counted_besides_uncarried(host: &StdHost) -> Vec<(String, usize)> {
+        host.unknown_host_calls()
+            .into_iter()
+            .filter(|(key, _)| !uncarried::KEYS.iter().any(|(_, kind)| kind == key))
+            .collect()
+    }
+
     /// Round 17 (review16 R1): `Item$Properties.sword/pickaxe/axe/…(ToolMaterial, …)` call
     /// `durability(material.durability())`, which writes `MAX_DAMAGE`, `MAX_STACK_SIZE` 1 and
     /// `DAMAGE` 0 (26.3 bytecode). These setters used to return the builder with nothing
@@ -68978,9 +69395,8 @@ mandatory = true
                 vec![iron.clone(), Value::Float(1.0), Value::Float(-2.8)],
             )],
         );
-        assert_eq!(
-            host.unknown_host_call_count(),
-            0,
+        assert!(
+            r18_counted_besides_uncarried(&host).is_empty(),
             "{:?}",
             host.unknown_host_calls()
         );
@@ -69050,9 +69466,8 @@ mandatory = true
                 ("durability", "I", vec![Value::Int(250)]),
             ],
         );
-        assert_eq!(
-            host.unknown_host_call_count(),
-            0,
+        assert!(
+            r18_counted_besides_uncarried(&host).is_empty(),
             "{:?}",
             host.unknown_host_calls()
         );
@@ -69138,9 +69553,8 @@ mandatory = true
                 vec![material, helmet],
             )],
         );
-        assert_eq!(
-            host.unknown_host_call_count(),
-            0,
+        assert!(
+            r18_counted_besides_uncarried(&host).is_empty(),
             "{:?}",
             host.unknown_host_calls()
         );
@@ -69180,7 +69594,7 @@ mandatory = true
         );
         assert_eq!(r17_declaration(&host, "minecraft:item", "mystery"), None);
         assert_eq!(
-            host.unknown_host_call_count(),
+            r18_counted_besides_uncarried(&host).len(),
             1,
             "{:?}",
             host.unknown_host_calls()
@@ -69221,7 +69635,7 @@ mandatory = true
             ],
         );
         assert_eq!(
-            host.unknown_host_call_count(),
+            r18_counted_besides_uncarried(&host).len(),
             1,
             "{:?}",
             host.unknown_host_calls()
@@ -69389,6 +69803,454 @@ mandatory = true
             2,
             "{:?}",
             host.unknown_host_calls()
+        );
+    }
+
+    const R18_ARMOR_TYPE: &str = "net/minecraft/world/item/equipment/ArmorType";
+
+    /// The `ArmorType` constant `name`, as a jar's `getstatic` reads it.
+    fn r18_armor_type(host: &mut StdHost, name: &str) -> Value {
+        Host::get_static(
+            host,
+            &r14_call(
+                R18_ARMOR_TYPE,
+                name,
+                "Lnet/minecraft/world/item/equipment/ArmorType;",
+            ),
+        )
+        .unwrap()
+    }
+
+    /// Round 18 (review17 F2): `ArmorType.getDurability(unit)` is `unit * unitDurability` (26.3
+    /// `ArmorType.getDurability`: `iload_1; aload_0; getfield unitDurability; imul`, the
+    /// constants built with 11, 16, 15, 13 and 16), wrapping as `imul` does. It used to be
+    /// counted and answer the placeholder `0`, which `durability(0)` then recorded as a known
+    /// maximum damage (Advanced Netherite's armour).
+    #[test]
+    fn r18_armor_type_get_durability_is_modelled() {
+        let mut host = StdHost::new();
+        let get = r14_call(R18_ARMOR_TYPE, "getDurability", "(I)I");
+        for (name, unit) in [
+            ("HELMET", 11),
+            ("CHESTPLATE", 16),
+            ("LEGGINGS", 15),
+            ("BOOTS", 13),
+            ("BODY", 16),
+        ] {
+            let armor_type = r18_armor_type(&mut host, name);
+            assert_eq!(
+                host.invoke_instance(&get, &armor_type, &[Value::Int(37)])
+                    .unwrap(),
+                Value::Int(unit * 37),
+                "{name}"
+            );
+            assert_eq!(
+                host.invoke_instance(&get, &armor_type, &[Value::Int(i32::MAX)])
+                    .unwrap(),
+                Value::Int(unit.wrapping_mul(i32::MAX)),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            host.unknown_host_call_count(),
+            0,
+            "{:?}",
+            host.unknown_host_calls()
+        );
+        // Not an `ArmorType` constant the host made: counted.
+        let other = Value::Host(HostRef::new(HostKind::JarObject, "demo/Armor#1"));
+        host.invoke_instance(&get, &other, &[Value::Int(37)])
+            .unwrap();
+        assert_eq!(host.unknown_host_call_count(), 1);
+    }
+
+    /// `new Item.Properties().setId(demo:<id>)` as builder `serial`.
+    fn r18_builder(host: &mut StdHost, serial: usize, id: &str) -> Value {
+        let builder = Value::Host(HostRef::new(
+            HostKind::JarObject,
+            format!("{R17_ITEM_PROPS}#{serial}"),
+        ));
+        host.invoke_instance(&r14_call(R17_ITEM_PROPS, "<init>", "()V"), &builder, &[])
+            .unwrap();
+        host.invoke_instance(
+            &r14_call(
+                R17_ITEM_PROPS,
+                "setId",
+                &format!("(Lnet/minecraft/resources/ResourceKey;){R17_ITEM_PROPS_DESC}"),
+            ),
+            &builder,
+            &[host_ids::resource_key_named(
+                "minecraft:item",
+                &format!("demo:{id}"),
+            )],
+        )
+        .unwrap();
+        builder
+    }
+
+    /// `new Item(builder)` as item `serial`, registered as `demo:<id>`.
+    fn r18_build(host: &mut StdHost, serial: usize, id: &str, builder: &Value) -> Value {
+        let item = Value::Host(HostRef::new(
+            HostKind::JarObject,
+            format!("demo/MyItem#{serial}"),
+        ));
+        host.invoke_instance(
+            &r14_call(ITEM_CLASS, "<init>", &format!("({R17_ITEM_PROPS_DESC})V")),
+            &item,
+            std::slice::from_ref(builder),
+        )
+        .unwrap();
+        r17_register(host, "ITEM", id, &item);
+        item
+    }
+
+    /// Round 18 (review17 F1): `ToolMaterial.applyToolProperties` / `applySwordProperties` on a
+    /// vanilla constant run `durability(this.durability)` on the builder they are given (26.3
+    /// `applyCommonProperties`), as the `Item$Properties` helpers that delegate to them do. Called
+    /// by a mod directly they used to be counted while the builder stayed "known": `new
+    /// Item(props)` answered stack 64 and no damage (real: 1 and 250). On anything else (a jar's
+    /// own material) the call is counted.
+    #[test]
+    fn r18_tool_material_apply_properties_runs_durability() {
+        const TOOL_MATERIAL: &str = "net/minecraft/world/item/ToolMaterial";
+        let tool = r14_call(
+            TOOL_MATERIAL,
+            "applyToolProperties",
+            &format!("({R17_ITEM_PROPS_DESC}Lnet/minecraft/tags/TagKey;FFF){R17_ITEM_PROPS_DESC}"),
+        );
+        let sword = r14_call(
+            TOOL_MATERIAL,
+            "applySwordProperties",
+            &format!("({R17_ITEM_PROPS_DESC}FF){R17_ITEM_PROPS_DESC}"),
+        );
+        let mut host = StdHost::new();
+        let iron = Value::Host(HostRef::new(
+            HostKind::JarObject,
+            "net/minecraft/world/item/ToolMaterial#7",
+        ));
+        tool_material::set_constant_for_test(&mut host.tool_material, "IRON", iron.clone());
+        let tag = Value::Host(HostRef::new(HostKind::JarObject, "demo/Tag#1"));
+        let pick = r18_builder(&mut host, 1, "pick");
+        assert_eq!(
+            host.invoke_instance(
+                &tool,
+                &iron,
+                &[
+                    pick.clone(),
+                    tag,
+                    Value::Float(1.0),
+                    Value::Float(-2.8),
+                    Value::Float(0.0)
+                ]
+            )
+            .unwrap(),
+            pick
+        );
+        r18_build(&mut host, 1, "pick", &pick);
+        let blade = r18_builder(&mut host, 2, "blade");
+        assert_eq!(
+            host.invoke_instance(
+                &sword,
+                &iron,
+                &[blade.clone(), Value::Float(3.0), Value::Float(-2.4)]
+            )
+            .unwrap(),
+            blade
+        );
+        r18_build(&mut host, 2, "blade", &blade);
+        assert!(
+            r18_counted_besides_uncarried(&host).is_empty(),
+            "{:?}",
+            host.unknown_host_calls()
+        );
+        for id in ["pick", "blade"] {
+            assert_eq!(
+                r17_int_component(&host, id, "minecraft:max_stack_size"),
+                Some(Some(1))
+            );
+            assert_eq!(
+                r17_int_component(&host, id, "minecraft:max_damage"),
+                Some(Some(250))
+            );
+            assert_eq!(
+                r17_int_component(&host, id, "minecraft:damage"),
+                Some(Some(0))
+            );
+        }
+        // A jar's own material: counted (what the call did to the builder is the counted
+        // call's reach, `reachable_taint.rs`).
+        let ruby = Value::Host(HostRef::new(HostKind::JarObject, "demo/Ruby#1"));
+        let other = r18_builder(&mut host, 3, "other");
+        host.invoke_instance(
+            &sword,
+            &ruby,
+            &[other, Value::Float(3.0), Value::Float(-2.4)],
+        )
+        .unwrap();
+        assert_eq!(r18_counted_besides_uncarried(&host).len(), 1);
+    }
+
+    /// Round 18 (review17 F1/F2 rule (a)), the host's half: once a counted call has answered a
+    /// number, a setter records a numeric argument only with the interpreter's proof for that
+    /// very call (`primitive_origin.rs`); without one the setting is unknown and its readers
+    /// count. A counted `boolean` or reference answer does not start this.
+    #[test]
+    fn r18_counted_number_makes_unproven_setter_arguments_unknown() {
+        let stacks_to = r14_call(
+            R17_ITEM_PROPS,
+            "stacksTo",
+            &format!("(I){R17_ITEM_PROPS_DESC}"),
+        );
+        let durability = r14_call(
+            R17_ITEM_PROPS,
+            "durability",
+            &format!("(I){R17_ITEM_PROPS_DESC}"),
+        );
+        let mut host = StdHost::new();
+        let chain = [("stacksTo", "I", vec![Value::Int(16)])];
+        // Counted `boolean` and reference answers.
+        Host::invoke(&mut host, &r14_call("demo/Gauges", "ready", "()Z"), &[]).unwrap();
+        Host::invoke(
+            &mut host,
+            &r14_call("demo/Gauges", "name", "()Ljava/lang/String;"),
+            &[],
+        )
+        .unwrap();
+        r17_item(&mut host, 1, "before", &chain);
+        assert_eq!(
+            r17_int_component(&host, "before", "minecraft:max_stack_size"),
+            Some(Some(16))
+        );
+        // A counted `int` answer: the placeholder `0`.
+        assert_eq!(
+            Host::invoke(&mut host, &r14_call("demo/Gauges", "base", "()I"), &[]).unwrap(),
+            Value::Int(0)
+        );
+        r17_item(&mut host, 2, "unproven", &chain);
+        assert_eq!(
+            r17_int_component(&host, "unproven", "minecraft:max_stack_size"),
+            None
+        );
+        // The proof for this call: recorded.
+        host.set_clean_primitive_args(Some((stacks_to.clone(), 1)));
+        r17_item(&mut host, 3, "proven", &chain);
+        assert_eq!(
+            r17_int_component(&host, "proven", "minecraft:max_stack_size"),
+            Some(Some(16))
+        );
+        // A proof for another call, or for no argument: unknown.
+        host.set_clean_primitive_args(Some((durability, 1)));
+        r17_item(&mut host, 4, "other_call", &chain);
+        host.set_clean_primitive_args(Some((stacks_to, 0)));
+        r17_item(&mut host, 5, "no_argument", &chain);
+        for id in ["other_call", "no_argument"] {
+            assert_eq!(
+                r17_int_component(&host, id, "minecraft:max_stack_size"),
+                None,
+                "{id}"
+            );
+        }
+        // An unproven `durability(n)`: stack size 1 and damage 0 are known, the maximum damage
+        // is not.
+        r17_item(
+            &mut host,
+            6,
+            "worn",
+            &[("durability", "I", vec![Value::Int(0)])],
+        );
+        assert_eq!(
+            r17_int_component(&host, "worn", "minecraft:max_stack_size"),
+            Some(Some(1))
+        );
+        assert_eq!(
+            r17_int_component(&host, "worn", "minecraft:max_damage"),
+            None
+        );
+    }
+
+    /// Round 18 (review17 F1 rule (b)): a tracked builder a counted call could reach may have had
+    /// any setter run on it, so its whole record becomes unknown; an item already built keeps
+    /// the record its constructor read. When the reach could not be bounded, every builder not
+    /// yet built becomes unknown.
+    #[test]
+    fn r18_counted_call_reaching_a_builder_makes_it_unknown() {
+        let stacks_to = r14_call(
+            R17_ITEM_PROPS,
+            "stacksTo",
+            &format!("(I){R17_ITEM_PROPS_DESC}"),
+        );
+        let mut host = StdHost::new();
+        let reached = r18_builder(&mut host, 1, "reached");
+        host.invoke_instance(&stacks_to, &reached, &[Value::Int(16)])
+            .unwrap();
+        let built = r18_builder(&mut host, 2, "built");
+        host.invoke_instance(&stacks_to, &built, &[Value::Int(16)])
+            .unwrap();
+        let built_item = r18_build(&mut host, 2, "built", &built);
+        let later = r18_builder(&mut host, 3, "later");
+        host.invoke_instance(&stacks_to, &later, &[Value::Int(16)])
+            .unwrap();
+        host.counted_call_reached(&reached);
+        host.counted_call_reached(&built);
+        host.counted_call_reached(&built_item);
+        r18_build(&mut host, 1, "reached", &reached);
+        assert_eq!(
+            r17_int_component(&host, "reached", "minecraft:max_stack_size"),
+            None
+        );
+        assert_eq!(
+            r17_int_component(&host, "built", "minecraft:max_stack_size"),
+            Some(Some(16))
+        );
+        host.counted_call_reached_everything();
+        r18_build(&mut host, 3, "later", &later);
+        assert_eq!(
+            r17_int_component(&host, "later", "minecraft:max_stack_size"),
+            None
+        );
+        assert_eq!(
+            r17_int_component(&host, "built", "minecraft:max_stack_size"),
+            Some(Some(16))
+        );
+    }
+
+    /// Round 18 (review17 F5): an inferred declaration carries the item's stack size, rarity
+    /// and lore only; an item whose builder set anything else (food, equippable, a tool, a
+    /// maximum damage) is declared as a plain item of that template, so each such kind is
+    /// counted once at its registration, as an unencoded lore is.
+    #[test]
+    fn r18_declaration_counts_what_it_cannot_carry() {
+        let mut host = StdHost::new();
+        r17_item(
+            &mut host,
+            1,
+            "plain",
+            &[("stacksTo", "I", vec![Value::Int(16)])],
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+        let key = |kind: u32| {
+            uncarried::KEYS
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .map(|(_, key)| key.to_string())
+                .unwrap()
+        };
+        for (id, name, params, kind) in [
+            (
+                "snack",
+                "food",
+                "Lnet/minecraft/world/food/FoodProperties;",
+                uncarried::FOOD,
+            ),
+            (
+                "hat",
+                "equippable",
+                "Lnet/minecraft/world/entity/EquipmentSlot;",
+                uncarried::EQUIPPABLE,
+            ),
+            ("worn", "durability", "I", uncarried::MAX_DAMAGE),
+            ("tough", "fireResistant", "", uncarried::FIRE_RESISTANT),
+        ] {
+            let mut host = StdHost::new();
+            let args = match name {
+                "food" => vec![Value::Host(HostRef::new(
+                    HostKind::JarObject,
+                    "demo/Foods#1",
+                ))],
+                "equippable" => vec![
+                    Host::get_static(
+                        &mut host,
+                        &r14_call(
+                            "net/minecraft/world/entity/EquipmentSlot",
+                            "HEAD",
+                            "Lnet/minecraft/world/entity/EquipmentSlot;",
+                        ),
+                    )
+                    .unwrap(),
+                ],
+                "durability" => vec![Value::Int(32)],
+                _ => vec![],
+            };
+            r17_item(&mut host, 1, id, &[(name, params, args)]);
+            assert!(
+                r17_declaration(&host, "minecraft:item", id).is_some(),
+                "{id}"
+            );
+            assert_eq!(host.unknown_host_calls(), vec![(key(kind), 1)], "{id}");
+        }
+        // The setter table: carried, removed and vanilla-typed components.
+        use uncarried as u;
+        assert_eq!(
+            item_setter_uncarried(
+                "stacksTo",
+                &format!("(I){R17_ITEM_PROPS_DESC}"),
+                &[Value::Int(1)]
+            ),
+            0
+        );
+        assert_eq!(
+            item_setter_uncarried(
+                "rarity",
+                &format!("(Lnet/minecraft/world/item/Rarity;){R17_ITEM_PROPS_DESC}"),
+                &[]
+            ),
+            0
+        );
+        assert_eq!(
+            item_setter_uncarried(
+                "spear",
+                &format!("(Lnet/minecraft/world/item/ToolMaterial;FFFFFFFFF){R17_ITEM_PROPS_DESC}"),
+                &[]
+            ),
+            u::MAX_DAMAGE | u::TOOL | u::ATTRIBUTES | u::ENCHANT_REPAIR | u::OTHER
+        );
+        let component = format!(
+            "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;){R17_ITEM_PROPS_DESC}"
+        );
+        assert_eq!(
+            item_setter_uncarried(
+                "component",
+                &component,
+                &[
+                    game_object::server_value(
+                        "game/data-component-type/minecraft:max_stack_size".into()
+                    ),
+                    Value::Int(1)
+                ]
+            ),
+            0
+        );
+        assert_eq!(
+            item_setter_uncarried(
+                "component",
+                &component,
+                &[
+                    game_object::server_value(
+                        "game/data-component-type/minecraft:unbreakable".into()
+                    ),
+                    Value::Int(1)
+                ]
+            ),
+            u::MAX_DAMAGE
+        );
+        assert_eq!(
+            item_setter_uncarried(
+                "component",
+                &component,
+                &[
+                    game_object::server_value("game/data-component-type/minecraft:food".into()),
+                    Value::Ref(None)
+                ]
+            ),
+            0
+        );
+        assert_eq!(
+            item_setter_uncarried(
+                "useBlockDescriptionPrefix",
+                &format!("(){R17_ITEM_PROPS_DESC}"),
+                &[]
+            ),
+            u::DESCRIPTION
         );
     }
 }

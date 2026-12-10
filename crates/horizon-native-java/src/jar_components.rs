@@ -54,9 +54,6 @@ pub struct JarComponentType {
     pub persistent: bool,
 }
 
-/// The builder setting `Item.Properties.component(type, value)` records when `type` is a
-/// `DataComponentType` the interpreter built (a jar's own type), as `(key, value)`; `None` for any
-/// other call (a vanilla type is a game handle, handled with the item's other settings).
 /// Whether `value` is a data component type the jar built (`new DataComponentType` / its
 /// builder), whose settings this module records.
 pub(crate) fn is_jar_component_type(value: &Value) -> bool {
@@ -64,6 +61,9 @@ pub(crate) fn is_jar_component_type(value: &Value) -> bool {
         .is_some_and(|key| jar_object::key_class(key) == Some(COMPONENT_TYPE))
 }
 
+/// The builder setting `Item.Properties.component(type, value)` records when `type` is a
+/// `DataComponentType` the interpreter built (a jar's own type), as `(key, value)`; `None` for any
+/// other call (a vanilla type is a game handle, handled with the item's other settings).
 pub(crate) fn component_setting(
     method: &str,
     descriptor: &str,
@@ -150,6 +150,12 @@ pub(crate) fn recorded_item_default(
     // item is known to have: the game's prototype, or a count, answers instead (review16 R1).
     if builder.unknown(crate::builder_settings::facet::JAR_COMPONENTS) {
         return None;
+    }
+    // An item whose components 26.3 rejects (`durability(250).stacksTo(16)`) never gets a
+    // prototype: `finalizeInitializer`'s validator throws when they are built, so no component
+    // value of it is known (review17 F3; the constructor is counted, `ITEM_COMPONENTS_INVALID`).
+    if crate::item_components_invalid(builder) != Some(false) {
+        return Some(None);
     }
     let kind =
         host.registrations.iter().rev().find(|entry| {

@@ -1,0 +1,479 @@
+//! Round 18: the item-builder models through a javac-built Fabric jar (review17's jar probe made
+//! permanent). The game classes are compiled onto a separate classpath and not packaged, so
+//! every `getstatic` of a material or an armour type and every builder call crosses the host as
+//! it does in a real pack, and each answer is the item component the game side reads
+//! (`recipe_models::prototype_component`).
+//!
+//! Covered: the tool helpers on every vanilla `ToolMaterial` (r17 R1), a jar's own material, the
+//! armour helpers, `ArmorType.getDurability` (review17 F2), `ToolMaterial.apply*Properties`
+//! called directly (F1), a counted call given a builder (rule (b)), a counted number passed to
+//! a setter (rule (a)) next to constants and modelled results that stay exact, an unmodelled
+//! setter, an item built from a builder with no id (R2), a builder past its setting bound (R3),
+//! the declarations that cannot carry what the builder set (F5), and a mod component on an item
+//! 26.3 rejects (F3).
+
+use super::*;
+use std::io::Write as _;
+
+/// The game surface the fixture compiles against (stubs, never packaged). Every source ends in
+/// code, not a bare `}` line.
+const STUBS: &[(&str, &str)] = &[
+    (
+        "net/fabricmc/api/ModInitializer.java",
+        "package net.fabricmc.api; public interface ModInitializer { void onInitialize(); }",
+    ),
+    (
+        "net/minecraft/resources/Identifier.java",
+        "package net.minecraft.resources; public final class Identifier { private Identifier() {} public static Identifier fromNamespaceAndPath(String a, String b) { return null; } }",
+    ),
+    (
+        "net/minecraft/resources/ResourceKey.java",
+        "package net.minecraft.resources; import net.minecraft.core.Registry; public final class ResourceKey<T> { private ResourceKey() {} public static <T> ResourceKey<T> create(ResourceKey<? extends Registry<T>> r, Identifier id) { return null; } }",
+    ),
+    (
+        "net/minecraft/tags/TagKey.java",
+        "package net.minecraft.tags; import net.minecraft.core.Registry; import net.minecraft.resources.Identifier; import net.minecraft.resources.ResourceKey; public final class TagKey<T> { private TagKey() {} public static <T> TagKey<T> create(ResourceKey<? extends Registry<T>> registry, Identifier id) { return null; } }",
+    ),
+    (
+        "net/minecraft/tags/BlockTags.java",
+        "package net.minecraft.tags; public final class BlockTags { public static final TagKey<Object> MINEABLE_WITH_PICKAXE = null, INCORRECT_FOR_IRON_TOOL = null; }",
+    ),
+    (
+        "net/minecraft/tags/ItemTags.java",
+        "package net.minecraft.tags; public final class ItemTags { public static final TagKey<Object> REPAIRS_IRON_ARMOR = null; }",
+    ),
+    (
+        "net/minecraft/core/Registry.java",
+        "package net.minecraft.core; import net.minecraft.resources.Identifier; public interface Registry<T> { static <V, T extends V> T register(Registry<V> r, Identifier id, T v) { return v; } }",
+    ),
+    (
+        "net/minecraft/core/DefaultedRegistry.java",
+        "package net.minecraft.core; public interface DefaultedRegistry<T> extends Registry<T> {}",
+    ),
+    (
+        "net/minecraft/core/registries/BuiltInRegistries.java",
+        "package net.minecraft.core.registries; import net.minecraft.core.DefaultedRegistry; import net.minecraft.core.Registry; import net.minecraft.core.component.DataComponentType; import net.minecraft.world.item.Item; public final class BuiltInRegistries { public static final DefaultedRegistry<Item> ITEM = null; public static final DefaultedRegistry<net.minecraft.world.level.block.Block> BLOCK = null; public static final Registry<DataComponentType<?>> DATA_COMPONENT_TYPE = null; }",
+    ),
+    (
+        "net/minecraft/core/registries/Registries.java",
+        "package net.minecraft.core.registries; import net.minecraft.core.Registry; import net.minecraft.resources.ResourceKey; import net.minecraft.world.item.Item; public final class Registries { public static final ResourceKey<Registry<Item>> ITEM = null; public static final ResourceKey<Registry<net.minecraft.world.level.block.Block>> BLOCK = null; }",
+    ),
+    (
+        "net/minecraft/core/component/DataComponentType.java",
+        "package net.minecraft.core.component; public interface DataComponentType<T> { static <T> Builder<T> builder() { return null; } class Builder<T> { public DataComponentType<T> build() { return null; } } }",
+    ),
+    (
+        "net/minecraft/world/entity/EquipmentSlot.java",
+        "package net.minecraft.world.entity; public enum EquipmentSlot { MAINHAND, OFFHAND, FEET, LEGS, CHEST, HEAD, BODY, SADDLE }",
+    ),
+    (
+        "net/minecraft/world/food/FoodProperties.java",
+        "package net.minecraft.world.food; public final class FoodProperties { public FoodProperties(int nutrition, float saturation, boolean canAlwaysEat) {} }",
+    ),
+    (
+        "net/minecraft/world/item/ToolMaterial.java",
+        "package net.minecraft.world.item; import net.minecraft.tags.TagKey; public final class ToolMaterial { public static final ToolMaterial WOOD = null, STONE = null, COPPER = null, IRON = null, DIAMOND = null, GOLD = null, NETHERITE = null; public ToolMaterial(TagKey<Object> incorrect, int durability, float speed, float damage, int enchantment, TagKey<Object> repair) {} public Item.Properties applyToolProperties(Item.Properties p, TagKey<?> mineable, float damage, float speed, float disable) { return p; } public Item.Properties applySwordProperties(Item.Properties p, float damage, float speed) { return p; } }",
+    ),
+    (
+        "net/minecraft/world/item/equipment/ArmorType.java",
+        "package net.minecraft.world.item.equipment; public enum ArmorType { HELMET, CHESTPLATE, LEGGINGS, BOOTS, BODY; public int getDurability(int unit) { throw new AssertionError(); } }",
+    ),
+    (
+        "net/minecraft/world/item/equipment/ArmorMaterial.java",
+        "package net.minecraft.world.item.equipment; public final class ArmorMaterial { public ArmorMaterial(int durability, java.util.Map<ArmorType, Integer> defense, int enchantment, net.minecraft.core.Holder<Object> sound, float toughness, float knockback, net.minecraft.tags.TagKey<Object> repair, net.minecraft.resources.ResourceKey<Object> asset) {} }",
+    ),
+    (
+        "net/minecraft/core/Holder.java",
+        "package net.minecraft.core; public interface Holder<T> {}",
+    ),
+    (
+        "net/minecraft/world/item/Item.java",
+        "package net.minecraft.world.item; import net.minecraft.core.component.DataComponentType; import net.minecraft.resources.ResourceKey; import net.minecraft.world.entity.EquipmentSlot; import net.minecraft.world.food.FoodProperties; import net.minecraft.world.item.equipment.ArmorMaterial; import net.minecraft.world.item.equipment.ArmorType; public class Item { public Item(Properties p) {} public static class Properties { public Properties() {} public Properties setId(ResourceKey<Item> id) { return this; } public Properties stacksTo(int n) { return this; } public Properties durability(int n) { return this; } public Properties sword(ToolMaterial m, float a, float b) { return this; } public Properties pickaxe(ToolMaterial m, float a, float b) { return this; } public Properties axe(ToolMaterial m, float a, float b) { return this; } public Properties spear(ToolMaterial m, float a, float b, float c, float d, float e, float f, float g, float h, float i) { return this; } public Properties humanoidArmor(ArmorMaterial m, ArmorType t) { return this; } public Properties horseArmor(ArmorMaterial m) { return this; } public Properties food(FoodProperties f) { return this; } public Properties equippable(EquipmentSlot s) { return this; } public Properties setNoCombineRepair() { return this; } public <T> Properties component(DataComponentType<T> t, T v) { return this; } } }",
+    ),
+    (
+        "net/minecraft/world/level/block/state/BlockBehaviour.java",
+        "package net.minecraft.world.level.block.state; import net.minecraft.resources.ResourceKey; import net.minecraft.world.level.block.Block; public abstract class BlockBehaviour { public static class Properties { public static Properties of() { return null; } public static Properties ofFullCopy(BlockBehaviour b) { return null; } public static Properties ofLegacyCopy(BlockBehaviour b) { return null; } public Properties setId(ResourceKey<Block> id) { return this; } public Properties strength(float f) { return this; } public Properties noCollision() { return this; } public Properties explosionResistance(float f) { return this; } public Properties setFlammable() { return this; } public Properties friction(float f) { return this; } public Properties requiresCorrectToolForDrops() { return this; } } }",
+    ),
+    (
+        "net/minecraft/world/level/block/Block.java",
+        "package net.minecraft.world.level.block; import net.minecraft.world.level.block.state.BlockBehaviour; public class Block extends BlockBehaviour { public Block(BlockBehaviour.Properties p) {} }",
+    ),
+    (
+        "net/minecraft/world/level/block/Blocks.java",
+        "package net.minecraft.world.level.block; public final class Blocks { public static final Block STONE = null; }",
+    ),
+    // Not modelled by the host: each call is counted (`base` answers the neutral `0`).
+    (
+        "net/minecraft/world/item/Gauges.java",
+        "package net.minecraft.world.item; public final class Gauges { public static int base() { throw new AssertionError(); } public static void tune(Item.Properties p) { throw new AssertionError(); } }",
+    ),
+];
+
+const MATERIALS: [(&str, i32); 7] = [
+    ("WOOD", 59),
+    ("STONE", 131),
+    ("COPPER", 190),
+    ("IRON", 250),
+    ("DIAMOND", 1561),
+    ("GOLD", 32),
+    ("NETHERITE", 2031),
+];
+
+/// The mod: every case registers one `z:<id>` item. The counted number (`Gauges.base()`) comes
+/// last, so every case before it runs before any counted call has answered a number.
+fn mod_source() -> String {
+    let mut body = String::from(
+        "package demo;
+import net.fabricmc.api.ModInitializer;
+import net.minecraft.core.Registry;
+import net.minecraft.core.component.DataComponentType;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.ItemTags;
+import net.minecraft.tags.TagKey;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.food.FoodProperties;
+import net.minecraft.world.item.Gauges;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ToolMaterial;
+import net.minecraft.world.item.equipment.ArmorMaterial;
+import net.minecraft.world.item.equipment.ArmorType;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+public final class M implements ModInitializer {
+ static Item.Properties p(String id) { return new Item.Properties().setId(ResourceKey.create(Registries.ITEM, Identifier.fromNamespaceAndPath(\"z\", id))); }
+ static void reg(String id, Item item) { Registry.register(BuiltInRegistries.ITEM, Identifier.fromNamespaceAndPath(\"z\", id), item); }
+ static ResourceKey<Block> block(String id) { return ResourceKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath(\"z\", id)); }
+ static void regBlock(String id, Block block) { Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"z\", id), block); }
+ static DataComponentType<Charge> type(String id) { return Registry.register(BuiltInRegistries.DATA_COMPONENT_TYPE, Identifier.fromNamespaceAndPath(\"z\", id), DataComponentType.<Charge>builder().build()); }
+ public void onInitialize() {
+",
+    );
+    for (material, _) in MATERIALS {
+        let l = material.to_lowercase();
+        body += &format!(
+            "  reg(\"{l}_sword\", new Item(p(\"{l}_sword\").sword(ToolMaterial.{material}, 3f, -2.4f)));
+  reg(\"{l}_pick\", new Item(p(\"{l}_pick\").pickaxe(ToolMaterial.{material}, 1f, -2.8f)));
+  reg(\"{l}_axe\", new Item(p(\"{l}_axe\").stacksTo(64).axe(ToolMaterial.{material}, 6f, -3.1f)));
+  reg(\"{l}_spear\", new Item(p(\"{l}_spear\").spear(ToolMaterial.{material}, 1f, 1f, 1f, 1f, 1f, 1f, 1f, 1f, 1f)));
+"
+        );
+    }
+    body += r#"  reg("sword_then_stack", new Item(p("sword_then_stack").sword(ToolMaterial.IRON, 3f, -2.4f).stacksTo(1)));
+  // F1: the helpers' own delegate, called by the mod.
+  Item.Properties direct = p("direct");
+  ToolMaterial.IRON.applyToolProperties(direct, TagKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("minecraft", "mineable/pickaxe")), 1f, -2.8f, 0f);
+  reg("direct", new Item(direct));
+  Item.Properties directSword = p("direct_sword");
+  ToolMaterial.IRON.applySwordProperties(directSword, 3f, -2.4f);
+  reg("direct_sword", new Item(directSword));
+  // A jar's own material: its durability is not modelled.
+  ToolMaterial ruby = new ToolMaterial(BlockTags.INCORRECT_FOR_IRON_TOOL, 300, 6f, 2f, 14, ItemTags.REPAIRS_IRON_ARMOR);
+  reg("ruby_sword", new Item(p("ruby_sword").sword(ruby, 3f, -2.4f)));
+  Item.Properties rubyDirect = p("ruby_direct").stacksTo(16);
+  ruby.applyToolProperties(rubyDirect, BlockTags.MINEABLE_WITH_PICKAXE, 1f, -2.8f, 0f);
+  reg("ruby_direct", new Item(rubyDirect));
+  // Armour, of a jar's own material (no `ArmorMaterial` durability is modelled).
+  ArmorMaterial steel = new ArmorMaterial(15, java.util.Map.of(), 9, null, 0f, 0f, ItemTags.REPAIRS_IRON_ARMOR, null);
+  reg("helmet", new Item(p("helmet").humanoidArmor(steel, ArmorType.HELMET)));
+  reg("horse", new Item(p("horse").horseArmor(steel)));
+  // F2: `ArmorType.getDurability` (unit x 11/16/15/13/16).
+  reg("f2_helmet", new Item(p("f2_helmet").durability(ArmorType.HELMET.getDurability(15))));
+  reg("f2_chest", new Item(p("f2_chest").durability(ArmorType.CHESTPLATE.getDurability(37))));
+  reg("f2_legs", new Item(p("f2_legs").durability(ArmorType.LEGGINGS.getDurability(33))));
+  reg("f2_boots", new Item(p("f2_boots").durability(ArmorType.BOOTS.getDurability(37))));
+  reg("f2_body", new Item(p("f2_body").durability(ArmorType.BODY.getDurability(4))));
+  // An unmodelled setter.
+  reg("mystery", new Item(p("mystery").stacksTo(16).setNoCombineRepair()));
+  // R2: no `setId`.
+  reg("no_id", new Item(new Item.Properties().stacksTo(16)));
+  // Rule (b): a counted call given the builder.
+  Item.Properties tuned = p("tuned").stacksTo(16);
+  Gauges.tune(tuned);
+  reg("tuned", new Item(tuned));
+  // F5: components the declaration cannot carry.
+  reg("snack", new Item(p("snack").stacksTo(16).food(new FoodProperties(4, 2.4f, false))));
+  reg("hat", new Item(p("hat").equippable(EquipmentSlot.HEAD)));
+  // F3: a mod component on an item 26.3 rejects (durability, then a stack size), and on one it
+  // accepts.
+  DataComponentType<Charge> charge = type("charge");
+  reg("f3", new Item(p("f3").durability(100).stacksTo(16).component(charge, new Charge(3))));
+  reg("charged", new Item(p("charged").component(charge, new Charge(3))));
+  // Blocks: a copy holds what the host cannot read, an unmodelled setter may write anything,
+  // `explosionResistance` applies `Math.max(0.0F, v)` (r17 R1, block side).
+  // `legacy` writes every declared facet its copy left unknown but occlusion, which
+  // `noCollision` writes, so it is declared; `full` leaves them all copied.
+  regBlock("full", new Block(BlockBehaviour.Properties.ofFullCopy(Blocks.STONE).setId(block("full"))));
+  regBlock("legacy", new Block(BlockBehaviour.Properties.ofLegacyCopy(Blocks.STONE).setId(block("legacy")).noCollision().strength(1f).friction(0.6f).requiresCorrectToolForDrops()));
+  regBlock("odd", new Block(BlockBehaviour.Properties.of().setId(block("odd")).strength(1f).setFlammable()));
+  regBlock("plain", new Block(BlockBehaviour.Properties.of().setId(block("plain")).explosionResistance(-3f)));
+  // R3: more settings than a record keeps.
+  Item.Properties many = p("many");
+  for (int i = 0; i < 17; i++) { many.component(type("c" + i), new Charge(i)); }
+  reg("many", new Item(many));
+  // Rule (a): from here a counted call has answered a number.
+  int n = Gauges.base();
+  reg("derived", new Item(p("derived").durability(n * 2 + 5)));
+  reg("laundered", new Item(p("laundered").durability(ArmorType.BOOTS.getDurability(n))));
+  reg("after_constant", new Item(p("after_constant").stacksTo(16)));
+  reg("after_modelled", new Item(p("after_modelled").durability(ArmorType.BOOTS.getDurability(37))));
+  int d = 300;
+  reg("after_local", new Item(p("after_local").durability(d))); } }
+"#;
+    body
+}
+
+const CHARGE: &str =
+    "package demo; public final class Charge { final int n; Charge(int n) { this.n = n; } }";
+
+fn javac() -> std::path::PathBuf {
+    std::env::var_os("JAVA_HOME")
+        .map(|home| std::path::PathBuf::from(home).join("bin/javac"))
+        .unwrap_or_else(|| "javac".into())
+}
+
+fn compile(
+    out: &std::path::Path,
+    classpath: Option<&std::path::Path>,
+    sources: &[std::path::PathBuf],
+) {
+    let mut command = std::process::Command::new(javac());
+    command.args(["--release", "17", "-nowarn", "-d"]).arg(out);
+    if let Some(classpath) = classpath {
+        command.arg("-cp").arg(classpath);
+    }
+    let status = command.args(sources).status().expect("javac runs");
+    assert!(status.success(), "javac failed");
+}
+
+/// Build the jar (only `demo/` and `fabric.mod.json`), run its `main` entrypoint on a fresh
+/// host, and hand back the host.
+fn run_fixture() -> StdHost {
+    let root = std::env::temp_dir().join(format!(
+        "horizon-native-java-builder-models-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let write = |base: &std::path::Path, relative: &str, source: &str| {
+        let path = base.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, source).unwrap();
+        path
+    };
+    let stubs = STUBS
+        .iter()
+        .map(|(path, source)| write(&root.join("stub-src"), path, source))
+        .collect::<Vec<_>>();
+    compile(&root.join("stubs"), None, &stubs);
+    let sources = [
+        write(&root.join("src"), "demo/M.java", &mod_source()),
+        write(&root.join("src"), "demo/Charge.java", CHARGE),
+    ];
+    compile(&root.join("classes"), Some(&root.join("stubs")), &sources);
+    let jar_path = root.join("builder-models.jar");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&jar_path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("fabric.mod.json", options).unwrap();
+    zip.write_all(
+        br#"{"schemaVersion":1,"id":"z","version":"1.0","entrypoints":{"main":"demo.M"}}"#,
+    )
+    .unwrap();
+    for class in ["M", "Charge"] {
+        zip.start_file(format!("demo/{class}.class"), options)
+            .unwrap();
+        zip.write_all(&std::fs::read(root.join(format!("classes/demo/{class}.class"))).unwrap())
+            .unwrap();
+    }
+    zip.finish().unwrap();
+    let jar = NativeJar::from_path(&jar_path).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    let entry = jar.discover_entrypoint("main").unwrap();
+    let mut host = jar.seed_host(StdHost::new());
+    jar.execute(&entry.class, entry.method.as_deref(), "main", &mut host)
+        .unwrap();
+    host
+}
+
+/// One component as the game side reads it: a number, `absent`, `?` when the read is counted
+/// (not known), `object` for an object value.
+fn component(host: &StdHost, id: &str, component: &str) -> String {
+    match recipe_models::prototype_component(host, &format!("z:{id}"), component) {
+        None => "?".into(),
+        Some(None) => "absent".into(),
+        Some(Some(Value::Boxed(Boxed::Integer(n)) | Value::Int(n))) => n.to_string(),
+        Some(Some(_)) => "object".into(),
+    }
+}
+
+/// `<id> <max stack>/<max damage>/<damage>` for every item.
+fn rows(host: &StdHost, ids: &[String]) -> String {
+    ids.iter()
+        .map(|id| {
+            format!(
+                "{id} {}/{}/{}\n",
+                component(host, id, "minecraft:max_stack_size"),
+                component(host, id, "minecraft:max_damage"),
+                component(host, id, "minecraft:damage"),
+            )
+        })
+        .collect()
+}
+
+/// Every answer above as 26.3 gives it (javap of `Item$Properties`, `ToolMaterial` and
+/// `ArmorType`), or `?` where the host cannot know it. Reverting any of round 17's R1 models
+/// or round 18's rules changes a row.
+#[test]
+fn r18_builder_models_through_a_jar() {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(r18_builder_models_through_a_jar_body)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn r18_builder_models_through_a_jar_body() {
+    let host = run_fixture();
+    let mut ids = Vec::new();
+    let mut expected = String::new();
+    for (material, durability) in MATERIALS {
+        let l = material.to_lowercase();
+        for kind in ["sword", "pick", "axe", "spear"] {
+            ids.push(format!("{l}_{kind}"));
+            expected += &format!("{l}_{kind} 1/{durability}/0\n");
+        }
+    }
+    let cases = [
+        ("sword_then_stack", "1/250/0"),
+        // F1: exact for a vanilla constant.
+        ("direct", "1/250/0"),
+        ("direct_sword", "1/250/0"),
+        // A jar material's durability is not known; its `applyToolProperties` is a counted
+        // call given the builder, which could have set anything on it (rule (b)).
+        ("ruby_sword", "1/?/0"),
+        ("ruby_direct", "?/?/?"),
+        // `humanoidArmor` runs `durability(type.getDurability(material.durability()))`: no
+        // `ArmorMaterial` durability is modelled. `horseArmor` ends in `stacksTo(1)`.
+        ("helmet", "1/?/0"),
+        ("horse", "1/absent/absent"),
+        // F2: 15 x 11, 37 x 16, 33 x 15, 37 x 13, 4 x 16.
+        ("f2_helmet", "1/165/0"),
+        ("f2_chest", "1/592/0"),
+        ("f2_legs", "1/495/0"),
+        ("f2_boots", "1/481/0"),
+        ("f2_body", "1/64/0"),
+        ("mystery", "?/?/?"),
+        // R2: built from a builder with no id (26.3 would throw "Item id not set").
+        ("no_id", "?/?/?"),
+        ("tuned", "?/?/?"),
+        ("snack", "16/absent/absent"),
+        ("hat", "64/absent/absent"),
+        // 26.3 refuses the item ("Item cannot have both durability and be stackable").
+        ("f3", "?/?/?"),
+        ("charged", "64/absent/absent"),
+        ("many", "?/?/?"),
+        // Rule (a): `Gauges.base()` answered a placeholder `0`.
+        ("derived", "1/?/0"),
+        ("laundered", "1/?/0"),
+        ("after_constant", "16/absent/absent"),
+        ("after_modelled", "1/481/0"),
+        ("after_local", "1/300/0"),
+    ];
+    for (id, row) in cases {
+        ids.push(id.to_owned());
+        expected += &format!("{id} {row}\n");
+    }
+    assert_eq!(
+        rows(&host, &ids),
+        expected,
+        "counted: {:?}",
+        host.unknown_host_calls()
+    );
+
+    // F3: the mod component's default on the item 26.3 rejects is counted; on the valid item it
+    // is the object the jar built.
+    assert_eq!(component(&host, "f3", "z:charge"), "?");
+    assert_eq!(component(&host, "charged", "z:charge"), "object");
+    // R2 / R3: an item built from a builder with no id, or from one past its setting bound, has
+    // no record, so no default of a mod component is known either (a record would answer
+    // "absent": the missing id, or the 17th setting, dropped). In a jar R3 is also held by
+    // rule (b): the overflowing setter is a counted call given the builder.
+    assert_eq!(component(&host, "no_id", "z:charge"), "?");
+    assert_eq!(component(&host, "many", "z:charge"), "?");
+
+    // A record the host does not wholly know (an unmodelled setter, a counted call given the
+    // builder, a builder past its bound, components 26.3 rejects, no id) declares nothing.
+    let declaration = |id: &str| {
+        host.registrations()
+            .iter()
+            .rev()
+            .find(|entry| entry.id == format!("z:{id}"))
+            .and_then(|entry| entry.declaration.clone())
+    };
+    for id in ["mystery", "tuned", "ruby_direct", "many", "f3", "no_id"] {
+        assert_eq!(declaration(id), None, "{id}");
+    }
+    // A tool on a vanilla material is declared with its stack size.
+    assert_eq!(
+        declaration("direct"),
+        Some(RegistryDeclaration::Item {
+            template: "minecraft:stick".into(),
+            properties: BTreeMap::from([("max_stack_size".into(), "1".into())]),
+        })
+    );
+
+    // Blocks: collision (what `getCollisionShape` reads) and the declaration.
+    let block = |id: &str| {
+        let entry = host
+            .registrations()
+            .iter()
+            .rev()
+            .find(|entry| entry.registry == "minecraft:block" && entry.id == format!("z:{id}"))
+            .unwrap_or_else(|| panic!("z:{id} is not registered"));
+        let marker = expect_ref(&entry.value).unwrap().clone();
+        (
+            host.block_has_collision_by_marker(&marker),
+            entry.declaration.is_some(),
+            host.block_properties(&marker),
+        )
+    };
+    assert_eq!(block("full").0, None);
+    assert!(!block("full").1);
+    assert_eq!(block("legacy").0, Some(false));
+    assert!(block("legacy").1);
+    assert_eq!(block("odd").0, None);
+    assert!(!block("odd").1);
+    assert_eq!(
+        block("plain"),
+        (
+            Some(true),
+            true,
+            Some(BTreeMap::from([("explosionResistance".into(), "0".into())]))
+        )
+    );
+
+    // F5: a declaration that cannot carry what its builder set is counted, once per kind.
+    let calls = host.unknown_host_calls();
+    use builder_settings::uncarried as u;
+    let set = u::MAX_DAMAGE | u::FOOD | u::EQUIPPABLE | u::TOOL | u::ATTRIBUTES | u::ENCHANT_REPAIR;
+    for (kind, key) in u::KEYS {
+        if kind & set != 0 {
+            assert!(
+                calls.iter().any(|(call, _)| call == key),
+                "{key} not counted: {calls:?}"
+            );
+        }
+    }
+    // The snack is still declared (with its stack size) and its food counted.
+    assert_eq!(
+        declaration("snack"),
+        Some(RegistryDeclaration::Item {
+            template: "minecraft:stick".into(),
+            properties: BTreeMap::from([("max_stack_size".into(), "16".into())]),
+        })
+    );
+}

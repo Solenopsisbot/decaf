@@ -360,12 +360,9 @@ fn run(jar_path: &Path) {
         &mut host,
         Some(&[(RUNE, 64), (RUNE, 64), (RUNE, 64), (RUNE, 64)]),
     );
-    assert_eq!(
-        host.unknown_host_call_count(),
-        0,
-        "{:?}",
-        host.unknown_host_calls()
-    );
+    // Round 18 (review17 F5): the rune crafting altar's `BlockItem` sets
+    // `useBlockDescriptionPrefix()`, which its inferred declaration cannot carry: counted.
+    assert_eq!(host.unknown_host_calls(), vec![("net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry the item's description id".to_owned(), 1)]);
     let mixed = pouch(
         &mut host,
         Some(&[
@@ -516,11 +513,11 @@ fn run(jar_path: &Path) {
         host.release(&component);
     }
     assert_eq!(sunrise, expected);
+    // Round 18 (review17 F5): the rune crafting altar's `BlockItem` sets
+    // `useBlockDescriptionPrefix()`, which its inferred declaration cannot carry: counted once.
     assert_eq!(
-        host.unknown_host_call_count(),
-        0,
-        "{:?}",
-        host.unknown_host_calls()
+        host.unknown_host_calls(),
+        vec![("net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry the item's description id".to_owned(), 1)]
     );
     // A pouch on screen, drawn as the client bridge draws it every frame (#609 round 4 bug 1):
     // its fullness on a stack built fresh in a transient scope. Every answer is the bytecode's

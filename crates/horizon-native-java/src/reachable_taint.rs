@@ -289,6 +289,11 @@ impl<H: Host> Runtime<'_, H> {
             if !walk.seen.insert(visit_key) {
                 continue;
             }
+            // review17 F1 rule (b): a property builder this callee can reach may have had any
+            // setter run on it, so its record stops answering.
+            if let Some(host) = self.host.as_std_host_mut() {
+                host.counted_call_reached(&value);
+            }
 
             // Rows retain exact captures even when a callback's printable key
             // has been shortened. Held values cover entries, optionals and pairs.
@@ -439,6 +444,9 @@ impl<H: Host> Runtime<'_, H> {
         self.heap_flags |= heap::HEAP_FLAG_UNCERTAIN_COLLECTION;
         self.fields.insert(ALL_UNCERTAIN.into(), Value::Int(1));
         self.host.mark_all_host_collections_uncertain();
+        if let Some(host) = self.host.as_std_host_mut() {
+            host.counted_call_reached_everything();
+        }
     }
 }
 

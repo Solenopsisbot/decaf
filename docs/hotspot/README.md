@@ -84,6 +84,20 @@ HotSpot (next wave, H2):
   silently, but the call is already counted, so the verdict is never clean. Later, a load-time rewrite should refuse
   `instanceof`/`checkcast` on shim types.
 - **Never** answer a placeholder's methods from the model's empty collection or opaque codec. That's a guess.
+- **Primitive placeholders carry no counted mark.** A counted call with a primitive result answers its neutral `0`
+  (`false`, `0.0`), in both runtimes, and nothing on the value says so: arithmetic on it, a branch on it and a
+  host call given it all look like known values. The run is counted, so its verdict is never clean, but a model
+  that *records* a number must not take it as known. `hotspot-gamemodels-r18` (review17 F1/F2) applies this to
+  the item and block builders: once a counted call has answered a number in the session
+  (`StdHost::counted_numeric_answered`, set in `record_counted_host_call`), a setter's numeric argument is written
+  unknown unless the interpreter proves it is made only of constants and of results of call sites that never
+  counted in that frame (`primitive_origin.rs`; a call's result carries its numeric arguments, so
+  `getDurability(placeholder)` does not launder one). HotSpot has no such proof (the setter is called from JVM
+  bytecode), so after the first counted number every numeric builder argument is unknown there. Implicit flows
+  (a constant picked by a branch on a placeholder), numbers that go through a reference and back
+  (`Integer.valueOf(n).intValue()`, a collection; a field or array read is simply not proven) and a level-random draw counted at an unknown stream
+  position (`level_random.rs`, which counts without `record_counted_host_call`; there is no level at item
+  registration) are not followed.
 
 Status 2026-12-04: on `hotspot`, the old spike bridge still hands placeholders to Java. After #705 the interpreter
 refuses them, so on the H8 board this is now the single biggest gap: 26 jars where the interpreter refuses and HotSpot

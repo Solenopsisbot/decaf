@@ -1191,7 +1191,7 @@ fn kind(file: &ClassFile, code: &[u8], source: Source) -> Kind {
 }
 
 /// Words a field or return descriptor occupies on the operand stack.
-fn words(descriptor: &str) -> usize {
+pub(crate) fn words(descriptor: &str) -> usize {
     match descriptor.as_bytes().first() {
         Some(b'V') => 0,
         Some(b'J' | b'D') => 2,
@@ -1201,7 +1201,7 @@ fn words(descriptor: &str) -> usize {
 
 /// (words popped, words pushed) of every opcode whose effect needs no operand.
 /// `None` for `jsr`/`ret`, which the pass does not follow.
-fn fixed_effect(op: u8) -> Option<(usize, usize)> {
+pub(crate) fn fixed_effect(op: u8) -> Option<(usize, usize)> {
     Some(match op {
         0x00 | 0x84 | 0xa7 | 0xb1 | 0xc8 => (0, 0),
         0x01..=0x08 | 0x0b..=0x0d | 0x10 | 0x11 => (0, 1),
@@ -1386,7 +1386,7 @@ fn step(file: &ClassFile, code: &[u8], pc: usize, state: &mut State) -> Option<(
 
 /// Where control goes after the instruction at `pc` (weaver.rs decodes
 /// sizes and branches).
-fn successors(code: &[u8], pc: usize) -> Option<Vec<usize>> {
+pub(crate) fn successors(code: &[u8], pc: usize) -> Option<Vec<usize>> {
     let op = *code.get(pc)?;
     let i4 = |at: usize| {
         Some(i32::from_be_bytes(

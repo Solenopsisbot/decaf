@@ -123,6 +123,89 @@ pub(crate) mod facet {
     }
 }
 
+/// What an item record holds that its inferred declaration cannot carry (review17 F5). The
+/// declaration is `minecraft:stick` plus `max_stack_size`, `rarity`, the crafting remainder, the
+/// lore and the jar's own component types; anything else the builder set (a `FOOD`, an
+/// `EQUIPPABLE`, a tool's `MAX_DAMAGE`, a description id) is missing from the declared item, so
+/// the declaration is counted, as a lore it cannot encode is (`LORE_UNENCODED`), until the
+/// loader's vocabulary carries it. One bit per kind, so a count names what was dropped.
+pub(crate) mod uncarried {
+    pub(crate) const MAX_DAMAGE: u32 = 1 << 0;
+    pub(crate) const FOOD: u32 = 1 << 1;
+    pub(crate) const EQUIPPABLE: u32 = 1 << 2;
+    pub(crate) const TOOL: u32 = 1 << 3;
+    pub(crate) const ATTRIBUTES: u32 = 1 << 4;
+    pub(crate) const ENCHANT_REPAIR: u32 = 1 << 5;
+    pub(crate) const DESCRIPTION: u32 = 1 << 6;
+    pub(crate) const FEATURES: u32 = 1 << 7;
+    pub(crate) const FIRE_RESISTANT: u32 = 1 << 8;
+    pub(crate) const OTHER: u32 = 1 << 9;
+
+    /// Every kind with the unknown-call key its declaration is counted under.
+    pub(crate) const KEYS: [(u32, &str); 10] = [
+        (
+            MAX_DAMAGE,
+            "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry minecraft:max_damage",
+        ),
+        (
+            FOOD,
+            "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry minecraft:food / consumable / use components",
+        ),
+        (
+            EQUIPPABLE,
+            "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry minecraft:equippable",
+        ),
+        (
+            TOOL,
+            "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry minecraft:tool / weapon components",
+        ),
+        (
+            ATTRIBUTES,
+            "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry minecraft:attribute_modifiers",
+        ),
+        (
+            ENCHANT_REPAIR,
+            "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry minecraft:enchantable / repairable",
+        ),
+        (
+            DESCRIPTION,
+            "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry the item's description id",
+        ),
+        (
+            FEATURES,
+            "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry the item's required features",
+        ),
+        (
+            FIRE_RESISTANT,
+            "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry minecraft:damage_resistant",
+        ),
+        (
+            OTHER,
+            "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry a vanilla component the builder set",
+        ),
+    ];
+
+    /// The kind a vanilla data component id the declaration cannot carry is, `0` for one it
+    /// carries (`max_stack_size`, `rarity`, `lore`).
+    pub(crate) fn of_component(id: &str) -> u32 {
+        match id {
+            "minecraft:max_stack_size" | "minecraft:rarity" | "minecraft:lore" => 0,
+            "minecraft:max_damage" | "minecraft:damage" | "minecraft:unbreakable" => MAX_DAMAGE,
+            "minecraft:food"
+            | "minecraft:consumable"
+            | "minecraft:use_remainder"
+            | "minecraft:use_cooldown"
+            | "minecraft:villager_food" => FOOD,
+            "minecraft:equippable" => EQUIPPABLE,
+            "minecraft:tool" | "minecraft:weapon" | "minecraft:block_transformer" => TOOL,
+            "minecraft:attribute_modifiers" => ATTRIBUTES,
+            "minecraft:enchantable" | "minecraft:repairable" => ENCHANT_REPAIR,
+            "minecraft:damage_resistant" => FIRE_RESISTANT,
+            _ => OTHER,
+        }
+    }
+}
+
 /// A builder's recorded settings and id. Compared by content.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct BuilderSettings {
@@ -137,6 +220,8 @@ pub(crate) struct BuilderSettings {
     id: Option<Value>,
     /// The [`facet`]s whose value the host does not know.
     unknown: u32,
+    /// The [`uncarried`] kinds the builder set: what an inferred declaration would drop.
+    uncarried: u32,
 }
 
 impl BuilderSettings {
@@ -164,6 +249,21 @@ impl BuilderSettings {
     /// Mark `facets` unknown: written with values the host does not know.
     pub(crate) fn mark_unknown(&mut self, facets: u32) {
         self.unknown |= facets;
+    }
+
+    /// Every [`facet`] whose value the host does not know.
+    pub(crate) fn unknown_bits(&self) -> u32 {
+        self.unknown
+    }
+
+    /// The [`uncarried`] kinds the builder set.
+    pub(crate) fn uncarried(&self) -> u32 {
+        self.uncarried
+    }
+
+    /// Note that the builder set components of the [`uncarried`] `kinds`.
+    pub(crate) fn mark_uncarried(&mut self, kinds: u32) {
+        self.uncarried |= kinds;
     }
 
     /// Record `setting` (replacing its earlier text); its [`facet`] is known again. Past [`MAX_BUILDER_PROPERTIES`] distinct

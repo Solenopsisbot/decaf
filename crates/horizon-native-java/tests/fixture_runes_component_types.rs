@@ -106,8 +106,10 @@ fn runes_pouches_declare_bundle_apis_component_type_and_their_defaults() {
             ),
         ])
     );
+    // Round 18 (review17 F5): the rune crafting altar's `BlockItem` sets
+    // `useBlockDescriptionPrefix()`, which its inferred declaration cannot carry: counted.
     assert!(
-        host.unknown_host_calls().is_empty(),
+        host.unknown_host_calls() == vec![("net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry the item's description id".to_owned(), 1)],
         "{:?}",
         host.unknown_host_calls()
     );

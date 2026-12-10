@@ -65,11 +65,12 @@ fn real_runes_altar_placement_uses_opposite_horizontal_look() {
         jar.execute(&class, method.as_deref(), "main", &mut host)
             .expect("Runes main entrypoint");
     }
+    // Round 18 (review17 F5): the rune crafting altar's `BlockItem` sets
+    // `useBlockDescriptionPrefix()`, which its inferred declaration cannot carry: counted once.
     assert_eq!(
-        host.unknown_host_call_count(),
-        0,
-        "Runes main entrypoint unknowns: {:?}",
-        host.unknown_host_calls()
+        host.unknown_host_calls(),
+        vec![("net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry the item's description id".to_owned(), 1)],
+        "Runes main entrypoint unknowns"
     );
     let block = host
         .registrations()
@@ -105,7 +106,8 @@ fn real_runes_altar_placement_uses_opposite_horizontal_look() {
             "{marker} for yaw {yaw}"
         );
     }
-    assert_eq!(host.unknown_host_call_count(), 0);
+    // Placing counts nothing: the one count is still the altar item's declaration.
+    assert_eq!(host.unknown_host_call_count(), 1);
     // Each placement's context snapshot ended with its call (#635).
     assert_eq!(host.block_place_context_count(), 0);
     assert_eq!(host.placement_array_count(), 0);
