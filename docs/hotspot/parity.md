@@ -175,6 +175,34 @@ plain JDK 25 first, then on HotSpot:
 
 `PolicyProbe` pins the allow-list and the counted members.
 
+Realpack r14 adds one guarded member: `Charset#encode(CharBuffer)`. nightconfig 3.6's
+`WriteAsyncFileConfig.save(boolean)` (line 116) encodes the text its `ConfigWriter` wrote with
+`charset.encode(CharBuffer.wrap(builder.build()))`. Iceberg ships that library unshaded, and GlitchCore,
+BiomesOPlenty, SereneSeasons, TerraBlender (core 3.6.7) and c2me (3.6.5) nest it. In a pack with any of
+them it is the copy zconfig's `CommentedFileConfig` gets, so zfastnoise's Mixin plugin reaches the call
+while it saves its defaults.
+
+On a JDK charset the call is the JDK's own encoder, which replaces malformed and unmappable input. Its
+argument is a `CharBuffer`, which only the JDK can implement because its constructors are package-private.
+A wrapped mod `CharSequence` is read through its own `charAt`, which is mod code under the same policy.
+The answer is a fresh heap `ByteBuffer`. Nothing reads host state.
+
+`Policy` marks the member GUARD. `Boundary` passes it when the receiver's class is the boot loader's, and
+counts it otherwise. That branch is a backstop: a mod `Charset` subclass is already refused at
+`Charset#<init>`. The `String` overload and `decode` stay counted.
+
+`tests/fabric_entrypoints.rs` (`charset_encode_of_a_char_buffer_answers_the_jdk_on_jdk_charsets`) checks it
+in two steps:
+- It runs on plain JDK 25 first, over UTF-8, UTF-16, US-ASCII, ISO-8859-1 and UTF-16LE. The inputs are
+  wrapped strings, arrays, a `StringBuilder`, a mod `CharSequence` and a partly consumed buffer, including
+  a lone surrogate and characters ASCII cannot map.
+- On HotSpot it must give the same bytes, positions and buffer kinds, run clean and count nothing.
+
+`GatedMembers` and `LibraryMembers` are unchanged, because GUARD is not PASS.
+
+zfastnoise's save goes on to `AsynchronousFileChannel#open`, which stays in the `java.nio.channels` gate.
+That is its next stop (docs/hotspot/scale.md, "Realpack r14").
+
 The two generated tables follow from that (`26b9856f3`):
 
 - **`GatedMembers`** drops 10 pairs, such as `canEncode` and `displayName(Locale)`, because a mod override of those is no

@@ -3463,6 +3463,7 @@ mod tests {
             "freed_objects",
             "freed_menu_objects",
             "collections_paused",
+            "allocation_floor",
             "threads",
             "game_event",
             "client",

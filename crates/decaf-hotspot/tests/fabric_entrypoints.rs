@@ -1261,3 +1261,167 @@ public class Main {{
         );
     }
 }
+
+/// Realpack-r14 (docs/hotspot/parity.md, "Charset transcoding"): nightconfig 3.6's
+/// `WriteAsyncFileConfig.save` (Iceberg, GlitchCore, c2me...) encodes its text with
+/// `charset.encode(CharBuffer.wrap(chars))`, which zfastnoise's Mixin plugin reaches through
+/// zconfig. On a JDK charset that is the JDK's encoder (malformed and unmappable input replaced)
+/// over a JDK buffer, so `Boundary` passes it. A mod `Charset` subclass, whose coders would be
+/// the mod's, is refused at its constructor, and the `String` overload stays counted. The expected bytes come from
+/// running the same class on the plain JDK first: wrapped strings, arrays, a `StringBuilder` and
+/// a mod `CharSequence` (nightconfig's `CharsWrapper` shape), each through UTF-8, UTF-16,
+/// US-ASCII, ISO-8859-1 and UTF-16LE, with a lone surrogate and characters ASCII cannot map.
+#[test]
+fn charset_encode_of_a_char_buffer_answers_the_jdk_on_jdk_charsets() {
+    let work = work("charset-encode-fixture");
+    let rt = runtime(&work);
+    let chars = write(
+        &work.0.join("n/Chars.java"),
+        r#"package n;
+/** A mod CharSequence over a char array, as nightconfig's CharsWrapper. */
+public class Chars implements CharSequence {
+    private final char[] chars;
+    public Chars(String text) { chars = text.toCharArray(); }
+    public int length() { return chars.length; }
+    public char charAt(int index) { return chars[index]; }
+    public CharSequence subSequence(int start, int end) {
+        return new Chars(new String(chars, start, end - start));
+    }
+    public String toString() { return new String(chars); }
+}"#,
+    );
+    let encodes = write(
+        &work.0.join("n/Encodes.java"),
+        r#"package n;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.*;
+public class Encodes {
+    static String hex(ByteBuffer bytes) {
+        StringBuilder out = new StringBuilder();
+        out.append(bytes.position()).append('/').append(bytes.limit()).append(':');
+        while (bytes.hasRemaining()) out.append(String.format("%02x", bytes.get() & 0xff));
+        return out.toString();
+    }
+    public static String answers() {
+        Charset[] charsets = {StandardCharsets.UTF_8, StandardCharsets.UTF_16, StandardCharsets.US_ASCII,
+                StandardCharsets.ISO_8859_1, StandardCharsets.UTF_16LE};
+        String[] texts = {"", "key = \"value\"\n# comment\n", "héllo ☃ 😀", "lone \ud800 end"};
+        StringBuilder out = new StringBuilder();
+        for (Charset charset : charsets) {
+            for (String text : texts) {
+                out.append(hex(charset.encode(CharBuffer.wrap(text)))).append('|');
+                out.append(hex(charset.encode(CharBuffer.wrap(text.toCharArray())))).append('|');
+                out.append(hex(charset.encode(CharBuffer.wrap(new StringBuilder(text))))).append('|');
+                out.append(hex(charset.encode(CharBuffer.wrap(new Chars(text))))).append('|');
+                CharBuffer partial = CharBuffer.wrap(text + "tail");
+                partial.position(Math.min(2, text.length()));
+                ByteBuffer bytes = charset.encode(partial);
+                out.append(partial.remaining()).append(',').append(bytes.isDirect())
+                        .append(',').append(bytes.isReadOnly()).append(',').append(hex(bytes)).append(';');
+            }
+        }
+        return out.toString();
+    }
+    public static void main(String[] args) { System.out.println(answers()); }
+}"#,
+    );
+    javac(&["--release", "25"], &[chars, encodes], &rt.fixture);
+    let oracle = Command::new("java")
+        .arg("-cp")
+        .arg(&rt.fixture)
+        .arg("n.Encodes")
+        .output()
+        .unwrap();
+    assert!(
+        oracle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    let expected = String::from_utf8(oracle.stdout).unwrap().trim().to_string();
+    // The JDK's own answers, not this test's guesses: an empty UTF-8 text is no bytes, UTF-16
+    // writes its byte-order mark, and US-ASCII replaces what it cannot map with '?' (3f).
+    assert!(expected.starts_with("0/0:|0/0:|0/0:|0/0:|"), "{expected}");
+    assert!(
+        expected.contains("|0/4:feff006b|") || expected.contains("feff006b"),
+        "{expected}"
+    );
+    assert!(expected.contains("683f6c6c6f203f203f"), "{expected}");
+    let main = write(
+        &work.0.join("n/Main.java"),
+        &format!(
+            r#"package n;
+import java.nio.CharBuffer;
+import java.nio.charset.*;
+public class Main {{
+    public static Object kept;
+    public static void run() {{
+        String answers = Encodes.answers();
+        if (!answers.equals({expected:?})) throw new AssertionError(answers);
+    }}
+    /** A mod charset: its coders are the mod's. HotSpot refuses its constructor. */
+    static final class Rot extends Charset {{
+        Rot() {{ super("x-decaf-rot", new String[0]); }}
+        public boolean contains(Charset other) {{ return other == this; }}
+        public CharsetDecoder newDecoder() {{ return StandardCharsets.ISO_8859_1.newDecoder(); }}
+        public CharsetEncoder newEncoder() {{ return StandardCharsets.ISO_8859_1.newEncoder(); }}
+    }}
+    public static void modCharset() {{ kept = new Rot().encode(CharBuffer.wrap("abc")); }}
+    public static void string() {{ kept = StandardCharsets.UTF_8.encode("abc"); }}
+}}"#
+        ),
+    );
+    javac(&["-cp", rt.fixture.to_str().unwrap()], &[main], &rt.fixture);
+    let classes = || {
+        [
+            "n/Main.class",
+            "n/Main$Rot.class",
+            "n/Encodes.class",
+            "n/Chars.class",
+        ]
+        .into_iter()
+        .map(|name| (name, class(&rt.fixture, name)))
+        .collect::<Vec<_>>()
+    };
+    let mod_jar = |file: &str, entry: &str| {
+        let path = work.0.join(file);
+        fs::write(
+            &path,
+            jar(
+                json!({"schemaVersion":1,"id":"encodes","version":"1","entrypoints":{"main":[entry]}}),
+                classes(),
+            ),
+        )
+        .unwrap();
+        path
+    };
+
+    let exact = mod_jar("exact.jar", "n.Main::run");
+    let census = launch(&rt, &[&exact], "main", true);
+    assert_eq!(census["verdict"], "ran-clean", "{census}");
+    assert_eq!(census["counted_calls"], json!({}), "{census}");
+
+    // A mod `Charset` subclass never reaches `encode`: its constructor is refused, so the
+    // guard's mod-receiver branch is a backstop (nightconfig's own `CharsetUnicodeBom` is such a
+    // subclass).
+    let modded = mod_jar("mod-charset.jar", "n.Main::modCharset");
+    let census = launch(&rt, &[&modded], "main", true);
+    assert_eq!(census["verdict"], "refused", "{census}");
+    assert_eq!(census["counted_calls"], json!({}), "{census}");
+    assert!(
+        census["bridge_diagnostics"]
+            .to_string()
+            .contains("java/nio/charset/Charset#<init>(Ljava/lang/String;[Ljava/lang/String;)V"),
+        "{census}"
+    );
+
+    // The String overload stays counted.
+    let string = mod_jar("string.jar", "n.Main::string");
+    let census = launch(&rt, &[&string], "main", true);
+    assert_ne!(census["verdict"], "ran-clean", "{census}");
+    assert_eq!(
+        census["counted_calls"],
+        json!({"java/nio/charset/Charset#encode(Ljava/lang/String;)Ljava/nio/ByteBuffer;": 1}),
+        "{census}"
+    );
+}

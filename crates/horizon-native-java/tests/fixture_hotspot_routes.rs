@@ -565,29 +565,30 @@ fn a_run_inside_an_open_session_numbers_past_its_objects() {
     );
 
     // The session's certain lists still hold exactly their own element.
-    let mut ctx = session.enter();
-    for (index, held) in lists.iter().enumerate().skip(1) {
-        let size = ctx
-            .call_member(Access::Virtual, member("size", "()I"), Some(held), &[])
-            .unwrap();
-        assert_eq!(size, Value::Int(1), "{}", keys[index]);
-        let first = ctx
-            .call_member(
-                Access::Virtual,
-                member("get", "(I)Ljava/lang/Object;"),
-                Some(held),
-                &[Value::Int(0)],
-            )
-            .unwrap();
-        assert_eq!(
-            first,
-            Value::Ref(Some(format!("outer-{index}"))),
-            "{}",
-            keys[index]
-        );
+    {
+        let mut ctx = session.enter();
+        for (index, held) in lists.iter().enumerate().skip(1) {
+            let size = ctx
+                .call_member(Access::Virtual, member("size", "()I"), Some(held), &[])
+                .unwrap();
+            assert_eq!(size, Value::Int(1), "{}", keys[index]);
+            let first = ctx
+                .call_member(
+                    Access::Virtual,
+                    member("get", "(I)Ljava/lang/Object;"),
+                    Some(held),
+                    &[Value::Int(0)],
+                )
+                .unwrap();
+            assert_eq!(
+                first,
+                Value::Ref(Some(format!("outer-{index}"))),
+                "{}",
+                keys[index]
+            );
+        }
+        assert_eq!(ctx.host().unknown_host_call_count(), counted);
     }
-    assert_eq!(ctx.host().unknown_host_call_count(), counted);
-    drop(ctx);
     session.collection_point().unwrap();
 }
 
