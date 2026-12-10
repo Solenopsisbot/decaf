@@ -1849,6 +1849,78 @@ None of the three is Mixin's API, so no Mixin allow-list entry is needed. With a
 - The packet-fixer and DH stops above.
 - `Charset#encode(CharBuffer)` is not modelled on HotSpot.
 
+#### On `7e30d95e0` (realpack-r14)
+
+*Branch `hotspot-realpack-r14`, cut from `c49d6a008`, with `7e30d95e0` (gamemodels r17) merged in. Same agentbox host
+class, same pinned jars and shims, 2026-12-11, untimed. The "before" is a fresh same-day run on `7e30d95e0` (a `git
+archive` of it). Raw results: `verdicts-r14.json`, `greedy-r14.json`, `vanilla/verdicts-settled-r14.json`,
+`vanilla/greedy-settled-r14.json`, `vanilla/report-settled-r14.json`. Apart from the differences below, the verdicts and
+greedy files equal the `7e30d95e0` run's. The settled report differs from it only in timing, RSS and process fields.*
+
+**What changed:**
+- **One allocation floor per host session** (packet-fixer's r13 stop). An open HotSpot model session holds the resident
+  heap. A run made over the host inside it (the sandbox's whole-file `Files`/`File` calls through `with_host_io`, such
+  as the `VfsCalls.writeLines` helper) therefore adopted an empty heap. It numbered its objects from `#0` and took the
+  session's keys and host rows. Its `new ArrayList<>()` became `java/util/ArrayList#0`, a row the session had marked
+  uncertain, so the constructor and every `add` after it were counted, and ferritecore's `Files.write` set the epoch.
+  - `StdHost` now keeps the highest object and array numbers any run on it has handed out, outside the heap that gets
+    taken. Every allocator numbers from that floor and raises it:
+    - the interpreter's `new` and arrays;
+    - host models that allocate (`allocating_call`, static fields, `Random`, enum values, colour collections);
+    - plugin runs;
+    - the HotSpot bridge's own upcall counter.
+
+    A stored heap continues from the floor too.
+  - `with_host_io` also pauses collections while those runs store, because their roots miss the session's objects.
+  - What they store joins the session, except the counted-reachability sentinel (below).
+  - Tested by `a_run_inside_an_open_session_numbers_past_its_objects` (`fixture_hotspot_routes.rs`), which fails if the
+    floor, the pause or the merge is reverted, and by `a_nested_runs_saturation_sentinel_stays_out_of_the_session`.
+    The bridge counter's change has no test of its own.
+- **`Charset#encode(CharBuffer)` passes on a JDK charset** ([parity.md](parity.md), "Charset transcoding").
+  zfastnoise's Mixin plugin saves its zconfig defaults while it is built. In this pack that save is nightconfig 3.6's
+  `WriteAsyncFileConfig.save(boolean)`, which Iceberg ships unshaded and GlitchCore, BiomesOPlenty, SereneSeasons,
+  TerraBlender and c2me nest. It is loaded in place of zconfig's own 3.8.3. Line 116 is
+  `charset.encode(CharBuffer.wrap(chars))`.
+  - On a JDK charset this is the JDK's own encoder over a JDK buffer, so `Policy` guards it on the receiver's loader.
+  - Tested against plain JDK 25 as the oracle.
+  - The next instruction is `AsynchronousFileChannel.open`, which stays in the `java.nio.channels` gate. zfastnoise's
+    plugin alone, on top of the mods it needs, now stops there.
+
+| | `7e30d95e0` | realpack-r14 |
+|---|---:|---:|
+| settled 198: clean / hollow / partial / refused / no-entrypoint | 24 / 26 / 98 / 28 / 22 | the same |
+| settled 198: entrypoints / failed / counted | 225 / 111 / 1016 | the same |
+| settled 198: greedy subset | 183 | 186 (+packet-fixer, kiwi, snow-real-magic) |
+| 200-pack: clean / hollow / partial / refused / no-entrypoint | 24 / 26 / 100 / 28 / 22 | the same |
+| 200-pack: entrypoints / failed / counted | 228 / 113 / 1019 | the same |
+| 200-pack: greedy subset | 185 | 188 (+packet-fixer, kiwi, snow-real-magic) |
+| one launch of the greedy set: entrypoints / failed / counted / bridge refusals | 194 / 111 / 972 / 40 | 197 / 112 / 987 / 41 |
+| parity board classes (3 runs) | MATCH 11, UNVERIFIED 9, WORSE 5, NOT_REACHED 7, DIVERGENT 37, CENSUS_BUG 1 | the same, every class |
+
+The only other per-mod difference is one number in oh-the-trees-youll-grow's stop text (`FabricModPlatform#5` → `#6`), as
+expected now that numbers are not reused. It appears in both packs.
+
+**packet-fixer comes back**, and so do kiwi and snow-real-magic (which needs kiwi). kiwi's old stop, a counted
+`File#listFiles(FileFilter)`, no longer happens. Which r14 change removed it was not traced.
+
+**Two greedy stop texts change, both because of the prefix.** Greedy tries do-a-barrel-roll and zfastnoise after
+packet-fixer and kiwi are kept. On r14's prefix without those three mods, each stops where the base does:
+- do-a-barrel-roll: `Field#setAccessible`;
+- zfastnoise: the `AsynchronousFileChannel#open` that follows the now-passed `encode`.
+
+With them, both stop first on a counted `Files#newInputStream` read.
+
+**A regression found and fixed before these numbers.** The first r14 round took a nested run's whole deposit,
+including `reachable_taint`'s `ALL_UNCERTAIN` sentinel. One of distanthorizons' counted file calls truncated its walk,
+and the sentinel then made every collection the session built afterwards uncertain. lithium's `FabricMixinOverrides`
+had its mod list's iterator counted, and DH's greedy stop text changed. The walk had already marked the shared host's
+collections, so the sentinel is now left out. With that, DH on its greedy prefix counts the same 123 calls, in the same
+order, as `7e30d95e0`, and stops where it does.
+
+**Not done.**
+- distanthorizons (parked, the r13 `ThreadPoolExecutor#execute` stop).
+- `AsynchronousFileChannel` on HotSpot. zfastnoise needs it modelled against the virtual filesystem.
+
 ### Reproduce
 
 ```

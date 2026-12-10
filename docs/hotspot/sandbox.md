@@ -492,6 +492,15 @@ call before the interpreter sees it.
   adopts the host's back after, so a `FileOutputStream`'s bytes are visible to a later
   `Files.readString` and the other way round. Before this, the session's next store could put a
   stale copy back over a `Files.write`.
+  Realpack r14 added three rules for those runs (docs/hotspot/scale.md, "Realpack r14"):
+  - **Numbering.** They number their objects and arrays past every number the host session
+    has handed out, through `StdHost`'s allocation floor. Before, they started at `#0` and took
+    the session's keys and host rows.
+  - **No collection.** Collections are paused while they run. Their stores would otherwise
+    collect without the session's roots.
+  - **Their objects join the session.** What they store is taken into the session, except the
+    counted-reachability sentinel. Their truncated walks have already marked the shared host's
+    collections.
 - **What stays counted or refused, and why.**
   - A mod subclass of a modelled class (`class Sub extends FileOutputStream`) reaches the JDK
     constructor through `super(…)`, which no stand-in can replace: refused, as before.
