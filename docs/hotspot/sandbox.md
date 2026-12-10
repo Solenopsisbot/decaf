@@ -220,8 +220,9 @@ marked unknown in the default model, so calls on them are counted. See
    it per row as `epoch_first`).
 2. **The strict path rule** (`Runtime::io_path_answerable`, before any model and before any
    Java-side `Path.of`). A path is answered only when it is relative to the game folder or
-   absolute below a modelled root (`/horizon/game`, `/horizon/config`, `/horizon/mods`,
-   `/horizon/defaultconfigs`); has no `.` or `..` segment (a leading `./` included) and no
+   absolute below a modelled root (`/horizon/game`, `/horizon/game/config`,
+   `/horizon/game/mods`, `/horizon/mods`; realpack-r11 retired `/horizon/config` and
+   `/horizon/defaultconfigs`, which no loader hands out); has no `.` or `..` segment (a leading `./` included) and no
    empty one; holds no NUL and no lone surrogate (counted in `Models` before the text leaves
    Java); has no segment over 255 UTF-8 bytes and is at most 4095 bytes; and every directory
    above it is an existing directory the model knows (the loader folders and the game folder's

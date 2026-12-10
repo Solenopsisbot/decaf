@@ -21,10 +21,23 @@ const DEDICATED_SERVER: &str = "dist/DEDICATED_SERVER";
 
 /// The virtual roots `FMLPaths` resolves to. They match the Fabric loader's
 /// answers, because both runtimes put a mod's files under the same game root.
+///
+/// `CONFIGDIR` is `<gameDir>/config`, read from FML's bytecode (fancymodloader `loader`
+/// 12.0.8 and 12.0.12, NeoForge 26.3.0.37-beta and 26.3.0.101; realpack-r11): the enum's
+/// static initializer builds `CONFIGDIR` with the relative path `Paths.get("config")`, and
+/// `FMLLoader` calls `FMLPaths.loadAbsolutePaths(startupArgs.gameDirectory())`, which sets
+/// every constant's path to `gameDir.resolve(relativePath).toAbsolutePath().normalize()`.
+/// With the game at `/horizon/game` that is `/horizon/game/config`, the folder Fabric
+/// Loader 0.20.1's `getConfigDir` gives too (`fabric_roots`' oracle). Before realpack-r11 it
+/// was `/horizon/config`, a folder no real NeoForge launch hands out.
+///
+/// `MODSDIR` is built the same way (`Paths.get("mods")`), so real FML gives
+/// `/horizon/game/mods`; it stays `/horizon/mods`, the presented mods folder, which is a
+/// separate question (docs/hotspot/fabric.md).
 fn fml_path_root(name: &str) -> Option<&'static str> {
     match name {
         "GAMEDIR" => Some("/horizon/game"),
-        "CONFIGDIR" => Some("/horizon/config"),
+        "CONFIGDIR" => Some("/horizon/game/config"),
         "MODSDIR" => Some("/horizon/mods"),
         _ => None,
     }
@@ -688,4 +701,21 @@ pub(crate) fn mod_file_entries(
 
 fn enum_name(marker: &str) -> &str {
     marker.rsplit('/').next().unwrap_or(marker)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fml_path_root;
+    use std::path::Path;
+
+    /// realpack-r11: FML resolves `CONFIGDIR`'s relative path `config` against the game
+    /// directory (`FMLPaths.loadAbsolutePaths`, read from the 12.0.8 and 12.0.12 bytecode), so
+    /// the answer is the game folder's own `config`, the folder Fabric's `getConfigDir` names.
+    #[test]
+    fn configdir_is_the_game_folders_config() {
+        let game = fml_path_root("GAMEDIR").unwrap();
+        let config = fml_path_root("CONFIGDIR").unwrap();
+        assert_eq!(Path::new(config), Path::new(game).join("config"));
+        assert_eq!(config, "/horizon/game/config");
+    }
 }

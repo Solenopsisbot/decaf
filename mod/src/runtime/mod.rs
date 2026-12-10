@@ -17685,7 +17685,9 @@ impl Host for StdHost {
             // (decaf-hotspot `fabric_roots` pins it against the real loader).
             ("net/fabricmc/loader/api/FabricLoader", "getConfigDir", "()Ljava/nio/file/Path;") => {
                 static DIR: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-                Ok(DIR.get_or_init(|| path_value("/horizon/game/config")).clone())
+                Ok(DIR
+                    .get_or_init(|| path_value("/horizon/game/config"))
+                    .clone())
             }
             ("net/fabricmc/loader/api/FabricLoader", "getModsDir", "()Ljava/nio/file/Path;") => {
                 Ok(path_value("/horizon/mods"))
@@ -37027,7 +37029,7 @@ impl<H: Host> Runtime<'_, H> {
     /// `raw`, the path text as Java holds it. Only a plain path is answered:
     ///
     /// * relative to the game folder, or absolute below a modelled root (`/horizon/game`,
-    ///   `/horizon/config`, … — `file_attributes::LOADER_DIRECTORIES`): `/etc` is the host's;
+    ///   `/horizon/game/config`, … — `file_attributes::LOADER_DIRECTORIES`): `/etc` is the host's;
     /// * no `.` or `..` segment anywhere, a leading `./` included, and no empty segment (a
     ///   doubled or trailing `/`, or the empty path);
     /// * no NUL and no U+FFFD (what a lone surrogate became on its way here; Java's own text

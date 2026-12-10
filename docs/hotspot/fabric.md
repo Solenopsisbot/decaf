@@ -195,8 +195,13 @@ is `/horizon/game/config`. 0.20.1's `FabricLoaderImpl.setGameDir` makes it `game
 `fabric_roots`' oracle runs that real code with the game at `/horizon/game` and pins the text. It was `/horizon/config`
 before, a folder 0.20.1 cannot produce, and different from the one a mod's relative `config/` path names
 (`/horizon/game/config`, which the file model already held). A config a mod writes through either is now one file, and
-the Mixin config plugins read the same answer (they ask the same `FabricLoader`). NeoForge's `FMLPaths.CONFIGDIR` is still
-`/horizon/config`; no oracle covers NeoForge's paths, and it is a separate launch.
+the Mixin config plugins read the same answer (they ask the same `FabricLoader`). Since realpack-r11 NeoForge's
+`FMLPaths.CONFIGDIR` is `/horizon/game/config` too, read from FML's bytecode (fancymodloader `loader` 12.0.8 and 12.0.12):
+the enum's static initializer gives `CONFIGDIR` the relative path `config`, and `FMLLoader` calls
+`FMLPaths.loadAbsolutePaths(gameDirectory)`, which resolves it against the game folder and normalizes it
+(`neoforge_loader.rs`, pinned by its unit test). `/horizon/config` and `/horizon/defaultconfigs` are no longer modelled
+folders: nothing hands either out, so a mod naming one gets what `/horizon/x` gets (counted). FML's `MODSDIR` is
+`<gameDir>/mods` by the same rule; Decaf still answers `/horizon/mods`, the presented mods folder, for both loaders.
 
 **Those files on the default file system (realpack-r9).** The real install holds `/horizon/mods/<file>.jar` and the
 `/horizon/game/.fabric` tree; Decaf's file model holds neither. Before r9 a mod that turned a printed path back into a
