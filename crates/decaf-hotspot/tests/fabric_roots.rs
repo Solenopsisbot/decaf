@@ -1,9 +1,9 @@
 //! realpack-r7/r8/r9: a jar mod's roots on HotSpot against the real Fabric Loader 0.20.1
 //! (`docs/hotspot/fabric.md`, "Mod roots"), in the install Decaf presents: the game at
-//! `/horizon/game`, mods in `/horizon/mods`.
+//! `/horizon/game`, mods in `/horizon/game/mods`.
 //!
 //! 1. `tests/roots/RootsOracle.java` builds, with the real loader's own classes, the containers
-//!    Fabric builds for a jar in `/horizon/mods` and for its Jar-in-Jar mod (extracted, as Fabric
+//!    Fabric builds for a jar in `/horizon/game/mods` and for its Jar-in-Jar mod (extracted, as Fabric
 //!    does, to `/horizon/game/.fabric/processedMods/<Fabric's name>`), in a copy of that install
 //!    under a host directory it then cuts out of every line. It renders each container's roots
 //!    with `tests/roots/RootLines.java`: `getRootPaths`, `getRootPath`, the file system and its
@@ -27,7 +27,7 @@
 //!    `getAttribute`, `getPosixFilePermissions`, `walkFileTree`, `find`).
 //! 4. realpack-r9: one launch per operation (a `roots_op_<name>` marker mod picks it in `Ops`)
 //!    on the presented install's own files from the default file system: the root jar's
-//!    `/horizon/mods/<file>`, the nested jar's `processedMods` path and that folder, read,
+//!    `/horizon/game/mods/<file>`, the nested jar's `processedMods` path and that folder, read,
 //!    probed, created and listed. Each must be counted, never answered "absent" or written.
 //! 5. realpack-r9: under `TZ=UTC` and `TZ=America/New_York`, the uncounted answers over the jar
 //!    are the same text, and the time and attribute calls are counted alike.
@@ -245,7 +245,8 @@ fn a_jar_mods_roots_are_the_real_loaders_zip_file_system() {
         ),
     ]);
     let install = work.0.join("install");
-    fs::create_dir_all(install.join("horizon/mods")).unwrap();
+    // realpack-r12: the oracle copies the jar into the mods folder the real loader names.
+    fs::create_dir_all(install.join("staging")).unwrap();
     let install = fs::canonicalize(&install).unwrap();
     // The oracle cuts this folder out of `URI` text too: nothing in it may need quoting.
     assert!(
@@ -260,7 +261,7 @@ fn a_jar_mods_roots_are_the_real_loaders_zip_file_system() {
         ("META-INF/jars/rootslib.jar", lib.clone()),
     ];
     twin.extend(probe_assets());
-    fs::write(install.join("horizon/mods").join(PROBE_FILE), jar(&twin)).unwrap();
+    fs::write(install.join("staging").join(PROBE_FILE), jar(&twin)).unwrap();
 
     // 1. The real loader's answers, pinned.
     let oracle_classes = work.0.join("oracle");
@@ -315,20 +316,21 @@ fn a_jar_mods_roots_are_the_real_loaders_zip_file_system() {
     );
     assert!(
         oracle.contains(&format!(
-            "roots_probe fs.toString = /horizon/mods/{PROBE_FILE}\n"
+            "roots_probe fs.toString = /horizon/game/mods/{PROBE_FILE}\n"
         )) && oracle.contains(
             // The URI quotes the space and the `%`, and keeps the letter: zipfs decodes the
             // file URI and `URI` quotes it again, leaving non-ASCII "other" characters as they are.
-            "roots_probe root.toUri = jar:file:///horizon/mods/roots%20probe%20café%20100%25.jar!/\n"
+            "roots_probe root.toUri = jar:file:///horizon/game/mods/roots%20probe%20café%20100%25.jar!/\n"
         ) && oracle.contains(
-            "roots_probe root.toUri.ascii = jar:file:///horizon/mods/roots%20probe%20caf%C3%A9%20100%25.jar!/\n"
+            "roots_probe root.toUri.ascii = jar:file:///horizon/game/mods/roots%20probe%20caf%C3%A9%20100%25.jar!/\n"
         )
             && oracle.contains(
                 "roots_lib fs.toString = /horizon/game/.fabric/processedMods/roots_lib-1.0.0-"
             )
             // realpack-r10: the config folder is always `<gameDir>/config` in 0.20.1.
+            // realpack-r12: with no `fabric.modsFolder`, the mods folder is `<gameDir>/mods`.
             && oracle.ends_with(
-                "loader gameDir = /horizon/game\nloader configDir = /horizon/game/config\n"
+                "loader gameDir = /horizon/game\nloader configDir = /horizon/game/config\nloader modsDir = /horizon/game/mods\n"
             ),
         "{oracle}"
     );
@@ -374,7 +376,8 @@ public class Probe implements ModInitializer {{
         var container = loader.getModContainer("roots_probe").get();
         var lib = loader.getModContainer("roots_lib").get();
         String seen = RootLines.render("roots_probe", container) + RootLines.render("roots_lib", lib)
-                + RootLines.folders(loader.getGameDir(), loader.getConfigDir());
+                + RootLines.folders(loader.getGameDir(), loader.getConfigDir(),
+                        Path.of(container.getOrigin().toString()).getParent());
         if (!seen.equals(EXPECTED)) {{
             throw new AssertionError("HotSpot's roots differ from the real loader's:\n" + seen);
         }}
@@ -397,7 +400,7 @@ public class Probe implements ModInitializer {{
             throw new java.io.UncheckedIOException(e);
         }}
         texts.add(container.getOrigin().toString());
-        if (!container.getOrigin().toString().equals("/horizon/mods/{PROBE_FILE}")) {{
+        if (!container.getOrigin().toString().equals("/horizon/game/mods/{PROBE_FILE}")) {{
             throw new AssertionError(container.getOrigin().toString());
         }}
         texts.add(String.valueOf(Probe.class.getResource("/fabric.mod.json")));
@@ -596,6 +599,13 @@ public class Probe implements ModInitializer {{
             "Files#createFile(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
         ),
         ("file_exists_root", "java/io/File#exists()Z"),
+        // realpack-r12: the mods folder is the game folder's own `mods`, so a path relative to
+        // the game folder names the root jar too, and is counted like its absolute path. With
+        // the mods at `/horizon/mods` it named a file the model answered "absent".
+        (
+            "exists_root_relative",
+            "Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+        ),
         // A listing of the mods folder: it holds the launch's jars (pre-existing: it answered
         // an empty folder before realpack-r9).
         (
@@ -833,8 +843,8 @@ final class Ops {
         Path origin = Path.of(self.getOrigin().toString());
         Path nested = Path.of(String.valueOf(lib.getRootPath().getFileSystem()));
         Path processed = Path.of("/horizon/game/.fabric/processedMods");
-        Path mods = Path.of("/horizon/mods");
-        if (!origin.toString().startsWith("/horizon/mods/")
+        Path mods = Path.of("/horizon/game/mods");
+        if (!origin.toString().startsWith("/horizon/game/mods/")
                 || !nested.toString().startsWith("/horizon/game/.fabric/processedMods/")) {
             throw new AssertionError("OPS-FAILED " + origin + " " + nested);
         }
@@ -847,13 +857,14 @@ final class Ops {
             case "exists_processed" -> Counted.keep(() -> Files.exists(processed));
             case "create_processed" -> Counted.keep(() -> Files.createFile(processed.resolve("new.jar")));
             case "file_exists_root" -> Counted.keep(() -> new File(origin.toString()).exists());
+            case "exists_root_relative" -> Counted.keep(() -> Files.exists(Path.of("mods").resolve(origin.getFileName())));
             case "exists_dropped" -> Counted.keep(() -> Files.exists(mods.resolve("roots-client.jar")));
             case "exists_other" -> {
                 if (Files.exists(mods.resolve("other.jar"))) throw new AssertionError("OPS-FAILED other.jar exists");
             }
             case "list_mods" -> Counted.keep(() -> Files.list(mods));
             case "stream_mods" -> Counted.keep(() -> Files.newDirectoryStream(mods));
-            case "list_files_mods" -> Counted.keep(() -> new File("/horizon/mods").listFiles());
+            case "list_files_mods" -> Counted.keep(() -> new File("/horizon/game/mods").listFiles());
             case "touri_default" -> {
                 Counted.keep(() -> String.valueOf(Path.of("touri.txt").toUri()));
                 try {
@@ -960,7 +971,7 @@ import java.util.Optional;
 public class TwoLaunches {
     @SuppressWarnings("unchecked")
     static Path find(Path jar) {
-        return ((Optional<Path>) JarRoots.answer("findPath", "m", jar.toString(), "/horizon/mods/m.jar", "a.txt")).get();
+        return ((Optional<Path>) JarRoots.answer("findPath", "m", jar.toString(), "/horizon/game/mods/m.jar", "a.txt")).get();
     }
     public static void main(String[] args) throws Exception {
         Path dir = Path.of(args[0]);

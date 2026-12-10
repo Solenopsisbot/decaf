@@ -18,7 +18,7 @@
 //! * a directory when the run made it, when it is the working directory
 //!   (`""`, `"."`), when it is the parent (at any depth) of a file or
 //!   directory the model holds, or when it is one of the folders the
-//!   loader hands out (`/horizon/game`, `/horizon/game/config`, `/horizon/mods`)
+//!   loader hands out (`/horizon/game`, `/horizon/game/config`, `/horizon/game/mods`)
 //!   or one of their parents: a game always has those;
 //! * a regular file when the run wrote it, or when it is a resource the host
 //!   was seeded with (what `Files.exists` already answers);
@@ -78,11 +78,15 @@ const DIRECTORY_FIELD: &str = "#isDirectory";
 /// unknown path outside the modelled roots gets (`/horizon/x`: counted, never answered).
 /// `/horizon/defaultconfigs` went with it: it was only ever the old config folder's sibling
 /// (`CONFIGDIR.resolveSibling("defaultconfigs")`), which is now `/horizon/game/defaultconfigs`.
+///
+/// realpack-r12: `/horizon/mods` is not one either. Both loaders answer `<gameDir>/mods`
+/// (NeoForge's `FMLPaths.MODSDIR` always; Fabric Loader 0.20.1's `getModsDirectory0` with no
+/// `fabric.modsFolder` property), and the presented mod jars, origins and the interpreter's
+/// virtual mod roots sit below it, so nothing hands out `/horizon/mods` any more.
 const LOADER_DIRECTORIES: &[&str] = &[
     "/horizon/game",
     "/horizon/game/config",
     "/horizon/game/mods",
-    "/horizon/mods",
 ];
 
 /// Whether canonical `path` is one of [`LOADER_DIRECTORIES`] or below one: the part of the
@@ -454,7 +458,8 @@ mod tests {
 
     /// realpack-r11: no loader hands out `/horizon/config` or `/horizon/defaultconfigs` any
     /// more, so they are what `/horizon/x` is: outside the modelled roots. The config folder
-    /// both loaders answer, `/horizon/game/config`, stays modelled.
+    /// both loaders answer, `/horizon/game/config`, stays modelled. realpack-r12: the same for
+    /// `/horizon/mods`; the mods folder both loaders answer is `/horizon/game/mods`.
     #[test]
     fn retired_loader_folders_are_unknown_paths() {
         for path in [
@@ -462,6 +467,8 @@ mod tests {
             "/horizon/config/mymod.toml",
             "/horizon/defaultconfigs",
             "/horizon/defaultconfigs/mymod-server.toml",
+            "/horizon/mods",
+            "/horizon/mods/mymod.jar",
         ] {
             assert_eq!(
                 within_modelled_roots(path),
@@ -473,7 +480,8 @@ mod tests {
         for path in [
             "/horizon/game/config",
             "/horizon/game/config/mymod.toml",
-            "/horizon/mods",
+            "/horizon/game/mods",
+            "/horizon/game/mods/mymod.jar",
         ] {
             assert!(within_modelled_roots(path), "{path}");
         }

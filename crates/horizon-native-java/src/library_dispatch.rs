@@ -2735,7 +2735,7 @@ fn stack_trace_element(class: &str, method: &str) -> Value {
 
 /// Where `ModContainer.getRootPaths()` puts each mod's root in the virtual
 /// filesystem.
-pub(super) const MOD_ROOT_PREFIX: &str = "/horizon/mods/";
+pub(super) const MOD_ROOT_PREFIX: &str = "/horizon/game/mods/";
 
 /// Netty's OS predicates, answered for the platform the host reports
 /// (`os.name=Linux`). `PlatformDependent` caches these statics on the JVM, so

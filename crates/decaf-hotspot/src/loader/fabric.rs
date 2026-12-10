@@ -538,17 +538,20 @@ fn fabric_semantic_friendly(text: &str) -> Option<String> {
 const LOADER_BUILTIN_IDS: &[&str] = &["java", "minecraft", "fabricloader", "mixinextras"];
 
 /// realpack-r8: the install Decaf presents to mods. `FabricLoader.getGameDir()` answers
-/// `/horizon/game` and `getModsDir()` `/horizon/mods` (horizon-native-java), which is a real
-/// 0.20.1 install launched with `-Dfabric.modsFolder=/horizon/mods`
-/// (`FabricLoaderImpl.getModsDirectory0`). Every path a mod sees for a mod jar is that install's.
-const HORIZON_MODS: &str = "/horizon/mods";
+/// `/horizon/game`, and the mods folder is `/horizon/game/mods`: what a real 0.20.1 install
+/// uses with no `fabric.modsFolder` property (`FabricLoaderImpl.getModsDirectory0` is
+/// `gameDir.resolve("mods")`; `fabric_roots`' oracle asks it), and NeoForge's `FMLPaths.MODSDIR`
+/// too. Every path a mod sees for a mod jar is that install's. realpack-r12: it was
+/// `/horizon/mods` before, which needed `-Dfabric.modsFolder=/horizon/mods` and which no NeoForge
+/// launch gives.
+const HORIZON_MODS: &str = "/horizon/game/mods";
 /// `FabricLoaderImpl.setup`: `gameDir.resolve(".fabric").resolve("processedMods")`, where
 /// `ModCandidateImpl.copyToDir` puts every nested jar under its `getDefaultFileName()`.
 const HORIZON_PROCESSED_MODS: &str = "/horizon/game/.fabric/processedMods";
 
 /// realpack-r8: each root jar as Decaf holds it (its real path) and as the presented install
 /// shows it. `ModDiscoverer` takes a mods-folder jar at `LoaderUtil.normalizeExistingPath(path)`
-/// (`Path.toRealPath()`), which in that install is `/horizon/mods/<file name>`: the jar is a
+/// (`Path.toRealPath()`), which in that install is `/horizon/game/mods/<file name>`: the jar is a
 /// plain file there. A path that is not UTF-8 or does not resolve, and a file name two root jars
 /// share (one folder cannot hold both), has none: its origin and roots are counted.
 fn presented_root_jars(root_paths: &[&str]) -> Vec<Option<FabricExactJar>> {
@@ -579,9 +582,9 @@ const HORIZON_FABRIC: &str = "/horizon/game/.fabric";
 
 /// realpack-r9: the presented install's paths that hold files the file model does not, each to
 /// be marked unknown (`StdHost::mark_presented_paths_unknown`): every launch jar where the mods
-/// folder shows it (`/horizon/mods/<file>`, whether or not its roots are answered), and Fabric's
+/// folder shows it (`/horizon/game/mods/<file>`, whether or not its roots are answered), and Fabric's
 /// `.fabric` folder, where it extracts the Jar-in-Jar mods. A default-file-system call on one of
-/// them, below one, or listing `/horizon/mods` or `/horizon/game`, is then counted: the real
+/// them, below one, or listing `/horizon/game/mods` or `/horizon/game`, is then counted: the real
 /// loader's install holds those files, and the model would answer "absent" or write over them.
 fn presented_unknown_paths(root_paths: &[&str]) -> Vec<String> {
     let mut paths: BTreeSet<String> = root_paths
@@ -875,7 +878,7 @@ fn resolve(
         host.set_exact_fabric_mods(exact_fabric_mods(&providers, &exact_origins, &exact_jars));
     }
     // realpack-r9: the presented install holds these files and the file model does not, in
-    // either mode (`getModsDir` answers `/horizon/mods` in both). Every launch jar is in the
+    // either mode (`getModsDir` answers `/horizon/game/mods` in both). Every launch jar is in the
     // mods folder, the ones Fabric leaves out on this side too.
     let launched: Vec<&str> = paths.iter().map(String::as_str).collect();
     let unknown = presented_unknown_paths(&launched);
@@ -1307,7 +1310,7 @@ mod tests {
         ];
         let pa = FabricExactJar {
             file: "/srv/pa.jar".to_owned(),
-            shown: "/horizon/mods/pa.jar".to_owned(),
+            shown: "/horizon/game/mods/pa.jar".to_owned(),
         };
         let jars = [Some(pa.clone()), None, None, None, None];
         let exact = exact_fabric_mods(&providers, &origins, &jars);
@@ -1327,7 +1330,7 @@ mod tests {
         assert_eq!(exact["mixinextras"].jar, None);
     }
 
-    /// realpack-r8: a root jar is shown at `/horizon/mods/<its file name>`, read from its real
+    /// realpack-r8: a root jar is shown at `/horizon/game/mods/<its file name>`, read from its real
     /// path, and that is its origin too. A file name two roots share, or a path that does not
     /// resolve, has no jar and no origin.
     #[test]
@@ -1360,7 +1363,7 @@ mod tests {
             jars[0],
             Some(FabricExactJar {
                 file: real_a.to_str().unwrap().to_owned(),
-                shown: "/horizon/mods/a.jar".to_owned(),
+                shown: "/horizon/game/mods/a.jar".to_owned(),
             })
         );
         assert_eq!(jars[1], None);
@@ -1371,13 +1374,15 @@ mod tests {
             jars[3],
             Some(FabricExactJar {
                 file: real_a.to_str().unwrap().to_owned(),
-                shown: "/horizon/mods/link.jar".to_owned(),
+                shown: "/horizon/game/mods/link.jar".to_owned(),
             })
         );
         assert_eq!(jars[4], None);
         assert_eq!(
             root_origin(&jars[0]),
-            Some(FabricExactOrigin::Path("/horizon/mods/a.jar".to_owned()))
+            Some(FabricExactOrigin::Path(
+                "/horizon/game/mods/a.jar".to_owned()
+            ))
         );
         assert_eq!(root_origin(&jars[1]), None);
     }
@@ -1388,8 +1393,8 @@ mod tests {
             presented_unknown_paths(&["/srv/a b.jar", "/other/c.jar", "/srv/dup/c.jar"]),
             [
                 "/horizon/game/.fabric",
-                "/horizon/mods/a b.jar",
-                "/horizon/mods/c.jar"
+                "/horizon/game/mods/a b.jar",
+                "/horizon/game/mods/c.jar"
             ]
         );
         assert_eq!(presented_unknown_paths(&[]), ["/horizon/game/.fabric"]);
@@ -1404,7 +1409,7 @@ mod tests {
             })
         };
         let mut jars = vec![
-            jar("/horizon/mods/x.jar"),
+            jar("/horizon/game/mods/x.jar"),
             jar("/p/a.jar"),
             jar("/p/b.jar"),
             jar("/p/a.jar"),
@@ -1414,7 +1419,7 @@ mod tests {
         assert_eq!(
             jars,
             [
-                jar("/horizon/mods/x.jar"),
+                jar("/horizon/game/mods/x.jar"),
                 None,
                 jar("/p/b.jar"),
                 None,

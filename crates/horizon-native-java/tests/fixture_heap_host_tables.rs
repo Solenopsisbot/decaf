@@ -133,7 +133,7 @@ fn what_a_jar_keeps_in_cached_collections_survives_collections() {
         assert!(host.unknown_host_call_count() > before);
     };
     let roots = call(&fixture, &mut host, "demo/Roots", "check");
-    assert_eq!(roots, "true|/horizon/mods/moda|true|1");
+    assert_eq!(roots, "true|/horizon/game/mods/moda|true|1");
     license_refused(&mut host);
     for round in 1..=3 {
         for _ in 0..40 {

@@ -388,15 +388,15 @@ fn a_mod_sees_the_real_loaders_metadata_and_origin_or_a_count() {
     // 2. The probe: what HotSpot answers must be the oracle's lines for the cases the launch
     // holds (`client` is skipped on a dedicated server), less `getVersion`'s (counted until the
     // version crosses as `SemanticVersionImpl`). realpack-r8: a root jar's origin prints the
-    // path the game shows, `/horizon/mods/<file>` (Decaf's `getModsDir`), never the host's.
+    // path the game shows, `/horizon/game/mods/<file>` (the mods folder), never the host's.
     let expected: String = oracle
         .lines()
         .chain(loader_lines.lines())
         .chain(mixinextras_lines.lines())
         .filter(|line| !line.starts_with("client ") && !line.contains(" version."))
-        .map(|line| format!("{}\n", line.replace("MODS", "/horizon/mods")))
+        .map(|line| format!("{}\n", line.replace("MODS", "/horizon/game/mods")))
         .collect();
-    assert!(expected.contains("origin.toString = /horizon/mods/full.jar\n"));
+    assert!(expected.contains("origin.toString = /horizon/game/mods/full.jar\n"));
     let src = work.0.join("src/probe");
     fs::create_dir_all(&src).unwrap();
     let lines = format!(

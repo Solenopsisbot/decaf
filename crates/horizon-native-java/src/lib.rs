@@ -17689,8 +17689,11 @@ impl Host for StdHost {
                     .get_or_init(|| path_value("/horizon/game/config"))
                     .clone())
             }
+            // realpack-r12: `<gameDir>/mods`, Fabric Loader 0.20.1's `getModsDirectory0` with no
+            // `fabric.modsFolder` property and NeoForge's `FMLPaths.MODSDIR` alike (decaf-hotspot
+            // `fabric_roots` pins the folder against the real loader). It was `/horizon/mods`.
             ("net/fabricmc/loader/api/FabricLoader", "getModsDir", "()Ljava/nio/file/Path;") => {
-                Ok(path_value("/horizon/mods"))
+                Ok(path_value("/horizon/game/mods"))
             }
             (
                 "net/fabricmc/loader/api/FabricLoader",
@@ -17799,7 +17802,7 @@ impl Host for StdHost {
             ) if host_fabric_loader::container_id(receiver).is_some() => {
                 // The container keeps its root paths: one list per container.
                 let id = host_fabric_loader::container_id(receiver).unwrap_or_default();
-                let roots = vec![path_value(&format!("/horizon/mods/{id}"))];
+                let roots = vec![path_value(&crate::mod_origin::root_path(&id))];
                 Ok(self.cached_unmodifiable_collection(
                     receiver,
                     "getRootPaths",
@@ -58949,7 +58952,7 @@ mandatory = true
                     descriptor: "(Ljava/lang/Object;)Z".into(),
                 },
                 &roots,
-                &[path_value("/horizon/mods/demo")],
+                &[path_value("/horizon/game/mods/demo")],
             )
             .unwrap(),
             Value::Int(1)
@@ -59112,6 +59115,28 @@ mandatory = true
         assert_eq!(
             host.invoke_instance(&to_string, &config, &[]).unwrap(),
             Value::Ref(Some("/horizon/game/config".into()))
+        );
+        // realpack-r12: the mods folder is the game folder's own `mods`, as Fabric Loader 0.20.1
+        // gives it with no `fabric.modsFolder` (`getModsDirectory0`), and every mod root and
+        // origin path sits below it.
+        let mods_dir = MethodRef {
+            owner: "net/fabricmc/loader/api/FabricLoader".into(),
+            name: "getModsDir".into(),
+            descriptor: "()Ljava/nio/file/Path;".into(),
+        };
+        let mods = host.invoke_instance(&mods_dir, &loader, &[]).unwrap();
+        assert_eq!(
+            mods,
+            host.invoke_instance(
+                &resolve,
+                &path_value("/horizon/game"),
+                &[Value::Ref(Some("mods".into()))],
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            crate::mod_origin::root_path("demo"),
+            "/horizon/game/mods/demo"
         );
     }
 

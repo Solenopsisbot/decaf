@@ -15,10 +15,10 @@ roots_probe fs.isReadOnly = true
 roots_probe fs.isOpen = true
 roots_probe fs.rootDirectories = [/=true]
 roots_probe fs.getPath = assets/roots
-roots_probe fs.toString = /horizon/mods/roots probe café 100%.jar
-roots_probe fs.concat = /horizon/mods/roots probe café 100%.jar
-roots_probe root.toUri = jar:file:///horizon/mods/roots%20probe%20café%20100%25.jar!/
-roots_probe root.toUri.ascii = jar:file:///horizon/mods/roots%20probe%20caf%C3%A9%20100%25.jar!/
+roots_probe fs.toString = /horizon/game/mods/roots probe café 100%.jar
+roots_probe fs.concat = /horizon/game/mods/roots probe café 100%.jar
+roots_probe root.toUri = jar:file:///horizon/game/mods/roots%20probe%20café%20100%25.jar!/
+roots_probe root.toUri.ascii = jar:file:///horizon/game/mods/roots%20probe%20caf%C3%A9%20100%25.jar!/
 roots_probe findPath(fabric.mod.json) = jdk.nio.zipfs.ZipPath /fabric.mod.json
 roots_probe findPath(fabric.mod.json).again = equals=true same=false
 roots_probe getPath(fabric.mod.json) = jdk.nio.zipfs.ZipPath /fabric.mod.json
@@ -67,8 +67,8 @@ roots_probe walk = [/assets, /assets/roots, /assets/roots/Beta.txt, /assets/root
 roots_probe newDirectoryStream = [Beta.txt, textures, mid, alpha.txt, lang, zeta.txt]
 roots_probe toAbsolutePath = /fabric.mod.json
 roots_probe toRealPath = /fabric.mod.json
-roots_probe toUri = jar:file:///horizon/mods/roots%20probe%20café%20100%25.jar!/fabric.mod.json
-roots_probe lang.toUri = jar:file:///horizon/mods/roots%20probe%20café%20100%25.jar!/assets/roots/lang/en_us.json
+roots_probe toUri = jar:file:///horizon/game/mods/roots%20probe%20café%20100%25.jar!/fabric.mod.json
+roots_probe lang.toUri = jar:file:///horizon/game/mods/roots%20probe%20café%20100%25.jar!/assets/roots/lang/en_us.json
 roots_probe writeString = java.nio.file.ReadOnlyFileSystemException: null
 roots_probe createFile = java.nio.file.ReadOnlyFileSystemException: null
 roots_probe createDirectories = java.nio.file.ReadOnlyFileSystemException: null
@@ -162,3 +162,4 @@ roots_lib toFile = java.lang.UnsupportedOperationException: null
 roots_lib outside = /etc/hostname exists=false
 loader gameDir = /horizon/game
 loader configDir = /horizon/game/config
+loader modsDir = /horizon/game/mods

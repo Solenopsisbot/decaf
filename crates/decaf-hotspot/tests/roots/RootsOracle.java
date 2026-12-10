@@ -15,8 +15,10 @@ import java.util.zip.ZipFile;
  *
  * <p>Arguments: {@code INSTALL ROOT_NAME ROOT_FILE NESTED_NAME NESTED_ENTRY}. {@code INSTALL}
  * stands for the file system root of that install: the test has written the root jar to
- * {@code INSTALL/horizon/mods/ROOT_FILE}, where Decaf's {@code getModsDir} says it is. The
- * oracle builds the container Fabric builds for it ({@code createPlain} over its real path,
+ * {@code INSTALL/staging/ROOT_FILE}. realpack-r12: the oracle asks the real loader for its mods
+ * folder, with the game at {@code INSTALL/horizon/game} and no {@code fabric.modsFolder} property
+ * ({@code FabricLoaderImpl.getModsDirectory0}, {@code gameDir.resolve("mods")}), and copies the
+ * jar there, where Fabric's {@code ModDiscoverer} would find it. The oracle builds the container Fabric builds for it ({@code createPlain} over its real path,
  * metadata parsed from its own {@code fabric.mod.json}). For the jar nested at
  * {@code NESTED_ENTRY} it does what {@code ModDiscoverer}, {@code ModCandidateImpl.copyToDir}
  * and {@code FabricLoaderImpl.setup} do: hash the entry ({@code ModCandidateImpl.hash}), name
@@ -49,7 +51,20 @@ public final class RootsOracle {
         Method defaultName = cand.getDeclaredMethod("getDefaultFileName");
         defaultName.setAccessible(true);
 
-        Path jar = install.resolve("horizon/mods").resolve(args[2]).toRealPath();
+        // realpack-r10/r12: the real loader's folders with the game at /horizon/game. The launcher
+        // hands `setGameDir` the game provider's launch directory (`setGameProvider`); the mods
+        // folder is `fabric.modsFolder` if set, else `gameDir.resolve("mods")`.
+        Class<?> loaderClass = Class.forName("net.fabricmc.loader.impl.FabricLoaderImpl");
+        Object realLoader = loaderClass.getField("INSTANCE").get(null);
+        Method setGameDir = loaderClass.getDeclaredMethod("setGameDir", Path.class);
+        setGameDir.setAccessible(true);
+        setGameDir.invoke(realLoader, install.resolve("horizon/game"));
+        System.clearProperty("fabric.modsFolder");
+        Method modsDirectory = loaderClass.getDeclaredMethod("getModsDirectory0");
+        modsDirectory.setAccessible(true);
+        Path modsDir = (Path) modsDirectory.invoke(realLoader);
+        Files.createDirectories(modsDir);
+        Path jar = Files.copy(install.resolve("staging").resolve(args[2]), modsDir.resolve(args[2])).toRealPath();
         byte[] json;
         byte[] nested;
         long nestedHash;
@@ -63,6 +78,9 @@ public final class RootsOracle {
                 versionOverrides, depOverrides, false);
         Object candidate = createPlain.invoke(null, List.of(jar), meta, false, List.of());
         var container = (net.fabricmc.loader.api.ModContainer) containerClass.getConstructor(cand).newInstance(candidate);
+        if (!Path.of(container.getOrigin().toString()).getParent().equals(modsDir.toRealPath())) {
+            throw new AssertionError("the root jar's origin is not in the mods folder: " + container.getOrigin());
+        }
         System.out.print(RootLines.render(args[1], container));
 
         byte[] nestedJson;
@@ -81,14 +99,7 @@ public final class RootsOracle {
                 .newInstance(nestedCandidate);
         System.out.print(RootLines.render(args[3], nestedContainer));
 
-        // realpack-r10: the real loader's folders with the game at /horizon/game. The launcher
-        // hands `setGameDir` the game provider's launch directory (`setGameProvider`).
-        Class<?> loaderClass = Class.forName("net.fabricmc.loader.impl.FabricLoaderImpl");
-        Object realLoader = loaderClass.getField("INSTANCE").get(null);
-        Method setGameDir = loaderClass.getDeclaredMethod("setGameDir", Path.class);
-        setGameDir.setAccessible(true);
-        setGameDir.invoke(realLoader, install.resolve("horizon/game"));
         var api = (net.fabricmc.loader.api.FabricLoader) realLoader;
-        System.out.print(RootLines.folders(api.getGameDir(), api.getConfigDir()));
+        System.out.print(RootLines.folders(api.getGameDir(), api.getConfigDir(), modsDir));
     }
 }

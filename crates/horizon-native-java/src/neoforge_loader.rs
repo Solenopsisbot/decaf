@@ -32,13 +32,14 @@ const DEDICATED_SERVER: &str = "dist/DEDICATED_SERVER";
 /// was `/horizon/config`, a folder no real NeoForge launch hands out.
 ///
 /// `MODSDIR` is built the same way (`Paths.get("mods")`), so real FML gives
-/// `/horizon/game/mods`; it stays `/horizon/mods`, the presented mods folder, which is a
-/// separate question (docs/hotspot/fabric.md).
+/// `/horizon/game/mods`. Since realpack-r12 that is the answer, and the presented mods folder
+/// of both loaders (Fabric Loader 0.20.1's default `<gameDir>/mods`; docs/hotspot/fabric.md).
+/// It was `/horizon/mods` before, a folder no real NeoForge launch hands out.
 fn fml_path_root(name: &str) -> Option<&'static str> {
     match name {
         "GAMEDIR" => Some("/horizon/game"),
         "CONFIGDIR" => Some("/horizon/game/config"),
-        "MODSDIR" => Some("/horizon/mods"),
+        "MODSDIR" => Some("/horizon/game/mods"),
         _ => None,
     }
 }
@@ -717,5 +718,15 @@ mod tests {
         let config = fml_path_root("CONFIGDIR").unwrap();
         assert_eq!(Path::new(config), Path::new(game).join("config"));
         assert_eq!(config, "/horizon/game/config");
+    }
+
+    /// realpack-r12: `MODSDIR` is the relative path `mods` resolved the same way (12.0.8 and
+    /// 12.0.12 bytecode), so it is the game folder's own `mods`.
+    #[test]
+    fn modsdir_is_the_game_folders_mods() {
+        let game = fml_path_root("GAMEDIR").unwrap();
+        let mods = fml_path_root("MODSDIR").unwrap();
+        assert_eq!(Path::new(mods), Path::new(game).join("mods"));
+        assert_eq!(mods, "/horizon/game/mods");
     }
 }

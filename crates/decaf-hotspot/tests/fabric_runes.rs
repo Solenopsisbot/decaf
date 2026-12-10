@@ -1,6 +1,14 @@
-//! The release corpus is external. Set RUNES_JAR, DECAF_FABRIC_API_JAR and DECAF_FABRIC_CP
-//! (runtime classes, generated shims and real libraries). The facts must be the ones that
-//! generated those shims.
+//! The release corpus is external. Set RUNES_JAR, DECAF_FABRIC_API_JAR, DECAF_MODMETA_SHIMS
+//! (the pinned shim release: `shims.jar` and the `facts.txt` it was generated from) and
+//! DECAF_FABRIC_CP (runtime classes and real libraries; its own `shims-fabric.jar` is dropped).
+//!
+//! realpack-r12: the launch uses the shim release the board, the real-pack bench and
+//! `fabric_modmeta` launch with, the full generated surface (`# decaf-shims 1`). It used the
+//! build's spike shims from `facts/fabric.txt`, a 3.6k-line hand-kept subset from 2026-12-03
+//! whose `ModClassLoader` mode rewrites every field of a shim class to a `$g$` accessor, listed or
+//! not: Fabric API's `ServerLifecycleEvents.SERVER_STARTED` and its siblings, absent from that
+//! subset, then threw `NoSuchMethodError` in most Fabric API entrypoints, which no real launch
+//! configuration of Decaf shows.
 //!
 //! Runes 1.3.2 depends on `fabric-api`. Since the real resolver (716c02855) Fabric Loader 0.20.1
 //! selects every launch and refuses Runes alone, as the real loader does, so the launch holds the
@@ -17,21 +25,38 @@ fn runes_launches_with_fabric_api_and_stops_only_on_counted_calls() {
     // `--include-ignored` runs this without the external inputs; say why instead of failing.
     let (Some(jar), Some(cp)) = (
         std::env::var_os("RUNES_JAR"),
-        std::env::var_os("DECAF_FABRIC_CP"),
+        std::env::var("DECAF_FABRIC_CP").ok(),
     ) else {
         eprintln!("skipped: RUNES_JAR and DECAF_FABRIC_CP are unset");
         return;
     };
+    let shims = std::path::PathBuf::from(
+        std::env::var_os("DECAF_MODMETA_SHIMS")
+            .expect("RUNES_JAR is set but DECAF_MODMETA_SHIMS (the pinned shim release) is not"),
+    );
+    let facts = shims.join("facts.txt");
+    // The full generated surface, never the spike subset (see the module docs).
+    let head = std::fs::read(&facts).unwrap();
+    assert!(
+        head.starts_with(b"# decaf-shims 1 "),
+        "{} is not the generated shim surface",
+        facts.display()
+    );
+    // The release's shim jar in, the build's own out, everything else as the build put it
+    // (`fabric_modmeta`'s rule).
+    let cp = std::iter::once(shims.join("shims.jar").to_str().unwrap().to_owned())
+        .chain(
+            cp.split(':')
+                .filter(|entry| !entry.is_empty() && !entry.ends_with("shims-fabric.jar"))
+                .map(str::to_owned),
+        )
+        .collect::<Vec<_>>()
+        .join(":");
     // With the Runes jar given, a missing Fabric API jar is an error, not a skip: without it the
     // real resolver refuses the launch and the test would only ever see that refusal.
     let api = std::env::var_os("DECAF_FABRIC_API_JAR")
         .expect("RUNES_JAR is set but DECAF_FABRIC_API_JAR is not (tools/fabric_api.py fetch DIR)");
     assert_pinned_fabric_api(Path::new(&api));
-    let facts = std::env::var_os("DECAF_FABRIC_FACTS").unwrap_or_else(|| {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("facts/fabric.txt")
-            .into()
-    });
     let output = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
         .args(["run", "--kind", "fabric", "--facts"])
         .arg(facts)
@@ -75,15 +100,16 @@ fn runes_launches_with_fabric_api_and_stops_only_on_counted_calls() {
         );
     }
     // bundle-api registers its component and predicate types exactly, then stops on a game
-    // value Decaf counts. Runes stops on the sound-event registry, also counted, before it
-    // registers anything. Both are refusals that name the counted call, never a wrong answer.
+    // value Decaf counts. Runes stops on a counted recipe codec before it registers anything.
+    // Both are refusals that name the counted call, never a wrong answer.
     // History (bisected in realpack-r11, docs/hotspot/scale.md): the test last passed on
     // 940334306. d575d19aa (the session bridge, 2026-12-04) refused bundle-api's use of a
     // counted `ContainerComponentManipulators#ALL_MANIPULATORS`, which Runes' 15 registrations
     // survived. Nobody saw it: build.sh exported no DECAF_FABRIC_CP until 85a18a560, so the test
     // skipped, and no gate set RUNES_JAR after that. 716c02855 (the real resolver) then refused
     // the launch outright for want of `fabric-api`. With Fabric API in the launch, Runes'
-    // registrations are lost as well, to the counted sound-event registry.
+    // registrations are lost as well, to a counted codec (realpack-r11 pinned the sound-event
+    // registry here: that stop came from the spike shims, see the module docs).
     let rows: Vec<_> = report["registrations"]
         .as_array()
         .unwrap()
@@ -121,6 +147,30 @@ fn runes_launches_with_fabric_api_and_stops_only_on_counted_calls() {
         .iter()
         .map(|f| f.as_str().unwrap())
         .collect();
+    // realpack-r12: exactly four entrypoints stop. Fabric API's 18 others run, as on the board;
+    // with the spike shims most of them threw `NoSuchMethodError` on `$g$` accessors.
+    assert!(
+        failed.iter().all(|f| !f.contains("NoSuchMethodError")),
+        "{report}"
+    );
+    assert_eq!(
+        failed
+            .iter()
+            .map(|f| f.split(": ").next().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "main com.github.theredbrain.fabric.FabricMod",
+            "main net.fabricmc.fabric.impl.biome.modification.data.BiomeModifiersImpl",
+            "main net.runes.fabric.FabricMod",
+            "main net.runes.fabric.compat.jei.JeiRecipeSync",
+        ],
+        "{report}"
+    );
+    // Runes' JEI sync reads the serializer its main entrypoint never got to register.
+    assert!(
+        failed[3].contains("NullPointerException: serializer can't be null!"),
+        "{report}"
+    );
     for (entrypoint, counted) in [
         (
             "com.github.theredbrain.fabric.FabricMod",
@@ -128,7 +178,7 @@ fn runes_launches_with_fabric_api_and_stops_only_on_counted_calls() {
         ),
         (
             "net.runes.fabric.FabricMod",
-            "net/minecraft/core/registries/BuiltInRegistries#SOUND_EVENTLnet/minecraft/core/Registry;",
+            "net/minecraft/world/item/crafting/Recipe$CommonInfo#MAP_CODECLcom/mojang/serialization/MapCodec;",
         ),
     ] {
         let stop = failed
