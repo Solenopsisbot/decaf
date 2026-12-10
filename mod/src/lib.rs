@@ -6007,11 +6007,12 @@ mod tests {
             jar.execute(&entry.class, entry.method.as_deref(), "main", &mut host)
                 .expect("run Runes main");
         }
+        // Round 18 (review17 F5): the rune crafting altar's `BlockItem` sets
+        // `useBlockDescriptionPrefix()`, which its inferred declaration cannot carry: counted once.
         assert_eq!(
-            host.unknown_host_call_count(),
-            0,
-            "Runes main: {:?}",
-            host.unknown_host_calls()
+            host.unknown_host_calls(),
+            vec![("net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry the item's description id".to_owned(), 1)],
+            "Runes main"
         );
         let mut state = State {
             jars: vec![LoadedJar {

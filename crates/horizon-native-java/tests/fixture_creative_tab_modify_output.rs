@@ -864,9 +864,11 @@ fn javac_creative_tab_modify_output_matches_java25_oracle() {
     // Unbuilt tab is STILL counted in `unsupported`.
     let final_listeners = host.game_listeners(&fixture.jar, true);
     assert_eq!(final_listeners.unsupported.get(unbuilt_source), Some(&1));
+    // Round 18 (review17 F5): the `requiredFeatures(TRADE_REBALANCE)` item's inferred
+    // declaration cannot carry its feature gate, so it is counted; nothing else is.
     assert_eq!(
         host.unknown_host_calls(),
-        Vec::<(String, usize)>::new(),
+        vec![("net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry the item's required features".to_owned(), 1)],
         "oracle fixture must run with zero counted unknown host calls"
     );
 }
@@ -1363,9 +1365,11 @@ fn anchor_placement_and_prepend_match_java25_fabric_api_oracle() {
         rows["count2"],
         "IllegalArgumentException:Stack size must be exactly 1 for stack: 2 demo:a"
     );
+    // Round 18 (review17 F5): the `requiredFeatures(TRADE_REBALANCE)` item's inferred
+    // declaration cannot carry its feature gate, so it is counted; nothing else is.
     assert_eq!(
         host.unknown_host_calls(),
-        Vec::<(String, usize)>::new(),
+        vec![("net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry the item's required features".to_owned(), 1)],
         "placement oracle must have zero unknown host calls"
     );
 

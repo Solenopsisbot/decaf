@@ -2477,6 +2477,55 @@ mod tests {
         assert!(after.same_table(&before), "and handed it back");
     }
 
+    /// Realpack-r15 review N1: `StdHost::store_persistent_io_state` skips its capacity scan
+    /// only for the very tables it already holds. A table the session shares with the host
+    /// (after a `with_host_io`) and then writes past the cap is copied by that write, so it is
+    /// no longer the host's: the cap must fire on the next hand-over, and on a host clone
+    /// written past it and handed back. `fixture_file_model_persistent` checks the cap only on
+    /// tables that were never shared.
+    #[test]
+    fn the_io_cap_fires_on_a_table_written_after_it_was_shared() {
+        let over_cap = crate::MAX_PERSISTENT_IO_ENTRIES + 1;
+        let mut session = empty_session();
+        // One hand-over, so the session's tables are the host's.
+        session.with_host_io(|_| ()).unwrap();
+        {
+            let runtime = session.runtime.as_deref_mut().unwrap();
+            assert!(
+                runtime
+                    .io_files
+                    .same_table(&runtime.host.persistent_io_state().1),
+                "the session shares the host's table before writing"
+            );
+            for i in 0..over_cap {
+                runtime
+                    .io_files
+                    .insert(format!("/horizon/game/f{i}"), String::new());
+            }
+        }
+        let err = session
+            .with_host_io(|_| ())
+            .expect_err("the cap fires on the session's written table");
+        assert!(
+            err.to_string().contains(&format!("entries={over_cap} ")),
+            "refused for its size: {err}"
+        );
+        // A clone of the host's table, written past the cap and handed back.
+        let runtime = session.runtime.as_deref_mut().unwrap();
+        let (paths, mut files, file_bytes, dirs) = runtime.host.persistent_io_state();
+        for i in 0..over_cap {
+            files.insert(format!("/horizon/game/g{i}"), String::new());
+        }
+        let err = runtime
+            .host
+            .store_persistent_io_state(paths, files, file_bytes, dirs)
+            .expect_err("the cap fires on a host clone written past it");
+        assert!(
+            err.to_string().contains(&format!("entries={over_cap} ")),
+            "refused for its size: {err}"
+        );
+    }
+
     fn bind(
         routes: &mut Routes,
         access: Access,

@@ -1,0 +1,485 @@
+//! Which numeric arguments of a call site are known not to come from a counted call (review17
+//! F1/F2 rule (a)).
+//!
+//! A counted host call that returns a primitive answers the host's neutral `0`
+//! (`StdHost::neutral_unmodelled_result`), and a primitive carries no mark of where it came from.
+//! `durability(ArmorType.HELMET.getDurability(n))` used to record a known maximum damage of 0
+//! when `getDurability` was counted (Advanced Netherite's armour). So once a counted call has
+//! answered a number in a session (`StdHost::counted_numeric_answered`), a builder setter's
+//! numeric argument is written as unknown unless the calling frame proves where it came from.
+//!
+//! This pass reads the calling method's bytecode once (cached like `reference_identity`'s, whose
+//! instruction decoding it shares) and tracks, for every operand-stack word and local, the call
+//! sites (`invokevirtual`/`special`/`static`/`interface` pcs) whose results it may be made of,
+//! or that it is not proven at all. Constants (`iconst`, `bipush`, `sipush`, a numeric or string
+//! `ldc`) are made of no call; arithmetic, a conversion or a comparison is made of what its
+//! operands are; locals, `dup`s and `swap` carry their words; a merge takes the union. A method
+//! parameter, a field, an array element, an `invokedynamic` result and a merge with any of them
+//! is not proven. The runtime then accepts an argument when none of its call sites has been
+//! counted in this frame (`StdHost::note_counted_site`): `stacksTo(16)`,
+//! `durability(ArmorType.HELMET.getDurability(15))` with `getDurability` modelled, but not
+//! `durability(Unmodelled.number() * 2 + 5)`.
+//!
+//! A call's result is made of its own site and of its numeric arguments, so a modelled call given
+//! a placeholder (`getDurability(placeholder)`) passes it on. A number that goes through a
+//! reference and back (`Integer.valueOf(n).intValue()`, a collection) reads as the last call's
+//! result, and control flow is not followed into the proof: a constant chosen by a branch on a
+//! counted value (an implicit flow) still reads as a constant. `jsr`/`ret`, a method too large for the budget
+//! or a class it cannot decode proves nothing.
+
+use super::*;
+use std::{collections::BTreeMap, rc::Rc};
+
+/// Work the pass may do for one method, in slot operations, as `reference_identity`'s.
+const MAX_WORK: usize = 4_000_000;
+const MAX_CACHED_METHODS: usize = 1024;
+const MAX_CACHED_CODE_BYTES: usize = 16 << 20;
+/// Call sites one word may be made of before it is simply not proven.
+const MAX_SOURCES: usize = 8;
+
+/// One word: `None` when it is not proven, else the call-site pcs it may be made of (sorted;
+/// empty for a constant).
+type Word = Option<Vec<u32>>;
+/// Per invoke pc: for each numeric argument (descriptor order, receiver excluded) that is
+/// proven, its index and the call sites it may be made of.
+type Proofs = BTreeMap<u32, Vec<(usize, Vec<u32>)>>;
+type Cache = BTreeMap<String, (Rc<[u8]>, Option<Rc<Proofs>>)>;
+
+thread_local! {
+    static PROOFS: RefCell<(Cache, usize)> = const { RefCell::new((BTreeMap::new(), 0)) };
+}
+
+/// The numeric arguments of the call at `at` in `method` proven not to come from a counted call
+/// (bit `i` for argument `i`): each is made only of constants and of results of call sites in
+/// this frame for which `counted(pc)` is false. `0` when nothing is proven.
+pub(crate) fn clean_arguments(
+    file: &ClassFile,
+    method: &str,
+    desc: &str,
+    is_static: bool,
+    code: &[u8],
+    at: usize,
+    counted: impl Fn(u32) -> bool,
+) -> u64 {
+    let key = format!("{}.{method}{desc}", file.name);
+    let cached = PROOFS.with(|cache| {
+        cache
+            .borrow()
+            .0
+            .get(&key)
+            .filter(|(bytes, _)| **bytes == *code)
+            .map(|(_, proofs)| proofs.clone())
+    });
+    let proofs = match cached {
+        Some(proofs) => proofs,
+        None => {
+            let proofs = analyse(file, desc, is_static, method, code).map(Rc::new);
+            PROOFS.with(|cache| {
+                let (table, bytes) = &mut *cache.borrow_mut();
+                if table.len() >= MAX_CACHED_METHODS || *bytes + code.len() > MAX_CACHED_CODE_BYTES
+                {
+                    table.clear();
+                    *bytes = 0;
+                }
+                *bytes += code.len();
+                table.insert(key, (Rc::from(code), proofs.clone()));
+            });
+            proofs
+        }
+    };
+    let Some(arguments) = proofs.as_ref().and_then(|proofs| proofs.get(&(at as u32))) else {
+        return 0;
+    };
+    arguments
+        .iter()
+        .filter(|(index, sources)| *index < 64 && !sources.iter().any(|pc| counted(*pc)))
+        .fold(0, |mask, (index, _)| mask | 1 << index)
+}
+
+/// The words a merge or an operation over `words` is made of: the union of their call sites,
+/// or not proven when any is not (or the union is too large).
+fn join<'a>(words: impl IntoIterator<Item = &'a Word>) -> Word {
+    let mut sources = Vec::new();
+    for word in words {
+        sources.extend_from_slice(word.as_deref()?);
+    }
+    sources.sort_unstable();
+    sources.dedup();
+    (sources.len() <= MAX_SOURCES).then_some(sources)
+}
+
+/// One method's abstract frame, in words.
+#[derive(Clone, PartialEq, Eq)]
+struct State {
+    locals: Vec<Word>,
+    stack: Vec<Word>,
+}
+
+impl State {
+    /// Merge in place; whether anything changed, `None` for stack heights a verified class
+    /// never has.
+    fn merge(&mut self, other: &State) -> Option<bool> {
+        if self.stack.len() != other.stack.len() {
+            return None;
+        }
+        let mut changed = false;
+        if self.locals.len() < other.locals.len() {
+            self.locals.resize(other.locals.len(), None);
+            changed = true;
+        }
+        for (index, slot) in self.locals.iter_mut().enumerate() {
+            let merged = join([&*slot, other.locals.get(index).unwrap_or(&None)]);
+            changed |= merged != *slot;
+            *slot = merged;
+        }
+        for (slot, other) in self.stack.iter_mut().zip(&other.stack) {
+            let merged = join([&*slot, other]);
+            changed |= merged != *slot;
+            *slot = merged;
+        }
+        Some(changed)
+    }
+}
+
+fn analyse(
+    file: &ClassFile,
+    desc: &str,
+    is_static: bool,
+    method: &str,
+    code: &[u8],
+) -> Option<Proofs> {
+    let handlers = file.exception_handlers(method, desc).ok()?;
+    let mut starts = Vec::new();
+    let mut pc = 0;
+    while pc < code.len() {
+        starts.push(pc);
+        pc += reference_identity::instruction_length(code, pc)?;
+    }
+    let mut leader = vec![false; code.len() + 1];
+    leader[0] = true;
+    for handler in &handlers {
+        *leader.get_mut(handler.handler_pc as usize)? = true;
+    }
+    for &pc in &starts {
+        let targets = reference_identity::successors(code, pc)?;
+        let next = pc + reference_identity::instruction_length(code, pc)?;
+        if targets != [next] {
+            for target in targets {
+                *leader.get_mut(target)? = true;
+            }
+            leader[next] = true;
+        }
+    }
+    let blocks: Vec<usize> = starts.iter().copied().filter(|pc| leader[*pc]).collect();
+    let mut block_of = vec![0usize; code.len()];
+    let mut current = 0;
+    for &pc in &starts {
+        if leader[pc] {
+            current = blocks.binary_search(&pc).ok()?;
+        }
+        block_of[pc] = current;
+    }
+    let ends: Vec<usize> = (0..blocks.len())
+        .map(|b| blocks.get(b + 1).copied().unwrap_or(code.len()))
+        .collect();
+    // Parameters (and `this`) are not proven: a caller may pass a counted value.
+    let parameter_words = usize::from(!is_static)
+        + descriptor_arguments(desc)
+            .iter()
+            .map(|argument| reference_identity::words(argument))
+            .sum::<usize>();
+    let mut entry: Vec<Option<State>> = vec![None; blocks.len()];
+    entry[0] = Some(State {
+        locals: vec![None; parameter_words],
+        stack: Vec::new(),
+    });
+    let mut queued = vec![false; blocks.len()];
+    let mut work = vec![0usize];
+    queued[0] = true;
+    let mut proofs = Proofs::new();
+    let mut done = 0usize;
+    let mut charge = |amount: usize| {
+        done += amount;
+        (done <= MAX_WORK).then_some(())
+    };
+    let merge = |entry: &mut Vec<Option<State>>,
+                 work: &mut Vec<usize>,
+                 queued: &mut Vec<bool>,
+                 target: usize,
+                 state: &State|
+     -> Option<()> {
+        let changed = match &mut entry[target] {
+            Some(existing) => existing.merge(state)?,
+            slot @ None => {
+                *slot = Some(state.clone());
+                true
+            }
+        };
+        if changed && !queued[target] {
+            queued[target] = true;
+            work.push(target);
+        }
+        Some(())
+    };
+    while let Some(block) = work.pop() {
+        queued[block] = false;
+        let mut state = entry[block].clone()?;
+        charge(state.locals.len() + state.stack.len())?;
+        let mut pc = blocks[block];
+        loop {
+            charge(1)?;
+            for handler in &handlers {
+                if (handler.start_pc as usize..handler.end_pc as usize).contains(&pc) {
+                    let target = block_of[handler.handler_pc as usize];
+                    charge(state.locals.len() + 1)?;
+                    let at_handler = State {
+                        locals: state.locals.clone(),
+                        stack: vec![None],
+                    };
+                    merge(&mut entry, &mut work, &mut queued, target, &at_handler)?;
+                }
+            }
+            if matches!(code[pc], 0xb6..=0xb9) {
+                let index = u16::from_be_bytes([*code.get(pc + 1)?, *code.get(pc + 2)?]);
+                let descriptor = file.method_ref(index).ok()?.descriptor;
+                let arguments = descriptor_arguments(&descriptor);
+                let total: usize = arguments.iter().map(|a| reference_identity::words(a)).sum();
+                let mut offset = state.stack.len().checked_sub(total)?;
+                let mut proven = Vec::new();
+                for (position, argument) in arguments.iter().enumerate() {
+                    let width = reference_identity::words(argument);
+                    if is_numeric_descriptor(argument)
+                        && let Some(sources) = join(state.stack.get(offset..offset + width)?)
+                    {
+                        proven.push((position, sources));
+                    }
+                    offset += width;
+                }
+                // A block reprocessed later starts from a merged (never more proven) state, so
+                // the last visit holds the fixpoint's proof.
+                proofs.insert(pc as u32, proven);
+            }
+            step(file, code, pc, &mut state)?;
+            let targets = reference_identity::successors(code, pc)?;
+            let next = pc + reference_identity::instruction_length(code, pc)?;
+            if next < ends[block] && targets == [next] {
+                pc = next;
+                continue;
+            }
+            for target in targets {
+                let target = block_of[target];
+                charge(state.locals.len() + state.stack.len())?;
+                merge(&mut entry, &mut work, &mut queued, target, &state)?;
+            }
+            break;
+        }
+    }
+    Some(proofs)
+}
+
+/// Apply the instruction at `pc` to `state`, in words. `None` for `jsr`/`ret` and anything the
+/// pass does not decode.
+fn step(file: &ClassFile, code: &[u8], pc: usize, state: &mut State) -> Option<()> {
+    let op = *code.get(pc)?;
+    let u1 = |at: usize| code.get(pc + at).copied();
+    let u2 = |at: usize| Some(u16::from_be_bytes([u1(at)?, u1(at + 1)?]));
+    let constant = || Some(Vec::new());
+    let pop = |stack: &mut Vec<Word>, n: usize| -> Option<Vec<Word>> {
+        let at = stack.len().checked_sub(n)?;
+        Some(stack.split_off(at))
+    };
+    match op {
+        // Loads and stores: `kind` 0..=4 for i, l, f, d, a.
+        0x15..=0x19 => load(state, op - 0x15, usize::from(u1(1)?)),
+        0x1a..=0x2d => load(state, (op - 0x1a) / 4, usize::from((op - 0x1a) % 4)),
+        0x36..=0x3a => store(state, op - 0x36, usize::from(u1(1)?))?,
+        0x3b..=0x4e => store(state, (op - 0x3b) / 4, usize::from((op - 0x3b) % 4))?,
+        0xc4 => match u1(1)? {
+            inner @ 0x15..=0x19 => load(state, inner - 0x15, usize::from(u2(2)?)),
+            inner @ 0x36..=0x3a => store(state, inner - 0x36, usize::from(u2(2)?))?,
+            // `wide iinc` adds a constant: the local stays what it was made of.
+            0x84 => {}
+            _ => return None,
+        },
+        // `iinc` adds a constant.
+        0x84 => {}
+        // Constants.
+        0x01..=0x11 => {
+            let (_, pushed) = reference_identity::fixed_effect(op)?;
+            state.stack.extend(std::iter::repeat_n(constant(), pushed));
+        }
+        // `ldc`: a `CONSTANT_Dynamic` runs a bootstrap method, so only plain constants count.
+        0x12..=0x14 => {
+            let index = if op == 0x12 {
+                u16::from(u1(1)?)
+            } else {
+                u2(1)?
+            };
+            let word = matches!(
+                file.pool.get(index as usize),
+                Some(
+                    Cp::Integer(_)
+                        | Cp::Float(_)
+                        | Cp::Long(_)
+                        | Cp::Double(_)
+                        | Cp::String(_)
+                        | Cp::Class(_)
+                )
+            )
+            .then(Vec::new);
+            let width = if op == 0x14 { 2 } else { 1 };
+            state.stack.extend(std::iter::repeat_n(word, width));
+        }
+        // dup, dup_x1, dup_x2, dup2, dup2_x1, dup2_x2.
+        0x59..=0x5e => {
+            let (n, m) = [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)][usize::from(op - 0x59)];
+            let len = state.stack.len();
+            let at = len.checked_sub(n + m)?;
+            let top = state.stack[len - n..].to_vec();
+            state.stack.splice(at..at, top);
+        }
+        0x5f => {
+            let len = state.stack.len();
+            state.stack.swap(len.checked_sub(1)?, len.checked_sub(2)?);
+        }
+        // Arithmetic, shifts, bitwise, conversions and comparisons: made of their operands.
+        0x60..=0x83 | 0x85..=0x98 => {
+            let (popped, pushed) = reference_identity::fixed_effect(op)?;
+            let operands = pop(&mut state.stack, popped)?;
+            let word = join(&operands);
+            state.stack.extend(std::iter::repeat_n(word, pushed));
+        }
+        // Field reads and writes: a field is never proven.
+        0xb2..=0xb5 => {
+            let field = file.field_ref(u2(1)?).ok()?;
+            let size = reference_identity::words(&field.descriptor);
+            pop(
+                &mut state.stack,
+                [0, size, 1, 1 + size][usize::from(op - 0xb2)],
+            )?;
+            if matches!(op, 0xb2 | 0xb4) {
+                state.stack.extend(std::iter::repeat_n(None, size));
+            }
+        }
+        // Calls: a result is made of its own call site and of its numeric arguments (a modelled
+        // `getDurability(n)` given a placeholder answers from it); an `invokedynamic` one is not
+        // proven.
+        0xb6..=0xba => {
+            let descriptor = if op == 0xba {
+                file.invoke_dynamic_descriptor(u2(1)?).ok()?
+            } else {
+                file.method_ref(u2(1)?).ok()?.descriptor
+            };
+            let arguments = descriptor_arguments(&descriptor);
+            let total: usize = arguments.iter().map(|a| reference_identity::words(a)).sum();
+            let popped = pop(&mut state.stack, total)?;
+            if matches!(op, 0xb6 | 0xb7 | 0xb9) {
+                pop(&mut state.stack, 1)?;
+            }
+            let mut sources = vec![Some(vec![pc as u32])];
+            let mut offset = 0;
+            for argument in &arguments {
+                let width = reference_identity::words(argument);
+                if is_numeric_descriptor(argument) {
+                    sources.extend_from_slice(popped.get(offset..offset + width)?);
+                }
+                offset += width;
+            }
+            let word = if op == 0xba { None } else { join(&sources) };
+            let result = reference_identity::words(return_desc(&descriptor));
+            state.stack.extend(std::iter::repeat_n(word, result));
+        }
+        // `checkcast` keeps its operand.
+        0xc0 => {}
+        0xc5 => {
+            pop(&mut state.stack, usize::from(u1(3)?))?;
+            state.stack.push(None);
+        }
+        // Everything else (`new`, array loads and stores, `instanceof`, branches, returns,
+        // `athrow`, `pop`s, monitors): pushes nothing proven.
+        _ => {
+            let (popped, pushed) = match op {
+                0xbb => (0, 1),
+                _ => reference_identity::fixed_effect(op)?,
+            };
+            pop(&mut state.stack, popped)?;
+            state.stack.extend(std::iter::repeat_n(None, pushed));
+        }
+    }
+    Some(())
+}
+
+/// `xload index`, `kind` 0..=4 for i, l, f, d, a.
+fn load(state: &mut State, kind: u8, index: usize) {
+    let width = if matches!(kind, 1 | 3) { 2 } else { 1 };
+    for at in index..index + width {
+        let word = state.locals.get(at).cloned().flatten();
+        state.stack.push(word);
+    }
+}
+
+/// `xstore index`, `kind` 0..=4 for i, l, f, d, a.
+fn store(state: &mut State, kind: u8, index: usize) -> Option<()> {
+    let width = if matches!(kind, 1 | 3) { 2 } else { 1 };
+    let at = state.stack.len().checked_sub(width)?;
+    let words = state.stack.split_off(at);
+    if state.locals.len() < index + width {
+        state.locals.resize(index + width, None);
+    }
+    for (offset, word) in words.into_iter().enumerate() {
+        state.locals[index + offset] = word;
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The proof on single instructions: a constant (`bipush 16`) and constant arithmetic are
+    /// made of no call; a parameter and arithmetic over one are not proven; a call's result is
+    /// made of its call site and keeps it through arithmetic and a local; a merge takes the
+    /// union, and is not proven when either side is not.
+    #[test]
+    fn words_carry_the_call_sites_they_are_made_of() {
+        let file =
+            ClassFile::parse(&super::super::tests::weavable_class_bytes("demo/Proof")).unwrap();
+        let mut state = State {
+            locals: vec![None],
+            stack: Vec::new(),
+        };
+        step(&file, &[0x10, 16], 0, &mut state).unwrap(); // bipush 16
+        step(&file, &[0x05], 0, &mut state).unwrap(); // iconst_2
+        step(&file, &[0x68], 0, &mut state).unwrap(); // imul
+        assert_eq!(state.stack, [Some(vec![])]);
+        step(&file, &[0x1a], 0, &mut state).unwrap(); // iload_0 (a parameter)
+        assert_eq!(state.stack, [Some(vec![]), None]);
+        step(&file, &[0x60], 0, &mut state).unwrap(); // iadd
+        assert_eq!(state.stack, [None]);
+        state.stack = vec![Some(vec![7]), Some(vec![])];
+        step(&file, &[0x60], 0, &mut state).unwrap(); // iadd
+        step(&file, &[0x3c], 0, &mut state).unwrap(); // istore_1
+        step(&file, &[0x1b], 0, &mut state).unwrap(); // iload_1
+        step(&file, &[0x86], 0, &mut state).unwrap(); // i2f
+        assert_eq!(state.stack, [Some(vec![7])]);
+        let mut left = State {
+            locals: vec![Some(vec![3]), Some(vec![])],
+            stack: vec![Some(vec![9])],
+        };
+        let right = State {
+            locals: vec![Some(vec![1]), None],
+            stack: vec![Some(vec![3])],
+        };
+        assert_eq!(left.merge(&right), Some(true));
+        assert_eq!(left.locals, [Some(vec![1, 3]), None]);
+        assert_eq!(left.stack, [Some(vec![3, 9])]);
+        assert_eq!(left.merge(&right), Some(false));
+        // Too many call sites: not proven.
+        let many = (0..=MAX_SOURCES as u32)
+            .map(|pc| Some(vec![pc]))
+            .collect::<Vec<_>>();
+        assert_eq!(join(&many), None);
+        // `jsr` is not followed.
+        assert!(step(&file, &[0xa8, 0, 3], 0, &mut state).is_none());
+    }
+}

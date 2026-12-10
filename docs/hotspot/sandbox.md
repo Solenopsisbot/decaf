@@ -678,6 +678,25 @@ call before the interpreter sees it.
     `a_nested_write_to_a_session_object_is_counted_not_lost`. Markers with counters of their
     own (`#entry<n>`, `kotlin-lazy|…`) cannot be placed by the floor; nested rows of those
     are still dropped, as every deposit was before r14.
+
+    **The fallback is not a complete tripwire** (r15 review L1, L2). It sees only the four
+    resident-heap tables a nested run deposits: `fields`, `arrays`, `string_builders` and
+    `enum_constants`. A nested write to any other session state would still be lost
+    silently, with no count:
+    - class statics (the nested runtime loads the host's persisted class state, and the
+      session's own store overwrites it afterwards);
+    - unnumbered rows (`#entry<n>`, `kotlin-lazy|…`), which are dropped as above;
+    - `io_paths` rows of the session's `File` objects, which are never lent;
+    - runtime-side tables outside `JavaHeap` (`hash_tables`, `red_black_trees`, view
+      tables and the rest).
+
+    Only the no-path argument above covers those. Its one count is also charged to the file
+    call in flight when the nested run made the write, not to whatever reads the stale row
+    later: a scalar field has no uncertain state, so that later read is answered uncounted,
+    and per-mod verdicts credit the count to the mod whose file call was running, not to a
+    different mod that reads the stale value afterwards. If the no-path argument ever
+    weakens, refuse or poison the session object instead of counting once; do not lean on
+    this count.
 - **What stays counted or refused, and why.**
   - A mod subclass of a modelled class (`class Sub extends FileOutputStream`) reaches the JDK
     constructor through `super(…)`, which no stand-in can replace: refused, as before.

@@ -259,11 +259,17 @@ fn runes_pouches_declare_their_lore_and_the_jar_loads_its_nested_bundle_api() {
                 jar.execute(&entry.class, entry.method.as_deref(), "main", &mut host)
                     .expect("Runes main entrypoint");
             }
+            // Round 18 (review17 F5): the rune crafting altar's item is `new BlockItem(block,
+            // props.useBlockDescriptionPrefix())`, so 26.3 names it `block.runes.…`; its inferred
+            // declaration cannot say so (it would read `item.runes.…`) and is counted.
             assert_eq!(
-                host.unknown_host_call_count(),
-                0,
-                "{:?}",
-                host.unknown_host_calls()
+                host.unknown_host_calls(),
+                [(
+                    "net/minecraft/core/Registry#register minecraft:item: the declaration cannot \
+                     carry the item's description id"
+                        .to_owned(),
+                    1
+                )],
             );
             let files = item_files(&host);
             let lore = serde_json::json!({

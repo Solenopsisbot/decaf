@@ -1612,6 +1612,16 @@ fn report_row(java: &HorizonJava) -> serde_json::Value {
 }
 
 /// The jar's counted calls and hooks so far, by name.
+/// Round 18 (review17 F5): the rune crafting altar's `BlockItem` sets
+/// `useBlockDescriptionPrefix()`, which its inferred declaration cannot carry, so every real Runes
+/// boot counts its registration once.
+const RUNES_DESCRIPTION: &str = "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry the item's description id";
+
+/// What a real Runes boot has counted before anything else runs: [`RUNES_DESCRIPTION`] once.
+fn runes_declared() -> Vec<(String, usize)> {
+    vec![(RUNES_DESCRIPTION.to_owned(), 1)]
+}
+
 fn counted(java: &HorizonJava) -> Vec<(String, usize)> {
     let state: std::sync::MutexGuard<'_, State> = java.state.lock().unwrap();
     state.jars[0].host.unknown_host_calls()
@@ -3373,7 +3383,7 @@ fn real_runes_altar_crafts_arcane_stones_through_the_sunrise_hooks() {
             assert_eq!(held_window(&java), Some(8));
             let opened = counted(&java);
             eprintln!("opening the altar counted: {opened:?}");
-            assert_eq!(opened, []);
+            assert_eq!(opened, runes_declared());
 
             // Cobblestone into the base, one at a time; the pearls shift-clicked in.
             assert!(host.click(hotbar(3, 0), 0, 0));
@@ -3388,7 +3398,7 @@ fn real_runes_altar_crafts_arcane_stones_through_the_sunrise_hooks() {
                     "16 runes:arcane_stone"
                 ]
             );
-            assert_eq!(counted(&java), []);
+            assert_eq!(counted(&java), runes_declared());
             // A tick (both of `ServerPlayer`'s checks) keeps the altar's menu.
             host.tick();
             assert_eq!(held_window(&java), Some(8));
@@ -3444,6 +3454,7 @@ fn real_runes_altar_crafts_arcane_stones_through_the_sunrise_hooks() {
                         "bridge: sunrise#live_menu:recipe_crafted_trigger".to_owned(),
                         1
                     ),
+                    (RUNES_DESCRIPTION.to_owned(), 1),
                     (CONTAINER_CLICK.to_owned(), 1),
                     (crate::runtime::DRAW_AFTER_DEFERRED_EFFECT.to_owned(), 1),
                 ]
@@ -4084,6 +4095,7 @@ fn real_runes_pouch_use_drops_its_contents_through_the_sunrise_hooks() {
                     counted(&java),
                     [
                         ("bridge: use_item:drop prediction".to_owned(), 2),
+                        (RUNES_DESCRIPTION.to_owned(), 1),
                         (crate::runtime::DRAW_AFTER_DEFERRED_EFFECT.to_owned(), 1),
                     ]
                 );
@@ -5013,7 +5025,7 @@ fn real_runes_pouch_clicks_across_crafting_table_inventory_chest_and_furnace() {
                     "{name}"
                 );
             }
-            assert_eq!(counted(&java), []);
+            assert_eq!(counted(&java), runes_declared());
 
             // 5. Clicking a station's own input slot (`container = 1`) or result slot
             //    (`container = 3`) is declined and counted (`clicked slot rules`), never touching
@@ -5102,6 +5114,7 @@ fn real_runes_pouch_clicks_across_crafting_table_inventory_chest_and_furnace() {
                         "bridge: item_stacked_on_other:clicked slot rules".to_owned(),
                         4
                     ),
+                    (RUNES_DESCRIPTION.to_owned(), 1),
                 ]
             );
         });
@@ -5956,7 +5969,7 @@ fn real_runes_pouch_client_click_prediction_across_all_menus() {
                     assert_eq!(res.carried, StackResult::Keep, "{name}");
                 }
             }
-            assert_eq!(client_counted(&java), []);
+            assert_eq!(client_counted(&java), runes_declared());
 
             // 5. Bug E check: inserting 10 fire stones and removing them from a filled pouch both
             //    call `playInsertSound` / `playRemoveOneSound` -> `level.getRandom().nextFloat()`.

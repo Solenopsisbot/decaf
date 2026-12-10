@@ -4330,6 +4330,53 @@ mod tests {
         );
     }
 
+    /// Round 18 (review17 F3): a mod component set on an item whose components 26.3 rejects
+    /// (`durability(250).stacksTo(16)`: "Item cannot have both durability and be stackable") is
+    /// counted, not answered: the game never builds that item's prototype. The same component on
+    /// a valid item answers the object the jar built.
+    #[test]
+    fn r18_mod_component_on_a_rejected_item_is_counted() {
+        let mut host = StdHost::new();
+        host.registrations.push(crate::RegistryEntry {
+            registry: "minecraft:data_component_type".into(),
+            id: "demo:charge".into(),
+            value: Value::Ref(Some("demo/Charge#1".into())),
+            declaration: None,
+        });
+        for (marker, id, durability) in [
+            ("demo/MyItem#1", "demo:rejected", true),
+            ("demo/MyItem#2", "demo:valid", false),
+        ] {
+            host.constructed_items.insert(marker.into());
+            host.registrations.push(crate::RegistryEntry {
+                registry: "minecraft:item".into(),
+                id: id.into(),
+                value: Value::Ref(Some(marker.into())),
+                declaration: None,
+            });
+            let mut settings = crate::BuilderSettings::default();
+            if durability {
+                assert!(settings.insert("durability".into(), "250".into()));
+                assert!(settings.insert("damage".into(), "0".into()));
+            }
+            assert!(settings.insert("stacksTo".into(), "16".into()));
+            assert!(settings.insert(
+                "component:object:demo/Charge#1".into(),
+                "demo/Pouch#3".into(),
+            ));
+            host.item_property_builders
+                .insert(marker.into(), std::sync::Arc::new(settings));
+        }
+        assert_eq!(
+            prototype_component(&host, "demo:rejected", "demo:charge"),
+            None
+        );
+        assert_eq!(
+            prototype_component(&host, "demo:valid", "demo:charge"),
+            Some(Some(crate::jar_object::stored_value("demo/Pouch#3")))
+        );
+    }
+
     #[test]
     fn item_tags_support_nested_vanilla_replace_optional_and_cycles() {
         // Nested vanilla tag

@@ -891,6 +891,11 @@ public final class FixtureMod implements ModInitializer {
 }
 "#;
 
+/// Round 18 (review17 F5): an item registration whose builder set a component the Sunrise
+/// declaration cannot carry is counted once, so a fixture that uses one starts a count up.
+const DECLARED_FEATURES: &str = "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry the item's required features";
+const DECLARED_MAX_DAMAGE: &str = "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry minecraft:max_damage";
+
 fn report_row(java: &HorizonJava) -> serde_json::Value {
     java.lock_client()
         .report_rows()
@@ -975,8 +980,11 @@ fn javac_fixture_creative_tab_anchors_visibility_flags_and_tooltip_bridge() {
             let combat_source = "net/fabricmc/fabric/api/creativetab/v1/CreativeModeTabEvents.modifyOutputEvent/minecraft:creative_mode_tab:minecraft:combat";
 
             let initial_row = report_row(&java);
-            assert_eq!(initial_row["verdict"], "ran-clean");
-            assert_eq!(initial_row["unknown_host_call_count"], 0);
+            assert_eq!(initial_row["verdict"], "ran-hollow");
+            assert_eq!(initial_row["unknown_host_call_count"], 1);
+            // Round 18 (review17 F5): `trade_flag_item`'s `requiredFeatures` cannot ride the
+            // Sunrise declaration, so its registration is counted once; nothing else is.
+            assert_eq!(initial_row["counted"], serde_json::json!({ DECLARED_FEATURES: 1 }));
             assert_eq!(
                 unfired_sources(&initial_row),
                 vec![
@@ -1023,7 +1031,7 @@ fn javac_fixture_creative_tab_anchors_visibility_flags_and_tooltip_bridge() {
                 ]
             );
             let after_functional = report_row(&java);
-            assert_eq!(after_functional["unknown_host_call_count"], 0);
+            assert_eq!(after_functional["unknown_host_call_count"], 1);
             assert_eq!(
                 unfired_sources(&after_functional),
                 vec![(combat_source.to_owned(), 1)]
@@ -1070,7 +1078,7 @@ fn javac_fixture_creative_tab_anchors_visibility_flags_and_tooltip_bridge() {
                     ("demo:missing_anchor_item".to_owned(), 1),
                 ]
             );
-            assert_eq!(report_row(&java)["unknown_host_call_count"], 0);
+            assert_eq!(report_row(&java)["unknown_host_call_count"], 1);
 
             // 3) Combat tab: parent-only vs search-only vs both visibility, and clears the
             //    remaining unfired creative-tab registration.
@@ -1099,7 +1107,7 @@ fn javac_fixture_creative_tab_anchors_visibility_flags_and_tooltip_bridge() {
                 ]
             );
             let after_combat = report_row(&java);
-            assert_eq!(after_combat["unknown_host_call_count"], 0);
+            assert_eq!(after_combat["unknown_host_call_count"], 1);
             assert!(unfired_sources(&after_combat).is_empty());
 
             // 4) Unknown feature flag is refused and counted, leaving the tab untouched.
@@ -1115,11 +1123,11 @@ fn javac_fixture_creative_tab_anchors_visibility_flags_and_tooltip_bridge() {
                 host.tab_entries(CreativeTabList::Parent),
                 vec![("minecraft:stone".to_owned(), 1)]
             );
-            assert_eq!(report_row(&java)["unknown_host_call_count"], 1);
+            assert_eq!(report_row(&java)["unknown_host_call_count"], 2);
 
             // 5) Item tooltip: styled translatable line is spliced immediately after line 0
             //    (item name) and before advanced lines; the unconvertible component is NOT
-            //    emitted and IS counted (unknown_host_call_count goes 1 -> 2).
+            //    emitted and IS counted (unknown_host_call_count goes 2 -> 3).
             let tooltip_stack = host.stack("demo:tooltip_item");
             let display = TooltipDisplay::for_stack(&tooltip_stack);
             let mut lines = vec![
@@ -1154,7 +1162,7 @@ fn javac_fixture_creative_tab_anchors_visibility_flags_and_tooltip_bridge() {
             );
             assert_eq!(
                 report_row(&java)["unknown_host_call_count"],
-                2,
+                3,
                 "unconvertible tooltip component must be counted, not silently dropped"
             );
 
@@ -1185,7 +1193,7 @@ fn javac_fixture_creative_tab_anchors_visibility_flags_and_tooltip_bridge() {
                 },
             );
             assert!(hidden_lines.is_empty());
-            assert_eq!(report_row(&java)["unknown_host_call_count"], 2);
+            assert_eq!(report_row(&java)["unknown_host_call_count"], 3);
 
             let mut creative_lines = vec![(Text::literal("Demo Tooltip Item"), 0xFFFF_FFFF)];
             mod_api::dispatch_item_tooltip(
@@ -1207,11 +1215,11 @@ fn javac_fixture_creative_tab_anchors_visibility_flags_and_tooltip_bridge() {
                     (expected_line, u32::MAX),
                 ]
             );
-            assert_eq!(report_row(&java)["unknown_host_call_count"], 3);
+            assert_eq!(report_row(&java)["unknown_host_call_count"], 4);
 
             // 7) A hovered item the host cannot name: this jar registers items, so its
             //    `appendHoverText` may be the one that would run. It is counted on the jar
-            //    (3 -> 4), and the tooltip keeps exactly what Sunrise built, no guessed lines.
+            //    (4 -> 5), and the tooltip keeps exactly what Sunrise built, no guessed lines.
             host.hide_item_names.set(true);
             let mut unnamed_lines = vec![(Text::literal("Demo Tooltip Item"), 0xFFFF_FFFF)];
             mod_api::dispatch_item_tooltip(
@@ -1233,7 +1241,7 @@ fn javac_fixture_creative_tab_anchors_visibility_flags_and_tooltip_bridge() {
             );
             assert_eq!(
                 report_row(&java)["unknown_host_call_count"],
-                4,
+                5,
                 "an unnameable hovered item must be counted on the jar, not skipped silently"
             );
 
@@ -1992,7 +2000,10 @@ fn item_tooltip_passes_real_stack_components_and_tooltip_display() {
         mod_api::testing::rebuild_parts(|| {
             let mut host = TestClientHost::new(&["demo:probe_item", "demo:opaque_probe_item"]);
             mod_api::dispatch_client_setup(&mut host);
-            assert_eq!(report_row(&java)["unknown_host_call_count"], 0);
+            // Round 18 (review17 F5): the probe item's `durability(100)` cannot ride the Sunrise
+            // declaration, so its registration is counted once; nothing else is.
+            assert_eq!(report_row(&java)["unknown_host_call_count"], 1);
+            assert_eq!(report_row(&java)["counted"], serde_json::json!({ DECLARED_MAX_DAMAGE: 1 }));
 
             // A) Real stack with damage, unbreakable, custom_data, and hidden `minecraft:lore`.
             let mut rich = host.stack("demo:probe_item");
@@ -2042,7 +2053,7 @@ fn item_tooltip_passes_real_stack_components_and_tooltip_display() {
                     ),
                 ]
             );
-            assert_eq!(report_row(&java)["unknown_host_call_count"], 0);
+            assert_eq!(report_row(&java)["unknown_host_call_count"], 1);
 
             // B) Ominous banner implicit TooltipDisplay hides `minecraft:banner_patterns`.
             let plain = host.stack("demo:probe_item");
@@ -2070,7 +2081,7 @@ fn item_tooltip_passes_real_stack_components_and_tooltip_display() {
                     ),
                 ]
             );
-            assert_eq!(report_row(&java)["unknown_host_call_count"], 0);
+            assert_eq!(report_row(&java)["unknown_host_call_count"], 1);
 
             // C) `hide_tooltip: 1b` in creative mode passes `hideTooltip() == true` and
             //    `shows(...) == false` for every component (Java 25 TooltipDisplay semantics).
@@ -2108,7 +2119,7 @@ fn item_tooltip_passes_real_stack_components_and_tooltip_display() {
                     ),
                 ]
             );
-            assert_eq!(report_row(&java)["unknown_host_call_count"], 0);
+            assert_eq!(report_row(&java)["unknown_host_call_count"], 1);
 
             // D) Stack with an unrepresentable component (`minecraft:enchantments`): modelled
             //    `CUSTOM_DATA` still reads accurately, while reading `ENCHANTMENTS` is counted.
@@ -2154,7 +2165,7 @@ fn item_tooltip_passes_real_stack_components_and_tooltip_display() {
             );
             assert_eq!(
                 report_row(&java)["unknown_host_call_count"],
-                1,
+                2,
                 "reading an unrepresentable component in tooltip must be counted"
             );
 
@@ -2188,7 +2199,7 @@ fn item_tooltip_passes_real_stack_components_and_tooltip_display() {
                 report_row(&java)["unknown_host_call_count"]
                     .as_u64()
                     .unwrap()
-                    > 1,
+                    > 2,
                 "malformed tooltip_display must be counted"
             );
 
@@ -2209,7 +2220,7 @@ fn item_tooltip_passes_real_stack_components_and_tooltip_display() {
 /// keeps no more entries and starts from no more root texts than the first one did (plus a
 /// little slack for counters), and no recipe row outside a closed scope is added. Each frame's
 /// line equals case A of `item_tooltip_passes_real_stack_components_and_tooltip_display`, and
-/// nothing counts.
+/// nothing counts but the probe item's declaration (round 18, F5).
 #[test]
 fn item_tooltip_every_frame_roots_nothing_and_collections_stay_bounded() {
     /// Entries or root texts a collection may exceed the first one by: counters and freed
@@ -2340,7 +2351,7 @@ fn item_tooltip_every_frame_roots_nothing_and_collections_stay_bounded() {
                 rooted_after, rooted,
                 "recipe rows outside a closed scope after {FRAMES} tooltip frames"
             );
-            assert_eq!(report_row(&java)["unknown_host_call_count"], 0);
+            assert_eq!(report_row(&java)["unknown_host_call_count"], 1);
             Ok::<_, ()>(())
         })
         .unwrap();
