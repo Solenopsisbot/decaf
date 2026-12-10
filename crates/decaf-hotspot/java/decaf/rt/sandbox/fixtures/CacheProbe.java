@@ -25,6 +25,12 @@ import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 
 public final class CacheProbe {
+    // Realpack-r13: this fixture's loaders read an empty, headerless facts file, which is
+    // spike mode; it opts in (ModClassLoader.SPIKE_FACTS_PROPERTY).
+    static {
+        System.setProperty("decaf.spike.facts", "1");
+    }
+
     public static void check(String scratch) throws Exception {
         Path root = Files.createDirectory(Path.of(scratch, "cache-probe"));
         Path mod = root.resolve("mod.jar");

@@ -130,6 +130,8 @@ def build(root: Path, mods: int, woven: bool, cp: str) -> list[Path]:
 
 def launch(binary: str, cp: str, facts: str, jars: list[Path]) -> dict:
     env = dict(os.environ)
+    # The spike's facts/fabric.txt has no shim-release header: opt in to spike mode (realpack-r13).
+    env.setdefault("DECAF_SPIKE_FACTS", "1")
     env["DECAF_JVM_OPTS"] = ("-XX:+UseSerialGC -XX:+UseCompactObjectHeaders -Xmx640m "
                              "-Ddecaf.rewrite.cache=off")
     done = subprocess.run([binary, "run", "--kind", "main", "--cp", cp, "--facts", facts,

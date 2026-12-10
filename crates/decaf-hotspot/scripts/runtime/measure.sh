@@ -3,6 +3,8 @@
 set -eo pipefail
 : "${CORPUS:?set CORPUS to the directory of 40 Fabric and 20 NeoForge jars}"
 . crates/decaf-hotspot/scripts/build.sh
+# The spike's facts files (facts/*.txt) have no shim-release header: opt in to spike mode (realpack-r13).
+export DECAF_SPIKE_FACTS=1
 set -euo pipefail
 test -x "$BIN"
 rt="$SPIKE/scripts/runtime"

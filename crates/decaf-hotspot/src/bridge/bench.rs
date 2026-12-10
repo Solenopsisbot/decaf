@@ -733,6 +733,8 @@ mod tests {
                     "--nocapture",
                 ])
                 .env("DECAF_BRIDGE_TEST_CHILD", "1")
+                // Its lambda-GC probe's facts file is the spike's headerless format (realpack-r13).
+                .env("DECAF_SPIKE_FACTS", "1")
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);

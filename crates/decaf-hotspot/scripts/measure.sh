@@ -1,6 +1,8 @@
 # All measurements for docs/spikes/decaf-on-hotspot.md, on agentbox standard-4.
 # Every line of scratch/results/measure/all.jsonl is one process: {"label", "config", "run", ...report}.
 . crates/decaf-hotspot/scripts/build.sh
+# The spike's facts files (facts/*.txt) have no shim-release header: opt in to spike mode (realpack-r13).
+export DECAF_SPIKE_FACTS=1
 curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_URL/decaf-hotspot-spike/corpus.tgz" | tar xz -C scratch
 R=scratch/results/measure; rm -rf $R; mkdir -p $R/gc $R/aot
 ALL=$R/all.jsonl

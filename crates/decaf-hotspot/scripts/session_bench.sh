@@ -59,8 +59,9 @@ for round in $(seq "$rounds"); do
     bin=$dir/crates/decaf-hotspot/target/release/decaf-hotspot
     for abi in boxed lane; do
       case $abi in
-        boxed) facts=$dir/crates/decaf-hotspot/facts/fabric.txt; shims=$dir/scratch/build/shims-fabric.jar ;;
-        lane) facts=$lane/facts.txt; shims=$lane/shims.jar ;;
+        boxed) facts=$dir/crates/decaf-hotspot/facts/fabric.txt; shims=$dir/scratch/build/shims-fabric.jar
+               export DECAF_SPIKE_FACTS=1 ;; # spike facts, no release header (realpack-r13)
+        lane) facts=$lane/facts.txt; shims=$lane/shims.jar; unset DECAF_SPIKE_FACTS ;;
       esac
       for c in $cases; do
         DECAF_JVM_OPTS="$opts" taskset -c 3 unshare -rn "$bin" run --facts "$facts" \

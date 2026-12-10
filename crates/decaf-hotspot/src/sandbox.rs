@@ -2810,6 +2810,8 @@ mod tests {
                     "--nocapture",
                 ])
                 .env("DECAF_H6_TEST_CHILD", "1")
+                // The probe's facts file is the spike's headerless format (realpack-r13).
+                .env("DECAF_SPIKE_FACTS", "1")
                 .output()
                 .unwrap();
             assert!(

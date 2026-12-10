@@ -8,6 +8,12 @@ import java.util.jar.JarFile;
 
 /** Trusted measurement driver. Run in separate JVMs with the two loader builds. */
 public final class Bench {
+    // Realpack-r13: this fixture's loaders read an empty, headerless facts file, which is
+    // spike mode; it opts in (ModClassLoader.SPIKE_FACTS_PROPERTY).
+    static {
+        System.setProperty("decaf.spike.facts", "1");
+    }
+
     private static volatile int result;
 
     public static void main(String[] args) throws Throwable {
