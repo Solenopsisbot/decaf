@@ -15,7 +15,7 @@
 use super::*;
 use crate::hash_collections::TableKind;
 use crate::mod_count::ModVerdict;
-use crate::object_methods::Equality;
+use crate::object_methods::{self, Equality};
 
 const FUNCTION_IFACE: &str = "java/util/function/Function";
 const FUNCTION_DESC: &str = "(Ljava/lang/Object;)Ljava/lang/Object;";
@@ -1049,16 +1049,69 @@ impl<H: Host> Runtime<'_, H> {
             }
             // Remove `key` from backing map and keep secondary structures in sync.
             let mut live = self.collection_elements(&map)?;
+
+            // For HashMap/LinkedHashMap, use bin-walking logic like HashMap.removeNode.
+            // For other map types, use simple position-based removal.
+            let node_marker = if is_hash {
+                if let Some(mut table) = self.host.take_hash_table(source_marker) {
+                    match table.stored_hash(&item_marker) {
+                        Some(stored_hash) => {
+                            let hash = crate::hash_table::spread(stored_hash);
+                            // Walk the bin and check each node with matching hash using run_checked_callback.
+                            let mut found_node = None;
+                            for candidate in table.candidates(hash) {
+                                if object_methods::identical(&candidate, key) {
+                                    found_node = Some(collection_item_marker(&candidate));
+                                    break;
+                                }
+                                // Call equals through run_checked_callback to handle jar methods correctly.
+                                if *key != Value::Ref(None) {
+                                    match self.run_checked_callback(
+                                        "java/lang/Object",
+                                        "equals",
+                                        "(Ljava/lang/Object;)Z",
+                                        key,
+                                        std::slice::from_ref(&candidate),
+                                    )? {
+                                        CallbackOutcome::Exact(Value::Int(flag))
+                                            if flag != 0 =>
+                                        {
+                                            found_node = Some(collection_item_marker(&candidate));
+                                            break;
+                                        }
+                                        CallbackOutcome::Exact(_) => {}
+                                        CallbackOutcome::Counted => {
+                                            self.host.store_hash_table(source_marker, table);
+                                            return self.count_and_taint_collection(r, &map);
+                                        }
+                                    }
+                                }
+                            }
+                            self.host.store_hash_table(source_marker, table);
+                            found_node.unwrap_or_else(|| item_marker.clone())
+                        }
+                        None => {
+                            self.host.store_hash_table(source_marker, table);
+                            item_marker.clone()
+                        }
+                    }
+                } else {
+                    item_marker.clone()
+                }
+            } else {
+                item_marker.clone()
+            };
+
             if let Some(pos) = live
                 .chunks(2)
-                .position(|pair| collection_item_marker(&pair[0]) == item_marker)
+                .position(|pair| collection_item_marker(&pair[0]) == node_marker)
             {
                 self.host
                     .entries_before_call(source_marker, "removeIf", &[]);
                 live.drain(pos * 2..pos * 2 + 2);
                 self.host.replace_mutable_collection(&map, live);
                 if is_hash && let Some(mut table) = self.host.take_hash_table(source_marker) {
-                    table.remove(&item_marker);
+                    table.remove(&node_marker);
                     table.synced = None;
                     table.positions = None;
                     self.host.store_hash_table(source_marker, table);
