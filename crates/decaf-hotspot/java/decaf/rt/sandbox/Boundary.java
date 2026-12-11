@@ -641,12 +641,14 @@ public final class Boundary {
                     // `NoSuchMethodException` (the interpreter's answer for `Runtime#exec`), which
                     // real Java never throws for a member that exists: a mod that caught it ran
                     // on a wrong answer.
-                    if (action(target, member, type) != Action.PASS || shim(target)) {
+                    if (!realMixinLookupAllowed(name, target, member, type, args)
+                            && (action(target, member, type) != Action.PASS || shim(target))) {
                         throw Bridge.refuse(internal(target) + "#" + member + type);
                     }
                 }
             } else if (isStatic && owner.equals("java/lang/invoke/MethodHandles")) {
-                requireLocal((Class<?>) args[0]);
+                Class<?> target = (Class<?>) args[0];
+                if (!isRealMixinLookupTarget(target)) requireLocal(target);
             } else if (receiver instanceof Module module && name.equals("addReads")) {
                 // docs/hotspot/sandbox.md ("Reflection and module reads"): only the caller's own
                 // mod-loader unnamed module (matches Fabric Knot's single unnamed module, where
@@ -838,6 +840,57 @@ public final class Boundary {
                 String d = descriptor(method);
                 return m.equals("getState") && d.equals("()Lorg/spongepowered/asm/mixin/transformer/MixinInfo$State;")
                         || m.equals("remapClassName") && d.equals("(Ljava/lang/String;)Ljava/lang/String;");
+            }
+            return false;
+        }
+
+        /**
+         * Exact-class allow-list for {@code MethodHandles#privateLookupIn} into real parent-loaded
+         * {@code sponge-mixin} classes (docs/hotspot/sandbox.md, "Reflection and module reads").
+         * Every subsequent {@code Lookup.find*} call is checked by {@link #realMixinLookupAllowed}.
+         */
+        private boolean isRealMixinLookupTarget(Class<?> target) {
+            if (!isRealParentMixinClass(target)) return false;
+            return switch (internal(target)) {
+                case "org/spongepowered/asm/mixin/transformer/ext/Extensions",
+                        "org/spongepowered/asm/mixin/transformer/TargetClassContext",
+                        "org/spongepowered/asm/mixin/transformer/MixinInfo",
+                        "org/spongepowered/asm/mixin/transformer/MixinInfo$State" -> true;
+                default -> false;
+            };
+        }
+
+        /**
+         * Exact-member allow-list for {@code MethodHandles.Lookup#findGetter}, {@code findSetter},
+         * and {@code findVirtual} on the four real {@code sponge-mixin} classes above
+         * (mixinconstraints {@code MixinHacks} pattern). Any other member or write stays refused.
+         */
+        private boolean realMixinLookupAllowed(String lookupMethod, Class<?> target, String member,
+                String methodDesc, Object[] args) {
+            if (!isRealMixinLookupTarget(target)) return false;
+            String cls = internal(target);
+            if (lookupMethod.equals("findGetter") && args.length == 4 && args[3] instanceof Class<?> fieldType) {
+                String ft = internal(fieldType);
+                return switch (cls) {
+                    case "org/spongepowered/asm/mixin/transformer/ext/Extensions" ->
+                            (member.equals("extensions") || member.equals("activeExtensions"))
+                                    && ft.equals("java/util/List");
+                    case "org/spongepowered/asm/mixin/transformer/TargetClassContext" ->
+                            member.equals("mixins") && ft.equals("java/util/SortedSet");
+                    case "org/spongepowered/asm/mixin/transformer/MixinInfo$State" ->
+                            member.equals("classNode") && ft.equals("org/objectweb/asm/tree/ClassNode");
+                    default -> false;
+                };
+            }
+            if (lookupMethod.equals("findSetter") && args.length == 4 && args[3] instanceof Class<?> fieldType) {
+                return cls.equals("org/spongepowered/asm/mixin/transformer/ext/Extensions")
+                        && member.equals("activeExtensions")
+                        && internal(fieldType).equals("java/util/List");
+            }
+            if (lookupMethod.equals("findVirtual")) {
+                return cls.equals("org/spongepowered/asm/mixin/transformer/MixinInfo")
+                        && member.equals("getState")
+                        && methodDesc.equals("()Lorg/spongepowered/asm/mixin/transformer/MixinInfo$State;");
             }
             return false;
         }
