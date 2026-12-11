@@ -1,8 +1,10 @@
 # Honest Mod-Thread Execution on HotSpot
 
-> **Status:** Design round (based on `origin/hotspot` at `2c8a424b8`, 2026-12-11).
-> No production implementation is landed with this document; small standalone validation spikes
-> live under [`crates/decaf-hotspot/spikes/threads/`](../../crates/decaf-hotspot/spikes/threads/README.md).
+> **Status:** Design round (reworked after cross-model review of `4256ed8b4`; based on
+> `origin/hotspot` at `2c8a424b8`, 2026-12-11).
+> No production implementation is landed with this document; standalone validation spikes and the
+> reproducible constant-pool scanner live under
+> [`crates/decaf-hotspot/spikes/threads/`](../../crates/decaf-hotspot/spikes/threads/README.md).
 
 ## Problem statement
 
@@ -14,7 +16,8 @@ config selection at Kiwi's `File#listFiles(FileFilter)` (`snownee.kiwi.customiza
 because earlier Mixin-plugin-phase calls have already tainted the file-model epoch:
 
 - **`distanthorizons`**: `DhLogger.<clinit>` calls `ThreadPoolExecutor#execute(Runnable)` (×2) to
-  start its daemon log-rate-limiter ticker thread;
+  start its daemon log-rate-limiter ticker thread (whose `DhThreadFactory#newThread` also calls
+  `Thread#setPriority(int)`);
 - **`c2me-fabric`**: `GlobalExecutors.<clinit>` calls `Thread#start()` (×3) to start flowsched's
   `ExecutorManager` worker threads and `SingleThreadExecutor`, alongside Netty `PlatformDependent`
   checks (`isWindows`, `isJ9Jvm`, `newMpscQueue`), `Runtime#maxMemory`, and `System#setProperty`.
@@ -27,7 +30,8 @@ tainted, every subsequent file read in every later mod is counted, and Kiwi's `l
 returns a counted placeholder that refuses on `ifnull` / `arraylength`.
 
 This document specifies how to execute mod threads **honestly** on HotSpot without weakening
-Decaf's honesty rule, determinism guarantees, file-model soundness, or bounded VM shutdown.
+Decaf's honesty rule, verdict determinism, per-mod attribution, multi-session isolation, file-model
+soundness, or bounded VM shutdown.
 
 ---
 
@@ -39,22 +43,27 @@ Mixin selection, entrypoint execution, and the 20 Hz game tick loop. Bytecode in
 
 | Mod | Class & method | Thread / executor mechanism | Daemon? | What the thread actually does |
 |---|---|---|---|---|
-| `distanthorizons` | `DhLogger.<clinit>` (loaded by `AbstractDhMixinPlugin.<clinit>` during Mixin selection) | `ThreadUtil.makeSingleDaemonThreadPool("Log Ticker")` (`ThreadPoolExecutor` + `DhThreadFactory`, priority `MIN_PRIORITY`) → `TICKER_THREAD.execute(DhLogger::runTickerLoop)` | Yes (`isDaemon = true`) | **Infinite loop:** `Thread.sleep(1000L)`, prune GC'd `WeakReference<DhLogger>` from `Collections.synchronizedList` (logging a warning via Log4j if collected), reset each logger's `AtomicInteger logCountsThisSecondRef` to `0`. Touches **no files** and **no game shims**. |
-| `c2me-fabric` | `GlobalExecutors.<clinit>` (loaded during Mixin selection) | `new ExecutorManager(GLOBAL_EXECUTOR_PARALLELISM, ...)` spawns `WorkerThread`s (`c2me-worker-%d`) + `UrgentWorkerThread` (`c2me-urgent`), plus `new SingleThreadExecutor()` (`c2me-sched`) → `Thread#start()` ×3 | Yes (`setDaemon(true)`) | `WorkerThread.run()` runs `ThreadPriorityPresets.applyToCurrentThread()` then loops on `waitObj.acquireUninterruptibly()` + `Thread.onSpinWait()`. `UrgentWorkerThread.run()` loops on `urgentWakeup.acquireUninterruptibly()`. `SingleThreadExecutor.run()` loops draining a Netty MPSC queue and blocking in `sync.wait()`. During Mixin selection no tasks are submitted; all 3 threads park immediately. Touches **no files** and **no game shims**. |
-| `fabric-api` | `net.fabricmc.fabric.impl.base.event.ArrayBackedEvent.<clinit>` (`fabric-api-base`) | `UPGRADES = Executors.newSingleThreadExecutor(r -> new Thread(r, "Fabric event invoker generator"))` | Yes (`setDaemon(true)`, priority 1) | When an event's handler array reaches `CombinedInvokerFactory.minUnrolled()`, `scheduleUpgrade` submits a job to asynchronously define/swap an unrolled invoker class (`CombinedInvokerFactory`) under `this.lock`. Today `net.fabricmc.fabric.*` runs as parent shims rather than jar bytecode, so this is latent for now, but any real Fabric API event implementation or Sunrise runtime executes it. |
+| `distanthorizons` | `DhLogger.<clinit>` (loaded by `AbstractDhMixinPlugin.<clinit>` during Mixin selection) | `ThreadUtil.makeSingleDaemonThreadPool("Log Ticker")` (`ThreadPoolExecutor` + `DhThreadFactory`, priority `5`, explicit name `"DH-Log Ticker Thread[0]"`) → `TICKER_THREAD.execute(DhLogger::runTickerLoop)` | Yes (`setDaemon(true)`) | **Infinite loop:** `Thread.sleep(1000L)`, prune GC'd `WeakReference<DhLogger>` from `Collections.synchronizedList` (logging a warning via Log4j if collected), reset each logger's `AtomicInteger logCountsThisSecondRef` to `0`. Exception table covers `0..33` for `java/lang/Exception` (`catch (Exception e) { LOGGER.error(...); }` then `goto 0`), so **`InterruptedException` is caught and the loop never exits**. Touches **no files** and **no game shims**. |
+| `c2me-fabric` | `GlobalExecutors.<clinit>` (loaded during Mixin selection) | `new ExecutorManager(GLOBAL_EXECUTOR_PARALLELISM, ...)` spawns `WorkerThread`s (`c2me-worker-%d`) + `UrgentWorkerThread` (`c2me-urgent`), plus `new SingleThreadExecutor()` (`c2me-sched`) → `Thread#start()` ×3 | Yes (`setDaemon(true)`) | `WorkerThread.run()` runs `ThreadPriorityPresets.applyToCurrentThread()` then loops on `waitObj.acquireUninterruptibly()` + `Thread.onSpinWait()`. `UrgentWorkerThread.run()` loops on `urgentWakeup.acquireUninterruptibly()`. `SingleThreadExecutor.run()` loops draining a Netty MPSC queue and blocking in `sync.wait()`. During Mixin selection no tasks are submitted; all 3 threads park immediately. **`acquireUninterruptibly()` ignores `Thread.interrupt()`**, so these threads also survive interrupts. Touches **no files** and **no game shims**. |
+| `fabric-api` | `net.fabricmc.fabric.impl.base.event.ArrayBackedEvent.<clinit>` (`fabric-api-base`) | `UPGRADES = Executors.newSingleThreadExecutor(r -> new Thread(r, "Fabric event invoker generator"))` | Yes (`setDaemon(true)`, priority `1`) | When an event's handler array reaches `CombinedInvokerFactory.minUnrolled()`, `scheduleUpgrade` submits a job to asynchronously define/swap an unrolled invoker class (`CombinedInvokerFactory`) under `this.lock`. Today `net.fabricmc.fabric.*` runs as parent shims rather than jar bytecode, so this is latent for now, but any real Fabric API event implementation or Sunrise runtime executes it. |
 | `cicada` | `nl.enjarai.cicada.Cicada#onInitialize` (entrypoint phase) | `CompletableFuture.runAsync(Runnable, ConversationManager.getThreadPool())` | Pool daemon | Runs `ConversationManager#init()`, which calls **`FabricLoader.getInstance().getEntrypoints("cicada", CicadaEntrypoint.class)`** (crosses `Bridge` into Decaf's loader/entrypoint model) and loads conversation JSON/YAML resources. |
 | `prickle` | `net.darkhax.pricklemc.fabric.PrickleMCFabric#onInitialize` (entrypoint phase) | `CompletableFuture.runAsync(PrickleMCFabric::checkForUpdates, UPDATE_EXECUTOR)` (`Executors.newSingleThreadExecutor`, `"PrickleMC-Update-Checker"`) | Yes (`setDaemon(true)`) | Calls **`DetectedVersion.tryDetectVersion()`** (game shim crossing `Bridge`), builds an HTTP URL, and calls **`URL#openConnection()`** (`HttpURLConnection`, HEAD with 5 s timeouts; catches `Exception` and logs via SLF4J). |
 | `better-stats` | `BetterStatsRestAPI$RateLimitingInfo.<clinit>` (entrypoint phase) | `CompletableFuture.supplyAsync(computeNicMacAddr)` and `supplyAsync(computeMachineGuidHash)` on **`ForkJoinPool.commonPool()`** | ForkJoin daemon | Opens a `DatagramSocket`, connects to `1.1.1.1:53`, reads `NetworkInterface.getHardwareAddress()`, and hashes machine GUID. Callers poll `future.state() == Future.State.SUCCESS ? future.resultNow() : null`. |
 
-Two critical structural facts fall straight out of this bytecode:
+Three structural facts fall directly out of this bytecode:
 
 1. **Worker threads run infinite blocking loops (`Thread.sleep`, `Object.wait`, `Semaphore.acquireUninterruptibly`).**
-   `DhLogger.runTickerLoop()` never returns; `c2me`'s `WorkerThread`, `UrgentWorkerThread`, and
-   `SingleThreadExecutor` loop until `shutdown` is set. Any design that tries to execute their
-   tasks synchronously on the calling thread will **hang the launch forever**.
-2. **Some background tasks perform real host/bridge or gated I/O calls (`cicada`, `prickle`, `better-stats`),
+   `DhLogger.runTickerLoop()` and `c2me`'s three workers never return on their own. Any design that
+   runs their tasks synchronously on the calling thread will **hang the launch forever**.
+2. **Neither DH's ticker nor c2me's workers can be stopped by `Thread.interrupt()`.**
+   `DhLogger` catches `Exception` (including `InterruptedException`) and loops back to `sleep(1000)`;
+   `c2me` blocks in `Semaphore.acquireUninterruptibly()`, which ignores interrupts. `Thread.stop()`
+   was removed in JDK 20+ (always throws `UnsupportedOperationException`). Any multi-session JVM
+   design must account for threads that **cannot be forcibly terminated**.
+3. **Some background tasks perform real host/bridge or gated I/O calls (`cicada`, `prickle`, `better-stats`),
    while others perform zero host/file/game work (`distanthorizons`, `c2me-fabric`, `fabric-api`).**
-   A thread's existence is not a host effect; what the thread *calls* is.
+   A thread's start is not itself a host effect; what the thread *calls* — and whether it outlives
+   the launch window — determines the session's verdict.
 
 ---
 
@@ -64,70 +73,68 @@ Today's policy ([`Policy.java`](../../crates/decaf-hotspot/java/decaf/rt/sandbox
 [`Boundary.java`](../../crates/decaf-hotspot/java/decaf/rt/sandbox/Boundary.java),
 [`InlineExecutor.java`](../../crates/decaf-hotspot/java/decaf/rt/sandbox/InlineExecutor.java))
 counts `Thread#start`, `ThreadPoolExecutor#execute`/`submit`, `ScheduledThreadPoolExecutor#schedule*`,
-`CompletableFuture#*Async`, `Thread#sleep`/`join`/`interrupt`/`onSpinWait`, `Object#wait`/`notify`/`notifyAll`,
-`ForkJoinPool`, `LockSupport`, and `Cleaner`, refuses `Timer` and `ThreadGroup`, and models
-`Executors.new*` (plus `Executor`-typed calls on `ThreadPoolExecutor`) via `InlineExecutor`.
+`CompletableFuture#*Async`, `Thread#sleep`/`join`/`interrupt`/`onSpinWait`/`setPriority`,
+`Object#wait`/`notify`/`notifyAll`, `ForkJoinPool`, `LockSupport`, and `Cleaner`, refuses `Timer`
+and `ThreadGroup`, and models `Executors.new*` (plus `Executor`-typed calls on `ThreadPoolExecutor`)
+via `InlineExecutor`.
 
-Six concrete invariants drove that choice. Any design for real mod threads must address all six:
+Six concrete invariants drove that choice:
 
 ### 2.1 Determinism of counts and verdicts
 Decaf's parity harness, regression board, and `StdHost` verdict (`ran-clean`, `ran-hollow`,
-`ran-partial`, `refused`) depend on repeatable `unknown_host_calls` and `bridge_refusals`. If a
-background thread runs concurrently with entrypoints and calls a counted API (`prickle` calling
-`URL#openConnection()`, `better-stats` calling `DatagramSocket#<init>`), whether that count lands
-before `close_with_host` reads `StdHost` depends on OS thread scheduling. A launch could read
-`ran-clean` on run 1 and `ran-hollow` on run 2.
+`ran-partial`, `refused`) require the **same pack to produce the same verdict on fast and slow
+hardware**. If a background thread races `close_with_host` (`prickle` calling `URL#openConnection()`,
+`better-stats` polling `Future.State.SUCCESS`, or a delayed task firing after 500 ms), whether a
+count or refusal lands before the verdict depends on wall-clock speed. Today, `bridge::log_refusal`
+(`bridge/mod.rs:513-527`) silently drops any refusal arriving after `close_with_host` stores
+`STARTING_OR_CLOSING`, and `context_refusal` (`bridge/mod.rs:5376-5391`) increments a process-global
+`OUTSIDE_CONTEXT` counter that nobody reads after `take_host` (`embed.rs:296`) and that the next
+`install` zeroes (`bridge/mod.rs:462`).
 
 ### 2.2 Host and bridge calls from threads outside dispatch windows
 [`crates/decaf-hotspot/src/bridge/mod.rs`](../../crates/decaf-hotspot/src/bridge/mod.rs) enforces
-strict single-thread admission through a Rust `thread_local!`:
+single-thread admission via a Rust `thread_local!`:
 
 - `THREAD_CONTEXT` (`Outside` / `Ready` / `InCall`) is `Ready` **only** on the dispatch thread
   inside `bridge::scope` / `register`.
 - `check_thread()` (`bridge/mod.rs:429-438`) returns `Err(Fail::WrongThread)` whenever any other
   thread calls a `Bridge` or `Boundary` native while `LIFECYCLE == ACTIVE`, and `Err(Fail::Inactive)`
   once `close_with_host` / `Installation::drop` flips `LIFECYCLE` to `STARTING_OR_CLOSING` or `QUIESCED`.
-- `embed.rs` (`start_prepared`) closes the bridge session immediately after entrypoints return
-  (`bridge::close_with_host`), releasing all JNI `GlobalRef`s for model-kept objects. Any background
-  thread still calling `Bridge` or `Boundary` after `start_prepared` returns would either race
-  teardown or find no session.
+- `embed.rs:260-273` closes the bridge session immediately after entrypoints return
+  (`bridge::close_with_host`), releasing all JNI `GlobalRef`s for model-kept objects.
 
 ### 2.3 File I/O racing the file model
 `StdHost`'s virtual filesystem and `HostSession`'s open-stream tables
 ([`sandbox.rs`](../../crates/decaf-hotspot/src/sandbox.rs),
 [`FileStreams.java`](../../crates/decaf-hotspot/java/decaf/rt/sandbox/FileStreams.java)) assume
-a single sequential mutator. While `STATE` is protected by `Locked<State>`, allowing unsynchronized
-or uncoordinated file writes from a background thread while the dispatch thread is reading configs
-makes the dispatch thread's file answers depend on thread scheduling — violating the honesty rule
-that Decaf never silently guesses a race outcome.
+single-writer access. Even when serialized by `STATE.lock()`, unsynchronized concurrent writes and
+reads between threads produce interleaving-dependent answers unless explicitly fenced.
 
 ### 2.4 Count and refusal attribution to a mod or jar
-Two subtle mechanisms break if background threads record directly into global state:
+Five separate refusal windows in Java read one global `state.raised` vector via
+`Boundary.refusalCount()` / `Boundary.refusalAt(int)` (`sandbox.rs:218-232`):
+1. `Boundary.stageGuard` (`Boundary.java:250`),
+2. `Entrypoints.invoke` (`Entrypoints.java:588`),
+3. `Driver.fabric` (`Driver.java:78-81`),
+4. `MixinWeaver.start` (`MixinWeaver.java:227, 245`),
+5. `MixinWeaver.weave` (`MixinWeaver.java:471, 477`).
 
-- **`Boundary.stageGuard` and `Entrypoints.invoke` (`Boundary.java:250`, `Entrypoints.java:588`)**
-  snapshot `int before = Boundary.refusalCount()` before running mod B's entrypoint and fail **mod B**
-  if `refusalAt(before) != null` afterwards. If a background thread spawned earlier by **mod A**
-  triggers `Bridge.refuse(...)` while mod B is executing, `Bridge::log_refusal` appends to the
-  single `state.raised` vector and **falsely fails mod B**.
-- **`MixinWeaver.countedHere()` (`MixinWeaver.java:228`, `FabricClassLoader.java:140`)** reads
-  `COUNTED_LOADS`, a `ThreadLocal<long[]>`. If a background thread loads a counted class during
-  Mixin selection or weaving, the main thread's `COUNTED_LOADS` misses it entirely.
+Without per-thread refusal windows and transitive mod attribution, an off-thread refusal from mod A
+either bleeds into whichever innocent mod B happens to be executing on the dispatch thread, or (if
+isolated without mod attribution) leaves failing mods like `cicada` and `prickle` reporting their
+entrypoints as passed while their actual initialization refused on a worker.
 
 ### 2.5 Verdict on a thread still running at window end
-When all entrypoints finish (or a Sunrise tick ends), daemon workers like `DhLogger`'s ticker and
-`c2me`'s flowsched threads are **still alive** (parked waiting for future work). That is normal
-real-Java behavior, not a failure. By contrast, a one-shot async task launched by `cicada` or
-`prickle` that is *still running* when a launch finishes has unfinished side effects (it might still
-be about to call `FabricLoader.getEntrypoints` or `URL#openConnection`). The design must cleanly
-distinguish "live idle daemon" from "unobserved pending effect."
+When entrypoints finish, `DhLogger` and `c2me` still have live daemon threads, and unjoined
+one-shot tasks (`cicada`, `prickle`, `better-stats`) or delayed tasks may still be running or
+queued. Without an explicit window-end protocol (§4), the verdict either drops late failures or
+varies with machine speed.
 
 ### 2.6 Shutdown (`Vm::destroy`)
 [`crates/decaf-hotspot/src/vm.rs:338-376`](../../crates/decaf-hotspot/src/vm.rs#L338-L376) destroys
-the JVM via `JavaVM::destroy()` (`JNI_DestroyJavaVM`) on a worker thread with a 5-second deadline
-(`VmError::ShutdownTimeout`). Per the JNI specification, `DestroyJavaVM()` blocks until **every
-non-daemon Java thread exits**. A single non-daemon mod thread parked in `Object.wait()`,
-`Thread.sleep()`, or `Semaphore.acquireUninterruptibly()` wedges `DestroyJavaVM()` past its 5 s
-deadline.
+the JVM via `JavaVM::destroy()` (`JNI_DestroyJavaVM`) with a 5-second deadline
+(`VmError::ShutdownTimeout`). Per the JNI spec, `DestroyJavaVM()` blocks until **every non-daemon
+Java thread exits**.
 
 **Spike 1 empirical proof** ([`destroy_vm_spike.c`](../../crates/decaf-hotspot/spikes/threads/destroy_vm_spike.c)
 and [`ThreadSemanticsSpike.java`](../../crates/decaf-hotspot/spikes/threads/ThreadSemanticsSpike.java),
@@ -145,693 +152,873 @@ mode=daemon    result=DESTROYED                  elapsed_ms=0.30
 mode=nondaemon result=TIMEOUT_BLOCKED_AT_1000MS
 ```
 
-Because `c2me`'s `WorkerThread` and `UrgentWorkerThread` block in `Semaphore.acquireUninterruptibly()`,
-calling `Thread.interrupt()` on them does **not** wake them. Daemonization before `start()` is
-mandatory to guarantee bounded `DestroyJavaVM`.
+Because `c2me`'s workers block in `Semaphore.acquireUninterruptibly()`, `Thread.interrupt()` does
+not wake them. Daemonizing mod threads before `start()` (plus draining in-flight Rust worker
+natives before `Vm::destroy_bounded`, §7.4) is required for bounded shutdown.
 
 ---
 
 ## 3. Design options
 
-### Option (a): Real threads with boundary-gated host/bridge calls
+### Option (a): Raw real threads with boundary-gated host/bridge calls
 
-Allow `Thread#start` (and real `ThreadPoolExecutor` / `ScheduledThreadPoolExecutor` / `Executors` /
-`CompletableFuture#*Async`) to start real JVM threads. `Thread#start` itself is exact and does not
-taint the file epoch; the file epoch advances only when a thread actually executes a file-affecting
-or non-inert counted call. Any host or `Bridge` call from a non-dispatch thread is refused or
-counted *at that call*.
+Make `Thread#start` and pool execution run real JVM threads without tainting the file epoch; refuse
+or count host/bridge calls from non-dispatch threads at the call.
 
-- **Pros:**
-  - 100% honest Java thread semantics for pure in-memory concurrency (`DhLogger`, `c2me` flowsched,
-    `ArrayBackedEvent.UPGRADES`).
-  - Never deadlocks on infinite worker loops (`DhLogger.runTickerLoop`, `c2me` workers) or
-    producer-consumer barriers.
-  - Naturally matches real HotSpot for Sunrise's persistent multi-tick server lifecycle.
-- **Gaps if implemented naïvely:**
-  - **Spin-loop hazard:** Keeping `Thread#sleep` or `Object#wait` as `COUNT` (which return
-    immediately without blocking) turns `DhLogger.runTickerLoop()` and `c2me`'s
-    `SingleThreadExecutor.run()` into 100%-CPU hot loops hammering `Boundary.count` millions of
-    times per second! Blocking primitives *must* become exact alongside `Thread#start`.
-  - **Cross-mod refusal bleed:** Without per-thread refusal tagging, an off-thread `WrongThread`
-    refusal from mod A trips `Boundary.stageGuard` for mod B.
-  - **Shutdown hang:** Non-daemon mod threads block `DestroyJavaVM()` past its 5 s deadline.
-  - **Classloader / Mixin races:** `MixinWeaver` and `ModClassLoader` currently have unsynchronized
-    mutable fields, and SpongePowered Mixin's `MixinProcessor` is not thread-safe during `select()`.
-  - **Non-deterministic counts:** If an off-thread `count()` simply adds to `StdHost` while racing
-    session close, counts vary from run to run.
+- **Pros:** Honest concurrency for pure in-memory workers (`DhLogger`, `c2me`, `ArrayBackedEvent`);
+  never deadlocks on infinite loops or barriers.
+- **Unresolved gaps without a supervision envelope:**
+  - Spin-loop CPU burn if `Thread#sleep` / `Object#wait` stay `COUNT` (returning immediately).
+  - Non-daemon threads wedge `DestroyJavaVM()` past 5 s.
+  - Off-thread refusals bleed across `stageGuard` windows or go unattributed (promoting `cicada`
+    and `prickle` from refused to passing).
+  - Late post-close refusals are dropped and stale threads corrupt Session N+1.
+  - Default thread IDs/names, inherited `isDaemon`, and `ForkJoinPool.commonPool()` leak host/JVM
+    history or give wrong exact answers.
+  - Class loading on a worker thread hits `Counted.total()` → `bridge::with` panic → uncounted
+    `InternalError`!
 
 ### Option (b): Deterministic executor modelling (expanding `InlineExecutor`)
 
-Execute submitted tasks synchronously/cooperatively on the dispatch thread (in FIFO or
-deterministic queue order), keeping the JVM single-threaded for all mod code.
+Run submitted tasks synchronously/cooperatively on the dispatch thread.
 
-- **Pros:**
-  - Perfectly deterministic execution order and count attribution; zero thread races; zero
-    `DestroyJavaVM` shutdown risk.
-  - Works today for trivial one-shot `Executors.newSingleThreadExecutor().submit(shortTask)` calls.
-- **Fatal flaws on realpack & honesty:**
-  1. **Deadlocks on infinite worker loops:** `DhLogger.<clinit>` submits `DhLogger::runTickerLoop`
-     (`while (true) { Thread.sleep(1000); ... }`) to a `ThreadPoolExecutor`. `c2me` calls
-     `Thread#start()` on `WorkerThread`, `UrgentWorkerThread`, and `SingleThreadExecutor`, all of
-     which loop forever on `Semaphore` / `Object.wait()`. Running any of these inline hangs the
-     launch permanently.
-  2. **Deadlocks on inter-task synchronization:** Any mod that spawns a thread/task and then waits
-     on a `CountDownLatch`, `CompletableFuture.join()`, or `BlockingQueue.take()` for that task
-     deadlocks if tasks are deferred, or deadlocks if the task waits on the caller to finish `<clinit>`
-     (classic Java class-initialization deadlock: a task launched in `<clinit>` that touches the
-     initializing class blocks on the `<clinit>` lock if run on another thread, or runs with
-     half-initialized static fields if run inline!).
-  3. **Violates the honesty rule:** Mods can observe `Thread.currentThread()`, `Thread.isAlive()`,
-     `ThreadLocal` isolation, `Future.isDone()` before completion, and asynchronous `Event` invoker
-     upgrades. Even today, `InlineExecutor` (`Boundary.java:735-741`) silently runs `Executor`-typed
-     `ThreadPoolExecutor` submissions inline, which is only safe while no mod submits a blocking
-     loop through the `Executor` interface.
+- **Pros:** Deterministic execution and zero `DestroyJavaVM` risk for tiny one-shot tasks.
+- **Fatal flaws:**
+  1. **Deadlocks on infinite loops:** `DhLogger.runTickerLoop()` and `c2me`'s three worker classes
+     loop forever; running them inline hangs the launch permanently.
+  2. **Deadlocks on synchronization:** Producer-consumer `CountDownLatch`, `BlockingQueue.take`,
+     `CompletableFuture.join()`, or `<clinit>`-initiated work deadlocks on one thread.
+  3. **Violates honesty:** Breaks `Thread.currentThread()`, `ThreadLocal` isolation, `isAlive()`,
+     and async `Event` invoker upgrades.
 
-**Verdict on Option (b):** Unviable as the general mechanism for `Thread#start` or
-`ThreadPoolExecutor#execute`. It cannot boot `distanthorizons` or `c2me-fabric`.
+**Verdict:** Unviable as the general thread mechanism. `InlineExecutor` is retired in Stage 3.
 
-### Option (c): Recommended — Supervised Real Mod Threads (Option A + Safety/Attribution Envelope)
+### Option (c): Recommended — Supervised Real Mod Threads
 
-Adopt **Option (a)** as the execution model, wrapped in a thin **supervision envelope**
-(`decaf.rt.sandbox.ModThreads` + Rust `ThreadContext::ModWorker`) that closes every gap listed
-under Option (a) without sacrificing honesty:
+Adopt **Option (a)** wrapped in a complete **supervision, attribution, and session-fencing
+envelope** (`decaf.rt.sandbox.ModThreads` + Rust `SessionLedger` + `ThreadContext::ModWorker`):
 
-1. **Mod-thread registry (`ModThreads`):**
-   - Intercept `Thread#start()` (and `Thread$Builder#start` when virtual threads are enabled) via
-     `MODEL` rather than `COUNT`.
-   - Before calling the real `Thread.start()`, `ModThreads.start(Thread t)`:
-     - Checks the per-launch thread cap (`DECAF_MAX_MOD_THREADS`, default 64; excess starts throw
-       `Bridge.refuse("mod thread limit exceeded")`).
-     - Records the mod's logical `isDaemon()` flag in a synchronized `WeakHashMap<Thread, Boolean>`,
-       then forces `t.setDaemon(true)` on the JVM thread while `t.getState() == Thread.State.NEW`.
-       (`Thread#isDaemon` is a `MODEL` reading the logical map, so mod code sees the exact boolean
-       it set while `DestroyJavaVM` is guaranteed never to block!)
-     - Wraps `t`'s `UncaughtExceptionHandler` (preserving any mod-installed handler) so uncaught
-       `decaf.rt.Refused` exceptions are always captured into the launch's off-thread refusal log
-       and uncaught `Throwable`s print to Decaf's contained stderr, never the host process's stderr.
-     - Records `(launchEpoch, originContext, threadWeakRef)` in `ModThreads.LIVE` and registers
-       the thread as a supervised mod worker.
-   - Because this hooks `Thread#start()` rather than wrapping `Runnable`, it works identically for:
-     - `new Thread(runnable).start()`,
-     - `Thread` subclasses overriding `run()` (`c2me`'s `WorkerThread`, `UrgentWorkerThread`,
-       `SingleThreadExecutor`),
-     - `ThreadPoolExecutor` / `ScheduledThreadPoolExecutor` workers (their internal `addWorker`
-       calls `Thread.start()` — wait: `ThreadPoolExecutor` lives in `java.base`, which is NOT
-       rewritten! See §3.1 below for how `ThreadPoolExecutor` / `Executors` / `CompletableFuture`
-       route their worker creation through `ModThreads`!).
-2. **Exact blocking primitives (eliminating spin-loop hazards):**
-   - Move `Thread#sleep`, `Thread#onSpinWait`, `Thread#yield`, `Thread#join`, `Object#wait`/`notify`/`notifyAll`,
-     `TimeUnit#sleep`/`timedWait`/`timedJoin`, and `CountDownLatch#await` to exact JDK execution
-     (with a `GUARD` on `Thread#interrupt` so a mod can only interrupt mod-owned threads or itself,
-     never Decaf's `decaf-handle-reaper` or JVM system threads!).
-   - On `Thread#sleep` / `Object#wait` / `Thread#join` from the **dispatch thread**, keep a bounded
-     deadline or watch for launch timeout (in `engine_hotspot.rs`, `START_BUDGET` already bounds the
-     whole launch; CLI `run` has its harness timeout).
-3. **Explicit `ThreadContext` split in Rust (`bridge/mod.rs`):**
-   - Replace the binary `Ready` / `Outside` model with three roles:
-     - **`Dispatch` (`Ready`):** full access to `Bridge` shims, `StdHost`, file model, `stageGuard`.
-     - **`ModWorker` (identified via `ModThreads.isCurrentModThread(launchEpoch)`):**
-       - **Pure Java + JDK in-memory APIs:** runs natively at full speed (no JNI crossing at all).
-       - **File model (`Boundary.model` for `File`/`Files`/`Path`, `Boundary.io` for `FileStreams`,
-         `JarRoots`):** admitted and serialized under `STATE.lock()`, obeying the formal File-Epoch
-         Invariant (§4).
-       - **Game/Loader `Bridge` calls (shims, `FabricLoader`, `DetectedVersion`, registries, event
-         registration):** **refused at the call** (`Fail::OffThreadBridge`), recorded in the launch's
-         off-thread refusal log (NOT in the current dispatch entrypoint's `stageGuard`!), and throwing
-         `decaf.rt.Refused` to the worker thread.
-       - **Counted JDK/library calls (`Boundary.count`):** serialized under `STATE.lock()`, recorded
-         in `State::off_thread_counts` (merged into the launch verdict so the launch can never read
-         `ran-clean`, and taints the file epoch per §4 if non-inert!), **without** tripping the
-         currently executing dispatch entrypoint's `stageGuard`.
-       - **Console writes (`Boundary.writeConsole`):** serialized under `STATE.lock()` into the host
-         console sink (so background `System.err` / JUL logging works without `WrongThread`).
-     - **`Outside` / stale launch epoch:** refused immediately (`Fail::WrongThread` / `Fail::Inactive`).
-4. **How `ThreadPoolExecutor`, `ScheduledThreadPoolExecutor`, `Executors`, and `CompletableFuture`
-   register workers (closing the `java.base` gap):**
-   - Because `java.util.concurrent.ThreadPoolExecutor` is in `java.base` (not bytecode-rewritten),
-     its internal `Worker` thread calls `Thread.start()` inside `java.base`, bypassing mod-side
-     `Thread#start` rewrites!
-   - **Solution (clean and complete):**
-     - `ThreadPoolExecutor` / `ScheduledThreadPoolExecutor` constructors (`INIT` or `MODEL` hook, or
-       `setThreadFactory` `GUARD`): wrap the caller's `ThreadFactory` (or `Executors.defaultThreadFactory()`)
-       with `ModThreads.wrapFactory(delegate, originContext)`, which configures `setDaemon(true)`
-       (recording logical daemon), installs the UEH wrapper, captures the launch's `ModClassLoader`
-       as TCCL, and registers the thread in `ModThreads` upon creation!
-     - `Executors.new*` factories: return real JDK pools constructed with `ModThreads.wrapFactory(...)`
-       (retiring `InlineExecutor` once Stage 3 lands, so `ArrayBackedEvent.UPGRADES`, `cicada`, and
-       `prickle` get real supervised pools!).
-     - `CompletableFuture.*Async(fn, executor)`: passes directly when `executor` is a real supervised
-       pool (or mod `Executor`); for the **no-executor overloads** (`CompletableFuture.runAsync(r)`,
-       `supplyAsync(s)` — used by `better-stats`!), redirect from JVM-global `ForkJoinPool.commonPool()`
-       to a **per-launch supervised `ForkJoinPool`** (or bounded daemon pool) created with
-       `ModThreads.wrapForkJoinWorkerThreadFactory(...)` so workers never leak across launches, carry
-       `FabricClassLoader` as TCCL, and are cleanly shut down when the launch ends!
-5. **Class-loading and Mixin-selection lock:**
-   - Synchronize `MixinWeaver.weave()` / `generate()` / `start()` on a loader-scoped lock (or
-     `ReadWriteLock`: `start()` holds the write lock so no mod thread can enter `MixinProcessor`
-     while selection is in flight; post-selection `weave()` serializes calls into SpongePowered Mixin).
-   - Convert `ModClassLoader`'s `cacheHits`, `transformed`, `transformNanos` to atomics (`AtomicInteger` /
-     `AtomicLong`) and make `FabricClassLoader.COUNTED_LOADS` an `AtomicLong` (or per-launch
-     accumulator) so `MixinWeaver.countedHere()` never misses a counted class load made by a
-     background thread!
+1. **Per-session immutable thread tags & `SessionLedger` (B1, B2, B3):**
+   - Every launch allocates a monotonic `session_id: u64` and a durable `Arc<Mutex<SessionLedger>>`
+     that **outlives `close_with_host` / `Installation::drop`**.
+   - Every supervised thread is tagged at creation with `(session_id, origin_mod_id, origin_stage)`
+     (and pooled workers carry a dynamic `currentTaskOwner` swapped per submitted task so
+     attribution flows transitively through shared executors and `CompletableFuture` chains).
+   - Every refusal (`log_refusal`, `log_raised`), count (`count`), and off-thread context refusal
+     routes **exclusively by the calling thread's `session_id` tag** into that session's
+     `SessionLedger` — never into process-global `OUTSIDE_CONTEXT`/`REENTRANT_REFUSALS` and never
+     into whichever session happens to be active later.
+2. **Window-end quiescence protocol & JVM-poisoning rule for un-stoppable threads (§4, B1, B2):**
+   - Bounded drain of finite one-shot tasks before `take_host`, deterministic
+     `hotspot: mod thread outlived session` count for any thread or delayed/periodic job still alive
+     at close, durable late-event recording after close, and **refusing Session N+1 in the same JVM
+     whenever any earlier-session mod thread is still alive**.
+3. **Exact JDK 25 thread identity & daemon inheritance (§5, B4, B5, M1):**
+   - Logical `isDaemon` inherited at **`Thread.<init>`** (an `INIT` hook) from the creator's logical
+     value, updated by `setDaemon(boolean)` (throwing `IllegalThreadStateException` only while
+     `isAlive()`, matching JDK 25), while forcing JVM `setDaemon(true)` before `start()`.
+   - `Thread#getId()` / `threadId()` move `PASS → COUNT`; `Thread#getName()` moves `PASS → MODEL`
+     (exact only when the mod explicitly set the name; `COUNT` for JVM-assigned default names
+     `Thread-N`, `pool-N-thread-M`, `ForkJoinPool...-worker-N`, and unmodelled harness thread names).
+   - `Thread#setPriority` / `getPriority` become exact `GUARD` on current-epoch mod threads and self
+     (unblocking `DhThreadFactory#newThread`).
+   - `wrapFactory` preserves inherited TCCL (never forcing `ModClassLoader`); `commonPool` substitute
+     keeps `ForkJoinPool.commonPool-worker-N` naming and counts `getContextClassLoader()` instead of
+     falsely returning `FabricClassLoader`.
+4. **Per-thread refusal windows, per-thread `Counted.total()`, and worker-safe class loading (§6, B6, B7):**
+   - Keep `FabricClassLoader.COUNTED_LOADS` and `MixinWeaver.OWN_COUNTS` **strictly per-thread**
+     (`MixinWeaver.java:435-440`).
+   - Make `Counted.total()` **per-thread** and non-panicking (fixing the existing global bug and
+     `InternalError` panic).
+   - Make `Boundary.refusalCount()` / `refusalAt(int)` **per-thread** across all 5 refusal windows.
+   - Explicitly classify every native reachable during class definition, weaving, and call-site
+     linking on a worker thread.
+5. **Atomic Stage 3 cutover of thread starts + blocking primitives (§9, M2):**
+   - `Thread#start`, `ThreadPoolExecutor`, `ScheduledThreadPoolExecutor`, `Executors` (retiring
+     `InlineExecutor`), and `CompletableFuture#*Async` flip from `COUNT` to supervised execution
+     **in the same stage** as `Thread#sleep`, `Object#wait`/`notify`/`notifyAll`, `Thread#join`,
+     `Thread#onSpinWait`, `Thread#yield`, `TimeUnit#sleep`/`timedWait`/`timedJoin`,
+     `CountDownLatch#await`, `LockSupport#park*`/`unpark`, and guarded `Thread#interrupt`.
+   - Before Stage 3, nothing hangs waiting on an unstarted counted thread; at Stage 3, nothing
+     spin-loops on a counted `sleep`/`wait`.
 
 ### Comparison matrix
 
-| Criterion | Today (`COUNT` + `InlineExecutor`) | (a) Raw real threads | (b) Deterministic inline executors | (c) Supervised real mod threads (recommended) |
+| Criterion | Today (`COUNT` + `InlineExecutor`) | (a) Raw real threads | (b) Deterministic inline | (c) Supervised real mod threads (recommended) |
 |---|---|---|---|---|
-| Boots `distanthorizons` Mixin selection | No (epoch tainted) | Spin-loops on `Thread.sleep` | Deadlocks (`while(true)`) | **Yes** (epoch stays clean, sleeps cleanly) |
-| Clears `c2me` `Thread#start` ×3 | No (epoch tainted) | Spin-loops on `Object.wait` | Deadlocks (`while(!shutdown)`) | **Yes** (parks cleanly on Semaphore/wait) |
-| Honest `Thread` / `Executor` semantics | Partial (`InlineExecutor` fakes async) | Yes, except spin-loops & `commonPool` | No (breaks `isAlive`, `ThreadLocal`, blocking) | **Yes** (real OS threads, logical `isDaemon`) |
-| Deterministic `stageGuard` & attribution | Yes | No (off-thread refusal fails innocent mod) | Yes | **Yes** (dispatch vs off-thread attribution split) |
-| Bounded `DestroyJavaVM` (no 5 s timeout) | Yes | No (non-daemon hangs `DestroyJavaVM`) | Yes | **Yes** (forced JVM daemon → 0.30 ms teardown) |
-| Mixin / `ModClassLoader` thread safety | N/A (single thread) | Races in `MixinWeaver` & `ModClassLoader` | N/A | **Yes** (selection lock + atomic counters) |
-| Compatible with Sunrise tick loop | No | Partial | No (blocks tick thread) | **Yes** (workers run across ticks; bridge gated) |
+| Passes DH & c2me Mixin thread starts | No (epoch tainted) | Spin-loops on `sleep`/`wait` | Deadlocks (`while(true)`) | **Yes** (epoch stays clean, parks cleanly) |
+| Timing-independent verdict (fast vs slow CPU) | Yes | No | Yes | **Yes** (§4 quiescence + `outlived session` + durable ledger) |
+| Per-mod attribution (`cicada`/`prickle` stay refused) | Yes | No | Yes | **Yes** (§4.3 transitive stack + task attribution) |
+| Multi-session isolation (no Session N → N+1 bleed) | Yes | No | Yes | **Yes** (§4.2 epoch routing + refuse N+1 if prior threads live) |
+| Honest JDK 25 identity (`isDaemon`, `getName`, `commonPool` TCCL) | Partial | Partial (leaks JVM history) | No | **Yes** (§5) |
+| Bounded `DestroyJavaVM` (no 5 s timeout) | Yes | No (hangs on non-daemon) | Yes | **Yes** (forced JVM daemon + in-flight native drain) |
+| Worker class loading never panics (`InternalError`) | N/A | Panics in `Counted.total()` | N/A | **Yes** (§6) |
 
 ---
 
-## 4. File-epoch interaction
+## 4. Window-end protocol, session fencing, and mod attribution (B1, B2, B3)
 
-### Formal File-Epoch Invariant
+This section specifies the three lifecycle mechanisms that make Option (c) deterministic, leak-free,
+and honestly attributed.
 
-Recall Round 5 of the file-model rules ([`docs/hotspot/sandbox.md`](sandbox.md), "Files", and
-[`crates/horizon-native-java/src/io_epoch.rs`](../../crates/horizon-native-java/src/io_epoch.rs)):
-every counted call sets the global file epoch (`?unknown-path:/`) unless its member is on
-`file_inert_tier` and its operands are at or below that entry's `OperandTier`.
+### 4.1 Window-end protocol (B1 — timing-independent verdicts, zero lost events)
 
-Under Supervised Real Mod Threads, **when may a live background thread leave the file epoch clean?**
+Every launch owns a `SessionLedger`:
 
-> **Invariant.** The existence of one or more live supervised mod threads leaves the file epoch
-> **clean** if and only if:
->
-> 1. **Total mediation:** Every file API reachable from mod bytecode (`File`, `Files`, `Path`,
->    `FileStreams`, `JarRoots`) and every parent library family (`LibraryPolicy`) is rewritten/gated
->    identically regardless of which thread executes the class.
-> 2. **Serialized model access:** Every file-model call (`Boundary.model` for files, `Boundary.io`
->    for streams) acquires `STATE.lock()`, giving every VFS operation a total linear order.
-> 3. **Rule E1 (Zero file ops ⇒ clean):** Starting a supervised mod thread (`Thread#start`,
->    `ThreadPoolExecutor#execute`/`submit`, `ScheduledThreadPoolExecutor#schedule*`,
->    `CompletableFuture#*Async`) does **not** touch the VFS and does **not** set the file epoch.
->    Idle or pure-compute threads (`DhLogger`, `c2me` flowsched, `ArrayBackedEvent.UPGRADES`) keep
->    the epoch 100% clean.
-> 4. **Rule E2 (Read-only VFS / `JarRoots` ops from a mod thread ⇒ clean):** A read-only VFS call
->    (`io_epoch::read_only_file_member`) or a `JarRoots` zip-archive read from a mod thread mutates
->    no VFS state, so it cannot change any answer the dispatch thread observes. Serialized through
->    `STATE.lock()`, it leaves the epoch clean (unless the read itself counts at tier `Other`, e.g.,
->    a filtered `listFiles(FileFilter)` or unmodeled option, which already taints the epoch).
-> 5. **Rule E3 (Any VFS mutation from a non-dispatch thread ⇒ MUST set the file epoch):** If a
->    `ModWorker` thread performs **any** VFS-mutating operation (write, create, mkdir, delete, move,
->    copy, or opening a write stream `FileOutputStream`/`FileWriter`/`Files.newOutputStream`/
->    `newBufferedWriter`), Rust **immediately sets the file epoch** (`io_set_epoch`) under
->    `STATE.lock()`.
->    - *Why:* Even though `STATE.lock()` prevents Rust data races, whether a later dispatch-thread
->      read observes the pre-write or post-write bytes is a real scheduling race! Under Decaf's
->      honesty rule, an answer that depends on thread-scheduling luck must not be served as exact;
->      setting the epoch forces subsequent VFS calls to count cleanly rather than return a racy
->      snapshot.
->    - *Future relaxation (not needed for v1):* If a mod ever writes a config on a worker thread and
->      synchronously `join()`s / `Future.get()`s before reading it, we could track happens-before
->      edges; in v1, **no** mod in `settled-198` does this during Mixin selection, so tainting on
->      any off-thread VFS write is strictly sound and zero-complexity.
-> 6. **Rule E4 (Any non-inert counted call on a mod thread ⇒ MUST set the file epoch):** If a
->    `ModWorker` hits a counted call not on `file_inert_tier` (e.g., `prickle` calling
->    `URL#openConnection()`, `better-stats` calling `DatagramSocket`, or an unmodeled library call
->    that could touch disk), `Boundary.count` calls `note_counted_call` under `STATE.lock()` and
->    sets the file epoch immediately, exactly as on the dispatch thread.
-> 7. **Rule E5 (`files_snapshot` / `restore_files` fencing):** `loader/fabric.rs:1144-1156` runs
->    `files_snapshot` / `restore_files` in the Rust interpreter *before* the JVM starts
->    `ModClassLoader`, so no HotSpot mod thread can exist during that window. If a future round
->    ever snapshots VFS state inside the JVM, any live mod thread that performed a VFS write would
->    already have tripped Rule E3.
+```rust
+pub struct SessionLedger {
+    pub session_id: u64,
+    pub closed: bool,
+    /// Per-thread refusal windows (for Boundary.refusalCount / refusalAt).
+    pub thread_refusals: HashMap<ThreadId, Vec<String>>,
+    /// Per-thread counted-call totals (for MixinWeaver / Counted.total()).
+    pub thread_counted: HashMap<ThreadId, u64>,
+    /// Attributed off-thread refusals: (mod_id, stage, thread_name, reason, post_close).
+    pub off_thread_refusals: Vec<AttributedEvent>,
+    /// Attributed off-thread counted calls: (mod_id, key, count, post_close).
+    pub off_thread_counts: BTreeMap<(String, String), usize>,
+    /// Outside-context / off-thread-bridge refusals tagged to THIS session (replaces global OUTSIDE_CONTEXT).
+    pub off_thread_bridge_refusals: Vec<AttributedEvent>,
+    /// Post-close late events arriving after take_host().
+    pub late_events: Vec<AttributedEvent>,
+}
+```
 
-### Empirical verification of the `all-198` Mixin-selection epoch chain (Spike 2)
+A compact process-wide registry `SESSIONS: Mutex<HashMap<u64, Arc<Mutex<SessionLedger>>>>` maps
+`session_id → ledger` (retaining closed ledgers while any thread of that `session_id` is still alive,
+and handing a clone of the `Arc<Mutex<SessionLedger>>` into `FabricStart` / the CLI report handle).
 
-On `2c8a424b8`, we instrumented `io_epoch::trace_epoch` (temporary sandbox-only probe, not
-committed) to separate the pre-JVM interpreter shadow run from the JVM Mixin-selection phase
-(after `host.restore_files(files_before_plugins)`). Running `all-198`, `base192` (the 192 kept
-mods), and `base192` plus each of the 6 dropped mods individually yielded:
+**Exact end-of-window sequence (runs before `take_host`, while `LIFECYCLE == ACTIVE`):**
+
+1. **Bounded one-shot quiescence drain:**
+   - Every finite one-shot task submitted during the launch (`CompletableFuture.*Async`,
+     `ExecutorService#submit`, zero-delay `ScheduledExecutorService#schedule`, and tracked finite
+     `ThreadPoolExecutor#execute` tasks) is tracked in `ModThreads` via a task counter /
+     `CompletableFuture` set.
+   - Before closing the session, the dispatch thread waits (up to `DECAF_QUIESCE_MS`, default
+     `500 ms`, capped by remaining `START_BUDGET`) for submitted one-shot tasks to finish.
+   - *Effect:* Fast-completing one-shot tasks (`cicada`, `prickle`, `better-stats`) deterministically
+     run to their real refusal/count *before* the verdict is computed, on both fast and slow CPUs.
+2. **Deterministic classification of surviving threads & pending tasks:**
+   - After the drain, `ModThreads` snapshots every thread and supervised pool belonging to
+     `session_id`:
+     - **Case A — All supervised threads `TERMINATED` and all pool queues empty** (e.g., a mod
+       started a helper thread and `join()`ed it before returning): zero threads outlived the
+       session. If counts and refusals are zero, the launch can honestly read **`ran-clean`** on
+       both fast and slow hardware.
+     - **Case B — Any supervised thread is still `isAlive()`, OR any pool still has queued,
+       delayed, or periodic tasks** (`DhLogger`'s infinite ticker, `c2me`'s three workers, an
+       unjoined `CompletableFuture` that hit the drain bound, or any `scheduleWithFixedDelay` /
+       delayed job):
+       - Record a deterministic counted key per surviving `(origin_mod_id, role)`:
+         `hotspot: mod thread outlived session (<mod_id>: <thread_name_or_role>)`
+         (and `hotspot: pending scheduled task at session end (<mod_id>)` for non-empty delayed/periodic
+         queues).
+       - **Why this is timing-independent:** `DhLogger` (`while (true) sleep(1000)`) and `c2me`'s
+         workers (`while (!shutdown) acquireUninterruptibly()`) are **always** alive at window end,
+         whether the launch took 200 ms on a fast workstation or 5000 ms on a low-end laptop. They
+         therefore produce the **exact same non-clean (`ran-hollow`) verdict** on every machine,
+         while **never tainting the file epoch during Mixin selection** (so Kiwi still succeeds)
+         and **never being refused**!
+       - Similarly, a delayed task (`schedule(fn, 500, MILLISECONDS)`) is either executed inside the
+         window (recording its real counts) or pending at window end (recording `pending scheduled
+         task`) — in neither case can fast hardware falsely report `ran-clean` where slow hardware
+         reports `ran-hollow`.
+3. **Close + cooperative teardown + in-flight native drain:**
+   - `take_host` merges `ledger.off_thread_counts`, `ledger.off_thread_refusals`, and
+     `ledger.off_thread_bridge_refusals` into `StdHost` and `FabricStart::failures` (§4.3).
+   - `close_with_host` marks `ledger.closed = true` and flips `LIFECYCLE` to `STARTING_OR_CLOSING`.
+   - `ModThreads.teardown(session_id)` calls `shutdownNow()` on all tracked pools of `session_id`,
+     interrupts all live threads of `session_id`, waits a short cooperative grace period (e.g.,
+     50 ms) for cooperative threads to exit, and waits for `IN_FLIGHT_WORKER_NATIVES` to reach `0`
+     (§7.4, **m6**) before returning.
+4. **Durable late-event recording (nothing is ever dropped):**
+   - If any surviving thread of `session_id` wakes up *after* `close_with_host` and triggers a
+     `Refused`, a `Boundary.count`, or a `Bridge`/`Boundary` native call (`Fail::Inactive`):
+     - Rust looks up the thread's immutable `session_id` tag → appends the event to that session's
+       durable `SessionLedger.late_events` (setting `late_events_non_clean = true`)!
+     - **Never dropped**, **never routed to a process-global `OUTSIDE_CONTEXT`**, and **never
+       leaked into Session N+1**.
+     - Callers holding `FabricStart` (including Sunrise's running verdict monitor) observe
+       `ledger.late_events` and downgrade any clean status immediately.
+
+**Sunrise in-game constraint (B1 item 3):** Stage 3 **must not** activate real mod threads during
+Sunrise's in-game phase until Stage 4's persistent bridge session exists (`embed.rs:260-273`
+currently closes the bridge session immediately after entrypoints). While `embed.rs` closes after
+entrypoints, any mod thread spawned during start that wakes up during gameplay would hit
+`Fail::Inactive` and land in `late_events` (correctly refusing clean status, never silently lost).
+
+### 4.2 Session-epoch fencing & multi-session JVM poisoning (B2)
+
+Because `DhLogger.runTickerLoop()` catches `Exception` (including `InterruptedException`) and loops
+forever, and `c2me`'s `WorkerThread` / `UrgentWorkerThread` block in `Semaphore.acquireUninterruptibly()`,
+**no cooperative teardown can stop them in Java 25**. Every session that runs DH or c2me leaves
+those threads alive until the JVM process exits.
+
+Consequences if a second session (Session N+1) were allowed to open in the same JVM while Session
+N's threads remain alive:
+1. **Metaspace leak:** Each surviving thread pins its own class's loader (`FabricClassLoader` of
+   Session N) — not merely via TCCL, but via the thread object's own class (`WorkerThread`) and live
+   stack frames (`DhLogger.runTickerLoop`). On a 198-mod pack that leaks hundreds of MiB of
+   metaspace per world reload on low-end hardware.
+2. **Global-state corruption:** Live Session N threads continue executing mod code against
+   JVM-global parent libraries (Log4j, Guava, Netty statics) and Decaf Java statics
+   (`Placeholders.MARKS`, `Lambdas`, `JarRoots` during `JarRoots.reset()` at `JarRoots.java:85`).
+
+**Explicit design decision:**
+1. **Epoch-stamped routing everywhere:** `log_refusal`, `log_raised`, `count`, `model`, `io`,
+   `write_console`, and `context_refusal` all key off the calling thread's immutable `session_id`
+   tag. A stale Session N thread can **never** mutate Session N+1's `raised`, `refusals`,
+   `StdHost`, or `OUTSIDE_CONTEXT`.
+2. **Poison the JVM for further sessions if any prior mod thread survives teardown:**
+   - At `bridge::install` (and `Driver.open` / `Entrypoints.open`), Decaf checks
+     `ModThreads.survivingThreadsFromPriorSessions()`.
+   - If **any** supervised thread from an earlier session is still `isAlive()`, **`bridge::install`
+     refuses to open Session N+1** with an explicit error:
+     `"JVM poisoned by N surviving mod thread(s) from session K (<names>); start a fresh JVM process"`.
+   - If all threads from Session N exited cooperatively during teardown (e.g., unit tests with
+     interruptible workers or joined threads), Session N+1 opens cleanly in the same JVM with zero
+     cross-session bleed.
+3. **Sunrise multi-world policy (stated plainly):** Because `DhLogger` and `c2me` threads cannot be
+   stopped and pin Session N's `FabricClassLoader`, **Sunrise cannot reload worlds with un-stoppable
+   mod threads inside one long-lived JVM process**. When Sunrise switches worlds or packs after any
+   session whose mod threads survived teardown, it must spawn a fresh JVM process (or host the JVM
+   in a dedicated per-world subprocess). For single-launch CLI runs (`decaf-hotspot run`), every
+   launch already owns its own process.
+
+### 4.3 Transitive mod attribution & per-thread refusal windows (B3)
+
+**How every off-thread refusal and count is attributed to a mod:**
+
+1. **`FabricClassLoader` jar → mod-id index:** `FabricClassLoader` already receives the selected
+   jar list and mod metadata; expose a read-only `Map<URL, String> jarModIds` (code-source URL →
+   `mod_id`) plus a fast helper `String modIdOf(Class<?> cls)` reading
+   `cls.getProtectionDomain().getCodeSource().getLocation()` (O(1) hash lookup, no I/O).
+2. **Transitive origin capture:**
+   - Maintain a `ThreadLocal<Origin>` on every thread (`record Origin(long sessionId, String modId, String stage)`).
+   - During `Entrypoints.invoke` / Mixin config plugin invocation on the dispatch thread, set the
+     dispatch thread's current `Origin` to `(sessionId, declaringModId, stage)`.
+   - At `Thread.<init>` (`INIT` hook) and at every task submission (`ThreadPoolExecutor#execute`/`submit`,
+     `ScheduledThreadPoolExecutor#schedule*`, `CompletableFuture.*Async` and dependent async stages
+     `thenApplyAsync`/`thenRunAsync`/`thenAcceptAsync`/`handleAsync`/`whenCompleteAsync`):
+     - Compute submitter `Origin`: walk `StackWalker.getInstance(RETAIN_CLASS_REFERENCE)` for the
+       first frame whose defining loader is `ModClassLoader` → `modIdOf(frame)`, falling back to
+       the calling thread's current `Origin` (handling nested submissions from workers or parent
+       libraries).
+     - For `Thread.<init>`: attach this `Origin` as the new thread's default `Origin`.
+     - For executor / `CompletableFuture` submissions: wrap the `Runnable`/`Callable`/`Supplier`/
+       `Function`/`Consumer`/`BiFunction`/`BiConsumer` so the worker thread pushes the **task's**
+       `Origin` for the duration of the task and restores its previous `Origin` in `finally`.
+       (If mod B submits a task to mod A's pool or to `launchCommonPool`, the refusal attributes
+       to **mod B**, not mod A!)
+3. **Attribution at refusal/count time:**
+   - When an off-thread refusal or count occurs, walk the refusing thread's stack for the first
+     `ModClassLoader`-defined frame → `modIdOf(frame)`, falling back to the worker's current task
+     `Origin`, falling back to the worker's creation `Origin`.
+4. **Failing the attributed mod's result (preventing `cicada` / `prickle` false passes):**
+   - When `take_host` / the CLI report builds `failures` and per-mod verdicts, every
+     `AttributedEvent` in `ledger.off_thread_refusals` and `ledger.off_thread_bridge_refusals` is
+     emitted as a **stage failure for `event.mod_id`** (e.g., `main <mod_id> (off-thread <thread>): <reason>`),
+     even if `mod_id`'s `onInitialize()` had already returned on the dispatch thread before the
+     worker refused!
+   - **Result on realpack:** `cicada` (refused on `FabricLoader.getEntrypoints` off-thread) and
+     `prickle` (refused on `DetectedVersion.tryDetectVersion` off-thread) stay **refused/failed**,
+     never silently promoted from refused to passing. Likewise, a mod that calls
+     `CompletableFuture.supplyAsync(x).join()` and catches `CompletionException(Refused)` still
+     fails its own stage because the refusal was attributed to it in `SessionLedger`.
+5. **Per-thread refusal windows (all 5 sites):**
+   - `Boundary.refusalCount()` and `Boundary.refusalAt(int)` index **only `ledger.thread_refusals[current_thread]`**,
+     never a global `state.raised` vector.
+   - All 5 refusal windows (`Boundary.stageGuard`, `Entrypoints.invoke`, `Driver.fabric`,
+     `MixinWeaver.start`, `MixinWeaver.weave`) therefore observe **only refusals raised on the
+     calling thread**, eliminating cross-mod refusal bleed while `SessionLedger` guarantees zero
+     off-thread refusals are lost.
+
+---
+
+## 5. Exact JDK 25 thread identity, daemon inheritance, and `commonPool` (B4, B5, M1)
+
+All JDK 25 facts below were verified on Temurin 25.0.5+8 (Linux, non-root, under `unshare -rn`)
+with [`Jdk25ThreadProbe.java`](../../crates/decaf-hotspot/spikes/threads/Jdk25ThreadProbe.java)
+across `ActiveProcessorCount = 4, 2, 1`:
+
+```text
+priority: initial=5 min=1 max=10 iae0=true iae11=true
+ueh: newIsGroup=true afterTerm=null setDaemonAfterTermThrew=false
+daemonInheritance: childOfDaemonIsDaemon=true
+commonPool (procs=4,2,1):
+  name=ForkJoinPool.commonPool-worker-1
+  daemon=true
+  tccl=jdk.internal.loader.ClassLoaders$AppClassLoader
+  ueh=java.lang.ThreadGroup[name=InnocuousForkJoinWorkerThreadGroup,maxpri=10]
+tpeFactorySame=true
+```
+
+### 5.1 Daemon flag inheritance & `setDaemon` / `isDaemon` (B4)
+- **Bug fixed from earlier draft:** Recording `logicalDaemon` at `Thread#start()` is wrong because
+  `Thread.<init>` copies the *creating thread's JVM* daemon flag. A thread constructed on a
+  forced-daemon worker would wrongly inherit `true` even when its creator is logically non-daemon.
+- **Exact design:**
+  - Add an `INIT` hook on every `Thread.<init>(...)` constructor: immediately after construction,
+    `ModThreads.onConstruct(Thread t)` sets `LOGICAL_DAEMON.put(t, logicalDaemon(Thread.currentThread()))`,
+    inheriting from the creator's **logical** daemon flag (where the dispatch thread's logical
+    daemon flag is `false`, matching a real Java `main` / `Server thread`).
+  - `Thread#setDaemon(boolean on)` (`MODEL`): matches JDK 25's exact `isAlive()` rule — if
+    `t.isAlive()`, throw `new IllegalThreadStateException()` (matching JDK 25, where calling
+    `setDaemon` on a `TERMINATED` thread does *not* throw!); otherwise update `LOGICAL_DAEMON.put(t, on)`.
+    Never clears JVM daemonization on a thread about to start; `ModThreads.start(t)` still calls
+    `t.setDaemon(true)` on the JVM object while `t.getState() == Thread.State.NEW`.
+  - `Thread#isDaemon()` (`MODEL`): returns `LOGICAL_DAEMON.getOrDefault(t, t.isDaemon())`.
+
+### 5.2 Thread IDs and default names (B4)
+- Real HotSpot's `Thread.nextThreadID()`, `Thread-N`, `pool-N-thread-M` (`Executors.DefaultThreadFactory`'s
+  static `poolNumber`), and `ForkJoinPool.commonPool-worker-N` / `ForkJoinPool-N-worker-M` depend on
+  JVM process history (Decaf's `decaf-handle-reaper`, prior sessions, worker scheduling order).
+  Our reproducible constant-pool scan (§8.2) finds 5/198 settled mods referencing `getId`/`threadId`
+  and 16/198 referencing `getName`.
+- **Policy:**
+  - `Thread#getId()` and `Thread#threadId()`: change `PASS → COUNT` (JVM-history-dependent).
+  - `Thread#getName()`: change `PASS → MODEL`:
+    - Track explicitly named threads in `EXPLICIT_NAME` (populated by `Thread.<init>` overloads
+      taking a `String name` parameter — e.g., `DhThreadFactory`'s `"DH-Log Ticker Thread[0]"`,
+      `ArrayBackedEvent`'s `"Fabric event invoker generator"`, `PrickleMCFabric`'s
+      `"PrickleMC-Update-Checker"` — and by `Thread#setName(String)` — e.g., `c2me`'s
+      `"c2me-worker-0"`, `"c2me-urgent"`, `"c2me-sched"`).
+    - If `t` is in `EXPLICIT_NAME`, return `t.getName()` **exact** (0 counts).
+    - Otherwise (JVM-assigned `Thread-N`, `pool-N-thread-M`, `ForkJoinPool...-worker-N`, or the
+      unmodelled harness thread name), **`COUNT`** the call (never returning a JVM-history-dependent
+      or `"decaf-jvm"` name as exact!).
+
+### 5.3 `Thread#setPriority`, `getPriority`, and `DhThreadFactory` audit (M1, m2, m5)
+Complete `javap -c` inspection of `DhThreadFactory#newThread` (`DistantHorizons-3.4.0-26.3-fabric-neoforge.jar`)
+shows every `Thread` call made when `DhLogger.<clinit>` executes `TICKER_THREAD.execute(DhLogger::runTickerLoop)`:
+1. `new Thread(runnable, threadName + "[" + (threadCount++) + "]")` (explicit name `"DH-Log Ticker Thread[0]"`)
+2. `t.setPriority(this.priority)` (`priority = 5`)
+3. `t.setDaemon(this.isDaemon)` (`isDaemon = true`)
+
+On Linux non-root JDK 25, `Thread#setPriority(int)` validates `1 <= p <= 10` (throwing
+`IllegalArgumentException` outside bounds), clamps to `getThreadGroup().getMaxPriority()`, and
+stores the exact Java integer returned by `getPriority()` (`Jdk25ThreadProbe` confirmed
+`initial=5 min=1 max=10 iae0=true iae11=true`). The OS ignores nice values for non-root, so the
+Java-observable behavior is 100% deterministic and identical on Linux!
+
+- **Policy for `Thread` metadata & factory methods (M1, m2, m5):**
+  - `Thread#setPriority(int)` / `Thread#getPriority()`: **`GUARD`** — run the exact JDK method
+    when the target is `Thread.currentThread()` or a current-session `ModThreads` thread; refuse on
+    `decaf-handle-reaper` or JVM threads. (Restore dispatch thread priority to `NORM_PRIORITY` at
+    session open, **m3**.)
+  - `Thread#setUncaughtExceptionHandler` / `getUncaughtExceptionHandler`: **`MODEL`** via
+    `ModThreads` — store the mod's handler in a weak map while keeping Decaf's wrapper installed on
+    the JVM thread; `getUncaughtExceptionHandler()` returns the mod's handler if set, else
+    `t.getThreadGroup()` while `t.getState() != Thread.State.TERMINATED`, else `null` after
+    termination (matching `Jdk25ThreadProbe`: `newIsGroup=true afterTerm=null`, **m2**).
+  - `ThreadPoolExecutor#getThreadFactory()` (and `ScheduledThreadPoolExecutor#getThreadFactory()`):
+    **`MODEL`** — return the **mod's original `ThreadFactory`** (unwrapped from `ModThreads.wrapFactory`),
+    matching `Jdk25ThreadProbe`: `tpeFactorySame=true` (**m2**).
+  - `Thread#getState()`: **`PASS`** (exact `Thread.State`, same visibility class as already-passing
+    `isAlive()`).
+  - `Thread#getThreadGroup()`: stays **`COUNT`** (`ThreadGroup` itself stays `REFUSE`).
+  - `LockSupport#park*` / `unpark`: `park*` exact on mod threads (`PASS`/`GUARD` with launch-bound
+    awareness); `unpark(Thread)` `GUARD`ed to current-session mod threads or `Thread.currentThread()`
+    (never unparking `decaf-handle-reaper` or JVM threads, **m5**).
+
+### 5.4 `ForkJoinPool.commonPool()` and `wrapFactory` TCCL honesty (B5)
+- **`wrapFactory` MUST NOT override TCCL:** Real Java inherits the creating thread's TCCL inside
+  `Thread.<init>` (verified in Spike 1). `ModThreads.wrapFactory(delegate)` calls
+  `delegate.newThread(r)` and leaves whatever TCCL `Thread.<init>` inherited or `delegate` set
+  completely untouched.
+- **Per-launch `commonPool` substitute for `CompletableFuture.*Async(fn)` (no-executor overloads):**
+  - On JDK 25 (verified across 4, 2, and 1 CPUs), `CompletableFuture.runAsync(r)` / `supplyAsync(s)`
+    runs on `ForkJoinPool.commonPool-worker-N`, `isDaemon() == true`, **`TCCL == AppClassLoader`**,
+    `UEH == InnocuousForkJoinWorkerThreadGroup`.
+  - Exposing the real `AppClassLoader` would leak Decaf's parent classpath/shims (`getSystemClassLoader`
+    is `REFUSE` at `Policy.java:280`), while substituting `FabricClassLoader` as TCCL gives a **wrong
+    exact answer** where real Java gives `AppClassLoader`!
+  - **Honest rule:** Per-launch `ModThreads.launchCommonPool()` creates daemon workers named
+    `ForkJoinPool.commonPool-worker-N` (whose `getName()` counts per §5.2 because it is not a
+    mod-set explicit name) and marks them with `COMMON_POOL_WORKER = true`. When a mod calls
+    `Thread#getContextClassLoader()` on a `COMMON_POOL_WORKER` thread, `Boundary` **`COUNT`s** it
+    (never falsely returning `FabricClassLoader`, and never exposing Decaf's `AppClassLoader`).
+- **`java.base` paths that still reach the REAL `ForkJoinPool.commonPool()` (explicitly enumerated):**
+
+| `java.base` API reaching real `commonPool()` | Stage 3 policy | Reason |
+|---|---|---|
+| `CompletableFuture#runAsync(Runnable)`, `supplyAsync(Supplier)`, `*Async` without `Executor` | `MODEL` → `ModThreads.launchCommonPool()` | Intercepted at mod call site; never touches real `commonPool()`. |
+| `CompletableFuture#orTimeout`, `completeOnTimeout`, `delayedExecutor` | **Stays `COUNT`** | JDK 25's `CompletableFuture.Delayer` uses a JVM-global `ScheduledThreadPoolExecutor` + `ForkJoinPool.commonPool()`; call-site redirect cannot stop internal scheduling. |
+| `ForkJoinTask#fork`, `invoke`, `invokeAll` (from non-FJ thread) | **Stays `COUNT`** | Calls `ForkJoinPool.commonPool()` internally inside `java.base`. |
+| `Executors#newWorkStealingPool` | `MODEL` → supervised per-launch `ForkJoinPool` | Constructed with `ModThreads.wrapForkJoinFactory(...)`; never touches `commonPool()`. |
+| `Executors#newVirtualThreadPerTaskExecutor` | **Stays `COUNT`** (deferred to Stage 4) | Runs on JVM-global `ForkJoinPool` virtual-thread carrier pool. |
+| Non-async `CompletableFuture` dependents (`thenApply`, `thenRun`) | Safe once no mod task enters real `commonPool()` | Only run on whichever thread completes the stage (dispatch or supervised worker). |
+
+---
+
+## 6. Per-thread `MixinWeaver` counters & worker class-loading natives (B6, B7, M3)
+
+### 6.1 Preserving the per-thread `MixinWeaver` counter invariant (B6)
+`MixinWeaver.java:435-440` explicitly states:
+
+> *"Each is per thread, so another thread's counts do not mark this thread's selection or weave."*
+
+- **`FabricClassLoader.COUNTED_LOADS` (`FabricClassLoader.java:140`) and `MixinWeaver.OWN_COUNTS`
+  (`MixinWeaver.java:433`) MUST remain `ThreadLocal<long[]>`!** Replacing `COUNTED_LOADS` with a
+  shared `AtomicLong` would cause `selectionCounted` (`MixinWeaver.java:256`) and `uncertain`
+  (`MixinWeaver.java:494`) to vary non-deterministically depending on when a background worker loads
+  a class.
+- **Fixing the hidden global bug in `Counted.total()` (`crates/decaf-hotspot/src/mixin/mod.rs:50-53`):**
+  - Today, `Counted.total()` calls `bridge::with(|s| s.unknown_count() as i64)`. That has **two**
+    bugs once workers exist:
+    1. It reads the **global** `unknown_count()`, violating `MixinWeaver.java:438`'s per-thread
+       invariant!
+    2. It calls `bridge::with(...)`, which **panics** on `Err(WrongThread)` — and
+       `native::boundary` (`src/native.rs:27-46`) turns that panic into an **uncounted
+       `InternalError("panic in Decaf JNI native")`**, which a mod `catch (Throwable)` swallows!
+  - **Fix (Stage 0):**
+    1. Track a per-thread counted-call total (`THREAD_COUNTED_CALLS: Cell<u64>` in Rust, mirrored
+       into `SessionLedger.thread_counted`), incremented whenever that thread counts a call.
+    2. Change `counted_total` to use non-panicking `bridge::try_with_thread_counted` (admitting both
+       `Dispatch` and `ModWorker(session_id)`, returning that thread's own count, and rejecting any
+       stale/outside thread with a **counted refusal**, never an `InternalError` panic!).
+    3. **Happens-before propagation:** If a worker executes a counted call and the dispatch thread
+       later synchronizes on that worker via `Thread#join()` or `Future#get()` (or receives a
+       counted placeholder, which already refuses on use), propagate `worker.counted_calls` into the
+       joining thread's `THREAD_COUNTED_CALLS` at the `join`/`get` boundary so plugin decisions that
+       actually depend on joined worker results still mark `selectionCounted` deterministically.
+
+### 6.2 Every JNI native reachable from class definition, weaving, and linking on a worker (B7)
+
+Pure mod code still triggers class loading, Mixin weaving, and `invokedynamic` call-site linking on
+worker threads. Every native reachable on that path has an explicit decision:
+
+| Native | Reachable from worker via | Current behavior on worker | Designed behavior (`ModWorker(session_id)`) |
+|---|---|---|---|
+| `Counted#total()` (`src/mixin/mod.rs:50`) | `MixinWeaver.weave` (`:472`) | **BUG:** `bridge::with` panics → uncounted `InternalError` | **Admit `ModWorker`** (returns calling thread's per-thread count; stale/outside → counted refusal, never panic). |
+| `Boundary#refusalCount()` / `refusalAt(I)` (`src/sandbox.rs:218-232`) | `MixinWeaver.weave` (`:471, 477`) | `WrongThread` refusal (every woven class load fails!) | **Admit `ModWorker`** using **per-thread** refusal window in `SessionLedger.thread_refusals`. |
+| `Boundary#logRefusal` / `logRaised` (`src/sandbox.rs:176-190`) | `new Refused(...)` anywhere | Appends to global `state.raised` / `refusals` (or drops if closed) | **Admit `ModWorker`**, routing by thread's `session_id` into `SessionLedger` (per-thread window + attributed off-thread refusal list + durable late-event record). |
+| `Boundary#jdkDataClasses`, `lineSourceClasses`, `optionAllowed` (`src/sandbox.rs:108-174`) | `Boundary.operandTier` / `optionsAllowed` | Pure static Rust tables (thread-free) | **Already safe (`PASS` on all threads).** |
+| `Bridge#isShim`, `Carriers` natives (`ACTIVE_FACTS`) | `ModClassLoader` rewriting & `ShimFields` | Protected by `ACTIVE_FACTS` `Mutex` (thread-free) | **Already safe (`PASS` on all threads).** |
+| `Boundary#model` (files), `io`, `count`, `writeConsole` (`src/sandbox.rs:247-600`) | Rewritten JDK file / counted / console sites | `WrongThread` refusal | **Admit `ModWorker`**, serialized on `STATE.lock()`, following §7 file-epoch rules and `SessionLedger` attribution. |
+| `Bridge#linkVirtual`, `declaredRoute`, `alias` (`SymbolicCall.java:105-107, 332`, `Bridge.java:35`) | Linking an `invokedynamic` or shim call site on a worker | `WrongThread` refusal | **Remains `Dispatch`-only (`Fail::OffThreadBridge`)** — refuses cleanly at link time, attributed to worker's `(session_id, mod_id)` in `SessionLedger`, never panicking into `InternalError`. |
+| `Bridge#call`, `invoke0..3`, `object0..3`, `getStatic`, `getField`, `bindHandle`, `bindReceiver` | Calling any game/loader shim from a worker | `WrongThread` refusal | **Remains `Dispatch`-only (`Fail::OffThreadBridge`)** — gated *before* touching `Bridge.LOOKUP` or `Bridge.IDS`/`OBJECTS`/`FREE`. |
+
+### 6.3 Mixin thread safety — no extra weaver lock (M3)
+In the pinned `sponge-mixin-0.17.5+mixin.0.8.7`, `MixinTransformer.{transformClass, couldTransformClass, generateClass}`
+and `MixinProcessor.applyMixins` are already `synchronized`, and `MixinWeaver` already synchronizes
+its own counters (`MixinWeaver.java:279, 407, 427, 480, 488, 499, 535, 631`).
+
+Adding a broad `ReentrantLock` around `MixinWeaver.start()` would hold a lock across arbitrary
+plugin code (`DhLogger.<clinit>`), creating a **class-init-lock ↔ weaver-lock deadlock** that real
+Fabric does not have. We therefore **do NOT add a weaver lock**. Instead, Stage 0 publishes the
+plain fields read by `weave()` with `volatile` (`failure`, `started`, `selectionCounted` are
+already `volatile` at `MixinWeaver.java:73, 79, 84`; make `selectedRead` `volatile` as well, and
+ensure `candidates` / `configs.keptBy` reads in `reselect()` stay inside `synchronized (this)`).
+
+---
+
+## 7. File-epoch interaction, honesty vs. determinism, and `STATE` lock order (M4, m6)
+
+### 7.1 Separating honesty from determinism (M4)
+Two distinct properties govern cross-thread file-model operations:
+
+- **Honesty:** Every answer served by the VFS model must be **a legal JDK 25 execution outcome**.
+  Because every `Boundary.model` (file) and `Boundary.io` call serializes on `STATE.lock()`, the
+  VFS has a single total linear order; any read or write served in that order is a legal real-Java
+  interleaving (and `sandbox.md` rule 4 already counts any call on a path held open by a stream).
+- **Determinism:** Even when an answer is legal for *one* interleaving, an unsynchronized write on
+  one thread racing a read on another can return different legal answers across machines or runs.
+
+### 7.2 Formal File-Epoch Rules (E1–E5)
+
+| Rule | Operation | File-epoch effect | Justification (Honesty vs Determinism) |
+|---|---|---|---|
+| **E1** | Starting a supervised thread (`Thread#start`, `ThreadPoolExecutor#execute`/`submit`, `CompletableFuture#*Async`) with zero file ops | **Clean** | *Honesty & Determinism:* no VFS state touched (`DhLogger`, `c2me`, `ArrayBackedEvent` leave epoch clean). |
+| **E2** | `ModWorker` performs a read-only VFS call (`io_epoch::read_only_file_member`) or `JarRoots` zip read | **Clean** (records `worker_read_paths` if VFS) | *Honesty:* linearizable under `STATE.lock()`. *Determinism:* read-only against immutable/previously written state; if the **dispatch thread** subsequently writes a path in `worker_read_paths` without a join edge, set the epoch symmetrically so dispatch-write vs worker-read races are handled identically to E3! |
+| **E3** | `ModWorker` performs **any VFS mutation** (write, create, mkdir, delete, move, copy, or write-open) | **Sets epoch** (`io_set_epoch`) under `STATE.lock()` | *Determinism choice (not an honesty violation):* linearizable under `STATE.lock()` would still be a legal JDK outcome, but without happens-before tracking between the worker and dispatch thread, later dispatch reads would depend on OS scheduling. Setting the epoch forces subsequent VFS calls to count cleanly rather than vary across runs. |
+| **E4** | `ModWorker` hits any counted call not on `io_epoch::file_inert_tier` at its `OperandTier` | **Sets epoch** (`io_set_epoch`) under `STATE.lock()` | *Honesty:* identical to Round 5 on the dispatch thread (`prickle`'s `URL#openConnection`, `better-stats`'s `DatagramSocket`). |
+| **E5** | `files_snapshot` / `restore_files` (`loader/fabric.rs:1144-1156`) | **Clean (pre-JVM)** | Runs in the Rust interpreter before HotSpot starts `ModClassLoader`; no HotSpot mod threads can exist yet. |
+
+### 7.3 `STATE` lock-order invariant (M4)
+`STATE` (`Locked<State>` in `bridge/mod.rs:269-310`) is a non-reentrant spin-then-park mutex. If a
+worker thread acquired `STATE` and then made a JNI upcall that blocked on a JVM monitor or class
+initialization lock held by the dispatch thread (which in turn waited on `STATE`), the JVM would
+deadlock.
+
+**Lock-order invariant (enforced in Stage 2):**
+> **No native holding `STATE` may invoke any JNI method that can run Java code, trigger class
+> loading/initialization, or acquire a JVM monitor.**
+> Every `sandbox.rs` native admitted for `ModWorker` (`model`, `io`, `count`, `write_console`) must
+> extract all JNI strings/arrays *before* locking `STATE`, execute pure Rust logic while holding
+> `STATE`, and allocate/populate Java return objects *after* dropping the `STATE` guard.
+> (Verified in current `sandbox.rs:258-600`: `count`, `model`, `io`, and `write_console` already
+> follow this extract → lock → release → marshal pattern.)
+
+### 7.4 In-flight worker native drain before `Vm::destroy_bounded` (m6)
+Spike 1 proved `DestroyJavaVM()` does not wait for parked daemon threads. However, if a daemon
+worker thread is **currently inside a Rust JNI native holding `STATE`** when `DestroyJavaVM()`
+runs, HotSpot blocks the thread on return to Java and `STATE` remains locked for the rest of the
+process.
+
+**Mitigation:** Maintain an atomic counter `IN_FLIGHT_WORKER_NATIVES: AtomicUsize` incremented on
+entry to every `ModWorker`-admitted native (with an RAII drop guard) *after* checking
+`LIFECYCLE == ACTIVE`. After `close_with_host` flips `LIFECYCLE` to `STARTING_OR_CLOSING`,
+`ModThreads.teardown` spins/waits (bounded, e.g., 250 ms) until `IN_FLIGHT_WORKER_NATIVES == 0`
+before `Vm::destroy_bounded` can run.
+
+### 7.5 Empirical `all-198` Mixin-selection epoch chain (Spike 2, `2c8a424b8`)
+
+Instrumenting `io_epoch::trace_epoch` after `host.restore_files(files_before_plugins)` on
+`2c8a424b8` yielded the exact first JVM-phase epoch tainter for `base192` and each of the 6 dropped
+mods:
 
 | Launch | Booted? | First JVM-phase epoch tainter (after `restore_files`) | Failure during Mixin selection |
 |---|---|---|---|
 | `base192` (192 kept mods) | **Yes** | `java/util/Properties#store(OutputStream, String)` (post-Mixin, during entrypoints) | None — Mixin selection completes with clean epoch |
-| `base192 + distanthorizons` | No | **`java/util/concurrent/ThreadPoolExecutor#execute(Runnable)`** (`DhLogger.<clinit>`) | Kiwi `File#listFiles(FileFilter)` refused |
-| `base192 + c2me-fabric` | No | **`io/netty/util/internal/PlatformDependent#isWindows()Z`** (precedes `Thread#start()` ×3!) | Kiwi `File#listFiles(FileFilter)` refused |
+| `base192 + distanthorizons` | No | **`java/util/concurrent/ThreadPoolExecutor#execute(Runnable)`** (`DhLogger.<clinit>`, followed by `DhThreadFactory` calling `Thread#setPriority(int)` once `execute` runs!) | Kiwi `File#listFiles(FileFilter)` refused |
+| `base192 + c2me-fabric` | No | **`io/netty/util/internal/PlatformDependent#isWindows()Z`** (precedes `Thread#start()` ×3) | Kiwi `File#listFiles(FileFilter)` refused |
 | `base192 + vmp-fabric` | No | `java/util/Properties#store(OutputStream, String)` | `Files#newOutputStream` refused (and `LogManager#getContext(false)`) |
-| `base192 + servercore` | No | (no prior taint needed; direct refusal) | `FileChannel#open` refused |
+| `base192 + servercore` | No | (direct refusal) | `FileChannel#open` refused |
 | `base192 + do-a-barrel-roll` | No | `org/spongepowered/asm/service/IMixinService#getLogger(String)` | `Files#newInputStream` → `InputStream#read([B)I` refused |
 | `base192 + zfastnoise` | No | `java/util/Properties#store(OutputStream, String)` | `Files#newInputStream` → `InputStream#read([BII)I` refused |
 | `all-198` | No | `io/netty/util/internal/PlatformDependent#isWindows()Z` (from `c2me-fabric`, before `distanthorizons`) | Kiwi `File#listFiles(FileFilter)` refused |
 
-**Honest takeaway from Spike 2:**
-- Fixing threads **immediately unblocks `base192 + distanthorizons` through Mixin selection**
-  (192 → 193 booted mods), because `ThreadPoolExecutor#execute` is the *only* pre-Kiwi epoch
-  tainter `distanthorizons` introduces! (DH's `server` entrypoint then runs until it hits
-  `dhcomgithubluben/zstd/Zstd#native member`, which is an entrypoint failure, not a Mixin boot
-  refusal.)
-- Fixing threads is **necessary but not sufficient alone** for `c2me-fabric`: `c2me-fabric`'s Mixin
-  plugins also call `io/netty/util/internal/PlatformDependent#{isWindows, isJ9Jvm, newMpscQueue}`,
-  `Runtime#maxMemory` (addressed on the separate `calls-r3` branch `f79b38757`, not yet merged into
-  `2c8a424b8`), and `System#setProperty` (in `c2me-fabric-opts-natives-math`, which refuses on use).
-  Once the calls lane clears those, `Thread#start()` ×3 would immediately be the next epoch tainter
-  unless thread execution is in place.
+**Honest DH & c2me expectations (M1, m4):**
+- With both `ThreadPoolExecutor#execute` AND `Thread#setPriority` exact (Stage 3),
+  `base192 + distanthorizons` **passes Mixin selection** (clearing Kiwi's refusal and allowing the
+  193-mod pack's entrypoints to run — moving `greedy-198`'s booted set from 192 → 193, where DH's
+  `server` entrypoint still fails later on the unrelated `dhcomgithubluben/zstd/Zstd#native member`
+  JNI refusal).
+- For `base192 + c2me-fabric`, clearing `Thread#start()` ×3 is necessary but not sufficient alone:
+  `PlatformDependent#{isWindows, isJ9Jvm, newMpscQueue}`, `Runtime#maxMemory` (`calls-r3`), and
+  `System#setProperty` (`c2me-fabric-opts-natives-math`) also taint or refuse during Mixin selection.
 
 ---
 
-## 5. Measured counts in `settled-198` and `realpack-200`
+## 8. Measured counts in `settled-198` and `realpack-200` (M5)
 
-All measurements below were run fresh on `origin/hotspot` (`2c8a424b8`) in an agentbox `standard-4`
-sandbox under `unshare -rn`, `DECAF_JVM_PROFILE=lowmem`, pinned shims `70d9b323f`, and the 200
-Modrinth Fabric 26.3 jars (`realpack.manifest.json`, of which 198 are in `settle.json`).
+All measurements below were run on `origin/hotspot` (`2c8a424b8`) in an agentbox `standard-4`
+sandbox (`--snapshot decaf-dev`) under `unshare -rn`, `DECAF_JVM_PROFILE=lowmem`, pinned shims
+`70d9b323f`, and the 200 Modrinth Fabric 26.3 jars (`realpack.manifest.json`, of which 198 are in
+`settle.json`, excluding `krypton` and `justenoughbreeding`).
 
-### 5.1 Dynamic runtime thread/concurrency counts (213 per-mod delta launches + pack launches)
+### 8.1 Dynamic runtime thread/concurrency counts (213 per-mod delta launches + pack launches)
 
-Every unique `(mod + dependency closure)` and `(closure alone)` across all 200 realpack mods was
-launched (213 launches total) and diffed against its closure, alongside single launches of `all-198`
-and `base192`:
-
-| Counted member | `realpack-200` per-mod delta | `settled-198` per-mod delta | `all-198` (up to refusal) | `base192` (booted) | Triggering mod(s) & phase | Cleared by this design? |
+| Counted member | `realpack-200` per-mod delta | `settled-198` per-mod delta | `all-198` (up to refusal) | `base192` (booted) | Triggering mod(s) & phase | Effect after Stage 3 |
 |---|---:|---:|---:|---:|---|---|
-| `java/lang/Thread#start()V` | 3 | 3 | 3 | 0 | `c2me-fabric` (Mixin selection) | **Yes** (Stage 3) |
-| `java/util/concurrent/ThreadPoolExecutor#execute(Ljava/lang/Runnable;)V` | 2 | 2 | 2 | 0 | `distanthorizons` (Mixin selection) | **Yes** (Stage 3) |
-| `java/util/concurrent/CompletableFuture#runAsync(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;` | 2 | 2 | 0 | 2 | `cicada` (1), `prickle` (1) (entrypoints; **both currently refuse on placeholder**) | **Yes** (Stage 3) — see downstream note below |
-| `java/util/concurrent/CompletableFuture#supplyAsync(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;` | 1 | 1 | 0 | 1 | `better-stats` (1) (entrypoint; **currently refuses on placeholder**) | **Yes** (Stage 3 via per-launch default async pool) — see downstream note below |
-| *(Related game-model key, not JDK threads)* `net/minecraft/util/Util#backgroundExecutor()Lnet/minecraft/TracingExecutor;` | 1 | 1 | 0 | 1 | `base192` entrypoint | Owned by game-models lane (can back onto supervised pool once modelled) |
+| `java/lang/Thread#start()V` | 3 | 3 | 3 | 0 | `c2me-fabric` (Mixin selection) | Cleared (0 counts; `outlived session` at window end) |
+| `java/util/concurrent/ThreadPoolExecutor#execute(Ljava/lang/Runnable;)V` | 2 | 2 | 2 | 0 | `distanthorizons` (Mixin selection) | Cleared (0 counts alongside `setPriority`; `outlived session` at window end) |
+| `java/util/concurrent/CompletableFuture#runAsync(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;` | 2 | 2 | 0 | 2 | `cicada` (1), `prickle` (1) (entrypoints; both refuse on placeholder today) | `CompletableFuture` count cleared; **both mods remain failed** via §4.3 off-thread attribution (`cicada` → `FabricLoader.getEntrypoints`; `prickle` → `DetectedVersion` + `URL#openConnection`) |
+| `java/util/concurrent/CompletableFuture#supplyAsync(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;` | 1 | 1 | 0 | 1 | `better-stats` (1) (entrypoint; refuses on placeholder today) | `CompletableFuture` count cleared via `launchCommonPool()`; worker hits `DatagramSocket` / `NetworkInterface` counts attributed to `better-stats` |
+| *(Game-model key, not JDK threads)* `net/minecraft/util/Util#backgroundExecutor()Lnet/minecraft/TracingExecutor;` | 1 | 1 | 0 | 1 | `base192` entrypoint | Owned by game-models lane |
 
-**Total dynamic JDK thread/async counts today:** **8 calls across 4 members in 5 mods** (all 5 are
-in `settled-198`; the 2 non-settled mods `krypton` and `justenoughbreeding` add 0 thread counts),
-plus **3 bridge refusals** (`cicada`, `prickle`, `better-stats`) caused by `CompletableFuture`
-having no concrete placeholder.
+**Total dynamic JDK thread/async counts on `2c8a424b8`:** **8 calls across 4 members in 5 settled
+mods**, plus **3 bridge refusals** (`cicada`, `prickle`, `better-stats`).
 
-**Honest downstream disclosure for the 3 entrypoint mods:** Clearing `CompletableFuture#*Async`
-removes the `CompletableFuture` count and placeholder refusal, which lets the submitted lambdas
-actually run on supervised worker threads — where they immediately expose their *real* work:
-- `cicada`: calls `FabricLoader.getEntrypoints("cicada", ...)` from the worker thread → hits the
-  off-thread `Bridge` gate (refused on the worker thread, not falsely failing another mod's
-  `stageGuard`).
-- `prickle`: calls `DetectedVersion.tryDetectVersion()` (off-thread `Bridge` refusal) and
-  `URL#openConnection()` (counted network call, caught by `PrickleMCFabric#checkForUpdates`'s
-  `catch (Exception)`).
-- `better-stats`: calls `DatagramSocket#<init>` / `InetAddress.getByName("1.1.1.1")` /
-  `NetworkInterface.getHardwareAddress()` (counted network/hardware calls; `NIC_MAC_HASH` /
-  `MACHINE_GUID_HASH` complete exceptionally or with counted placeholders).
+### 8.2 Reproducible static bytecode constant-pool surface (M5)
 
-### 5.2 Latent static thread/concurrency surface across `realpack-200` and `settled-198`
+Generated directly by [`crates/decaf-hotspot/spikes/threads/scan_realpack_threads.py`](../../crates/decaf-hotspot/spikes/threads/scan_realpack_threads.py)
+parsing binary JVM constant pools (`CONSTANT_Methodref`, `CONSTANT_InterfaceMethodref`,
+`CONSTANT_Class`, plus intra-jar `Thread`-subclass resolution) across all 200 jars and their nested
+`META-INF/jars/*.jar` archives. Each cell is the number of **distinct mods** (out of 200 realpack /
+198 settled) referencing that symbol:
 
-The dynamic numbers above look small only because (a) 123 of 222 entrypoints in `base192` still
-stop early on game-model/codec counts before reaching later init code, (b) `Executors.new*` is
-currently hidden behind `InlineExecutor`, and (c) no in-game ticks have run yet. A static bytecode
-scan across all 200 jars (including nested `META-INF/jars/*.jar`) shows the full latent surface
-that will execute as Sunrise boots and ticks the pack:
-
-| JDK concurrency symbol referenced in bytecode | `realpack-200` mods | `settled-198` mods |
+| Constant-pool reference (`Methodref` / `InterfaceMethodref` / `Class`) | `realpack-200` mods | `settled-198` mods |
 |---|---:|---:|
-| `java/lang/Thread#start` | 64 / 200 | 64 / 198 |
-| `java/lang/ThreadLocal` | 61 / 200 | 61 / 198 |
-| `java/util/concurrent/CompletableFuture#*Async` | 58 / 200 | 58 / 198 |
-| `java/lang/Thread#interrupt` | 43 / 200 | 43 / 198 |
-| `java/lang/Thread#join` | 39 / 200 | 39 / 198 |
-| `java/util/concurrent/Executors` | 39 / 200 | 39 / 198 |
-| `java/lang/Thread#sleep` | 33 / 200 | 33 / 198 |
-| `java/util/concurrent/ThreadPoolExecutor` | 14 / 200 | 14 / 198 |
-| `java/lang/Thread#setContextClassLoader` | 10 / 200 | 10 / 198 |
-| `java/util/concurrent/ForkJoinPool` | 9 / 200 | 9 / 198 |
-| `java/lang/Thread#setUncaughtExceptionHandler` | 7 / 200 | 7 / 198 |
-| `java/util/concurrent/ScheduledThreadPoolExecutor` | 7 / 200 | 7 / 198 |
-| `java/lang/Runtime#addShutdownHook` | 6 / 200 | 5 / 198 |
-| `java/util/Timer` | 5 / 200 | 5 / 198 |
-| `java/lang/ref/Cleaner` | 4 / 200 | 4 / 198 |
-| `java/lang/InheritableThreadLocal` | 1 / 200 | 1 / 198 |
+| `java/lang/Thread#start` (exact owner) | 40 / 200 | 40 / 198 |
+| `java/lang/Thread#start` (+ `Thread` subclasses) | 43 / 200 | 43 / 198 |
+| `java/lang/Thread#sleep` | 32 / 200 | 32 / 198 |
+| `java/lang/Thread#join` | 11 / 200 | 11 / 198 |
+| `java/lang/Thread#interrupt` (exact) | 34 / 200 | 34 / 198 |
+| `java/lang/Thread#interrupt` (+ `interrupted`/`isInterrupted`) | 39 / 200 | 39 / 198 |
+| `java/lang/Thread#getName` | 16 / 200 | 16 / 198 |
+| `java/lang/Thread#getId` / `threadId` | 5 / 200 | 5 / 198 |
+| `java/lang/Thread#setPriority` / `getPriority` | 13 / 200 | 13 / 198 |
+| `java/lang/Thread#getState` | 2 / 200 | 2 / 198 |
+| `java/lang/Thread#setContextClassLoader` | 8 / 200 | 8 / 198 |
+| `java/lang/Thread#setUncaughtExceptionHandler` | 4 / 200 | 4 / 198 |
 | `java/lang/Thread#setDefaultUncaughtExceptionHandler` | 1 / 200 | 1 / 198 |
+| `java/lang/ThreadLocal` (`CONSTANT_Class`) | 61 / 200 | 61 / 198 |
+| `java/lang/InheritableThreadLocal` (`CONSTANT_Class`) | 1 / 200 | 1 / 198 |
+| `java/util/concurrent/CompletableFuture#*Async` | 55 / 200 | 55 / 198 |
+| `java/util/concurrent/Executors` (`CONSTANT_Class`) | 39 / 200 | 39 / 198 |
+| `java/util/concurrent/ThreadPoolExecutor` (`CONSTANT_Class`) | 14 / 200 | 14 / 198 |
+| `java/util/concurrent/ScheduledThreadPoolExecutor` (`CONSTANT_Class`) | 7 / 200 | 7 / 198 |
+| `java/util/concurrent/ForkJoinPool` (`CONSTANT_Class`) | 9 / 200 | 9 / 198 |
+| `java/util/concurrent/locks/LockSupport` (`CONSTANT_Class`) | 13 / 200 | 13 / 198 |
+| `java/lang/Runtime#addShutdownHook` | 6 / 200 | 5 / 198 |
+| `java/util/Timer` (`CONSTANT_Class`) | 5 / 200 | 5 / 198 |
+| `java/lang/ref/Cleaner` (`CONSTANT_Class`) | 4 / 200 | 4 / 198 |
 
 ---
 
-## 6. Risks and mitigations
+## 9. Complete concurrency & risk inventory (M6, m1–m7)
 
-### 6.1 Races in the file model
-- **Risk:** Concurrent `Boundary.model` / `Boundary.io` calls from a `ModWorker` and the `Dispatch`
-  thread could corrupt `StdHost` or `HostSession` tables, or produce schedule-dependent file answers.
-  Separately, `Models.SYSTEM` (`WeakHashMap`), `FileStreams.COLLECTED` (`ReferenceQueue`), and
-  `JarRoots` zip file systems can be reached concurrently.
-- **Mitigation:**
-  - All `Boundary.model` and `Boundary.io` natives already serialize on `STATE.lock()` (`Locked<State>`
-    in `bridge/mod.rs`); admitting `ModWorker` to `sandbox.rs`'s file natives (not `Bridge` shims)
-    keeps `StdHost` and `HostSession` strictly single-writer in Rust.
-  - Rule E3 (§4) sets the file epoch immediately on any VFS write/create/delete/move/write-open from
-    a `ModWorker`, eliminating schedule-dependent exact answers.
-  - Audit `Models.SYSTEM` (already `synchronized (SYSTEM)` + `synchronized (system)`), `FileStreams`
-    (`LIVE` is `ConcurrentHashMap.newKeySet()`, `COLLECTED.poll()` is thread-safe, `io` holds
-    `STATE.lock()`), and `JarRoots` (confirm `ZipFileSystem` read calls are thread-safe — JDK's
-    `ZipFileSystem` synchronizes channel reads internally, and `JarRoots.reset()` runs only between
-    launches after worker teardown).
+### 9.1 Full shared-state, `ThreadLocal`, and refusal-window audit (M6)
 
-### 6.2 Listeners and game hooks called from mod threads
-- **Risk:** A mod background thread may invoke a Fabric event invoker, call a Minecraft shim method
-  (`MinecraftServer`, `ServerLevel`, `Registry`, `FabricLoader`), or fire a listener that re-enters
-  `Bridge`. Even in real Minecraft, calling world/registry mutators off the server thread is a race,
-  and in Decaf `HostSession`, `Bridge.handles`, and Sunrise's Rust world state are strictly pinned
-  to the dispatch thread.
-- **Mitigation:**
-  - `Bridge` natives (`call`, `invoke0..3`, `object0..3`, `getStatic`, `getField`, `linkHandle`,
-    `linkReceiver`, `alias`, `declaredRoute`) continue to require `ThreadContext::Dispatch` and
-    refuse `ModWorker` calls with `Fail::OffThreadBridge`.
-  - Crucially, `Fail::OffThreadBridge` records into `State::off_thread_refusals` (tagged with
-    worker thread name and spawning phase), **not** into `State::raised` for the dispatch thread's
-    `stageGuard`, so an off-thread refusal never falsely fails an unrelated entrypoint running on
-    the dispatch thread while still guaranteeing the launch verdict cannot be `ran-clean`.
-  - For Sunrise's future in-game tick loop: the standard Minecraft pattern (`server.execute(Runnable)`
-    / `BlockableEventLoop#execute`) can later be modelled as a lock-free MPSC queue drained on the
-    dispatch thread at the start of each tick — keeping all game-state mutation single-threaded
-    just as vanilla Minecraft does.
-
-### 6.3 `Thread#interrupt`, `join`, `sleep`, and `Object#wait`/`notify`
-- **Risk A (Spin-loop CPU burn):** As `DhLogger.runTickerLoop()` (`Thread.sleep(1000L)`) and
-  `c2me`'s `SingleThreadExecutor` (`sync.wait()`) prove, keeping `sleep`/`wait` counted while
-  allowing `Thread#start` turns parked workers into tight 100%-CPU loops spamming `Boundary.count`.
-  - *Mitigation:* Make `Thread#sleep`, `Thread#onSpinWait`, `Thread#yield`, `Object#wait`/`notify`/
-    `notifyAll`, `TimeUnit#sleep`/`timedWait`/`timedJoin`, and `CountDownLatch#await` exact in the
-    same stage as (or before) `Thread#start`.
-- **Risk B (`Thread#interrupt` escape):** An unguarded `Thread#interrupt()` lets a mod interrupt
-  Decaf's `decaf-handle-reaper` thread (see `Bridge.java:358`) or JVM/dispatch threads.
-  - *Mitigation:* `GUARD` `Thread#interrupt()`: allow only when the target is `Thread.currentThread()`
-    or a thread registered in `ModThreads` for the current launch epoch; refuse otherwise.
-- **Risk C (`Thread#join` deadlock):** If the dispatch thread calls `worker.join()` while `worker`
-  is deadlocked waiting on the dispatch thread (e.g., `<clinit>` lock cycle) or never exits, the
-  launch hangs until `START_BUDGET` expires.
-  - *Mitigation:* Real Java deadlocks identically in `<clinit>` cycles; `START_BUDGET` (in
-    `engine_hotspot.rs`) and harness timeouts remain the outer safety net. If `worker` dies from
-    an off-thread `Refused`, `join()` unblocks immediately because the worker thread terminates.
-- **Risk D (`Semaphore.acquireUninterruptibly`):** Spike 1 proved `interrupt()` does **not** wake
-  `c2me`'s `WorkerThread` or `UrgentWorkerThread`.
-  - *Mitigation:* Never rely on `interrupt()` alone for VM shutdown; force JVM daemonization before
-    `start()` (next subsection).
-
-### 6.4 Daemon versus non-daemon at shutdown (and multi-session JVMs)
-- **Risk A (`DestroyJavaVM` hang):** Spike 1 (`destroy_vm_spike.c`) proved that a single live
-  non-daemon thread parked in `Semaphore.acquireUninterruptibly()` causes `DestroyJavaVM()` to hang
-  past its deadline, whereas daemonizing it lets `DestroyJavaVM()` complete in **0.30 ms**.
-  - *Mitigation:* Force `t.setDaemon(true)` inside `ModThreads.start(t)` (and inside
-    `ModThreads.wrapFactory`) while `t.getState() == Thread.State.NEW`. Preserve honest
-    `Thread#isDaemon()` by recording the mod's logical daemon value in a synchronized
-    `WeakHashMap<Thread, Boolean>` and routing `Thread#isDaemon` through `Models`. (Note:
-    `Thread#setDaemon(boolean)` updates the logical map while `State == NEW` and throws the JDK's
-    `IllegalThreadStateException` after `start()`, matching JDK 25.)
-- **Risk B (Multi-session JVM leakage):** Unit tests and embedder restarts can run Launch N+1 in
-  the same JVM after Launch N closes. Daemon threads from Launch N survive across sessions!
-  - *Mitigation:* Stamp every `ModThreads` entry with a monotonic `launchEpoch`. On session close
-    (`bridge::close_with_host` / `Installation::drop`), `ModThreads.teardown(launchEpoch)` marks
-    the epoch dead, interrupts every live thread of that epoch, shuts down the launch's
-    `ForkJoinPool` and any tracked `ExecutorService`s (`shutdownNow()`), and waits a brief grace
-    period (e.g. 50 ms) for cooperative exit. Any uninterruptible straggler from an old epoch is
-    permanently rejected by `check_thread` (`Fail::Inactive`) on its stale epoch and cannot reach
-    Launch N+1's `Bridge`, `StdHost`, or `ModClassLoader`.
-
-### 6.5 `ThreadLocal` (mod `ThreadLocal`s and Decaf's internal `ThreadLocal`s)
-- **Mod `ThreadLocal` / `InheritableThreadLocal` (61 / 198 and 1 / 198 mods):** Already `PASS` and
-  work natively on real threads. Because each mod thread is a real OS thread, `ThreadLocal` values
-  are genuinely isolated per thread (fixing a subtle dishonesty of `InlineExecutor`, where pooled
-  tasks saw the dispatch thread's `ThreadLocal`s!).
-- **Decaf's own internal `ThreadLocal`s — audit required before Stage 3:**
-
-| Internal `ThreadLocal` | Location | Risk under real mod threads | Required fix (Stage 0) |
+| Component / symbol | Location | Current thread-safety status | Action required |
 |---|---|---|---|
-| `FabricClassLoader.COUNTED_LOADS` | `FabricClassLoader.java:140` | `MixinWeaver.countedHere()` reads only the dispatch thread's counter; misses counted loads on mod threads. | Replace with a per-loader `AtomicLong` (or `LongAdder`). |
-| `Boundary.CONSOLES` | `Boundary.java:228` | Allocates a `PrintStream[]` per mod thread calling `writeConsole`, which currently hits `WrongThread`. | Admit `ModWorker` in `sandbox::write_console` (serialized on `STATE.lock()`), or use a single shared thread-safe `PrintStream` pair (removing the `ThreadLocal` altogether!). |
-| `Bridge.LOOKUP` | `Bridge.java:155` | Cleaned only on the dispatch thread in `Bridge.shutdown()`; mod threads never cross `Bridge` successfully, so `entry()` should check `ModWorker` *before* populating `LOOKUP`. | No `LOOKUP.get()` before admission check; `WeakReference` entries avoid pinning objects. |
-| `InlineExecutor.CONSTRUCTED` | `InlineExecutor.java:21` | `ThreadLocal<WeakHashMap>` loses pool identity across threads. | Retired in Stage 3 when `ThreadPoolExecutor` runs real pools. |
-| `ClassInputs.recording`, `Rewrite.SUPERCLASS`, `Scale.FRAMES` | `ClassInputs.java:55`, `Rewrite.java:152`, `Scale.java:61` | Safe per-thread, provided shared loader/weaver fields are synchronized and `SUPERCLASS` is cleared in `finally`! | Clear `Rewrite.SUPERCLASS` in `finally` (avoid pinning strings on worker threads); make `ModClassLoader.cacheHits`/`transformed`/`transformNanos` atomic. |
-| Rust `THREAD_CONTEXT`, `ALREADY_COUNTED` | `bridge/mod.rs:410-413` | `ALREADY_COUNTED` is per-thread (safe); `THREAD_CONTEXT` must distinguish `Dispatch` vs `ModWorker` vs `Outside`. | Add `ModWorker(u64 /* launch_epoch */)` check or JNI-free atomic thread-ID/epoch lookup in `bridge/mod.rs`. |
+| **All 5 refusal windows:** `Boundary.stageGuard`, `Entrypoints.invoke`, `Driver.fabric`, `MixinWeaver.start`, `MixinWeaver.weave` | `Boundary.java:250`, `Entrypoints.java:588`, `Driver.java:78-81`, `MixinWeaver.java:227,245,471,477` | Index one global `state.raised` vector | **Stage 0:** switch `refusalCount`/`refusalAt` to per-thread windows in `SessionLedger.thread_refusals`. |
+| `OUTSIDE_CONTEXT`, `REENTRANT_REFUSALS` | `bridge/mod.rs:400-401` | Process-global `AtomicUsize`, zeroed on next `install` | **Stage 0:** replace with per-session fields in `SessionLedger` (routed by thread's `session_id`). |
+| `Counted.total()` / `counted_total` | `src/mixin/mod.rs:50-53` | Global `s.unknown_count()` + panics via `bridge::with` | **Stage 0:** per-thread `THREAD_COUNTED_CALLS` + non-panicking `try_with` (counted refusal on outside thread). |
+| `FabricClassLoader.COUNTED_LOADS`, `MixinWeaver.OWN_COUNTS` | `FabricClassLoader.java:140`, `MixinWeaver.java:433` | `ThreadLocal<long[]>` (intentionally per-thread, B6) | **Keep `ThreadLocal`!** Never globalize. |
+| `SymbolicCall.PARKED` | `SymbolicCall.java:49` | `ThreadLocal<Alias>` | Safe per-thread; shim linking stays `Dispatch`-only. |
+| `InlineExecutor.CONSTRUCTED` | `InlineExecutor.java:21-22` | `ThreadLocal<WeakHashMap>` | Retired in Stage 3 when real pools replace `InlineExecutor`. |
+| `Boundary.CONSOLES` | `Boundary.java:228` | `ThreadLocal<PrintStream[]>` calling `writeConsole` | **Stage 0:** replace with shared thread-safe `PrintStream` pair; **Stage 2:** admit `ModWorker` in `write_console`. |
+| `Bridge.LOOKUP` + `Bridge.IDS`/`OBJECTS`/`FREE` | `Bridge.java:152-155` | `LOOKUP` is `ThreadLocal`; `IDS`/`OBJECTS`/`FREE` are plain collections guarded by `HANDLE_LOCK` | **Stage 0:** gate `Bridge` entry points to `Dispatch` *before* touching `LOOKUP` or `HANDLE_LOCK` so workers never mutate handle tables. |
+| `Lambdas.evaluation` | `Lambdas.java:98, 201` | Plain `static long`, incremented inside `synchronized (FRESH)`, never reset per session | Safe from data races under `FRESH`; only reached via `Bridge` (`Dispatch`-only); note JVM-global monotonic counter across sessions (B2). |
+| `ModClassLoader.cacheHits`, `transformed`, `transformNanos` | `ModClassLoader.java:109-111` | Plain unsynchronized fields | **Stage 0:** convert to `AtomicInteger` / `AtomicLong`. |
+| `MixinWeaver.selectedRead` | `MixinWeaver.java:104` | Plain `int` read outside `synchronized (this)` in `reselect()` | **Stage 0:** make `volatile` (no broad `ReentrantLock` — M3!). |
+| `ClassInputs.recording`, `Rewrite.SUPERCLASS`, `Scale.FRAMES` | `ClassInputs.java:55`, `Rewrite.java:152`, `Scale.java:61` | `ThreadLocal` | Safe per-thread; clear `Rewrite.SUPERCLASS` in `finally` (Stage 0) and audit `RewriteCache` concurrent `lookup`/`store`. |
+| Rust `THREAD_CONTEXT`, `ALREADY_COUNTED` | `bridge/mod.rs:410-413` | `thread_local! Cell` | **Stage 2:** extend `THREAD_CONTEXT` / thread-tag lookup for `ModWorker(session_id)`. |
+| Dispatch-thread ambient state (interrupt flag, priority, UEH, TCCL) | `Driver.java:39`, `Entrypoints.java:74` | TCCL reset per launch; interrupt flag, priority, and UEH persist across sessions | **Stage 0 (m3):** clear `Thread.interrupted()`, restore `NORM_PRIORITY`, and reset UEH on dispatch thread at session open. |
+| **Already synchronized / read-only (do NOT re-lock):** `Placeholders.MARKS`, `Lambdas.SITES`/`FRESH`, `Models.SYSTEM`/`unseeded`, `JarRoots` (except `reset()` vs stale threads — B2), `JulErrors`, `DfuCodecs`, `ShimFields`, `mixin.impl.Log`, `FabricClassLoader.refused` | Various | Synchronized or read-only after construction | Documented as safe; no redundant locks. |
 
-### 6.6 Context Class Loader (`TCCL`)
-- **Risk:** Spike 1 verified that JDK 25 copies the parent thread's TCCL inside `Thread.<init>`,
-  **not** at `Thread.start()`. Three failure modes arise:
-  1. Threads created inside `ForkJoinPool.commonPool()` (or a parent library's static initializer)
-     inherit the parent `AppClassLoader` instead of `FabricClassLoader`, breaking `ServiceLoader`
-     and `Thread.currentThread().getContextClassLoader().loadClass(...)` (used directly by
-     `AbstractDhMixinPlugin.isClassPresent`!).
-  2. `Thread#setContextClassLoader` (10 / 198 mods) is currently `COUNT`. If a mod sets TCCL to
-     `null` or its own `ModClassLoader`, counting it taints the file epoch needlessly.
-  3. A stale daemon thread from Launch N retains Launch N's `FabricClassLoader` as its TCCL,
-     pinning the old loader's metaspace until the thread dies.
-- **Mitigation:**
-  - All `ModThreads.wrapFactory` / per-launch `ForkJoinPool` workers explicitly set
-    `t.setContextClassLoader(launchModLoader)` before starting.
-  - Model `Thread#setContextClassLoader(ClassLoader cl)`: allow when `target` is a current-launch
-    mod thread (or dispatch thread) and `cl` is `null`, the current `ModClassLoader`, or a
-    mod-defined `ClassLoader` subclass whose parent is `ModClassLoader` (refuse setting Decaf's
-    internal/parent loader if it would expose non-mod services, though `ServiceLoader` is already
-    `MODEL`ed).
-  - On `ModThreads.teardown`, clear `t.setContextClassLoader(null)` for any thread that exits (and
-    avoid retaining strong references to `ModClassLoader` in `ModThreads` after teardown).
+### 9.2 Additional operational risks & mitigations
 
-### 6.7 `UncaughtExceptionHandler`
-- **Risk:**
-  - If a mod thread throws an uncaught `Throwable` without a handler, HotSpot's default
-    `ThreadGroup.uncaughtException` prints the stack trace directly to **real `System.err`**
-    (violating Decaf's console containment).
-  - If a mod thread hits `decaf.rt.Refused` and has no handler (or a mod handler swallows it!),
-    the refusal must still be recorded in the launch verdict so a background refusal can never
-    disappear silently.
-  - `Thread#setDefaultUncaughtExceptionHandler` (1 / 198 mods) mutates a **JVM-global** static
-    field, leaking across launches and interfering with Decaf's own threads.
-- **Mitigation:**
-  - `ModThreads.start(t)` installs a wrapper UEH on every mod thread:
-    1. If `e` is `decaf.rt.Refused` (or has a `Refused` cause), ensure it is logged in
-       `State::off_thread_refusals` before anything else runs.
-    2. Delegate to the thread's mod-installed UEH (if any), else the launch-scoped default UEH
-       (from our modelled `Thread#setDefaultUncaughtExceptionHandler`), else print `"Exception in thread ..."`
-       to Decaf's contained `Boundary.console(true)` — never real `System.err`.
-  - Route `Thread#setUncaughtExceptionHandler` / `getUncaughtExceptionHandler` (7 / 198 mods)
-    through `ModThreads` so a mod installing a handler after `start()` stays wrapped by Decaf's
-    outer UEH and `getUncaughtExceptionHandler()` returns the exact handler the mod set.
-
-### 6.8 `MixinWeaver` and `ModClassLoader` concurrency
-- **Risk:** Today `ModClassLoader` calls `registerAsParallelCapable()`, so two threads can enter
-  `findClass()` simultaneously. Inside `findClass()`:
-  - `MixinWeaver.weave()` calls `Service.transformer.transformClassBytes(...)` on SpongePowered
-    Mixin's `MixinProcessor`, which mutates non-thread-safe lists (`configs`, `pendingConfigs`,
-    `MixinWeaver.counts` `ArrayList`, `candidates` `LinkedHashSet`, `woven`/`generated`/`failed`).
-  - Worse, if a thread spawned during `MixinWeaver.start()` (e.g., `c2me`'s `WorkerThread`
-    initializing `ThreadPriorityPresets` or `DhLogger`'s ticker loading a lambda class) calls
-    `FabricClassLoader.loadClass()` *while* `MixinWeaver.start()` is mid-selection, it re-enters
-    `MixinProcessor` concurrently with `select()`!
-- **Mitigation (Stage 0 prerequisite):**
-  - Guard all `MixinWeaver` entry points (`start()`, `weave()`, `generate()`, `counts()`,
-    `summary()`) with a single `ReentrantLock` (or monitor on `MixinWeaver`).
-    - **Deadlock check:** Could the dispatch thread hold `MixinWeaver`'s lock in `start()` while
-      waiting (`join()`) on a worker thread that tries to load a class through `MixinWeaver`?
-      Neither `DhLogger` nor `c2me` joins its workers during `MixinWeaver.start()`, and during
-      `selecting == true` no class is woven anyway (`MixinWeaver.weave()` can return `bytes`
-      unchanged for non-target plugin classes without re-entering `MixinProcessor`, or serialize only
-      the `Service.transformer` call!). Specifically: acquire `MixinWeaver`'s lock around
-      `Service.transformer.transformClassBytes` and state updates; if a worker thread loads a class
-      while `selecting == true`, wait for selection to finish *unless* `start()` is blocked (never
-      the case for daemon workers) — and if a deadlock ever occurs, `START_BUDGET` bounds it.
-  - Make `ModClassLoader.cacheHits`, `transformed`, `transformNanos` atomic and audit `RewriteCache`
-    for concurrent `lookup`/`store` (synchronize per-jar cache file mutations).
-
-### 6.9 Other concurrency APIs (`Timer`, `Cleaner`, `ForkJoinPool`, `Runtime#addShutdownHook`, virtual threads)
-- **`ForkJoinPool` (9 / 198 mods):** Keep `ForkJoinPool.commonPool()` redirected to a per-launch
-  supervised `ForkJoinPool` (bounded parallelism, daemon `ForkJoinWorkerThreadFactory` setting
-  TCCL + UEH + `ModThreads` registration); allow mod-constructed `new ForkJoinPool(...)` with the
-  same factory wrapping.
-- **`java.util.Timer` (5 / 198 mods):** Currently `REFUSE` because `new Timer()` immediately starts
-  a real thread inside `java.base`. Can be safely modelled in Stage 4 as a thin stand-in backed by a
-  supervised `ScheduledThreadPoolExecutor(1, ModThreads.wrapFactory(...))` (matching `Timer`'s
-  single-thread sequential execution, `isDaemon` flag, and `cancel()`/`purge()` semantics), or
-  kept `REFUSE` until a mod in the pack actually hits it at runtime (0 hits in `settled-198` today).
-- **`java.lang.ref.Cleaner` (4 / 198 mods):** Currently `COUNT`/`REFUSE`. In Stage 4,
-  `Cleaner.create()` can delegate to `Cleaner.create(ModThreads.wrapFactory(...))` so its single
-  daemon cleaner thread is supervised and torn down at session end (0 dynamic hits today).
-- **`Runtime#addShutdownHook` (5 / 198 settled mods):** Keep as a launch-scoped hook list (or
-  counted no-op as today) — **never** register mod hooks on the host JVM's `Runtime.addShutdownHook`,
-  because Decaf owns VM shutdown (and `-Xrs` is active in Sunrise).
-- **Virtual threads (`Thread.ofVirtual()`, `Thread.startVirtualThread`, `Thread$Builder`):** JDK 25
-  virtual threads are always daemon (`isDaemon() == true`) and run on a carrier pool; they still
-  need `ModThreads` registration, UEH wrapping, TCCL inheritance, and per-launch thread-cap
-  accounting. Defer to Stage 4 (0 dynamic hits in `settled-198` today).
+- **Thread-start cap (m1):** Cap **total thread starts per launch** (`DECAF_MAX_MOD_THREADS`, default
+  64), *not* currently-live threads, so the cap never depends on whether earlier short-lived threads
+  happened to exit first. On exceeding the cap, throw `new decaf.rt.Refused("mod thread start limit exceeded")`
+  **directly in Java** (never calling `Bridge.refuse`, which is a `Dispatch`-only Bridge native!).
+- **Listeners & game hooks from mod threads:** Any `Bridge` shim call from a `ModWorker` refuses
+  with `Fail::OffThreadBridge`, attributed to the worker's mod in `SessionLedger` (§4.3). In Sunrise
+  (Stage 4), `BlockableEventLoop#execute` (`MinecraftServer#execute`) can bridge worker-enqueued
+  `Runnable`s safely onto the main tick thread.
+- **`Thread#interrupt` escape:** `GUARD` `Thread#interrupt()` to allow only `Thread.currentThread()`
+  or a current-session `ModThreads` thread; refuse interrupting `decaf-handle-reaper` or JVM/dispatch
+  threads.
+- **UEH console containment:** `ModThreads`' outer UEH wrapper catches any uncaught `Refused` (ensuring
+  it is recorded in `SessionLedger`), delegates to any mod-installed UEH or launch-scoped default
+  UEH, and prints uncaught non-refusal exceptions to Decaf's contained `Boundary.console(true)` —
+  never raw host `System.err`.
+- **`Runtime#addShutdownHook` (5/198 settled), `Timer` (5/198), `Cleaner` (4/198), virtual threads:**
+  `Runtime#addShutdownHook` stays a launch-scoped no-op/model (never registering on the host JVM's
+  `Runtime`). `Timer`, `Cleaner`, and `Thread.ofVirtual` / `Thread$Builder` stay refused/counted
+  through Stage 3 (0 dynamic hits in `settled-198`) and are deferred to Stage 4.
 
 ---
 
-## 7. Staged implementation plan
+## 10. Staged implementation plan (M2, m7)
 
-Each stage is independently reviewable, keeps answers byte-identical on already-passing tests, and
-ships with explicit **tests** and **revert proofs** (demonstrating that reverting the stage causes
-its target test to fail, proving the check is not vacuous).
+Every stage below is **independently honest** (no stage hangs where today Decaf counts, and no
+stage breaks existing invariants) and **independently testable** with explicit revert proofs.
 
-### Stage 0 — Loader, Mixin, and Attribution Concurrency Hardening (no policy change yet)
+### Stage 0 — Concurrency Hardening, Per-Thread Windows, `Counted.total()` Fix & `SessionLedger`
 
 **Scope:**
-- Synchronize `MixinWeaver` (`start`, `weave`, `generate`, `counts`, `summary`); replace
-  `FabricClassLoader.COUNTED_LOADS` `ThreadLocal` with a per-loader `AtomicLong`.
-- Make `ModClassLoader.cacheHits`, `transformed`, `transformNanos` atomic; clear
-  `Rewrite.SUPERCLASS` in `finally`; verify `RewriteCache` thread-safety on concurrent `lookup`/`store`.
-- Replace `Boundary.CONSOLES` `ThreadLocal` with a shared thread-safe `PrintStream` pair (or keep
-  console writes thread-safe) and prepare `bridge::State` to separate `raised`/`refusals` (dispatch
-  thread, observed by `stageGuard`) from `off_thread_refusals` and `off_thread_counts` (merged into
-  the launch verdict at `close_with_host` / report time).
+- Fix `Counted.total()` (`src/mixin/mod.rs:50-53`): track per-thread `THREAD_COUNTED_CALLS`,
+  replace panicking `bridge::with` with non-panicking `try_with` (counted refusal on un-admitted
+  threads, never `InternalError`). Keep `FabricClassLoader.COUNTED_LOADS` and `MixinWeaver.OWN_COUNTS`
+  strictly `ThreadLocal` (**B6**).
+- Introduce `SessionLedger` (`session_id`-keyed) and per-thread refusal windows for
+  `Boundary.refusalCount()` / `refusalAt(int)` across all 5 refusal windows (**B3, M6**). Route
+  `log_refusal`, `log_raised`, and `context_refusal` into `SessionLedger` instead of global
+  `OUTSIDE_CONTEXT`/`REENTRANT_REFUSALS` (**B1, B2**).
+- Harden shared Java state: `ModClassLoader` atomic counters, `Rewrite.SUPERCLASS` `finally`,
+  `MixinWeaver.selectedRead` `volatile` (**no extra `ReentrantLock` — M3**), thread-safe
+  `Boundary.CONSOLES`, `Bridge` dispatch gate before `LOOKUP`/`HANDLE_LOCK` mutation, and
+  dispatch-thread ambient reset (interrupt flag, priority, UEH at session open — **m3**).
+- **No policy changes yet** (all mod thread/blocking policies stay identical to `2c8a424b8`).
 
 **Tests:**
-- Multi-threaded `ModClassLoader` stress test (8 threads concurrently loading/rewriting overlapping
-  classes from a shared jar with warm & cold `RewriteCache`, asserting byte-identical classes and
-  exact `cacheHits + transformed` totals).
-- Concurrent `MixinWeaver` load test confirming no `ConcurrentModificationException` and exact
-  `countedLoads` across threads.
-- Unit test proving an off-thread refusal increments `off_thread_refusals` and prevents `ran-clean`
-  without failing an unrelated dispatch-thread `Boundary.stageGuard`.
+- Calling `Counted.total()` from an un-admitted thread produces a **counted refusal**, never an
+  uncounted `InternalError`.
+- Multi-threaded `ModClassLoader` stress test (8 threads concurrently loading/rewriting classes
+  with warm & cold `RewriteCache` → byte-identical bytecode and exact atomic `cacheHits + transformed`).
+- Per-thread `MixinWeaver` counter test: a counted load on thread B does **not** mutate thread A's
+  `MixinWeaver.countedHere()` or `selectionCounted`.
+- Dispatch-thread reset test: setting interrupt flag + `MIN_PRIORITY` on dispatch thread in Session 1
+  is cleared to un-interrupted + `NORM_PRIORITY` at Session 2 open.
 
 **Revert proof:**
-- Reverting the `COUNTED_LOADS` atomic fix fails the cross-thread counted-load test; reverting the
-  `stageGuard` attribution split causes the unrelated dispatch entrypoint to fail on the off-thread
-  refusal.
+- Reverting the `Counted.total()` fix turns the un-admitted-thread test back into an uncounted
+  `InternalError`.
+- Reverting per-thread `refusalCount`/`refusalAt` causes a refusal logged on another thread to trip
+  an unrelated thread's `Boundary.stageGuard`.
 
 ---
 
-### Stage 1 — `ModThreads` Supervision Registry, Daemonization, UEH, and Exact Blocking Primitives
+### Stage 1 — `ModThreads` Supervision, Transitive Attribution, Window-End Protocol & JVM Poisoning
 
 **Scope:**
-- Add `decaf.rt.sandbox.ModThreads`: per-launch epoch, thread registry (`LIVE` weak set),
-  configurable thread cap (`DECAF_MAX_MOD_THREADS`, default 64), logical-daemon map
-  (`isDaemon`/`setDaemon` `MODEL` while enforcing JVM `setDaemon(true)` before `start()`),
-  wrapper `UncaughtExceptionHandler` (capturing `Refused` + contained stderr), per-launch default
-  UEH (`setDefaultUncaughtExceptionHandler` `MODEL`), and `teardown(launchEpoch)` invoked from
-  `bridge::Installation::drop` / `close_with_host`.
-- Move blocking/waiting primitives from `COUNT` to `PASS`/`GUARD`:
-  - `PASS`: `Thread#sleep`, `Thread#onSpinWait`, `Thread#yield`, `Thread#join`,
-    `Object#wait`/`notify`/`notifyAll`, `TimeUnit#sleep`/`timedWait`/`timedJoin`,
-    `CountDownLatch#await`.
-  - `GUARD`: `Thread#interrupt` (allowed only on `Thread.currentThread()` or a current-epoch
-    `ModThreads` thread; refused on `decaf-handle-reaper` or JVM/dispatch threads).
+- Implement `decaf.rt.sandbox.ModThreads`:
+  - Per-launch `session_id`, total thread-start cap (`DECAF_MAX_MOD_THREADS`, default 64, throwing
+    Java-constructed `new Refused(...)` — **m1**).
+  - Logical `isDaemon` inherited at `Thread.<init>` (`INIT` hook) from creator's logical flag,
+    updated by `setDaemon` (`isAlive()` check), forced JVM `setDaemon(true)` before `start()`
+    (**B4**).
+  - `EXPLICIT_NAME` tracking + `Thread#getName` (`MODEL`: exact for explicit names, `COUNT` for
+    JVM defaults) and `Thread#getId`/`threadId` (`COUNT`) (**B4**).
+  - Wrapper UEH (capturing `Refused` + contained stderr + `getUncaughtExceptionHandler` returning
+    `ThreadGroup` when unset and `null` after termination — **m2**) + launch-scoped default UEH.
+  - `wrapFactory` preserving inherited TCCL + `ThreadPoolExecutor#getThreadFactory` unwrapping
+    (**B5, m2**); `ModThreads.launchCommonPool()` with `COMMON_POOL_WORKER` counted-TCCL rule
+    (**B5**).
+  - Transitive mod attribution (`FabricClassLoader.modIdOf`, `StackWalker`, task wrappers for
+    executors and `CompletableFuture` chains — **B3**).
+  - Window-end protocol: bounded one-shot drain, deterministic `hotspot: mod thread outlived session`
+    / `pending scheduled task` keys, durable late-event `SessionLedger`, `IN_FLIGHT_WORKER_NATIVES`
+    drain before `Vm::destroy_bounded` (**m6**), and **refusing Session N+1 if any prior-session
+    mod thread is still alive** (**B1, B2**).
+- **Mod-facing policy unchanged (`Thread#start` and blocking primitives stay `COUNT`)** so Stage 1
+  introduces zero hang risk (**M2**). Expose an explicit test-only hook (`ModThreads.startForTest`,
+  gated behind a test-only system property, inaccessible to mod bytecode) to exercise every
+  supervision invariant directly in Stage 1.
 
-**Tests:**
-- Logical-daemon parity test: mod creates non-daemon thread, checks `isDaemon() == false`, starts it,
-  calls `setDaemon(false)` after start (receives `IllegalThreadStateException`), thread blocks in
-  `Semaphore.acquireUninterruptibly()`, and `Vm::destroy_bounded(1s)` still finishes cleanly.
-- UEH containment test: uncaught `RuntimeException` on a mod thread writes to Decaf's contained
-  stderr (zero bytes on real process stderr); uncaught `Refused` records in `off_thread_refusals`.
-- `Thread#interrupt` negative test: mod attempting to interrupt `decaf-handle-reaper` (or dispatch
-  thread) is refused.
-- Spin-loop guard test: a `DhLogger`-shaped `while(true) { Thread.sleep(1000); }` thread stays
-  parked with 0 `Boundary.count` calls and ~0% CPU.
+**Tests (using `ModThreads.startForTest` + deterministic `CountDownLatch` handshakes):**
+- **Logical-daemon & shutdown test:** spawn a non-daemon worker (plus a child thread constructed
+  *inside* that forced-daemon worker, asserting child's logical `isDaemon() == false` — **B4**!),
+  block it in `Semaphore.acquireUninterruptibly()`, assert `Vm::destroy_bounded` returns `Ok(())`
+  well within its 5 s deadline (no flaky ms wall-clock threshold — **m7**).
+- **Default name & ID honesty test:** verify `getId()`/`threadId()` and un-named `Thread-N`
+  `getName()` are `COUNT`, while `new Thread(r, "my-worker").getName()` answers `"my-worker"` exact.
+- **Window-end & durable late-event test (replaces old Stage 2 loss test — B1/B2):**
+  1. Worker blocked past window end → session deterministically records `outlived session` (never
+     `ran-clean`).
+  2. Latch releases worker *after* `close_with_host` to throw a `Refused` → verified recorded in
+     Session 1's durable `SessionLedger.late_events` (not dropped, not in global `OUTSIDE_CONTEXT`).
+  3. Attempting to open Session 2 while Session 1's un-stoppable worker is still alive is **refused**
+     with `"JVM poisoned by 1 surviving mod thread(s)"` (**B2**).
+  4. When Session 1's worker exits cooperatively at teardown, Session 2 opens cleanly with zero
+     counts/refusals from Session 1.
+- **Attribution + latch-synchronized concurrent entrypoint test (B3, M2):** worker spawned by Mod A
+  waits on `modBEntered` latch, then triggers a refusal while Mod B is inside `stageGuard`, then
+  releases `workerRefused` latch before Mod B returns → assert Mod B's `stageGuard` **passes** and
+  Mod A's report entry **fails**!
+- **Thread-start cap test (m1):** start & join 64 short threads, then start thread 65 → refuses at
+  65 (proving total-starts cap, independent of exit timing, with Java-constructed `Refused`).
+- **UEH & `getThreadFactory` identity tests (m2):** unset UEH returns `ThreadGroup` while alive and
+  `null` after termination; uncaught exception writes 0 bytes to real process stderr;
+  `tpe.getThreadFactory() == originalFactory`.
 
 **Revert proof:**
-- Reverting forced JVM daemonization makes the `Semaphore.acquireUninterruptibly()` `Vm::destroy_bounded`
-  test fail with `VmError::ShutdownTimeout` (matching Spike 1).
-- Reverting `Thread#sleep` / `Object#wait` exactness makes the `DhLogger` / `SingleThreadExecutor`
-  fixture hit `Thread#sleep` / `Object#wait` counts immediately.
+- Reverting the `Thread.<init>` logical-daemon hook makes the child-of-forced-daemon assertion fail
+  (`true` instead of `false`).
+- Reverting forced JVM daemonization makes the `acquireUninterruptibly` `Vm::destroy_bounded` test
+  fail with `VmError::ShutdownTimeout`.
+- Reverting durable late-event routing causes the post-close refusal to vanish from `SessionLedger`.
+- Reverting the Session N+1 poison check lets Session 2 open while Session 1's worker is still alive.
 
 ---
 
-### Stage 2 — Cross-Thread File-Model Serialization & Formal File-Epoch Invariant
+### Stage 2 — Cross-Thread File-Model Serialization, Lock-Order Audit & Rules E1–E5
 
 **Scope:**
-- Extend `bridge/mod.rs` admission so `sandbox.rs`'s `model` (file owners only), `io`, `count`,
-  and `write_console` recognize `ThreadContext::ModWorker(current_launch_epoch)` (serializing on
-  `STATE.lock()`), while keeping **all** `Bridge` shim/loader natives strictly `Dispatch`-only
-  (`Fail::OffThreadBridge`).
-- Enforce Rules E1–E5 (§4) in `sandbox.rs`:
-  - Read-only VFS calls (`read_only_file_member`) and `JarRoots` reads from `ModWorker` leave the
-    file epoch clean.
-  - Any VFS-mutating call (write, create, mkdir, delete, move, copy, write-open) from `ModWorker`
-    calls `s.model_context().io_set_epoch(...)` under `STATE.lock()` (Rule E3).
-  - Any non-inert counted call from `ModWorker` sets the epoch (Rule E4) and records into
-    `off_thread_counts` (launch verdict cannot be `ran-clean`).
-  - Stale-epoch workers (after `close_with_host` / `Installation::drop`) fail closed with
-    `Fail::Inactive`.
+- Admit `ThreadContext::ModWorker(session_id)` to `sandbox.rs` (`model` for files, `io`, `count`,
+  `write_console`, `refusalCount`/`refusalAt`) and `Counted.total()`, incrementing
+  `IN_FLIGHT_WORKER_NATIVES` around every worker native.
+- Keep all `Bridge` shim/loader natives (`call`, `invoke*`, `object*`, `getStatic`, `getField`,
+  `linkVirtual`, `declaredRoute`, `alias`) strictly `Dispatch`-only (`Fail::OffThreadBridge`),
+  attributed to the worker's mod in `SessionLedger`.
+- Implement Rules E1–E5 (§7.2): clean epoch on zero file ops (E1) and read-only worker VFS /
+  `JarRoots` calls (E2, with symmetric taint if dispatch later writes a worker-read path); taint on
+  any worker VFS write (E3) or non-inert counted call (E4).
+- Enforce and test the `STATE` lock-order invariant (§7.3: zero JNI calls inside `with_model` /
+  `with_state`).
 
-**Tests:**
-- **Clean-epoch fixture (Rules E1 & E2):** a mod spawns a background thread that sleeps and reads a
-  known VFS config file; the main thread then calls `File#listFiles(FileFilter)` on a missing
-  directory and gets exact `null` (zero counts, clean epoch).
-- **Off-thread write taint fixture (Rule E3):** a mod spawns a background thread that writes
-  `config/a.txt`; assert the file epoch is set and a subsequent main-thread `Files.exists` is
-  counted (never serving a racy exact answer).
-- **Off-thread `Bridge` refusal fixture (`cicada`/`prickle` shape):** a mod spawns a background
-  thread that calls `FabricLoader.getInstance().isModLoaded(...)` (or `DetectedVersion`); assert
-  `Refused` is thrown on the worker, recorded in `off_thread_refusals`, launch verdict is not
-  `ran-clean`, and an unrelated second entrypoint running concurrently on the dispatch thread does
-  **not** fail `stageGuard`.
-- **Post-close fencing fixture:** a worker sleeping past `close_with_host` wakes up and calls
-  `Files.exists` → receives `Fail::Inactive`, zero mutation to the closed host or Launch 2's host.
+**Tests (using Stage 1's `ModThreads.startForTest` + `CountDownLatch` handshakes):**
+- **Clean-epoch fixture (E1, E2):** worker reads a known VFS file and a `JarRoots` entry; dispatch
+  thread then calls `File#listFiles(FileFilter)` on a missing directory → exact `null`, 0 counts,
+  clean epoch.
+- **Off-thread VFS write & symmetric race fixtures (E3, E2-sym):** worker writes `config/a.txt`
+  (or worker reads `config/a.txt` then dispatch writes `config/a.txt`) → epoch is set; subsequent
+  main-thread `Files.exists` is counted.
+- **Off-thread `Bridge` & `SymbolicCall` link refusal fixture (B7):** worker calls a game/loader
+  shim (`FabricLoader.isModLoaded` and an inherited shim via `SymbolicCall`) → refuses cleanly with
+  `Fail::OffThreadBridge`, attributed to the worker's mod in `SessionLedger`, never panicking into
+  `InternalError`.
+- **Worker Mixin class-load test (B7):** worker loads a Mixin-woven mod class → `MixinWeaver.weave`
+  succeeds without `WrongThread` or `InternalError`.
 
 **Revert proof:**
 - Reverting Rule E3 causes the off-thread write fixture's subsequent main-thread read to answer
-  without counting (failing the epoch assertion).
-- Reverting `Bridge` `Dispatch`-only gating allows the off-thread `FabricLoader` call to cross
-  unchecked (failing the refusal assertion).
+  without counting.
+- Reverting `ModWorker` admission in `refusalCount`/`Counted.total` causes the worker class-load
+  test to fail with `WrongThread` / `InternalError`.
 
 ---
 
-### Stage 3 — Exact `Thread#start`, `ThreadPoolExecutor`, `ScheduledThreadPoolExecutor`, `Executors`, and `CompletableFuture#*Async`
+### Stage 3 — Atomic Cutover: Exact `Thread#start`, Pools, `CompletableFuture#*Async` & Blocking Primitives Together
 
-**Scope:**
-- Route `Thread#start` to `ModThreads.start(thread)` (`MODEL`).
-- Wrap `ThreadFactory` in `ThreadPoolExecutor` / `ScheduledThreadPoolExecutor` constructors and
-  `setThreadFactory` (`INIT`/`GUARD`) via `ModThreads.wrapFactory(...)`, and make their execution
-  methods (`execute`, `submit`, `schedule*`, `shutdown`, `shutdownNow`, `awaitTermination`,
-  `getQueue`, etc.) exact `PASS`/`GUARD` on supervised pools!
-- Replace `InlineExecutor` in `Executors.new*` (`Models.java:136`) with real JDK pools backed by
-  `ModThreads.wrapFactory(...)` (and track created pools in `ModThreads` for `shutdownNow()` at
-  session teardown).
-- Make `CompletableFuture#*Async` / `orTimeout` / `completeOnTimeout` / `delayedExecutor` exact:
-  - Overloads with an explicit `Executor`: pass directly (runs on the supervised pool / mod executor).
-  - Overloads using `ForkJoinPool.commonPool()` (e.g., `CompletableFuture.supplyAsync(Supplier)`):
-    route to `ModThreads.launchCommonPool()` (per-launch supervised `ForkJoinPool` with
-    `FabricClassLoader` TCCL, daemon workers, and teardown on session close).
-- Make `Thread#setContextClassLoader` `MODEL` (allowing `null`, current `ModClassLoader`, or
-  mod-defined child loaders; refusing foreign/parent escapes).
+**Scope (landed atomically so nothing can hang on unstarted threads or spin-loop on counted `sleep`/`wait` — M2):**
+- `Thread#start` → `MODEL` (`ModThreads.start`).
+- `ThreadPoolExecutor` & `ScheduledThreadPoolExecutor` constructors / `setThreadFactory` → wrap
+  factory via `ModThreads.wrapFactory`; execution & lifecycle methods (`execute`, `submit`,
+  `schedule*`, `shutdown`, `shutdownNow`, `awaitTermination`, `getQueue`, etc.) → exact on
+  supervised pools.
+- `Executors.new*` → real supervised JDK pools (retiring `InlineExecutor`; `newWorkStealingPool`
+  uses supervised per-launch `ForkJoinPool`; `newVirtualThreadPerTaskExecutor` stays `COUNT`).
+- `CompletableFuture#*Async` → exact with explicit executor; no-executor overloads routed to
+  `ModThreads.launchCommonPool()` (`getContextClassLoader()` counted per **B5**).
+  **`orTimeout`, `completeOnTimeout`, `delayedExecutor`, and `ForkJoinTask#fork/invoke` stay `COUNT`**
+  (**B5**).
+- Exact `Thread` metadata & blocking primitives landed in the same commit:
+  - `Thread#setPriority`/`getPriority` (`GUARD`, **M1**), `Thread#setContextClassLoader` (`MODEL`),
+    `Thread#setUncaughtExceptionHandler`/`getUncaughtExceptionHandler` (`MODEL`), `Thread#getState`
+    (`PASS`).
+  - `Thread#sleep`, `Thread#onSpinWait`, `Thread#yield`, `Thread#join`, `Object#wait`/`notify`/
+    `notifyAll`, `TimeUnit#sleep`/`timedWait`/`timedJoin`, `CountDownLatch#await`,
+    `LockSupport#park*` (`PASS`) and `Thread#interrupt` / `LockSupport#unpark` (`GUARD` to
+    current-session mod threads + self — **m5**).
+- **Sunrise guard (B1 item 3):** Keep real mod threads gated off inside Sunrise's post-entrypoint
+  in-game phase until Stage 4's persistent bridge session lands.
 
-**Tests:**
-- **`distanthorizons` regression fixture:** `DhLogger`-shaped `ThreadPoolExecutor` + daemon ticker
-  loop (`Thread.sleep(1000)`) started during Mixin plugin `onLoad()`, followed by a Kiwi-shaped
-  `File#listFiles(FileFilter)` in a second Mixin plugin → Mixin selection succeeds, 0 counts, clean
-  epoch, `DestroyJavaVM` finishes in < 50 ms.
-- **`c2me` flowsched regression fixture:** `WorkerThread` + `UrgentWorkerThread` (blocking in
-  `Semaphore.acquireUninterruptibly()`, calling `Thread.onSpinWait()`) + `SingleThreadExecutor`
-  (blocking in `Object.wait()`) started during Mixin selection → 0 `Thread#start` counts, clean
-  epoch, `DestroyJavaVM` finishes in < 50 ms.
-- **`CompletableFuture` fixtures:** both explicit-executor `runAsync` (with `ThreadLocal` isolation
-  check proving it ran off-thread, not inline!) and no-executor `supplyAsync` (asserting it ran on
-  `ModThreads.launchCommonPool()`, NOT `ForkJoinPool.commonPool()`, and saw `FabricClassLoader` as
-  TCCL).
-- **Thread-cap negative test:** mod spawning 65 threads refuses cleanly at thread 65.
-- **Full realpack gate:** verify `base192 + distanthorizons` now boots cleanly (193 kept mods!),
-  verify `c2me-fabric`'s 3 `Thread#start` counts drop to 0, and verify `base192`'s
-  `CompletableFuture` counts/refusals clear (documenting the newly exposed downstream calls in
-  `cicada`, `prickle`, `better-stats`).
+**Tests & realpack gates:**
+- **`distanthorizons` + Kiwi fixture (M1):** `DhLogger`-shaped `ThreadPoolExecutor` +
+  `DhThreadFactory` (`setPriority(5)`, `setDaemon(true)`, explicit name) + `while(true) { Thread.sleep(1000); }`
+  started during Mixin selection, followed by Kiwi's `File#listFiles(FileFilter)` → Mixin selection
+  succeeds, 0 `ThreadPoolExecutor#execute` / `setPriority` / `sleep` counts, clean file epoch,
+  deterministic `outlived session` key at window end, `Vm::destroy_bounded` succeeds within 5 s.
+- **`c2me` flowsched fixture:** `WorkerThread` (`acquireUninterruptibly` + `onSpinWait`) +
+  `UrgentWorkerThread` + `SingleThreadExecutor` (`sync.wait()`) → 0 `Thread#start` / `wait` /
+  `onSpinWait` counts, clean epoch, `Vm::destroy_bounded` succeeds within 5 s.
+- **`CompletableFuture` honesty fixtures (B5):**
+  - explicit-executor `runAsync`: verifies `ThreadLocal` isolation (truly off-thread) and inherited TCCL;
+  - no-executor `supplyAsync(Supplier)`: verifies worker does **not** run on JVM-global
+    `ForkJoinPool.commonPool()`, and **`getContextClassLoader()` is `COUNT`ed** (never falsely
+    returning `FabricClassLoader`!).
+- **Realpack verification on `2c8a424b8`:**
+  - `base192 + distanthorizons`: **passes Mixin selection** (Kiwi no longer refused; 192 → 193
+    booted mods; DH's `server` entrypoint still fails later on `Zstd#native member`, **m4**).
+  - `c2me-fabric`: `Thread#start` drops 3 → 0 (remaining Mixin-selection blockers are
+    `PlatformDependent` / `Runtime#maxMemory` / `System#setProperty` in the calls lane).
+  - `cicada` and `prickle`: `CompletableFuture#runAsync` count drops to 0, **and both mods remain
+    refused/failed** via attributed off-thread refusals (**B3**).
+  - `better-stats`: `CompletableFuture#supplyAsync` count drops to 0; worker counts attributed to
+    `better-stats`.
 
 **Revert proof:**
-- Reverting `ThreadPoolExecutor#execute` exactness re-taints the file epoch in the `distanthorizons`
-  + Kiwi fixture and breaks `base192 + distanthorizons`.
-- Reverting `ModThreads.launchCommonPool()` causes the `supplyAsync` fixture to observe
-  `ForkJoinPool.commonPool()`'s `AppClassLoader` TCCL and fail the pool-isolation assertion.
+- Reverting `Thread#setPriority` exactness re-taints the file epoch in `DhThreadFactory.newThread`
+  and breaks the `distanthorizons` + Kiwi gate (**M1**).
+- Reverting `COMMON_POOL_WORKER` counted-TCCL makes the `supplyAsync` honesty test fail by exposing
+  a wrong TCCL (**B5**).
+- Reverting `Thread#sleep` / `Object#wait` exactness causes the DH / c2me fixtures to hit `sleep`/`wait`
+  counts immediately.
 
 ---
 
-### Stage 4 — Remaining Concurrency Surface & Sunrise In-Game Integration (deferred until needed)
+### Stage 4 — Remaining Concurrency Surface & Sunrise Persistent In-Game Session
 
 **Scope:**
-- Supervised stand-in for `java.util.Timer` (backed by a 1-thread supervised
+- Supervised stand-ins for `java.util.Timer` (backed by 1-thread supervised
   `ScheduledThreadPoolExecutor`), `java.lang.ref.Cleaner` (backed by `ModThreads.wrapFactory`), and
-  virtual threads (`Thread.ofVirtual` / `Thread.startVirtualThread` / `Thread$Builder`).
+  virtual threads (`Thread.ofVirtual` / `Thread.startVirtualThread` / `Thread$Builder` /
+  `Executors.newVirtualThreadPerTaskExecutor`).
 - Persistent bridge session across Sunrise game ticks (`embed.rs` / `engine_hotspot.rs`): keep
-  `LIFECYCLE == ACTIVE` while Sunrise ticks the world, with `Dispatch` entering/leaving tick
-  windows and `BlockableEventLoop#execute` bridging mod-worker tasks back onto the main tick thread
-  safely.
-- Per-tick `ModThreads` health & leak metrics (active worker count, off-thread refusal count,
-  accumulated off-thread CPU time).
+  `LIFECYCLE == ACTIVE` for the world's lifetime, enforce one-JVM-per-world when un-stoppable mod
+  threads exist (**B2**), drain `BlockableEventLoop#execute` (`MinecraftServer#execute`) on the
+  main tick thread, and wire `SessionLedger` into Sunrise's live health/verdict monitor.
 
 **Tests & revert proof:**
-- `Timer` / `Cleaner` / virtual-thread daemon & shutdown tests; multi-tick Sunrise integration test
-  where a mod worker enqueues a task via `server.execute(...)` that mutates game state on the next
-  tick without triggering `Fail::OffThreadBridge`.
+- `Timer` / `Cleaner` / virtual-thread daemon & teardown tests; multi-tick Sunrise test where a mod
+  worker enqueues a game mutation via `server.execute(...)` that runs cleanly on the next tick
+  without `Fail::OffThreadBridge`.
 
 ---
 
 ## Stage summary
 
-| Stage | Primary deliverable | Dynamic `settled-198` effect | Key safety invariant |
+| Stage | Primary deliverable | Independently testable & honest? | Key safety invariant |
 |---|---|---|---|
-| **0** | `MixinWeaver` / `ModClassLoader` thread safety + off-thread attribution split | No count change (prerequisite) | Off-thread refusals never fail an innocent mod's `stageGuard` |
-| **1** | `ModThreads` registry, logical daemon, UEH wrapper, exact `sleep`/`wait`/`join`/`interrupt` | Clears spin-loop & shutdown hazards | `DestroyJavaVM` < 50 ms even with `acquireUninterruptibly()` workers |
-| **2** | `ModWorker` serialized file-model access + Rules E1–E5 | Ready for clean-epoch background threads | Off-thread VFS writes always taint epoch; `Bridge` stays `Dispatch`-only |
-| **3** | Exact `Thread#start`, `ThreadPoolExecutor`, `ScheduledThreadPoolExecutor`, `Executors`, `CompletableFuture#*Async` | Clears all **8** dynamic thread/async counts (**4** members, **5** mods); boots **`base192 + distanthorizons`** (192 → 193) | `ForkJoinPool.commonPool()` never shared; 64-thread cap enforced |
-| **4** | `Timer`, `Cleaner`, virtual threads, Sunrise persistent tick-loop handoff | Covers latent static surface (64/198 mods) during in-game ticks | Game-state mutations stay single-threaded on Sunrise's tick thread |
+| **0** | `Counted.total()` per-thread + non-panicking fix, per-thread refusal windows (5 sites), `SessionLedger`, `ModClassLoader`/`MixinWeaver` hardening, dispatch-thread reset | Yes (no policy change) | Zero `InternalError` panics; `COUNTED_LOADS` stays per-thread; no extra weaver lock |
+| **1** | `ModThreads` supervision, `<init>` logical-daemon inheritance, `getName`/`getId` honesty, transitive mod attribution, window-end protocol, durable late-event ledger, Session N+1 poison gate | Yes (via test-only `startForTest` + latches; mod policy unchanged so zero hang risk) | Timing-independent verdict; zero lost late refusals; stale threads never bleed into N+1 |
+| **2** | `ModWorker` serialized file-model access, `STATE` lock-order audit, Rules E1–E5, `IN_FLIGHT_WORKER_NATIVES` drain | Yes (via `startForTest` + latches) | `Bridge` stays `Dispatch`-only; no JNI calls under `STATE`; E3/E2-sym prevent racy exact VFS answers |
+| **3** | Atomic cutover: `Thread#start`, pools, `Executors`, `CompletableFuture#*Async`, `setPriority`/`getPriority`, and all blocking primitives together | Yes (atomic flip prevents both hangs and spin-loops) | Clears all 8 dynamic thread/async counts; `base192 + distanthorizons` passes Mixin selection; `cicada`/`prickle` remain attributed failures |
+| **4** | `Timer`, `Cleaner`, virtual threads, Sunrise persistent tick session + one-JVM-per-world policy | Yes | Game-state mutations stay single-threaded on Sunrise's tick thread |
