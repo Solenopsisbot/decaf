@@ -1806,6 +1806,8 @@ mod tests {
             // collected. (`toRealPath` with null options is counted too, but a `Path` has a
             // placeholder.)
             ("r7Collected", 1),
+            // Realpack-r19: a counted `FileChannel` (an `APPEND` open) has no placeholder.
+            ("r19ChannelAppend", 1),
         ];
         const PROBES: &[(&str, &str, Counts, Option<Counts>)] = &[
             // Round 4 first, filled in from the table as run.
