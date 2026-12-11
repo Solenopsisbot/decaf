@@ -33,6 +33,7 @@ public final class Driver {
      */
     public static void open(String[] jars, String facts) throws Exception {
         decaf.rt.sandbox.JarRoots.reset();
+        DfuCodecs.resetSession();
         loader = new ModClassLoader(jars, facts, Driver.class.getClassLoader());
         // As Knot and FML do: ServiceLoader.load(Class) and friends read the context loader.
         Thread.currentThread().setContextClassLoader(loader);

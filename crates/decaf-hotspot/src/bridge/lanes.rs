@@ -203,6 +203,30 @@ macro_rules! lane {
                             builder, consumer,
                         )));
                     }
+                    if route.dfu_static_codec {
+                        if recv != 0 {
+                            return Err(Fail::Refuse("static field route has a receiver".into()));
+                        }
+                        let key = (route.member.owner.clone(), route.member.name.clone());
+                        if let Some(cached) = s.dfu_static_codecs.get(&key) {
+                            return Ok(Produced::GlobalObject(env.new_local_ref(cached.as_obj())?));
+                        }
+                        if s.is_dfu_codec_available(env, &key.0, &key.1)? {
+                            return Ok(Produced::DfuStaticCodec {
+                                owner: key.0,
+                                name: key.1,
+                            });
+                        }
+                    }
+                    if let Some(dfu_call) = route.dfu_codec_call {
+                        if recv != 0 {
+                            return Err(Fail::Refuse("static route has a receiver".into()));
+                        }
+                        if s.is_dfu_factory_available(env, dfu_call.factory_name())? {
+                            let op = s.prepare_dfu_call_lane(env, dfu_call, &route, &args)?;
+                            return Ok(Produced::DfuCodecCall(op));
+                        }
+                    }
                     if route.imc_read {
                         // The arguments arrive as handles; an IMC read needs
                         // their values to find the queue and the predicate.
