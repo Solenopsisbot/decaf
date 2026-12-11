@@ -348,8 +348,11 @@ final class Policy {
                 yield name.startsWith("find") || name.startsWith("unreflect") || name.equals("bind")
                         || name.equals("in") || name.equals("accessClass") ? Action.GUARD : Action.PASS;
             }
-            case "java/lang/Module" -> name.startsWith("add") || name.equals("getResourceAsStream")
-                    ? Action.REFUSE : Action.PASS;
+            case "java/lang/Module" ->
+                    name.equals("addReads") && type.equals("(Ljava/lang/Module;)Ljava/lang/Module;")
+                            ? Action.GUARD
+                            : name.startsWith("add") || name.equals("getResourceAsStream")
+                            ? Action.REFUSE : Action.PASS;
             case "java/lang/ModuleLayer$Controller", "java/lang/invoke/LambdaMetafactory",
                     "java/lang/invoke/MethodHandleProxies", "java/lang/invoke/ConstantBootstraps",
                     "java/lang/constant/DynamicConstantDesc", "java/lang/constant/DirectMethodHandleDesc",

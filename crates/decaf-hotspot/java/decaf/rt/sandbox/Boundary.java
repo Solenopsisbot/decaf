@@ -644,6 +644,18 @@ public final class Boundary {
                 }
             } else if (isStatic && owner.equals("java/lang/invoke/MethodHandles")) {
                 requireLocal((Class<?>) args[0]);
+            } else if (receiver instanceof Module module && name.equals("addReads")) {
+                // docs/hotspot/sandbox.md ("Reflection and module reads"): only the caller's own
+                // mod-loader unnamed module (matches Fabric Knot's single unnamed module, where
+                // JDK 25 Module#addReads is a pure no-op after requireNonNull(other)). Named
+                // modules and Decaf's parent unnamed module (shims, stand-ins, decaf.rt) stay
+                // refused as either receiver or target.
+                if (module.isNamed() || module.getClassLoader() != lookup.lookupClass().getClassLoader()) {
+                    throw Bridge.refuse(owner + "#" + name + desc);
+                }
+                if (args[1] instanceof Module other && other != module && !other.isNamed()) {
+                    throw Bridge.refuse(owner + "#" + name + desc);
+                }
             } else if (receiver instanceof Class<?> target && name.equals("newInstance")) {
                 if (action(target, "<init>", "()V") != Action.PASS || shim(target)) {
                     throw Bridge.refuse(internal(target) + "#<init>()V");

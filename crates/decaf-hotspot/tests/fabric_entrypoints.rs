@@ -1760,3 +1760,140 @@ public class Downgrade {
     assert_eq!(census["verdict"], "ran-clean", "{census}");
     assert_eq!(census["counted_calls"], json!({}), "{census}");
 }
+
+/// `Module#addReads` passes on the mod loader's own unnamed module (matching Fabric Knot, where
+/// all mod/JiJ classes share one unnamed module and JDK 25 `addReads` is a no-op after
+/// `requireNonNull`), including dazzleconf's `addReads` + `privateLookupIn` + `unreflectSpecial`
+/// default-method pattern. Named modules, shim/parent unnamed modules (as receiver OR target),
+/// stand-in modules, and `addOpens`/`addExports` must stay refused.
+#[test]
+fn module_add_reads_allows_own_unnamed_module_and_refuses_shims_and_named_modules() {
+    let work = work("module-addreads-fixture");
+    let rt = runtime(&work);
+    let src = write(
+        &work.0.join("n/ModReads.java"),
+        r#"package n;
+import java.io.FileInputStream;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import net.fabricmc.loader.api.FabricLoader;
+public class ModReads {
+    public interface Cfg {
+        default String greeting() { return "hello-dazzle"; }
+    }
+    public static Object kept;
+    public static void allowed() throws Throwable {
+        Module mine = ModReads.class.getModule();
+        if (mine.addReads(Cfg.class.getModule()) != mine) throw new AssertionError("self");
+        if (mine.addReads(Object.class.getModule()) != mine) throw new AssertionError("java.base");
+        // Null target throws JDK NullPointerException.
+        try {
+            mine.addReads(null);
+            throw new AssertionError("expected NPE");
+        } catch (NullPointerException expected) {}
+        // Dazzleconf Java11DefaultMethodProvider pattern on a mod config interface.
+        Method m = Cfg.class.getMethod("greeting");
+        Class<?> decl = m.getDeclaringClass();
+        mine.addReads(decl.getModule());
+        MethodHandle mh = MethodHandles.privateLookupIn(decl, MethodHandles.lookup())
+                .unreflectSpecial(m, decl);
+        Cfg proxy = (Cfg) Proxy.newProxyInstance(
+                Cfg.class.getClassLoader(),
+                new Class<?>[] { Cfg.class },
+                (p, method, args) -> mh.bindTo(p).invokeWithArguments(args));
+        if (!"hello-dazzle".equals(proxy.greeting())) throw new AssertionError("greeting");
+    }
+    public static void namedReceiver() {
+        kept = Object.class.getModule().addReads(ModReads.class.getModule());
+    }
+    public static void shimReceiver() {
+        kept = FabricLoader.class.getModule().addReads(ModReads.class.getModule());
+    }
+    public static void shimTarget() {
+        kept = ModReads.class.getModule().addReads(FabricLoader.class.getModule());
+    }
+    public static void standInReceiver() throws Exception {
+        // FileInputStream is replaced by a FileStreams stand-in; its getClass() maps to JDK FileInputStream (java.base).
+        try (FileInputStream in = new FileInputStream("missing-addreads-test.txt")) {
+            kept = in.getClass().getModule().addReads(ModReads.class.getModule());
+        } catch (java.io.FileNotFoundException expected) {
+            kept = FileInputStream.class.getModule().addReads(ModReads.class.getModule());
+        }
+    }
+    public static void addOpensRefused() {
+        kept = ModReads.class.getModule().addOpens("n", Object.class.getModule());
+    }
+}"#,
+    );
+    javac(
+        &[
+            "--release",
+            "25",
+            "-cp",
+            &format!("{}:{}", rt.fixture.display(), rt.classes.display()),
+        ],
+        &[src],
+        &rt.fixture,
+    );
+    let classes = || {
+        ["n/ModReads.class", "n/ModReads$Cfg.class"]
+            .into_iter()
+            .map(|name| (name, class(&rt.fixture, name)))
+            .collect::<Vec<_>>()
+    };
+    let mod_jar = |file: &str, entry: &str| {
+        let path = work.0.join(file);
+        fs::write(
+            &path,
+            jar(
+                json!({"schemaVersion":1,"id":"modreads","version":"1","entrypoints":{"main":[entry]}}),
+                classes(),
+            ),
+        )
+        .unwrap();
+        path
+    };
+
+    let ok = mod_jar("ok.jar", "n.ModReads::allowed");
+    let census = launch(&rt, &[&ok], "main", true);
+    assert_eq!(census["verdict"], "ran-clean", "{census}");
+    assert_eq!(census["counted_calls"], json!({}), "{census}");
+
+    for (file, entry, expected) in [
+        (
+            "named.jar",
+            "n.ModReads::namedReceiver",
+            "java/lang/Module#addReads(Ljava/lang/Module;)Ljava/lang/Module;",
+        ),
+        (
+            "shim-recv.jar",
+            "n.ModReads::shimReceiver",
+            "java/lang/Module#addReads(Ljava/lang/Module;)Ljava/lang/Module;",
+        ),
+        (
+            "shim-tgt.jar",
+            "n.ModReads::shimTarget",
+            "java/lang/Module#addReads(Ljava/lang/Module;)Ljava/lang/Module;",
+        ),
+        (
+            "standin.jar",
+            "n.ModReads::standInReceiver",
+            "java/lang/Module#addReads(Ljava/lang/Module;)Ljava/lang/Module;",
+        ),
+        (
+            "opens.jar",
+            "n.ModReads::addOpensRefused",
+            "java/lang/Module#addOpens(Ljava/lang/String;Ljava/lang/Module;)Ljava/lang/Module;",
+        ),
+    ] {
+        let refused = mod_jar(file, entry);
+        let census = launch(&rt, &[&refused], "main", true);
+        assert_eq!(census["verdict"], "refused", "{file}: {census}");
+        assert!(
+            census["bridge_diagnostics"].to_string().contains(expected),
+            "{file}: {census}"
+        );
+    }
+}
