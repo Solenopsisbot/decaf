@@ -2108,6 +2108,50 @@ singleton's `service` field. It is built by a `ServiceLoader` lookup only while 
     test (`mixin_get_service_counted_leaves_the_io_epoch_alone`).
   - With F matching any `MixinService` member, the route test fails on `getInstance`.
 
+#### On `47fb952aa` (realpack-r18)
+
+*Branch `hotspot-realpack-r18`, cut from the r17 tip. Same host class, jars and shims, 2026-12-11. The goal is
+the settled-198 set booting in one launch. This round's targets are the three file-I/O stops at Mixin config
+selection: zfastnoise, distanthorizons and do-a-barrel-roll.*
+
+**The JVM's epoch setters, traced** (every transition, box-only patch, on the settled kept set plus each mod):
+- **packet-fixer's `Properties#store`** sets the epoch for everyone. Its plugin's `onLoad` saves
+  `config/packetfixer.properties` through `Files.newOutputStream`. Fixed ([sandbox.md](sandbox.md),
+  "Properties.store"): a store from an exact `Properties` into a model stand-in stream runs as the JDK's and is
+  counted, and it makes only that file unknown.
+- **do-a-barrel-roll's `IMixinService#getLogger`.** MixinSquared, which it bundles, calls it in its registrars'
+  `<clinit>`. Fixed ([mixin.md](mixin.md)): `getLogger` answers Decaf's console log, and `ILogger`/`Level` pass.
+- **distanthorizons' `ThreadPoolExecutor#execute`**, during its own plugin's class initialisation (`DhLoggerBuilder`
+  in `AbstractDhMixinPlugin.<clinit>`, which builds its logger). After it, its config read (`Files#newInputStream`)
+  and `File#listFiles(FileFilter)` are counted. This is thread execution, so it was not built this round.
+
+**Greedy over settled-198**:
+
+| | kept | dropped |
+|---|---:|---:|
+| r17 | 186 | 12 |
+| r18 | 187 | 11 |
+
+- **zfastnoise stays in.**
+- **do-a-barrel-roll** now gets past its config read. Its next stop is `Field#setAccessible(Z)V`, refused in
+  selection: a reflection refusal (the calls lane).
+- **distanthorizons** stops as before: its own `ThreadPoolExecutor#execute` sets the epoch, then its config read is
+  counted.
+- **Still dropped:**
+  - c2me-fabric, servercore, axiom, subtle-effects, do-a-barrel-roll: reflection refusals, the calls lane;
+  - vmp-fabric: `CustomValue#getType` on a counted `getCustomValue`, the calls lane;
+  - betterend, betternether, bclib, worldweaver: wover's `CherryFoliagePlacer` codec, the codecs lane;
+  - distanthorizons: thread execution.
+- Per-mod verdicts on settled-198 are unchanged. The one launch of all 198 is still 229 / 2 / 56 / 2.
+
+**Tests and reverts**:
+- `FileProbe.r18Store*` (four rows) are in the probe table, and `mixin_api_for_mods_is_gated` has a `logger` stage.
+- Each of these reverts fails its test:
+  - the scoped store disabled;
+  - `instanceof` in place of the exact-class check;
+  - `getLogger` counted;
+  - `ILogger` counted.
+
 ### Reproduce
 
 ```
