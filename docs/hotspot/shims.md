@@ -74,6 +74,24 @@ On the 26.3 Fabric inputs of release `70d9b323f`, the rule takes the constructor
 
 `MerchantOffers(int)` and `MerchantOffers(Collection)` still refuse: `ArrayList(int)` branches, and `ArrayList(Collection)` calls `toArray`. The rest of the route table is unchanged, so no route renumbers.
 
+### Deferred: `RegistryFriendlyByteBuf`
+
+`new RegistryFriendlyByteBuf(buf, access)` now constructs: its prologue runs `FriendlyByteBuf(ByteBuf)`. But it is still counted twice. `FriendlyByteBuf(ByteBuf)`'s route hands the netty buffer to a host that cannot read it, and the usual `access`, `RegistryAccess.EMPTY`, is a counted static field. It stays counted for now.
+
+An exact model is the `ListTag` approach at a much larger scale ([bridge.md](bridge.md), "`ListTag` on its own list"). `FriendlyByteBuf` keeps its real `private final ByteBuf source` field. Of its roughly 350 public members, most are a single call on `source` (the `ByteBuf` API). The rest (`readVarInt`, `writeUtf`, the codec and NBT helpers) compose those calls with game code. So it would take three things:
+
+* a delegation table generated from the server jar's bytecode, not written by hand;
+* the composed members, either run as the real bytecode on the JVM or modelled one by one;
+* a real `RegistryAccess.EMPTY`: a frozen `ImmutableRegistryAccess(Map.of())` with its identity, and `registryAccess()` answered from the field the constructor stores.
+
+The settled set's 200 realpack jars were scanned for `new RegistryFriendlyByteBuf` (r21):
+* 12 jars construct one.
+* 6 read or write the new buffer in the same method: AdvancedLootInfo, Jade, REI, Architectury, BadPackets and VillagerTradingPlus.
+* 5 only hand it on, to a subclass (CreativeCore's `CreativeByteBuf`), a codec or a packet method: CreativeCore, ResourcefulLib, Immersive Armors, Jamlib and Tom's Storage.
+* Cardinal Components' 4 constructing classes did not split into methods in the scan.
+
+Every use is packet encoding or decoding. No jar builds one and discards it, so making only the constructor exact would not save a count.
+
 ## Pinned releases
 
 The parity board (`tools/hotspot_parity.py`'s `SHIM_ARCHIVES`), the pack benches and the scale bench (`tools/hotspot_pack_bench.py`) download one release per surface from agentbox storage (`decaf-hotspot-shims/<release>/<group>.tgz`) and check its SHA-256:
@@ -117,6 +135,8 @@ The jar's 2,677 `$$Impl` adapters also differ, with the same three kinds. The ru
 > * If a mod catches it (`catch (Throwable)`, `Error` or `LinkageError`), the refusal disappears, and the launch can still end `ran-clean`.
 >
 > Regenerate the release with `--abi boxed` before relying on any NeoForge-on-HotSpot verdict.
+>
+> **So HotSpot refuses it (gamemodels r21).** `decaf-hotspot run --kind neoforge[-client]` reads the facts first. If their surface digest is `70d9b323f`'s (`b8440b04…`, in `loader::neoforge::STALE_SURFACES`), the run stops before the jar is opened, the host seeded or a VM created. Without `--facts-json` it exits with `refused: stale NeoForge shim release 70d9b323f: …`; with it, it publishes a `refused` census with that reason. A regenerated release has a new digest and runs. The test is `loader::neoforge::stale_surface_tests`.
 
 ## Verification
 
