@@ -1945,11 +1945,16 @@ public final class LibPropsProbe {
     public static void guavaUserDirCounted() { kept = StandardSystemProperty.USER_DIR.value(); }
     public static void lang3UserDirFieldCounted() { kept = SystemUtils.USER_DIR; }
     public static void lang3ClassPathFieldCounted() { kept = SystemUtils.JAVA_CLASS_PATH; }
+    public static void lang3VmInfoFieldCounted() { kept = SystemUtils.JAVA_VM_INFO; }
+    public static void lang3UserTimezoneFieldCounted() { kept = SystemUtils.USER_TIMEZONE; }
     public static void lang3UserDirReflectCounted() throws Exception {
         kept = SystemUtils.class.getField("USER_DIR").get(null).toString();
     }
     public static void lang3GetUserDirCounted() { kept = SystemUtils.getUserDir(); }
     public static void lang3PropsGetUserDirCounted() { kept = SystemProperties.getUserDir(); }
+    public static void lang3PropsGetVmInfoCounted() { kept = SystemProperties.getJavaVmInfo(); }
+    public static void lang3PropsGetStdOutEncCounted() { kept = SystemProperties.getStdOutEncoding(); }
+    public static void lang3PropsGetUserTzCounted() { kept = SystemProperties.getUserTimezone(); }
     public static void lang3PropsGetClassPathCounted() { kept = SystemProperties.getProperty("java.class.path"); }
     public static void log4jDecafCacheCounted() {
         kept = PropertiesUtil.getProperties().getStringProperty("decaf.rewrite.cache");
@@ -2021,6 +2026,14 @@ public final class LibPropsProbe {
             "org/apache/commons/lang3/SystemUtils#JAVA_CLASS_PATHLjava/lang/String;",
         ),
         (
+            "lang3VmInfoFieldCounted",
+            "org/apache/commons/lang3/SystemUtils#JAVA_VM_INFOLjava/lang/String;",
+        ),
+        (
+            "lang3UserTimezoneFieldCounted",
+            "org/apache/commons/lang3/SystemUtils#USER_TIMEZONELjava/lang/String;",
+        ),
+        (
             "lang3UserDirReflectCounted",
             "java/lang/reflect/Field#get(Ljava/lang/Object;)Ljava/lang/Object;",
         ),
@@ -2031,6 +2044,18 @@ public final class LibPropsProbe {
         (
             "lang3PropsGetUserDirCounted",
             "org/apache/commons/lang3/SystemProperties#getUserDir()Ljava/lang/String;",
+        ),
+        (
+            "lang3PropsGetVmInfoCounted",
+            "org/apache/commons/lang3/SystemProperties#getJavaVmInfo()Ljava/lang/String;",
+        ),
+        (
+            "lang3PropsGetStdOutEncCounted",
+            "org/apache/commons/lang3/SystemProperties#getStdOutEncoding()Ljava/lang/String;",
+        ),
+        (
+            "lang3PropsGetUserTzCounted",
+            "org/apache/commons/lang3/SystemProperties#getUserTimezone()Ljava/lang/String;",
         ),
         (
             "lang3PropsGetClassPathCounted",

@@ -2612,12 +2612,6 @@ public class SysProps {
         if (!Boolean.getBoolean("log4j2.formatMsgNoLookups")) throw new AssertionError("bool log4j2.formatMsgNoLookups");
         if (!"true".equals(System.getProperties().getProperty("log4j2.formatMsgNoLookups"))) throw new AssertionError("props log4j2");
         if (!System.getProperties().containsKey("log4j2.formatMsgNoLookups")) throw new AssertionError("containsKey log4j2");
-        if (!"net.fabricmc.loader.impl.launch.knot.MixinServiceKnotBootstrap"
-                .equals(System.getProperty("mixin.bootstrapService"))) throw new AssertionError("mixin.bootstrapService");
-        if (!"net.fabricmc.loader.impl.launch.knot.MixinServiceKnot"
-                .equals(System.getProperty("mixin.service"))) throw new AssertionError("mixin.service");
-        if (!"net.fabricmc.loader.impl.launch.knot.MixinServiceKnot"
-                .equals(System.getProperties().get("mixin.service"))) throw new AssertionError("props mixin.service");
 
         // (b2) Stock dedicated-server unset keys (null / default / false)
         if (System.getProperty("fabric-api.datagen") != null) throw new AssertionError("fabric-api.datagen");
@@ -2633,16 +2627,6 @@ public class SysProps {
         if (System.getProperty("max.bg.threads") != null) throw new AssertionError("max.bg.threads");
         if (Integer.getInteger("max.bg.threads", 4).intValue() != 4) throw new AssertionError("int max.bg.threads");
         if (System.getProperty("bundlerMainClass") != null) throw new AssertionError("bundlerMainClass");
-        if (System.getProperty("minecraft.launcher.brand") != null) throw new AssertionError("minecraft.launcher.brand");
-        if (System.getProperty("com.mojang.test") != null) throw new AssertionError("com.mojang");
-        if (System.getProperty("net.minecraft.test") != null) throw new AssertionError("net.minecraft");
-        if (System.getProperty("com.google.test") != null) throw new AssertionError("com.google");
-        if (System.getProperty("guava.test") != null) throw new AssertionError("guava");
-        if (System.getProperty("org.apache.commons.test") != null) throw new AssertionError("org.apache.commons");
-        if (System.getProperty("slf4j.detectLoggerNameMismatch") != null) throw new AssertionError("slf4j");
-        if (System.getProperty("org.slf4j.test") != null) throw new AssertionError("org.slf4j");
-        if (System.getProperty("joml.test") != null) throw new AssertionError("joml");
-        if (System.getProperty("oshi.test") != null) throw new AssertionError("oshi");
     }
 
     // (b) Launch-dependent / reserved writes
@@ -2662,11 +2646,22 @@ public class SysProps {
     public static void reservedGetIntegerNetty() { kept = Integer.getInteger("io.netty.allocator.maxOrder", 9); }
     public static void reservedGetLong() { kept = Long.getLong("sun.misc.reserved", 1L); }
 
-    // (b3) Launch-dependent / JVM-cached reads (stay counted)
+    // (b3) Launch-dependent / JVM-cached / M1 flag-and-console-dependent reads (stay counted)
     public static void readClassPath() { kept = System.getProperty("java.class.path"); }
     public static void readJnaTmpdir() { kept = System.getProperty("jna.tmpdir"); }
     public static void readHeadlessBool() { kept = Boolean.getBoolean("java.awt.headless"); }
     public static void readFabricGameJarPath() { kept = System.getProperty("fabric.gameJarPath"); }
+    public static void readFabricGameJarPathServer() { kept = System.getProperty("fabric.gameJarPath.server"); }
+    public static void readMixinService() { kept = System.getProperty("mixin.service"); }
+    public static void readMixinBootstrapService() { kept = System.getProperty("mixin.bootstrapService"); }
+    public static void readMinecraftLauncherBrand() { kept = System.getProperty("minecraft.launcher.brand"); }
+    public static void readVmCompressedOops() { kept = System.getProperty("java.vm.compressedOopsMode"); }
+    public static void readVmInfo() { kept = System.getProperty("java.vm.info"); }
+    public static void readSunManagementCompiler() { kept = System.getProperty("sun.management.compiler"); }
+    public static void readStdoutEncoding() { kept = System.getProperty("stdout.encoding"); }
+    public static void readStderrEncoding() { kept = System.getProperty("stderr.encoding"); }
+    public static void readStdinEncoding() { kept = System.getProperty("stdin.encoding"); }
+    public static void readUserTimezone() { kept = System.getProperty("user.timezone"); }
     public static void readLog4jConfigFile() { kept = System.getProperty("log4j.configurationFile"); }
     public static void readNettyMaxOrder() { kept = System.getProperty("io.netty.allocator.maxOrder"); }
     public static void readPropsFabricGameJarPath() { kept = System.getProperties().getProperty("fabric.gameJarPath"); }
@@ -2897,6 +2892,73 @@ public class SysProps {
         (
             "read-gamejar.jar",
             "p.SysProps::readFabricGameJarPath",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-gamejar-server.jar",
+            "p.SysProps::readFabricGameJarPathServer",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-mixin-service.jar",
+            "p.SysProps::readMixinService",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-mixin-bootstrap.jar",
+            "p.SysProps::readMixinBootstrapService",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-mc-launcher-brand.jar",
+            "p.SysProps::readMinecraftLauncherBrand",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        // calls-r3 re-review M1: flag-/console-/lazy-init-dependent keys stay counted
+        (
+            "read-compressed-oops.jar",
+            "p.SysProps::readVmCompressedOops",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-vm-info.jar",
+            "p.SysProps::readVmInfo",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-mgmt-compiler.jar",
+            "p.SysProps::readSunManagementCompiler",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-stdout-enc.jar",
+            "p.SysProps::readStdoutEncoding",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-stderr-enc.jar",
+            "p.SysProps::readStderrEncoding",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-stdin-enc.jar",
+            "p.SysProps::readStdinEncoding",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-user-tz.jar",
+            "p.SysProps::readUserTimezone",
             "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
             true,
         ),

@@ -349,9 +349,10 @@ final class LibraryPolicy {
      */
     static boolean isCountedSystemUtilsField(String fieldName) {
         return switch (fieldName) {
-            case "USER_DIR", "JAVA_CLASS_PATH", "JAVA_LIBRARY_PATH", "JAVA_AWT_HEADLESS",
-                    "JAVA_AWT_FONTS", "JAVA_AWT_GRAPHICSENV", "JAVA_AWT_PRINTERJOB",
-                    "AWT_TOOLKIT", "JAVA_COMPILER", "JAVA_ENDORSED_DIRS", "JAVA_EXT_DIRS",
+            case "USER_DIR", "USER_TIMEZONE", "JAVA_CLASS_PATH", "JAVA_LIBRARY_PATH",
+                    "JAVA_VM_INFO", "JAVA_AWT_HEADLESS", "JAVA_AWT_FONTS",
+                    "JAVA_AWT_GRAPHICSENV", "JAVA_AWT_PRINTERJOB", "AWT_TOOLKIT",
+                    "JAVA_COMPILER", "JAVA_ENDORSED_DIRS", "JAVA_EXT_DIRS",
                     "JAVA_UTIL_PREFS_PREFERENCES_FACTORY" -> true;
             default -> false;
         };
@@ -380,7 +381,6 @@ final class LibraryPolicy {
             case "getJavaVendorVersion" -> "java.vendor.version";
             case "getJavaVersion" -> "java.version";
             case "getJavaVersionDate" -> "java.version.date";
-            case "getJavaVmInfo" -> "java.vm.info";
             case "getJavaVmName" -> "java.vm.name";
             case "getJavaVmSpecificationName" -> "java.vm.specification.name";
             case "getJavaVmSpecificationVendor" -> "java.vm.specification.vendor";
@@ -393,15 +393,12 @@ final class LibraryPolicy {
             case "getOsName" -> "os.name";
             case "getOsVersion" -> "os.version";
             case "getPathSeparator" -> "path.separator";
-            case "getStdErrEncoding" -> "stderr.encoding";
-            case "getStdOutEncoding" -> "stdout.encoding";
             case "getUserCountry" -> "user.country";
             case "getUserHome" -> "user.home";
             case "getUserLanguage" -> "user.language";
             case "getUserName" -> "user.name";
             case "getUserRegion" -> "user.region";
             case "getUserScript" -> "user.script";
-            case "getUserTimezone" -> "user.timezone";
             case "getUserVariant" -> "user.variant";
             default -> null;
         };

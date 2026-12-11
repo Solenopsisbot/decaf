@@ -67,8 +67,14 @@ public final class SystemProperties {
 
     /**
      * (a) JVM- and machine-intrinsic keys. Mods run inside Decaf's embedded HotSpot JVM on this
-     * machine, so reads answer exactly from a launch-start snapshot of real {@code System.props};
-     * writes stay counted and taint the key.
+     * machine (same {@code JAVA_HOME} premise), so reads answer exactly from a launch-start
+     * snapshot of real {@code System.props}; writes stay counted and taint the key.
+     *
+     * <p>Keys that depend on JVM launch flags ({@code java.vm.compressedOopsMode},
+     * {@code java.vm.info}, {@code sun.management.compiler}), console/tty redirection
+     * ({@code stdout.encoding}, {@code stderr.encoding}, {@code stdin.encoding}), or lazy
+     * initialization/environment mutation ({@code user.timezone}) are NOT here and stay (b3)
+     * launch-counted.
      */
     private static final Set<String> INTRINSIC_EXACT = Set.of(
             // OS / hardware / CPU / endianness (machine-intrinsic)
@@ -79,8 +85,7 @@ public final class SystemProperties {
             "sun.cpu.endian",                       // Host CPU byte order ("little" / "big")
             "sun.io.unicode.encoding",              // Platform UTF-16 endianness
             "sun.jnu.encoding",                     // Platform path/filename encoding
-            "sun.management.compiler",              // HotSpot JIT compiler description
-            // Embedded HotSpot JVM identity, specification, and home
+            // Embedded HotSpot JVM identity, specification, and home (same JAVA_HOME premise)
             "java.version",                         // Embedded HotSpot feature/update version (e.g. 25.0.5)
             "java.version.date",                    // Release date of embedded HotSpot
             "java.runtime.name",                    // JRE product name
@@ -96,8 +101,6 @@ public final class SystemProperties {
             "java.vm.name",                         // HotSpot VM name (e.g. OpenJDK 64-Bit Server VM)
             "java.vm.vendor",                       // HotSpot VM vendor
             "java.vm.version",                      // HotSpot VM version
-            "java.vm.info",                         // HotSpot VM mode string (e.g. mixed mode, sharing)
-            "java.vm.compressedOopsMode",           // HotSpot compressed oops mode
             "java.vm.specification.name",           // JVMS name
             "java.vm.specification.vendor",         // JVMS vendor
             "java.vm.specification.version",        // JVMS version ("25")
@@ -106,22 +109,18 @@ public final class SystemProperties {
             // Default encodings, temp dir, and platform separators
             "file.encoding",                        // Default charset name ("UTF-8" per JEP 400)
             "native.encoding",                      // Host OS native charset name
-            "stdout.encoding",                      // Standard output charset name
-            "stderr.encoding",                      // Standard error charset name
-            "stdin.encoding",                       // Standard input charset name
             "file.separator",                       // Platform path component separator ("/" or "\\")
             "path.separator",                       // Platform classpath entry separator (":" or ";")
             "line.separator",                       // Platform line terminator ("\n" or "\r\n")
             "java.io.tmpdir",                       // OS default temporary directory
-            // Host user account and default locale
+            // Host user account and default locale (user.timezone and *.format/*.display stay b3)
             "user.name",                            // Host OS user account name
             "user.home",                            // Host OS user home directory
             "user.language",                        // Host default locale language
             "user.country",                         // Host default locale country
             "user.region",                          // Optional host default locale region
             "user.variant",                         // Optional host default locale variant
-            "user.script",                          // Optional host default locale script
-            "user.timezone");                       // Optional host default timezone
+            "user.script");                         // Optional host default locale script
 
     /**
      * (b1) Stock Fabric 0.20.1 dedicated-server fixed keys: unconditionally set to fixed
@@ -130,17 +129,16 @@ public final class SystemProperties {
      * reads answer the exact constant (unless tainted); writes count and taint; parent-library
      * reads stay counted because Decaf's host JVM does not hold Fabric's/Decaf's values for these
      * keys.
+     *
+     * <p>{@code mixin.service} and {@code mixin.bootstrapService} stay in {@link #LAUNCH_COUNTED_EXACT}
+     * because they name Knot classes that Decaf does not run.
      */
     private static final Map<String, String> STOCK_FIXED = Map.of(
             // Stock dedicated server has no --gameDir, so MinecraftGameProvider#getLaunchDirectory
             // resolves "." == user.dir == FabricLoader#getGameDir() == host_path::SANDBOX_CWD.
             "user.dir", "/horizon/game",
             // fabric-loader-0.20.1.jar MinecraftGameProvider#setupLogHandler bc 0-7
-            "log4j2.formatMsgNoLookups", "true",
-            // fabric-loader-0.20.1.jar FabricMixinBootstrap#init bc 16-26
-            "mixin.bootstrapService", "net.fabricmc.loader.impl.launch.knot.MixinServiceKnotBootstrap",
-            // fabric-loader-0.20.1.jar FabricMixinBootstrap#init bc 27-37
-            "mixin.service", "net.fabricmc.loader.impl.launch.knot.MixinServiceKnot");
+            "log4j2.formatMsgNoLookups", "true");
 
     /**
      * (b3) Launch-/host-dependent exact keys (checked before {@link #STOCK_UNSET_PREFIXES}). Both
@@ -149,6 +147,19 @@ public final class SystemProperties {
     private static final Set<String> LAUNCH_COUNTED_EXACT = Set.of(
             // fabric-loader-0.20.1.jar FabricServerLauncher#setup bc 14-20: host path to server-26.3.jar
             "fabric.gameJarPath",
+            "fabric.gameJarPath.client",
+            "fabric.gameJarPath.server",
+            // fabric-loader-0.20.1.jar FabricMixinBootstrap#init: names Knot classes Decaf doesn't run
+            "mixin.bootstrapService",
+            "mixin.service",
+            // Flag-/console-/lazy-init-dependent JVM properties (calls-r3 re-review M1)
+            "java.vm.compressedOopsMode",
+            "java.vm.info",
+            "sun.management.compiler",
+            "stdout.encoding",
+            "stderr.encoding",
+            "stdin.encoding",
+            "user.timezone",
             // MC 26.3 26.3.json / JNA natives (also covered by "jna.")
             "jna.tmpdir",
             // MC 26.3 26.3.json / LWJGL natives (also covered by "org.lwjgl.")
@@ -157,7 +168,7 @@ public final class SystemProperties {
             "io.netty.native.workdir",
             // MC 26.3 logging config path (also covered by "log4j.")
             "log4j.configurationFile",
-            // Decaf Vm::create sets -Djava.awt.headless=true; JDK AWT caches headless once per JVM
+            // Decaf Vm::create sets -Djava.awt.headless=true; client/server sides differ
             "java.awt.headless",
             // Launcher JVM invocation / classpath keys (differ between real server and Decaf)
             "java.class.path",
@@ -167,16 +178,19 @@ public final class SystemProperties {
             "sun.boot.library.path");
 
     /**
-     * (b3) Launch-/host-dependent and once-per-JVM cached prefixes (for keys not in
-     * {@link #INTRINSIC_EXACT} or {@link #STOCK_FIXED}). Both reads and writes stay counted.
+     * (b3) Launch-/host-dependent, side-dependent, and once-per-JVM cached prefixes (for keys not
+     * in {@link #INTRINSIC_EXACT} or {@link #STOCK_FIXED}). Both reads and writes stay counted.
      */
     private static final String[] LAUNCH_COUNTED_PREFIXES = {
             // Non-intrinsic JDK / JVM / OS / IO / net / AWT / XML / security / JDBC namespaces
             "java.", "jdk.", "sun.", "os.", "user.", "file.", "path.", "line.",
+            "stdout.", "stderr.", "stdin.",
             "awt.", "swing.", "javax.", "com.sun.", "org.xml.", "org.w3c.",
             "org.ietf.", "org.jcp.", "org.openjdk.", "jdbc.",
             "http.", "https.", "ftp.", "socks", "networkaddress.",
             "apple.", "prism.", "glass.", "quantum.",
+            // Minecraft client/server namespaces (e.g. minecraft.launcher.*, client-side differing)
+            "com.mojang.", "net.minecraft.", "minecraft.",
             // Netty: PooledByteBufAllocator.<clinit> caches io.netty.allocator.* once per JVM in
             // parent-loaded AppClassLoader (Family.TAINT, methods PASS in LibraryMembers), so
             // per-launch isolation across launches in a shared JVM cannot be guaranteed.
@@ -186,14 +200,19 @@ public final class SystemProperties {
             // LWJGL & JNA: runtime/native path properties and per-JVM static Configuration caches.
             "org.lwjgl.",
             "jna.", "jnidispatch.",
+            // Parent-loaded third-party libraries (kept counted rather than flipping broad prefixes to null)
+            "com.google.", "guava.", "org.objectweb.", "oshi.", "joml.",
+            "com.ibm.icu.", "org.apache.commons.", "it.unimi.dsi.", "joptsimple.",
+            "slf4j.", "org.slf4j.",
             // Decaf's own runtime properties (RewriteCache, ModClassLoader, JarIndex, Rewrite, Mixin Log)
             "decaf.rewrite.", "decaf.loader.", "decaf.spike.", "decaf.mixin.", "decaf.placeholders."
     };
 
     /**
-     * (b2) Exact keys verified via {@code javap} to be unset ({@code null}) on a stock Fabric
-     * 0.20.1 dedicated-server launch ({@code java -jar fabric-server-launch.jar}, no {@code -D}
-     * flags). Direct reads answer {@code null}; writes stay counted and taint the key.
+     * (b2) Exact keys verified via {@code javap} to be unset ({@code null}) at mod entrypoint time
+     * on a stock Fabric 0.20.1 dedicated-server launch ({@code java -jar fabric-server-launch.jar},
+     * no {@code -D} flags). Direct reads answer {@code null} from the model (never Decaf's host
+     * JVM props); writes stay counted and taint the key.
      */
     private static final Set<String> STOCK_UNSET_EXACT = Set.of(
             // server-26.3.jar net.minecraft.util.Util#getMaxThreads reads only; 0 setProperty calls
@@ -202,29 +221,18 @@ public final class SystemProperties {
             "bundlerMainClass");
 
     /**
-     * (b2) Prefixes verified via {@code javap} across stock HotSpot, {@code fabric-loader-0.20.1},
-     * {@code sponge-mixin-0.17.5}, {@code fabric-api-0.168.0+26.3}, {@code server-26.3.jar}, and
-     * all 39 MC 26.3 dedicated-server library jars to be unset ({@code null}) on a stock
-     * dedicated-server launch (excluding {@link #STOCK_FIXED} and {@link #LAUNCH_COUNTED_EXACT}).
-     * Direct reads answer {@code null}; writes stay counted and taint the key.
+     * (b2) Explicit Fabric &amp; Sponge Mixin namespaces verified via {@code javap} across
+     * {@code fabric-loader-0.20.1}, {@code sponge-mixin-0.17.5}, and {@code fabric-api-0.168.0+26.3}
+     * to be unset ({@code null}) when mods run on a stock Fabric 0.20.1 dedicated-server launch
+     * (excluding {@link #LAUNCH_COUNTED_EXACT}: {@code fabric.gameJarPath*},
+     * {@code mixin.bootstrapService}, {@code mixin.service}). Broad JDK and third-party library
+     * prefixes are intentionally excluded so host- or side-dependent keys never flip to null.
      */
     private static final String[] STOCK_UNSET_PREFIXES = {
-            // Fabric Loader / Fabric API (fabric.gameJarPath is caught earlier by LAUNCH_COUNTED_EXACT)
+            // Fabric Loader / Fabric API (fabric.gameJarPath* is caught earlier by LAUNCH_COUNTED_EXACT)
             "fabric.", "fabric-api.", "fabricloader.",
-            // Sponge Mixin (mixin.bootstrapService & mixin.service are caught earlier by STOCK_FIXED)
-            "mixin.", "org.spongepowered.",
-            // Minecraft 26.3 server (0 setProperty calls in server-26.3.jar; applet/launcher are client-only)
-            "com.mojang.", "net.minecraft.", "minecraft.",
-            // Dedicated-server libraries with 0 setProperty calls and no stock-launch -D flags
-            "com.google.", "guava.",
-            "org.objectweb.",
-            "oshi.",
-            "joml.",
-            "com.ibm.icu.",
-            "org.apache.commons.",
-            "it.unimi.dsi.",
-            "joptsimple.",
-            "slf4j.", "org.slf4j."
+            // Sponge Mixin (mixin.bootstrapService & mixin.service are caught earlier by LAUNCH_COUNTED_EXACT)
+            "mixin.", "org.spongepowered."
     };
 
     private SystemProperties() {}
@@ -277,10 +285,18 @@ public final class SystemProperties {
     static boolean canLibraryRead(ClassLoader loader, String key) {
         if (key == null) return true;
         if (isLaunchCounted(key) || isStockFixed(key)) return false;
-        if (isStockUnset(key) && java.lang.System.getProperty(key) != null) return false;
         State state;
+        boolean writtenByLaunch;
         synchronized (STATES) {
             state = STATES.get(loader);
+            writtenByLaunch = HOST_ORIGINALS.containsKey(key);
+        }
+        if (isStockUnset(key)) {
+            if (java.lang.System.getProperty(key) != null) return false;
+        } else if (!isIntrinsic(key)) {
+            // Condition 5: a (c) key that already existed on Decaf's host JVM before this launch
+            // wrote it must never leak Decaf's ambient -D value to a parent library.
+            if (!writtenByLaunch && java.lang.System.getProperty(key) != null) return false;
         }
         if (state == null) return true;
         synchronized (state) {
@@ -334,15 +350,18 @@ public final class SystemProperties {
         if (fixed != null) {
             return new OverlayLookup(OverlayStatus.SET, fixed);
         }
-        String hostVal = java.lang.System.getProperty(key);
         if (isStockUnset(key)) {
+            // Condition 5: null/unset comes strictly from the stock-launch model, never host props.
+            return new OverlayLookup(OverlayStatus.UNSET, null);
+        }
+        if (isIntrinsic(key)) {
+            String hostVal = java.lang.System.getProperty(key);
             return hostVal == null
                     ? new OverlayLookup(OverlayStatus.UNSET, null)
-                    : new OverlayLookup(OverlayStatus.UNKNOWN, null);
+                    : new OverlayLookup(OverlayStatus.SET, hostVal);
         }
-        return hostVal == null
-                ? new OverlayLookup(OverlayStatus.UNSET, null)
-                : new OverlayLookup(OverlayStatus.SET, hostVal);
+        // Untainted (c) key with no active launch state: unset in the model.
+        return new OverlayLookup(OverlayStatus.UNSET, null);
     }
 
     private static OverlayLookup lookupLocked(State state, String key) {
@@ -363,10 +382,8 @@ public final class SystemProperties {
             return new OverlayLookup(OverlayStatus.SET, fixed);
         }
         if (isStockUnset(key)) {
-            String hostVal = java.lang.System.getProperty(key);
-            return hostVal == null
-                    ? new OverlayLookup(OverlayStatus.UNSET, null)
-                    : new OverlayLookup(OverlayStatus.UNKNOWN, null);
+            // Condition 5: unset comes strictly from the stock-launch model, never host props.
+            return new OverlayLookup(OverlayStatus.UNSET, null);
         }
         if (state.properties != null) {
             Object raw = state.properties.getInternal(key);
@@ -389,10 +406,9 @@ public final class SystemProperties {
             }
             return new OverlayLookup(OverlayStatus.UNSET, null);
         }
-        String hostVal = java.lang.System.getProperty(key);
-        return hostVal == null
-                ? new OverlayLookup(OverlayStatus.UNSET, null)
-                : new OverlayLookup(OverlayStatus.SET, hostVal);
+        // Condition 5: an untainted (c) key not yet initialized in the overlay is unset in the
+        // model; never fall back to Decaf's host System.props.
+        return new OverlayLookup(OverlayStatus.UNSET, null);
     }
 
     /** Convenience wrapper for {@link #lookup(ClassLoader, String)} on the active launch loader. */
@@ -516,9 +532,8 @@ public final class SystemProperties {
         return switch (owner) {
             case "java/lang/System" -> switch (name) {
                 case "lineSeparator" -> {
-                    if (state.isTainted("line.separator")) {
-                        yield Boundary.counted(owner, name, desc, String.class);
-                    }
+                    // JDK 25 System.lineSeparator() returns the immutable initPhase1 constant
+                    // regardless of subsequent System.setProperty("line.separator", ...) calls.
                     yield state.intrinsicSnapshot.getOrDefault("line.separator", java.lang.System.lineSeparator());
                 }
                 case "getProperties" -> {
