@@ -797,8 +797,8 @@ fn mixin_get_service_counted_leaves_the_io_epoch_alone() {
         name: "getService".into(),
         descriptor: "()Lorg/spongepowered/asm/service/IMixinService;".into(),
     };
-    let mut session = session();
-    let mut ctx = session.enter();
+    let mut first = session();
+    let mut ctx = first.enter();
     ctx.note_counted_call(&get_service, OperandTier::Pure);
     let (_, added) = open(&mut ctx, OTHER);
     assert_eq!(added, 0, "getService leaves the file model known");
@@ -814,8 +814,8 @@ fn mixin_get_service_counted_leaves_the_io_epoch_alone() {
             ..get_service.clone()
         },
     ] {
-        let mut session = session();
-        let mut ctx = session.enter();
+        let mut fresh = session();
+        let mut ctx = fresh.enter();
         ctx.note_counted_call(&near, OperandTier::Pure);
         let (_, added) = open(&mut ctx, OTHER);
         assert_eq!(added, 1, "{}#{} sets the epoch", near.owner, near.name);
