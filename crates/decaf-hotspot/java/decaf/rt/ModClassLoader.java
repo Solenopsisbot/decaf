@@ -4,11 +4,14 @@ import static java.lang.constant.ConstantDescs.*;
 
 import decaf.rt.sandbox.ClassInputs;
 import decaf.rt.sandbox.Boundary;
+import decaf.rt.sandbox.ModThreads;
 import decaf.rt.sandbox.Rewrite;
 import decaf.rt.sandbox.RewriteCache;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.classfile.AnnotationValue;
+import java.lang.classfile.Attributes;
 import java.lang.classfile.ClassBuilder;
 import java.lang.classfile.ClassElement;
 import java.lang.classfile.ClassFileVersion;
@@ -20,6 +23,7 @@ import java.lang.classfile.ClassModel;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.CodeModel;
 import java.lang.classfile.Instruction;
+import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.instruction.DiscontinuedInstruction;
@@ -27,6 +31,7 @@ import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.LookupSwitchInstruction;
+import java.lang.classfile.instruction.ReturnInstruction;
 import java.lang.classfile.instruction.TableSwitchInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDesc;
@@ -425,7 +430,10 @@ public class ModClassLoader extends URLClassLoader {
             Scale.end(Scale.REWRITE);
         }
         recordTransformNanos(System.nanoTime() - t0);
-        return timedDefine(name, bytes, bytes != woven);
+        Class<?> defined = timedDefine(name, bytes, bytes != woven);
+        // Stage 1 (M13'): define-time class -> root mod owner mapping without CodeSource.
+        ModThreads.recordClassOwner(defined, url.toString());
+        return defined;
     }
 
     /** H9: {@link #transform(byte[])} as the REWRITE phase. */
@@ -659,6 +667,8 @@ public class ModClassLoader extends URLClassLoader {
         ClassFile cf = bumpVersion
                 ? rewriteClassFile.withOptions(ClassFile.StackMapsOption.GENERATE_STACK_MAPS)
                 : rewriteClassFile;
+        boolean pluginClass = isPluginClass(cm);
+        String superInternal = cm.superclass().map(c -> c.asInternalName()).orElse("");
         Rewrite.Pass sandboxPass = sandbox.forClass(cm);
         byte[] out;
         try {
@@ -668,21 +678,34 @@ public class ModClassLoader extends URLClassLoader {
                     if (bumpVersion && ce instanceof ClassFileVersion) {
                         clb.withVersion(ClassFile.JAVA_7_VERSION, 0);
                     } else if (ce instanceof MethodModel mm && methods.contains(methodKey(mm))) {
-                        String source = cls + "#" + mm.methodName().stringValue();
+                        String mName = mm.methodName().stringValue();
+                        String mDesc = mm.methodType().stringValue();
+                        String source = cls + "#" + mName;
+                        String merged = mixinMergedOwner(mm);
+                        Rewrite.setMethodOriginClass(merged != null ? merged : cls);
+                        boolean wrapCallback = pluginClass && Rewrite.isMixinPluginCallback(mName, mDesc);
+                        boolean wrapCtor = pluginClass && mName.equals("<init>");
                         int[] offset = {0};
                         clb.transformMethod(mm, (mb, me) -> {
                             if (me instanceof CodeModel code) {
-                                mb.transformCode(code, (cob, coe) -> {
-                                    int siteOffset = offset[0];
-                                    if (coe instanceof Instruction ins) {
-                                        offset[0] = advanceOffset(siteOffset, ins);
-                                    }
-                                    rewrite(cob, coe, source, siteOffset, sandboxPass);
-                                });
+                                if (wrapCallback) {
+                                    wrapPluginCallback(mb, code, mName, source, offset, sandboxPass);
+                                } else if (wrapCtor) {
+                                    wrapPluginConstructor(mb, code, cls, superInternal, source, offset, sandboxPass);
+                                } else {
+                                    mb.transformCode(code, (cob, coe) -> {
+                                        int siteOffset = offset[0];
+                                        if (coe instanceof Instruction ins) {
+                                            offset[0] = advanceOffset(siteOffset, ins);
+                                        }
+                                        rewrite(cob, coe, source, siteOffset, sandboxPass);
+                                    });
+                                }
                             } else {
                                 mb.with(me);
                             }
                         });
+                        Rewrite.setMethodOriginClass(cls);
                     } else if (bumpVersion && ce instanceof MethodModel mm && mm.code().isPresent()) {
                         clb.transformMethod(mm, (mb, me) -> {
                             if (me instanceof CodeModel code) {
@@ -733,21 +756,167 @@ public class ModClassLoader extends URLClassLoader {
      * {@code CompoundElement.elementList()}. Checks cheap O(1) guards first and short-circuits
      * once a rewritten instruction is found.
      */
+    private static final ClassDesc MOD_THREADS_CD = ClassDesc.of("decaf.rt.sandbox.ModThreads");
+    private static final MethodTypeDesc PUSH_PLUGIN_ORIGIN =
+            MethodTypeDesc.of(CD_void, CD_Class, CD_String);
+    private static final MethodTypeDesc POP_DISPATCH_ORIGIN = MethodTypeDesc.of(CD_void);
+
+    /** Stage 1 (m17): read {@code @MixinMerged(mixin = ...)} internal class name if present. */
+    private static String mixinMergedOwner(MethodModel mm) {
+        var opt = mm.findAttribute(Attributes.runtimeVisibleAnnotations());
+        if (opt.isEmpty()) return null;
+        for (var ann : opt.get().annotations()) {
+            if (!ann.className().equalsString("Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;")) {
+                continue;
+            }
+            for (var evp : ann.elements()) {
+                if (evp.name().equalsString("mixin")
+                        && evp.value() instanceof AnnotationValue.OfString s) {
+                    return s.stringValue().replace('.', '/');
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Stage 1 (M12', m20): cheap O(1) trigger before checking IMixinConfigPlugin hierarchy. */
+    private boolean isPluginClass(ClassModel cm) {
+        String cls = cm.thisClass().asInternalName();
+        if (!ModThreads.pluginModsFor(cls).isEmpty()) return true;
+        for (var iface : cm.interfaces()) {
+            if (iface.asInternalName().equals("org/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin")) {
+                return true;
+            }
+        }
+        for (MethodModel mm : cm.methods()) {
+            if (mm.code().isPresent() && Rewrite.isMixinPluginCallback(
+                    mm.methodName().stringValue(), mm.methodType().stringValue())) {
+                return sandbox.isMixinPlugin(cls);
+            }
+        }
+        return false;
+    }
+
+    /** Stage 1 (M12', m20): wrap a Mixin plugin callback with pushPluginOrigin(this.getClass(), name) / finally pop. */
+    private void wrapPluginCallback(
+            java.lang.classfile.MethodBuilder mb, CodeModel code, String callbackName,
+            String source, int[] offset, Rewrite.Pass sandboxPass) {
+        mb.transformCode(code, new java.lang.classfile.CodeTransform() {
+            Label tryStart;
+            Label tryEnd;
+            Label catchHandler;
+
+            @Override
+            public void atStart(CodeBuilder cob) {
+                tryStart = cob.newLabel();
+                tryEnd = cob.newLabel();
+                catchHandler = cob.newLabel();
+                cob.aload(0)
+                   .invokevirtual(CD_Object, "getClass", MethodTypeDesc.of(CD_Class))
+                   .ldc(callbackName)
+                   .invokestatic(MOD_THREADS_CD, "pushPluginOrigin", PUSH_PLUGIN_ORIGIN)
+                   .labelBinding(tryStart);
+            }
+
+            @Override
+            public void accept(CodeBuilder cob, CodeElement coe) {
+                int siteOffset = offset[0];
+                if (coe instanceof Instruction ins) {
+                    offset[0] = advanceOffset(siteOffset, ins);
+                }
+                if (coe instanceof ReturnInstruction) {
+                    cob.invokestatic(MOD_THREADS_CD, "popDispatchOrigin", POP_DISPATCH_ORIGIN);
+                    cob.with(coe);
+                    return;
+                }
+                rewrite(cob, coe, source, siteOffset, sandboxPass);
+            }
+
+            @Override
+            public void atEnd(CodeBuilder cob) {
+                cob.labelBinding(tryEnd)
+                   .exceptionCatchAll(tryStart, tryEnd, catchHandler)
+                   .labelBinding(catchHandler)
+                   .invokestatic(MOD_THREADS_CD, "popDispatchOrigin", POP_DISPATCH_ORIGIN)
+                   .athrow();
+            }
+        });
+    }
+
+    /** Stage 1 (M12', m20): wrap a Mixin plugin {@code <init>} after super/this init with pushPluginOrigin / finally pop. */
+    private void wrapPluginConstructor(
+            java.lang.classfile.MethodBuilder mb, CodeModel code, String cls, String superInternal,
+            String source, int[] offset, Rewrite.Pass sandboxPass) {
+        mb.transformCode(code, new java.lang.classfile.CodeTransform() {
+            boolean pushed;
+            Label tryStart;
+            Label tryEnd;
+            Label catchHandler;
+
+            @Override
+            public void accept(CodeBuilder cob, CodeElement coe) {
+                int siteOffset = offset[0];
+                if (coe instanceof Instruction ins) {
+                    offset[0] = advanceOffset(siteOffset, ins);
+                }
+                if (!pushed && coe instanceof InvokeInstruction inv
+                        && inv.opcode() == Opcode.INVOKESPECIAL
+                        && inv.name().equalsString("<init>")
+                        && (inv.owner().asInternalName().equals(superInternal)
+                                || inv.owner().asInternalName().equals(cls))) {
+                    rewrite(cob, coe, source, siteOffset, sandboxPass);
+                    pushed = true;
+                    tryStart = cob.newLabel();
+                    tryEnd = cob.newLabel();
+                    catchHandler = cob.newLabel();
+                    cob.aload(0)
+                       .invokevirtual(CD_Object, "getClass", MethodTypeDesc.of(CD_Class))
+                       .ldc("<init>")
+                       .invokestatic(MOD_THREADS_CD, "pushPluginOrigin", PUSH_PLUGIN_ORIGIN)
+                       .labelBinding(tryStart);
+                    return;
+                }
+                if (pushed && coe instanceof ReturnInstruction) {
+                    cob.invokestatic(MOD_THREADS_CD, "popDispatchOrigin", POP_DISPATCH_ORIGIN);
+                    cob.with(coe);
+                    return;
+                }
+                rewrite(cob, coe, source, siteOffset, sandboxPass);
+            }
+
+            @Override
+            public void atEnd(CodeBuilder cob) {
+                if (pushed) {
+                    cob.labelBinding(tryEnd)
+                       .exceptionCatchAll(tryStart, tryEnd, catchHandler)
+                       .labelBinding(catchHandler)
+                       .invokestatic(MOD_THREADS_CD, "popDispatchOrigin", POP_DISPATCH_ORIGIN)
+                       .athrow();
+                }
+            }
+        });
+    }
+
     protected Set<String> rewrittenMethods(ClassModel cm) {
+        boolean pluginClass = isPluginClass(cm);
         Set<String> methods = null;
         for (MethodModel mm : cm.methods()) {
             var opt = mm.code();
             if (opt.isEmpty()) continue;
-            boolean found = false;
-            for (CodeElement e : opt.get()) {
-                if (sandbox.fastNeeds(e)
-                        || needsCustomRewrite(e)
-                        || e instanceof InvokeDynamicInstruction idi && (isLambda(idi) || sandbox.needsInvokeDynamic(idi))
-                        || e instanceof InvokeInstruction call
-                            && (fullFields != null && fullFields.routedOwner(call) != null || sandbox.needsInvoke(call))
-                        || e instanceof FieldInstruction fi && rewritesField(fi)) {
-                    found = true;
-                    break;
+            boolean found = pluginClass && (mm.methodName().equalsString("<init>")
+                    || Rewrite.isMixinPluginCallback(
+                            mm.methodName().stringValue(), mm.methodType().stringValue()));
+            if (!found) {
+                for (CodeElement e : opt.get()) {
+                    if (sandbox.fastNeeds(e)
+                            || needsCustomRewrite(e)
+                            || e instanceof InvokeDynamicInstruction idi && (isLambda(idi) || sandbox.needsInvokeDynamic(idi))
+                            || e instanceof InvokeInstruction call
+                                && (fullFields != null && fullFields.routedOwner(call) != null || sandbox.needsInvoke(call))
+                            || e instanceof FieldInstruction fi && rewritesField(fi)) {
+                        found = true;
+                        break;
+                    }
                 }
             }
             if (found) {

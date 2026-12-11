@@ -77,6 +77,10 @@ impl Drop for Archives {
 
 pub struct Plan {
     pub paths: Vec<String>,
+    /// Stage 1 (M13'): per-jar comma-separated sorted surviving root ancestor mod IDs, 1-to-1
+    /// with `paths`, passed to `ModThreads.registerJarOwners` so nested/shared JiJ jars attribute
+    /// to every surviving root mod that ships them (no `CodeSource`).
+    jar_owner_mods: Vec<String>,
     pub entries: Vec<(String, Entrypoint)>,
     pub configs: Vec<Value>,
     refused_classes: Vec<String>,
@@ -113,6 +117,7 @@ impl Plan {
     fn rehome(self) -> Self {
         Self {
             paths: self.paths.to_vec(),
+            jar_owner_mods: self.jar_owner_mods.to_vec(),
             entries: self
                 .entries
                 .iter()
@@ -181,6 +186,14 @@ impl Plan {
         super::install_game_logging(env, logging)?;
         self.game_logging_ms = crate::ms(t_log);
         let jars = crate::jstrings(env, &self.paths)?;
+        let owner_mods = crate::jstrings(env, &self.jar_owner_mods)?;
+        env.call_static_method(
+            "decaf/rt/sandbox/ModThreads",
+            "registerJarOwners",
+            "([Ljava/lang/String;[Ljava/lang/String;)V",
+            &[JValue::Object(&jars), JValue::Object(&owner_mods)],
+        )
+        .map_err(|_| crate::java_error(env))?;
         let refused = crate::jstrings(env, &self.refused_classes)?;
         let counted = crate::jstrings(env, &self.counted_classes)?;
         let weave_refused = crate::jstrings(env, &self.weave_refused)?;
@@ -905,6 +918,47 @@ fn resolve(
                 }),
         );
     }
+    // Stage 1 (M13'): compute surviving root ancestor mod IDs for every jar in `urls`
+    // (1-to-1 with `Plan.paths`), resolving nested and shared JiJ archives transitively.
+    let root_id_set: BTreeSet<String> = selection
+        .roots
+        .iter()
+        .map(|(_, id, _)| id.clone())
+        .collect();
+    let nested_parents_map: BTreeMap<String, Vec<String>> = selection
+        .nested
+        .iter()
+        .map(|n| (n.id.clone(), n.parents.clone()))
+        .collect();
+    let mut jar_owner_mods: Vec<String> = Vec::with_capacity(urls.len());
+    for (_, id, _) in &selection.roots {
+        jar_owner_mods.push(id.clone());
+    }
+    for nested in &selection.nested {
+        let mut roots_found = BTreeSet::new();
+        let mut stack: Vec<String> = nested.parents.clone();
+        let mut seen = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            if root_id_set.contains(&cur) {
+                roots_found.insert(cur);
+            } else if let Some(parents) = nested_parents_map.get(&cur)
+                && !parents.is_empty()
+            {
+                for p in parents {
+                    stack.push(p.clone());
+                }
+            } else if !cur.is_empty() {
+                roots_found.insert(cur);
+            }
+        }
+        if roots_found.is_empty() {
+            roots_found.insert(nested.id.clone());
+        }
+        jar_owner_mods.push(roots_found.into_iter().collect::<Vec<_>>().join(","));
+    }
     let exact_builtins: BTreeMap<String, String> = selection.builtins.iter().cloned().collect();
     drop(selection);
     drop_colliding_nested(&mut exact_jars, root_paths.len());
@@ -1186,6 +1240,7 @@ fn resolve(
         host,
         Plan {
             paths: urls,
+            jar_owner_mods,
             entries,
             configs,
             refused_classes: refused_classes.into_iter().collect(),

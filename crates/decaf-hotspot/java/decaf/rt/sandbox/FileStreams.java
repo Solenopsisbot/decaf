@@ -124,7 +124,14 @@ public final class FileStreams {
      * see the JDK type. The channel streams' JDK classes are internal to {@code java.base}.
      */
     public static Class<?> jdkClass(Class<?> type) {
-        if (type == null || type.getEnclosingClass() != FileStreams.class) return type;
+        if (type == null) return null;
+        // Stage 1 (B2'b, m9): CommonPoolWorker stands in for ForkJoinPool's internal
+        // InnocuousForkJoinWorkerThread; exposing its real class would leak Decaf's class name.
+        if (ModThreads.isCommonPoolWorkerClass(type)) {
+            return (Class<?>) Boundary.counted(
+                    "java/util/concurrent/ForkJoinWorkerThread", "getClass", "()Ljava/lang/Class;", Class.class);
+        }
+        if (type.getEnclosingClass() != FileStreams.class) return type;
         if (type == Output.class) return FileOutputStream.class;
         if (type == Input.class) return FileInputStream.class;
         if (type == TextOutput.class) return FileWriter.class;

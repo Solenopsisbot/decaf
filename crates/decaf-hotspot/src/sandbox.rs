@@ -100,7 +100,367 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
             },
         ],
     )
-    .map_err(|e| format!("RegisterNatives (sandbox): {e}"))
+    .map_err(|e| format!("RegisterNatives (sandbox): {e}"))?;
+    register_mod_threads(env)
+}
+
+fn register_mod_threads(env: &mut JNIEnv<'_>) -> Result<(), String> {
+    env.register_native_methods(
+        "decaf/rt/sandbox/ModThreads",
+        &[
+            NativeMethod {
+                name: "bindWorkerNative".into(),
+                sig: "(JJ[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z".into(),
+                fn_ptr: mt_bind_worker as *mut c_void,
+            },
+            NativeMethod {
+                name: "enterTaskWindowNative".into(),
+                sig: "(JJ[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V".into(),
+                fn_ptr: mt_enter_task_window as *mut c_void,
+            },
+            NativeMethod {
+                name: "exitTaskWindowNative".into(),
+                sig: "(JJ)[Ljava/lang/Object;".into(),
+                fn_ptr: mt_exit_task_window as *mut c_void,
+            },
+            NativeMethod {
+                name: "readThreadOutcomeNative".into(),
+                sig: "(JJ)[Ljava/lang/Object;".into(),
+                fn_ptr: mt_read_thread_outcome as *mut c_void,
+            },
+            NativeMethod {
+                name: "mergeOutcomeNative".into(),
+                sig: "(JJ[Ljava/lang/String;)V".into(),
+                fn_ptr: mt_merge_outcome as *mut c_void,
+            },
+            NativeMethod {
+                name: "recordAttributedCountNative".into(),
+                sig:
+                    "(J[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V"
+                        .into(),
+                fn_ptr: mt_record_attributed_count as *mut c_void,
+            },
+            NativeMethod {
+                name: "recordAttributedRefusalNative".into(),
+                sig:
+                    "(J[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"
+                        .into(),
+                fn_ptr: mt_record_attributed_refusal as *mut c_void,
+            },
+            NativeMethod {
+                name: "setTeardownInProgressNative".into(),
+                sig: "(JZ)V".into(),
+                fn_ptr: mt_set_teardown_in_progress as *mut c_void,
+            },
+            NativeMethod {
+                name: "markJvmPoisonedNative".into(),
+                sig: "(Ljava/lang/String;)V".into(),
+                fn_ptr: mt_mark_jvm_poisoned as *mut c_void,
+            },
+            NativeMethod {
+                name: "jvmPoisonedReasonNative".into(),
+                sig: "()Ljava/lang/String;".into(),
+                fn_ptr: mt_jvm_poisoned_reason as *mut c_void,
+            },
+            NativeMethod {
+                name: "isSessionActiveNative".into(),
+                sig: "()Z".into(),
+                fn_ptr: mt_is_session_active as *mut c_void,
+            },
+            NativeMethod {
+                name: "currentExecContextIdNative".into(),
+                sig: "()J".into(),
+                fn_ptr: mt_current_exec_context_id as *mut c_void,
+            },
+            NativeMethod {
+                name: "waitInFlightWorkerNatives".into(),
+                sig: "(J)Z".into(),
+                fn_ptr: mt_wait_in_flight_worker_natives as *mut c_void,
+            },
+            NativeMethod {
+                name: "modelledProcessorsNative".into(),
+                sig: "()I".into(),
+                fn_ptr: mt_modelled_processors as *mut c_void,
+            },
+        ],
+    )
+    .map_err(|e| format!("RegisterNatives (ModThreads): {e}"))
+}
+
+fn read_string_array(env: &mut JNIEnv<'_>, array: &JObjectArray<'_>) -> Vec<String> {
+    if array.is_null() {
+        return Vec::new();
+    }
+    let Ok(len) = env.get_array_length(array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(len.max(0) as usize);
+    for i in 0..len {
+        if let Ok(elem) = env.get_object_array_element(array, i) {
+            if !elem.is_null() {
+                let s = JString::from(elem);
+                if let Ok(text) = env.get_string(&s) {
+                    out.push(String::from(text));
+                }
+                let _ = env.delete_local_ref(s);
+            }
+        }
+    }
+    out
+}
+
+fn outcome_to_java<'l>(env: &mut JNIEnv<'l>, counted: u64, refusals: Vec<String>) -> jobject {
+    (|| -> jni::errors::Result<jobject> {
+        let out = env.new_object_array(2, "java/lang/Object", JObject::null())?;
+        let boxed = env.call_static_method(
+            "java/lang/Long",
+            "valueOf",
+            "(J)Ljava/lang/Long;",
+            &[JValue::Long(counted as i64)],
+        )?;
+        let boxed_obj = boxed.l()?;
+        env.set_object_array_element(&out, 0, &boxed_obj)?;
+        let _ = env.delete_local_ref(boxed_obj);
+        let arr =
+            env.new_object_array(refusals.len() as i32, "java/lang/String", JObject::null())?;
+        for (i, r) in refusals.iter().enumerate() {
+            let s = env.new_string(r)?;
+            env.set_object_array_element(&arr, i as i32, &s)?;
+            let _ = env.delete_local_ref(s);
+        }
+        env.set_object_array_element(&out, 1, &arr)?;
+        let _ = env.delete_local_ref(arr);
+        Ok(out.into_raw())
+    })()
+    .unwrap_or(std::ptr::null_mut())
+}
+
+extern "system" fn mt_bind_worker<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    session_id: i64,
+    thread_key: i64,
+    mod_ids: JObjectArray<'l>,
+    stage: JString<'l>,
+    thread_name: JString<'l>,
+) -> jni::sys::jboolean {
+    native::boundary(&mut env, 0, |env| {
+        let mods = read_string_array(env, &mod_ids);
+        let stage = if stage.is_null() {
+            String::new()
+        } else {
+            env.get_string(&stage).map(String::from).unwrap_or_default()
+        };
+        let name = if thread_name.is_null() {
+            String::new()
+        } else {
+            env.get_string(&thread_name)
+                .map(String::from)
+                .unwrap_or_default()
+        };
+        u8::from(bridge::bind_worker(
+            session_id as u64,
+            thread_key as u64,
+            mods,
+            stage,
+            name,
+        ))
+    })
+}
+
+extern "system" fn mt_enter_task_window<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    session_id: i64,
+    task_id: i64,
+    mod_ids: JObjectArray<'l>,
+    stage: JString<'l>,
+    thread_name: JString<'l>,
+) {
+    native::boundary(&mut env, (), |env| {
+        let mods = read_string_array(env, &mod_ids);
+        let stage = if stage.is_null() {
+            String::new()
+        } else {
+            env.get_string(&stage).map(String::from).unwrap_or_default()
+        };
+        let name = if thread_name.is_null() {
+            String::new()
+        } else {
+            env.get_string(&thread_name)
+                .map(String::from)
+                .unwrap_or_default()
+        };
+        bridge::enter_task_window(session_id as u64, task_id as u64, mods, stage, name);
+    });
+}
+
+extern "system" fn mt_exit_task_window<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    session_id: i64,
+    task_id: i64,
+) -> jobject {
+    native::boundary(&mut env, std::ptr::null_mut(), |env| {
+        let (counted, refusals) = bridge::exit_task_window(session_id as u64, task_id as u64);
+        outcome_to_java(env, counted, refusals)
+    })
+}
+
+extern "system" fn mt_read_thread_outcome<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    session_id: i64,
+    thread_key: i64,
+) -> jobject {
+    native::boundary(&mut env, std::ptr::null_mut(), |env| {
+        let (counted, refusals) = bridge::read_thread_outcome(session_id as u64, thread_key as u64);
+        outcome_to_java(env, counted, refusals)
+    })
+}
+
+extern "system" fn mt_merge_outcome<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    session_id: i64,
+    counted_delta: i64,
+    refusals: JObjectArray<'l>,
+) {
+    native::boundary(&mut env, (), |env| {
+        let list = read_string_array(env, &refusals);
+        bridge::merge_context_outcome(session_id as u64, counted_delta.max(0) as u64, list);
+    });
+}
+
+extern "system" fn mt_record_attributed_count<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    session_id: i64,
+    mod_ids: JObjectArray<'l>,
+    owner: JString<'l>,
+    name: JString<'l>,
+    desc: JString<'l>,
+    file_inert: jni::sys::jboolean,
+) {
+    native::boundary(&mut env, (), |env| {
+        let mods = read_string_array(env, &mod_ids);
+        let Ok(call) = member(env, owner, name, desc) else {
+            return;
+        };
+        bridge::record_attributed_count(
+            session_id as u64,
+            mods,
+            call.owner,
+            call.name,
+            call.descriptor,
+            file_inert != 0,
+        );
+    });
+}
+
+extern "system" fn mt_record_attributed_refusal<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    session_id: i64,
+    mod_ids: JObjectArray<'l>,
+    stage: JString<'l>,
+    thread_name: JString<'l>,
+    reason: JString<'l>,
+) {
+    native::boundary(&mut env, (), |env| {
+        let mods = read_string_array(env, &mod_ids);
+        let stage = if stage.is_null() {
+            String::new()
+        } else {
+            env.get_string(&stage).map(String::from).unwrap_or_default()
+        };
+        let name = if thread_name.is_null() {
+            String::new()
+        } else {
+            env.get_string(&thread_name)
+                .map(String::from)
+                .unwrap_or_default()
+        };
+        let reason = if reason.is_null() {
+            String::new()
+        } else {
+            env.get_string(&reason)
+                .map(String::from)
+                .unwrap_or_default()
+        };
+        bridge::record_attributed_refusal(session_id as u64, mods, stage, name, reason);
+    });
+}
+
+extern "system" fn mt_set_teardown_in_progress<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    session_id: i64,
+    in_progress: jni::sys::jboolean,
+) {
+    native::boundary(&mut env, (), |_| {
+        bridge::set_teardown_in_progress(session_id as u64, in_progress != 0);
+    });
+}
+
+extern "system" fn mt_mark_jvm_poisoned<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    reason: JString<'l>,
+) {
+    native::boundary(&mut env, (), |env| {
+        let text = if reason.is_null() {
+            "outlived session".to_owned()
+        } else {
+            env.get_string(&reason)
+                .map(String::from)
+                .unwrap_or_else(|_| "outlived session".to_owned())
+        };
+        bridge::mark_jvm_poisoned(text);
+    });
+}
+
+extern "system" fn mt_jvm_poisoned_reason<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jni::sys::jstring {
+    native::boundary(&mut env, std::ptr::null_mut(), |env| {
+        bridge::jvm_poisoned().map_or(std::ptr::null_mut(), |why| {
+            env.new_string(why)
+                .map_or(std::ptr::null_mut(), JString::into_raw)
+        })
+    })
+}
+
+extern "system" fn mt_is_session_active<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jni::sys::jboolean {
+    native::boundary(&mut env, 0, |_| u8::from(bridge::is_lifecycle_active()))
+}
+
+extern "system" fn mt_current_exec_context_id<'l>(mut env: JNIEnv<'l>, _: JClass<'l>) -> i64 {
+    native::boundary(&mut env, 0, |_| match bridge::current_exec_context() {
+        bridge::ExecContextId::Thread(k) => (k & 0x7fff_ffff_ffff_ffff) as i64,
+        bridge::ExecContextId::Task(id) => (id | (1u64 << 63)) as i64,
+    })
+}
+
+extern "system" fn mt_wait_in_flight_worker_natives<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    timeout_ms: i64,
+) -> jni::sys::jboolean {
+    native::boundary(&mut env, 0, |_| {
+        let timeout = std::time::Duration::from_millis(timeout_ms.max(0) as u64);
+        u8::from(crate::vm::wait_in_flight_worker_natives(timeout).is_ok())
+    })
+}
+
+extern "system" fn mt_modelled_processors<'l>(mut env: JNIEnv<'l>, _: JClass<'l>) -> i32 {
+    native::boundary(&mut env, 1, |_| {
+        std::thread::available_parallelism().map_or(1, |n| n.get() as i32)
+    })
 }
 
 /// `Boundary.jdkDataClasses`: [`horizon_native_java::JDK_DATA_CLASSES`] as binary names
@@ -215,10 +575,35 @@ fn with_model<R>(env: &mut JNIEnv<'_>, f: impl FnOnce(&mut bridge::State) -> R) 
     }
 }
 
+/// [`with_state`] for `ExecContext`-admitted natives (`refusalCount`, `refusalAt`, `writeConsole`).
+fn with_context<R>(env: &mut JNIEnv<'_>, f: impl FnOnce(&mut bridge::State) -> R) -> Option<R> {
+    match bridge::try_with_context(f) {
+        Ok(value) => Some(value),
+        Err(fail) => {
+            bridge::reject(env, fail);
+            None
+        }
+    }
+}
+
+/// [`with_model`] for `ExecContext`-admitted count natives (`Boundary.count`, Stage 1 B8).
+fn with_context_model<R>(
+    env: &mut JNIEnv<'_>,
+    f: impl FnOnce(&mut bridge::State) -> R,
+) -> Option<R> {
+    match bridge::try_with_context_model(f) {
+        Ok(value) => Some(value),
+        Err(fail) => {
+            bridge::reject(env, fail);
+            None
+        }
+    }
+}
+
 extern "system" fn refusal_count(mut env: JNIEnv<'_>, _: JClass<'_>) -> i32 {
     native::boundary(&mut env, 0, |env| {
-        let tid = std::thread::current().id();
-        with_state(env, |s| s.thread_refusal_count(tid) as i32).unwrap_or(0)
+        let exec_ctx = bridge::current_exec_context();
+        with_context(env, |s| s.context_refusal_count(exec_ctx) as i32).unwrap_or(0)
     })
 }
 
@@ -227,8 +612,8 @@ extern "system" fn refusal_at(mut env: JNIEnv<'_>, _: JClass<'_>, index: i32) ->
         if index < 0 {
             return std::ptr::null_mut();
         }
-        let tid = std::thread::current().id();
-        let text = with_state(env, |s| s.thread_refusal_at(tid, index as usize)).flatten();
+        let exec_ctx = bridge::current_exec_context();
+        let text = with_context(env, |s| s.context_refusal_at(exec_ctx, index as usize)).flatten();
         text.map_or(std::ptr::null_mut(), |text| {
             env.new_string(text)
                 .map_or(std::ptr::null_mut(), JString::into_raw)
@@ -253,9 +638,9 @@ extern "system" fn write_console<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, text: J
     native::boundary(&mut env, (), |env| {
         if let Ok(text) = env.get_string(&text) {
             let text = String::from(text);
-            // The refusal reaches the mod's write, as it would from any
-            // native on a thread the bridge did not admit.
-            let _ = with_state(env, |s| s.host().write_console(&text));
+            // Admits dispatch and bound supervised workers of the active session; unbound
+            // foreign threads still refuse, counted.
+            let _ = with_context(env, |s| s.host().write_console(&text));
         }
     })
 }
@@ -273,7 +658,7 @@ extern "system" fn count<'l>(
         let Ok(call) = member(env, owner, name, desc) else {
             return 0;
         };
-        let Some(answer) = with_model(env, |s| {
+        let Some(answer) = with_context_model(env, |s| {
             let answer = s.host().unknown_operand_call(&call);
             // Review round 5 (`io_epoch.rs`): every counted call sets the epoch unless its
             // member is file-inert at the tier Java classified its operands as

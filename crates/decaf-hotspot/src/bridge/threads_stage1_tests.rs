@@ -1,0 +1,1007 @@
+//! Stage 1 unit & integration tests (`docs/hotspot/threads.md`):
+//!
+//! Runs in a dedicated child process (`DECAF_THREADS_STAGE1_CHILD=1`) with
+//! `-Ddecaf.threads.test.hooks=1` so it owns a clean HotSpot JVM and verifies every Stage 1
+//! invariant, including:
+//! - Thread identity, `toString` + 16-path String fingerprint guards, and M19 file-epoch cleanliness
+//! - M8 200-iteration join-before-epilogue probe
+//! - B8(a), B8(b), B8(c), and M15 unified `ExecContext` isolation & inline-dependent Bridge refusal
+//! - B1''' two-thread per-`ExecContext` `observed_by`, `allOf` vs `anyOf`, and M14/M18/M19
+//!   non-merging timed waits
+//! - B3, M12', M13', m17, and m20 attribution sets, shared JiJ, `@MixinMerged`, and superclass
+//!   `<clinit>` + shared-base Mixin plugin hooks
+//! - M21 deterministic cap, `commonPool` substitute observables (B2'b, B5, m9), UEH, and
+//!   `getThreadFactory` identity.
+
+use super::{Facts, State, active_session_id, ledger_for_session, try_install, with};
+use horizon_native_java::StdHost;
+use jni::objects::{JString, JValue};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+fn write_java(root: &Path, rel: &str, src: &str) -> PathBuf {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, src).unwrap();
+    path
+}
+
+fn compile_jar(
+    work: &Path,
+    name: &str,
+    sources: &[(&str, &str)],
+    extra_cp: Option<&Path>,
+) -> PathBuf {
+    let src_dir = work.join(format!("{name}-src"));
+    let cls_dir = work.join(format!("{name}-cls"));
+    std::fs::create_dir_all(&cls_dir).unwrap();
+    let mut paths = Vec::new();
+    for (rel, content) in sources {
+        paths.push(write_java(&src_dir, rel, content));
+    }
+    let mut cmd = Command::new("javac");
+    cmd.args(["--release", "25", "-nowarn", "-d"]).arg(&cls_dir);
+    if let Some(cp) = extra_cp {
+        cmd.arg("-cp").arg(cp);
+    }
+    let out = cmd
+        .args(&paths)
+        .output()
+        .expect("invoke javac for test jar");
+    assert!(
+        out.status.success(),
+        "javac {name} failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let jar_path = work.join(format!("{name}.jar"));
+    let file = std::fs::File::create(&jar_path).unwrap();
+    let mut zip = ZipWriter::new(file);
+    fn add_dir(base: &Path, dir: &Path, zip: &mut ZipWriter<std::fs::File>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                add_dir(base, &p, zip);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("class") {
+                let rel = p
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                zip.start_file(&rel, SimpleFileOptions::default()).unwrap();
+                zip.write_all(&std::fs::read(&p).unwrap()).unwrap();
+            }
+        }
+    }
+    add_dir(&cls_dir, &cls_dir, &mut zip);
+    zip.finish().unwrap();
+    jar_path
+}
+
+const MOD_IDENTITY_SRC: &str = r#"package testmod;
+
+import java.text.MessageFormat;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+
+public final class IdentityMod {
+    public record Holder(Thread t) {}
+
+    public static final class CustomThread extends Thread {
+        public CustomThread() {
+            super("custom-sub");
+        }
+        @Override
+        public String toString() {
+            return "my-custom-worker";
+        }
+    }
+
+    public static boolean dispatchIsDaemon() {
+        return Thread.currentThread().isDaemon();
+    }
+
+    public static String dispatchName() {
+        return Thread.currentThread().getName();
+    }
+
+    public static String dispatchSetAndGetName(String next) {
+        Thread cur = Thread.currentThread();
+        cur.setName(next);
+        return cur.getName();
+    }
+
+    public static String namedThreadName() {
+        Thread t = new Thread(() -> {}, "my-worker");
+        return t.getName();
+    }
+
+    public static String customThreadToString() {
+        return new CustomThread().toString();
+    }
+
+    public static long callGetId() { return Thread.currentThread().getId(); }
+    public static long callThreadId() { return Thread.currentThread().threadId(); }
+    public static long callJulLongThreadId() { return new LogRecord(Level.INFO, "hi").getLongThreadID(); }
+    public static String callUnnamedGetName() { return new Thread(() -> {}).getName(); }
+    public static boolean callIsDaemonOn(Thread t) { return t.isDaemon(); }
+
+    public static String toStringCase(int which) {
+        Thread t = new Thread(() -> {}, "explicit-but-id-still-leaks");
+        return switch (which) {
+            case 0 -> t.toString();
+            case 1 -> "x" + t;
+            case 2 -> "" + List.of(t);
+            case 3 -> String.valueOf(t);
+            case 4 -> List.of(t).toString();
+            case 5 -> Optional.of(t).toString();
+            case 6 -> Arrays.toString(new Thread[] { t });
+            case 7 -> String.format("%s", t);
+            case 8 -> MessageFormat.format("{0}", t);
+            case 9 -> Map.entry("k", t).toString();
+            case 10 -> new AtomicReference<>(t).toString();
+            case 11 -> ((Function<Object, String>) Object::toString).apply(t);
+            case 12 -> ((Function<Object, String>) String::valueOf).apply(t);
+            case 13 -> ((Function<Object, String>) Objects::toString).apply(t);
+            case 14 -> new StringBuilder("a").insert(0, t).toString();
+            case 15 -> new Holder(t).toString();
+            default -> throw new IllegalArgumentException("bad case " + which);
+        };
+    }
+
+    public static Thread constructThreadViaNew() {
+        return new Thread(() -> {});
+    }
+}
+"#;
+
+const MIXIN_STUBS_SRC: &str = r#"package org.spongepowered.asm.mixin.extensibility;
+
+import java.util.List;
+import java.util.Set;
+
+public interface IMixinConfigPlugin {
+    void onLoad(String mixinPackage);
+    String getRefMapperConfig();
+    boolean shouldApplyMixin(String targetClassName, String mixinClassName);
+    void acceptTargets(Set<String> myTargets, Set<String> otherTargets);
+    List<String> getMixins();
+}
+"#;
+
+const MIXIN_MERGED_STUB_SRC: &str = r#"package org.spongepowered.asm.mixin.transformer.meta;
+
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+
+@Retention(RetentionPolicy.RUNTIME)
+public @interface MixinMerged {
+    String mixin();
+}
+"#;
+
+const SHARED_PLUGIN_BASE_SRC: &str = r#"package pluginlib;
+
+import java.util.List;
+import java.util.Set;
+import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
+
+public abstract class AbstractSharedPlugin implements IMixinConfigPlugin {
+    public static Thread clinitThread;
+    public static Thread lastOnLoadThread;
+
+    static {
+        clinitThread = new Thread(() -> {}, "plugin-clinit-thread");
+    }
+
+    @Override
+    public void onLoad(String mixinPackage) {
+        lastOnLoadThread = new Thread(() -> {}, "plugin-onload-" + mixinPackage);
+    }
+
+    @Override public String getRefMapperConfig() { return null; }
+    @Override public boolean shouldApplyMixin(String t, String m) { return true; }
+    @Override public void acceptTargets(Set<String> a, Set<String> b) {}
+    @Override public List<String> getMixins() { return null; }
+}
+"#;
+
+const PLUGIN_MOD1_SRC: &str = r#"package pluginmod1;
+public final class Mod1Plugin extends pluginlib.AbstractSharedPlugin {}
+"#;
+
+const PLUGIN_MOD2_SRC: &str = r#"package pluginmod2;
+public final class Mod2Plugin extends pluginlib.AbstractSharedPlugin {}
+"#;
+
+const MIXIN_MERGED_TARGET_SRC: &str = r#"package targetmod;
+
+import org.spongepowered.asm.mixin.transformer.meta.MixinMerged;
+
+public final class WovenTarget {
+    @MixinMerged(mixin = "com.example.mixinmod.InjectedMixin")
+    public static Thread injectedConstruct() {
+        return new Thread(() -> {}, "mixin-injected-thread");
+    }
+}
+"#;
+
+const STAGE1_PROBE: &str = r#"package decaf.rt.sandbox;
+
+import decaf.rt.Bridge;
+import decaf.rt.Driver;
+import decaf.rt.Refused;
+import decaf.rt.mixin.Counted;
+import java.lang.reflect.Method;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.ForkJoinWorkerThread;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+public final class Stage1Probe {
+    private static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+
+    /** 1. Identity & 16-path toString fingerprint tests via rewritten ModClassLoader classes. */
+    public static String testIdentityAndToString(String identityJar, String factsPath) throws Exception {
+        Driver.open(new String[] { identityJar }, factsPath);
+        // A Fabric server launch says its side (Entrypoints.open): only then is the dispatch
+        // thread's "main" exact (B1/M1, fail closed).
+        decaf.rt.Bridge.setDispatchSide("SERVER");
+        Class<?> mod = Class.forName("testmod.IdentityMod", true, Driver.loader);
+
+        // Exact dispatch identity (M23, m8, m18)
+        check(!(boolean) mod.getMethod("dispatchIsDaemon").invoke(null), "dispatch isDaemon must be false");
+        check("main".equals(mod.getMethod("dispatchName").invoke(null)), "dispatch getName must be main");
+        check("my-worker".equals(mod.getMethod("namedThreadName").invoke(null)), "explicit name must be exact");
+        check("my-custom-worker".equals(mod.getMethod("customThreadToString").invoke(null)),
+                "mod Thread subclass overriding toString must stay exact");
+
+        // Exact setName on dispatch, then restore to main
+        check("renamed-main".equals(mod.getMethod("dispatchSetAndGetName", String.class).invoke(null, "renamed-main")),
+                "setName on dispatch must be exact");
+        check("main".equals(mod.getMethod("dispatchSetAndGetName", String.class).invoke(null, "main")),
+                "restore dispatch name to main");
+
+        long beforeCounted = Counted.total();
+        // getId, threadId, JUL getLongThreadID all COUNT (file-inert)
+        mod.getMethod("callGetId").invoke(null);
+        check(Counted.total() == beforeCounted + 1, "getId must count once");
+        mod.getMethod("callThreadId").invoke(null);
+        check(Counted.total() == beforeCounted + 2, "threadId must count once");
+        mod.getMethod("callJulLongThreadId").invoke(null);
+        check(Counted.total() == beforeCounted + 3, "JUL getLongThreadID must count once");
+
+        // Unregistered thread isDaemon() must fail closed (COUNT, B2'a)
+        Thread unregistered = new Thread(() -> {});
+        long cBeforeUnreg = Counted.total();
+        boolean unregResult = (boolean) mod.getMethod("callIsDaemonOn", Thread.class).invoke(null, unregistered);
+        check(!unregResult && Counted.total() == cBeforeUnreg + 1, "unregistered isDaemon must count");
+
+        // Unnamed Thread-N getName() must COUNT and throw String placeholder Refused
+        long cBeforeUnnamed = Counted.total();
+        boolean unnamedRefused = false;
+        try {
+            mod.getMethod("callUnnamedGetName").invoke(null);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            unnamedRefused = ite.getCause() instanceof Refused;
+        }
+        check(unnamedRefused && Counted.total() == cBeforeUnnamed + 1, "unnamed getName must count and refuse");
+
+        // B1/M1: on a client launch (MC 26.3 renames the thread "Render thread") and on a
+        // session that never says its side (NeoForge: modloading-worker-N), the dispatch
+        // thread's getName() must COUNT and refuse; back to SERVER it is exact again.
+        for (String side : new String[] { "CLIENT", null }) {
+            decaf.rt.Bridge.setDispatchSide(side);
+            long cBeforeSide = Counted.total();
+            boolean sideRefused = false;
+            try {
+                mod.getMethod("dispatchName").invoke(null);
+            } catch (java.lang.reflect.InvocationTargetException ite) {
+                sideRefused = ite.getCause() instanceof Refused;
+            }
+            check(sideRefused && Counted.total() == cBeforeSide + 1, "dispatch getName must count off a server launch: " + side);
+        }
+        decaf.rt.Bridge.setDispatchSide("SERVER");
+        check("main".equals(mod.getMethod("dispatchName").invoke(null)), "dispatch getName exact again on SERVER");
+
+        // All 16 Thread#toString / String-fingerprint paths must COUNT and throw String placeholder Refused
+        Method toStringCase = mod.getMethod("toStringCase", int.class);
+        for (int i = 0; i < 16; i++) {
+            long c0 = Counted.total();
+            boolean refused = false;
+            try {
+                toStringCase.invoke(null, i);
+            } catch (java.lang.reflect.InvocationTargetException ite) {
+                refused = ite.getCause() instanceof Refused;
+            }
+            check(refused && Counted.total() == c0 + 1,
+                    "toStringCase(" + i + ") must count once and refuse (refused=" + refused
+                            + ", delta=" + (Counted.total() - c0) + ")");
+        }
+        return "OK";
+    }
+
+    /** 2. M8: 200-iteration tight join-before-epilogue probe. */
+    public static String testJoinBeforeEpilogueM8() {
+        ModThreads.pushDispatchOrigin("m8-mod", "main");
+        ThreadPoolExecutor pool = ModThreads.newSupervisedPoolForTest(
+                2, 2, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
+                Executors.defaultThreadFactory(), null, "mod/m8/Main");
+        try {
+            for (int iter = 0; iter < 200; iter++) {
+                long cBefore = Counted.total();
+                int rBefore = Boundary.refusalCount();
+                final int idx = iter;
+                CompletableFuture<Integer> cf = ModThreads.supplyAsyncForTest(() -> {
+                    Boundary.count("java/lang/Thread", "getId", "()J", Boundary.OTHER);
+                    Boundary.logRaised("m8-refusal-" + idx);
+                    return idx;
+                }, pool, "mod/m8/Main");
+                int out = ModThreads.cfJoinForTest(cf);
+                check(out == idx, "m8 return mismatch");
+                long cAfter = Counted.total();
+                int rAfter = Boundary.refusalCount();
+                check(cAfter == cBefore + 1,
+                        "M8 iter " + idx + " missed counted snapshot: before=" + cBefore + " after=" + cAfter);
+                check(rAfter == rBefore + 1 && ("m8-refusal-" + idx).equals(Boundary.refusalAt(rBefore)),
+                        "M8 iter " + idx + " missed refusal snapshot");
+            }
+            return "OK";
+        } finally {
+            ModThreads.popDispatchOrigin();
+        }
+    }
+
+    /** 3. B8(a), B8(b), B8(c), M15 unified ExecContext tests. */
+    public static String testUnifiedExecContextB8AndM15() throws Exception {
+        ModThreads.pushDispatchOrigin("b8-mod", "main");
+        ThreadPoolExecutor pool2 = ModThreads.newSupervisedPoolForTest(
+                2, 2, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
+                Executors.defaultThreadFactory(), null, "mod/b8/Main");
+        try {
+            // B8(a): weave/window reader inside TaskWindow sees its own task's refusals & counts.
+            int dispatchRefBefore = Boundary.refusalCount();
+            long dispatchCntBefore = Counted.total();
+            Future<String> fa = ModThreads.submitForTest(pool2, () -> {
+                int r0 = Boundary.refusalCount();
+                long c0 = Counted.total();
+                Boundary.count("java/lang/Thread", "getId", "()J", Boundary.OTHER);
+                Boundary.logRaised("b8a-task-refusal");
+                int r1 = Boundary.refusalCount();
+                long c1 = Counted.total();
+                if (r0 != 0 || r1 != 1 || !"b8a-task-refusal".equals(Boundary.refusalAt(0))) {
+                    return "B8a refusal window mismatch: r0=" + r0 + " r1=" + r1;
+                }
+                if (c0 != 0 || c1 != 1) {
+                    return "B8a Counted.total mismatch: c0=" + c0 + " c1=" + c1;
+                }
+                return "OK";
+            }, "mod/b8/Main");
+            check("OK".equals(ModThreads.getForTest(fa)), "B8(a) failed");
+            check(Boundary.refusalCount() == dispatchRefBefore + 1, "B8(a) merged refusal");
+            check(Counted.total() == dispatchCntBefore + 1, "B8(a) merged count");
+
+            // B8(b): 2-worker pool; Task 1 observes f via get(), Task 2 polls f.isDone() on BOTH
+            // Task 1's worker AND on the second worker -> MUST COUNT in BOTH placements!
+            for (int placement = 0; placement < 2; placement++) {
+                final int p = placement;
+                CompletableFuture<String> target = ModThreads.supplyAsyncForTest(
+                        () -> "v", pool2, "mod/b8/Main");
+                // Placement 0: single worker slot busy so Task 2 runs on the OTHER worker.
+                // Placement 1: Task 1 finishes first on a 1-worker pool so Task 2 runs on the SAME worker.
+                ThreadPoolExecutor exec = p == 0 ? pool2
+                        : ModThreads.newSupervisedPoolForTest(1, 1, 60L, TimeUnit.SECONDS,
+                                new LinkedBlockingQueue<>(), Executors.defaultThreadFactory(), null,
+                                "mod/b8/Main");
+                CountDownLatch t1Got = new CountDownLatch(1);
+                CountDownLatch holdT1 = new CountDownLatch(1);
+                Future<Thread> t1 = ModThreads.submitForTest(exec, () -> {
+                    ModThreads.getForTest(target);
+                    t1Got.countDown();
+                    if (p == 0) holdT1.await(5, TimeUnit.SECONDS);
+                    return Thread.currentThread();
+                }, "mod/b8/Main");
+                check(t1Got.await(5, TimeUnit.SECONDS), "B8(b) t1 timeout");
+                if (placement == 1) {
+                    ModThreads.getForTest(t1); // Let Task 1 finish so Task 2 reuses the same worker!
+                }
+                Future<Long> t2 = ModThreads.submitForTest(exec, () -> {
+                    long c0 = Counted.total();
+                    ModThreads.isDoneForTest(target);
+                    return Counted.total() - c0;
+                }, "mod/b8/Main");
+                long pollDelta = ModThreads.getForTest(t2);
+                if (placement == 0) {
+                    holdT1.countDown();
+                    ModThreads.getForTest(t1);
+                }
+                check(pollDelta == 1,
+                        "B8(b) placement=" + placement + " must count isDone() in Task 2's own ExecContext (delta=" + pollDelta + ")");
+            }
+
+            // B8(c) + M15: non-async dependent (fast inline on dispatch vs slow on worker).
+            for (int mode = 0; mode < 2; mode++) {
+                final int m = mode;
+                CountDownLatch releaseUpstream = new CountDownLatch(1);
+                CompletableFuture<String> up = ModThreads.supplyAsyncForTest(() -> {
+                    if (m == 1) {
+                        try { releaseUpstream.await(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                    }
+                    return "ok";
+                }, pool2, "mod/b8/Main");
+                if (mode == 0) {
+                    // Fast mode: let upstream finish without observing it on dispatch so thenApply runs inline!
+                    long dl = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                    while (!up.isDone() && System.nanoTime() < dl) Thread.sleep(1);
+                }
+                long regBefore = Counted.total();
+                AtomicReference<String> bridgeOutcome = new AtomicReference<>();
+                CompletableFuture<String> dep = ModThreads.thenApplyForTest(up, s -> {
+                    // Calling Bridge.nop() inside TaskWindow MUST refuse with OffThreadBridge
+                    // even when running inline on the dispatch thread (mode == 0)!
+                    try {
+                        Bridge.nop();
+                        bridgeOutcome.set("ALLOWED");
+                    } catch (Refused r) {
+                        bridgeOutcome.set("REFUSED:" + r.getMessage());
+                    }
+                    return s;
+                }, "mod/b8/Main");
+                long regDelta = Counted.total() - regBefore;
+                check(regDelta == 1, "B8(c) unobserved non-async registration mode=" + mode + " must count once (delta=" + regDelta + ")");
+                if (mode == 1) releaseUpstream.countDown();
+                ModThreads.cfJoinForTest(dep);
+                check(bridgeOutcome.get() != null && bridgeOutcome.get().startsWith("REFUSED:bridge call from mod thread"),
+                        "B8(c) mode=" + mode + " must refuse Bridge.nop() inside TaskWindow, got: " + bridgeOutcome.get());
+            }
+
+            // B8(c) observed registration: registering thenApply AFTER cfJoinForTest is exact and free!
+            CompletableFuture<String> obsUp = ModThreads.supplyAsyncForTest(() -> "hi", pool2, "mod/b8/Main");
+            ModThreads.cfJoinForTest(obsUp);
+            long obsRegBefore = Counted.total();
+            CompletableFuture<String> obsDep = ModThreads.thenApplyForTest(obsUp, s -> s + "!", "mod/b8/Main");
+            check(Counted.total() == obsRegBefore, "observed non-async registration must be free");
+            check("hi!".equals(ModThreads.cfJoinForTest(obsDep)), "observed dep return mismatch");
+
+            // M15: per-task window isolation (fast inline vs slow worker) does not mutate dispatch until join!
+            for (int mode = 0; mode < 2; mode++) {
+                final int m = mode;
+                CountDownLatch gate = new CountDownLatch(1);
+                CompletableFuture<String> up = ModThreads.supplyAsyncForTest(() -> {
+                    if (m == 1) {
+                        try { gate.await(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                    }
+                    return "x";
+                }, pool2, "mod/b8/Main");
+                if (mode == 0) {
+                    long dl = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                    while (!up.isDone() && System.nanoTime() < dl) Thread.sleep(1);
+                }
+                ModThreads.cfJoinForTest(up); // observe upstream so registration itself doesn't add noise
+                int dRefBefore = Boundary.refusalCount();
+                long dCntBefore = Counted.total();
+                CompletableFuture<Void> dep = ModThreads.thenAcceptForTest(up, s -> {
+                    Boundary.count("java/lang/Thread", "getId", "()J", Boundary.OTHER);
+                    Boundary.logRaised("m15-dep-refusal");
+                }, "mod/b8/Main");
+                if (mode == 1) gate.countDown();
+                // Dispatch's own window must NOT have seen dep's count/refusal before cfJoinForTest(dep)!
+                check(Boundary.refusalCount() == dRefBefore,
+                        "M15 mode=" + mode + " leaked dep refusal into dispatch before join");
+                check(Counted.total() == dCntBefore,
+                        "M15 mode=" + mode + " leaked dep count into dispatch before join");
+                ModThreads.cfJoinForTest(dep);
+                check(Boundary.refusalCount() == dRefBefore + 1, "M15 mode=" + mode + " merged refusal on join");
+                check(Counted.total() == dCntBefore + 1, "M15 mode=" + mode + " merged count on join");
+            }
+            return "OK";
+        } finally {
+            ModThreads.popDispatchOrigin();
+        }
+    }
+
+    /** 4. B1''' two-thread poll, allOf vs anyOf (m15), and M14/M18/M19 non-merging timed waits. */
+    public static String testPollsAllOfAndTimedWaits() throws Exception {
+        ModThreads.pushDispatchOrigin("b1-mod", "main");
+        ThreadPoolExecutor pool = ModThreads.newSupervisedPoolForTest(
+                2, 2, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
+                Executors.defaultThreadFactory(), null, "mod/b1/Main");
+        try {
+            // B1''' two-thread test: worker t observes f via get(), dispatch polls f.isDone() BEFORE t.join().
+            CompletableFuture<String> f = ModThreads.supplyAsyncForTest(() -> "v", pool, "mod/b1/Main");
+            CountDownLatch workerObserved = new CountDownLatch(1);
+            Thread t = ModThreads.startForTest(() -> {
+                try {
+                    ModThreads.getForTest(f);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                } finally {
+                    workerObserved.countDown();
+                }
+            }, "observer-worker", "mod/b1/Main");
+            check(workerObserved.await(5, TimeUnit.SECONDS), "observer worker timed out");
+            long beforePreJoinPoll = Counted.total();
+            check(ModThreads.isDoneForTest(f), "f should be done");
+            check(Counted.total() == beforePreJoinPoll + 1,
+                    "B1''': dispatch poll BEFORE t.join() MUST count even though worker already called f.get()");
+            // Now dispatch joins t (inheriting observed_futures = {f}), then polls again -> FREE!
+            ModThreads.joinForTest(t);
+            long beforePostJoinPoll = Counted.total();
+            check(ModThreads.isDoneForTest(f), "f still done");
+            check(Counted.total() == beforePostJoinPoll,
+                    "B1''': dispatch poll AFTER t.join() must be exact and free");
+
+            // m15: allOf observes all upstreams; anyOf counts and does NOT observe upstreams.
+            CompletableFuture<String> a = ModThreads.supplyAsyncForTest(() -> "A", pool, "mod/b1/Main");
+            CompletableFuture<String> b = ModThreads.supplyAsyncForTest(() -> "B", pool, "mod/b1/Main");
+            ModThreads.cfJoinForTest(ModThreads.allOfForTest(a, b));
+            long beforeAllOfRead = Counted.total();
+            check("A".equals(ModThreads.resultNowForTest(a)) && "B".equals(ModThreads.resultNowForTest(b)),
+                    "allOf results");
+            check(Counted.total() == beforeAllOfRead, "allOf upstream resultNow() must be free");
+
+            CompletableFuture<String> c = ModThreads.supplyAsyncForTest(() -> "C", pool, "mod/b1/Main");
+            CompletableFuture<String> d = ModThreads.supplyAsyncForTest(() -> "D", pool, "mod/b1/Main");
+            long beforeAnyOf = Counted.total();
+            ModThreads.cfJoinForTest(ModThreads.anyOfForTest(c, d));
+            check(Counted.total() == beforeAnyOf + 1, "anyOf must count once");
+            long beforeAnyOfPoll = Counted.total();
+            ModThreads.isDoneForTest(c);
+            check(Counted.total() == beforeAnyOfPoll + 1, "anyOf must NOT mark upstream c observed");
+            // Join both c and d so Session stays clean!
+            ModThreads.cfJoinForTest(c);
+            ModThreads.cfJoinForTest(d);
+
+            // M14 + M18 + M19: timed wait ALWAYS counts (file-inert), NEVER merges refusals, NEVER observes!
+            CompletableFuture<String> timedFuture = ModThreads.supplyAsyncForTest(() -> {
+                Boundary.logRaised("m18-timed-refusal");
+                return "fast";
+            }, pool, "mod/b1/Main");
+            int rBeforeTimed = Boundary.refusalCount();
+            long cBeforeTimed = Counted.total();
+            check("fast".equals(ModThreads.getTimedForTest(timedFuture, 5, TimeUnit.SECONDS)), "timed get value");
+            check(Counted.total() == cBeforeTimed + 1, "M14: timed get MUST count even when it succeeds immediately");
+            check(Boundary.refusalCount() == rBeforeTimed, "M18: timed get MUST NOT merge TaskOutcome.refusals");
+            // Subsequent isDone() must STILL count because timed get did NOT add caller to observed_by!
+            long cBeforePollAfterTimed = Counted.total();
+            check(ModThreads.isDoneForTest(timedFuture), "timedFuture is done");
+            check(Counted.total() == cBeforePollAfterTimed + 1,
+                    "M18: timed get MUST NOT add caller to observed_by");
+            // Untimed get merges refusal cleanly and marks task finished.
+            ModThreads.getForTest(timedFuture);
+            check(Boundary.refusalCount() == rBeforeTimed + 1, "untimed get after timed get merges refusal");
+
+            return "OK";
+        } finally {
+            ModThreads.popDispatchOrigin();
+        }
+    }
+
+    /** 5. B3, M12', M13', m17, m20 attribution-set, shared-JiJ, @MixinMerged & Mixin plugin tests. */
+    public static String testAttributionAndPlugins(String pluginJar, String targetJar, String factsPath) throws Exception {
+        // 5a. Single-parent library L invoked by Mod A refuses while Mod B is in its own refusal window.
+        ModThreads.registerClassOwners("lib/LHelper", new String[] { "libL" });
+        ModThreads.pushDispatchOrigin("modA", "main");
+        CountDownLatch modBEntered = new CountDownLatch(1);
+        CountDownLatch workerRefused = new CountDownLatch(1);
+        Thread w1 = ModThreads.startForTest(() -> {
+            try {
+                modBEntered.await(5, TimeUnit.SECONDS);
+                throw new Refused("libL-worker-refusal");
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } finally {
+                workerRefused.countDown();
+            }
+        }, "lib-worker", "lib/LHelper");
+        ModThreads.popDispatchOrigin();
+
+        // Mod B runs its own refusal window while w1 refuses -> Mod B's window MUST NOT see w1's refusal!
+        ModThreads.pushDispatchOrigin("modB", "main");
+        int modBRefBefore = Boundary.refusalCount();
+        modBEntered.countDown();
+        check(workerRefused.await(5, TimeUnit.SECONDS), "w1 did not finish refusing");
+        check(Boundary.refusalCount() == modBRefBefore, "Mod B window must NOT see modA/libL worker refusal");
+        ModThreads.popDispatchOrigin();
+        ModThreads.joinForTest(w1);
+
+        // 5b. Shared JiJ jar shipped by BOTH rootA and rootB -> BOTH fail deterministically (M13').
+        ModThreads.registerJarOwners(
+                new String[] { "/virtual/shared-jij.jar" },
+                new String[] { "rootA,rootB" });
+        ModThreads.registerClassOwners("shared/JijHelper", new String[] { "rootA", "rootB" });
+        Thread w2 = ModThreads.startForTest(() -> {
+            throw new Refused("shared-jij-refusal");
+        }, "jij-worker", "shared/JijHelper");
+        ModThreads.joinForTest(w2);
+
+        // 5c. Superclass <clinit> (M12') & shared-base dynamic this.getClass() (m20) + @MixinMerged (m17).
+        ModThreads.clearPluginMods();
+        ModThreads.registerPluginMods("pluginmod1.Mod1Plugin", List.of("pluginmod1"));
+        ModThreads.registerPluginMods("pluginmod2.Mod2Plugin", List.of("pluginmod2"));
+        ModThreads.registerClassOwners("com/example/mixinmod/InjectedMixin", new String[] { "mixinmod" });
+        ModThreads.registerJarOwners(
+                new String[] { targetJar },
+                new String[] { "targetmod" });
+        Driver.open(new String[] { pluginJar, targetJar }, factsPath);
+
+        // Simulate Service.findClass pre-load push BEFORE Class.forName initializes AbstractSharedPlugin.<clinit>!
+        Set<String> p1Mods = ModThreads.pluginModsFor("pluginmod1.Mod1Plugin");
+        ModThreads.pushDispatchOrigin(p1Mods, "mixin-plugin:<clinit>");
+        Class<?> p1Cls;
+        try {
+            p1Cls = Class.forName("pluginmod1.Mod1Plugin", true, Driver.loader);
+        } finally {
+            ModThreads.popDispatchOrigin();
+        }
+        Class<?> baseCls = Class.forName("pluginlib.AbstractSharedPlugin", false, Driver.loader);
+        Thread clinitThread = (Thread) baseCls.getField("clinitThread").get(null);
+        ModThreads.ThreadTag clinitTag;
+        synchronized (ModThreads.class) {
+            clinitTag = tagOf(clinitThread);
+        }
+        check(clinitTag != null && clinitTag.origin.modIds().contains("pluginmod1"),
+                "M12': superclass <clinit> thread must attribute to pluginmod1, got: " + (clinitTag == null ? null : clinitTag.origin));
+
+        // Shared base onLoad resolves dynamically via this.getClass() (m20)!
+        Object p1 = p1Cls.getDeclaredConstructor().newInstance();
+        p1Cls.getMethod("onLoad", String.class).invoke(p1, "pkg1");
+        ModThreads.ThreadTag onLoad1 = tagOf((Thread) baseCls.getField("lastOnLoadThread").get(null));
+        check(onLoad1 != null && onLoad1.origin.modIds().equals(Set.of("pluginmod1")),
+                "m20: p1.onLoad must attribute to pluginmod1, got: " + (onLoad1 == null ? null : onLoad1.origin));
+
+        Class<?> p2Cls = Class.forName("pluginmod2.Mod2Plugin", true, Driver.loader);
+        Object p2 = p2Cls.getDeclaredConstructor().newInstance();
+        p2Cls.getMethod("onLoad", String.class).invoke(p2, "pkg2");
+        ModThreads.ThreadTag onLoad2 = tagOf((Thread) baseCls.getField("lastOnLoadThread").get(null));
+        check(onLoad2 != null && onLoad2.origin.modIds().equals(Set.of("pluginmod2")),
+                "m20: p2.onLoad must attribute to pluginmod2, got: " + (onLoad2 == null ? null : onLoad2.origin));
+
+        // @MixinMerged (m17): thread constructed inside injected method attributes to mixinmod, NOT targetmod!
+        Class<?> targetCls = Class.forName("targetmod.WovenTarget", true, Driver.loader);
+        Thread mergedThread = (Thread) targetCls.getMethod("injectedConstruct").invoke(null);
+        ModThreads.ThreadTag mergedTag = tagOf(mergedThread);
+        check(mergedTag != null && mergedTag.origin.modIds().contains("mixinmod")
+                        && !mergedTag.origin.modIds().contains("targetmod"),
+                "m17: @MixinMerged thread must attribute to mixinmod (not targetmod), got: "
+                        + (mergedTag == null ? null : mergedTag.origin));
+        return "OK";
+    }
+
+    private static ModThreads.ThreadTag tagOf(Thread t) {
+        try {
+            var field = ModThreads.class.getDeclaredField("THREAD_TAGS");
+            field.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            var map = (java.util.WeakHashMap<Thread, ModThreads.ThreadTag>) field.get(null);
+            return map.get(t);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    /** 6. UEH, getThreadFactory identity, commonPool substitute observables, and M21 cap. */
+    public static String testUehCommonPoolAndCap() throws Exception {
+        ModThreads.pushDispatchOrigin("cap-mod", "main");
+        try {
+            // UEH: alive unset returns ThreadGroup; terminated returns null; uncaught exception
+            // goes to captured console buffer (not host stderr).
+            CountDownLatch aliveCheck = new CountDownLatch(1);
+            CountDownLatch releaseUeh = new CountDownLatch(1);
+            Thread uehWorker = ModThreads.startForTest(() -> {
+                aliveCheck.countDown();
+                try { releaseUeh.await(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                throw new RuntimeException("benign-uncaught-worker-boom");
+            }, "ueh-worker", "mod/cap/Main");
+            check(aliveCheck.await(5, TimeUnit.SECONDS), "ueh worker start");
+            check(ModThreads.getUncaughtExceptionHandler(uehWorker) == uehWorker.getThreadGroup(),
+                    "alive unset UEH must return ThreadGroup");
+            releaseUeh.countDown();
+            ModThreads.joinForTest(uehWorker);
+            check(ModThreads.getUncaughtExceptionHandler(uehWorker) == null,
+                    "terminated unset UEH must return null");
+
+            // getThreadFactory identity
+            ThreadFactory origFactory = r -> new Thread(r, "orig-f");
+            ThreadPoolExecutor tpe = ModThreads.newSupervisedPoolForTest(
+                    1, 1, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
+                    origFactory, null, "mod/cap/Main");
+            check(ModThreads.unwrapFactory(tpe.getThreadFactory()) == origFactory,
+                    "unwrapFactory(tpe.getThreadFactory()) must preserve identity");
+
+            // commonPool substitute observables (B2'b, B5, m9): getName, getContextClassLoader,
+            // getUncaughtExceptionHandler, getPool, getPoolIndex, and jdkClass(getClass()) ALL count!
+            ForkJoinPool cp = ModThreads.launchCommonPool();
+            CompletableFuture<String> cpCheck = ModThreads.supplyAsyncForTest(() -> {
+                Thread cur = Thread.currentThread();
+                if (!(cur instanceof ForkJoinWorkerThread fjwt)) return "not ForkJoinWorkerThread";
+                int hits = 0;
+                try { ModThreads.getName(cur); } catch (Refused r) { hits++; }
+                long c0 = Counted.total();
+                try { ModThreads.getContextClassLoader(cur); } catch (Refused r) { hits++; }
+                if (Counted.total() > c0) hits++;
+                try { ModThreads.getUncaughtExceptionHandler(cur); } catch (Refused r) { hits++; }
+                try { ModThreads.getForkJoinPool(fjwt); } catch (Refused r) { hits++; }
+                long cIdx = Counted.total();
+                ModThreads.getForkJoinPoolIndex(fjwt);
+                if (Counted.total() == cIdx + 1) hits++;
+                try { FileStreams.jdkClass(cur.getClass()); } catch (Refused r) { hits++; }
+                return hits >= 6 ? "OK" : "only " + hits + " commonPool observables counted";
+            }, cp, "mod/cap/Main");
+            check("OK".equals(ModThreads.cfJoinForTest(cpCheck)), "commonPool worker observables failed");
+
+            // M21 deterministic cap: reserve up to 64 total mod-requested threads -> 65th refuses!
+            // Reset cap counter via fresh session or exhaust remaining budget.
+            int started = 0;
+            boolean hitCap = false;
+            for (int i = 0; i < 70; i++) {
+                try {
+                    Thread w = ModThreads.startForTest(() -> {}, "cap-" + i, "mod/cap/Main");
+                    ModThreads.joinForTest(w);
+                    started++;
+                } catch (Refused r) {
+                    if (r.getMessage() != null && r.getMessage().contains("mod thread start limit exceeded")) {
+                        hitCap = true;
+                        break;
+                    }
+                    throw r;
+                }
+            }
+            check(hitCap && started > 0 && started <= 64,
+                    "M21 cap must refuse at 65th mod-requested thread (hitCap=" + hitCap + ", started=" + started + ")");
+            return "OK";
+        } finally {
+            ModThreads.popDispatchOrigin();
+        }
+    }
+}
+"#;
+
+#[test]
+fn threads_stage1_supervision_identity_attribution_and_exec_context() {
+    if std::env::var_os("DECAF_THREADS_STAGE1_CHILD").is_none() {
+        let name = "bridge::threads_stage1_tests::threads_stage1_supervision_identity_attribution_and_exec_context";
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env("DECAF_THREADS_STAGE1_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let classes = crate::threads_test_support::compile_runtime_with_probe(
+        tmp.path(),
+        "decaf/rt/sandbox/Stage1Probe.java",
+        STAGE1_PROBE,
+    );
+
+    let identity_jar = compile_jar(
+        tmp.path(),
+        "identity-mod",
+        &[("testmod/IdentityMod.java", MOD_IDENTITY_SRC)],
+        None,
+    );
+    let plugin_jar = compile_jar(
+        tmp.path(),
+        "plugin-mod",
+        &[
+            (
+                "org/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin.java",
+                MIXIN_STUBS_SRC,
+            ),
+            (
+                "pluginlib/AbstractSharedPlugin.java",
+                SHARED_PLUGIN_BASE_SRC,
+            ),
+            ("pluginmod1/Mod1Plugin.java", PLUGIN_MOD1_SRC),
+            ("pluginmod2/Mod2Plugin.java", PLUGIN_MOD2_SRC),
+        ],
+        None,
+    );
+    let target_jar = compile_jar(
+        tmp.path(),
+        "target-mod",
+        &[
+            (
+                "org/spongepowered/asm/mixin/transformer/meta/MixinMerged.java",
+                MIXIN_MERGED_STUB_SRC,
+            ),
+            ("targetmod/WovenTarget.java", MIXIN_MERGED_TARGET_SRC),
+        ],
+        None,
+    );
+    let empty_facts = tmp.path().join("empty.facts");
+    std::fs::write(&empty_facts, "").unwrap();
+
+    use decaf_hotspot::vm::{Vm, VmConfig};
+    let mut config = VmConfig::from_env(&classes.to_string_lossy()).unwrap();
+    config
+        .options
+        .push("--enable-native-access=ALL-UNNAMED".into());
+    config.options.push("-Ddecaf.spike.facts=1".into());
+    config.options.push("-Ddecaf.threads.test.hooks=1".into());
+    let vm = Vm::create(&config).unwrap();
+    let mut attachment = vm.attach().unwrap();
+    // SAFETY: all local JNI references are released before detaching.
+    let mut env = unsafe { attachment.raw_env() };
+
+    let result = super::scope(&mut env, |env| -> Result<(), String> {
+        crate::sandbox::register(env)?;
+        crate::mixin::register(env)?;
+        let _inst = try_install(State::try_new(StdHost::new(), Facts::default())?)?;
+        let sid = active_session_id();
+
+        let call_probe = |env: &mut jni::JNIEnv<'_>,
+                          method: &str,
+                          sig: &str,
+                          args: &[JValue]|
+         -> Result<String, String> {
+            let res = env
+                .call_static_method("decaf/rt/sandbox/Stage1Probe", method, sig, args)
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let text: String = env
+                .get_string(&JString::from(res))
+                .map_err(|e| e.to_string())?
+                .into();
+            Ok(text)
+        };
+
+        let j_id_jar = env
+            .new_string(identity_jar.to_string_lossy().as_ref())
+            .unwrap();
+        let j_facts = env
+            .new_string(empty_facts.to_string_lossy().as_ref())
+            .unwrap();
+        let r1 = call_probe(
+            env,
+            "testIdentityAndToString",
+            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            &[JValue::Object(&j_id_jar), JValue::Object(&j_facts)],
+        )?;
+        assert_eq!(r1, "OK");
+
+        // M19: verify ALL identity / getId / threadId / JUL / toString counts left the file epoch CLEAN!
+        with(|s| {
+            let tainted = s
+                .with_host_io(|host| host.io_file_unknown("/"))
+                .expect("query file epoch");
+            assert!(
+                !tainted,
+                "M19: thread identity & toString counts must NOT taint the file epoch"
+            );
+        });
+
+        assert_eq!(
+            call_probe(env, "testJoinBeforeEpilogueM8", "()Ljava/lang/String;", &[])?,
+            "OK"
+        );
+        assert_eq!(
+            call_probe(
+                env,
+                "testUnifiedExecContextB8AndM15",
+                "()Ljava/lang/String;",
+                &[]
+            )?,
+            "OK"
+        );
+        assert_eq!(
+            call_probe(
+                env,
+                "testPollsAllOfAndTimedWaits",
+                "()Ljava/lang/String;",
+                &[]
+            )?,
+            "OK"
+        );
+
+        // M19: verify polls, anyOf, and timed waits ALSO left the file epoch CLEAN!
+        with(|s| {
+            let tainted = s
+                .with_host_io(|host| host.io_file_unknown("/"))
+                .expect("query file epoch");
+            assert!(
+                !tainted,
+                "M19: polls, anyOf, and timed waits must NOT taint the file epoch"
+            );
+        });
+
+        let j_plugin_jar = env
+            .new_string(plugin_jar.to_string_lossy().as_ref())
+            .unwrap();
+        let j_target_jar = env
+            .new_string(target_jar.to_string_lossy().as_ref())
+            .unwrap();
+        assert_eq!(
+            call_probe(
+                env,
+                "testAttributionAndPlugins",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                &[
+                    JValue::Object(&j_plugin_jar),
+                    JValue::Object(&j_target_jar),
+                    JValue::Object(&j_facts),
+                ],
+            )?,
+            "OK"
+        );
+
+        // Verify B3 + M13' attribution sets recorded in SessionLedger!
+        let ledger = ledger_for_session(sid).expect("session ledger");
+        let refusals = ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .off_thread_refusals
+            .clone();
+        assert!(
+            refusals.iter().any(|ev| {
+                ev.reason.contains("libL-worker-refusal")
+                    && ev.mod_ids.contains(&"modA".to_owned())
+                    && ev.mod_ids.contains(&"libL".to_owned())
+            }),
+            "M13': single-parent library worker refusal must attribute to BOTH modA and libL, got: {refusals:?}"
+        );
+        assert!(
+            refusals.iter().any(|ev| {
+                ev.reason.contains("shared-jij-refusal")
+                    && ev.mod_ids.contains(&"rootA".to_owned())
+                    && ev.mod_ids.contains(&"rootB".to_owned())
+            }),
+            "M13': shared-JiJ worker refusal must attribute to BOTH rootA and rootB, got: {refusals:?}"
+        );
+
+        assert_eq!(
+            call_probe(env, "testUehCommonPoolAndCap", "()Ljava/lang/String;", &[])?,
+            "OK"
+        );
+
+        // Verify UEH logged uncaught non-refusal exception to Decaf's captured console buffer!
+        with(|s| {
+            let console = s.backend.host().take_stdout();
+            assert!(
+                console.contains("benign-uncaught-worker-boom"),
+                "UEH must route uncaught non-refusal worker exception to captured console buffer, got: {console:?}"
+            );
+        });
+
+        let poison = super::finish_window(env)?;
+        assert!(
+            poison.is_none(),
+            "all workers in Stage 1 unit test were untimed-joined; must not poison JVM: {poison:?}"
+        );
+        super::teardown_threads(env, sid, false);
+        Ok(())
+    });
+
+    if let Err(err) = result {
+        panic!("Stage 1 test suite failed: {err}");
+    }
+}

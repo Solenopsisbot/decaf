@@ -340,7 +340,118 @@ pub(crate) fn file_inert_tier(r: &MethodRef) -> Option<OperandTier> {
     if r.owner == "java/util/Scanner" && scanner_read_member(&r.name) {
         return Some(OperandTier::JdkData);
     }
+    // F. Thread-protocol & thread-identity keys (`docs/hotspot/threads.md`, M19):
+    // reading thread identity/toString, polling a future, timed waits, and window-end
+    // lifecycle keys neither mutate nor depend on VFS state, so counting them must not
+    // taint the file epoch (which would re-trigger Kiwi's Mixin-selection refusal).
+    if thread_protocol_file_inert(r) {
+        return Some(OperandTier::Other);
+    }
     None
+}
+
+/// Thread-protocol and thread-identity count keys that are strictly file-inert (M19).
+///
+/// Explicitly excludes `Thread#start`, untimed blocking primitives, and Rule E2's
+/// `hotspot: concurrent file access` conflict key (which is a VFS conflict and sets the epoch).
+fn thread_protocol_file_inert(r: &MethodRef) -> bool {
+    match (r.owner.as_str(), r.name.as_str()) {
+        (
+            "java/lang/Thread",
+            "getId"
+            | "threadId"
+            | "getName"
+            | "setName"
+            | "isDaemon"
+            | "setDaemon"
+            | "toString"
+            | "getContextClassLoader"
+            | "getUncaughtExceptionHandler",
+        ) => true,
+        ("java/lang/Thread", "join") => r.descriptor == "(J)V" || r.descriptor == "(JI)V",
+        ("java/util/logging/LogRecord", "getThreadID" | "getLongThreadID") => true,
+        ("java/util/concurrent/ForkJoinWorkerThread", "getPool" | "getPoolIndex" | "getClass") => {
+            true
+        }
+        (
+            "java/util/concurrent/Future"
+            | "java/util/concurrent/CompletableFuture"
+            | "java/util/concurrent/FutureTask",
+            "isDone"
+            | "state"
+            | "getNow"
+            | "resultNow"
+            | "exceptionNow"
+            | "isCompletedExceptionally"
+            | "isCancelled",
+        ) => true,
+        (
+            "java/util/concurrent/Future"
+            | "java/util/concurrent/CompletableFuture"
+            | "java/util/concurrent/FutureTask",
+            "get",
+        ) => r
+            .descriptor
+            .starts_with("(JLjava/util/concurrent/TimeUnit;)"),
+        ("java/util/concurrent/CountDownLatch", "await") => {
+            r.descriptor == "(JLjava/util/concurrent/TimeUnit;)Z"
+        }
+        (
+            "java/util/concurrent/ExecutorService"
+            | "java/util/concurrent/ThreadPoolExecutor"
+            | "java/util/concurrent/ScheduledThreadPoolExecutor",
+            "awaitTermination",
+        ) => true,
+        ("java/util/concurrent/TimeUnit", "timedJoin" | "timedWait") => true,
+        (
+            "java/util/concurrent/CompletableFuture" | "java/util/concurrent/CompletionStage",
+            "anyOf"
+            | "thenApply"
+            | "thenAccept"
+            | "thenRun"
+            | "handle"
+            | "whenComplete"
+            | "exceptionally"
+            | "exceptionallyCompose"
+            | "thenCombine"
+            | "thenCompose"
+            | "thenAcceptBoth"
+            | "runAfterBoth"
+            | "applyToEither"
+            | "acceptEither"
+            | "runAfterEither",
+        ) => true,
+        ("java/util/concurrent/ExecutorService", "invokeAny") => true,
+        ("java/util/concurrent/ExecutorService", "invokeAll") => {
+            r.descriptor.contains("Ljava/util/concurrent/TimeUnit;")
+        }
+        ("java/util/concurrent/ExecutorCompletionService", "take" | "poll") => true,
+        (
+            "java/util/concurrent/ThreadPoolExecutor"
+            | "java/util/concurrent/ScheduledThreadPoolExecutor"
+            | "java/util/concurrent/ForkJoinPool"
+            | "java/util/concurrent/CompletableFuture"
+            | "java/util/concurrent/FutureTask"
+            | "java/util/concurrent/locks/ReentrantLock"
+            | "java/util/concurrent/locks/ReentrantReadWriteLock"
+            | "java/util/concurrent/locks/ReentrantReadWriteLock$ReadLock"
+            | "java/util/concurrent/locks/ReentrantReadWriteLock$WriteLock"
+            | "java/util/concurrent/CountDownLatch"
+            | "java/util/concurrent/Semaphore"
+            | "java/util/concurrent/Phaser"
+            | "java/util/concurrent/locks/StampedLock"
+            | "java/util/concurrent/locks/AbstractQueuedSynchronizer",
+            "toString",
+        ) => true,
+        ("java/util/concurrent/Executors", "newCachedThreadPool") => true,
+        ("hotspot", name) => {
+            name.starts_with("mod thread ")
+                || name.starts_with("scheduled delayed/periodic task")
+                || name.starts_with("saturable pool")
+                || name.starts_with("unbounded thread pool")
+        }
+        _ => false,
+    }
 }
 
 /// The rule itself: whether a counted call of `r`, whose receiver and operands classify as

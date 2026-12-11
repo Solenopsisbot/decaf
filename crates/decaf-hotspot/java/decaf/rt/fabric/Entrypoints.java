@@ -70,6 +70,7 @@ public final class Entrypoints {
         // B1: say the side before Mixin selection runs any mod code (Bridge.dispatchNameExact).
         decaf.rt.Bridge.setDispatchSide(side);
         resetLaunchState();
+        decaf.rt.sandbox.ModThreads.clearPluginMods();
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
                 pluginCounted, side, mixinRows);
         decaf.rt.DfuCodecs.resetSession();
@@ -589,10 +590,19 @@ public final class Entrypoints {
     }
 
     public static String invoke(String binaryName, String method, int slot) throws Throwable {
-        int before = BEFORE == null ? 0 : (int) BEFORE.invokeExact();
-        String outcome = run(binaryName, method, slot);
-        String refusal = AFTER == null ? null : (String) AFTER.invokeExact(before);
-        return refusal == null ? outcome : refusal;
+        Declaration decl = declarations != null && slot >= 0 && slot < declarations.length
+                ? declarations[slot] : null;
+        decaf.rt.sandbox.ModThreads.pushDispatchOrigin(
+                decl != null ? decl.provider() : null,
+                decl != null ? decl.kind() : "entrypoint");
+        try {
+            int before = BEFORE == null ? 0 : (int) BEFORE.invokeExact();
+            String outcome = run(binaryName, method, slot);
+            String refusal = AFTER == null ? null : (String) AFTER.invokeExact(before);
+            return refusal == null ? outcome : refusal;
+        } finally {
+            decaf.rt.sandbox.ModThreads.popDispatchOrigin();
+        }
     }
 
     /** The interface Fabric gives {@code DefaultLanguageAdapter.create} for a stage, or null. */

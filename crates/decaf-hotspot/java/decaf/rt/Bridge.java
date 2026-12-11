@@ -211,11 +211,12 @@ public final class Bridge {
     }
 
     /**
-     * Whether {@code thread} is the active session's dispatch thread with a name that is not
-     * exact for this launch, so a mod's {@code getName()} on it must count.
+     * Whether {@code thread} is the active session's dispatch thread and its {@code "main"} is
+     * exact for this launch (a Fabric server role, {@link #setDispatchSide}). Stage 1's
+     * {@code ModThreads.getName} answers the dispatch thread's name only when this holds.
      */
-    public static boolean dispatchNameCounted(Thread thread) {
-        return thread != null && thread == dispatchThread && !dispatchNameExact;
+    public static boolean dispatchNameIsExact(Thread thread) {
+        return thread != null && thread == dispatchThread && dispatchNameExact;
     }
 
     /** Called by Rust on session close / drop; restores the dispatch thread's actual previous name. */
@@ -237,12 +238,13 @@ public final class Bridge {
     private static native void checkAdmitted();
 
     /**
-     * Stage 0 (`docs/hotspot/threads.md`): gate Bridge entry points before touching
+     * Stage 0 + Stage 1 B8(c) (`docs/hotspot/threads.md`): gate Bridge entry points before touching
      * {@link #LOOKUP}, {@link #HANDLE_LOCK} ({@link #IDS}/{@link #OBJECTS}/{@link #FREE}), or
-     * {@link #NAMED} so an un-admitted thread refuses without mutating handle tables.
+     * {@link #NAMED} so an un-admitted thread or an inline {@code TaskWindow} running on the
+     * dispatch thread refuses without mutating handle tables.
      */
     private static void requireAdmitted() {
-        if (Thread.currentThread() != dispatchThread) {
+        if (Thread.currentThread() != dispatchThread || decaf.rt.sandbox.ModThreads.inTaskWindow()) {
             checkAdmitted();
         }
     }

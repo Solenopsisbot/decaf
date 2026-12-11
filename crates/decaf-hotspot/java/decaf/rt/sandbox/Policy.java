@@ -157,12 +157,18 @@ final class Policy {
             case "java/lang/IO" -> Action.REFUSE;
             case "java/lang/Thread" -> switch (name) {
                 case "start", "sleep", "join", "yield", "onSpinWait", "interrupt", "interrupted", "setPriority", "activeCount",
-                        "setContextClassLoader", "setDefaultUncaughtExceptionHandler" -> Action.COUNT;
-                // getName: B1/M1, see Models (the dispatch thread's name counts unless exact).
-                case "setName", "getName" -> Action.MODEL;
-                case "<init>", "currentThread", "getId", "threadId", "setDaemon",
-                        "isDaemon", "getContextClassLoader", "getStackTrace", "run", "isInterrupted", "isAlive",
+                        "setContextClassLoader", "getId", "threadId" -> Action.COUNT;
+                case "<init>" -> Action.INIT;
+                case "setName", "getName", "isDaemon", "setDaemon", "getContextClassLoader",
+                        "getUncaughtExceptionHandler", "setUncaughtExceptionHandler",
+                        "setDefaultUncaughtExceptionHandler", "getDefaultUncaughtExceptionHandler" -> Action.MODEL;
+                case "currentThread", "getStackTrace", "run", "isInterrupted", "isAlive",
                         "holdsLock" -> Action.PASS;
+                default -> Action.COUNT;
+            };
+            case "java/util/concurrent/ForkJoinWorkerThread" -> switch (name) {
+                case "getPool", "getPoolIndex" -> Action.MODEL;
+                case "<init>" -> Action.REFUSE;
                 default -> Action.COUNT;
             };
             case "java/lang/ThreadGroup", "java/util/Timer" -> Action.REFUSE;

@@ -51,6 +51,15 @@ public final class Rewrite {
 
     private static final ClassDesc BOUNDARY = ClassDesc.of("decaf.rt.sandbox.Boundary");
     private static final ClassDesc BRIDGE = ClassDesc.of("decaf.rt.Bridge");
+    private static final ClassDesc MOD_THREADS = ClassDesc.of("decaf.rt.sandbox.ModThreads");
+    private static final MethodTypeDesc CHECK_STRING = MethodTypeDesc.of(CD_String, CD_String);
+    private static final MethodTypeDesc STRINGIFY_ARG = MethodTypeDesc.of(CD_String, CD_Object);
+    private static final MethodTypeDesc CHECK_CHAR_SEQ = MethodTypeDesc.of(
+            ClassDesc.of("java.lang.CharSequence"), ClassDesc.of("java.lang.CharSequence"));
+    private static final MethodTypeDesc ON_CONSTRUCT = MethodTypeDesc.of(
+            CD_void, ClassDesc.of("java.lang.Thread"), CD_String);
+    private static final String MIXIN_PLUGIN_IFACE =
+            "org/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin";
     /** The name prefix of a method-reference forwarder ({@code lambda}); {@code MojangLogging} reads it. */
     static final String FORWARDER_PREFIX = "$decaf$sandbox$";
 
@@ -127,7 +136,10 @@ public final class Rewrite {
 
     public boolean needsInvoke(InvokeInstruction i) {
         // H6: `getClass()` through any owner is rewritten so a stand-in reports its JDK class.
-        return site(i).action != Action.PASS || getClassCall(i);
+        // Stage 1 (M11'/M20): `toString()` / String-returning formatters & sinks pass through
+        // `ModThreads.checkString` / `stringifyArg` / `printObject` / `checkCharSequence`.
+        return site(i).action != Action.PASS || getClassCall(i)
+                || checkedStringResult(i) || stringSinkKind(i) != 0;
     }
 
     public boolean needsInvokeDynamic(InvokeDynamicInstruction i) {
@@ -150,15 +162,47 @@ public final class Rewrite {
      * keeps that class's construction refused as before.
      */
     private static final ThreadLocal<String> SUPERCLASS = new ThreadLocal<>();
+    /** Stage 1 (M13', m17): current class or {@code @MixinMerged} mixin owner for {@code Thread.<init>}. */
+    private static final ThreadLocal<String> ORIGIN_CLASS = new ThreadLocal<>();
 
     public Pass forClass(ClassModel model) {
         SUPERCLASS.set(model.superclass().map(c -> c.asInternalName()).orElse(""));
+        ORIGIN_CLASS.set(model.thisClass().asInternalName());
         return new Pass(model);
     }
 
-    /** Stage 0: ensure {@link #SUPERCLASS} is always cleared on exception paths too. */
+    /** Stage 1 (m17): override the origin class for a {@code @MixinMerged} method body. */
+    public static void setMethodOriginClass(String internalName) {
+        ORIGIN_CLASS.set(internalName);
+    }
+
+    /** Stage 0 + Stage 1: ensure {@link #SUPERCLASS} and {@link #ORIGIN_CLASS} are always cleared. */
     public static void clearSuperclass() {
         SUPERCLASS.remove();
+        ORIGIN_CLASS.remove();
+    }
+
+    /** Stage 1 (M12', m20): whether {@code internalName} implements Mixin's {@code IMixinConfigPlugin}. */
+    public boolean isMixinPlugin(String internalName) {
+        if (internalName == null || internalName.isEmpty() || Policy.jdk(internalName)) return false;
+        if (internalName.equals(MIXIN_PLUGIN_IFACE)) return true;
+        Chain chain = chains.computeIfAbsent(internalName, this::chain);
+        inputs.dependAll(chain.inputs);
+        return chain.inputs.contains(MIXIN_PLUGIN_IFACE);
+    }
+
+    /** Stage 1 (M12', m20): whether {@code (name, desc)} is one of the 6 {@code IMixinConfigPlugin} callbacks. */
+    public static boolean isMixinPluginCallback(String name, String desc) {
+        return switch (name) {
+            case "onLoad" -> desc.equals("(Ljava/lang/String;)V");
+            case "shouldApplyMixin" -> desc.equals("(Ljava/lang/String;Ljava/lang/String;)Z");
+            case "acceptTargets" -> desc.equals("(Ljava/util/Set;Ljava/util/Set;)V");
+            case "preApply", "postApply" -> desc.equals(
+                    "(Ljava/lang/String;Lorg/objectweb/asm/tree/ClassNode;Ljava/lang/String;"
+                            + "Lorg/spongepowered/asm/mixin/extensibility/IMixinInfo;)V");
+            case "getMixins" -> desc.equals("()Ljava/util/List;");
+            default -> false;
+        };
     }
 
     /** The modelled class standing for a construction of {@code owner} here, or null. */
@@ -265,6 +309,39 @@ public final class Rewrite {
                         code.areturn();
                         return;
                     }
+                    if (f.site.action == Action.PASS && f.site.name.equals("toString")
+                            && f.site.descriptor.equals("()Ljava/lang/String;")) {
+                        // Stage 1 (M11'/M20): `Object::toString` method reference.
+                        code.loadLocal(TypeKind.REFERENCE, code.parameterSlot(0));
+                        code.invokestatic(MOD_THREADS, "methodRefToString", STRINGIFY_ARG);
+                        code.areturn();
+                        return;
+                    }
+                    if (f.site.action == Action.PASS && f.site.owner.equals("java/lang/String")
+                            && f.site.name.equals("valueOf")
+                            && f.site.descriptor.equals("(Ljava/lang/Object;)Ljava/lang/String;")) {
+                        code.loadLocal(TypeKind.REFERENCE, code.parameterSlot(0));
+                        code.invokestatic(MOD_THREADS, "methodRefValueOf", STRINGIFY_ARG);
+                        code.areturn();
+                        return;
+                    }
+                    if (f.site.action == Action.PASS && f.site.owner.equals("java/util/Objects")
+                            && f.site.name.equals("toString")) {
+                        if (f.site.descriptor.equals("(Ljava/lang/Object;)Ljava/lang/String;")) {
+                            code.loadLocal(TypeKind.REFERENCE, code.parameterSlot(0));
+                            code.invokestatic(MOD_THREADS, "methodRefObjectsToString", STRINGIFY_ARG);
+                            code.areturn();
+                            return;
+                        }
+                        if (f.site.descriptor.equals("(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;")) {
+                            code.loadLocal(TypeKind.REFERENCE, code.parameterSlot(0));
+                            code.loadLocal(TypeKind.REFERENCE, code.parameterSlot(1));
+                            code.invokestatic(MOD_THREADS, "methodRefObjectsToStringDefault",
+                                    MethodTypeDesc.of(CD_String, CD_Object, CD_String));
+                            code.areturn();
+                            return;
+                        }
+                    }
                     for (int i = 0; i < f.type.parameterCount(); i++) {
                         code.loadLocal(TypeKind.from(f.type.parameterType(i)), code.parameterSlot(i));
                     }
@@ -283,12 +360,24 @@ public final class Rewrite {
             case InvokeInstruction i -> {
                 Site site = site(i);
                 if (site.action == Action.PASS) {
-                    if (!getClassCall(i)) return false;
-                    // H6 ("File streams"): a stand-in stream reports the JDK class it stands for.
-                    code.with(i);
-                    code.invokestatic(ClassDesc.of("decaf.rt.sandbox.FileStreams"), "jdkClass",
-                            MethodTypeDesc.of(CD_Class, CD_Class));
-                    return true;
+                    if (getClassCall(i)) {
+                        // H6 ("File streams"): a stand-in stream reports the JDK class it stands for.
+                        code.with(i);
+                        code.invokestatic(ClassDesc.of("decaf.rt.sandbox.FileStreams"), "jdkClass",
+                                MethodTypeDesc.of(CD_Class, CD_Class));
+                        return true;
+                    }
+                    int sink = stringSinkKind(i);
+                    if (sink != 0) {
+                        emitStringSink(code, i, sink);
+                        return true;
+                    }
+                    if (checkedStringResult(i)) {
+                        code.with(i);
+                        code.invokestatic(MOD_THREADS, "checkString", CHECK_STRING);
+                        return true;
+                    }
+                    return false;
                 }
                 if (site.action == Action.INIT) {
                     initialize(code, site, i.owner().asSymbol(), i.typeSymbol());
@@ -305,6 +394,9 @@ public final class Rewrite {
                     if (site.kind != 1) type = type.insertParameterTypes(0, i.owner().asSymbol());
                     if (site.kind == 0) nullGuard(code, i);
                     link(code, site, type);
+                    if (checkedStringResult(i)) {
+                        code.invokestatic(MOD_THREADS, "checkString", CHECK_STRING);
+                    }
                 }
                 return true;
             }
@@ -399,6 +491,95 @@ public final class Rewrite {
                 && i.name().equalsString("getClass") && i.type().equalsString("()Ljava/lang/Class;");
     }
 
+    /**
+     * Stage 1 (M11'/M20): calls returning a {@code String} that can expose {@code Thread#toString()}
+     * directly or through containers/formatters, post-checked by {@link ModThreads#checkString}.
+     */
+    private static boolean checkedStringResult(InvokeInstruction i) {
+        var name = i.name();
+        var type = i.type();
+        if (name.equalsString("toString") && type.equalsString("()Ljava/lang/String;")
+                && i.opcode() != Opcode.INVOKESTATIC) {
+            return true;
+        }
+        String desc = type.stringValue();
+        if (!desc.endsWith(")Ljava/lang/String;")) return false;
+        String owner = i.owner().asInternalName();
+        return switch (owner) {
+            case "java/lang/String" ->
+                    (name.equalsString("valueOf") && desc.equals("(Ljava/lang/Object;)Ljava/lang/String;"))
+                            || name.equalsString("format") || name.equalsString("formatted");
+            case "java/util/Objects" -> name.equalsString("toString");
+            case "java/util/Arrays" -> name.equalsString("toString") || name.equalsString("deepToString");
+            case "java/text/MessageFormat" -> name.equalsString("format");
+            case "org/slf4j/helpers/MessageFormatter" -> true;
+            case "org/slf4j/helpers/FormattingTuple" -> name.equalsString("getMessage");
+            case "org/apache/logging/log4j/message/ParameterizedMessage" ->
+                    name.equalsString("getFormattedMessage") || name.equalsString("format");
+            case "com/mojang/logging/LogQueues" -> name.equalsString("getNextLogEvent");
+            default -> false;
+        };
+    }
+
+    /**
+     * Stage 1 (M11'/M20): sink calls that stringify an {@code Object} or append a {@code CharSequence}
+     * without returning a {@code String} directly.
+     */
+    private static int stringSinkKind(InvokeInstruction i) {
+        if (i.opcode() != Opcode.INVOKEVIRTUAL) return 0;
+        String owner = i.owner().asInternalName();
+        var name = i.name();
+        var type = i.type();
+        if (owner.equals("java/lang/StringBuilder") || owner.equals("java/lang/StringBuffer")) {
+            if (name.equalsString("append")
+                    && (type.equalsString("(Ljava/lang/Object;)Ljava/lang/StringBuilder;")
+                            || type.equalsString("(Ljava/lang/Object;)Ljava/lang/StringBuffer;"))) {
+                return 1;
+            }
+            if (name.equalsString("insert")
+                    && (type.equalsString("(ILjava/lang/Object;)Ljava/lang/StringBuilder;")
+                            || type.equalsString("(ILjava/lang/Object;)Ljava/lang/StringBuffer;"))) {
+                return 2;
+            }
+            return 0;
+        }
+        if ((owner.equals("java/io/PrintStream") || owner.equals("java/io/PrintWriter"))
+                && (name.equalsString("print") || name.equalsString("println"))
+                && type.equalsString("(Ljava/lang/Object;)V")) {
+            return 3;
+        }
+        if (owner.equals("java/util/StringJoiner") && name.equalsString("add")
+                && type.equalsString("(Ljava/lang/CharSequence;)Ljava/util/StringJoiner;")) {
+            return 4;
+        }
+        return 0;
+    }
+
+    private static void emitStringSink(CodeBuilder code, InvokeInstruction i, int sink) {
+        switch (sink) {
+            case 1 -> {
+                code.invokestatic(MOD_THREADS, "stringifyArg", STRINGIFY_ARG);
+                ClassDesc owner = i.owner().asSymbol();
+                code.invokevirtual(owner, "append", MethodTypeDesc.of(owner, CD_String));
+            }
+            case 2 -> {
+                code.invokestatic(MOD_THREADS, "stringifyArg", STRINGIFY_ARG);
+                ClassDesc owner = i.owner().asSymbol();
+                code.invokevirtual(owner, "insert", MethodTypeDesc.of(owner, CD_int, CD_String));
+            }
+            case 3 -> {
+                String helper = i.name().equalsString("println") ? "printlnObject" : "printObject";
+                code.invokestatic(MOD_THREADS, helper,
+                        MethodTypeDesc.of(CD_void, i.owner().asSymbol(), CD_Object));
+            }
+            case 4 -> {
+                code.invokestatic(MOD_THREADS, "checkCharSequence", CHECK_CHAR_SEQ);
+                code.with(i);
+            }
+            default -> code.with(i);
+        }
+    }
+
     /** {@code getClass}, {@code toString}, {@code hashCode} and {@code equals} through any owner. */
     private static boolean objectCall(InvokeInstruction i) {
         Opcode op = i.opcode();
@@ -485,8 +666,10 @@ public final class Rewrite {
         boolean concat = owner.equals("Ljava/lang/invoke/StringConcatFactory;")
                 && (name.equals("makeConcat") || name.equals("makeConcatWithConstants"));
         boolean typeSwitch = owner.equals("Ljava/lang/runtime/SwitchBootstraps;") && name.equals("typeSwitch");
-        if (!(concat || typeSwitch) || deniedBootstrap(i)) return null;
-        return name;
+        boolean recordToString = owner.equals("Ljava/lang/runtime/ObjectMethods;")
+                && name.equals("bootstrap") && i.name().equalsString("toString");
+        if (!(concat || typeSwitch || recordToString) || deniedBootstrap(i)) return null;
+        return recordToString ? "recordToString" : name;
     }
 
     /**
@@ -618,6 +801,26 @@ public final class Rewrite {
      * {@code this}) and {@code ctor}'s arguments are on the stack.
      */
     private static void initialize(CodeBuilder code, Site site, ClassDesc type, MethodTypeDesc ctor) {
+        if (site.owner.equals("java/lang/Thread")) {
+            // Stage 1 (B2'a, B4, M13', m1, m8): construct as written, then record logical
+            // daemon inheritance, explicit-name bit, and ThreadTag via ModThreads.
+            int[] slots = new int[ctor.parameterCount()];
+            for (int p = slots.length - 1; p >= 0; p--) {
+                TypeKind kind = TypeKind.from(ctor.parameterType(p));
+                slots[p] = code.allocateLocal(kind);
+                code.storeLocal(kind, slots[p]);
+            }
+            code.dup();
+            for (int p = 0; p < slots.length; p++) {
+                code.loadLocal(TypeKind.from(ctor.parameterType(p)), slots[p]);
+            }
+            code.invokespecial(type, "<init>", ctor);
+            String originCls = ORIGIN_CLASS.get();
+            code.ldc(originCls == null ? "" : originCls);
+            boolean named = ctor.descriptorString().contains("Ljava/lang/String;");
+            code.invokestatic(MOD_THREADS, named ? "onConstructNamed" : "onConstruct", ON_CONSTRUCT);
+            return;
+        }
         if (site.owner.startsWith("java/util/logging/")) {
             // realpack-r6 NB1 (JulErrors): construct as written, then hand a copy of the receiver,
             // initialized by the call, to the hook. The arguments wait in fresh locals so that the
@@ -682,6 +885,28 @@ public final class Rewrite {
                 && h.methodName().equals("getClass") && h.lookupDescriptor().equals("()Ljava/lang/Class;")) {
             return new Site(h.owner().descriptorString().substring(1, h.owner().descriptorString().length() - 1),
                     "getClass", "()Ljava/lang/Class;", Action.PASS, 0);
+        }
+        // Stage 1 (M11'/M20): guard Object::toString, String::valueOf, Objects::toString method refs.
+        if (site.action == Action.PASS) {
+            String hOwner = h.owner().descriptorString().substring(1, h.owner().descriptorString().length() - 1);
+            String hName = h.methodName();
+            String hDesc = h.lookupDescriptor();
+            if ((h.kind() == DirectMethodHandleDesc.Kind.VIRTUAL
+                    || h.kind() == DirectMethodHandleDesc.Kind.INTERFACE_VIRTUAL)
+                    && hName.equals("toString") && hDesc.equals("()Ljava/lang/String;")) {
+                return new Site(hOwner, "toString", "()Ljava/lang/String;", Action.PASS, 0);
+            }
+            if (h.kind() == DirectMethodHandleDesc.Kind.STATIC) {
+                if (hOwner.equals("java/lang/String") && hName.equals("valueOf")
+                        && hDesc.equals("(Ljava/lang/Object;)Ljava/lang/String;")) {
+                    return new Site(hOwner, hName, hDesc, Action.PASS, 1);
+                }
+                if (hOwner.equals("java/util/Objects") && hName.equals("toString")
+                        && (hDesc.equals("(Ljava/lang/Object;)Ljava/lang/String;")
+                                || hDesc.equals("(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;"))) {
+                    return new Site(hOwner, hName, hDesc, Action.PASS, 1);
+                }
+            }
         }
         return site.action == Action.PASS ? null : site;
     }

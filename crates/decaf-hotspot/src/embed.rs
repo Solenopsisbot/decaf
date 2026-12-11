@@ -270,9 +270,14 @@ fn in_session<'l, T>(
 ) -> Result<(T, StdHost, u64, usize), String> {
     crate::sandbox::register(env)?;
     bridge::scope(env, |env| {
-        let _installation = bridge::install(bridge::State::try_new(host, facts)?);
+        let _installation = bridge::try_install(bridge::State::try_new(host, facts)?)?;
+        let session_id = bridge::active_session_id();
         let answer = body(env)?;
-        let ((host_calls, moved), host) = bridge::close_with_host(take_host)?;
+        let _ = bridge::finish_window(env)?;
+        let ((host_calls, mut moved), mut host) = bridge::close_with_host(take_host)?;
+        bridge::teardown_threads(env, session_id, false);
+        let late = bridge::fold_session_late_events(session_id, &mut host);
+        moved += late.len();
         Ok((answer, host, host_calls, moved))
     })
 }
@@ -296,6 +301,14 @@ fn take_host(state: &mut bridge::State) -> (u64, usize) {
         extra.extend(std::iter::repeat_n(key, count.saturating_sub(in_host)));
     }
     extra.extend(state.refusals.iter().cloned());
+    {
+        let ledger = state.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        for ev in &ledger.off_thread_refusals {
+            if !state.refusals.iter().any(|r| r == &ev.reason) {
+                extra.push(ev.reason.clone());
+            }
+        }
+    }
     extra.extend(std::iter::repeat_n(
         "native call outside the bridge context".to_owned(),
         bridge::outside_context_refusals(),

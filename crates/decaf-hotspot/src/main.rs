@@ -20,6 +20,8 @@ mod archive;
 pub mod embed;
 mod file_digest;
 pub mod native;
+#[doc(hidden)]
+pub mod threads_test_support;
 pub mod vm;
 
 mod bridge;
@@ -305,10 +307,10 @@ fn copies(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, Stri
         if let Some(release) = facts.stale_release() {
             return Err(format!("refused: {}", facts::stale_surface_reason(release)));
         }
-        let _session = bridge::install(bridge::State::try_new(
+        let _session = bridge::try_install(bridge::State::try_new(
             StdHost::new().with_environment_type("SERVER"),
             facts,
-        )?);
+        )?)?;
         let rss0 = rss();
         let jars = jstrings(env, &args.jars)?;
         let facts = env.new_string(&args.facts).map_err(|e| e.to_string())?;

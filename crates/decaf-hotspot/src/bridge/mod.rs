@@ -35,10 +35,10 @@ use jni::objects::{
 use jni::sys::{jboolean, jint, jlong, jobject};
 use routes::{DfuCodecCall, Keeps, Route, Routes};
 pub use routes::{RouteKind, RouteSpec};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 /// Why a call could not be answered.
 #[derive(Debug)]
@@ -52,6 +52,10 @@ pub enum Fail {
     Placeholder(String),
     Reentrant,
     WrongThread,
+    /// Stage 1 (B8(c)): a `Bridge` shim/loader call made from a supervised worker thread or
+    /// from inside a `TaskWindow` (even inline on the dispatch thread). Counted and attributed
+    /// to the `ExecContext`'s `(session_id, mod_ids)`.
+    OffThreadBridge,
     Inactive,
     /// Control flow, never shown to Java: the body's next JNI call would run a
     /// class initializer, so it gives the state back first (see [`retrying`]).
@@ -191,24 +195,51 @@ pub struct State {
     pub ledger: Arc<std::sync::Mutex<SessionLedger>>,
 }
 
-/// Durable per-session ledger (Stage 0 of `docs/hotspot/threads.md`).
+/// Unified execution context key (Stage 1 of `docs/hotspot/threads.md`, B8, m21):
+/// the innermost active `TaskWindow` (`Task(task_id)`) if any, else the Java thread
+/// (`Thread(thread_key)`, where `0` is the dispatch thread).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExecContextId {
+    Thread(u64),
+    Task(u64),
+}
+
+/// An attributed off-thread refusal, bridge refusal, late post-close event, or teardown
+/// diagnostic recorded in [`SessionLedger`] (Stage 1, B1''', B2, B3, M13', m6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttributedEvent {
+    pub mod_ids: Vec<String>,
+    pub stage: String,
+    pub thread_name: String,
+    pub reason: String,
+    pub post_close: bool,
+}
+
+/// Durable per-session ledger (Stage 0 + Stage 1 of `docs/hotspot/threads.md`).
 ///
-/// Stage 0 routes by "active session, dispatch thread only" (worker thread tags arrive in
-/// Stage 1), replacing process-global `OUTSIDE_CONTEXT` / `REENTRANT_REFUSALS` and global
-/// refusal windows with session-scoped, per-thread records.
-///
-/// Note (S0-m4): in Stage 0, an off-dispatch refusal (for example a mod `finalize()` on the
-/// JVM Finalizer thread) is counted in this session's ledger (so the session is non-clean),
-/// but no stage guard or per-mod verdict fails for it until Stage 1's attribution lands.
+/// Outlives `close_with_host` and `Installation::drop` via [`SESSIONS`], so late refusals or
+/// counts from surviving threads route exclusively to their creating session (never dropped
+/// and never bleeding into Session N+1).
 #[derive(Debug)]
 pub struct SessionLedger {
     pub session_id: u64,
     pub closed: bool,
-    /// Per-thread refusal windows read by `Boundary.refusalCount()` / `Boundary.refusalAt(int)`.
-    pub thread_refusals: HashMap<std::thread::ThreadId, Vec<String>>,
-    /// Per-thread counted-call totals read by `Counted.total()`.
-    pub thread_counted: HashMap<std::thread::ThreadId, u64>,
-    /// Outside-context refusals (`Fail::WrongThread` / `Fail::Inactive`) for this session.
+    pub teardown_in_progress: bool,
+    /// Per-execution-context refusal windows read by `Boundary.refusalCount()` / `refusalAt(int)` (B8).
+    pub context_refusals: HashMap<ExecContextId, Vec<String>>,
+    /// Per-execution-context counted-call totals read by `Counted.total()` (B8).
+    pub context_counted: HashMap<ExecContextId, u64>,
+    /// Attributed off-thread refusals raised during the active session.
+    pub off_thread_refusals: Vec<AttributedEvent>,
+    /// Attributed off-thread counted calls: `(sorted_mod_ids, key) -> count`.
+    pub off_thread_counts: BTreeMap<(Vec<String>, String), usize>,
+    /// Attributed off-thread `Bridge` refusals (`Fail::OffThreadBridge` / bound-worker `WrongThread`).
+    pub off_thread_bridge_refusals: Vec<AttributedEvent>,
+    /// Post-close late events arriving after `close_with_host` / `Installation::drop` (B1''', B2).
+    pub late_events: Vec<AttributedEvent>,
+    /// Events raised specifically during cooperative teardown (`teardown_in_progress == true`, m6).
+    pub teardown_diagnostics: Vec<AttributedEvent>,
+    /// Outside-context refusals (`Fail::WrongThread` / `Fail::Inactive` / `Fail::OffThreadBridge`).
     pub outside_context_refusals: usize,
     /// Reentrant bridge refusals (`Fail::Reentrant`) for this session.
     pub reentrant_refusals: usize,
@@ -219,12 +250,63 @@ impl SessionLedger {
         Self {
             session_id,
             closed: false,
-            thread_refusals: HashMap::new(),
-            thread_counted: HashMap::new(),
+            teardown_in_progress: false,
+            context_refusals: HashMap::new(),
+            context_counted: HashMap::new(),
+            off_thread_refusals: Vec::new(),
+            off_thread_counts: BTreeMap::new(),
+            off_thread_bridge_refusals: Vec::new(),
+            late_events: Vec::new(),
+            teardown_diagnostics: Vec::new(),
             outside_context_refusals: 0,
             reentrant_refusals: 0,
         }
     }
+}
+
+/// Process-wide durable ledger registry keyed by `session_id` (Stage 1, B1''', B2).
+/// Closed ledgers remain reachable so surviving threads always route late events to their
+/// creating session rather than dropping them or polluting Session N+1.
+static SESSIONS: LazyLock<std::sync::Mutex<HashMap<u64, Arc<std::sync::Mutex<SessionLedger>>>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Grace-free JVM poison gate for Session N+1 (Stage 1, B1''', B2, M5): set when a closing
+/// session had any unjoined non-quiescent supervised thread. Once set, [`try_install`] refuses
+/// to open any further session in this JVM process.
+static JVM_POISONED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Look up a session's durable ledger by `session_id` (even after close).
+pub fn ledger_for_session(session_id: u64) -> Option<Arc<std::sync::Mutex<SessionLedger>>> {
+    SESSIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&session_id)
+        .cloned()
+}
+
+/// Return the currently installed (or most recently closed) session's durable ledger.
+pub fn current_session_ledger() -> Option<Arc<std::sync::Mutex<SessionLedger>>> {
+    CURRENT_LEDGER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .cloned()
+}
+
+/// Record that the JVM is poisoned against opening Session N+1 (grace-free, B1''', M5).
+pub fn mark_jvm_poisoned(reason: String) {
+    let mut slot = JVM_POISONED.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(reason);
+    }
+}
+
+/// Why the JVM is poisoned against opening Session N+1, if it is.
+pub fn jvm_poisoned() -> Option<String> {
+    JVM_POISONED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// The next [`State::stream_session`].
@@ -297,27 +379,28 @@ fn reset_java_handles() {
 }
 
 /// Tell Java the session's dispatch thread (`Bridge.bindDispatchThread`, which also names it,
-/// M23) or that the session closed (`Bridge.clearDispatchThread`, which restores the name).
+/// M23, then `ModThreads.onSessionOpen`, Stage 1 supervision) for `Some(session_id)`, or that
+/// the session closed (`Bridge.clearDispatchThread`, which restores the name) for `None`.
 ///
-/// A Java exception the caller left pending is the caller's: it is taken, the call runs, and
+/// A Java exception the caller left pending is the caller's: it is taken, the calls run, and
 /// it is thrown again, so neither the bind nor the restore is skipped (m1/m4 of the Stage 0
 /// follow-up review; S0-m3 had skipped both, which opened a session with the thread still
-/// named `"Thread-N"` and `Bridge.dispatchThread` null). `Err` when the Java call itself
+/// named `"Thread-N"` and `Bridge.dispatchThread` null). `Err` when a Java call itself
 /// failed: [`install`] then poisons the session rather than run it half-bound. No VM bridge
 /// registered (unit tests that never start Java) is `Ok`.
-fn sync_dispatch_thread(bind: bool) -> Result<(), String> {
+fn sync_dispatch_thread(session_id: Option<u64>) -> Result<(), String> {
     let vm = BRIDGE_VM.lock().unwrap_or_else(|e| e.into_inner());
     let Some(vm) = vm.as_ref() else {
         return Ok(());
     };
-    let method = if bind {
-        "bindDispatchThread"
+    let method = if session_id.is_some() {
+        "Bridge.bindDispatchThread"
     } else {
-        "clearDispatchThread"
+        "Bridge.clearDispatchThread"
     };
     let mut env = vm
         .get_env()
-        .map_err(|e| format!("Bridge.{method}: thread not attached: {e}"))?;
+        .map_err(|e| format!("{method}: thread not attached: {e}"))?;
     let pending = match env.exception_occurred() {
         Ok(thrown) if !thrown.is_null() => {
             let _ = env.exception_clear();
@@ -325,32 +408,61 @@ fn sync_dispatch_thread(bind: bool) -> Result<(), String> {
         }
         _ => None,
     };
-    let called = match env.find_class("decaf/rt/Bridge") {
-        Ok(bridge_cls) => {
-            let called = env.call_static_method(&bridge_cls, method, "()V", &[]);
-            let _ = env.delete_local_ref(bridge_cls);
-            called.map(|_| ())
-        }
-        Err(e) => Err(e),
-    };
-    let threw = env.exception_check().unwrap_or(true);
-    if threw {
-        let _ = env.exception_clear();
-    }
+    let result = dispatch_thread_calls(&mut env, session_id);
     if let Some(thrown) = pending {
         let _ = env.throw(thrown);
     }
-    match called {
-        Ok(()) if !threw => Ok(()),
-        Ok(()) => Err(format!("Bridge.{method} threw")),
-        Err(e) => Err(format!("Bridge.{method}: {e}")),
+    result
+}
+
+/// The Java half of [`sync_dispatch_thread`], run with no exception pending. Any exception a
+/// call throws is cleared here and reported as `Err`; on bind, `ModThreads.onSessionOpen` runs
+/// only after `Bridge.bindDispatchThread` succeeded.
+fn dispatch_thread_calls(env: &mut JNIEnv, session_id: Option<u64>) -> Result<(), String> {
+    fn call(
+        env: &mut JNIEnv,
+        class: &str,
+        method: &str,
+        sig: &str,
+        args: &[JValue],
+    ) -> Result<(), String> {
+        let called = match env.find_class(class) {
+            Ok(cls) => {
+                let called = env.call_static_method(&cls, method, sig, args);
+                let _ = env.delete_local_ref(cls);
+                called.map(|_| ())
+            }
+            Err(e) => Err(e),
+        };
+        let threw = env.exception_check().unwrap_or(true);
+        if threw {
+            let _ = env.exception_clear();
+        }
+        match called {
+            Ok(()) if !threw => Ok(()),
+            Ok(()) => Err(format!("{class}.{method} threw")),
+            Err(e) => Err(format!("{class}.{method}: {e}")),
+        }
+    }
+    match session_id {
+        Some(sid) => {
+            call(env, "decaf/rt/Bridge", "bindDispatchThread", "()V", &[])?;
+            call(
+                env,
+                "decaf/rt/sandbox/ModThreads",
+                "onSessionOpen",
+                "(J)V",
+                &[JValue::Long(sid as i64)],
+            )
+        }
+        None => call(env, "decaf/rt/Bridge", "clearDispatchThread", "()V", &[]),
     }
 }
 
-/// [`sync_dispatch_thread`]`(false)` at close. A failure there can only leave the thread's
+/// [`sync_dispatch_thread`]`(None)` at close. A failure there can only leave the thread's
 /// Java name unrestored (the session is already closing), so it is reported, not raised.
 fn clear_dispatch_thread() {
-    if let Err(why) = sync_dispatch_thread(false) {
+    if let Err(why) = sync_dispatch_thread(None) {
         eprintln!("decaf: {why}");
     }
 }
@@ -645,31 +757,320 @@ enum ThreadContext {
     InCall,
 }
 
+/// Stage 1 (m1, m21): immutable per-worker binding recorded on first supervised native call.
+#[derive(Clone, Debug)]
+struct WorkerBinding {
+    session_id: u64,
+    thread_key: u64,
+    mod_ids: Vec<String>,
+    stage: String,
+    thread_name: String,
+}
+
+/// Stage 1 (B8, M15): one pushed `TaskWindow` frame on the calling thread's stack.
+#[derive(Clone, Debug)]
+struct TaskFrame {
+    session_id: u64,
+    task_id: u64,
+    mod_ids: Vec<String>,
+    stage: String,
+    thread_name: String,
+}
+
 thread_local! {
     static THREAD_CONTEXT: Cell<ThreadContext> = const { Cell::new(ThreadContext::Outside) };
     /// Set while a `Refused` that reports a call the host already counted is
     /// constructed, so its constructor does not log a second count.
     static ALREADY_COUNTED: Cell<bool> = const { Cell::new(false) };
-    /// Per-thread counted-call total `(session_id, count)` for the active session
-    /// (Stage 0: preserves `MixinWeaver`'s per-thread counter invariant).
+    /// Fast-path dispatch-thread counted-call total `(session_id, count)` when outside any
+    /// `TaskWindow` (Stage 0 + Stage 1 B8).
     static THREAD_COUNTED_CALLS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// Stage 1 (m1, m21): immutable worker binding `(session_id, thread_key, mod_ids, stage)`.
+    static WORKER_BINDING: RefCell<Option<WorkerBinding>> = const { RefCell::new(None) };
+    /// Stage 1 (B8, M15): innermost active `TaskWindow` stack on the current OS thread.
+    static TASK_WINDOW_STACK: RefCell<Vec<TaskFrame>> = const { RefCell::new(Vec::new()) };
 }
 
-fn record_thread_counted(ledger: &std::sync::Mutex<SessionLedger>, session_id: u64, delta: u64) {
-    THREAD_COUNTED_CALLS.with(|cell| {
-        let (sid, count) = cell.get();
-        let next = if sid == session_id {
-            count.saturating_add(delta)
+/// Current unified execution context (`Task(top)` if inside a `TaskWindow`, else `Thread(key)`).
+pub fn current_exec_context() -> ExecContextId {
+    TASK_WINDOW_STACK.with(|stack| {
+        if let Some(frame) = stack.borrow().last() {
+            ExecContextId::Task(frame.task_id)
         } else {
-            delta
-        };
-        cell.set((session_id, next));
-    });
+            WORKER_BINDING.with(|w| {
+                let key = w.borrow().as_ref().map_or(0, |b| b.thread_key);
+                ExecContextId::Thread(key)
+            })
+        }
+    })
+}
+
+fn in_task_window() -> bool {
+    TASK_WINDOW_STACK.with(|s| !s.borrow().is_empty())
+}
+
+/// Current `(session_id, mod_ids, stage, thread_name)` if executing inside a `TaskWindow` or
+/// on a bound supervised `ModWorker`, or `None` for the dispatch thread outside any task window.
+fn off_dispatch_origin() -> Option<(u64, Vec<String>, String, String)> {
+    TASK_WINDOW_STACK.with(|stack| {
+        if let Some(frame) = stack.borrow().last() {
+            return Some((
+                frame.session_id,
+                frame.mod_ids.clone(),
+                frame.stage.clone(),
+                frame.thread_name.clone(),
+            ));
+        }
+        WORKER_BINDING.with(|w| {
+            w.borrow().as_ref().map(|b| {
+                (
+                    b.session_id,
+                    b.mod_ids.clone(),
+                    b.stage.clone(),
+                    b.thread_name.clone(),
+                )
+            })
+        })
+    })
+}
+
+fn record_context_counted(ledger: &std::sync::Mutex<SessionLedger>, session_id: u64, delta: u64) {
+    let exec_ctx = current_exec_context();
+    if exec_ctx == ExecContextId::Thread(0) {
+        THREAD_COUNTED_CALLS.with(|cell| {
+            let (sid, count) = cell.get();
+            let next = if sid == session_id {
+                count.saturating_add(delta)
+            } else {
+                delta
+            };
+            cell.set((session_id, next));
+        });
+    }
     let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
     debug_assert_eq!(l.session_id, session_id);
-    *l.thread_counted
-        .entry(std::thread::current().id())
-        .or_insert(0) += delta;
+    *l.context_counted.entry(exec_ctx).or_insert(0) += delta;
+}
+
+/// Bind the current OS thread permanently to `(session_id, thread_key)` as a supervised
+/// `ModWorker` (Stage 1, m1, m21). Returns `true` iff `session_id` exists in [`SESSIONS`].
+pub fn bind_worker(
+    session_id: u64,
+    thread_key: u64,
+    mod_ids: Vec<String>,
+    stage: String,
+    thread_name: String,
+) -> bool {
+    if ledger_for_session(session_id).is_none() {
+        return false;
+    }
+    WORKER_BINDING.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            *guard = Some(WorkerBinding {
+                session_id,
+                thread_key,
+                mod_ids,
+                stage,
+                thread_name,
+            });
+        }
+    });
+    true
+}
+
+/// Push a `TaskWindow` onto the current thread's `ExecContext` stack (Stage 1, B8, M15).
+pub fn enter_task_window(
+    session_id: u64,
+    task_id: u64,
+    mod_ids: Vec<String>,
+    stage: String,
+    thread_name: String,
+) {
+    TASK_WINDOW_STACK.with(|stack| {
+        stack.borrow_mut().push(TaskFrame {
+            session_id,
+            task_id,
+            mod_ids,
+            stage,
+            thread_name,
+        });
+    });
+}
+
+/// Pop the innermost `TaskWindow` and return its accumulated `(counted_calls, refusals)` snapshot
+/// from the session's durable ledger (Stage 1, B8, M8, M15).
+pub fn exit_task_window(session_id: u64, task_id: u64) -> (u64, Vec<String>) {
+    TASK_WINDOW_STACK.with(|stack| {
+        let mut s = stack.borrow_mut();
+        if let Some(pos) = s.iter().rposition(|f| f.task_id == task_id) {
+            s.remove(pos);
+        }
+    });
+    let Some(ledger) = ledger_for_session(session_id) else {
+        return (0, Vec::new());
+    };
+    let l = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    let key = ExecContextId::Task(task_id);
+    let counted = l.context_counted.get(&key).copied().unwrap_or(0);
+    let refusals = l.context_refusals.get(&key).cloned().unwrap_or_default();
+    (counted, refusals)
+}
+
+/// Read a raw supervised thread's accumulated `(counted_calls, refusals)` after untimed
+/// `Thread#join()` returns (Stage 1, M8, m21).
+pub fn read_thread_outcome(session_id: u64, thread_key: u64) -> (u64, Vec<String>) {
+    let Some(ledger) = ledger_for_session(session_id) else {
+        return (0, Vec::new());
+    };
+    let l = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    let key = ExecContextId::Thread(thread_key);
+    let counted = l.context_counted.get(&key).copied().unwrap_or(0);
+    let refusals = l.context_refusals.get(&key).cloned().unwrap_or_default();
+    (counted, refusals)
+}
+
+/// Merge a completed task/thread's `TaskOutcome` into the calling `ExecContext` at an untimed
+/// blocking edge (Stage 1, B1''', B8, M3, M18).
+pub fn merge_context_outcome(session_id: u64, counted_delta: u64, refusals: Vec<String>) {
+    let Some(ledger) = ledger_for_session(session_id) else {
+        return;
+    };
+    let exec_ctx = current_exec_context();
+    if counted_delta > 0 && exec_ctx == ExecContextId::Thread(0) {
+        THREAD_COUNTED_CALLS.with(|cell| {
+            let (sid, count) = cell.get();
+            let next = if sid == session_id {
+                count.saturating_add(counted_delta)
+            } else {
+                counted_delta
+            };
+            cell.set((session_id, next));
+        });
+    }
+    let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    if counted_delta > 0 {
+        *l.context_counted.entry(exec_ctx).or_insert(0) += counted_delta;
+    }
+    if !refusals.is_empty() {
+        l.context_refusals
+            .entry(exec_ctx)
+            .or_default()
+            .extend(refusals);
+    }
+}
+
+/// Record an attributed count into `session_id`'s durable ledger (and into `StdHost` if the
+/// session is still active), respecting `file_inert` (Stage 1, M19).
+pub fn record_attributed_count(
+    session_id: u64,
+    mod_ids: Vec<String>,
+    owner: String,
+    name: String,
+    descriptor: String,
+    file_inert: bool,
+) {
+    let key = format!("{owner}#{name}{descriptor}");
+    let mut state_guard = STATE.lock();
+    if LIFECYCLE.load(Ordering::Acquire) == ACTIVE
+        && let Some(state) = state_guard.as_mut()
+        && state.session_id == session_id
+    {
+        let call = MethodRef {
+            owner,
+            name,
+            descriptor,
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = state.backend.host().unknown_operand_call(&call);
+            if !file_inert {
+                state
+                    .backend
+                    .model_context()
+                    .note_counted_call(&call, horizon_native_java::OperandTier::Other);
+            }
+        }));
+        let mut l = state.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        *l.off_thread_counts.entry((mod_ids, key)).or_insert(0) += 1;
+        drop(l);
+        record_context_counted(&state.ledger, session_id, 1);
+        return;
+    }
+    drop(state_guard);
+    if let Some(ledger) = ledger_for_session(session_id) {
+        let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
+        *l.off_thread_counts
+            .entry((mod_ids.clone(), key.clone()))
+            .or_insert(0) += 1;
+        let event = AttributedEvent {
+            mod_ids,
+            stage: "post-close".into(),
+            thread_name: String::new(),
+            reason: format!("count: {key}"),
+            post_close: true,
+        };
+        if l.teardown_in_progress {
+            l.teardown_diagnostics.push(event);
+        } else {
+            l.late_events.push(event);
+        }
+    }
+}
+
+/// Record an attributed refusal into `session_id`'s durable ledger (Stage 1, B1''', B3, M13', m6).
+pub fn record_attributed_refusal(
+    session_id: u64,
+    mod_ids: Vec<String>,
+    stage: String,
+    thread_name: String,
+    reason: String,
+) {
+    if let Some(ledger) = ledger_for_session(session_id) {
+        let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
+        let event = AttributedEvent {
+            mod_ids,
+            stage,
+            thread_name,
+            reason,
+            post_close: l.closed,
+        };
+        if l.teardown_in_progress {
+            l.teardown_diagnostics.push(event);
+        } else if l.closed {
+            l.late_events.push(event);
+        } else {
+            l.off_thread_refusals.push(event);
+        }
+    }
+}
+
+/// Mark cooperative teardown in progress on `session_id`'s durable ledger (m6).
+pub fn set_teardown_in_progress(session_id: u64, in_progress: bool) {
+    if let Some(ledger) = ledger_for_session(session_id) {
+        ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .teardown_in_progress = in_progress;
+    }
+}
+
+/// Whether a bridge session is currently `ACTIVE` (used by Stage 1 dispatch-thread `getName` m18).
+pub fn is_lifecycle_active() -> bool {
+    LIFECYCLE.load(Ordering::Acquire) == ACTIVE
+}
+
+/// Active session ID, or `0` if none is currently active.
+pub fn active_session_id() -> u64 {
+    if LIFECYCLE.load(Ordering::Acquire) != ACTIVE {
+        return 0;
+    }
+    CURRENT_LEDGER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |l| {
+            l.lock().unwrap_or_else(|e| e.into_inner()).session_id
+        })
 }
 
 fn active_or_bootstrap_ledger() -> Arc<std::sync::Mutex<SessionLedger>> {
@@ -691,13 +1092,53 @@ fn with_thread<R>(f: impl FnOnce() -> R) -> R {
 }
 
 fn check_thread() -> Result<(), Fail> {
+    // Stage 1 (B8(c)): code running inside a `TaskWindow` is admitted as `ModWorker`, never
+    // `Dispatch`, even when executed inline on the dispatch thread (non-async dependent,
+    // CallerRunsPolicy, or ForkJoinPool helping).
+    if in_task_window() {
+        return Err(Fail::OffThreadBridge);
+    }
     match THREAD_CONTEXT.get() {
         ThreadContext::Ready => Ok(()),
         ThreadContext::InCall => Err(Fail::Reentrant),
         ThreadContext::Outside if LIFECYCLE.load(Ordering::Acquire) == ACTIVE => {
-            Err(Fail::WrongThread)
+            if WORKER_BINDING.with(|w| w.borrow().is_some()) {
+                Err(Fail::OffThreadBridge)
+            } else {
+                Err(Fail::WrongThread)
+            }
         }
         ThreadContext::Outside => Err(Fail::Inactive),
+    }
+}
+
+/// Check admission for `ExecContext`-admitted natives (`Counted.total()`, `refusalCount`/`At`,
+/// `Boundary.count`): admits the dispatch thread (inside or outside a `TaskWindow`) AND any
+/// supervised `ModWorker` bound to the active session. Returns `Some(WorkerNativeGuard)` when
+/// executing on a bound worker thread so [`crate::vm::Vm::destroy_bounded`] drains it (m5).
+fn check_context_admitted() -> Result<Option<crate::vm::WorkerNativeGuard>, Fail> {
+    match THREAD_CONTEXT.get() {
+        ThreadContext::Ready => Ok(None),
+        ThreadContext::InCall => Err(Fail::Reentrant),
+        ThreadContext::Outside => {
+            if LIFECYCLE.load(Ordering::Acquire) != ACTIVE {
+                return Err(Fail::Inactive);
+            }
+            let bound_sid = WORKER_BINDING.with(|w| w.borrow().as_ref().map(|b| b.session_id));
+            match bound_sid {
+                Some(sid) if sid == active_session_id() => {
+                    let guard = crate::vm::enter_worker_native();
+                    // Re-check lifecycle after incrementing IN_FLIGHT_WORKER_NATIVES so teardown
+                    // waiting for 0 cannot race a new entrant.
+                    if LIFECYCLE.load(Ordering::Acquire) != ACTIVE {
+                        drop(guard);
+                        return Err(Fail::Inactive);
+                    }
+                    Ok(Some(guard))
+                }
+                _ => Err(Fail::WrongThread),
+            }
+        }
     }
 }
 
@@ -717,7 +1158,11 @@ pub struct Installation {
     _owner: std::marker::PhantomData<*const ()>,
 }
 
-pub fn install(state: State) -> Installation {
+pub fn try_install(state: State) -> Result<Installation, String> {
+    // Stage 1 (B1''', B2, M5): grace-free JVM poison gate for Session N+1.
+    if let Some(why) = jvm_poisoned() {
+        return Err(why);
+    }
     reset_java_handles();
     *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&state.facts));
     FACTS_EPOCH.fetch_add(1, Ordering::AcqRel);
@@ -725,11 +1170,15 @@ pub fn install(state: State) -> Installation {
     SESSION_POISONED.store(state.poisoned.is_some(), Ordering::Release);
     let session_id = state.session_id;
     let ledger = Arc::clone(&state.ledger);
+    SESSIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(session_id, Arc::clone(&ledger));
     *CURRENT_LEDGER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ledger);
     THREAD_COUNTED_CALLS.set((session_id, 0));
     *STATE.lock().as_mut() = Some(state);
     LIFECYCLE.store(ACTIVE, Ordering::Release);
-    if let Err(why) = sync_dispatch_thread(true) {
+    if let Err(why) = sync_dispatch_thread(Some(session_id)) {
         // m1: never run a session whose thread name and admission Java does not know. Every
         // later native refuses and counts, and the poison count keeps the verdict unclean.
         eprintln!("decaf: {why}");
@@ -738,9 +1187,13 @@ pub fn install(state: State) -> Installation {
             state.record_poison_count(DISPATCH_BIND_FAILED);
         }
     }
-    Installation {
+    Ok(Installation {
         _owner: std::marker::PhantomData,
-    }
+    })
+}
+
+pub fn install(state: State) -> Installation {
+    try_install(state).expect("bridge::install refused: JVM poisoned by prior session")
 }
 
 impl Drop for Installation {
@@ -785,6 +1238,21 @@ pub fn register(env: &mut JNIEnv) -> Result<(), String> {
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
         }
+        let sid = active_session_id();
+        if sid != 0
+            && let Ok(mt_cls) = env.find_class("decaf/rt/sandbox/ModThreads")
+        {
+            let _ = env.call_static_method(
+                &mt_cls,
+                "onSessionOpen",
+                "(J)V",
+                &[JValue::Long(sid as i64)],
+            );
+            let _ = env.delete_local_ref(mt_cls);
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+        }
     }
     Ok(())
 }
@@ -802,25 +1270,82 @@ pub fn collection_point() -> Result<(), String> {
 
 /// Record a refusal that Java constructed: `decaf.rt.Refused` logs itself when it is
 /// created, so a refusal thrown by rewritten mod code is counted like one from a
-/// native. Without a session there is nothing to count into.
+/// native. Routes strictly by the calling thread/task's `session_id` tag into its durable
+/// [`SessionLedger`] (Stage 1, B1''', B2, B3, B8), never dropping post-close refusals and
+/// never leaking into another session.
 pub fn log_refusal(text: String) {
-    // The host already counted the call this exception reports: a stage still
-    // sees it (`raised` / `ledger.thread_refusals`), the verdict does not count it again.
     let counted = ALREADY_COUNTED.replace(false);
-    let tid = std::thread::current().id();
-    // No thread check: a refusal raised on a thread the bridge did not admit
-    // (a JDK thread running mod code) is counted like any other. A closed
-    // session has nothing to count into. Uses `with_active_state_uncounted` so
-    // `Refused.<init>` still records the refusal even if the model session was
-    // lost (S0-M1) without touching `unknown_count()` or double-poisoning.
+    let exec_ctx = current_exec_context();
+    if let Some((tag_sid, mod_ids, stage, thread_name)) = off_dispatch_origin() {
+        // Route strictly to the tagged session's durable ledger (never into Session N+1!).
+        let active_match = with_active_state_uncounted(|state| {
+            if state.session_id != tag_sid {
+                return Err(Fail::Inactive);
+            }
+            state.raised.push(text.clone());
+            let mut l = state.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            l.context_refusals
+                .entry(exec_ctx)
+                .or_default()
+                .push(text.clone());
+            if !counted {
+                state.refusals.push(text.clone());
+                let event = AttributedEvent {
+                    mod_ids: mod_ids.clone(),
+                    stage: stage.clone(),
+                    thread_name: thread_name.clone(),
+                    reason: text.clone(),
+                    post_close: false,
+                };
+                if l.teardown_in_progress {
+                    l.teardown_diagnostics.push(event);
+                } else {
+                    l.off_thread_refusals.push(event);
+                }
+            }
+            Ok(())
+        });
+        if active_match.is_err()
+            && let Some(ledger) = ledger_for_session(tag_sid)
+        {
+            let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
+            l.context_refusals
+                .entry(exec_ctx)
+                .or_default()
+                .push(text.clone());
+            if !counted {
+                let event = AttributedEvent {
+                    mod_ids,
+                    stage,
+                    thread_name,
+                    reason: text,
+                    post_close: l.closed,
+                };
+                if l.teardown_in_progress {
+                    l.teardown_diagnostics.push(event);
+                } else {
+                    l.late_events.push(event);
+                }
+            }
+        }
+        return;
+    }
+    // Dispatch thread (or unbound JVM system thread).
     let _ = with_active_state_uncounted(|state| {
         state.raised.push(text.clone());
+        // An unbound foreign thread uses a unique synthetic key distinct from dispatch (0) so
+        // its refusal never bleeds into the dispatch thread's refusal window (Stage 0 B3).
+        let ctx = if THREAD_CONTEXT.get() == ThreadContext::Outside {
+            ExecContextId::Thread(u64::MAX)
+        } else {
+            exec_ctx
+        };
         state
             .ledger
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .thread_refusals
-            .entry(tid)
+            .context_refusals
+            .entry(ctx)
             .or_default()
             .push(text.clone());
         if !counted {
@@ -832,17 +1357,70 @@ pub fn log_refusal(text: String) {
 
 /// Record a refusal Java raised for a use the host already counted (a placeholder's
 /// use, `decaf.rt.Refused.alreadyCounted`): stage guards see it, the verdict does not
-/// count it twice. H2.
+/// count it twice. H2 + Stage 1 B8.
 pub fn log_raised(text: String) {
-    let tid = std::thread::current().id();
+    let exec_ctx = current_exec_context();
+    if let Some((tag_sid, mod_ids, stage, thread_name)) = off_dispatch_origin() {
+        let active_match = with_active_state_uncounted(|state| {
+            if state.session_id != tag_sid {
+                return Err(Fail::Inactive);
+            }
+            state.raised.push(text.clone());
+            let mut l = state.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            l.context_refusals
+                .entry(exec_ctx)
+                .or_default()
+                .push(text.clone());
+            let event = AttributedEvent {
+                mod_ids: mod_ids.clone(),
+                stage: stage.clone(),
+                thread_name: thread_name.clone(),
+                reason: text.clone(),
+                post_close: false,
+            };
+            if l.teardown_in_progress {
+                l.teardown_diagnostics.push(event);
+            } else {
+                l.off_thread_refusals.push(event);
+            }
+            Ok(())
+        });
+        if active_match.is_err()
+            && let Some(ledger) = ledger_for_session(tag_sid)
+        {
+            let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
+            l.context_refusals
+                .entry(exec_ctx)
+                .or_default()
+                .push(text.clone());
+            let event = AttributedEvent {
+                mod_ids,
+                stage,
+                thread_name,
+                reason: text,
+                post_close: l.closed,
+            };
+            if l.teardown_in_progress {
+                l.teardown_diagnostics.push(event);
+            } else {
+                l.late_events.push(event);
+            }
+        }
+        return;
+    }
     let _ = with_active_state_uncounted(|state| {
         state.raised.push(text.clone());
+        let ctx = if THREAD_CONTEXT.get() == ThreadContext::Outside {
+            ExecContextId::Thread(u64::MAX)
+        } else {
+            exec_ctx
+        };
         state
             .ledger
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .thread_refusals
-            .entry(tid)
+            .context_refusals
+            .entry(ctx)
             .or_default()
             .push(text);
         Ok(())
@@ -877,18 +1455,30 @@ pub fn outside_context_refusals() -> usize {
         })
 }
 
-/// Non-panicking per-thread counted-call total for `decaf.rt.mixin.Counted#total()` (Stage 0).
+/// Non-panicking per-`ExecContext` counted-call total for `decaf.rt.mixin.Counted#total()`
+/// (Stage 0 + Stage 1 B8).
 ///
-/// Admits only the active session's admitted thread (`check_thread()` + `check_active()`) and
-/// reads that thread's TLS counter (`THREAD_COUNTED_CALLS`, never another thread's counts,
-/// preserving `MixinWeaver.java:435-440`, and never panicking into an uncounted `InternalError`).
+/// Admits the dispatch thread (inside or outside a `TaskWindow`) AND any supervised `ModWorker`
+/// bound to the active session, returning the current `ExecContext`'s own counted-call total.
 pub(crate) fn try_with_thread_counted() -> Result<u64, Fail> {
-    access(|state| {
-        let session_id = state.session_id;
-        let total = THREAD_COUNTED_CALLS.with(|cell| {
-            let (sid, count) = cell.get();
-            if sid == session_id { count } else { 0 }
-        });
+    access_context(|state| {
+        let exec_ctx = current_exec_context();
+        if exec_ctx == ExecContextId::Thread(0) {
+            let session_id = state.session_id;
+            let total = THREAD_COUNTED_CALLS.with(|cell| {
+                let (sid, count) = cell.get();
+                if sid == session_id { count } else { 0 }
+            });
+            return Ok(total);
+        }
+        let total = state
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .context_counted
+            .get(&exec_ctx)
+            .copied()
+            .unwrap_or(0);
         Ok(total)
     })
 }
@@ -898,6 +1488,30 @@ fn access<R>(f: impl FnOnce(&mut State) -> Result<R, Fail>) -> Result<R, Fail> {
     THREAD_CONTEXT.set(ThreadContext::InCall);
     let _context = RestoreContext(ThreadContext::Ready);
     with_active_state(f)
+}
+
+/// Like [`access`], but admits the dispatch thread (even inside a `TaskWindow`) AND any
+/// supervised `ModWorker` bound to the active session (with `IN_FLIGHT_WORKER_NATIVES` tracking).
+/// Used for `ExecContext`-scoped natives (`Counted.total()`, `refusalCount`/`refusalAt`,
+/// `Boundary.count` — Stage 1 B8).
+fn access_context<R>(f: impl FnOnce(&mut State) -> Result<R, Fail>) -> Result<R, Fail> {
+    let _worker_guard = check_context_admitted()?;
+    let prev = THREAD_CONTEXT.replace(ThreadContext::InCall);
+    let _context = RestoreContext(prev);
+    with_active_state(f)
+}
+
+/// [`try_with`] for `ExecContext`-admitted natives (`refusalCount`, `refusalAt`).
+pub fn try_with_context<R>(f: impl FnOnce(&mut State) -> R) -> Result<R, Fail> {
+    access_context(|s| Ok(f(s)))
+}
+
+/// [`try_with_model`] for `ExecContext`-admitted model/count natives (`Boundary.count`).
+pub fn try_with_context_model<R>(f: impl FnOnce(&mut State) -> R) -> Result<R, Fail> {
+    access_context(|s| {
+        s.refuse_if_poisoned()?;
+        Ok(f(s))
+    })
 }
 
 /// Run `f` with the active state borrowed without consulting `unknown_count()`, for
@@ -914,10 +1528,10 @@ fn with_active_state_uncounted<R>(
                 Ok(answer) => answer,
                 Err(payload) => {
                     // m6: the poison count is a counted call, so this thread's window
-                    // (`Counted.total()`) sees it, as with_active_state's panic path does.
+                    // (`Counted.total()`) and its ExecContext see it, as with_active_state's panic path does.
                     let session_id = state.session_id;
                     let fail = state.poison(payload);
-                    record_thread_counted(&state.ledger, session_id, 1);
+                    record_context_counted(&state.ledger, session_id, 1);
                     Err(fail)
                 }
             }
@@ -953,7 +1567,7 @@ fn with_active_state<R>(f: impl FnOnce(&mut State) -> Result<R, Fail>) -> Result
                     Err(fail) => fail,
                     Ok(()) => Fail::Poisoned(MODEL_SESSION_LOST.to_owned()),
                 };
-                record_thread_counted(&state.ledger, session_id, 1);
+                record_context_counted(&state.ledger, session_id, 1);
                 return Err(fail);
             }
             let mut before = None;
@@ -980,7 +1594,7 @@ fn with_active_state<R>(f: impl FnOnce(&mut State) -> Result<R, Fail>) -> Result
                     }
                 };
             if delta > 0 {
-                record_thread_counted(&state.ledger, session_id, delta);
+                record_context_counted(&state.ledger, session_id, delta);
             }
             result
         }
@@ -1040,6 +1654,70 @@ pub fn verify_rewrite_cache(env: &mut JNIEnv) -> Result<(), String> {
         with(|state| state.poison_rewrite_cache(&why));
     }
     Ok(())
+}
+
+/// Run Stage 1's window-end protocol (`ModThreads.finishWindow`) before closing the session
+/// (B1''', M9, M16, M19). Returns `Ok(Some(reason))` if the JVM was poisoned for Session N+1.
+pub fn finish_window(env: &mut JNIEnv) -> Result<Option<String>, String> {
+    let Ok(mt) = env.find_class("decaf/rt/sandbox/ModThreads") else {
+        let _ = env.exception_clear();
+        return Ok(None);
+    };
+    let result = env
+        .call_static_method(&mt, "finishWindow", "()Ljava/lang/String;", &[])
+        .and_then(|v| v.l())
+        .map_err(|_| crate::java_error(env))?;
+    let _ = env.delete_local_ref(mt);
+    if result.is_null() {
+        return Ok(None);
+    }
+    let why: String = env
+        .get_string((&result).into())
+        .map_err(|e| e.to_string())?
+        .into();
+    let _ = env.delete_local_ref(result);
+    Ok(Some(why))
+}
+
+/// Run Stage 1's cooperative teardown (`ModThreads.teardown`) after closing the session (m5, m6).
+pub fn teardown_threads(env: &mut JNIEnv, session_id: u64, single_launch: bool) {
+    if session_id == 0 {
+        return;
+    }
+    if let Ok(mt) = env.find_class("decaf/rt/sandbox/ModThreads") {
+        let _ = env.call_static_method(
+            &mt,
+            "teardown",
+            "(JZ)V",
+            &[
+                JValue::Long(session_id as i64),
+                JValue::Bool(u8::from(single_launch)),
+            ],
+        );
+        let _ = env.delete_local_ref(mt);
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+    } else {
+        let _ = env.exception_clear();
+    }
+}
+
+/// Re-read `session_id`'s durable ledger post-teardown and fold any `late_events` into `host`
+/// (Stage 1, B1'). Returns a clone of the late events for diagnostic reporting.
+pub fn fold_session_late_events(session_id: u64, host: &mut StdHost) -> Vec<AttributedEvent> {
+    let Some(ledger) = ledger_for_session(session_id) else {
+        return Vec::new();
+    };
+    let events = ledger
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .late_events
+        .clone();
+    for event in &events {
+        host.note_unknown_game_hook(&format!("hotspot: late mod-thread event: {}", event.reason));
+    }
+    events
 }
 
 /// End the session's model side and hand its host to an embedder that keeps it
@@ -1162,25 +1840,25 @@ impl State {
         })
     }
 
-    /// Number of refusals raised on `tid` in this session (per-thread window for
-    /// `Boundary.refusalCount()`, Stage 0).
-    pub fn thread_refusal_count(&self, tid: std::thread::ThreadId) -> usize {
+    /// Number of refusals raised in `exec_ctx` in this session (per-`ExecContext` window for
+    /// `Boundary.refusalCount()`, Stage 0 + Stage 1 B8).
+    pub fn context_refusal_count(&self, exec_ctx: ExecContextId) -> usize {
         self.ledger
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .thread_refusals
-            .get(&tid)
+            .context_refusals
+            .get(&exec_ctx)
             .map_or(0, Vec::len)
     }
 
-    /// Refusal at `index` raised on `tid` in this session (per-thread window for
-    /// `Boundary.refusalAt(int)`, Stage 0).
-    pub fn thread_refusal_at(&self, tid: std::thread::ThreadId, index: usize) -> Option<String> {
+    /// Refusal at `index` raised in `exec_ctx` in this session (per-`ExecContext` window for
+    /// `Boundary.refusalAt(int)`, Stage 0 + Stage 1 B8).
+    pub fn context_refusal_at(&self, exec_ctx: ExecContextId, index: usize) -> Option<String> {
         self.ledger
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .thread_refusals
-            .get(&tid)
+            .context_refusals
+            .get(&exec_ctx)
             .and_then(|v| v.get(index).cloned())
     }
 
@@ -5956,33 +6634,52 @@ impl State {
 }
 
 fn context_refusal(fail: &Fail) -> Option<&'static str> {
-    match fail {
-        Fail::Inactive => {
-            let ledger = active_or_bootstrap_ledger();
-            ledger
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .outside_context_refusals += 1;
-            Some("no active bridge context")
+    let (message, is_reentrant, is_off_thread_bridge) = match fail {
+        Fail::Inactive => ("no active bridge context", false, false),
+        Fail::WrongThread => ("no active bridge context on this thread", false, false),
+        Fail::OffThreadBridge => ("bridge call from mod thread", false, true),
+        Fail::Reentrant => ("reentrant bridge call", true, false),
+        _ => return None,
+    };
+    if let Some((tag_sid, mod_ids, stage, thread_name)) = off_dispatch_origin() {
+        // Stage 1 (B1''', B2, B3, B8): route strictly to the tagged session's durable ledger,
+        // never to whatever session happens to be CURRENT_LEDGER.
+        if let Some(ledger) = ledger_for_session(tag_sid) {
+            let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
+            let event = AttributedEvent {
+                mod_ids,
+                stage,
+                thread_name,
+                reason: message.to_owned(),
+                post_close: l.closed,
+            };
+            if l.teardown_in_progress {
+                l.teardown_diagnostics.push(event);
+            } else {
+                if is_reentrant {
+                    l.reentrant_refusals += 1;
+                } else {
+                    l.outside_context_refusals += 1;
+                }
+                if l.closed {
+                    l.late_events.push(event);
+                } else if is_off_thread_bridge {
+                    l.off_thread_bridge_refusals.push(event);
+                } else {
+                    l.off_thread_refusals.push(event);
+                }
+            }
         }
-        Fail::WrongThread => {
-            let ledger = active_or_bootstrap_ledger();
-            ledger
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .outside_context_refusals += 1;
-            Some("no active bridge context on this thread")
-        }
-        Fail::Reentrant => {
-            let ledger = active_or_bootstrap_ledger();
-            ledger
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .reentrant_refusals += 1;
-            Some("reentrant bridge call")
-        }
-        _ => None,
+        return Some(message);
     }
+    let ledger = active_or_bootstrap_ledger();
+    let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    if is_reentrant {
+        l.reentrant_refusals += 1;
+    } else {
+        l.outside_context_refusals += 1;
+    }
+    Some(message)
 }
 
 #[cold]
@@ -6022,6 +6719,7 @@ extern "system" fn call<'l>(
     // that a panic poisoned, refuses every call, counted, and these must not answer past it.
     // Falling through, the call meets the same refusal as any other native.
     if id >= 0
+        && !in_task_window()
         && THREAD_CONTEXT.get() == ThreadContext::Ready
         && LIFECYCLE.load(Ordering::Acquire) == ACTIVE
         && !SESSION_POISONED.load(Ordering::Acquire)
@@ -7786,6 +8484,8 @@ mod list_tag_tests;
 mod registry_tests;
 #[cfg(test)]
 mod threads_stage0_tests;
+#[cfg(test)]
+mod threads_stage1_tests;
 #[cfg(test)]
 mod util_make_tests;
 

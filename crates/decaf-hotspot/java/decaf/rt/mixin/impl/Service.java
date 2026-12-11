@@ -210,7 +210,20 @@ public final class Service implements IMixinService, IClassProvider, IClassBytec
             throw decaf.rt.Bridge.refuse("Mixin service findClass " + binary
                     + ": a class outside the mods, which Mixin would construct as trusted code");
         }
-        return Class.forName(binary, initialize, loader);
+        // Stage 1 (M12'): push plugin mod origin BEFORE Class.forName so superclass <clinit>
+        // (e.g. AbstractDhMixinPlugin.<clinit>) inherits the declaring mod's attribution.
+        java.util.Set<String> pluginMods = decaf.rt.sandbox.ModThreads.pluginModsFor(binary);
+        boolean pushed = !pluginMods.isEmpty();
+        if (pushed) {
+            decaf.rt.sandbox.ModThreads.pushDispatchOrigin(pluginMods, "mixin-plugin:<clinit>");
+        }
+        try {
+            return Class.forName(binary, initialize, loader);
+        } finally {
+            if (pushed) {
+                decaf.rt.sandbox.ModThreads.popDispatchOrigin();
+            }
+        }
     }
 
     /** Mixin's own platform agents and profiler; Decaf's classes are refused (H7 adversarial round). */

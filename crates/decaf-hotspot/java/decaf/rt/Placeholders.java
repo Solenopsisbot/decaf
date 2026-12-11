@@ -363,13 +363,46 @@ public final class Placeholders {
      */
     public static CallSite makeConcatWithConstants(MethodHandles.Lookup lookup, String name, MethodType type,
             String recipe, Object... constants) throws StringConcatException {
-        return guarded(StringConcatFactory.makeConcatWithConstants(lookup, name, type, recipe, constants),
-                type, "concat", type.parameterCount());
+        return checkConcatResult(
+                guarded(StringConcatFactory.makeConcatWithConstants(lookup, name, type, recipe, constants),
+                        type, "concat", type.parameterCount()),
+                type);
     }
 
     public static CallSite makeConcat(MethodHandles.Lookup lookup, String name, MethodType type)
             throws StringConcatException {
-        return guarded(StringConcatFactory.makeConcat(lookup, name, type), type, "concat", type.parameterCount());
+        return checkConcatResult(
+                guarded(StringConcatFactory.makeConcat(lookup, name, type), type, "concat", type.parameterCount()),
+                type);
+    }
+
+    /**
+     * Stage 1 (M11'/M20): guard {@code ObjectMethods.bootstrap} for Java {@code record}
+     * {@code toString()} so a record holding a {@code Thread} cannot leak {@code Thread[#...]}
+     * past {@link decaf.rt.sandbox.ModThreads#checkString(String)}. Matches
+     * {@code ObjectMethods.bootstrap}'s exact parameter and return types.
+     */
+    public static Object recordToString(MethodHandles.Lookup lookup, String name,
+            java.lang.invoke.TypeDescriptor type, Class<?> recordClass, String names,
+            MethodHandle... getters) throws Throwable {
+        Object result = java.lang.runtime.ObjectMethods.bootstrap(
+                lookup, name, type, recordClass, names, getters);
+        if (result instanceof CallSite base) {
+            return new ConstantCallSite(MethodHandles.filterReturnValue(base.getTarget(), CHECK_STRING_HANDLE));
+        }
+        return result;
+    }
+
+    private static CallSite checkConcatResult(CallSite site, MethodType type) {
+        boolean hasRef = false;
+        for (int i = 0; i < type.parameterCount(); i++) {
+            if (!type.parameterType(i).isPrimitive()) {
+                hasRef = true;
+                break;
+            }
+        }
+        if (!hasRef) return site;
+        return new ConstantCallSite(MethodHandles.filterReturnValue(site.getTarget(), CHECK_STRING_HANDLE));
     }
 
     /**
@@ -393,6 +426,7 @@ public final class Placeholders {
     }
 
     private static final MethodHandle CHECKED_HANDLE = checkedHandle();
+    private static final MethodHandle CHECK_STRING_HANDLE = checkStringHandle();
     private static final MethodHandle IS_UNKNOWN_CARRIER = isUnknownCarrierHandle();
     private static final MethodHandle CARRIER_TYPE_SWITCH = carrierTypeSwitchHandle();
 
@@ -400,6 +434,15 @@ public final class Placeholders {
         try {
             return MethodHandles.lookup().findStatic(Placeholders.class, "checked",
                     MethodType.methodType(Object.class, Object.class, String.class));
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    private static MethodHandle checkStringHandle() {
+        try {
+            return MethodHandles.lookup().findStatic(decaf.rt.sandbox.ModThreads.class, "checkString",
+                    MethodType.methodType(String.class, String.class));
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }
