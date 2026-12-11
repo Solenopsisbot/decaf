@@ -70719,6 +70719,8 @@ mod vendored_bootstrap_clinit_order_26_3_txt;
 mod vendored_bootstrap_clinit_order_26_3_client_txt;
 #[path = "fabric_server_bootstrap_classes_26_3.txt.rs"]
 mod vendored_fabric_server_bootstrap_classes_26_3_txt;
+#[path = "game_rules_dedicated_oracle.tsv.rs"]
+mod vendored_game_rules_dedicated_oracle_tsv;
 #[path = "game_rules_oracle.tsv.rs"]
 mod vendored_game_rules_oracle_tsv;
 #[path = "generated_nested_real_java25.txt.rs"]

@@ -95,6 +95,20 @@ pub struct ServerFacts {
     pub permission_levels: BTreeMap<u128, u8>,
 }
 
+impl ServerFacts {
+    /// What a fresh 26.3 dedicated server's world gives with no game to ask:
+    /// its game rules (`game_rules::fresh_dedicated_server`) and
+    /// nothing else, so every other member that needs a fact still refuses.
+    /// For a headless run (`decaf-hotspot ticks`). In game, Sunrise passes
+    /// the live facts instead (`mod/src/server_facts.rs`).
+    pub fn fresh_dedicated_server() -> Self {
+        Self {
+            game_rules: crate::game_rules::fresh_dedicated_server(),
+            ..Self::default()
+        }
+    }
+}
+
 /// The rules marker every `getGameRules()` answers: vanilla's levels read the
 /// one `GameRules` the world data holds.
 const RULES: &str = "game/rules/main";

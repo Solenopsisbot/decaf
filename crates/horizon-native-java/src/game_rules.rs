@@ -163,6 +163,29 @@ pub(crate) fn by_id(id: &str) -> Option<&'static VanillaRule> {
         .find(|rule| rule.field.len() == id.len() && rule.field.eq_ignore_ascii_case(id))
 }
 
+/// The rules of a fresh 26.3 dedicated server's world, keyed as
+/// [`crate::ServerFacts::game_rules`] keys them (`keep_inventory`): every
+/// rule at its default, without the feature-gated ones (a world without
+/// `minecart_improvements` has no `max_minecart_speed`).
+///
+/// For a run with no game to ask (the headless `decaf-hotspot ticks`), this
+/// is exact for its fresh world: `Main` hands `DedicatedServer` no initial
+/// rules (`Optional.empty()`), and the one server.properties key that sets a
+/// rule, the legacy `announce-player-achievements` (`show_advancement_messages`,
+/// after `Done`), is absent from the properties a fresh server writes. A world
+/// the game runs has its own values: that key, a `/gamerule` or the world's
+/// saved `game_rules.dat` changes them. So in game the façade answers what
+/// Sunrise passes (`mod/src/server_facts.rs`), never these defaults.
+/// `game_rules_dedicated_oracle.tsv` is what the real server wrote for a
+/// fresh world, and the tests check this against every row of it.
+pub(crate) fn fresh_dedicated_server() -> std::collections::BTreeMap<String, GameRuleValue> {
+    VANILLA_RULES
+        .iter()
+        .filter(|rule| !rule.feature_gated)
+        .map(|rule| (rule.field.to_ascii_lowercase(), rule.default))
+        .collect()
+}
+
 /// `value` read as an argument of a rule whose values have `default`'s type:
 /// `serialize(T)` and `getCommandResult(T)` take the boxed value. `None` for
 /// any other value (a `null`, a box of the other type), which the caller
@@ -330,6 +353,32 @@ mod tests {
             );
             assert_eq!(rule.feature_gated.to_string(), gated, "{field}");
         }
+    }
+
+    /// A fresh 26.3 dedicated server's world holds exactly these rules and
+    /// values: every row the real server wrote to its new world's
+    /// `game_rules.dat` (`game_rules_dedicated_oracle.tsv`), and no other.
+    #[test]
+    fn a_fresh_dedicated_server_has_the_rules_the_real_server_wrote() {
+        let oracle: std::collections::BTreeMap<String, GameRuleValue> =
+            include_str!("game_rules_dedicated_oracle.tsv")
+                .lines()
+                .filter(|line| !line.starts_with('#') && !line.is_empty())
+                .map(|line| {
+                    let [id, tag, value] = line.split('\t').collect::<Vec<_>>()[..] else {
+                        panic!("bad row {line:?}");
+                    };
+                    let id = id.strip_prefix("minecraft:").unwrap().to_owned();
+                    let value = match tag {
+                        "b" => GameRuleValue::Bool(value == "1"),
+                        "i" => GameRuleValue::Int(value.parse().unwrap()),
+                        other => panic!("unexpected tag {other}"),
+                    };
+                    (id, value)
+                })
+                .collect();
+        assert_eq!(oracle.len(), 58, "the real server wrote 58 rules");
+        assert_eq!(fresh_dedicated_server(), oracle);
     }
 
     /// `serialize` and `getCommandResult` of values other than the default
