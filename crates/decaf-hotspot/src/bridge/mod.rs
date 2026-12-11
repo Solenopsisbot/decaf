@@ -3374,6 +3374,7 @@ impl Backend {
     }
 
     fn static_field(&mut self, r: &MethodRef) -> Result<Value, Fail> {
+        let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
         self.host_calls += 1;
         // The host and the allocation counter are both the backend's.
         let Self {
@@ -3391,6 +3392,9 @@ impl Backend {
             Some(a) => a,
             None => host.get_static(r),
         };
+        if let Some(t0) = t0 {
+            crate::scale::bridge_prof::record_host_direct(t0.elapsed().as_nanos() as u64);
+        }
         answer.map_err(native_fail)
     }
 
@@ -3402,10 +3406,28 @@ impl Backend {
         args: &[Value],
         arrays: &[(usize, String, Vec<Value>)],
     ) -> (Door, Result<Value, Fail>) {
+        let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
         match self.invoke_through(route, receiver, args) {
-            Ok(Some(answer)) => (Door::Host, answer),
-            Ok(None) => (Door::Session, self.model(route, receiver, args, arrays)),
-            Err(fail) => (Door::Host, Err(fail)),
+            Ok(Some(answer)) => {
+                if let Some(t0) = t0 {
+                    crate::scale::bridge_prof::record_host_direct(t0.elapsed().as_nanos() as u64);
+                }
+                (Door::Host, answer)
+            }
+            Ok(None) => {
+                let t1 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
+                let out = self.model(route, receiver, args, arrays);
+                if let Some(t1) = t1 {
+                    crate::scale::bridge_prof::record_model(t1.elapsed().as_nanos() as u64);
+                }
+                (Door::Session, out)
+            }
+            Err(fail) => {
+                if let Some(t0) = t0 {
+                    crate::scale::bridge_prof::record_host_direct(t0.elapsed().as_nanos() as u64);
+                }
+                (Door::Host, Err(fail))
+            }
         }
     }
 
@@ -3870,7 +3892,8 @@ fn native_object<'l>(
     site: impl FnOnce(&State) -> String,
     call: impl Fn(&mut State, &mut JNIEnv<'l>) -> Result<Produced<'l>, Fail>,
 ) -> jobject {
-    decaf_hotspot::native::boundary(env, std::ptr::null_mut(), |env| {
+    let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
+    let out = decaf_hotspot::native::boundary(env, std::ptr::null_mut(), |env| {
         let (answer, ty) = match retrying(env, call) {
             Ok(Produced::Value(answer, ty)) => (answer, ty),
             Ok(Produced::Stored {
@@ -3946,7 +3969,11 @@ fn native_object<'l>(
                 std::ptr::null_mut()
             }
         }
-    })
+    });
+    if let Some(t0) = t0 {
+        crate::scale::bridge_prof::record_upcall(t0.elapsed().as_nanos() as u64);
+    }
+    out
 }
 
 /// Where a failure to encode an answer is reported.
@@ -3962,13 +3989,18 @@ fn native_call<'l, T: Copy>(
     site: impl FnOnce(&State) -> String,
     body: impl Fn(&mut State, &mut JNIEnv<'l>) -> Result<T, Fail>,
 ) -> T {
-    decaf_hotspot::native::boundary(env, fallback, |env| match retrying(env, body) {
+    let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
+    let out = decaf_hotspot::native::boundary(env, fallback, |env| match retrying(env, body) {
         Ok(answer) => answer,
         Err(fail) => {
             native_failure(env, fail, site);
             fallback
         }
-    })
+    });
+    if let Some(t0) = t0 {
+        crate::scale::bridge_prof::record_upcall(t0.elapsed().as_nanos() as u64);
+    }
+    out
 }
 
 /// The Java object for a host value, for Rust code that holds no bridge borrow:

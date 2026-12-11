@@ -3,8 +3,8 @@
 -Xms16m
 -Xmx512m
 -Xmn8m
--XX:MinHeapFreeRatio=10
--XX:MaxHeapFreeRatio=30
+-XX:MinHeapFreeRatio=5
+-XX:MaxHeapFreeRatio=20
 -XX:-ShrinkHeapInSteps
 -Xss512k
 -XX:ReservedCodeCacheSize=48m

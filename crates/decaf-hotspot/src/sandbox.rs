@@ -14,6 +14,12 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 static VFS: OnceLock<NativeJar> = OnceLock::new();
+// Shared empty jar used only as an interpreter receiver for `java/nio/file/Path` / `java/io/File`
+// model calls in `file()`. `NativeJar` has interior `OnceLock` caches (`server_config_plugins`,
+// `client_config_plugins`, failed targets), all of which depend strictly on the jar's own (empty)
+// entries and metadata, never on the caller's `StdHost` session, so sharing one empty jar across
+// sessions in a process cannot leak host state.
+static EMPTY_JAR: OnceLock<NativeJar> = OnceLock::new();
 const VFS_CLASS: &str = "decaf/rt/sandbox/VfsCalls";
 
 pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
@@ -257,7 +263,8 @@ extern "system" fn count<'l>(
     desc: JString<'l>,
     tier: i32,
 ) -> i32 {
-    native::boundary(&mut env, 0, |env| {
+    let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
+    let out = native::boundary(&mut env, 0, |env| {
         let Ok(call) = member(env, owner, name, desc) else {
             return 0;
         };
@@ -295,7 +302,11 @@ extern "system" fn count<'l>(
                 0
             }
         }
-    })
+    });
+    if let Some(t0) = t0 {
+        crate::scale::bridge_prof::record_sandbox_count(t0.elapsed().as_nanos() as u64);
+    }
+    out
 }
 
 extern "system" fn model<'l>(
@@ -306,7 +317,8 @@ extern "system" fn model<'l>(
     desc: JString<'l>,
     args: JObjectArray<'l>,
 ) -> jobject {
-    native::boundary(&mut env, std::ptr::null_mut(), |env| {
+    let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
+    let out = native::boundary(&mut env, std::ptr::null_mut(), |env| {
         let result = (|| -> jni::errors::Result<JObject<'l>> {
             let call = member(env, owner, name, desc)?;
             let mut values = Vec::new();
@@ -367,7 +379,11 @@ extern "system" fn model<'l>(
                 std::ptr::null_mut()
             }
         }
-    })
+    });
+    if let Some(t0) = t0 {
+        crate::scale::bridge_prof::record_sandbox_model(t0.elapsed().as_nanos() as u64);
+    }
+    out
 }
 
 /// `Boundary.model`'s answer for `call`, from the session: a `Files`, `File` or `Path` call
@@ -484,7 +500,8 @@ extern "system" fn io<'l>(
     args: JObjectArray<'l>,
     forget: JObjectArray<'l>,
 ) -> jobject {
-    native::boundary(&mut env, std::ptr::null_mut(), |env| {
+    let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
+    let out = native::boundary(&mut env, std::ptr::null_mut(), |env| {
         let result = (|| -> jni::errors::Result<JObject<'l>> {
             let call = member(env, owner, name, desc)?;
             let receiver: Option<String> = if receiver.is_null() {
@@ -596,7 +613,11 @@ extern "system" fn io<'l>(
                 std::ptr::null_mut()
             }
         }
-    })
+    });
+    if let Some(t0) = t0 {
+        crate::scale::bridge_prof::record_sandbox_io(t0.elapsed().as_nanos() as u64);
+    }
+    out
 }
 
 fn int_of(value: &Value) -> i32 {
@@ -1057,7 +1078,8 @@ fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<An
         Some(Value::Ref(Some(path))) => Value::Host(HostRef::new(HostKind::Path, path)),
         _ => Value::Ref(None),
     };
-    let runtime = NativeJar::default();
+    let runtime = EMPTY_JAR.get_or_init(NativeJar::default);
+    debug_assert!(runtime.resource_names().next().is_none() && runtime.mixin_configs().is_empty());
     let invoke_path = |name, desc, host: &mut StdHost| {
         let options = Value::Host(HostRef::new(
             HostKind::UnknownArray,

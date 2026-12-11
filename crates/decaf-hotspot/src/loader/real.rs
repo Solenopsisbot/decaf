@@ -974,4 +974,82 @@ public class Spy {
                 .contains("is not the pinned")
         );
     }
+
+    /// M2 regression: `EntryCertainChecker` caches per-parent entry-hash sets. When a parent jar
+    /// declares two `jars` entries with identical bytes (same SHA-256), `entryCertain` must mark
+    /// the extracted child uncertain (`certain == false`), while two distinct nested entries in
+    /// the same parent stay certain (`certain == true`, exercising the cached parent map).
+    #[test]
+    fn entry_certain_checker_caches_parent_and_marks_duplicate_hash_entries_raced() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let dir = folder();
+        let make_jar = |meta: &str, extra: &[(&str, &[u8])]| -> Vec<u8> {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let opts = SimpleFileOptions::default();
+            zip.start_file("fabric.mod.json", opts).unwrap();
+            zip.write_all(meta.as_bytes()).unwrap();
+            for (name, data) in extra {
+                zip.start_file(*name, opts).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+
+        // 1) Parent with two byte-identical declared nested jars -> child must be `raced` (!certain).
+        let child_bytes = make_jar(
+            r#"{"schemaVersion":1,"id":"dupchild","version":"1.0.0"}"#,
+            &[],
+        );
+        let dup_parent = dir.path().join("dup-parent.jar");
+        std::fs::write(
+            &dup_parent,
+            make_jar(
+                r#"{"schemaVersion":1,"id":"dupparent","version":"1.0.0","jars":[{"file":"META-INF/jars/a.jar"},{"file":"META-INF/jars/b.jar"}]}"#,
+                &[
+                    ("META-INF/jars/a.jar", &child_bytes),
+                    ("META-INF/jars/b.jar", &child_bytes),
+                ],
+            ),
+        )
+        .unwrap();
+        let dup_sel = select(&[dup_parent.to_string_lossy().into_owned()], "SERVER").unwrap();
+        let dup_child = dup_sel
+            .nested
+            .iter()
+            .find(|n| n.id == "dupchild")
+            .expect("dupchild selected");
+        assert!(
+            !dup_child.entry_certain,
+            "duplicate-hash nested entries in same parent must be marked raced (!entry_certain)"
+        );
+
+        // 2) Parent with two distinct nested jars -> both certain (second hits parent scan cache).
+        let child1 = make_jar(r#"{"schemaVersion":1,"id":"c1","version":"1.0.0"}"#, &[]);
+        let child2 = make_jar(r#"{"schemaVersion":1,"id":"c2","version":"1.0.0"}"#, &[]);
+        let ok_parent = dir.path().join("ok-parent.jar");
+        std::fs::write(
+            &ok_parent,
+            make_jar(
+                r#"{"schemaVersion":1,"id":"okparent","version":"1.0.0","jars":[{"file":"META-INF/jars/c1.jar"},{"file":"META-INF/jars/c2.jar"}]}"#,
+                &[
+                    ("META-INF/jars/c1.jar", &child1),
+                    ("META-INF/jars/c2.jar", &child2),
+                ],
+            ),
+        )
+        .unwrap();
+        let ok_sel = select(&[ok_parent.to_string_lossy().into_owned()], "SERVER").unwrap();
+        assert_eq!(ok_sel.nested.len(), 2);
+        assert!(
+            ok_sel.nested.iter().all(|n| n.entry_certain),
+            "distinct nested jars in same parent must stay certain: {:?}",
+            ok_sel
+                .nested
+                .iter()
+                .map(|n| (&n.id, n.entry_certain))
+                .collect::<Vec<_>>()
+        );
+    }
 }
