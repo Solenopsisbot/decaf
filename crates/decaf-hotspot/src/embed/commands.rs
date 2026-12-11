@@ -11,11 +11,24 @@
 //! `register` a mod chains is Brigadier's own code, and two mods registering the same literal
 //! merge exactly as Brigadier merges them (`CommandNode.addChild`).
 //!
-//! The one difference from vanilla: the dispatcher starts empty, without vanilla's commands.
-//! Sunrise merges a usage into a vanilla command on its side (`sunrise_mod_vocab::Command`),
-//! but a mod that looks a vanilla node up in the dispatcher (`getRoot().getChild("teleport")`,
-//! to redirect to it) finds none. Its listener then fails, or registers without that node;
-//! the walk below counts whatever redirect it made.
+//! The one difference from vanilla: the dispatcher starts empty, without vanilla's commands
+//! (Decaf's game classes are shims; vanilla's `Commands` constructor never runs). Every answer a
+//! mod could read that depends on those missing nodes is counted, never answered silently:
+//!
+//! - **Reads of the tree.** The sandbox gates a mod's Brigadier calls (`decaf.rt.sandbox.
+//!   GameCommands`): `getChild`, `getChildren`, `getRelevantNodes`, `findAmbiguities`,
+//!   `equals` and `hashCode` on the session dispatcher's root, and `parse`, `execute`,
+//!   `getAllUsages`, `getSmartUsage`, `getPath`, `findNode` and `getCompletionSuggestions` on
+//!   the session dispatcher, are counted and answer the counted call's neutral answer, never
+//!   the empty tree's ([`dispatcher`] names both objects to it). `getChild` has no placeholder
+//!   (a `CommandNode` keeps state), so it refuses at return and the listener stops there,
+//!   counted. The same calls on a mod's own dispatcher or nodes run as written: no vanilla node
+//!   can change their answer.
+//! - **A vanilla command's name.** A root literal whose name is a vanilla 26.3 dedicated
+//!   server's root command ([`super::vanilla_commands`], generated from the game jar) would merge
+//!   into vanilla's node in the game, and makes a fresh one here. The walk counts it and leaves
+//!   its subtree out of the tree, so it never reaches Sunrise (where it would also meet
+//!   Sunrise's own command of that name).
 //!
 //! # The walk
 //!
@@ -47,6 +60,7 @@ use horizon_native_java::brigadier::{
 use jni::JNIEnv;
 use jni::objects::{GlobalRef, JObject, JObjectArray, JValue};
 
+use super::vanilla_commands;
 use crate::bridge;
 
 const DISPATCHER: &str = "com/mojang/brigadier/CommandDispatcher";
@@ -72,8 +86,37 @@ pub fn dispatcher(env: &mut JNIEnv<'_>) -> Result<GlobalRef, String> {
         .map_err(|_| java_failure(env, "new CommandDispatcher()"))?;
     let global = env.new_global_ref(&made).map_err(|e| e.to_string())?;
     let _ = env.delete_local_ref(made);
+    // The sandbox counts a mod's reads of this dispatcher's tree (see the module docs): it
+    // knows the dispatcher and its root by identity, so a mod's own dispatcher runs as written.
+    let root = call_object(
+        env,
+        global.as_obj(),
+        "getRoot",
+        "()Lcom/mojang/brigadier/tree/RootCommandNode;",
+    )?;
+    name_to_sandbox(env, global.as_obj(), &root)?;
+    let _ = env.delete_local_ref(root);
     *slot = Some(global.clone());
     Ok(global)
+}
+
+/// The sandbox's gate on the game dispatcher's tree (`decaf.rt.sandbox.GameCommands`).
+const GAME_COMMANDS: &str = "decaf/rt/sandbox/GameCommands";
+
+/// Name the session's dispatcher and root to the sandbox, or forget them (both null).
+fn name_to_sandbox(
+    env: &mut JNIEnv<'_>,
+    dispatcher: &JObject<'_>,
+    root: &JObject<'_>,
+) -> Result<(), String> {
+    env.call_static_method(
+        GAME_COMMANDS,
+        "game",
+        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        &[JValue::Object(dispatcher), JValue::Object(root)],
+    )
+    .map(drop)
+    .map_err(|_| java_failure(env, "GameCommands.game"))
 }
 
 /// The `CommandBuildContext` the session's registration listeners are handed: the first one
@@ -99,11 +142,15 @@ pub fn build_context(env: &mut JNIEnv<'_>, value: Value, ty: &str) -> Result<Glo
 }
 
 /// Drop the session's dispatcher and context: its tree and every object a mod's commands hold.
-pub fn forget() {
-    SESSION_DISPATCHER
+/// The sandbox forgets them too; a failure there is cleared, as `Session::close` clears its own.
+pub fn forget(env: &mut JNIEnv<'_>) {
+    let made = SESSION_DISPATCHER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
+    if made.is_some() && name_to_sandbox(env, &JObject::null(), &JObject::null()).is_err() {
+        let _ = env.exception_clear();
+    }
     SESSION_BUILD_CONTEXT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -238,6 +285,19 @@ impl Walk {
             let child = env
                 .get_object_array_element(&array, index)
                 .map_err(|e| e.to_string())?;
+            // A root command with a vanilla command's name: vanilla merges it into its own node,
+            // which this dispatcher doesn't hold (see the module docs). Left out, counted.
+            if matches!(kind, NodeKind::Root) {
+                let name = call_string(env, &child, "getName")?;
+                if vanilla_commands::is_vanilla(&name) {
+                    self.out.gap(format!(
+                        "a root command with a vanilla command's name (/{name}), which vanilla \
+                         merges into its own"
+                    ));
+                    let _ = env.delete_local_ref(child);
+                    continue;
+                }
+            }
             children.push(self.id_of(env, &child)?);
             let _ = env.delete_local_ref(child);
         }

@@ -1040,13 +1040,104 @@ When it fires:
 - In game, `lib.rs`'s `register_commands` fires the pack's listeners through the engine. The engine
   walks the tree right after (`engine_hotspot::dispatch`), and `engine::commands` hands it on.
 
-**Difference from vanilla: the dispatcher starts empty.** Vanilla's `Commands` constructor registers the
-vanilla commands before any mod's. The JVM dispatcher has none:
+The dispatcher's one difference from vanilla is the next section's subject.
 
-- A mod that looks a vanilla node up (`getRoot().getChild("teleport")`) or redirects to one finds
-  nothing.
-- Such a listener's failure is counted like any other.
-- Players still have Sunrise's own commands. Only the mods' view of the tree lacks them.
+### The dispatcher starts without vanilla's commands
+
+In 26.3, `Commands`' constructor registers every vanilla command, and only then does Fabric fire
+`CommandRegistrationCallback`. So the dispatcher a mod gets already holds vanilla's tree. Decaf's game
+classes are shims and that constructor never runs, so the JVM dispatcher starts empty. Every answer a
+vanilla node would change is then a silent wrong answer, in a listener that can still run clean:
+
+- `getRoot().getChild("teleport")` is null where vanilla's is a node. "Register my own if it's
+  absent" is a common pattern.
+- `getChildren`, `findNode` and `getPath` see no vanilla nodes, and `parse`, `getAllUsage`,
+  `getSmartUsage` and `getCompletionSuggestions` run over half the tree.
+- `register(literal("tp"))` makes a fresh node where vanilla merges into its own `tp`.
+
+Round 4 (a2) counts all of them. A counted answer or a refusal is fine; a silent wrong answer is not.
+
+**Reads of the tree, counted per receiver** (`decaf.rt.sandbox.GameCommands`):
+
+- `embed::commands::dispatcher` names the session's dispatcher and its root to the sandbox
+  (`GameCommands.game`), and `Session::close` forgets them.
+- A mod's call of one of these is planned `MODEL` (`LibraryPolicy`, Brigadier's `TAINT` row). The
+  owner is the declaring class, as `Rewrite` resolves it:
+  - on `CommandDispatcher`: `parse`, `execute`, `getAllUsage`, `getSmartUsage`,
+    `getCompletionSuggestions`, `getPath`, `findNode`, `findAmbiguities`;
+  - on `CommandNode`: `getChild`, `getChildren`, `getRelevantNodes`, `findAmbiguities`, `equals`,
+    `hashCode` (`equals` and `hashCode` compare and hash the children);
+  - on `RootCommandNode`: `equals`.
+- At each call the receiver decides:
+  - **The game's dispatcher or root.** Counted, with the counted call's neutral answer
+    (`Boundary.counted`).
+    - A `CommandNode` keeps state, so it can have no placeholder (`Placeholders`). `getChild`
+      therefore refuses at return: a listener that branches on `getChild(..) == null` stops there,
+      counted, and takes neither branch.
+    - A collection answer is a placeholder or an empty collection, by the host's shape.
+  - **Anything else** (a dispatcher the mod made itself, a mod's own node): the call as written. No
+    vanilla node is reachable from them.
+- **Not gated**, because no vanilla node changes the answer:
+  - `getRoot` (the object, not a read of it);
+  - `register` and `addChild` (a vanilla name is counted by the walk, below);
+  - `setConsumer`;
+  - the root's own constants: `getName`, `getUsageText`, `getCommand`, `getRedirect`,
+    `getRequirement`, `isFork`, `canUse`, `getExamples`, `listSuggestions`, `compareTo`,
+    `toString`.
+- **Known limit.** A call that reaches the root through `Object` (a JDK collection hashing it) is the
+  JDK's site, not Brigadier's, and runs as written.
+- **The file epoch.**
+  - Three of the reads are lookups in the game's in-memory tree by a `String` or a `StringReader`:
+    `getChild`, `getChildren` and `getRelevantNodes`. They reach no mod code and no file, in the game
+    either, so they count through `Boundary.countFileInert` (`sandbox.rs`, `count_file_inert`) and
+    leave the file model's epoch alone.
+  - Every other gated read can run a mod's code in the game: an argument type's `parse`, a
+    suggestion provider, a requirement, a command, a `Command`'s `equals`. So it sets the epoch, as
+    any counted call does.
+  - The interpreter models Brigadier itself and never counts these, so the shared `io_epoch`
+    allow-list is unchanged.
+
+**A vanilla command's name, left out.**
+
+- `embed::commands::walk` counts a root literal whose name is a vanilla 26.3 dedicated server's root
+  command: `a root command with a vanilla command's name (/tp), which vanilla merges into its own`.
+- It leaves the literal's subtree out of the tree. In game, the engine counts the gap
+  (`hotspot: command tree: ..`), and the usage never reaches Sunrise, where it would also meet
+  Sunrise's own command of that name.
+- **The names are generated, not typed** (`embed/vanilla_commands.rs`, 92 names):
+  - `tools/generate_vanilla_commands.py` runs `tools/VanillaCommandsExporter.java` against the
+    player's own 26.3 server jar and its libraries;
+  - the exporter is `new Commands(CommandSelection.DEDICATED, ..)`, reading the root's children in
+    the dispatcher's order. The integrated-only `publish` is not among them.
+- **Pinned to a digest.** The file records:
+  - `GAME_JAR_SHA256`. `vanilla_commands::tests` checks that it is the `server-game.jar` of
+    `facts/26.3-fabric-sources.json`, the jar the shims were built from;
+  - `NAMES_SHA256`. The same tests recompute it over the list, so a hand edit fails;
+  - and `--check` regenerates and compares bytes.
+
+**greedy-188 is unchanged** (headless `ticks --n 2`, with the gate):
+
+- `register_commands` is still 25 dispatched, 20 ran and 5 failed, and the tree is the same 191 nodes
+  and 154 commands under the same 8 roots;
+- no Brigadier read is counted, and no root has a vanilla name;
+- none of the pack's 16 command mods reads the game's tree through a gated call or registers a vanilla
+  command's name.
+
+The fixture `the_empty_dispatcher_counts_what_vanilla_would_answer` (`embed_ticks`) pins the
+behaviour:
+
+- `getRoot().getChild("teleport")` on the game's dispatcher is counted, and so is its refusal at
+  return. The listener fails at it and registers no `teleport` of its own.
+- The same reads on a dispatcher the mod made itself answer `true 1`, as written.
+- `tp` is counted and left out; the mod's `decafc` is kept.
+
+To regenerate or check the names:
+
+```sh
+# the game's 26.3 server jar (the bundler's versioned jar) and the bundler's libraries
+unshare -rn python3 tools/generate_vanilla_commands.py \
+  --server-jar server-game.jar --libraries-dir libraries/server --check
+```
 
 ### The walk
 
@@ -1189,6 +1280,20 @@ The engine's tests:
 | A redirect is held as a usage | the same test (`da` not refused) |
 | The walk's gaps aren't counted | `a_packs_command_gaps_and_runs_are_counted` (0, not 1) |
 | A command run isn't counted | the same test (0, not 1) |
+
+Round 4 (a2), the empty dispatcher (`h10r2/rev4b.sh`). The unmutated tests passed in the same box.
+
+| Mutation | Fails |
+|---|---|
+| A mod's reads of the game tree aren't gated (`LibraryPolicy`) | `the_empty_dispatcher_counts_what_vanilla_would_answer` (register_commands `ok 2, failed 0`: the listener ran clean on the empty tree's answer) |
+| Every receiver is counted, a mod's own dispatcher too (`GameCommands`) | the same test (`ok 0, failed 2`) |
+| The engine doesn't name the game dispatcher to the sandbox | the same test (`ok 2, failed 0`) |
+| A vanilla command's name isn't left out | the same test (no `/tp` gap) |
+| A hand edit of the generated names | `the_names_are_pinned_to_their_digest` |
+| A names list from another game jar | `the_names_come_from_the_shims_game_jar` |
+
+There's no revert proof for `countFileInert`. Whether the epoch moved isn't in the `ticks` report, so
+no assertion reads it. The argument is in the section above.
 
 ## Packaging
 
@@ -1398,6 +1503,8 @@ whole `cargo test --lib` took 824 s against 412 s. So compare times within a rou
 | `crates/decaf-hotspot/src/bridge/mod.rs` (round 3) | shared, smallest hook | `java_for_or_why`: why a value can't cross, for a listener's failure |
 | `mod/src/lib.rs` (round 3) | shared, smallest hook | `interpreter_commands` (review m4's guard, testable); the server's levels to `engine::tick_ended`; a HotSpot batch's stop ends the firing |
 | `crates/decaf-hotspot/src/embed/commands.rs` (round 4) | H10 | The session's Brigadier `CommandDispatcher` and `CommandBuildContext`; `walk`, the JNI read of the tree (`JvmCommands`) |
+| `crates/decaf-hotspot/java/decaf/rt/sandbox/GameCommands.java`, `LibraryPolicy.java`, `Boundary.java`, `src/sandbox.rs` (round 4 a2) | H10 | A mod's reads of the game dispatcher's tree, counted per receiver; `countFileInert` |
+| `crates/decaf-hotspot/src/embed/vanilla_commands.rs`, `tools/generate_vanilla_commands.py`, `tools/VanillaCommandsExporter.java` (round 4 a2) | H10, generated | The vanilla 26.3 dedicated server's root command names, from the game jar, pinned to its digest |
 | `crates/decaf-hotspot/src/bridge/routes.rs`, `bridge/mod.rs` (round 4) | H10 | `BrigadierBuilder`: `Commands.literal`/`argument` answered with Brigadier's own builders; `linked_value` |
 | `crates/horizon-native-java/src/brigadier.rs` (round 4) | interpreter, read-only use | `requirement_of`, `StdHost::command_argument_kind`: the interpreter's names for a host value, reused by the walk |
 | `mod/src/engine_hotspot.rs`, `mod/src/engine.rs`, `mod/src/lib.rs` (round 4) | shared, smallest hook | The walk after `RegisterCommands`; `commands` (the tree as usages, gaps counted); `run_command` (counted) |

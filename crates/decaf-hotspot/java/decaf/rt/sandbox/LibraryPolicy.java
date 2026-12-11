@@ -135,6 +135,9 @@ final class LibraryPolicy {
             case COUNT -> MojangLogging.modeled(owner, name, type) ? Action.MODEL : counted(name);
             case TAINT -> {
                 if (gameLoggingState(owner, name)) yield counted(name);
+                // H10 in-game round 4: a read of the game command dispatcher's tree is counted,
+                // per receiver (GameCommands).
+                if (GameCommands.member(owner, name)) yield Action.MODEL;
                 // A marker lookup by name counts for the names the game links (GameMarkers).
                 if (GameMarkers.lookup(owner, name)) yield Action.MODEL;
                 int slash = owner.lastIndexOf('/');

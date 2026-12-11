@@ -489,6 +489,11 @@ public final class Boundary {
 
         private volatile MethodHandle nullTarget;
 
+        /** The call as written, for a receiver the plan lets through ({@link GameCommands}). */
+        private Object asWritten(Object[] args) throws Throwable {
+            return nullTarget().invokeWithArguments(args);
+        }
+
         /**
          * The call as written, for a null receiver: the JVM throws its NullPointerException
          * before it selects a method, so nothing gated runs. A rewritten mod site checks for null
@@ -572,7 +577,11 @@ public final class Boundary {
             return switch (plan) {
                 case COUNT -> counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
-                case MODEL -> GameMarkers.lookup(owner, name)
+                // H10 in-game round 4: a read of the game command dispatcher's tree is counted;
+                // the same call on a mod's own dispatcher or node runs as written.
+                case MODEL -> GameCommands.member(owner, name)
+                        ? GameCommands.invoke(owner, name, desc, result, args, this::asWritten)
+                        : GameMarkers.lookup(owner, name)
                         ? GameMarkers.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args)
                         : MojangLogging.modeled(owner, name, desc)
                         ? MojangLogging.getLogger(lookup.lookupClass(), owner, name, desc)
@@ -907,7 +916,22 @@ public final class Boundary {
 
     /** {@link #counted(String, String, String, Class)} for operands of a known {@link #count} tier. */
     static Object counted(String owner, String name, String desc, Class<?> result, int tier) {
-        int shape = count(owner, name, desc, tier);
+        return neutral(count(owner, name, desc, tier), owner, name, desc, result);
+    }
+
+    /**
+     * H10 in-game round 4: {@link #count} for a call {@link GameCommands} argued file-inert,
+     * which leaves the file model's epoch alone ({@code sandbox.rs}, {@code count_file_inert}).
+     */
+    static native int countFileInert(String owner, String name, String desc);
+
+    /** {@link #counted(String, String, String, Class)} through {@link #countFileInert}. */
+    static Object countedFileInert(String owner, String name, String desc, Class<?> result) {
+        return neutral(countFileInert(owner, name, desc), owner, name, desc, result);
+    }
+
+    /** The neutral answer of a counted call of {@code shape} ({@link #count}). */
+    private static Object neutral(int shape, String owner, String name, String desc, Class<?> result) {
         if (shape == PLACEHOLDER && !result.isPrimitive()) {
             // H2 (docs/hotspot/bridge.md, "Placeholders"): a placeholder of the declared type
             // that refuses every use, or, when the type cannot have one, the refusal at return.

@@ -66,6 +66,11 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)I".into(),
                 fn_ptr: count as *mut c_void,
             },
+            NativeMethod {
+                name: "countFileInert".into(),
+                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I".into(),
+                fn_ptr: count_file_inert as *mut c_void,
+            },
             // Review round 6: the shared JDK-data classes and option allow-list
             // (`horizon_native_java::io_epoch`), read by `Boundary.tierOf` and `optionsAllowed`.
             NativeMethod {
@@ -256,12 +261,40 @@ extern "system" fn write_console<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, text: J
 }
 
 extern "system" fn count<'l>(
-    mut env: JNIEnv<'l>,
+    env: JNIEnv<'l>,
     _: JClass<'l>,
     owner: JString<'l>,
     name: JString<'l>,
     desc: JString<'l>,
     tier: i32,
+) -> i32 {
+    counted(env, owner, name, desc, Some(OperandTier::from_wire(tier)))
+}
+
+/// `Boundary.countFileInert`: [`count`] for a call the sandbox argued file-inert itself, so it
+/// leaves the file model's epoch alone. Only H10 in-game round 4's reads of the game command
+/// dispatcher's tree (`GameCommands.FILE_INERT`): a Brigadier lookup by a `String` or a
+/// `StringReader` in the game's in-memory tree, which reaches no mod code and no file in the
+/// game either. Not on the shared `io_epoch` allow-list: the interpreter models Brigadier
+/// itself and never counts these.
+extern "system" fn count_file_inert<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    owner: JString<'l>,
+    name: JString<'l>,
+    desc: JString<'l>,
+) -> i32 {
+    counted(env, owner, name, desc, None)
+}
+
+/// A counted call and the shape of its neutral answer; `tier` is `None` for a call that leaves
+/// the epoch alone ([`count_file_inert`]).
+fn counted<'l>(
+    mut env: JNIEnv<'l>,
+    owner: JString<'l>,
+    name: JString<'l>,
+    desc: JString<'l>,
+    tier: Option<OperandTier>,
 ) -> i32 {
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
     let out = native::boundary(&mut env, 0, |env| {
@@ -273,8 +306,9 @@ extern "system" fn count<'l>(
             // Review round 5 (`io_epoch.rs`): every counted call sets the epoch unless its
             // member is file-inert at the tier Java classified its operands as
             // (`Boundary.operandTier`).
-            s.model_context()
-                .note_counted_call(&call, OperandTier::from_wire(tier));
+            if let Some(tier) = tier {
+                s.model_context().note_counted_call(&call, tier);
+            }
             answer
         }) else {
             return 0;

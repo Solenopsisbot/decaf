@@ -36,6 +36,7 @@ use horizon_native_java::{NativeJar, StdHost};
 use jni::JNIEnv;
 
 pub mod commands;
+pub mod vanilla_commands;
 
 /// One Fabric launch: the pack's root jars on one class loader, as `decaf-hotspot run` takes them.
 pub struct FabricLaunch<'a> {
@@ -604,7 +605,7 @@ impl Session {
             return;
         }
         // The dispatcher holds the pack's command objects: dropped with the session.
-        commands::forget();
+        commands::forget(env);
         if let Ok(carriers) = env.find_class("decaf/rt/Carriers") {
             let _ = env.call_static_method(&carriers, "reset", "()V", &[]);
             let _ = env.delete_local_ref(carriers);

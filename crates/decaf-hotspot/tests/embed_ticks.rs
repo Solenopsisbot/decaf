@@ -879,6 +879,43 @@ public class B implements ModInitializer {
 "#,
 )];
 
+/// `cmc`: the dispatcher a mod is handed starts without vanilla's commands (H10 in-game round 4,
+/// "The dispatcher starts without vanilla's commands"). Its first listener reads a dispatcher of
+/// its own, which runs as written, and registers `tp` (a vanilla command's name) and `decafc`; its
+/// second branches on the game tree's `teleport`, as a mod that registers its own when vanilla's
+/// is absent does.
+const COMMANDS_C: &[(&str, &str)] = &[(
+    "cmc/C",
+    r#"package cmc;
+import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.minecraft.commands.Commands;
+public class C implements ModInitializer {
+    @Override public void onInitialize() {
+        CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) -> {
+            CommandDispatcher<Object> own = new CommandDispatcher<>();
+            own.register(LiteralArgumentBuilder.<Object>literal("x"));
+            System.out.println("cmd-c own child " + (own.getRoot().getChild("x") != null)
+                + " " + own.getRoot().getChildren().size());
+            dispatcher.register(Commands.literal("tp").then(Commands.literal("decaf").executes(c -> 9)));
+            dispatcher.register(Commands.literal("decafc").executes(c -> 10));
+            System.out.println("cmd-c registered");
+        });
+        CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) -> {
+            if (dispatcher.getRoot().getChild("teleport") == null) {
+                dispatcher.register(Commands.literal("teleport").executes(c -> 11));
+                System.out.println("cmd-c registered its own teleport");
+            } else {
+                System.out.println("cmd-c found teleport");
+            }
+        });
+    }
+}
+"#,
+)];
+
 /// One command fixture: [`COMMAND_API`] and [`API`] on the compile class path, with Brigadier.
 fn command_fixture(
     work: &Path,
@@ -1031,6 +1068,95 @@ fn command_listeners_build_the_real_brigadier_tree() {
             "a custom SuggestionProvider (cma.A$$Lambda)": 1,
             "a requires predicate Decaf can't evaluate (cma.A$$Lambda)": 1,
         }),
+        "{report}"
+    );
+}
+
+/// H10 in-game round 4 (a2): the dispatcher a pack's listeners get holds none of vanilla's
+/// commands, so every answer a vanilla node would change is counted, never answered from the
+/// empty tree:
+///
+/// - `getRoot().getChild("teleport")` on the game's dispatcher is counted. A `CommandNode` has no
+///   placeholder, so the call refuses at return: the listener that branched on it is a counted
+///   failure and takes neither branch (it never registers a `teleport` of its own);
+/// - the same reads on a dispatcher the mod made itself run as written;
+/// - a root literal with a vanilla command's name (`tp`) is counted and its subtree left out of
+///   the tree, so it never reaches Sunrise; the mod's other command (`decafc`) is kept.
+#[test]
+fn the_empty_dispatcher_counts_what_vanilla_would_answer() {
+    let Some(inputs) = inputs() else { return };
+    let brigadier = inputs
+        .cp
+        .split(':')
+        .find(|entry| entry.contains("brigadier"))
+        .expect("Brigadier on the class path")
+        .to_owned();
+    let work = Work(std::env::temp_dir().join(format!("decaf-embed-cmdc-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&work.0);
+    fs::create_dir_all(&work.0).unwrap();
+    let c = command_fixture(&work.0.join("c"), &brigadier, COMMANDS_C, "cmc", "C");
+    let report = ticks(&inputs, &[c], 1, &[]);
+    eprintln!("{report}");
+    assert_eq!(
+        report["lifecycle"]["register_commands"],
+        json!({"dispatched": 2, "ok": 1, "failed": 1}),
+        "{report}"
+    );
+    // A dispatcher of the mod's own: the calls ran as written.
+    assert!(
+        console_lines(&report, "cmd-c own").contains(&"cmd-c own child true 1"),
+        "{report}"
+    );
+    assert!(
+        !console_lines(&report, "cmd-c registered").is_empty(),
+        "{report}"
+    );
+    // The game's: counted, and the listener stopped at the answer it couldn't have.
+    assert!(
+        console_lines(&report, "cmd-c registered its own").is_empty(),
+        "{report}"
+    );
+    assert!(console_lines(&report, "cmd-c found").is_empty(), "{report}");
+    let failures = report["failures"].as_object().unwrap();
+    assert!(
+        failures
+            .keys()
+            .any(|key| key.starts_with("cmc.C$$Lambda: ") && key.contains("CommandNode#getChild")),
+        "{report}"
+    );
+    // The read is counted once, and so is its answer's refusal at return: a `CommandNode` can
+    // have no placeholder.
+    let get_child = "com/mojang/brigadier/tree/CommandNode#getChild(Ljava/lang/String;)\
+                     Lcom/mojang/brigadier/tree/CommandNode;";
+    let gaps = report["gaps"].as_object().unwrap();
+    assert_eq!(gaps.get(get_child), Some(&json!(1)), "{report}");
+    assert_eq!(
+        gaps.get(&format!(
+            "bridge: hotspot: {get_child}: unknown value from counted host call {get_child} was used"
+        )),
+        Some(&json!(1)),
+        "{report}"
+    );
+    assert_eq!(
+        gaps.keys().filter(|key| key.contains("brigadier")).count(),
+        2,
+        "{report}"
+    );
+    // `tp` is vanilla's name: counted, and its subtree is not in the tree.
+    let commands = &report["commands"];
+    assert_eq!(
+        commands["gaps"],
+        json!({
+            "a root command with a vanilla command's name (/tp), which vanilla merges into its own": 1,
+        }),
+        "{report}"
+    );
+    let roots = commands["roots"].as_object().unwrap();
+    assert!(roots.get("tp").is_none(), "{report}");
+    assert!(roots.get("teleport").is_none(), "{report}");
+    assert_eq!(
+        roots["decafc"],
+        json!({"nodes": 1, "commands": 1, "redirects": 0}),
         "{report}"
     );
 }
