@@ -1091,6 +1091,35 @@ public final class FileProbe {
     }
 
     /**
+     * Realpack-r19: the errors of a channel open the model answers from {@code exists}: a
+     * {@code (WRITE, TRUNCATE_EXISTING)} open of a missing file, and a read and a
+     * {@code CREATE_NEW} open below a regular file (ENOTDIR). JDK 25:
+     * "NoSuchFileException|FileSystemException Not a directory|FileSystemException Not a directory".
+     */
+    public static String r19ChannelMissing() throws Exception {
+        Path file = Path.of("config/h6-fs-r19-plain.txt");
+        Files.writeString(file, "x");
+        StringBuilder out = new StringBuilder();
+        java.nio.file.OpenOption[][] sets = {
+            {java.nio.file.StandardOpenOption.WRITE, java.nio.file.StandardOpenOption.TRUNCATE_EXISTING},
+            {},
+            {java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE},
+        };
+        Path[] paths = {Path.of("config/h6-fs-r19-gone.txt"), file.resolve("x"), file.resolve("y")};
+        for (int i = 0; i < sets.length; i++) {
+            if (i > 0) out.append('|');
+            try {
+                java.nio.channels.FileChannel.open(paths[i], sets[i]).close();
+                out.append("opened");
+            } catch (java.nio.file.FileSystemException e) {
+                out.append(e.getClass().getSimpleName());
+                if (e.getReason() != null) out.append(' ').append(e.getReason());
+            }
+        }
+        return out.toString();
+    }
+
+    /**
      * Realpack-r19: an option set the channel does not model ({@code APPEND}) is counted, as
      * all of {@code FileChannel} was, and sets the epoch. JDK 25: "true".
      */

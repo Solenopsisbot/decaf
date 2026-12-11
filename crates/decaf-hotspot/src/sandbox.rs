@@ -2524,6 +2524,12 @@ mod tests {
                 None,
             ),
             (
+                "r19ChannelMissing",
+                "NoSuchFileException|FileSystemException Not a directory|FileSystemException Not a directory",
+                &[],
+                None,
+            ),
+            (
                 "r19ChannelAppend",
                 "false",
                 &[

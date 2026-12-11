@@ -34,8 +34,15 @@ import java.util.Set;
  * {@code Files.newInputStream(path)} and {@code Files.newOutputStream(path, options)} all open
  * through {@code newByteChannel} with the same option set (the input stream's is
  * {@code {READ}}, the output stream's is {@code options} plus {@code WRITE}), so they open,
- * create, truncate and throw alike. The modelled stream factories already answer exactly that
- * open ({@link FileStreams#openChannel}). A channel here wraps the stand-in stream the factory
+ * create, truncate and throw alike. The modelled stream factories answer two of those opens
+ * ({@link FileStreams#openChannel}): reading an existing file, and the default
+ * create-or-truncate write. The others differ from those two only by whether the file exists,
+ * so {@link #open} asks the model's {@code Files.exists} first: it throws
+ * {@code FileAlreadyExistsException} for {@code CREATE_NEW} of an existing file,
+ * {@code NoSuchFileException} (or "Not a directory" below a regular file) for a read or a
+ * non-creating write of a missing one, and otherwise opens the default way. A write-only open
+ * of an existing file without {@code TRUNCATE_EXISTING} overwrites in place, which the model
+ * does not answer, and is counted. A channel here wraps the stand-in stream the factory
  * answered:
  * <ul>
  * <li>{@code read(ByteBuffer)} is one {@code read(byte[], 0, n)} of the stand-in, which, like the
@@ -88,13 +95,70 @@ final class FileChannels {
         boolean readOnly = set.isEmpty() || set.equals(EnumSet.of(StandardOpenOption.READ));
         boolean writeOnly = set.contains(StandardOpenOption.WRITE) && WRITE_EXTRAS.containsAll(without(set));
         if (!readOnly && !writeOnly) return counted("open", OPEN, FileChannel.class, args);
+        boolean create = set.contains(StandardOpenOption.CREATE);
+        boolean createNew = set.contains(StandardOpenOption.CREATE_NEW);
+        boolean truncate = set.contains(StandardOpenOption.TRUNCATE_EXISTING);
+        // The model's factories answer two opens: `newInputStream` of an existing file and
+        // `newOutputStream`'s create-or-truncate. JDK 25 opens the rest as open(2) does, and
+        // these differ from those two only by whether the file exists, which the model answers:
+        // - read, or write without CREATE/CREATE_NEW, of a missing file: ENOENT
+        //   (`NoSuchFileException`), or ENOTDIR when the first existing ancestor is a file;
+        // - CREATE_NEW of an existing file: EEXIST (`FileAlreadyExistsException`), before
+        //   anything else is looked at (O_CREAT|O_EXCL);
+        // - CREATE_NEW of a missing file, or TRUNCATE_EXISTING of an existing one: then the
+        //   create-or-truncate open, the same file afterwards.
+        // Write-only without TRUNCATE_EXISTING (an in-place overwrite of an existing file) is
+        // counted, as the model counts it.
+        long before = Boundary.countedCalls();
+        if (before < 0) return counted("open", OPEN, FileChannel.class, args);
+        String text = Models.pathText(path);
+        Boolean exists = kind(text, "exists");
+        if (exists == null || !clean(before)) return counted("open", OPEN, FileChannel.class, args);
+        if (writeOnly && createNew && exists) throw new java.nio.file.FileAlreadyExistsException(path.toString());
+        if (!exists && (readOnly || !create && !createNew)) {
+            IOException missing = missing(path, before);
+            if (missing == null) return counted("open", OPEN, FileChannel.class, args);
+            throw missing;
+        }
+        if (writeOnly && exists && !truncate && !createNew) return counted("open", OPEN, FileChannel.class, args);
         Object stream = readOnly
                 ? FileStreams.openChannel("newInputStream", NEW_INPUT, path, new OpenOption[0])
-                : FileStreams.openChannel("newOutputStream", NEW_OUTPUT, path, options.clone());
+                : FileStreams.openChannel("newOutputStream", NEW_OUTPUT, path, new OpenOption[0]);
         if (stream instanceof InputStream in && FileStreams.standIn(in)) return new Channel(in, null);
         if (stream instanceof OutputStream out && FileStreams.standIn(out)) return new Channel(null, out);
         // The model counted the open: the factory's placeholder stood for the stream.
         return Placeholders.forCall(FileChannel.class, OWNER, "open", OPEN);
+    }
+
+    /**
+     * open(2)'s error for a missing {@code path}: ENOENT ({@code NoSuchFileException}) unless
+     * the first existing ancestor is not a directory, ENOTDIR ({@code FileSystemException}
+     * "Not a directory"), as {@code UnixException.translateToIOException} words them. Null when
+     * the model counted a step (a stat below a file).
+     */
+    private static IOException missing(Path path, long before) {
+        for (Path up = path.getParent(); up != null; up = up.getParent()) {
+            String text = Models.pathText(up);
+            Boolean exists = kind(text, "exists");
+            if (exists == null || !clean(before)) return null;
+            if (!exists) continue;
+            Boolean directory = kind(text, "isDirectory");
+            if (directory == null || !clean(before)) return null;
+            return directory ? new java.nio.file.NoSuchFileException(path.toString())
+                    : new java.nio.file.FileSystemException(path.toString(), null, "Not a directory");
+        }
+        return new java.nio.file.NoSuchFileException(path.toString());
+    }
+
+    /** The model's answer for {@code Files.exists}/{@code isDirectory} of {@code text}, or null. */
+    private static Boolean kind(String text, String member) {
+        Object answer = Boundary.model("java/nio/file/Files", member, "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                new String[] {text, null, "0"});
+        return answer instanceof Boolean known ? known : null;
+    }
+
+    private static boolean clean(long before) {
+        return before >= 0 && Boundary.countedCalls() == before;
     }
 
     private static Set<StandardOpenOption> without(Set<StandardOpenOption> set) {
