@@ -4112,6 +4112,15 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
         ),
         why: "super=Object; toString is a shim bridge stub; equals/hashCode are Object identity on 26.3 (interned singleton)",
     },
+    // The host makes a `GameRule` handle only for a `GameRules.<FIELD>` the 26.3 jar declares
+    // (`facade_server::static_field`), so every one is a static final of `GameRules`.
+    ExactShimEntry {
+        class: "net/minecraft/world/level/gamerules/GameRule",
+        pin: PinPolicy::Always(
+            "pinned: every modelled rule is a GameRules static final (the host makes `game-rule/` handles only for those fields), so the real object lives for the JVM's lifetime",
+        ),
+        why: "final, super=Object, ifaces=[FeatureElement] (a shim, so its isEnabled default routes); toString is a shim bridge stub (host-answered id); equals/hashCode are Object identity in the 26.3 server jar and NeoForge 26.3.0.101's patched one",
+    },
     ExactShimEntry {
         class: "net/neoforged/neoforge/attachment/AttachmentType",
         pin: PinPolicy::WhenHostStronglyReachable(
@@ -5799,6 +5808,8 @@ mod door_host_epoch_tests {
     }
 }
 
+#[cfg(test)]
+mod game_rule_tests;
 #[cfg(test)]
 mod level_hash_tests;
 
