@@ -170,13 +170,15 @@ public final class PolicyProbe {
                 "(Ljava/lang/Object;)Ljava/lang/reflect/InvocationHandler;") != Policy.Action.GUARD) {
             throw new AssertionError("Proxy#getInvocationHandler");
         }
-        if (Policy.direct("java/lang/Runtime", "maxMemory", "()J") != Policy.Action.PASS) {
-            throw new AssertionError("Runtime#maxMemory");
-        }
-        if (Policy.direct("java/lang/Runtime", "freeMemory", "()J") != Policy.Action.MODEL
+        if (Policy.direct("java/lang/Runtime", "maxMemory", "()J") != Policy.Action.MODEL
+                || Policy.direct("java/lang/Runtime", "freeMemory", "()J") != Policy.Action.MODEL
                 || Policy.direct("java/lang/Runtime", "totalMemory", "()J") != Policy.Action.MODEL) {
-            throw new AssertionError("Runtime#freeMemory/totalMemory");
+            throw new AssertionError("Runtime#maxMemory/freeMemory/totalMemory");
         }
+        counted("java/lang/management/ManagementFactory", "getMemoryMXBean", "()Ljava/lang/management/MemoryMXBean;");
+        counted("java/lang/management/MemoryMXBean", "getHeapMemoryUsage", "()Ljava/lang/management/MemoryUsage;");
+        counted("java/lang/management/OperatingSystemMXBean", "getAvailableProcessors", "()I");
+        counted("com/sun/management/OperatingSystemMXBean", "getTotalMemorySize", "()J");
     }
 
     private static void counted(String owner, String name, String desc) {

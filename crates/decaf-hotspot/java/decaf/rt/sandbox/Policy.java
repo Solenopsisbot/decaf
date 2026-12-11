@@ -146,14 +146,11 @@ final class Policy {
             };
             case "java/lang/Runtime" -> switch (name) {
                 case "exec", "halt", "exit", "load", "loadLibrary" -> Action.REFUSE;
+                // Under the stock-launch model, -Xmx / heap sizing is a launch choice, so
+                // Decaf's own embedded heap (maxMemory, freeMemory, totalMemory) must stay
+                // MODEL -> counted rather than passing Decaf's heap through to mods.
                 case "addShutdownHook", "removeShutdownHook", "availableProcessors", "freeMemory",
-                        "totalMemory", "gc", "runFinalization" -> Action.MODEL;
-                // hotspot-calls-r3 (docs/hotspot/sandbox.md, "Runtime memory and background threads"):
-                // Runtime has a private constructor and maxMemory() is a pure JVM-launch constant;
-                // HotSpot answers with Decaf's own embedded JVM's max heap (-Xmx / ergonomic limit).
-                // freeMemory() and totalMemory() stay MODEL -> counted because they fluctuate with
-                // GC timing and Decaf's own runtime allocations.
-                case "maxMemory" -> type.equals("()J") ? Action.PASS : Action.COUNT;
+                        "totalMemory", "maxMemory", "gc", "runFinalization" -> Action.MODEL;
                 default -> Action.PASS;
             };
             case "java/lang/ProcessBuilder" -> name.equals("<init>") ? Action.PASS : Action.COUNT;

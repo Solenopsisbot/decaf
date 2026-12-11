@@ -3337,7 +3337,7 @@ public class ProxyProbe {
 }
 
 #[test]
-fn runtime_max_memory_passes_without_advancing_file_epoch_while_free_and_total_stay_counted() {
+fn runtime_memory_and_management_beans_stay_counted() {
     let work = work("runtime-max-memory");
     let rt = runtime(&work);
     let src_file = write(
@@ -3345,19 +3345,13 @@ fn runtime_max_memory_passes_without_advancing_file_epoch_while_free_and_total_s
         r#"
 package p;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.lang.management.ManagementFactory;
 
 public class MemProbe {
-    public static void maxMemoryAndFileRead() {
-        long max = Runtime.getRuntime().maxMemory();
-        if (max <= 0L) {
-            throw new AssertionError("expected positive maxMemory(), got " + max);
-        }
-        // Must not advance the file epoch: a subsequent file-model stat answers cleanly uncounted.
-        if (Files.exists(Path.of("missing-after-max-memory.txt"))) {
-            throw new AssertionError("unexpected file");
-        }
+    public static long kept;
+
+    public static void maxMemoryCounted() {
+        kept = Runtime.getRuntime().maxMemory();
     }
 
     public static void freeAndTotalCounted() {
@@ -3366,6 +3360,11 @@ public class MemProbe {
         if (free < 0L || total < 0L) {
             throw new AssertionError("negative memory");
         }
+        kept = free + total;
+    }
+
+    public static void managementBeansCounted() {
+        kept = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getMax();
     }
 }
 "#,
@@ -3387,14 +3386,19 @@ public class MemProbe {
         p
     };
 
-    let clean_jar = mod_jar(
+    let max_jar = mod_jar(
         "max-memory.jar",
         "max_memory",
-        "p.MemProbe::maxMemoryAndFileRead",
+        "p.MemProbe::maxMemoryCounted",
     );
-    let report = launch(&rt, &[&clean_jar], "main", true);
-    assert_eq!(report["verdict"], "ran-clean", "maxMemory: {report}");
-    assert_eq!(report["counted_calls"], json!({}), "maxMemory: {report}");
+    let report = launch(&rt, &[&max_jar], "main", true);
+    assert_eq!(report["verdict"], "hollow", "maxMemory: {report}");
+    assert!(
+        report["counted_calls"]
+            .get("java/lang/Runtime#maxMemory()J")
+            .is_some(),
+        "expected maxMemory() counted (B1): {report}"
+    );
 
     let counted_jar = mod_jar(
         "free-total-memory.jar",
@@ -3415,11 +3419,19 @@ public class MemProbe {
             .is_some(),
         "expected totalMemory() counted: {report}"
     );
+
+    let mgmt_jar = mod_jar(
+        "mgmt-memory.jar",
+        "mgmt_memory",
+        "p.MemProbe::managementBeansCounted",
+    );
+    let report = launch(&rt, &[&mgmt_jar], "main", true);
+    assert_eq!(report["verdict"], "refused", "MemoryMXBean: {report}");
     assert!(
         report["counted_calls"]
-            .get("java/lang/Runtime#maxMemory()J")
-            .is_none(),
-        "maxMemory() must not be counted: {report}"
+            .get("java/lang/management/ManagementFactory#getMemoryMXBean()Ljava/lang/management/MemoryMXBean;")
+            .is_some(),
+        "expected ManagementFactory#getMemoryMXBean() counted: {report}"
     );
 }
 
