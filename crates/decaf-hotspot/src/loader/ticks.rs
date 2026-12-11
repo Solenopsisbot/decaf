@@ -383,7 +383,8 @@ fn ticks(
             .or_default(),
         &one,
     );
-    let commands = embed::commands::walk(env).map(|read| commands_report(&read));
+    // The run's server is a dedicated one (the facade's `dedicated`).
+    let commands = embed::commands::walk(env, true).map(|read| commands_report(&read));
     for event in [GameEvent::ServerStarting, GameEvent::ServerStarted] {
         let one = run.fire(env, session, event, None, 0)?;
         add(lifecycle.entry(event.name()).or_default(), &one);

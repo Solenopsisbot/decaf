@@ -936,6 +936,12 @@ fn a_dual_loader_jar_on_fabric_weaves_only_its_fabric_mixins() {
 /// must be handed a new server object, not world 1's, which the session pinned for its whole life
 /// before the fix (the reviewer's `ri4/probe_two_worlds_same_server.sh`: `sameObj=true`).
 ///
+/// r5 re-review B3 (`ri5/probe_m2_two_worlds_commands.sh`): the same for the command surface.
+/// Each world's `Commands` is new in the game, so world 2's `CommandRegistrationCallback` gets a
+/// new dispatcher, holding none of world 1's commands, and a new `CommandBuildContext`. On r5
+/// world 2 got world 1's dispatcher and context (`sameDisp=true sameCtx=true`) and walked
+/// `["world1_only", "world2_only"]`, nothing counted.
+///
 /// The JVM runs in this test's process (`run_listeners` directly, as the mod's owner thread
 /// does): no other test of this file creates one in-process.
 #[test]
@@ -946,23 +952,53 @@ fn a_second_single_player_world_gets_a_new_server_object() {
     use std::sync::Arc;
 
     let Some(inputs) = inputs() else { return };
+    let brigadier = inputs
+        .cp
+        .split(':')
+        .find(|entry| entry.contains("brigadier"))
+        .expect("Brigadier on the class path")
+        .to_owned();
     let work =
         Work(std::env::temp_dir().join(format!("decaf-embed-worlds-{}", std::process::id())));
     let _ = fs::remove_dir_all(&work.0);
     fs::create_dir_all(&work.0).unwrap();
-    let jar = fixture(
+    let jar = command_fixture(
         &work.0,
+        &brigadier,
         &[(
             "w/TwoWorlds",
             r#"package w;
+import com.mojang.brigadier.CommandDispatcher;
 import java.lang.ref.WeakReference;
 import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.minecraft.commands.CommandBuildContext;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
 import net.minecraft.server.MinecraftServer;
 public class TwoWorlds implements ModInitializer {
     static WeakReference<MinecraftServer> world1;
-    static int stops;
+    static CommandDispatcher<CommandSourceStack> dispatcher1;
+    static CommandBuildContext context1;
+    static int stops, registrations;
     @Override public void onInitialize() {
+        CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) -> {
+            registrations++;
+            dispatcher.register(Commands.literal("world" + registrations + "_only").executes(c -> 1));
+            // r5 re-review B4: a single player world's server has vanilla's `publish`, and no
+            // `op` (a dedicated server's own).
+            dispatcher.register(Commands.literal("publish").executes(c -> 2));
+            dispatcher.register(Commands.literal("op").executes(c -> 3));
+            if (registrations == 1) {
+                dispatcher1 = dispatcher;
+                context1 = context;
+                System.out.println("REG1 context=" + (context != null));
+            } else {
+                System.out.println("REG" + registrations + " sameDisp=" + (dispatcher == dispatcher1)
+                    + " sameCtx=" + (context == context1));
+            }
+        });
         ServerLifecycleEvents.SERVER_STOPPED.register(server -> {
             stops++;
             if (stops == 1) {
@@ -1004,24 +1040,45 @@ public class TwoWorlds implements ModInitializer {
         .with_host(|host| host.game_listeners_in_jvm(&start.jar, true))
         .unwrap()
         .listeners;
-    let stopped: Vec<_> = listeners
-        .iter()
-        .filter(|listener| listener.event == GameEvent::ServerStopped)
-        .collect();
-    assert_eq!(stopped.len(), 1);
-    // Three worlds, one after another, each stopping its integrated server.
+    let of = |event| {
+        listeners
+            .iter()
+            .filter(|listener| listener.event == event)
+            .collect::<Vec<_>>()
+    };
+    let (registered, stopped) = (
+        of(GameEvent::RegisterCommands),
+        of(GameEvent::ServerStopped),
+    );
+    assert_eq!((registered.len(), stopped.len()), (1, 1));
+    // Three worlds, one after another: each registers its commands, then stops its integrated
+    // server. Each world's tree is read as the mod reads it, after the registration window.
+    let (mut roots, mut gaps) = (Vec::new(), Vec::new());
     for _ in 0..3 {
-        let facade = EventFacade {
-            dedicated: false,
-            ..Default::default()
-        };
-        let mut firing = EventFiring::new(
-            GameEvent::ServerStopped,
-            Arc::new(facade),
-            EventContext::default(),
-        );
-        let outcomes = embed::run_listeners(&mut env, stopped.iter().copied(), &mut firing);
-        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        for (event, listeners) in [
+            (GameEvent::RegisterCommands, &registered),
+            (GameEvent::ServerStopped, &stopped),
+        ] {
+            let facade = EventFacade {
+                dedicated: false,
+                ..Default::default()
+            };
+            let mut firing = EventFiring::new(event, Arc::new(facade), EventContext::default());
+            let outcomes = embed::run_listeners(&mut env, listeners.iter().copied(), &mut firing);
+            assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+            if event == GameEvent::RegisterCommands {
+                let read = embed::commands::walk(&mut env, false).unwrap().into_read();
+                let tree = &read.tree;
+                roots.push(
+                    tree.nodes[0]
+                        .children
+                        .iter()
+                        .map(|&child| tree.nodes[child].kind.name().to_owned())
+                        .collect::<Vec<_>>(),
+                );
+                gaps.push(read.gaps);
+            }
+        }
     }
     let (lines, counted) = session
         .with_host(|host| {
@@ -1034,19 +1091,48 @@ public class TwoWorlds implements ModInitializer {
     let _ = unsafe { vm.destroy() };
 
     let integrated = "class=net.minecraft.client.server.IntegratedServer";
-    let worlds: Vec<&String> = lines
-        .iter()
-        .filter(|line| line.starts_with("WORLD"))
-        .collect();
+    let lines_of = |prefix: &str| {
+        lines
+            .iter()
+            .filter(|line| line.starts_with(prefix))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        worlds,
+        lines_of("WORLD"),
         [
-            &format!("WORLD1 {integrated}"),
-            &format!("WORLD2 {integrated} sameObj=false"),
-            &format!("WORLD3 {integrated} sameObj=false"),
+            format!("WORLD1 {integrated}"),
+            format!("WORLD2 {integrated} sameObj=false"),
+            format!("WORLD3 {integrated} sameObj=false"),
         ],
         "{lines:?}"
     );
+    assert_eq!(
+        lines_of("REG"),
+        [
+            "REG1 context=true",
+            "REG2 sameDisp=false sameCtx=false",
+            "REG3 sameDisp=false sameCtx=false",
+        ],
+        "each world's registration gets that world's own dispatcher and context: {lines:?}"
+    );
+    assert_eq!(
+        roots,
+        [
+            ["world1_only", "op"],
+            ["world2_only", "op"],
+            ["world3_only", "op"]
+        ],
+        "no world's tree holds an earlier world's commands, and `op` is the mod's own here"
+    );
+    // `publish` is the integrated server's own: left out, counted, in every world.
+    let publish = std::collections::BTreeMap::from([(
+        "a root command with a vanilla command's name (/publish), which vanilla merges into its \
+         own"
+        .to_owned(),
+        1,
+    )]);
+    assert_eq!(gaps, [publish.clone(), publish.clone(), publish]);
     assert!(counted.is_empty(), "{counted:?}");
 }
 
@@ -1205,23 +1291,33 @@ public class C implements ModInitializer {
         CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) -> {
             dispatcher.register(Commands.literal("time").then(Commands.literal("freeze").executes(c -> 12)));
             dispatcher.register(Commands.literal("time").executes(c -> 13));
+            // r5 re-review B4: a dedicated server has `op` and no `publish` (a single player
+            // world's own).
+            dispatcher.register(Commands.literal("op").executes(c -> 18));
+            dispatcher.register(Commands.literal("publish").executes(c -> 19));
             System.out.println("cmd-c time");
         });
         // r4 review B1: the reads that would see vanilla's commands, one listener each.
         CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) ->
             System.out.println("cmd-c children " + dispatcher.getRoot().getChildren().size()));
+        // r5 re-review B2: `getRoot` is counted, so the usage read takes a node of the mod's own,
+        // which still asks the game's dispatcher.
         CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) ->
-            System.out.println("cmd-c usage " + dispatcher.getAllUsage(dispatcher.getRoot(), null, false).length));
+            System.out.println("cmd-c usage " + dispatcher.getAllUsage(Commands.literal("x").build(), null, false).length));
         CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) ->
             System.out.println("cmd-c find " + (dispatcher.findNode(java.util.List.of("time")) == null)));
         CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) ->
             System.out.println("cmd-c parse " + dispatcher.parse("time set day", null).getReader().getCursor()));
         // r4 review B3/M4: nodes whose answers the walk can't read, each counted and left out.
         CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) -> {
-            dispatcher.register(Commands.literal("decafsub").executes(c -> 14).then(new Sub("secret")));
+            // r5 re-review B2: under a literal, not `getRoot().addChild`, which stops at `getRoot`.
+            dispatcher.register(Commands.literal("decafsub").executes(c -> 14).then(new Sub("secret")).then(new Own()));
             dispatcher.register(Commands.literal("decafto").redirect(new Sub("hidden")));
-            dispatcher.getRoot().addChild(new Own());
             dispatcher.register(Commands.literal("decafnull").requires(null).executes(c -> 15));
+            // r5 re-review m4: an argument named null, which Brigadier takes.
+            dispatcher.register(Commands.literal("decafnullname").then(
+                com.mojang.brigadier.builder.RequiredArgumentBuilder.<net.minecraft.commands.CommandSourceStack, Integer>argument(
+                    null, com.mojang.brigadier.arguments.IntegerArgumentType.integer()).executes(c -> 20)));
             System.out.println("cmd-c nodes");
         });
     }
@@ -1431,15 +1527,16 @@ fn command_listeners_build_the_real_brigadier_tree() {
 /// commands, so every answer a vanilla node would change is counted, never answered from the
 /// empty tree:
 ///
-/// - `getRoot().getChild("teleport")` on the game's dispatcher is counted. A `CommandNode` has no
-///   placeholder, so the call refuses at return: the listener that branched on it is a counted
-///   failure and takes neither branch (it never registers a `teleport` of its own);
+/// - `getRoot().getChild("teleport")` on the game's dispatcher is counted at `getRoot` (r5
+///   re-review B2: the root never reaches a mod). A node has no placeholder, so the call refuses
+///   at return: the listener that branched on it is a counted failure and takes neither branch
+///   (it never registers a `teleport` of its own);
 /// - the same reads on a dispatcher the mod made itself run as written;
 /// - a root literal with a vanilla command's name (`tp`) is counted and its subtree left out of
 ///   the tree, so it never reaches Sunrise; the mod's other command (`decafc`) is kept;
 /// - (r4 review B1) `time`, extended with a subcommand and given a command of its own in two
-///   registrations, is one root left out, counted once; `getChildren`, `getAllUsage`,
-///   `findNode` and `parse` on the game's dispatcher are each counted;
+///   registrations, is one root left out, counted once; `getRoot().getChildren()` (at
+///   `getRoot`), `getAllUsage`, `findNode` and `parse` on the game's dispatcher are each counted;
 /// - (r4 review B3/M4) a `LiteralCommandNode` subclass overriding `canUse`, a `CommandNode` of
 ///   the mod's own and `requires(null)` are each counted and left out: a subclass as a child
 ///   with its subtree, one as a redirect's target as a node no usage reaches.
@@ -1487,25 +1584,33 @@ fn the_empty_dispatcher_counts_what_vanilla_would_answer() {
     assert!(
         failures
             .keys()
-            .any(|key| key.starts_with("cmc.C$$Lambda: ") && key.contains("CommandNode#getChild")),
+            .any(|key| key.starts_with("cmc.C$$Lambda: ")
+                && key.contains("CommandDispatcher#getRoot")),
         "{report}"
     );
-    // The read is counted once, and so is its answer's refusal at return: a `CommandNode` can
-    // have no placeholder.
-    let get_child = "com/mojang/brigadier/tree/CommandNode#getChild(Ljava/lang/String;)\
-                     Lcom/mojang/brigadier/tree/CommandNode;";
+    // `getRoot` is counted once per listener that called it (the `getChild` one and the
+    // `getChildren` one), and so is its answer's refusal at return: a node can have no
+    // placeholder. Neither listener got as far as the node's own read.
+    let get_root = "com/mojang/brigadier/CommandDispatcher#getRoot()\
+                    Lcom/mojang/brigadier/tree/RootCommandNode;";
     let gaps = report["gaps"].as_object().unwrap();
-    assert_eq!(gaps.get(get_child), Some(&json!(1)), "{report}");
+    assert_eq!(gaps.get(get_root), Some(&json!(2)), "{report}");
     assert_eq!(
         gaps.get(&format!(
-            "bridge: hotspot: {get_child}: unknown value from counted host call {get_child} was used"
+            "bridge: hotspot: {get_root}: unknown value from counted host call {get_root} was used"
         )),
-        Some(&json!(1)),
+        Some(&json!(2)),
         "{report}"
     );
+    for read in [
+        "com/mojang/brigadier/tree/CommandNode#getChild(Ljava/lang/String;)\
+         Lcom/mojang/brigadier/tree/CommandNode;",
+        "com/mojang/brigadier/tree/CommandNode#getChildren()Ljava/util/Collection;",
+    ] {
+        assert_eq!(gaps.get(read), None, "{read}: {report}");
+    }
     // r4 review B1: each read that would see vanilla's commands is counted.
     for read in [
-        "com/mojang/brigadier/tree/CommandNode#getChildren()Ljava/util/Collection;",
         "com/mojang/brigadier/CommandDispatcher#getAllUsage(Lcom/mojang/brigadier/tree/\
          CommandNode;Ljava/lang/Object;Z)[Ljava/lang/String;",
         "com/mojang/brigadier/CommandDispatcher#findNode(Ljava/util/Collection;)\
@@ -1525,6 +1630,8 @@ fn the_empty_dispatcher_counts_what_vanilla_would_answer() {
         json!({
             "a root command with a vanilla command's name (/tp), which vanilla merges into its own": 1,
             "a root command with a vanilla command's name (/time), which vanilla merges into its own": 1,
+            "a root command with a vanilla command's name (/op), which vanilla merges into its own": 1,
+            "a command node with a null name (com.mojang.brigadier.tree.ArgumentCommandNode), left out": 1,
             "a command node of a class Decaf can't read (cmc.Sub), left out": 2,
             "a command node of a class Decaf can't read (cmc.Own), left out": 1,
             "a node that requires(null), which no source can use": 1,
@@ -1535,6 +1642,12 @@ fn the_empty_dispatcher_counts_what_vanilla_would_answer() {
     assert!(roots.get("tp").is_none(), "{report}");
     assert!(roots.get("teleport").is_none(), "{report}");
     assert!(roots.get("time").is_none(), "{report}");
+    assert!(roots.get("op").is_none(), "{report}");
+    assert_eq!(
+        roots["publish"],
+        json!({"nodes": 1, "commands": 1, "redirects": 0}),
+        "{report}"
+    );
     assert!(roots.get("decafown").is_none(), "{report}");
     // The subclass child is left out: `decafsub` is its own command alone.
     assert_eq!(
@@ -1558,4 +1671,137 @@ fn the_empty_dispatcher_counts_what_vanilla_would_answer() {
         json!({"nodes": 1, "commands": 1, "redirects": 0}),
         "{report}"
     );
+}
+
+/// `cmr`: every way the r5 re-review (B2, `ri5/probe_a2_dispatcher_bypasses.sh`) reached the
+/// game's root, and every other way there is to it, one listener each. Each prints a `root …`
+/// line only if it got the root (or the tree through it).
+const COMMANDS_R: &[(&str, &str)] = &[(
+    "cmr/R",
+    r#"package cmr;
+import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.tree.CommandNode;
+import com.mojang.brigadier.tree.RootCommandNode;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.reflect.Field;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.minecraft.commands.CommandSourceStack;
+public class R implements ModInitializer {
+    // Only reflection's own checked exceptions are caught: a refusal must reach the listener's
+    // caller as thrown.
+    interface Body { void run(CommandDispatcher<CommandSourceStack> d) throws ReflectiveOperationException; }
+    static void on(Body body) {
+        CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) -> {
+            try { body.run(dispatcher); } catch (ReflectiveOperationException e) { throw new IllegalStateException(e); }
+        });
+    }
+    static void say(String line) { System.out.println("root " + line); }
+    @Override public void onInitialize() {
+        // The review's bypasses: the root wrapped in a dispatcher of the mod's own, handed to
+        // another dispatcher's usage reads, and compared with an empty root.
+        on(d -> say("wrap-find " + new CommandDispatcher<>(d.getRoot()).findNode(List.of("teleport"))));
+        on(d -> say("wrap-parse " + new CommandDispatcher<>(d.getRoot()).parse("teleport", null).getContext().getNodes().size()));
+        on(d -> say("other-usage " + new CommandDispatcher<CommandSourceStack>().getAllUsage(d.getRoot(), null, false).length));
+        on(d -> say("other-smart " + new CommandDispatcher<CommandSourceStack>().getSmartUsage(d.getRoot(), null).size()));
+        on(d -> say("rev-eq " + new RootCommandNode<CommandSourceStack>().equals(d.getRoot())));
+        on(d -> say("objects-eq " + Objects.equals(d.getRoot(), new RootCommandNode<CommandSourceStack>())));
+        on(d -> { Object root = d.getRoot(); say("object-eq " + root.equals(new RootCommandNode<CommandSourceStack>())); });
+        on(d -> say("set-contains " + Set.of(d.getRoot()).contains(new RootCommandNode<CommandSourceStack>())));
+        // The other ways: Brigadier's own answer that is the root, reflection, handles, method
+        // references, the private field, Unsafe.
+        on(d -> say("find-empty " + (d.findNode(List.of()) == null)));
+        on(d -> say("reflect " + CommandDispatcher.class.getMethod("getRoot").invoke(d)));
+        // A handle to the root is the root: printing one means the lookup passed.
+        on(d -> say("handle " + MethodHandles.lookup().findVirtual(CommandDispatcher.class, "getRoot",
+                MethodType.methodType(RootCommandNode.class))));
+        on(d -> { Supplier<RootCommandNode<CommandSourceStack>> root = d::getRoot; say("bound " + root.get().getChildren().size()); });
+        on(d -> {
+            Function<CommandDispatcher<CommandSourceStack>, RootCommandNode<CommandSourceStack>> root = CommandDispatcher::getRoot;
+            say("unbound " + root.apply(d).getChildren().size());
+        });
+        on(d -> {
+            Field root = CommandDispatcher.class.getDeclaredField("root");
+            root.setAccessible(true);
+            say("field " + ((CommandNode<?>) root.get(d)).getChildren().size());
+        });
+        on(d -> say("private-lookup " + MethodHandles.privateLookupIn(CommandDispatcher.class, MethodHandles.lookup())
+                .findGetter(CommandDispatcher.class, "root", RootCommandNode.class)));
+        on(d -> {
+            Field theUnsafe = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+            theUnsafe.setAccessible(true);
+            sun.misc.Unsafe unsafe = (sun.misc.Unsafe) theUnsafe.get(null);
+            long offset = unsafe.objectFieldOffset(CommandDispatcher.class.getDeclaredField("root"));
+            say("unsafe " + unsafe.getObject(d, offset));
+        });
+    }
+}
+"#,
+)];
+
+/// H10 in-game r5 re-review B2: the game's root never reaches a mod. On r5 `getRoot` passed, and
+/// the root carried the empty tree past every per-receiver gate with nothing counted: a mod's
+/// `new CommandDispatcher<>(root)` answered `findNode`/`parse` from it, another dispatcher's
+/// `getAllUsage(root, ..)`/`getSmartUsage(root, ..)` read it, and four `equals` forms called it
+/// equal to an empty root. Now `getRoot` on the game's dispatcher is counted and refuses at
+/// return (a node can have no placeholder), and every other way to the root is counted or
+/// refused (`GameCommands`' class docs): each listener here is a counted failure that never
+/// prints, and the walk finds an empty tree.
+#[test]
+fn the_game_root_reaches_no_mod() {
+    let Some(inputs) = inputs() else { return };
+    let brigadier = inputs
+        .cp
+        .split(':')
+        .find(|entry| entry.contains("brigadier"))
+        .expect("Brigadier on the class path")
+        .to_owned();
+    let work = Work(std::env::temp_dir().join(format!("decaf-embed-cmdr-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&work.0);
+    fs::create_dir_all(&work.0).unwrap();
+    let r = command_fixture(&work.0.join("r"), &brigadier, COMMANDS_R, "cmr", "R");
+    let report = ticks(&inputs, &[r], 1, &[]);
+    eprintln!("{report}");
+    assert_eq!(
+        console_lines(&report, "root "),
+        Vec::<&str>::new(),
+        "{report}"
+    );
+    assert_eq!(
+        report["lifecycle"]["register_commands"],
+        json!({"dispatched": 16, "ok": 0, "failed": 16}),
+        "{report}"
+    );
+    // The review's eight bypasses and the bound and unbound method references call `getRoot`
+    // directly: ten calls counted on the game's dispatcher, each refused at return, since a
+    // `RootCommandNode` has no placeholder. `Method.invoke` counts a member whose plan isn't
+    // `PASS` (once, under the bridge's key) and refuses; `findVirtual` refuses a handle to it.
+    // With `getRoot` ungated, both reflective routes reach the root (the r5 re-review's revert
+    // B2), so the gate is what closes them. The rest (the field,
+    // `privateLookupIn`, `Unsafe`, the empty `findNode`) are refused or counted on their own
+    // paths. Pinned from the r5 re-review's agentbox run.
+    let get_root = "com/mojang/brigadier/CommandDispatcher#getRoot()\
+                    Lcom/mojang/brigadier/tree/RootCommandNode;";
+    let gaps = report["gaps"].as_object().unwrap();
+    let gap = |key: &str| gaps.get(key).and_then(Value::as_u64);
+    assert_eq!(gap(get_root), Some(10), "{report}");
+    assert_eq!(
+        gap(&format!(
+            "bridge: hotspot: {get_root}: unknown value from counted host call {get_root} was used"
+        )),
+        Some(10),
+        "{report}"
+    );
+    assert_eq!(
+        gap(&format!("bridge: hotspot: {get_root}")),
+        Some(1),
+        "{report}"
+    );
+    assert_eq!(report["commands"]["roots"], json!({}), "{report}");
 }

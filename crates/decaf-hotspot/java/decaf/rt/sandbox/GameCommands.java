@@ -28,14 +28,47 @@ import decaf.rt.sandbox.Policy.Action;
  *     call as written. No vanilla node is reachable from them, so the answer is the game's.
  * </ul>
  *
- * <p>Not gated: {@code getRoot} (the object, not a read of it), {@code register} and
- * {@code addChild} (a vanilla name is the walk's to count: {@code embed::commands::walk} leaves
- * a root literal with a vanilla command's name out), {@code setConsumer}, and the root's own
- * constants ({@code getName}, {@code getUsageText}, {@code getCommand}, {@code getRedirect},
- * {@code getRequirement}, {@code isFork}, {@code canUse}, {@code getExamples},
- * {@code listSuggestions}, {@code compareTo}, {@code toString}), which no child changes. A call
- * that reaches the root through {@code Object} ({@code java/lang/Object#equals}, a JDK
- * collection's own {@code hashCode}) is the JDK's site, not Brigadier's, and runs as written.
+ * <p><b>The root never reaches a mod</b> (H10 in-game r5 re-review B2). {@code getRoot} on the
+ * game's dispatcher is counted like the reads above, and a {@code RootCommandNode} can have no
+ * placeholder (a concrete library class), so it refuses at return: the listener stops there,
+ * counted. Before, {@code getRoot} passed, and the root itself carried the empty tree out of
+ * every gate: {@code new CommandDispatcher<>(root)} made a dispatcher this class didn't know
+ * ({@code findNode}, {@code parse} and the rest ran on the empty tree), another dispatcher's
+ * {@code getAllUsage(root, ..)} and {@code getSmartUsage(root, ..)} read it, and
+ * {@code new RootCommandNode<>().equals(root)}, {@code Objects.equals}, an {@code Object}-typed
+ * {@code equals} and {@code Set.of(root).contains(..)} answered true where the game's tree is
+ * unequal to an empty one, all with nothing counted. Gating every such call by its arguments
+ * would chase the root through every JDK and library method that takes an {@code Object}; not
+ * handing it out closes them all. The other ways to the root, each closed:
+ * <ul>
+ * <li>Brigadier's own answers that hold it: {@code findNode(List.of())} (the root itself),
+ *     {@code parse} and {@code execute} (a {@code CommandContext}'s {@code getRootNode}),
+ *     {@code getCompletionSuggestions}: gated members, counted. A node has no parent link, so
+ *     a node a mod built or {@code register} returned leads nowhere up.
+ * <li>The dispatcher's private {@code root} field: {@code setAccessible(true)},
+ *     {@code trySetAccessible} and {@code MethodHandles.privateLookupIn} refuse a class the mod
+ *     didn't define ({@code Boundary} {@code requireLocal}); {@code sun.misc.Unsafe} and
+ *     {@code jdk.internal} refuse ({@code Policy.other}).
+ * <li>{@code getRoot} itself through reflection or a handle: {@code Method#invoke} counts a
+ *     member whose plan isn't {@code PASS}, a {@code Lookup} refuses one, and a method reference
+ *     is a call site like any other.
+ * <li>A Mixin into Brigadier ({@code @Accessor("root")}): a library target is never woven and
+ *     counts (docs/hotspot/mixin.md, "Uncertain classes", {@code unwoven_library_targets}).
+ * </ul>
+ * One residual, documented in docs/hotspot/mod-integration.md: Gson's reflective adapter reads
+ * private fields for the library ({@code LibraryGen}'s one {@code setAccessible} allowance), so
+ * {@code gson.toJson(dispatcher)} serializes the empty tree. It hands out a JSON copy, never the
+ * root, and the game's tree (with {@code execute}'s redirect back to the root) has no JSON form.
+ *
+ * <p>The root gates ({@link #NODE}, {@link #ROOT}) stay: they are what a root that reached a mod
+ * some other way would meet.
+ *
+ * <p>Not gated: {@code register} and {@code addChild} (a vanilla name is the walk's to count:
+ * {@code embed::commands::walk} leaves a root literal with a vanilla command's name out),
+ * {@code setConsumer}, and the root's own constants ({@code getName}, {@code getUsageText},
+ * {@code getCommand}, {@code getRedirect}, {@code getRequirement}, {@code isFork},
+ * {@code canUse}, {@code getExamples}, {@code listSuggestions}, {@code compareTo},
+ * {@code toString}), which no child changes.
  */
 public final class GameCommands {
     private GameCommands() {}
@@ -64,9 +97,10 @@ public final class GameCommands {
      */
     static boolean member(String owner, String name) {
         return switch (owner) {
+            // `getRoot`: the root is never handed out (r5 re-review B2, see the class docs).
             case DISPATCHER -> switch (name) {
-                case "parse", "execute", "getAllUsage", "getSmartUsage", "getCompletionSuggestions",
-                        "getPath", "findNode", "findAmbiguities" -> true;
+                case "getRoot", "parse", "execute", "getAllUsage", "getSmartUsage",
+                        "getCompletionSuggestions", "getPath", "findNode", "findAmbiguities" -> true;
                 default -> false;
             };
             // `equals` and `hashCode` compare and hash the children (`RootCommandNode#equals`
@@ -82,19 +116,31 @@ public final class GameCommands {
     }
 
     /**
-     * The gated reads that are also file-inert in the game: a lookup in the tree's in-memory maps
-     * by a {@code String} or a {@code StringReader}, which reaches no mod code. Their count leaves
-     * the file model's epoch alone ({@link Boundary#countedFileInert}). Every other gated member
-     * can run a mod's code in the game (an argument type's {@code parse}, a suggestion provider,
-     * a requirement, a command, an ambiguity consumer, a {@code Command}'s {@code equals}), so its
+     * The gated reads that are also file-inert in the game: {@code getRoot} (a field), and a
+     * lookup in the tree's in-memory maps by a {@code String} or Brigadier's own
+     * {@code StringReader}, which reaches no mod code. Their count leaves the file model's epoch
+     * alone ({@link Boundary#countedFileInert}). {@code StringReader} is not final: a mod's
+     * subclass overrides the {@code canRead}, {@code peek} and {@code getCursor} that
+     * {@code getRelevantNodes} calls, and its overrides can touch files, so {@code
+     * getRelevantNodes} with one is not file-inert (r5 re-review m2). Every other gated member can
+     * run a mod's code in the game (an argument type's {@code parse}, a suggestion provider, a
+     * requirement, a command, an ambiguity consumer, a {@code Command}'s {@code equals}), so its
      * count sets the epoch as any counted call does.
      */
-    private static boolean fileInert(String owner, String name) {
-        return owner.equals(NODE) && switch (name) {
-            case "getChild", "getChildren", "getRelevantNodes" -> true;
+    static boolean fileInert(String owner, String name, Object[] args) {
+        if (owner.equals(DISPATCHER)) return name.equals("getRoot");
+        if (!owner.equals(NODE)) return false;
+        return switch (name) {
+            case "getChild", "getChildren" -> true;
+            // By name: a parent-first library class, so no mod defines one of this name.
+            case "getRelevantNodes" -> args.length > 1 && (args[1] == null
+                    || args[1].getClass().getName().equals(STRING_READER));
             default -> false;
         };
     }
+
+    /** Brigadier's {@code StringReader}, by {@code Class.getName()}. */
+    private static final String STRING_READER = "com.mojang.brigadier.StringReader";
 
     /** A call as written, from the call site ({@code Boundary.Site}). */
     interface AsWritten {
@@ -108,7 +154,7 @@ public final class GameCommands {
         boolean game = receiver != null &&
                 (owner.equals(DISPATCHER) ? receiver == dispatcher : receiver == root);
         if (!game) return asWritten.run(args);
-        return fileInert(owner, name)
+        return fileInert(owner, name, args)
                 ? Boundary.countedFileInert(owner, name, desc, result)
                 : Boundary.counted(owner, name, desc, result);
     }

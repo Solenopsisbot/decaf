@@ -770,10 +770,44 @@ pub fn run_listeners<'a>(
     listeners: impl IntoIterator<Item = &'a GameListener>,
     firing: &mut EventFiring,
 ) -> Vec<ListenerOutcome> {
+    let outcomes = run_batch(listeners, firing, |listener, arguments| {
+        env.with_local_frame(16, |env| {
+            Ok::<_, jni::errors::Error>(call_listener(env, listener, arguments))
+        })
+        .unwrap_or_else(|error| Err(format!("{error}: {}", crate::java_error(env))))
+    });
+    // H10 in-game r4 M2: an integrated server's `SERVER_STOPPED` is its last firing. Its
+    // listeners have seen it; the next world's server is a new object (`State::end_server`).
+    // A dedicated server's process ends with it, and the session with the process. An embedder
+    // whose pack has no `SERVER_STOPPED` listener still runs this firing, with none, so the
+    // server goes (`engine_hotspot::server_stopped`).
+    //
+    // r5 re-review B3/M1: everything else the stopped server owned goes with it. The bridge
+    // lets go of every per-server handle (its levels, players and entities, player list,
+    // registry access, game rules, `Commands`, a command run's context and source, the
+    // `CommandBuildContext`), and the session's dispatcher and context go
+    // (`commands::forget`): the next world's `CommandRegistrationCallback` gets a new, empty
+    // dispatcher and a new context, as the next `Commands` in the game, never the stopped
+    // world's with its commands still in the tree.
+    if firing.event == GameEvent::ServerStopped && !firing.facade.dedicated {
+        let _ = bridge::try_with(|state| state.end_server());
+        commands::forget(env);
+    }
+    outcomes
+}
+
+/// [`run_listeners`]' batch: each listener [`dispatched`] accepts entered, `call`ed with its
+/// arguments and left ([`run_one`]), in order, until one decides. `call` is the Java call; a
+/// unit test hands in its own (r5 re-review M2: the per-listener catch below has a test).
+fn run_batch<'a>(
+    listeners: impl IntoIterator<Item = &'a GameListener>,
+    firing: &mut EventFiring,
+    mut call: impl FnMut(&GameListener, &[horizon_native_java::Value]) -> Result<Decided, String>,
+) -> Vec<ListenerOutcome> {
     let mut listeners = listeners.into_iter().peekable();
     let server = server_class(firing, listeners.peek().is_some());
     let mut stopped = false;
-    let outcomes = listeners
+    listeners
         .map(|listener| {
             if stopped {
                 return Ok(horizon_native_java::events::ListenerRun::default());
@@ -792,12 +826,7 @@ pub fn run_listeners<'a>(
             // m3; the embedder's own catch around the batch is the backstop). `Leave` has put
             // the firing back by the time the panic is caught.
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_one(listener, firing, |arguments| {
-                    env.with_local_frame(16, |env| {
-                        Ok::<_, jni::errors::Error>(call_listener(env, listener, arguments))
-                    })
-                    .unwrap_or_else(|error| Err(format!("{error}: {}", crate::java_error(env))))
-                })
+                run_one(listener, firing, |arguments| call(listener, arguments))
             }))
             .unwrap_or_else(|payload| {
                 let why = payload
@@ -815,16 +844,7 @@ pub fn run_listeners<'a>(
             stopped = run.as_ref().is_ok_and(|run| run.stop);
             run
         })
-        .collect();
-    // H10 in-game r4 M2: an integrated server's `SERVER_STOPPED` is its last firing. Its
-    // listeners have seen it; the next world's server is a new object (`State::end_server`).
-    // A dedicated server's process ends with it, and the session with the process. An embedder
-    // whose pack has no `SERVER_STOPPED` listener still runs this firing, with none, so the
-    // server goes (`engine_hotspot::server_stopped`).
-    if firing.event == GameEvent::ServerStopped && !firing.facade.dedicated {
-        let _ = bridge::try_with(|state| state.end_server());
-    }
-    outcomes
+        .collect()
 }
 
 /// The firing says which server runs, so the server's handle crosses as the exact
@@ -1386,6 +1406,59 @@ mod tests {
         assert!(
             firing.cancelled,
             "the panicked call never left: its firing stayed in the host"
+        );
+    }
+
+    /// r5 re-review M2 (r5's m3): a panic in one listener's crossing fails that listener,
+    /// counted, and the batch goes on. The listener before it keeps the `Ok` it answered, and
+    /// the one after it runs.
+    #[test]
+    fn a_listener_that_panics_fails_alone_and_is_counted() {
+        let _installing = bridge::installing();
+        let facts = crate::facts::Facts::read("facts/fabric.txt").unwrap();
+        let state = bridge::State::try_new(StdHost::default(), facts).unwrap();
+        let _installation = bridge::install(state);
+        let event = GameEvent::ServerTickStart;
+        let listener =
+            || GameListener::fabric_in_jvm(event, horizon_native_java::Value::Int(0)).unwrap();
+        let listeners = [listener(), listener(), listener()];
+        let mut firing = EventFiring::new(
+            event,
+            std::sync::Arc::default(),
+            horizon_native_java::events::EventContext::default(),
+        );
+        let mut calls = 0;
+        // The counts are read inside `admitted`: the bridge answers only a thread it let in.
+        let (outcomes, counted) = bridge::admitted(|| {
+            let outcomes = run_batch(&listeners, &mut firing, |_, _| {
+                calls += 1;
+                if calls == 2 {
+                    panic!("a panic in Decaf's Rust");
+                }
+                Ok(Decided::Nothing)
+            });
+            let counted =
+                bridge::try_with(|state| state.backend.host().unknown_host_calls()).unwrap();
+            (outcomes, counted)
+        });
+        let ran = horizon_native_java::events::ListenerRun {
+            ran: true,
+            stop: false,
+        };
+        assert_eq!(calls, 3, "the batch went on after the panic");
+        assert_eq!(outcomes.len(), 3);
+        assert_eq!(outcomes[0], Ok(ran), "{outcomes:?}");
+        let why = outcomes[1].clone().unwrap_err();
+        assert!(
+            why.ends_with("panicked in Decaf: a panic in Decaf's Rust"),
+            "{why}"
+        );
+        assert_eq!(outcomes[2], Ok(ran), "{outcomes:?}");
+        // `count` keys it under `hotspot: `, and the host's game-hook count under `bridge: `.
+        assert_eq!(
+            counted,
+            [(format!("bridge: hotspot: {why}"), 1)],
+            "{counted:?}"
         );
     }
 

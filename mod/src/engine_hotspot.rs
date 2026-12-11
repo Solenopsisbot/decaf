@@ -1099,6 +1099,10 @@ fn server_stopped_within(loaded: &mut LoadedJar, dedicated: bool, budget: Durati
     if dedicated {
         return;
     }
+    // r5 re-review B3: a tree the stopped world's registration read and no `commands` call
+    // took is that world's, never the next one's (the owner thread's `SERVER_STOPPED` window
+    // forgets the dispatcher it came from: `embed::run_listeners`).
+    walked().take();
     let live = owner_slot()
         .as_ref()
         .is_some_and(|owner| owner.lost.is_none());
@@ -1813,10 +1817,14 @@ fn dispatch(
                     // thread that takes the tree ([`commands`]) is not HotSpot's, and dropping
                     // a `GlobalRef` there attaches it once per command (H10 in-game r4 review
                     // M1). The usages need only which nodes have one.
-                    let read =
-                        crate::caught("the HotSpot command tree", || embed::commands::walk(env))
-                            .and_then(|read| read)
-                            .map(embed::commands::JvmCommands::into_read);
+                    // The vanilla names a root literal may not take are this side's (r5
+                    // re-review B4).
+                    let dedicated = firing.facade.dedicated;
+                    let read = crate::caught("the HotSpot command tree", || {
+                        embed::commands::walk(env, dedicated)
+                    })
+                    .and_then(|read| read)
+                    .map(embed::commands::JvmCommands::into_read);
                     *walked() = Some(read);
                 }
                 let ran = begun.elapsed();
@@ -1914,6 +1922,8 @@ fn usages(tree: &CommandTree) -> (Vec<crate::Command>, Vec<(String, String)>) {
         tree: &'t CommandTree,
         usages: Vec<crate::Command>,
         refused: Vec<(String, String)>,
+        /// The nodes from the root to the one being read: a child among them is a cycle.
+        on_path: Vec<usize>,
     }
     /// What the path to a node holds that its children's words depend on.
     #[derive(Clone, Copy)]
@@ -1939,8 +1949,16 @@ fn usages(tree: &CommandTree) -> (Vec<crate::Command>, Vec<(String, String)>) {
                 shown
             };
             let mut refuse = |why: String| self.refused.push((shown(), why));
-            // A tree's depth is its registrations'; a cycle of children (`addChild` on an
-            // ancestor) never ends. Counted, never cut off silently (H10 in-game r4 review m5).
+            // A cycle of children (`addChild` on an ancestor) never ends: refused where it
+            // closes, counted once, never unrolled into usages down to the depth limit (r5
+            // re-review m3). A node reached twice by two paths (a shared child) is no cycle.
+            if self.on_path.contains(&id) {
+                return refuse(
+                    "a cycle back to a node on its own path, which a usage can't end".into(),
+                );
+            }
+            // A tree's depth is its registrations': a deep chain is counted, never cut off
+            // silently (H10 in-game r4 review m5).
             if path.depth > MAX_USAGE_DEPTH {
                 return refuse(format!("a path deeper than {MAX_USAGE_DEPTH} nodes"));
             }
@@ -1999,9 +2017,11 @@ fn usages(tree: &CommandTree) -> (Vec<crate::Command>, Vec<(String, String)>) {
                         }
                     ),
             };
+            self.on_path.push(id);
             for &child in &node.children {
                 self.node(child, words, path);
             }
+            self.on_path.pop();
             if pushed {
                 words.pop();
             }
@@ -2011,6 +2031,7 @@ fn usages(tree: &CommandTree) -> (Vec<crate::Command>, Vec<(String, String)>) {
         tree,
         usages: Vec::new(),
         refused: Vec::new(),
+        on_path: Vec::new(),
     };
     if !tree.nodes.is_empty() {
         walk.node(
@@ -2025,6 +2046,11 @@ fn usages(tree: &CommandTree) -> (Vec<crate::Command>, Vec<(String, String)>) {
     }
     (walk.usages, walk.refused)
 }
+
+/// Sunrise's own root commands beside vanilla's (`is_session_tool` in
+/// `crates/sunrise-command/src/vanilla.rs` at the SDK pin 814d486), which a mod usage never
+/// merges into ([`grammar`]).
+const SESSION_TOOLS: [&str; 2] = ["modprofile", "pregen"];
 
 /// How deep a path [`usages`] follows before it leaves the rest out, counted.
 const MAX_USAGE_DEPTH: usize = 64;
@@ -2044,7 +2070,18 @@ const MAX_USAGE_DEPTH: usize = 64;
 /// - a usage starts with a literal ("a command starts with its name"): an argument directly
 ///   under the root is refused;
 /// - an argument's name is the text before `:` inside `<...>`, and the usage is split on
-///   whitespace: a name with `:` or whitespace in it would read as another kind or word;
+///   whitespace: a name with `:` or whitespace in it would read as another kind or word. An
+///   empty name (`<:word>`) splits as `("", "word")`, which `usage_nodes` takes, so it is taken
+///   here too (r5 re-review m1; Brigadier takes one as well);
+/// - an `integer(min,max)` or `long(min,max)` with the maximum below the minimum
+///   (`bounded_parser` → `declared_bounds` in `native_server/argument_kinds.rs`: "the maximum is
+///   below the minimum"). Brigadier 1.3.11's `IntegerArgumentType.integer(10, 5)` and
+///   `LongArgumentType.longArg(10, 5)` check nothing (r5 re-review B4);
+/// - a root named `modprofile` or `pregen`: Sunrise's own session tools. `base_root` in
+///   `native_server.rs` refuses a mod usage under either root ("/{root} is the game's own
+///   command", `sunrise_command::vanilla::is_session_tool`, `crates/sunrise-command/src/
+///   vanilla.rs:613`), `pregen` only on a server that turned it on (`sunrise-pregen=true`,
+///   `--pregen`), which Decaf can't see: left out either way (r5 re-review B4);
 /// - a `resource:`/`resource_or_tag:` registry must be a `namespace:path` resource location
 ///   (`resource_parser`); [`usage_kind`] makes neither today, so it is not checked here.
 ///
@@ -2070,17 +2107,37 @@ fn grammar(kind: &NodeKind, first: bool, after_text: bool) -> Option<String> {
         NodeKind::Literal(word) if !command_word(word) => Some(format!(
             "a literal Sunrise's usages can't spell (`{word}`: a-z, 0-9, _ and - only)"
         )),
+        NodeKind::Literal(word)
+            if first && SESSION_TOOLS.contains(&word.strip_prefix('/').unwrap_or(word)) =>
+        {
+            Some(format!(
+                "a root named as Sunrise's own /{} (a session tool no mod command merges into)",
+                word.strip_prefix('/').unwrap_or(word)
+            ))
+        }
         NodeKind::Literal(_) => None,
         NodeKind::Argument { .. } if first => {
             Some("an argument as the command's name (a usage starts with a literal)".into())
         }
         NodeKind::Argument { name, .. }
-            if name.is_empty() || name.contains(':') || name.contains(char::is_whitespace) =>
+            if name.contains(':') || name.contains(char::is_whitespace) =>
         {
             Some(format!(
                 "an argument name Sunrise's usages can't spell (`{name}`)"
             ))
         }
+        NodeKind::Argument {
+            kind: ArgumentKind::Integer { min, max },
+            ..
+        } if min > max => Some(format!(
+            "an integer argument whose maximum is below its minimum ({min} > {max})"
+        )),
+        NodeKind::Argument {
+            kind: ArgumentKind::Long { min, max },
+            ..
+        } if min > max => Some(format!(
+            "a long argument whose maximum is below its minimum ({min} > {max})"
+        )),
         NodeKind::Argument { .. } => None,
     }
 }
@@ -3892,10 +3949,19 @@ mod tests {
     /// word after a `text` argument, an argument as the command's name, an argument name with
     /// `:`, and a path deeper than the walk follows (m5). A literal after a mandatory argument
     /// is Sunrise's to take, so it is registered.
+    ///
+    /// r5 re-review: B4's integer and long bounds with the maximum below the minimum, and a root
+    /// named as Sunrise's session tools `modprofile` and `/pregen`, are left out; m1's empty
+    /// argument name is taken, as `usage_nodes` takes it; m3's cycle is refused once where it
+    /// closes, never unrolled to the depth limit.
     #[test]
     fn a_usage_sunrise_would_refuse_is_left_out_and_counted() {
         let mut nodes = vec![
-            node(NodeKind::Root, vec![1, 2, 3, 5, 6, 8, 9], false),
+            node(
+                NodeKind::Root,
+                vec![1, 2, 3, 5, 6, 8, 9, 14, 17, 19, 20, 22],
+                false,
+            ),
             // 1: nobody may run it.
             node(literal("forbidden"), vec![], true),
             // 2, 3: literals Sunrise's usages can't spell.
@@ -3913,36 +3979,74 @@ mod tests {
             ),
             // 8: an argument name with `:`.
             node(literal("named"), vec![12], false),
-            // 9: a chain deeper than the walk follows, ending in a cycle.
+            // 9: a cycle: `loop` is its own child.
             node(literal("deep"), vec![13], false),
             node(literal("more"), vec![], true),
             node(argument("n", ArgumentKind::Bool), vec![], true),
             node(argument("a:b", ArgumentKind::Word), vec![], true),
             node(literal("loop"), vec![13], true),
+            // 14: bounds Brigadier takes and Sunrise's `declared_bounds` refuses.
+            node(literal("inverted"), vec![15, 16], false),
+            node(
+                argument("n", ArgumentKind::Integer { min: 10, max: 5 }),
+                vec![],
+                true,
+            ),
+            node(
+                argument("l", ArgumentKind::Long { min: 10, max: 5 }),
+                vec![],
+                true,
+            ),
+            // 17, 19: Sunrise's session tools, with or without the leading slash.
+            node(literal("modprofile"), vec![18], true),
+            node(literal("start"), vec![], true),
+            node(literal("/pregen"), vec![], true),
+            // 20: an empty argument name, which Sunrise takes.
+            node(literal("emptyarg"), vec![21], false),
+            node(argument("", ArgumentKind::Word), vec![], true),
+            // 22: a chain deeper than the walk follows.
+            node(literal("chain"), vec![23], false),
         ];
+        // `chain` at depth 1, each `c` one deeper: one past the limit.
+        for depth in 0..=MAX_USAGE_DEPTH {
+            let next = nodes.len() + 1;
+            let children = if depth < MAX_USAGE_DEPTH {
+                vec![next]
+            } else {
+                vec![]
+            };
+            nodes.push(node(literal("c"), children, true));
+        }
         nodes[1].requirement = Some(Requirement::Level(runtime::brigadier::NOBODY));
         let (usages, refused) = usages(&CommandTree { nodes });
         let mut usages: Vec<(String, u8)> = usages
             .into_iter()
             .map(|command| (command.usage, command.level))
             .collect();
-        let deep = usages
+        let chain = usages
             .iter()
-            .filter(|(usage, _)| usage.starts_with("deep loop"))
+            .filter(|(usage, _)| usage.starts_with("chain c"))
             .count();
-        usages.retain(|(usage, _)| !usage.starts_with("deep loop"));
-        assert_eq!(usages, [("say <message:text>".to_owned(), 0)]);
-        // `deep` at depth 1, each `loop` one deeper: those up to the limit are usages.
+        usages.retain(|(usage, _)| !usage.starts_with("chain c"));
         assert_eq!(
-            deep,
+            usages,
+            [
+                ("say <message:text>".to_owned(), 0),
+                ("deep loop".to_owned(), 0),
+                ("emptyarg <:word>".to_owned(), 0),
+            ]
+        );
+        // `chain` at depth 1, each `c` one deeper: those up to the limit are usages.
+        assert_eq!(
+            chain,
             MAX_USAGE_DEPTH - 1,
-            "the cycle's usages up to the depth"
+            "the chain's usages up to the depth"
         );
         let refused: Vec<(&str, &str)> = refused
             .iter()
             .map(|(usage, why)| (usage.as_str(), why.as_str()))
             .collect();
-        let deep_path = format!("deep{}", " loop".repeat(MAX_USAGE_DEPTH));
+        let chain_path = format!("chain{}", " c".repeat(MAX_USAGE_DEPTH));
         assert_eq!(
             refused,
             [
@@ -3972,9 +4076,93 @@ mod tests {
                     "named a:b",
                     "an argument name Sunrise's usages can't spell (`a:b`)"
                 ),
-                (deep_path.as_str(), "a path deeper than 64 nodes"),
+                (
+                    "deep loop loop",
+                    "a cycle back to a node on its own path, which a usage can't end"
+                ),
+                (
+                    "inverted n",
+                    "an integer argument whose maximum is below its minimum (10 > 5)"
+                ),
+                (
+                    "inverted l",
+                    "a long argument whose maximum is below its minimum (10 > 5)"
+                ),
+                (
+                    "modprofile",
+                    "a root named as Sunrise's own /modprofile (a session tool no mod command \
+                     merges into)"
+                ),
+                (
+                    "/pregen",
+                    "a root named as Sunrise's own /pregen (a session tool no mod command merges \
+                     into)"
+                ),
+                (chain_path.as_str(), "a path deeper than 64 nodes"),
             ]
         );
+    }
+
+    /// r5 re-review M2 (r5's m2): a window the owner thread was gone for never left. The host
+    /// stays the game thread's, the row is refused, and the firing's listeners are counted in
+    /// that host, one each, as every later firing's are: never a lost firing that reads clean.
+    #[test]
+    fn a_window_that_never_left_counts_its_listeners() {
+        let _serial = serial();
+        let (jobs, inbox) = mpsc::channel::<Job>();
+        drop(inbox);
+        let mut owner = Owner::new(jobs, None, private_folder().unwrap());
+        let event = GameEvent::ServerTickEnd;
+        let listener = || GameListener::fabric_in_jvm(event, runtime::Value::Int(0)).unwrap();
+        owner.listeners = Arc::from(vec![listener(), listener()]);
+        *owner_slot() = Some(owner);
+        let mut jar = pack_jar("never-left.jar", Vec::new());
+        jar.host.note_unknown_game_hook("before the window");
+        let mut firing = EventFiring::new(
+            event,
+            Arc::default(),
+            runtime::events::EventContext::default(),
+        );
+        let outcomes = window(
+            &mut jar,
+            &[0, 1],
+            &mut firing,
+            false,
+            Duration::from_secs(5),
+        );
+        if let Some(owner) = owner_slot().take() {
+            owner.ended();
+        }
+        let why = "the JVM's owner thread is gone";
+        assert_eq!(outcomes, [Err(why.to_owned()), Err(why.to_owned())]);
+        assert_eq!(jar.row.verdict, "refused", "{}", jar.row);
+        assert_eq!(
+            jar.host.unknown_host_calls(),
+            [
+                // `note_unknown_game_hook` keys each count under `bridge: `.
+                ("bridge: before the window".to_owned(), 1),
+                (
+                    format!(
+                        "bridge: hotspot: listener for {} not dispatched: {LOST}",
+                        event.name()
+                    ),
+                    2
+                ),
+            ]
+        );
+    }
+
+    /// r5 re-review B3: a tree a world's registration window read and nobody took goes with
+    /// that world's integrated server; a dedicated server's stop leaves it (its process ends).
+    #[test]
+    fn an_integrated_server_stop_drops_a_tree_nobody_took() {
+        let _serial = serial();
+        let mut jar = pack_jar("server-stopped-tree.jar", Vec::new());
+        *walked() = Some(Ok(embed::commands::CommandsRead::default()));
+        server_stopped_within(&mut jar, true, Duration::from_secs(5));
+        assert!(walked().is_some());
+        server_stopped_within(&mut jar, false, Duration::from_secs(5));
+        assert!(walked().is_none());
     }
 
     /// H10 in-game r4 review M1: the tree a registration window read is the session's. A tree

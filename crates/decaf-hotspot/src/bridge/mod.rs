@@ -1036,8 +1036,9 @@ impl State {
     /// object vanilla 26.3 hands a mod: an `IntegratedServer` in a single player game, a
     /// `DedicatedServer` on a dedicated server (H10 in-game round 2). Neither overrides
     /// `toString`, `equals` or `hashCode`, so the object has `Object`'s identity semantics, and
-    /// it is pinned for the session ([`Self::should_session_pin`]): the game holds its server
-    /// for the server's whole life, and an embedder's session lasts one server.
+    /// it is pinned ([`Self::should_session_pin`]): the game holds its server for the server's
+    /// whole life. In a client a session outlives several servers: an integrated server's pin
+    /// goes when it stops ([`Self::end_server`]).
     ///
     /// The class is fixed once said: one session never sees both kinds of server, and a
     /// server object of one class must not change class. Saying the other one is refused
@@ -1069,15 +1070,31 @@ impl State {
     /// `WeakHashMap` key, a `lastServer` field) still holds that object; if it hands it back,
     /// the bridge no longer knows it and refuses, counted, where vanilla would answer from a
     /// stopped server. The class said ([`Self::set_server_class`]) stays: the next server is
-    /// one of the same kind. Answers how many handles went (0 when the server never crossed).
+    /// one of the same kind.
+    ///
+    /// Every other handle the server owned goes too ([`ends_with_the_server`], r5 re-review
+    /// M1): the host names world 2's command surface, services and entities by world 1's keys
+    /// as well, and each is a new object in the game. Answers how many handles went (0 when
+    /// nothing of the server crossed).
+    ///
+    /// One hook for both lanes (docs/hotspot/bridge.md, "One `end_server` hook"): gamemodels
+    /// r22's `end_server` has this body too, and adds its own bridge state (the held player
+    /// lives, the player list's class). This lane resets nothing more in the bridge; its
+    /// `commands::forget` and `walked()` resets stay next to the call, in `embed` and
+    /// `engine_hotspot`.
     pub fn end_server(&mut self) -> usize {
-        let ids = self.handles.ids_where(|value| {
-            matches!(value, Value::Host(handle)
-                if handle.kind() == HostKind::GameSingleton && handle.key() == SERVER_KEY)
-        });
+        self.release_server_models()
+    }
+
+    /// Let go of every handle that ends with the server, with its session pin. How many
+    /// handles went.
+    fn release_server_models(&mut self) -> usize {
+        let ids = self.handles.ids_where(
+            |value| matches!(value, Value::Host(handle) if ends_with_the_server(handle)),
+        );
         for &id in &ids {
-            // Dropping the `GlobalRef` deletes the JVM's strong root; the owner thread is
-            // attached here (`embed::run_listeners`).
+            // Dropping the `GlobalRef` deletes the JVM's strong root; the caller's thread is
+            // attached (the owner thread, in `embed::run_listeners`).
             self.session_pins.remove(&id);
             if let Some(value) = self.handles.remove(id) {
                 self.backend.host().release(&value);
@@ -4027,6 +4044,40 @@ enum Pending {
 /// The running server's handle key (`horizon_native_java::events`' `SERVER`, a
 /// `HostKind::GameSingleton`).
 const SERVER_KEY: &str = "game/server";
+
+/// Whether `handle` is one of the running server's own objects, which the next server makes
+/// anew ([`State::end_server`], r5 re-review M1): in the game a stopped single player world's
+/// `IntegratedServer` takes these with it, and the next world's are new objects. This is the
+/// in-game lane's half of the one predicate both lanes share (docs/hotspot/bridge.md, "One
+/// `end_server` hook"): gamemodels r22's names the player list, every player and the
+/// integrated levels, and the two lists merge into one `match`. By the game model's own
+/// families (`horizon_native_java::game_object::kind_of`):
+///
+/// - a `game/` marker of a per-server service (`game/server`, `game/commands`, `game/rules/…`,
+///   `game/registries/…` (the dynamic `RegistryAccess`), `game/saved-data/…`,
+///   `game/world-border/…`, `game/recipe-manager`), an entity (`game/entity/…`) or a
+///   transient (`game/connection/…`, `game/packet-sender/…`, a damage source). The player
+///   list and players are r22's too, so the union names them twice, harmlessly;
+/// - the command surface a server's `Commands` hands out: its `CommandDispatcher`, the
+///   `CommandBuildContext`, and a running command's `CommandContext` and `CommandSourceStack`.
+///
+/// Not here: a level (`HostKind::GameLevel`), which r22 owns; a registry entry
+/// (`game/item/…`, `game/block/…`, `game/registry/…`, a built-in `Registry`), which the game's
+/// static registries hold for the JVM's life; any value handle; and the client's own objects
+/// (`client/…`), which outlive a world's server.
+fn ends_with_the_server(handle: &HostRef) -> bool {
+    match handle.kind() {
+        HostKind::GameEntity | HostKind::GameSingleton | HostKind::GameTransient => {
+            handle.key().starts_with("game/")
+        }
+        HostKind::BrigadierDispatcher
+        | HostKind::CommandBuildContext
+        | HostKind::CommandContext
+        | HostKind::CommandSource => true,
+        _ => false,
+    }
+}
+
 /// The running server's exact class in a single player game.
 const INTEGRATED_SERVER: &str = "net/minecraft/client/server/IntegratedServer";
 /// The running server's exact class on a dedicated server.
@@ -4214,14 +4265,14 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: INTEGRATED_SERVER,
         pin: PinPolicy::Always(
-            "pinned: the game holds its server for the server's life, and a session lasts one server",
+            "pinned: the game holds its server for the server's life; an integrated server's pin goes when it stops (State::end_server)",
         ),
         why: "javap 26.3 client jar: super=MinecraftServer -> ReentrantBlockableEventLoop -> BlockableEventLoop -> Object, all shims; no toString/equals/hashCode on any; non-shim interfaces Executor and AutoCloseable (via TaskScheduler) declare no defaults",
     },
     ExactShimEntry {
         class: DEDICATED_SERVER,
         pin: PinPolicy::Always(
-            "pinned: the game holds its server for the server's life, and a session lasts one server",
+            "pinned: the game holds its server for the server's life; an integrated server's pin goes when it stops (State::end_server)",
         ),
         why: "javap 26.3 server jar: super=MinecraftServer -> ReentrantBlockableEventLoop -> BlockableEventLoop -> Object, all shims, plus ServerInterface (a shim); no toString/equals/hashCode on any; non-shim interfaces Executor and AutoCloseable declare no defaults",
     },
@@ -5857,19 +5908,55 @@ mod server_class_tests {
     }
 
     /// H10 in-game r4 M2: a stopped integrated server's handle goes, so the next world's server
-    /// is minted as a new Java object; another singleton's handle stays, and so does the class.
+    /// is minted as a new Java object, and the class said stays. r5 re-review M1: so does every
+    /// other handle of that server's life (registry access, `Commands`, the build context, the
+    /// dispatcher, an entity, a connection, and the player list and a player, which r22's half
+    /// names too), and nothing that outlives it (a registry entry, a built-in registry, the
+    /// client's objects, a plain value). Levels are r22's half, tested there.
     #[test]
     fn a_stopped_server_leaves_no_handle_for_the_next_world() {
         let mut state = State::new(StdHost::new(), Facts::default());
         state.set_server_class(false).unwrap();
-        let other = Value::Host(HostRef::new(HostKind::GameSingleton, "game/player-list"));
-        state.remember(7, Value::Host(server()), false);
-        state.remember(8, other.clone(), false);
-        assert_eq!(state.handles.id(&Value::Host(server())), Some(7));
-        assert_eq!(state.end_server(), 1);
-        assert_eq!(state.handles.id(&Value::Host(server())), None);
+        let host = |kind, key: &str| Value::Host(HostRef::new(kind, key));
+        let per_server = [
+            Value::Host(server()),
+            host(HostKind::GameSingleton, "game/player-list"),
+            host(HostKind::GameSingleton, "game/registries/main"),
+            host(HostKind::GameSingleton, "game/commands"),
+            host(
+                HostKind::GameEntity,
+                "game/entity/0000000000000000000000000000002b",
+            ),
+            host(
+                HostKind::GameEntity,
+                "game/player/0000000000000000000000000000002a",
+            ),
+            host(
+                HostKind::GameTransient,
+                "game/connection/0000000000000000000000000000002a",
+            ),
+            host(HostKind::CommandBuildContext, ""),
+            host(HostKind::BrigadierDispatcher, ""),
+        ];
+        let lasting = [
+            host(HostKind::GameRegistryObject, "game/item/minecraft:stone"),
+            host(HostKind::GameRegistryObject, "game/registry/minecraft:item"),
+            host(HostKind::Registry, "minecraft:item"),
+            host(HostKind::GameSingleton, "client/minecraft"),
+            host(HostKind::GameLevel, "client/level"),
+            host(HostKind::Identifier, "minecraft:stone"),
+        ];
+        for (id, value) in (7..).zip(per_server.iter().chain(&lasting)) {
+            state.remember(id, value.clone(), false);
+        }
+        assert_eq!(state.end_server(), per_server.len());
+        for value in &per_server {
+            assert_eq!(state.handles.id(value), None, "{value:?}");
+        }
+        for value in &lasting {
+            assert!(state.handles.id(value).is_some(), "{value:?}");
+        }
         assert!(state.handles.get(7).is_none());
-        assert_eq!(state.handles.id(&other), Some(8));
         assert_eq!(state.exact_server_class(&server()), Some(INTEGRATED_SERVER));
         // Nothing left to end: a second stop (the mod's empty window) is a no-op.
         assert_eq!(state.end_server(), 0);

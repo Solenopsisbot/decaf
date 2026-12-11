@@ -16,16 +16,18 @@
 //! mod could read that depends on those missing nodes is counted, never answered silently:
 //!
 //! - **Reads of the tree.** The sandbox gates a mod's Brigadier calls (`decaf.rt.sandbox.
-//!   GameCommands`): `getChild`, `getChildren`, `getRelevantNodes`, `findAmbiguities`,
-//!   `equals` and `hashCode` on the session dispatcher's root, and `parse`, `execute`,
-//!   `getAllUsages`, `getSmartUsage`, `getPath`, `findNode` and `getCompletionSuggestions` on
-//!   the session dispatcher, are counted and answer the counted call's neutral answer, never
-//!   the empty tree's ([`dispatcher`] names both objects to it). `getChild` has no placeholder
-//!   (a `CommandNode` keeps state), so it refuses at return and the listener stops there,
-//!   counted. The same calls on a mod's own dispatcher or nodes run as written: no vanilla node
-//!   can change their answer.
-//! - **A vanilla command's name.** A root literal whose name is a vanilla 26.3 dedicated
-//!   server's root command ([`super::vanilla_commands`], generated from the game jar) would merge
+//!   GameCommands`): `getRoot`, `parse`, `execute`, `getAllUsages`, `getSmartUsage`, `getPath`,
+//!   `findNode` and `getCompletionSuggestions` on the session dispatcher, and `getChild`,
+//!   `getChildren`, `getRelevantNodes`, `findAmbiguities`, `equals` and `hashCode` on its root,
+//!   are counted and answer the counted call's neutral answer, never the empty tree's
+//!   ([`dispatcher`] names both objects to it). A node has no placeholder (it keeps state), so
+//!   `getRoot` and `getChild` refuse at return and the listener stops there, counted: the root
+//!   never reaches a mod, so no dispatcher, collection or `equals` of the mod's can carry the
+//!   empty tree past the gates (r5 re-review B2). The same calls on a mod's own dispatcher or
+//!   nodes run as written: no vanilla node can change their answer.
+//! - **A vanilla command's name.** A root literal whose name is a vanilla 26.3 root command of
+//!   the server's side ([`super::vanilla_commands`], generated from the game jar: a dedicated
+//!   server's `CommandSelection.DEDICATED`, a single player world's `INTEGRATED`) would merge
 //!   into vanilla's node in the game, and makes a fresh one here. The walk counts it and leaves
 //!   its subtree out of the tree, so it never reaches Sunrise (where it would also meet
 //!   Sunrise's own command of that name).
@@ -228,8 +230,9 @@ impl JvmCommands {
 
 /// Read the session dispatcher's tree (see the module docs). The bridge must be active on this
 /// thread: an argument type or requirement the bridge handed out is read as its host value.
-/// Empty when no listener asked for the dispatcher.
-pub fn walk(env: &mut JNIEnv<'_>) -> Result<JvmCommands, String> {
+/// Empty when no listener asked for the dispatcher. `dedicated`: the server is a dedicated one,
+/// whose vanilla commands differ from a single player world's ([`vanilla_commands::is_vanilla`]).
+pub fn walk(env: &mut JNIEnv<'_>, dedicated: bool) -> Result<JvmCommands, String> {
     let Some(dispatcher) = SESSION_DISPATCHER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -245,6 +248,7 @@ pub fn walk(env: &mut JNIEnv<'_>) -> Result<JvmCommands, String> {
     )?;
     let mut walk = Walk {
         trivial: trivial_requirements(env, &root)?,
+        dedicated,
         ..Walk::default()
     };
     walk.id_of(env, &root)?;
@@ -307,6 +311,8 @@ struct Walk {
     order: Vec<GlobalRef>,
     /// `System.identityHashCode` → the node ids with that hash, to find a node met before.
     by_hash: HashMap<i32, Vec<usize>>,
+    /// The server is a dedicated one: which vanilla names a root literal may not take.
+    dedicated: bool,
     out: JvmCommands,
 }
 
@@ -342,15 +348,42 @@ impl Walk {
         Ok(id)
     }
 
+    /// A literal or argument node whose name is Java's `null` (r5 re-review m4). Brigadier
+    /// takes one (`new ArgumentCommandNode<>(null, ..)`, a `HashMap`'s null key), but the game
+    /// sends no node without a name to the client, and Decaf has no word to write for it.
+    /// Counted, and held as an empty literal without children or a command: the usages refuse
+    /// it (the mod's `engine_hotspot::grammar`: a literal Sunrise can't spell), so nothing under
+    /// it reaches Sunrise.
+    fn null_named(&mut self, class: &str) -> TreeNode {
+        self.out.gap(format!(
+            "a command node with a null name ({class}), left out"
+        ));
+        TreeNode {
+            kind: NodeKind::Literal(String::new()),
+            children: Vec::new(),
+            command: None,
+            requirement: None,
+            redirect: None,
+            modifier: false,
+            fork: false,
+            suggests: None,
+        }
+    }
+
     /// One node as the tree holds it, numbering its children and redirect.
     fn node(&mut self, env: &mut JNIEnv<'_>, node: &JObject<'_>) -> Result<TreeNode, String> {
         let class = class_name(env, node)?;
         let kind = if class == ROOT_NODE {
             NodeKind::Root
         } else if class == LITERAL_NODE {
-            NodeKind::Literal(call_string(env, node, "getLiteral")?)
+            match call_nullable_string(env, node, "getLiteral")? {
+                Some(literal) => NodeKind::Literal(literal),
+                None => return Ok(self.null_named(&class)),
+            }
         } else if class == ARGUMENT_NODE {
-            let name = call_string(env, node, "getName")?;
+            let Some(name) = call_nullable_string(env, node, "getName")? else {
+                return Ok(self.null_named(&class));
+            };
             let ty = call_object(
                 env,
                 node,
@@ -366,8 +399,9 @@ impl Walk {
             // without children or a command (H10 in-game r4 review M4). Usages refuse every
             // redirect anyway.
             self.out.gap(other_class(&class));
+            let name = call_nullable_string(env, node, "getName")?.unwrap_or_default();
             return Ok(TreeNode {
-                kind: NodeKind::Literal(call_string(env, node, "getName")?),
+                kind: NodeKind::Literal(name),
                 children: Vec::new(),
                 command: None,
                 requirement: Some(Requirement::Predicate(Value::Ref(Some(class)))),
@@ -396,10 +430,13 @@ impl Walk {
                 continue;
             }
             // A root command with a vanilla command's name: vanilla merges it into its own node,
-            // which this dispatcher doesn't hold (see the module docs). Left out, counted.
+            // which this dispatcher doesn't hold (see the module docs). Left out, counted. The
+            // names are this side's: a single player world has `publish` and no `op` (r5
+            // re-review B4).
             if matches!(kind, NodeKind::Root) {
-                let name = call_string(env, &child, "getName")?;
-                if vanilla_commands::is_vanilla(&name) {
+                // A null name is no vanilla name: the node is counted when it is read.
+                let name = call_nullable_string(env, &child, "getName")?.unwrap_or_default();
+                if vanilla_commands::is_vanilla(&name, self.dedicated) {
                     self.out.gap(format!(
                         "a root command with a vanilla command's name (/{name}), which vanilla \
                          merges into its own"
@@ -617,18 +654,29 @@ fn other_class(class: &str) -> String {
     format!("a command node of a class Decaf can't read ({class}), left out")
 }
 
-/// `object.name()`, a `String` (null reads as empty).
+/// `object.name()`, a `String` that is never null (a class's or an enum constant's name): a
+/// null fails the walk, never reads as a value.
 fn call_string(env: &mut JNIEnv<'_>, object: &JObject<'_>, name: &str) -> Result<String, String> {
+    call_nullable_string(env, object, name)?.ok_or_else(|| format!("{name}() answered null"))
+}
+
+/// `object.name()`, a `String`, `None` for Java's `null` (r5 re-review m4: a null node name is
+/// counted where it is read, never read as `""`).
+fn call_nullable_string(
+    env: &mut JNIEnv<'_>,
+    object: &JObject<'_>,
+    name: &str,
+) -> Result<Option<String>, String> {
     let text = call_object(env, object, name, "()Ljava/lang/String;")?;
     if text.is_null() {
-        return Ok(String::new());
+        return Ok(None);
     }
     let read: String = env
         .get_string((&text).into())
         .map_err(|e| e.to_string())?
         .into();
     let _ = env.delete_local_ref(text);
-    Ok(read)
+    Ok(Some(read))
 }
 
 /// `object.name()`, an object.

@@ -273,9 +273,9 @@ extern "system" fn count<'l>(
 
 /// `Boundary.countFileInert`: [`count`] for a call the sandbox argued file-inert itself, so it
 /// leaves the file model's epoch alone. Only H10 in-game round 4's reads of the game command
-/// dispatcher's tree (`GameCommands.FILE_INERT`): a Brigadier lookup by a `String` or a
-/// `StringReader` in the game's in-memory tree, which reaches no mod code and no file in the
-/// game either. Not on the shared `io_epoch` allow-list: the interpreter models Brigadier
+/// dispatcher's tree (`GameCommands.fileInert`): `getRoot`, and a Brigadier lookup by a
+/// `String` or Brigadier's own `StringReader` (never a mod's subclass, r5 re-review m2) in the
+/// game's in-memory tree, which reaches no mod code and no file in the game either. Not on the shared `io_epoch` allow-list: the interpreter models Brigadier
 /// itself and never counts these.
 extern "system" fn count_file_inert<'l>(
     env: JNIEnv<'l>,
