@@ -685,6 +685,11 @@ public final class Boundary {
                         || charset.getClass().getClassLoader() != null) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
+            } else if (owner.equals(FileChannels.OWNER)) {
+                // realpack-r19: only the channel the modelled `open` answered (`FileChannels`).
+                return FileChannels.guarded(receiver, name, desc, args, result);
+            } else if (owner.equals("java/nio/channels/Channels")) {
+                return FileChannels.channels(name, desc, args, result);
             } else if (owner.equals(AsyncFiles.OWNER)) {
                 // realpack-r16: only the channel the modelled `open` answered (`AsyncFiles`).
                 return AsyncFiles.guarded(receiver, name, desc, args, result);

@@ -2513,6 +2513,31 @@ mod tests {
                     1,
                 )]),
             ),
+            // Realpack-r19: servercore's file channels, read-only and write-only over the model
+            // (the interpreter, frozen, counts `FileChannel`, so its rows are not compared); an
+            // option set they do not model is counted and sets the epoch.
+            ("r19ChannelRoundTrip", "a: 1|exists|b: 2", &[], None),
+            (
+                "r19ChannelEdges",
+                "2,2,NonWritable,Closed,NoSuchFile,false",
+                &[],
+                None,
+            ),
+            (
+                "r19ChannelAppend",
+                "false",
+                &[
+                    (
+                        "java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                        1,
+                    ),
+                ],
+                None,
+            ),
             // Realpack-r18: a store into a stand-in stream makes only its file unknown (the
             // interpreter, frozen, still sets the epoch, so its rows are not compared). Into
             // memory, or from a mod's subclass, it is counted with the epoch as before.

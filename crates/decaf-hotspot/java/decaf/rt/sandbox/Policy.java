@@ -172,6 +172,23 @@ final class Policy {
                     "java/util/concurrent/AbstractExecutorService",
                     "java/util/concurrent/ScheduledExecutorService", "java/util/concurrent/ThreadFactory" ->
                     name.equals("<init>") ? Action.PASS : Action.GUARD;
+            // realpack-r19 (FileChannels, docs/hotspot/sandbox.md, "File channels"): a read-only
+            // or write-only `FileChannel.open` over the file model, its sequential `read`/`write`,
+            // `position()`, `close` and `isOpen`, and `Channels.newReader`/`newWriter` over such a
+            // channel. Every other member counts, as all of `java/nio/channels/` did.
+            case "java/nio/channels/FileChannel" -> switch (name + type) {
+                case "open" + FileChannels.OPEN -> Action.MODEL;
+                case "read(Ljava/nio/ByteBuffer;)I", "write(Ljava/nio/ByteBuffer;)I", "close()V", "isOpen()Z",
+                        "position()J" -> Action.GUARD;
+                default -> name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+            };
+            case "java/nio/channels/Channels" -> switch (name + type) {
+                case "newReader(Ljava/nio/channels/ReadableByteChannel;Ljava/nio/charset/CharsetDecoder;I)Ljava/io/Reader;",
+                        "newWriter(Ljava/nio/channels/WritableByteChannel;Ljava/nio/charset/CharsetEncoder;I)Ljava/io/Writer;",
+                        "newReader(Ljava/nio/channels/ReadableByteChannel;Ljava/nio/charset/Charset;)Ljava/io/Reader;",
+                        "newWriter(Ljava/nio/channels/WritableByteChannel;Ljava/nio/charset/Charset;)Ljava/io/Writer;" -> Action.GUARD;
+                default -> Action.COUNT;
+            };
             // realpack-r16 (AsyncFiles, docs/hotspot/sandbox.md, "Asynchronous file writes"):
             // nightconfig 3.6's four members. `open` answers a stand-in over the file model; its
             // `size`, `write` (the handler form only), `close` and `isOpen` run on that stand-in

@@ -99,7 +99,7 @@ public final class FileStreams {
     /** Whether {@code receiver} is any stand-in, a {@code Files} channel stream's included. */
     static boolean standIn(Object receiver) {
         return modelled(receiver) || receiver instanceof ChannelOutput || receiver instanceof ChannelInput
-                || receiver instanceof AsyncFiles.Channel;
+                || receiver instanceof AsyncFiles.Channel || receiver instanceof FileChannels.Channel;
     }
 
     /** Whether {@code receiver} is a modelled stream, whose methods answer from the model. */
@@ -134,7 +134,7 @@ public final class FileStreams {
         // Realpack-r16 review B1: the asynchronous channel's stand-in. The JDK's class
         // (`sun.nio.ch.SimpleAsynchronousFileChannelImpl`) is not its superclass, so, as for
         // the channel streams below, counted rather than mapped.
-        if (type == AsyncFiles.Channel.class) {
+        if (type == AsyncFiles.Channel.class || type == FileChannels.Channel.class) {
             return (Class<?>) Boundary.counted("java/lang/Object", "getClass", "()Ljava/lang/Class;", Class.class);
         }
         if (type == null || type.getEnclosingClass() != FileStreams.class) return type;
@@ -162,6 +162,8 @@ public final class FileStreams {
      * unknown to the session.
      */
     static void poison(Object stream) {
+        // Realpack-r19: a file channel's stream is what the reflection could reach through it.
+        if (stream instanceof FileChannels.Channel channel) stream = channel.stream();
         String marker = switch (stream) {
             case Output s -> s.marker;
             case Input s -> s.marker;
@@ -363,7 +365,7 @@ public final class FileStreams {
         return markers;
     }
 
-    private static String identity(String type, Object stream) {
+    static String identity(String type, Object stream) {
         // Object.toString as the JDK class prints it: these classes stand in for it.
         return type + "@" + Integer.toHexString(stream.hashCode());
     }

@@ -197,6 +197,8 @@ final class Models {
         }
         // realpack-r16: nightconfig's `AsynchronousFileChannel.open` (AsyncFiles).
         if (owner.equals(AsyncFiles.OWNER)) return AsyncFiles.open(args);
+        // realpack-r19: servercore's `FileChannel.open` (FileChannels).
+        if (owner.equals(FileChannels.OWNER)) return FileChannels.open(args);
         if (owner.equals("java/nio/file/Files") && !Policy.nioModel(name)) {
             // Counted, exactly as the COUNT plan this member had before realpack-r7.
             return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));

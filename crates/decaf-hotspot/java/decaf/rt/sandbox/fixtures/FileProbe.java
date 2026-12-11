@@ -1018,6 +1018,94 @@ public final class FileProbe {
     }
 
     /**
+     * Realpack-r19 (servercore's dazzleconf): a config written through a new
+     * {@code (CREATE_NEW, WRITE)} channel and {@code Channels.newWriter}, a second
+     * {@code CREATE_NEW} refused, read back through a {@code READ} channel and
+     * {@code Channels.newReader}, and rewritten through {@code (WRITE, TRUNCATE_EXISTING)}.
+     * JDK 25: "a: 1|exists|b: 2".
+     */
+    public static String r19ChannelRoundTrip() throws Exception {
+        Path p = Path.of("config/h6-fs-r19-chan.yml");
+        try (var ch = java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.CREATE_NEW,
+                java.nio.file.StandardOpenOption.WRITE);
+                var w = java.nio.channels.Channels.newWriter(ch,
+                        java.nio.charset.StandardCharsets.UTF_8.newEncoder(), -1)) {
+            w.write("a: 1\n");
+        }
+        String again;
+        try {
+            java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.CREATE_NEW,
+                    java.nio.file.StandardOpenOption.WRITE);
+            again = "opened";
+        } catch (java.nio.file.FileAlreadyExistsException e) {
+            again = "exists";
+        }
+        StringBuilder read = new StringBuilder();
+        try (var ch = java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.READ);
+                var r = java.nio.channels.Channels.newReader(ch,
+                        java.nio.charset.StandardCharsets.UTF_8.newDecoder(), -1)) {
+            for (int c = r.read(); c != -1; c = r.read()) read.append((char) c);
+        }
+        try (var ch = java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.WRITE,
+                java.nio.file.StandardOpenOption.TRUNCATE_EXISTING);
+                var w = java.nio.channels.Channels.newWriter(ch, java.nio.charset.StandardCharsets.UTF_8)) {
+            w.write("b: 2\n");
+        }
+        return read.toString().trim() + "|" + again + "|" + Files.readString(p).trim();
+    }
+
+    /**
+     * Realpack-r19: a default (read) channel's sequential read and position, a write on it,
+     * the closed channel, and a missing file. JDK 25:
+     * "2,2,NonWritable,Closed,NoSuchFile,false".
+     */
+    public static String r19ChannelEdges() throws Exception {
+        Path p = Path.of("config/h6-fs-r19-edge.txt");
+        Files.writeString(p, "xyz");
+        var ch = java.nio.channels.FileChannel.open(p);
+        int n = ch.read(java.nio.ByteBuffer.allocate(2));
+        long position = ch.position();
+        String write;
+        try {
+            ch.write(java.nio.ByteBuffer.wrap(new byte[] {1}));
+            write = "wrote";
+        } catch (java.nio.channels.NonWritableChannelException e) {
+            write = "NonWritable";
+        }
+        ch.close();
+        String closed;
+        try {
+            ch.read(java.nio.ByteBuffer.allocate(1));
+            closed = "read";
+        } catch (java.nio.channels.ClosedChannelException e) {
+            closed = "Closed";
+        }
+        String missing;
+        try {
+            java.nio.channels.FileChannel.open(Path.of("config/h6-fs-r19-missing.txt"));
+            missing = "opened";
+        } catch (java.nio.file.NoSuchFileException e) {
+            missing = "NoSuchFile";
+        }
+        return n + "," + position + "," + write + "," + closed + "," + missing + "," + ch.isOpen();
+    }
+
+    /**
+     * Realpack-r19: an option set the channel does not model ({@code APPEND}) is counted, as
+     * all of {@code FileChannel} was, and sets the epoch. JDK 25: "true".
+     */
+    public static String r19ChannelAppend() throws Exception {
+        Path p = Path.of("config/h6-fs-r19-append.txt");
+        Files.writeString(p, "x");
+        try {
+            java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.APPEND);
+        } catch (RuntimeException e) {
+            // The counted open's answer may be refused at its return; the count is what matters.
+        }
+        return "" + Files.exists(p);
+    }
+
+    /**
      * Realpack-r18 (packet-fixer's config save): {@code store} on an exact {@code Properties}
      * into {@code Files.newOutputStream} runs as the JDK's, is counted (the date line), and
      * makes only its own file unknown, so another file of the game folder is still answered.
