@@ -291,10 +291,6 @@ impl State {
     pub(crate) fn bool_value(&mut self, b: bool) -> Result<String, NativeError> {
         self.raw(if b { "true" } else { "false" })
     }
-    pub(crate) fn skip_null_member(&mut self) {
-        self.deferred_name = None;
-    }
-
     pub(crate) fn null_value(&mut self) -> Result<String, NativeError> {
         if self.deferred_name.is_some() && !self.serialize_nulls {
             self.deferred_name = None;

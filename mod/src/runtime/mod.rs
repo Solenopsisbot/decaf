@@ -37297,8 +37297,10 @@ impl<H: Host> Runtime<'_, H> {
                             match tree {
                                 Some(text) => writer.raw_tree(text)?,
                                 None => {
-                                    writer.skip_null_member();
-                                    String::new()
+                                    // JsonNull with unknown exact value: check context.
+                                    // In object members with deferred name and !serialize_nulls:
+                                    // skip the name. In arrays or when serialize_nulls=true: write null.
+                                    writer.null_value()?
                                 }
                             }
                         };
