@@ -465,7 +465,12 @@ counted it:
 
 So Decaf's service is `net.fabricmc.loader.impl.launch.knot.MixinServiceKnot` (source:
 `java/decaf/rt/mixin/impl/MixinServiceKnot.java`, kept beside the rest of the service so compiles without Mixin leave
-it out). It has the shape of Fabric Loader 0.20.1's class, checked with `javap -p -v`:
+it out). Mixin loads it by name from the parent class path, so Decaf's runtime must come before every shim jar: the
+parity shim release has a stub of the same name whose members are counted. Every harness puts the runtime first.
+`MixinWeaver` checks that the name resolves to the runtime's own class and fails the weave by name if it does not
+(`mixin_service_shadowed_on_the_class_path_fails_by_name`). The pinned-shim tests (`fabric_runes`, `fabric_modmeta` and
+`fabric_roots`) swap the release jar into the build shim jar's place instead of prepending it.
+It has the shape of Fabric Loader 0.20.1's class, checked with `javap -p -v`:
 - `public` and not final (`ACC_PUBLIC | ACC_SUPER`), extending `Object`;
 - the interfaces in Knot's order: `IClassBytecodeProvider`, `IClassProvider`, `IClassTracker`, `IMixinService`,
   `ITransformerProvider`;

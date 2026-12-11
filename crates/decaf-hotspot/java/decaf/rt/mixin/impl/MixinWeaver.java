@@ -115,6 +115,24 @@ public final class MixinWeaver implements Weaving {
         uncertain.addAll(configs.unwovenParents);
     }
 
+    /**
+     * Realpack-r20: the service has Fabric's name, so the parent class path's first
+     * {@code net.fabricmc.loader.impl.launch.knot.MixinServiceKnot} is what Mixin loads. The
+     * parity shim jar has a stub of that name whose members are counted (Mixin then finds the
+     * service "invalid"). Decaf's runtime classes must come before every shim jar; a class path
+     * that puts a shim first fails here, by name, instead of weaving nothing.
+     */
+    static void requireOwnService() {
+        Class<?> knot = net.fabricmc.loader.impl.launch.knot.MixinServiceKnot.class;
+        var ours = MixinWeaver.class.getProtectionDomain().getCodeSource();
+        var found = knot.getProtectionDomain().getCodeSource();
+        if (ours == null || found == null || !ours.getLocation().equals(found.getLocation())) {
+            throw new IllegalStateException(knot.getName() + " resolves to "
+                    + (found == null ? "an unknown source" : found.getLocation())
+                    + ", not Decaf's runtime; put Decaf's runtime classes before every shim jar on the class path");
+        }
+    }
+
     /** See {@link Weaving#open}. */
     public static Weaving open(ClassLoader loader, Owners owners, String side, String[] rows) throws Exception {
         if (!OPENED.compareAndSet(false, true))
@@ -129,6 +147,7 @@ public final class MixinWeaver implements Weaving {
         var configs = new Configs(loader, urls, owners, side);
         configs.read(rows);
 
+        requireOwnService();
         System.setProperty("mixin.service", net.fabricmc.loader.impl.launch.knot.MixinServiceKnot.class.getName());
         System.setProperty("mixin.bootstrapService", ServiceBootstrap.class.getName());
         installPropertyService();

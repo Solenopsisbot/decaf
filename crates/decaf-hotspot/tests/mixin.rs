@@ -5430,7 +5430,12 @@ public class LogLibs {
         "loglibs.jar",
         json!({"schemaVersion":1,"id":"loglibs","version":"1","entrypoints":entrypoints,
             "mixins":["loglibs.mixins.json"]}),
-        &["demo/LogLibs", "demo/LogT", "demo/mixin/LogMixin"],
+        &[
+            "demo/LogLibs",
+            "demo/LogLibs$1",
+            "demo/LogT",
+            "demo/mixin/LogMixin",
+        ],
         vec![(
             "loglibs.mixins.json",
             br#"{"required":true,"package":"demo.mixin","mixins":["LogMixin"]}"#.to_vec(),
@@ -5464,4 +5469,66 @@ public class LogLibs {
     let report = rt.launch_with(&cwd, &[&jar], "trusted", &extra, "");
     assert_eq!(observed(&report), "logged", "{report}");
     assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+}
+
+/// Realpack-r20: Decaf's Mixin service has Fabric's name, so the parent class path's first
+/// `net.fabricmc.loader.impl.launch.knot.MixinServiceKnot` is the one Mixin loads. The parity
+/// shim jar carries a stub of that name; ahead of Decaf's runtime it would be handed to Mixin
+/// (whose counted `isValid` makes the service "invalid"). The launch fails by name instead, and
+/// with the runtime first the same jar weaves clean.
+#[test]
+fn mixin_service_shadowed_on_the_class_path_fails_by_name() {
+    let work = work("service-shadow");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let shadow = work.0.join("shadow");
+    fs::create_dir_all(&shadow).unwrap();
+    let stub = write(
+        &work
+            .0
+            .join("shadow-src/net/fabricmc/loader/impl/launch/knot/MixinServiceKnot.java"),
+        "package net.fabricmc.loader.impl.launch.knot; public class MixinServiceKnot {}",
+    );
+    javac(&[], &[stub], &shadow);
+    rt.compile(&[
+        (
+            "demo/ShadowMain.java",
+            "package demo; public class ShadowMain { public static void run() { ShadowT.v(); } }",
+        ),
+        (
+            "demo/ShadowT.java",
+            "package demo; public class ShadowT { public static int v() { return 1; } }",
+        ),
+        (
+            "demo/mixin/ShadowMixin.java",
+            "package demo.mixin; @org.spongepowered.asm.mixin.Mixin(demo.ShadowT.class) public abstract class ShadowMixin {}",
+        ),
+    ]);
+    let jar = rt.jar(
+        "shadow.jar",
+        json!({"schemaVersion":1,"id":"shadow","version":"1","mixins":["shadow.mixins.json"],
+               "entrypoints":{"main":["demo.ShadowMain::run"]}}),
+        &["demo/ShadowMain", "demo/ShadowT", "demo/mixin/ShadowMixin"],
+        vec![(
+            "shadow.mixins.json",
+            br#"{"required":true,"package":"demo.mixin","mixins":["ShadowMixin"]}"#.to_vec(),
+        )],
+    );
+    let named = "not Decaf's runtime; put Decaf's runtime classes before every shim jar";
+
+    let report = rt.launch(&[&jar], "main", true, "");
+    assert_clean(&report);
+    assert!(!report.to_string().contains(named), "{report}");
+
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let mut parent = vec![shadow.as_path(), rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let report = rt.run(&cwd, &[&jar], "main", &parent, "");
+    assert_ne!(report["verdict"], "ran-clean", "{report}");
+    assert!(
+        report.to_string().contains(named),
+        "a shadowed service must fail by name: {report}"
+    );
 }
