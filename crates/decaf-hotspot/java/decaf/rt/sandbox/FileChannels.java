@@ -55,7 +55,10 @@ import java.util.Set;
  * <li>{@code close} closes the stand-in; a read or write after it throws
  *     {@code ClosedChannelException}, a read on a write channel
  *     {@code NonReadableChannelException} and the reverse {@code NonWritableChannelException},
- *     as the JDK's do.</li>
+ *     and a read into a read-only buffer {@code IllegalArgumentException("Read-only buffer")}
+ *     without reading, in the JDK's order;</li>
+ * <li>a null buffer, or a call on an interrupted thread (where the JDK closes the channel), is
+ *     counted.</li>
  * </ul>
  *
  * <p>Any other option set ({@code APPEND}, read and write at once, {@code DELETE_ON_CLOSE},
@@ -243,9 +246,22 @@ final class FileChannels {
         /** The stand-in this channel wraps, for {@link FileStreams#poison}. */
         Object stream() { return in != null ? in : out; }
 
+        // JDK 25's order (`FileChannelImpl.implRead`/`implWrite`/`position`, then
+        // `IOUtil.read`/`write`): `ensureOpen` (ClosedChannelException), the mode
+        // (NonReadable/NonWritableChannelException), `beginBlocking` (an interrupted thread closes
+        // the channel and gets ClosedByInterruptException), then the buffer: `IOUtil.read`
+        // refuses a read-only destination with IllegalArgumentException("Read-only buffer")
+        // before reading anything, whatever it has room for and wherever the file is; `write`
+        // reads a read-only source as any other. A null buffer throws the JDK's
+        // NullPointerException at that step, whose message names the JDK's own frame; it is
+        // counted rather than imitated.
+
         @Override public int read(ByteBuffer dst) throws IOException {
             if (!isOpen()) throw new ClosedChannelException();
             if (in == null) throw new NonReadableChannelException();
+            if (interrupted()) return (int) countedHere("read", "(Ljava/nio/ByteBuffer;)I", int.class);
+            if (dst == null) return (int) countedHere("read", "(Ljava/nio/ByteBuffer;)I", int.class);
+            if (dst.isReadOnly()) throw new IllegalArgumentException("Read-only buffer");
             int len = dst.remaining();
             if (len == 0) return 0;
             byte[] bytes = new byte[len];
@@ -267,6 +283,8 @@ final class FileChannels {
         @Override public int write(ByteBuffer src) throws IOException {
             if (!isOpen()) throw new ClosedChannelException();
             if (out == null) throw new NonWritableChannelException();
+            if (interrupted()) return (int) countedHere("write", "(Ljava/nio/ByteBuffer;)I", int.class);
+            if (src == null) return (int) countedHere("write", "(Ljava/nio/ByteBuffer;)I", int.class);
             int len = src.remaining();
             byte[] bytes = new byte[len];
             src.get(bytes);
@@ -277,7 +295,21 @@ final class FileChannels {
 
         @Override public long position() throws IOException {
             if (!isOpen()) throw new ClosedChannelException();
+            if (interrupted()) return (long) countedHere("position", "()J", long.class);
             return position;
+        }
+
+        /**
+         * Review r19 L2: JDK 25 brackets {@code read}, {@code write} and {@code position()} in
+         * {@code beginBlocking}/{@code endBlocking}, so on a thread whose interrupt status is set
+         * it closes the channel and throws {@code ClosedByInterruptException} (even for an empty
+         * buffer). This channel does not: a mod cannot set the status in a clean run today,
+         * because {@code Thread#interrupt} is counted (Policy) and the status is never set. If a
+         * thread here is interrupted anyway, the call is counted rather than answered without
+         * the close.
+         */
+        private static boolean interrupted() {
+            return Thread.currentThread().isInterrupted();
         }
 
         @Override protected void implCloseChannel() throws IOException {

@@ -1808,6 +1808,10 @@ mod tests {
             ("r7Collected", 1),
             // Realpack-r19: a counted `FileChannel` (an `APPEND` open) has no placeholder.
             ("r19ChannelAppend", 1),
+            // Review r19 M1: write option sets a looser write-only test would answer.
+            ("r19ChannelDeleteOnClose", 1),
+            ("r19ChannelAppendCreate", 1),
+            ("r19ChannelWriteAppendCreate", 1),
         ];
         const PROBES: &[(&str, &str, Counts, Option<Counts>)] = &[
             // Round 4 first, filled in from the table as run.
@@ -2556,6 +2560,41 @@ mod tests {
             ),
             (
                 "r19ChannelAppend",
+                "THROWS decaf.rt.Refused: java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;: unknown value from counted host call java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel; was used",
+                &[(
+                    "java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;",
+                    1,
+                )],
+                None,
+            ),
+            // Review r19 B1: a read-only buffer is refused before anything is read, wherever
+            // the channel is; nothing is counted.
+            (
+                "r19ChannelReadOnlyBuffer",
+                "IllegalArgumentException:Read-only buffer,0|abcd,4|IllegalArgumentException,4|ef,6|IllegalArgumentException,6",
+                &[],
+                None,
+            ),
+            (
+                "r19ChannelDeleteOnClose",
+                "THROWS decaf.rt.Refused: java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;: unknown value from counted host call java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel; was used",
+                &[(
+                    "java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;",
+                    1,
+                )],
+                None,
+            ),
+            (
+                "r19ChannelAppendCreate",
+                "THROWS decaf.rt.Refused: java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;: unknown value from counted host call java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel; was used",
+                &[(
+                    "java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;",
+                    1,
+                )],
+                None,
+            ),
+            (
+                "r19ChannelWriteAppendCreate",
                 "THROWS decaf.rt.Refused: java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;: unknown value from counted host call java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel; was used",
                 &[(
                     "java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;",

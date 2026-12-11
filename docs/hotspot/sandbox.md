@@ -537,7 +537,28 @@ locks, transfers):
 - `write(ByteBuffer)` writes every byte;
 - `position()`, `close` and `isOpen`;
 - after `close`, `ClosedChannelException`; reading a write channel throws `NonReadableChannelException`,
-  writing a read channel `NonWritableChannelException`.
+  writing a read channel `NonWritableChannelException`;
+- reading into a read-only buffer throws `IllegalArgumentException("Read-only buffer")` before anything
+  is read, so the position does not move, whatever room the buffer has and wherever the file is
+  (review r19 B1).
+
+The checks run in JDK 25's order (`FileChannelImpl.implRead`/`implWrite`/`position`, then `IOUtil`):
+open, mode, interrupt, buffer. A null buffer is counted: the JDK's `NullPointerException` text names
+its own frame. A call on an interrupted thread is counted as well. JDK 25 would close the channel and
+throw `ClosedByInterruptException`, but a mod cannot reach that in a clean run, because
+`Thread#interrupt` is counted and never sets the status (review r19 L2).
+
+Review r19 audited every channel member against `FileChannelImpl`:
+- `read(ByteBuffer)`: open, readable, interrupt, read-only, empty (0), end (-1). Fixed: the read-only
+  check was missing.
+- `write(ByteBuffer)`: open, writable, interrupt, then the bytes. A read-only source is read like any
+  other, which is JDK 25's behaviour (`IOUtil.write` only `put`s from it).
+- `position()`: open, interrupt.
+- Scattering and gathering `read`/`write(ByteBuffer[], int, int)`, and positioned
+  `read`/`write(ByteBuffer, long)`: counted, including the JDK's index and negative-position checks.
+- `transferTo`/`transferFrom`, `position(long)`, `size`, `truncate`, `force`, `map`, `lock`, `tryLock`:
+  counted.
+- `close` and `isOpen`: `AbstractInterruptibleChannel`'s own.
 
 `Channels.newReader`/`newWriter` (the `CharsetDecoder`/`CharsetEncoder` + `int` forms and the `Charset`
 forms) pass for such a channel with a boot-loader coder, and are otherwise counted.
@@ -552,7 +573,11 @@ the probe rows are HotSpot-only.
 - **Edges**: partial read, position, write to a read channel, closed, missing;
 - **Missing**: `TRUNCATE_EXISTING` of a missing file, ENOTDIR for a read and for `CREATE_NEW` (by exact
   class: `getReason` is counted);
-- **Append**: counted; a `FileChannel` has no placeholder, so the answer is refused at its return.
+- **Append**: counted; a `FileChannel` has no placeholder, so the answer is refused at its return;
+- **ReadOnlyBuffer**: a read-only buffer with room, with none, and at the end of the file (review r19 B1);
+- **DeleteOnClose**, **AppendCreate**, **WriteAppendCreate**: `(WRITE, CREATE, TRUNCATE_EXISTING,
+  DELETE_ON_CLOSE)`, `(APPEND, CREATE)` and `(WRITE, APPEND, CREATE)` of a missing file, all counted.
+  A looser write-only test would answer each as a create-or-truncate open (review r19 M1).
 
 ### Asynchronous file writes (realpack-r16)
 

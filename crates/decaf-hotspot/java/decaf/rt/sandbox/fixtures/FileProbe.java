@@ -1133,6 +1133,75 @@ public final class FileProbe {
     }
 
     /**
+     * Review r19 B1: a read into a read-only buffer, which JDK 25 refuses
+     * ({@code IOUtil.read}: IllegalArgumentException "Read-only buffer") after the open and
+     * mode checks and before reading anything, so the position does not move: with room in the
+     * buffer, with none, and at the end of the file. JDK 25:
+     * "IllegalArgumentException:Read-only buffer,0|abcd,4|IllegalArgumentException,4|ef,6|IllegalArgumentException,6".
+     */
+    public static String r19ChannelReadOnlyBuffer() throws Exception {
+        Path p = Path.of("config/h6-fs-r19-robuf.txt");
+        Files.writeString(p, "abcdef");
+        StringBuilder out = new StringBuilder();
+        try (var ch = java.nio.channels.FileChannel.open(p)) {
+            java.nio.ByteBuffer[] readOnly = {
+                java.nio.ByteBuffer.allocate(4).asReadOnlyBuffer(),
+                java.nio.ByteBuffer.allocate(0).asReadOnlyBuffer(),
+                java.nio.ByteBuffer.allocate(4).asReadOnlyBuffer(),
+            };
+            for (int i = 0; i < readOnly.length; i++) {
+                if (i > 0) {
+                    var buf = java.nio.ByteBuffer.allocate(4);
+                    int n = ch.read(buf);
+                    out.append('|').append(new String(buf.array(), 0, n, java.nio.charset.StandardCharsets.UTF_8))
+                            .append(',').append(ch.position()).append('|');
+                }
+                try {
+                    int n = ch.read(readOnly[i]);
+                    out.append("read ").append(n);
+                } catch (IllegalArgumentException e) {
+                    out.append(e.getClass().getSimpleName());
+                    if (i == 0) out.append(':').append(e.getMessage());
+                }
+                out.append(',').append(ch.position());
+            }
+        }
+        return out.toString();
+    }
+
+    /**
+     * Review r19 M1: write option sets the channel does not model, which a looser write-only
+     * test would answer as the default create-or-truncate open of a missing file:
+     * {@code DELETE_ON_CLOSE} with {@code (WRITE, CREATE, TRUNCATE_EXISTING)}, and
+     * {@code APPEND} with and without {@code WRITE}. Each is counted (and refused: a
+     * {@code FileChannel} has no placeholder). JDK 25: "opened".
+     */
+    public static String r19ChannelDeleteOnClose() throws Exception {
+        java.nio.channels.FileChannel.open(Path.of("config/h6-fs-r19-doc.txt"), java.nio.file.StandardOpenOption.WRITE,
+                java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+                java.nio.file.StandardOpenOption.DELETE_ON_CLOSE).close();
+        return "opened";
+    }
+
+    /** Review r19 M1: {@code (APPEND, CREATE)} of a missing file. JDK 25: "opened". */
+    public static String r19ChannelAppendCreate() throws Exception {
+        Path p = Path.of("config/h6-fs-r19-appcreate.txt");
+        java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.APPEND,
+                java.nio.file.StandardOpenOption.CREATE).close();
+        Files.deleteIfExists(p);
+        return "opened";
+    }
+
+    /** Review r19 M1: {@code (WRITE, APPEND, CREATE)} of a missing file. JDK 25: "opened". */
+    public static String r19ChannelWriteAppendCreate() throws Exception {
+        Path p = Path.of("config/h6-fs-r19-wappcreate.txt");
+        java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.WRITE,
+                java.nio.file.StandardOpenOption.APPEND, java.nio.file.StandardOpenOption.CREATE).close();
+        Files.deleteIfExists(p);
+        return "opened";
+    }
+
+    /**
      * Realpack-r18 (packet-fixer's config save): {@code store} on an exact {@code Properties}
      * into {@code Files.newOutputStream} runs as the JDK's, is counted (the date line), and
      * makes only its own file unknown, so another file of the game folder is still answered.

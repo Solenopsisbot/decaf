@@ -2203,9 +2203,11 @@ boot blockers: servercore's `FileChannel#open`, vmp-fabric's `Files#newOutputStr
 - `FileProbe.r19Channel*` adds four rows to the probe table (HotSpot-only, since the interpreter counts
   `FileChannel`). Three answer as JDK 25 does; `r19ChannelAppend`'s expected answer is the refusal of the
   counted open.
-- Both reverts fail the table:
-  - the `FileChannel.open` row counted (`Policy` MODEL → COUNT);
-  - every option set without `READ` taken as write-only.
+- The first revert fails the table: the `FileChannel.open` row counted (`Policy` MODEL → COUNT).
+  The second, every option set without `READ` taken as write-only, did not fail it as first claimed.
+  `r19ChannelAppend` opens an existing file, which the in-place overwrite check counts either way
+  (review r19 M1). Since the review fix, the `DeleteOnClose`, `AppendCreate` and `WriteAppendCreate` rows
+  open missing files, and that revert fails them.
 
 ### Reproduce
 
