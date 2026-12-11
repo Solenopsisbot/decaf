@@ -351,6 +351,9 @@ public class Probe {
                     + mapEntry.equals(e) + "|" + e.equals(other) + "|" + e.equals(otherKey) + "|"
                     + e.equals(null) + "|" + e.equals("banana");
         }));
+        // A String key Java-equal to a held one but another String object: the host compares text.
+        line("KEYS.removeBoolean-distinct-string", removeBooleanDistinctString());
+        line("KEYS.put-distinct-string", putDistinctString());
         return out.toString();
     }
 
@@ -638,6 +641,42 @@ public class Probe {
         m.put("\udc00", true);
         m.removeBoolean("\ud800");
         return m.size() + "|" + surrogateText(m);
+    }
+
+    /** A key Java-equal to a held one but another String object: removed by equals in Java. */
+    static String removeDistinctStringBody() {
+        Object2BooleanLinkedOpenHashMap<String> m = new Object2BooleanLinkedOpenHashMap<>();
+        m.put("x", true);
+        Boolean removed = m.remove(new String("x"));
+        return removed + "|" + m.size() + "|" + keys(m.object2BooleanEntrySet().iterator());
+    }
+
+    /** The primitive removal with a distinct String object equal to a held key. */
+    static String removeBooleanDistinctStringBody() {
+        Object2BooleanLinkedOpenHashMap<String> m = new Object2BooleanLinkedOpenHashMap<>();
+        m.put("x", true);
+        m.put("y", false);
+        boolean removed = m.removeBoolean(new String("x"));
+        return removed + "|" + m.size() + "|" + keys(m.object2BooleanEntrySet().iterator());
+    }
+
+    /** A put through a distinct String object equal to a held key replaces that key's value. */
+    static String putDistinctStringBody() {
+        Object2BooleanLinkedOpenHashMap<String> m = new Object2BooleanLinkedOpenHashMap<>();
+        m.put("x", true);
+        m.put(new String("x"), false);
+        return m.size() + "|" + keys(m.object2BooleanEntrySet().iterator()) + "|" + m.getBoolean("x");
+    }
+
+    record Key(String name) {}
+
+    /** A jar object key Java-equal to a held one (record equals): removed by equals in Java. */
+    static String removeBooleanRecordKeyBody() {
+        Object2BooleanLinkedOpenHashMap<Key> m = new Object2BooleanLinkedOpenHashMap<>();
+        m.put(new Key("x"), true);
+        m.put(new Key("y"), false);
+        boolean removed = m.removeBoolean(new Key("x"));
+        return removed + "|" + m.size() + "|" + keys(m.object2BooleanEntrySet().iterator());
     }
 
     /** A genuine U+FFFD key: counted as well, the host cannot tell it from a lone surrogate. */
@@ -986,6 +1025,26 @@ public class Probe {
     /** Run on its own: the exception a counted call's neutral answer causes is caught as a row's is. */
     public static String surrogateRemove() {
         return of(Probe::surrogateRemoveBody);
+    }
+
+    /** Run on its own: the exception a counted call's neutral answer causes is caught as a row's is. */
+    public static String removeDistinctString() {
+        return of(Probe::removeDistinctStringBody);
+    }
+
+    /** Run on its own: the exception a counted call's neutral answer causes is caught as a row's is. */
+    public static String removeBooleanRecordKey() {
+        return of(Probe::removeBooleanRecordKeyBody);
+    }
+
+    /** Run on its own: the exception a counted call's neutral answer causes is caught as a row's is. */
+    public static String removeBooleanDistinctString() {
+        return of(Probe::removeBooleanDistinctStringBody);
+    }
+
+    /** Run on its own: the exception a counted call's neutral answer causes is caught as a row's is. */
+    public static String putDistinctString() {
+        return of(Probe::putDistinctStringBody);
     }
 
     /** Run on its own: the exception a counted call's neutral answer causes is caught as a row's is. */
@@ -1349,6 +1408,8 @@ public class Probe {
         line("KEYS.surrogate-pair-merged", surrogateKeys());
         line("KEYS.fffd-and-surrogate", fffdAndSurrogateKeys());
         line("KEYS.surrogate-removed", surrogateRemove());
+        line("KEYS.remove-distinct-string", removeDistinctString());
+        line("KEYS.removeBoolean-record-key", removeBooleanRecordKey());
         line("KEYS.fffd-genuine", fffdKey());
         line("KEYS.null-value-put", nullValuePut());
         line("MUTATE.put-all", putAll());

@@ -48,6 +48,8 @@ LINKED.objects-hashCode-basic	-1396356182
 KEYS.surrogate-pair-merged	2|1:55296=true;1:56320=false;
 KEYS.fffd-and-surrogate	2|1:65533=true;1:55296=false;
 KEYS.surrogate-removed	2|1:120=true;1:56320=true;
+KEYS.remove-distinct-string	true|0|
+KEYS.removeBoolean-record-key	true|1|Key[name=y]
 KEYS.fffd-genuine	2|1:65533=true;1:97=false;
 KEYS.null-value-put	6:98=true;5:97=false;6:99=true;|3
 MUTATE.put-all	6:98=true;5:97=true;6:99=true;4:100=true;|4

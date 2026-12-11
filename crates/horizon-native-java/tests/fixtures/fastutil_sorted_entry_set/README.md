@@ -15,8 +15,14 @@ conditions, each of which the runtime checks and otherwise counts:
   the host's table mirrors);
 - every key in it is a `String`, and no call on the map ever carried a text holding U+FFFD: the
   host stores a lone surrogate as U+FFFD, so two Java keys can be one host key and a key put and
-  removed again leaves no trace (a genuine U+FFFD is counted too). A map stops being exact for
-  good at such a call, at a `put` of a null value (a `NullPointerException` in Java, stored as
+  removed again leaves no trace (a genuine U+FFFD is counted too). The host's table compares
+  keys as text, so a call whose argument is a jar object or host handle (a record key, any object
+  whose `equals` the table does not run) ends exactness as well: `removeBoolean(new Key("x"))`
+  removes the Java-equal key in Java (`KEYS.removeBoolean-record-key`, counted). A distinct
+  `String` object (`new String("x")`) is plain text to the host and Java-equal by text, so
+  `removeBoolean` and `put` with it stay exact (`KEYS.removeBoolean-distinct-string`,
+  `KEYS.put-distinct-string`); `remove(Object)`, which answers a boxed `Boolean`, is counted
+  (`KEYS.remove-distinct-string`). A map stops being exact for good at such a call, at a `put` of a null value (a `NullPointerException` in Java, stored as
   `false` by the host), at any call on it other than `put`/`remove`/`clear`/`get`/`getOrDefault`/
   `containsKey`/`containsValue`/`size`/`isEmpty`/`object2BooleanEntrySet`/`defaultReturnValue`/
   `hashCode`/`toString`/`getClass` and their primitive forms (`putAll`, `computeIfAbsent`, ...),

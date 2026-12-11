@@ -19,3 +19,5 @@ LINKED.entry-identity-consecutive	true|true|true|false
 LINKED.entry-equals-fresh-set	true|true
 LINKED.entry-hash-and-sets	true,true,true,3|3|true|banana
 LINKED.entry-equals-java-entries	false|true|false|true|true|true|true|true|true|false|false|false|false
+KEYS.removeBoolean-distinct-string	true|1|y
+KEYS.put-distinct-string	1|x|false

@@ -334,6 +334,19 @@ fn fastutil_sorted_entry_set_leaves_the_rest_counted() {
             "KEYS.surrogate-removed",
             vec![ldc_surrogate.clone()],
         ),
+        // `remove(Object)` answers a `Boolean` the host does not make: counted.
+        (
+            "removeDistinctString",
+            "KEYS.remove-distinct-string",
+            vec![format!("{objects}Object2BooleanLinkedOpenHashMap#remove(Ljava/lang/Object;)Ljava/lang/Boolean;")],
+        ),
+        // A jar object key Java-equal to a held one (a record): the host's table compares the
+        // objects' text, so the map stops being exact and its iterator is counted.
+        (
+            "removeBooleanRecordKey",
+            "KEYS.removeBoolean-record-key",
+            vec![iterator.clone()],
+        ),
         ("fffdKey", "KEYS.fffd-genuine", vec![iterator.clone()]),
         (
             "nullValuePut",
@@ -406,7 +419,7 @@ fn fastutil_sorted_entry_set_leaves_the_rest_counted() {
             )
             .map_err(|error| format!("{error:?}"));
         assert!(
-            matches!(&answer, Ok(_))
+            answer.is_ok()
                 || matches!(&answer, Err(error) if error.starts_with("UnknownValueUsed")),
             "{row} ({method}): {answer:?}"
         );

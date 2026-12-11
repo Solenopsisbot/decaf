@@ -627,10 +627,19 @@ impl<H: Host> Runtime<'_, H> {
                         | "toString"
                         | "getClass"
                 );
+                // The host's table compares keys as text. A jar object or host handle argument
+                // (`new String("x")`, a record, a boxed value made by the jar) may be Java-equal
+                // to a key the table holds as other text, so `remove(Object)` would leave the key
+                // in the table where Java removes it: the map stops being exact.
+                let incomparable = |value: &Value| match value {
+                    Value::Ref(Some(text)) => {
+                        text.contains('\u{FFFD}') || crate::jar_object::spells_key(value)
+                    }
+                    Value::Host(_) => true,
+                    _ => false,
+                };
                 (!written && !read)
-                    || args
-                        .iter()
-                        .any(|value| matches!(value, Value::Ref(Some(text)) if text.contains('\u{FFFD}')))
+                    || args.iter().any(incomparable)
                     || (name == "put" && matches!(args.get(1), Some(Value::Ref(None))))
             }
             Some(_) => false,
