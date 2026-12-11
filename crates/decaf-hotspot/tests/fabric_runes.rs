@@ -177,7 +177,7 @@ fn runes_launches_with_fabric_api_and_stops_only_on_counted_calls() {
     for (entrypoint, counted) in [
         (
             "com.github.theredbrain.fabric.FabricMod",
-            "net/minecraft/network/codec/StreamCodec#apply(Lnet/minecraft/network/codec/StreamCodec$CodecOperation;)Lnet/minecraft/network/codec/StreamCodec;",
+            "net/minecraft/advancements/predicates/CollectionPredicate#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
         ),
         (
             "net.runes.fabric.FabricMod",

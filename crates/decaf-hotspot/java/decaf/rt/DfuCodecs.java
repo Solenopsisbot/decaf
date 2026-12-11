@@ -13,6 +13,8 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Optional;
 import java.util.WeakHashMap;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -58,13 +60,39 @@ public final class DfuCodecs {
     private static final String CONSTANT_INT = "net/minecraft/util/valueproviders/ConstantInt";
     private static final String VEC3I = "net/minecraft/core/Vec3i";
     private static final String RESOURCE_KEY = "net/minecraft/resources/ResourceKey";
+    private static final String BLOCK_PREDICATE =
+            "net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate";
+    private static final String SINGLE_POOL_ELEMENT =
+            "net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement";
+    private static final String STRUCTURE_POOL_ELEMENT =
+            "net/minecraft/world/level/levelgen/structure/pools/StructurePoolElement";
+    private static final String PROJECTION =
+            "net/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool$Projection";
+    private static final String LIQUID_SETTINGS =
+            "net/minecraft/world/level/levelgen/structure/templatesystem/LiquidSettings";
+    private static final String STRING_REPRESENTABLE_CODEC =
+            "net/minecraft/util/StringRepresentable$StringRepresentableCodec";
+    private static final String STREAM_CODEC = "net/minecraft/network/codec/StreamCodec";
+    private static final String CODEC_OPERATION =
+            "net/minecraft/network/codec/StreamCodec$CodecOperation";
+    private static final String BYTE_BUF_CODECS = "net/minecraft/network/codec/ByteBufCodecs";
 
     private static final class SessionState {
         Object identifierCodec;
         Object vec3iCodec;
         Object nonNegativeIntCodec;
         Object intProvidersCodec;
+        Object blockPredicateCodec;
+        Object singlePoolElementTemplateCodec;
+        Object projectionCodec;
+        Object liquidSettingsCodec;
         BiFunction<Object, Object, Object> weightedMaker;
+        Object byteBufListOp;
+        MethodHandle byteBufListBoundedCtor;
+        MethodHandle byteBufCollectionOpCtor;
+        MethodHandle byteBufCollectionBoundedOpCtor;
+        MethodHandle byteBufFixedSizeListCtor;
+        MethodHandle byteBufFixedSizeCollectionOpCtor;
     }
 
     private static final WeakHashMap<ClassLoader, SessionState> SESSIONS = new WeakHashMap<>();
@@ -190,6 +218,18 @@ public final class DfuCodecs {
             if (VEC3I.equals(owner) && "CODEC".equals(name)) {
                 return isVec3iCodecAvailable(codecCls, dataResultCls);
             }
+            if (BLOCK_PREDICATE.equals(owner) && "CODEC".equals(name)) {
+                return isBlockPredicateCodecAvailable(codecCls, parent);
+            }
+            if (SINGLE_POOL_ELEMENT.equals(owner) && "TEMPLATE_CODEC".equals(name)) {
+                return isSinglePoolElementTemplateCodecAvailable(codecCls, parent);
+            }
+            if (PROJECTION.equals(owner) && "CODEC".equals(name)) {
+                return isShimCodecAvailable(ENUM_CODEC, codecCls, parent);
+            }
+            if (LIQUID_SETTINGS.equals(owner) && "CODEC".equals(name)) {
+                return isShimCodecAvailable(STRING_REPRESENTABLE_CODEC, codecCls, parent);
+            }
             return false;
         } catch (Throwable unavailable) {
             return false;
@@ -203,6 +243,23 @@ public final class DfuCodecs {
     public static boolean isFactoryAvailable(String kind) {
         if (kind == null) return false;
         try {
+            if ("streamCodecApply".equals(kind)) {
+                if (Driver.loader == null) return false;
+                Class<?> scCls = Driver.classFor(STREAM_CODEC);
+                Class<?> opCls = Driver.classFor(CODEC_OPERATION);
+                if (scCls == null || opCls == null) return false;
+                opCls.getMethod("apply", scCls);
+                return true;
+            }
+            if ("byteBufList".equals(kind)
+                    || "byteBufListBounded".equals(kind)
+                    || "byteBufCollectionOp".equals(kind)
+                    || "byteBufCollectionBoundedOp".equals(kind)) {
+                return isByteBufCollectionOpAvailable(false);
+            }
+            if ("byteBufFixedSizeList".equals(kind) || "byteBufFixedSizeCollectionOp".equals(kind)) {
+                return isByteBufCollectionOpAvailable(true);
+            }
             ClassLoader parent = DfuCodecs.class.getClassLoader();
             Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
             if ("holderSetCodec".equals(kind)) {
@@ -274,6 +331,38 @@ public final class DfuCodecs {
                     codecCls.getMethod("comapFlatMap", Function.class, Function.class);
                     codecCls.getMethod("stable");
                     codecCls.getMethod("xmap", Function.class, Function.class);
+                    yield true;
+                }
+                case "singlePoolElementTemplateCodec" -> {
+                    if (!isSinglePoolElementTemplateCodecAvailable(codecCls, parent)) yield false;
+                    codecCls.getMethod("fieldOf", String.class);
+                    Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+                    mapCodecCls.getMethod("forGetter", Function.class);
+                    yield true;
+                }
+                case "singlePoolElementProcessorsCodec" -> {
+                    if (Driver.loader == null) yield false;
+                    if (Driver.classFor(SINGLE_POOL_ELEMENT) == null) yield false;
+                    codecCls.getMethod("fieldOf", String.class);
+                    Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+                    mapCodecCls.getMethod("forGetter", Function.class);
+                    yield true;
+                }
+                case "singlePoolElementOverrideLiquidSettingsCodec" -> {
+                    if (!isShimCodecAvailable(STRING_REPRESENTABLE_CODEC, codecCls, parent)) yield false;
+                    codecCls.getMethod("optionalFieldOf", String.class);
+                    Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+                    mapCodecCls.getMethod("forGetter", Function.class);
+                    yield true;
+                }
+                case "structurePoolElementProjectionCodec" -> {
+                    if (!isShimCodecAvailable(ENUM_CODEC, codecCls, parent)) yield false;
+                    Class<?> speCls = Driver.classFor(STRUCTURE_POOL_ELEMENT);
+                    if (speCls == null) yield false;
+                    speCls.getMethod("getProjection");
+                    codecCls.getMethod("fieldOf", String.class);
+                    Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+                    mapCodecCls.getMethod("forGetter", Function.class);
                     yield true;
                 }
                 default -> false;
@@ -352,6 +441,18 @@ public final class DfuCodecs {
             }
             if (VEC3I.equals(owner) && "CODEC".equals(name)) {
                 return getOrBuildVec3iCodec(codecCls, dataResultCls);
+            }
+            if (BLOCK_PREDICATE.equals(owner) && "CODEC".equals(name)) {
+                return getOrBuildBlockPredicateCodec(codecCls, dataResultCls, parent);
+            }
+            if (SINGLE_POOL_ELEMENT.equals(owner) && "TEMPLATE_CODEC".equals(name)) {
+                return getOrBuildSinglePoolElementTemplateCodec(codecCls, dataResultCls, parent);
+            }
+            if (PROJECTION.equals(owner) && "CODEC".equals(name)) {
+                return getOrBuildProjectionCodec(codecCls, parent);
+            }
+            if (LIQUID_SETTINGS.equals(owner) && "CODEC".equals(name)) {
+                return getOrBuildLiquidSettingsCodec(codecCls, parent);
             }
             return null;
         } catch (Throwable unavailable) {
@@ -944,6 +1045,355 @@ public final class DfuCodecs {
         return invokeUnwrapped(xmap, idCodec, toKey, fromKey);
     }
 
+    // ---- StreamCodec#apply & ByteBufCodecs CodecOperation factories -----------------------
+
+    private static boolean isByteBufCollectionOpAvailable(boolean fixedSize) throws Exception {
+        if (Driver.loader == null) return false;
+        Class<?> bbCls = Driver.classFor(BYTE_BUF_CODECS);
+        Class<?> scCls = Driver.classFor(STREAM_CODEC);
+        Class<?> opCls = Driver.classFor(CODEC_OPERATION);
+        if (bbCls == null || scCls == null || opCls == null) return false;
+        opCls.getMethod("apply", scCls);
+        if (fixedSize) {
+            bbCls.getMethod("fixedSizeCollection", IntFunction.class, scCls, int.class);
+        } else {
+            bbCls.getMethod("collection", IntFunction.class, scCls);
+            bbCls.getMethod("collection", IntFunction.class, scCls, int.class);
+        }
+        return true;
+    }
+
+    /**
+     * Exact MC 26.3 {@code StreamCodec.apply(CodecOperation)}: {@code return operation.apply(this);}.
+     */
+    public static Object streamCodecApply(Object receiver, Object operation) throws Throwable {
+        if (operation == null) {
+            throw new NullPointerException(
+                    "Cannot invoke \"net.minecraft.network.codec.StreamCodec$CodecOperation.apply(net.minecraft.network.codec.StreamCodec)\" because \"operation\" is null");
+        }
+        Class<?> scCls = Driver.classFor(STREAM_CODEC);
+        Class<?> opCls = Driver.classFor(CODEC_OPERATION);
+        if (scCls == null || opCls == null) {
+            throw new IllegalStateException("StreamCodec or CodecOperation shim unavailable");
+        }
+        Method apply = opCls.getMethod("apply", scCls);
+        return invokeUnwrapped(apply, opCls.cast(operation), scCls.cast(receiver));
+    }
+
+    /**
+     * Exact MC 26.3 {@code ByteBufCodecs.list()}: non-capturing lambda returning a single
+     * session-scoped {@code ByteBufCodecs$$Lambda} implementing {@code StreamCodec$CodecOperation}.
+     */
+    public static Object byteBufList() throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.byteBufListOp == null) {
+                Class<?> bbCls = Driver.classFor(BYTE_BUF_CODECS);
+                Class<?> scCls = Driver.classFor(STREAM_CODEC);
+                if (bbCls == null || scCls == null) return null;
+                Method collection = bbCls.getMethod("collection", IntFunction.class, scCls);
+                IntFunction<Object> arrayListCtor = ArrayList::new;
+                MethodHandle ctor = ownerCodecOperationCtor(BYTE_BUF_CODECS);
+                Function<Object, Object> fn = codec -> invokeUnwrapped(collection, null, arrayListCtor, codec);
+                st.byteBufListOp = ctor.invoke(fn);
+            }
+            return st.byteBufListOp;
+        }
+    }
+
+    /**
+     * Exact MC 26.3 {@code ByteBufCodecs.list(int maxSize)}: capturing lambda creating a fresh
+     * instance per call from a single session-scoped hidden {@code ByteBufCodecs$$Lambda} class.
+     */
+    public static Object byteBufListBounded(int maxSize) throws Throwable {
+        Class<?> bbCls = Driver.classFor(BYTE_BUF_CODECS);
+        Class<?> scCls = Driver.classFor(STREAM_CODEC);
+        if (bbCls == null || scCls == null) return null;
+        Method collection = bbCls.getMethod("collection", IntFunction.class, scCls, int.class);
+        IntFunction<Object> arrayListCtor = ArrayList::new;
+        MethodHandle ctor;
+        SessionState st = session();
+        synchronized (st) {
+            if (st.byteBufListBoundedCtor == null) {
+                st.byteBufListBoundedCtor = ownerCodecOperationCtor(BYTE_BUF_CODECS);
+            }
+            ctor = st.byteBufListBoundedCtor;
+        }
+        Function<Object, Object> fn =
+                codec -> invokeUnwrapped(collection, null, arrayListCtor, codec, Integer.valueOf(maxSize));
+        return ctor.invoke(fn);
+    }
+
+    /**
+     * Exact MC 26.3 {@code ByteBufCodecs.collection(IntFunction)}: capturing lambda creating a
+     * fresh instance per call from a single session-scoped hidden {@code ByteBufCodecs$$Lambda} class.
+     */
+    public static Object byteBufCollectionOp(Object factory) throws Throwable {
+        Class<?> bbCls = Driver.classFor(BYTE_BUF_CODECS);
+        Class<?> scCls = Driver.classFor(STREAM_CODEC);
+        if (bbCls == null || scCls == null) return null;
+        Method collection = bbCls.getMethod("collection", IntFunction.class, scCls);
+        MethodHandle ctor;
+        SessionState st = session();
+        synchronized (st) {
+            if (st.byteBufCollectionOpCtor == null) {
+                st.byteBufCollectionOpCtor = ownerCodecOperationCtor(BYTE_BUF_CODECS);
+            }
+            ctor = st.byteBufCollectionOpCtor;
+        }
+        Function<Object, Object> fn = codec -> invokeUnwrapped(collection, null, factory, codec);
+        return ctor.invoke(fn);
+    }
+
+    /**
+     * Exact MC 26.3 {@code ByteBufCodecs.collection(IntFunction, int)}: capturing lambda creating
+     * a fresh instance per call from a single session-scoped hidden {@code ByteBufCodecs$$Lambda} class.
+     */
+    public static Object byteBufCollectionBoundedOp(Object factory, int maxSize) throws Throwable {
+        Class<?> bbCls = Driver.classFor(BYTE_BUF_CODECS);
+        Class<?> scCls = Driver.classFor(STREAM_CODEC);
+        if (bbCls == null || scCls == null) return null;
+        Method collection = bbCls.getMethod("collection", IntFunction.class, scCls, int.class);
+        MethodHandle ctor;
+        SessionState st = session();
+        synchronized (st) {
+            if (st.byteBufCollectionBoundedOpCtor == null) {
+                st.byteBufCollectionBoundedOpCtor = ownerCodecOperationCtor(BYTE_BUF_CODECS);
+            }
+            ctor = st.byteBufCollectionBoundedOpCtor;
+        }
+        Function<Object, Object> fn =
+                codec -> invokeUnwrapped(collection, null, factory, codec, Integer.valueOf(maxSize));
+        return ctor.invoke(fn);
+    }
+
+    /**
+     * Exact MC 26.3 {@code ByteBufCodecs.fixedSizeList(int size)}: capturing lambda creating a
+     * fresh instance per call from a single session-scoped hidden {@code ByteBufCodecs$$Lambda} class.
+     */
+    public static Object byteBufFixedSizeList(int size) throws Throwable {
+        Class<?> bbCls = Driver.classFor(BYTE_BUF_CODECS);
+        Class<?> scCls = Driver.classFor(STREAM_CODEC);
+        if (bbCls == null || scCls == null) return null;
+        Method fixedSize = bbCls.getMethod("fixedSizeCollection", IntFunction.class, scCls, int.class);
+        IntFunction<Object> arrayListCtor = ArrayList::new;
+        MethodHandle ctor;
+        SessionState st = session();
+        synchronized (st) {
+            if (st.byteBufFixedSizeListCtor == null) {
+                st.byteBufFixedSizeListCtor = ownerCodecOperationCtor(BYTE_BUF_CODECS);
+            }
+            ctor = st.byteBufFixedSizeListCtor;
+        }
+        Function<Object, Object> fn =
+                codec -> invokeUnwrapped(fixedSize, null, arrayListCtor, codec, Integer.valueOf(size));
+        return ctor.invoke(fn);
+    }
+
+    /**
+     * Exact MC 26.3 {@code ByteBufCodecs.fixedSizeCollection(IntFunction, int)}: capturing lambda
+     * creating a fresh instance per call from a single session-scoped hidden
+     * {@code ByteBufCodecs$$Lambda} class.
+     */
+    public static Object byteBufFixedSizeCollectionOp(Object factory, int size) throws Throwable {
+        Class<?> bbCls = Driver.classFor(BYTE_BUF_CODECS);
+        Class<?> scCls = Driver.classFor(STREAM_CODEC);
+        if (bbCls == null || scCls == null) return null;
+        Method fixedSize = bbCls.getMethod("fixedSizeCollection", IntFunction.class, scCls, int.class);
+        MethodHandle ctor;
+        SessionState st = session();
+        synchronized (st) {
+            if (st.byteBufFixedSizeCollectionOpCtor == null) {
+                st.byteBufFixedSizeCollectionOpCtor = ownerCodecOperationCtor(BYTE_BUF_CODECS);
+            }
+            ctor = st.byteBufFixedSizeCollectionOpCtor;
+        }
+        Function<Object, Object> fn =
+                codec -> invokeUnwrapped(fixedSize, null, factory, codec, Integer.valueOf(size));
+        return ctor.invoke(fn);
+    }
+
+    // ---- BlockPredicate.CODEC & SinglePoolElement / StructurePoolElement codecs -----------
+
+    private static boolean isBlockPredicateCodecAvailable(Class<?> codecCls, ClassLoader parent) throws Exception {
+        if (!isRegistryByNameLazyAvailable(codecCls, parent)) return false;
+        if (Driver.classFor(BLOCK_PREDICATE) == null) return false;
+        codecCls.getMethod("dispatch", Function.class, Function.class);
+        return true;
+    }
+
+    /**
+     * Exact MC 26.3 {@code BlockPredicate.CODEC}:
+     * {@code BuiltInRegistries.BLOCK_PREDICATE_TYPE.byNameCodec().dispatch(BlockPredicate::type, BlockPredicateType::codec)}.
+     */
+    private static Object buildBlockPredicateCodec(
+            Class<?> codecCls, Class<?> dataResultCls, ClassLoader parent) throws Throwable {
+        Object byName = buildRegistryByNameLazyCodec(
+                codecCls, dataResultCls, parent, BLOCK_PREDICATE, "CODEC", "Lcom/mojang/serialization/Codec;");
+        if (byName == null) return null;
+        Method dispatch = codecCls.getMethod("dispatch", Function.class, Function.class);
+        Function<Object, Object> refuseDispatch = raw -> {
+            throw Bridge.countAndRefuse(
+                    BLOCK_PREDICATE, "CODEC", "Lcom/mojang/serialization/Codec;", "com/mojang/serialization/Codec#dispatch");
+        };
+        return invokeUnwrapped(dispatch, byName, refuseDispatch, refuseDispatch);
+    }
+
+    private static boolean isSinglePoolElementTemplateCodecAvailable(
+            Class<?> codecCls, ClassLoader parent) throws Exception {
+        if (Driver.loader == null) return false;
+        if (Driver.classFor(SINGLE_POOL_ELEMENT) == null) return false;
+        Class<?> idCls = Driver.classFor("net/minecraft/resources/Identifier");
+        if (idCls == null) return false;
+        idCls.getMethod("parse", String.class);
+        codecCls.getField("STRING");
+        codecCls.getMethod("comapFlatMap", Function.class, Function.class);
+        codecCls.getMethod("stable");
+        codecCls.getMethod("map", Function.class);
+        Class<?> encCls = Class.forName("com.mojang.serialization.Encoder", true, parent);
+        Class<?> decCls = Class.forName("com.mojang.serialization.Decoder", true, parent);
+        codecCls.getMethod("of", encCls, decCls);
+        Class<?> eitherCls = Class.forName("com.mojang.datafixers.util.Either", true, parent);
+        eitherCls.getMethod("left", Object.class);
+        eitherCls.getMethod("left");
+        Class<?> dynamicOpsCls = Class.forName("com.mojang.serialization.DynamicOps", true, parent);
+        encCls.getMethod("encode", Object.class, dynamicOpsCls, Object.class);
+        return true;
+    }
+
+    /**
+     * Exact MC 26.3 {@code SinglePoolElement.TEMPLATE_CODEC}:
+     * {@code Codec.of(SinglePoolElement::encodeTemplate, Identifier.CODEC.map(Either::left))}.
+     */
+    private static Object buildSinglePoolElementTemplateCodec(
+            Class<?> codecCls, Class<?> dataResultCls, ClassLoader parent) throws Throwable {
+        Object idCodec = getOrBuildIdentifierCodec(codecCls, dataResultCls);
+        if (idCodec == null) return null;
+        Class<?> encCls = Class.forName("com.mojang.serialization.Encoder", true, parent);
+        Class<?> decCls = Class.forName("com.mojang.serialization.Decoder", true, parent);
+        Class<?> eitherCls = Class.forName("com.mojang.datafixers.util.Either", true, parent);
+        Class<?> dynamicOpsCls = Class.forName("com.mojang.serialization.DynamicOps", true, parent);
+        Method codecOf = codecCls.getMethod("of", encCls, decCls);
+        Method codecMap = codecCls.getMethod("map", Function.class);
+        Method eitherLeftStatic = eitherCls.getMethod("left", Object.class);
+        Method eitherLeftInst = eitherCls.getMethod("left");
+        Method encEncode = encCls.getMethod("encode", Object.class, dynamicOpsCls, Object.class);
+        Method drError = dataResultCls.getMethod("error", Supplier.class);
+
+        Object decoder = invokeUnwrapped(
+                codecMap, idCodec, (Function<Object, Object>) id -> invokeUnwrapped(eitherLeftStatic, null, id));
+        Object encoder = ownerEncoder(SINGLE_POOL_ELEMENT, args -> {
+            Optional<?> location = (Optional<?>) invokeUnwrapped(eitherLeftInst, eitherCls.cast(args[0]));
+            if (location.isEmpty()) {
+                Supplier<String> msg = () -> "Can not serialize a runtime pool element";
+                return invokeUnwrapped(drError, null, msg);
+            }
+            return invokeUnwrapped(encEncode, idCodec, location.get(), args[1], args[2]);
+        });
+        return invokeUnwrapped(codecOf, null, encoder, decoder);
+    }
+
+    /**
+     * Exact MC 26.3 {@code SinglePoolElement.templateCodec()}:
+     * {@code TEMPLATE_CODEC.fieldOf("location").forGetter(e -> e.template)}.
+     */
+    public static Object singlePoolElementTemplateCodec() throws Throwable {
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
+        Class<?> dataResultCls = Class.forName("com.mojang.serialization.DataResult", true, parent);
+        Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+        Object templateCodec = getOrBuildSinglePoolElementTemplateCodec(codecCls, dataResultCls, parent);
+        if (templateCodec == null) return null;
+        Method fieldOf = codecCls.getMethod("fieldOf", String.class);
+        Method forGetter = mapCodecCls.getMethod("forGetter", Function.class);
+        Object field = invokeUnwrapped(fieldOf, templateCodec, "location");
+        Function<Object, Object> refuseGet = raw -> {
+            throw Bridge.countAndRefuse(
+                    SINGLE_POOL_ELEMENT,
+                    "templateCodec",
+                    "()Lcom/mojang/serialization/codecs/RecordCodecBuilder;",
+                    "com/mojang/serialization/MapEncoder#encode");
+        };
+        return invokeUnwrapped(forGetter, field, refuseGet);
+    }
+
+    /**
+     * Exact MC 26.3 {@code SinglePoolElement.processorsCodec()} field-key wrapper:
+     * fresh {@code RecordCodecBuilder} over field {@code "processors"} with a lazy-refusing leaf
+     * that never invents {@code toString()} text and counts+refuses
+     * {@code SinglePoolElement#processorsCodec()} on {@code toString}, {@code decode}, or {@code encode}.
+     */
+    public static Object singlePoolElementProcessorsCodec() throws Exception {
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
+        Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+        Method fieldOf = codecCls.getMethod("fieldOf", String.class);
+        Method forGetter = mapCodecCls.getMethod("forGetter", Function.class);
+        boolean[] building = {true};
+        try {
+            Object leaf = lazyRefusingCodec(
+                    codecCls,
+                    SINGLE_POOL_ELEMENT,
+                    "processorsCodec",
+                    "()Lcom/mojang/serialization/codecs/RecordCodecBuilder;",
+                    building);
+            Object field = invokeUnwrapped(fieldOf, leaf, "processors");
+            Function<Object, Object> refuseGet = raw -> {
+                throw Bridge.countAndRefuse(
+                        SINGLE_POOL_ELEMENT,
+                        "processorsCodec",
+                        "()Lcom/mojang/serialization/codecs/RecordCodecBuilder;",
+                        "com/mojang/serialization/MapEncoder#encode");
+            };
+            return invokeUnwrapped(forGetter, field, refuseGet);
+        } finally {
+            building[0] = false;
+        }
+    }
+
+    /**
+     * Exact MC 26.3 {@code SinglePoolElement.overrideLiquidSettingsCodec()}:
+     * {@code LiquidSettings.CODEC.optionalFieldOf("override_liquid_settings").forGetter(e -> e.overrideLiquidSettings)}.
+     */
+    public static Object singlePoolElementOverrideLiquidSettingsCodec() throws Throwable {
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
+        Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+        Object lsCodec = getOrBuildLiquidSettingsCodec(codecCls, parent);
+        if (lsCodec == null) return null;
+        Method optFieldOf = codecCls.getMethod("optionalFieldOf", String.class);
+        Method forGetter = mapCodecCls.getMethod("forGetter", Function.class);
+        Object field = invokeUnwrapped(optFieldOf, lsCodec, "override_liquid_settings");
+        Function<Object, Object> refuseGet = raw -> {
+            throw Bridge.countAndRefuse(
+                    SINGLE_POOL_ELEMENT,
+                    "overrideLiquidSettingsCodec",
+                    "()Lcom/mojang/serialization/codecs/RecordCodecBuilder;",
+                    "com/mojang/serialization/MapEncoder#encode");
+        };
+        return invokeUnwrapped(forGetter, field, refuseGet);
+    }
+
+    /**
+     * Exact MC 26.3 {@code StructurePoolElement.projectionCodec()}:
+     * {@code StructureTemplatePool.Projection.CODEC.fieldOf("projection").forGetter(StructurePoolElement::getProjection)}.
+     */
+    public static Object structurePoolElementProjectionCodec() throws Throwable {
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
+        Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+        Class<?> speCls = Driver.classFor(STRUCTURE_POOL_ELEMENT);
+        if (speCls == null) return null;
+        Method getProjection = speCls.getMethod("getProjection");
+        Object projCodec = getOrBuildProjectionCodec(codecCls, parent);
+        if (projCodec == null) return null;
+        Method fieldOf = codecCls.getMethod("fieldOf", String.class);
+        Method forGetter = mapCodecCls.getMethod("forGetter", Function.class);
+        Object field = invokeUnwrapped(fieldOf, projCodec, "projection");
+        Function<Object, Object> getter = raw -> invokeUnwrapped(getProjection, speCls.cast(raw));
+        return invokeUnwrapped(forGetter, field, getter);
+    }
+
     private static boolean isVec3iCodecAvailable(Class<?> codecCls, Class<?> dataResultCls) throws Exception {
         if (Driver.loader == null) return false;
         Class<?> vecCls = Driver.classFor(VEC3I);
@@ -1233,6 +1683,51 @@ public final class DfuCodecs {
         }
     }
 
+    private static Object getOrBuildBlockPredicateCodec(
+            Class<?> codecCls, Class<?> dataResultCls, ClassLoader parent) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.blockPredicateCodec == null) {
+                st.blockPredicateCodec = buildBlockPredicateCodec(codecCls, dataResultCls, parent);
+            }
+            return st.blockPredicateCodec;
+        }
+    }
+
+    private static Object getOrBuildSinglePoolElementTemplateCodec(
+            Class<?> codecCls, Class<?> dataResultCls, ClassLoader parent) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.singlePoolElementTemplateCodec == null) {
+                st.singlePoolElementTemplateCodec =
+                        buildSinglePoolElementTemplateCodec(codecCls, dataResultCls, parent);
+            }
+            return st.singlePoolElementTemplateCodec;
+        }
+    }
+
+    private static Object getOrBuildProjectionCodec(
+            Class<?> codecCls, ClassLoader parent) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.projectionCodec == null) {
+                st.projectionCodec = allocateShimCodec(ENUM_CODEC, codecCls, parent);
+            }
+            return st.projectionCodec;
+        }
+    }
+
+    private static Object getOrBuildLiquidSettingsCodec(
+            Class<?> codecCls, ClassLoader parent) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.liquidSettingsCodec == null) {
+                st.liquidSettingsCodec = allocateShimCodec(STRING_REPRESENTABLE_CODEC, codecCls, parent);
+            }
+            return st.liquidSettingsCodec;
+        }
+    }
+
     private static BiFunction<Object, Object, Object> getOrBuildWeightedMaker(Constructor<?> ctor) throws Throwable {
         SessionState st = session();
         synchronized (st) {
@@ -1385,6 +1880,90 @@ public final class DfuCodecs {
         MethodHandles.Lookup hidden = lookup.defineHiddenClass(bytes, false, MethodHandles.Lookup.ClassOption.NESTMATE);
         MethodHandle ctor = hidden.findConstructor(hidden.lookupClass(), MethodType.methodType(void.class, Supplier.class));
         return ctor.invoke(body);
+    }
+
+    private static MethodHandle ownerCodecOperationCtor(String ownerInternal) throws Throwable {
+        MethodHandles.Lookup lookup = ownerLookup(ownerInternal);
+        ClassDesc selfDesc = ClassDesc.ofInternalName(ownerInternal + "$$Lambda");
+        ClassDesc opDesc = ClassDesc.ofInternalName(CODEC_OPERATION);
+        ClassDesc scDesc = ClassDesc.ofInternalName(STREAM_CODEC);
+        ClassDesc fnDesc = ClassDesc.of("java.util.function.Function");
+        ClassDesc objDesc = ConstantDescs.CD_Object;
+        byte[] bytes = ClassFile.of().build(selfDesc, cb -> {
+            cb.withFlags(ClassFile.ACC_FINAL | ClassFile.ACC_SUPER | ClassFile.ACC_SYNTHETIC);
+            cb.withInterfaceSymbols(opDesc);
+            cb.withField("delegate", fnDesc, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, fnDesc), ClassFile.ACC_PRIVATE, mb -> {
+                mb.aload(0);
+                mb.invokespecial(objDesc, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void));
+                mb.aload(0);
+                mb.aload(1);
+                mb.putfield(selfDesc, "delegate", fnDesc);
+                mb.return_();
+            });
+            cb.withMethodBody("apply", MethodTypeDesc.of(scDesc, scDesc), ClassFile.ACC_PUBLIC, mb -> {
+                mb.aload(0);
+                mb.getfield(selfDesc, "delegate", fnDesc);
+                mb.aload(1);
+                mb.invokeinterface(fnDesc, "apply", MethodTypeDesc.of(objDesc, objDesc));
+                mb.checkcast(scDesc);
+                mb.areturn();
+            });
+        });
+        MethodHandles.Lookup hidden = lookup.defineHiddenClass(bytes, false, MethodHandles.Lookup.ClassOption.NESTMATE);
+        return hidden.findConstructor(hidden.lookupClass(), MethodType.methodType(void.class, Function.class));
+    }
+
+    private static Object ownerEncoder(
+            String ownerInternal, Function<Object[], Object> delegate) throws Throwable {
+        MethodHandles.Lookup lookup = ownerLookup(ownerInternal);
+        ClassDesc selfDesc = ClassDesc.ofInternalName(ownerInternal + "$$Lambda");
+        ClassDesc encDesc = ClassDesc.ofInternalName("com/mojang/serialization/Encoder");
+        ClassDesc opsDesc = ClassDesc.ofInternalName("com/mojang/serialization/DynamicOps");
+        ClassDesc drDesc = ClassDesc.ofInternalName("com/mojang/serialization/DataResult");
+        ClassDesc fnDesc = ClassDesc.of("java.util.function.Function");
+        ClassDesc objDesc = ConstantDescs.CD_Object;
+        byte[] bytes = ClassFile.of().build(selfDesc, cb -> {
+            cb.withFlags(ClassFile.ACC_FINAL | ClassFile.ACC_SUPER | ClassFile.ACC_SYNTHETIC);
+            cb.withInterfaceSymbols(encDesc);
+            cb.withField("delegate", fnDesc, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, fnDesc), ClassFile.ACC_PRIVATE, mb -> {
+                mb.aload(0);
+                mb.invokespecial(objDesc, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void));
+                mb.aload(0);
+                mb.aload(1);
+                mb.putfield(selfDesc, "delegate", fnDesc);
+                mb.return_();
+            });
+            cb.withMethodBody(
+                    "encode",
+                    MethodTypeDesc.of(drDesc, objDesc, opsDesc, objDesc),
+                    ClassFile.ACC_PUBLIC,
+                    mb -> {
+                        mb.aload(0);
+                        mb.getfield(selfDesc, "delegate", fnDesc);
+                        mb.iconst_3();
+                        mb.anewarray(objDesc);
+                        mb.dup();
+                        mb.iconst_0();
+                        mb.aload(1);
+                        mb.aastore();
+                        mb.dup();
+                        mb.iconst_1();
+                        mb.aload(2);
+                        mb.aastore();
+                        mb.dup();
+                        mb.iconst_2();
+                        mb.aload(3);
+                        mb.aastore();
+                        mb.invokeinterface(fnDesc, "apply", MethodTypeDesc.of(objDesc, objDesc));
+                        mb.checkcast(drDesc);
+                        mb.areturn();
+                    });
+        });
+        MethodHandles.Lookup hidden = lookup.defineHiddenClass(bytes, false, MethodHandles.Lookup.ClassOption.NESTMATE);
+        MethodHandle ctor = hidden.findConstructor(hidden.lookupClass(), MethodType.methodType(void.class, Function.class));
+        return ctor.invoke(delegate);
     }
 
     // ---- Audited codec-shim verification and allocation -----------------------------------

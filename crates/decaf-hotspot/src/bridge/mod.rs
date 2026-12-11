@@ -1923,13 +1923,14 @@ impl State {
         Err(Fail::Placeholder(placeholder_member(&key)))
     }
 
-    /// Validates lane-ABI arguments for a JVM-side DFU factory call and returns the deferred
-    /// operation to execute after releasing `STATE`.
+    /// Validates lane-ABI arguments for a JVM-side DFU/StreamCodec factory call and returns the
+    /// deferred operation to execute after releasing `STATE`.
     fn prepare_dfu_call_lane<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
         call: DfuCodecCall,
         route: &Route,
+        recv: i64,
         args: &[i64],
     ) -> Result<DfuCodecCallOp<'l>, Fail> {
         if args.len() != route.param_codes.len() {
@@ -1938,6 +1939,20 @@ impl State {
         let mut objs = Vec::new();
         let mut ints = Vec::new();
         let mut bools = Vec::new();
+        if route.kind == RouteKind::Virtual {
+            if recv == 0 {
+                return Err(null_receiver());
+            }
+            if let Some(member) = self.handles.get(recv).and_then(placeholder_call) {
+                return Err(Fail::Placeholder(member));
+            }
+            let r = object_for_id(env, recv)?;
+            if r.is_null() {
+                return Err(Fail::Refuse("stale DFU factory receiver handle".into()));
+            }
+            self.refuse_if_placeholder_jobject(env, &r)?;
+            objs.push(r);
+        }
         for (&code, &raw) in route.param_codes.iter().zip(args.iter()) {
             match code {
                 b'L' => {
@@ -1969,26 +1984,40 @@ impl State {
         Ok(DfuCodecCallOp::from_parts(call, objs, ints, bools))
     }
 
-    /// Validates boxed-ABI arguments for a JVM-side DFU factory call and returns the deferred
-    /// operation to execute after releasing `STATE`.
+    /// Validates boxed-ABI arguments for a JVM-side DFU/StreamCodec factory call and returns the
+    /// deferred operation to execute after releasing `STATE`.
     fn prepare_dfu_call_boxed<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
         call: DfuCodecCall,
         route: &Route,
+        receiver: Option<&Value>,
+        recv: &JObject<'_>,
         args: Option<&JObjectArray>,
     ) -> Result<DfuCodecCallOp<'l>, Fail> {
-        let args = args.ok_or_else(|| Fail::Refuse("missing DFU factory arguments".into()))?;
-        let count = usize::try_from(env.get_array_length(args)?)
-            .map_err(|_| Fail::Refuse("negative DFU factory argument array".into()))?;
+        let count = match args {
+            Some(arr) => usize::try_from(env.get_array_length(arr)?)
+                .map_err(|_| Fail::Refuse("negative DFU factory argument array".into()))?,
+            None => 0,
+        };
         if count != route.params.len() {
             return Err(Fail::Refuse("wrong argument count for DFU factory".into()));
         }
         let mut objs = Vec::new();
         let mut ints = Vec::new();
         let mut bools = Vec::new();
+        if route.kind == RouteKind::Virtual {
+            if let Some(member) = receiver.and_then(placeholder_call) {
+                return Err(Fail::Placeholder(member));
+            }
+            self.refuse_if_placeholder_jobject(env, recv)?;
+            objs.push(env.new_local_ref(recv)?);
+        }
         for (index, param) in route.params.iter().enumerate() {
-            let elem = env.get_object_array_element(args, index as i32)?;
+            let elem = env.get_object_array_element(
+                args.ok_or_else(|| Fail::Refuse("missing DFU factory arguments".into()))?,
+                index as i32,
+            )?;
             match param.as_str() {
                 "I" => {
                     if elem.is_null() {
@@ -2037,6 +2066,22 @@ impl State {
                 )
                 | ("net/minecraft/world/item/crafting/Ingredient", "CODEC")
                 | ("net/minecraft/world/item/ItemStackTemplate", "CODEC")
+                | (
+                    "net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate",
+                    "CODEC"
+                )
+                | (
+                    "net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement",
+                    "TEMPLATE_CODEC"
+                )
+                | (
+                    "net/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool$Projection",
+                    "CODEC"
+                )
+                | (
+                    "net/minecraft/world/level/levelgen/structure/templatesystem/LiquidSettings",
+                    "CODEC"
+                )
                 | (
                     "net/minecraft/util/ExtraCodecs",
                     "NON_NEGATIVE_INT" | "POSITIVE_INT"
@@ -2867,7 +2912,8 @@ impl State {
         if let Some(dfu_call) = route.dfu_codec_call
             && self.is_dfu_factory_available(env, dfu_call.factory_name())?
         {
-            let op = self.prepare_dfu_call_boxed(env, dfu_call, &route, args)?;
+            let op =
+                self.prepare_dfu_call_boxed(env, dfu_call, &route, receiver.as_ref(), recv, args)?;
             return Ok(Produced::DfuCodecCall(op));
         }
         if route.configure_spec {
@@ -4047,13 +4093,149 @@ impl<'l> DfuCodecCallOp<'l> {
                 )?
                 .l()?
             }
+            DfuCodecCall::StreamCodecApply => {
+                let [receiver, operation] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "StreamCodec.apply expects receiver and operation".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "streamCodecApply",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(receiver), JValue::Object(operation)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::ByteBufList => env
+                .call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "byteBufList",
+                    "()Ljava/lang/Object;",
+                    &[],
+                )?
+                .l()?,
+            DfuCodecCall::ByteBufListBounded => {
+                let [max_size] = self.ints.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "ByteBufCodecs.list(int) expects 1 int arg".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "byteBufListBounded",
+                    "(I)Ljava/lang/Object;",
+                    &[JValue::Int(*max_size)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::ByteBufCollectionOp => {
+                let [factory] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "ByteBufCodecs.collection(IntFunction) expects 1 object arg".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "byteBufCollectionOp",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(factory)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::ByteBufCollectionBoundedOp => {
+                let [factory] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "ByteBufCodecs.collection(IntFunction, int) expects 1 object arg".into(),
+                    ));
+                };
+                let [max_size] = self.ints.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "ByteBufCodecs.collection(IntFunction, int) expects 1 int arg".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "byteBufCollectionBoundedOp",
+                    "(Ljava/lang/Object;I)Ljava/lang/Object;",
+                    &[JValue::Object(factory), JValue::Int(*max_size)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::ByteBufFixedSizeList => {
+                let [size] = self.ints.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "ByteBufCodecs.fixedSizeList(int) expects 1 int arg".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "byteBufFixedSizeList",
+                    "(I)Ljava/lang/Object;",
+                    &[JValue::Int(*size)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::ByteBufFixedSizeCollectionOp => {
+                let [factory] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "ByteBufCodecs.fixedSizeCollection(IntFunction, int) expects 1 object arg"
+                            .into(),
+                    ));
+                };
+                let [size] = self.ints.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "ByteBufCodecs.fixedSizeCollection(IntFunction, int) expects 1 int arg"
+                            .into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "byteBufFixedSizeCollectionOp",
+                    "(Ljava/lang/Object;I)Ljava/lang/Object;",
+                    &[JValue::Object(factory), JValue::Int(*size)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::SinglePoolElementTemplateCodec => env
+                .call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "singlePoolElementTemplateCodec",
+                    "()Ljava/lang/Object;",
+                    &[],
+                )?
+                .l()?,
+            DfuCodecCall::SinglePoolElementProcessorsCodec => env
+                .call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "singlePoolElementProcessorsCodec",
+                    "()Ljava/lang/Object;",
+                    &[],
+                )?
+                .l()?,
+            DfuCodecCall::SinglePoolElementOverrideLiquidSettingsCodec => env
+                .call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "singlePoolElementOverrideLiquidSettingsCodec",
+                    "()Ljava/lang/Object;",
+                    &[],
+                )?
+                .l()?,
+            DfuCodecCall::StructurePoolElementProjectionCodec => env
+                .call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "structurePoolElementProjectionCodec",
+                    "()Ljava/lang/Object;",
+                    &[],
+                )?
+                .l()?,
         };
         for o in self.objs {
             if !o.is_null() {
                 let _ = env.delete_local_ref(o);
             }
         }
-        if obj.is_null() {
+        if obj.is_null() && !matches!(self.call, DfuCodecCall::StreamCodecApply) {
             return Err(Fail::Refuse("DfuCodecs factory returned null".into()));
         }
         Ok(obj)
@@ -5024,8 +5206,15 @@ pub(crate) const EXACT_SHIM_DFU_CODEC: &[ExactShimEntry] = &[
     },
     ExactShimEntry {
         class: "net/minecraft/util/StringRepresentable$EnumCodec",
-        pin: PinPolicy::Always("pinned for static final GenerationStep$Decoration.CODEC"),
+        pin: PinPolicy::Always(
+            "pinned for static final GenerationStep$Decoration.CODEC and StructureTemplatePool$Projection.CODEC",
+        ),
         why: "implements DFU Codec with audited Codec/Encoder/Decoder defaults only; super chain StringRepresentableCodec -> Object, all shim; Object equals/hashCode/toString, decode/encode/byName are shim bridge stubs",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/util/StringRepresentable$StringRepresentableCodec",
+        pin: PinPolicy::Always("pinned for static final LiquidSettings.CODEC"),
+        why: "implements DFU Codec with audited Codec/Encoder/Decoder defaults only; super=Object, Object equals/hashCode/toString, decode/encode are shim bridge stubs",
     },
 ];
 
@@ -6223,6 +6412,7 @@ mod lock_tests {
         for dfu_shim in [
             "net/minecraft/core/registries/codec/HolderSetCodec",
             "net/minecraft/util/StringRepresentable$EnumCodec",
+            "net/minecraft/util/StringRepresentable$StringRepresentableCodec",
         ] {
             assert!(
                 super::is_verified_dfu_codec_shim(dfu_shim),

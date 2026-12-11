@@ -219,11 +219,11 @@ macro_rules! lane {
                         }
                     }
                     if let Some(dfu_call) = route.dfu_codec_call {
-                        if recv != 0 {
+                        if route.kind == RouteKind::Static && recv != 0 {
                             return Err(Fail::Refuse("static route has a receiver".into()));
                         }
                         if s.is_dfu_factory_available(env, dfu_call.factory_name())? {
-                            let op = s.prepare_dfu_call_lane(env, dfu_call, &route, &args)?;
+                            let op = s.prepare_dfu_call_lane(env, dfu_call, &route, recv, &args)?;
                             return Ok(Produced::DfuCodecCall(op));
                         }
                     }

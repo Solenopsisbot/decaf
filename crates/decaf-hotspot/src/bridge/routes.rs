@@ -115,6 +115,17 @@ pub(super) enum DfuCodecCall {
     WeightedFromMapCodec,
     WeightedFromCodec,
     HolderSet { mode: HolderSetMode },
+    StreamCodecApply,
+    ByteBufList,
+    ByteBufListBounded,
+    ByteBufCollectionOp,
+    ByteBufCollectionBoundedOp,
+    ByteBufFixedSizeList,
+    ByteBufFixedSizeCollectionOp,
+    SinglePoolElementTemplateCodec,
+    SinglePoolElementProcessorsCodec,
+    SinglePoolElementOverrideLiquidSettingsCodec,
+    StructurePoolElementProjectionCodec,
 }
 
 impl DfuCodecCall {
@@ -131,11 +142,34 @@ impl DfuCodecCall {
             Self::WeightedFromMapCodec => "weightedCodecFromMapCodec",
             Self::WeightedFromCodec => "weightedCodecFromCodec",
             Self::HolderSet { .. } => "holderSetCodec",
+            Self::StreamCodecApply => "streamCodecApply",
+            Self::ByteBufList => "byteBufList",
+            Self::ByteBufListBounded => "byteBufListBounded",
+            Self::ByteBufCollectionOp => "byteBufCollectionOp",
+            Self::ByteBufCollectionBoundedOp => "byteBufCollectionBoundedOp",
+            Self::ByteBufFixedSizeList => "byteBufFixedSizeList",
+            Self::ByteBufFixedSizeCollectionOp => "byteBufFixedSizeCollectionOp",
+            Self::SinglePoolElementTemplateCodec => "singlePoolElementTemplateCodec",
+            Self::SinglePoolElementProcessorsCodec => "singlePoolElementProcessorsCodec",
+            Self::SinglePoolElementOverrideLiquidSettingsCodec => {
+                "singlePoolElementOverrideLiquidSettingsCodec"
+            }
+            Self::StructurePoolElementProjectionCodec => "structurePoolElementProjectionCodec",
         }
     }
 }
 
 fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
+    if kind == RouteKind::Virtual {
+        return match (m.owner.as_str(), m.name.as_str(), m.descriptor.as_str()) {
+            (
+                "net/minecraft/network/codec/StreamCodec",
+                "apply",
+                "(Lnet/minecraft/network/codec/StreamCodec$CodecOperation;)Lnet/minecraft/network/codec/StreamCodec;",
+            ) => Some(DfuCodecCall::StreamCodecApply),
+            _ => None,
+        };
+    }
     if kind != RouteKind::Static {
         return None;
     }
@@ -209,6 +243,56 @@ fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
         ) => Some(DfuCodecCall::HolderSet {
             mode: HolderSetMode::Create,
         }),
+        (
+            "net/minecraft/network/codec/ByteBufCodecs",
+            "list",
+            "()Lnet/minecraft/network/codec/StreamCodec$CodecOperation;",
+        ) => Some(DfuCodecCall::ByteBufList),
+        (
+            "net/minecraft/network/codec/ByteBufCodecs",
+            "list",
+            "(I)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;",
+        ) => Some(DfuCodecCall::ByteBufListBounded),
+        (
+            "net/minecraft/network/codec/ByteBufCodecs",
+            "collection",
+            "(Ljava/util/function/IntFunction;)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;",
+        ) => Some(DfuCodecCall::ByteBufCollectionOp),
+        (
+            "net/minecraft/network/codec/ByteBufCodecs",
+            "collection",
+            "(Ljava/util/function/IntFunction;I)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;",
+        ) => Some(DfuCodecCall::ByteBufCollectionBoundedOp),
+        (
+            "net/minecraft/network/codec/ByteBufCodecs",
+            "fixedSizeList",
+            "(I)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;",
+        ) => Some(DfuCodecCall::ByteBufFixedSizeList),
+        (
+            "net/minecraft/network/codec/ByteBufCodecs",
+            "fixedSizeCollection",
+            "(Ljava/util/function/IntFunction;I)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;",
+        ) => Some(DfuCodecCall::ByteBufFixedSizeCollectionOp),
+        (
+            "net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement",
+            "templateCodec",
+            "()Lcom/mojang/serialization/codecs/RecordCodecBuilder;",
+        ) => Some(DfuCodecCall::SinglePoolElementTemplateCodec),
+        (
+            "net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement",
+            "processorsCodec",
+            "()Lcom/mojang/serialization/codecs/RecordCodecBuilder;",
+        ) => Some(DfuCodecCall::SinglePoolElementProcessorsCodec),
+        (
+            "net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement",
+            "overrideLiquidSettingsCodec",
+            "()Lcom/mojang/serialization/codecs/RecordCodecBuilder;",
+        ) => Some(DfuCodecCall::SinglePoolElementOverrideLiquidSettingsCodec),
+        (
+            "net/minecraft/world/level/levelgen/structure/pools/StructurePoolElement",
+            "projectionCodec",
+            "()Lcom/mojang/serialization/codecs/RecordCodecBuilder;",
+        ) => Some(DfuCodecCall::StructurePoolElementProjectionCodec),
         _ => None,
     }
 }
@@ -251,6 +335,22 @@ fn dfu_static_codec(kind: RouteKind, m: &MethodRef) -> bool {
                 "Lcom/mojang/serialization/Codec;",
             ) | (
                 "net/minecraft/core/Vec3i",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
+                "net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
+                "net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement",
+                "TEMPLATE_CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
+                "net/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool$Projection",
+                "CODEC",
+                "Lnet/minecraft/util/StringRepresentable$EnumCodec;",
+            ) | (
+                "net/minecraft/world/level/levelgen/structure/templatesystem/LiquidSettings",
                 "CODEC",
                 "Lcom/mojang/serialization/Codec;",
             )
