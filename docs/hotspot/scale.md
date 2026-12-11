@@ -2009,6 +2009,56 @@ That is one legal schedule of the JDK's. The real JDK runs the handler on its de
 (reentrant) on the same thread; nightconfig reads no thread identity. Whether "the handler runs inline" is acceptable
 is a policy call, the same one any modelled concurrency makes, and it is not taken here.
 
+#### On `213e34230` (realpack-r16)
+
+*Branch `hotspot-realpack-r16`, with `origin/hotspot` `213e34230` merged. Same agentbox host class, pinned jars
+and shims, 2026-12-11. Baselines are from `213e34230` itself, measured in the same run.*
+
+**`AsynchronousFileChannel`, modelled for nightconfig 3.6 only.** sandbox.md, "Asynchronous file writes", has the
+model, the allow-list and the legality argument. In short:
+- `open`, `size`, `write` and `close` are answered over the virtual file system, and only when the handler is
+  nightconfig 3.6.5's or 3.6.7's exact `WriteCompletedHandler` (SHA-256 of the bytes that defined it and its outer
+  class).
+- The bytes reach the model at `write()`. The handler is *deferred*, not run inline. It runs at the first call site
+  that holds no monitor, at a `wait()` on its own `channelGuard`, or at the step's end. The JDK's pool thread can
+  produce each of these schedules; inline execution could not.
+- Every other handler, the `Future` `write`, and every other member stay counted.
+- A config whose write can never complete is wedged: a counted step, a counted save-again, or a handler that
+  leaves it `currentlyWriting`. Its `close()` wait is refused instead of spinning on a counted `wait`.
+
+**Does zfastnoise come back in greedy? No.** The model is not what stops it:
+- **Alone** (Fabric API, Iceberg, zconfig, zfastnoise), the save is answered. The launch counts no
+  `AsynchronousFileChannel` member: its only nightconfig counts are the three `FormatDetector` probes. zfastnoise gets
+  past Mixin selection and stops where r14 said it would, at Fabric API's `BiomeModifiersImpl` (a counted
+  `ExtraCodecs#idResolverCodec`, the codec-carrier cluster).
+- **In greedy** (the 188 kept plus zfastnoise), it never reaches a save. During Mixin config selection, other mods'
+  plugins make 25 counted `MixinService#getService` calls, and the first one sets the file epoch
+  (`DECAF_EPOCH_TRACE`). zconfig's later config read (`Files#newInputStream`) is therefore counted, and the stream's
+  `read` refuses selection. The stop is the same as on the baseline and on r14.
+- So zfastnoise in greedy waits on `MixinService#getService` (or the epoch's treatment of it), not on the file
+  channel.
+
+**Results against `213e34230`.**
+- Verdicts on the real pack: equal, apart from three line numbers that moved in stack traces
+  (`Entrypoints.java`, `ModClassLoader.java`).
+- Greedy: the files are equal (188 kept). The launch of the kept set is 197 / 112 / 1000 / 41 on both, with equal
+  counted keys.
+- Settled 198: the launch is 229 / 2 / 56 / 2 on both, and the greedy files are equal.
+- Parity board (3 runs): equal, `MATCH` 11, `DIVERGENT` 37, `HOTSPOT_WORSE` 5, `NOT_REACHED` 7, `HOTSPOT_UNVERIFIED` 9,
+  `INTERPRETER_CENSUS_BUG` 1.
+- Gates A, B1 (horizon-native-java 2,496 passed) and B2 are green with fmt unchanged.
+- The revert suite (10 reverts, each failing; baseline and restored both passing) covers:
+  - inline handler;
+  - monitors ignored;
+  - digest ignored;
+  - no step-end drain;
+  - `wait` counted;
+  - `notify` counted;
+  - `TRUNCATE_EXISTING` dropped;
+  - save-again uncounted;
+  - wedge unrefused;
+  - counted steps trusted.
+
 ### Reproduce
 
 ```
