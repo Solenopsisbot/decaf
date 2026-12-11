@@ -14,6 +14,11 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 static VFS: OnceLock<NativeJar> = OnceLock::new();
+// Shared empty jar used only as an interpreter receiver for `java/nio/file/Path` / `java/io/File`
+// model calls in `file()`. `NativeJar` has interior `OnceLock` caches (`server_config_plugins`,
+// `client_config_plugins`, failed targets), all of which depend strictly on the jar's own (empty)
+// entries and metadata, never on the caller's `StdHost` session, so sharing one empty jar across
+// sessions in a process cannot leak host state.
 static EMPTY_JAR: OnceLock<NativeJar> = OnceLock::new();
 const VFS_CLASS: &str = "decaf/rt/sandbox/VfsCalls";
 
@@ -1074,6 +1079,7 @@ fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<An
         _ => Value::Ref(None),
     };
     let runtime = EMPTY_JAR.get_or_init(NativeJar::default);
+    debug_assert!(runtime.resource_names().next().is_none() && runtime.mixin_configs().is_empty());
     let invoke_path = |name, desc, host: &mut StdHost| {
         let options = Value::Host(HostRef::new(
             HostKind::UnknownArray,

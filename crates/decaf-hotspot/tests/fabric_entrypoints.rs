@@ -1423,3 +1423,211 @@ public class Main {{
         "{census}"
     );
 }
+
+/// B1 regression: `LinkedClassTable` intentionally skips `PLATFORM_CLASS_ROOTS` (`kotlin/`,
+/// `net/fabricmc/`, `org/slf4j/`, `org/apache/logging/log4j/`). When a non-primary jar's Mixin
+/// config plugin initializes a shaded unrelocated `kotlin/...` class on the interpreter host,
+/// the JVM still loads that class child-first and runs its `<clinit>` a second time, so the load
+/// must stay counted (never silently `ran-clean`).
+#[test]
+fn non_primary_jar_plugin_initializing_kotlin_class_is_counted() {
+    let work = work("b1-kotlin-plugin");
+    let rt = runtime(&work);
+    let stubs = work.0.join("stubs");
+    fs::create_dir(&stubs).unwrap();
+    let api = [
+        write(
+            &work.0.join("org/objectweb/asm/tree/ClassNode.java"),
+            "package org.objectweb.asm.tree; public class ClassNode {}",
+        ),
+        write(
+            &work
+                .0
+                .join("org/spongepowered/asm/mixin/extensibility/IMixinInfo.java"),
+            "package org.spongepowered.asm.mixin.extensibility; public interface IMixinInfo {}",
+        ),
+        write(
+            &work
+                .0
+                .join("org/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin.java"),
+            r#"package org.spongepowered.asm.mixin.extensibility;
+import java.util.List;
+import java.util.Set;
+import org.objectweb.asm.tree.ClassNode;
+public interface IMixinConfigPlugin {
+    void onLoad(String mixinPackage);
+    String getRefMapperConfig();
+    boolean shouldApplyMixin(String targetClassName, String mixinClassName);
+    void acceptTargets(Set<String> myTargets, Set<String> otherTargets);
+    List<String> getMixins();
+    void preApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo);
+    void postApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo);
+}"#,
+        ),
+    ];
+    javac(&[], &api, &stubs);
+    let sources = [
+        write(
+            &work.0.join("alpha/Noop.java"),
+            "package alpha; public final class Noop { public static void run() {} }",
+        ),
+        write(
+            &work.0.join("kotlin/decafb1/Holder.java"),
+            "package kotlin.decafb1; public final class Holder { public static String TAG = \"init\"; }",
+        ),
+        write(
+            &work.0.join("beta/Main.java"),
+            "package beta; public final class Main { public static String seen; public static void run() { seen = kotlin.decafb1.Holder.TAG; } }",
+        ),
+        write(
+            &work.0.join("beta/KotlinInitPlugin.java"),
+            r#"package beta;
+import java.util.List;
+import java.util.Set;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.*;
+public class KotlinInitPlugin implements IMixinConfigPlugin {
+    public void onLoad(String mixinPackage) { kotlin.decafb1.Holder.TAG = "plugin-" + mixinPackage; }
+    public String getRefMapperConfig() { return null; }
+    public boolean shouldApplyMixin(String target, String mixin) { return true; }
+    public void acceptTargets(Set<String> mine, Set<String> others) {}
+    public List<String> getMixins() { return null; }
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
+}"#,
+        ),
+    ];
+    javac(&["-cp", stubs.to_str().unwrap()], &sources, &rt.fixture);
+    let primary = work.0.join("alpha.jar");
+    fs::write(
+        &primary,
+        jar(
+            json!({"schemaVersion":1,"id":"alpha","version":"1","entrypoints":{"main":["alpha.Noop::run"]}}),
+            vec![("alpha/Noop.class", class(&rt.fixture, "alpha/Noop.class"))],
+        ),
+    )
+    .unwrap();
+    let secondary = work.0.join("beta.jar");
+    fs::write(
+        &secondary,
+        jar(
+            json!({"schemaVersion":1,"id":"beta","version":"1","mixins":["beta.mixins.json"],
+                "entrypoints":{"main":["beta.Main::run"]}}),
+            vec![
+                (
+                    "kotlin/decafb1/Holder.class",
+                    class(&rt.fixture, "kotlin/decafb1/Holder.class"),
+                ),
+                ("beta/Main.class", class(&rt.fixture, "beta/Main.class")),
+                (
+                    "beta/KotlinInitPlugin.class",
+                    class(&rt.fixture, "beta/KotlinInitPlugin.class"),
+                ),
+                (
+                    "beta.mixins.json",
+                    br#"{"required":true,"package":"beta.mixin","plugin":"beta.KotlinInitPlugin","mixins":["LeaveMixin"]}"#.to_vec(),
+                ),
+            ],
+        ),
+    )
+    .unwrap();
+
+    let census = launch(&rt, &[&primary, &secondary], "main", true);
+    assert_eq!(census["verdict"], "hollow", "{census}");
+    assert_eq!(
+        census["counted_calls"],
+        json!({"kotlin/decafb1/Holder#<load>()V": 1}),
+        "{census}"
+    );
+}
+
+/// B1 regression (`weave_counted`): a skipped mixin in a non-primary jar targeting an unrelocated
+/// `kotlin/...` class shipped by that jar must still count the unwoven class load when real Mixin
+/// is absent.
+#[test]
+fn non_primary_jar_rejected_weave_on_kotlin_target_is_counted() {
+    let work = work("b1-kotlin-weave");
+    let rt = runtime(&work);
+    let annotations = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../horizon-native-java/tests/fixtures/host_values/p7/stubs");
+    let sources = [
+        write(
+            &work.0.join("alpha2/Noop.java"),
+            "package alpha2; public final class Noop { public static void run() {} }",
+        ),
+        write(
+            &work.0.join("kotlin/decafb1/Target.java"),
+            "package kotlin.decafb1; public class Target { public static int count() { return 5; } }",
+        ),
+        write(
+            &work.0.join("hooks_kt/CountMixin.java"),
+            r#"package hooks_kt;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(kotlin.decafb1.Target.class)
+public class CountMixin {
+    @Inject(method = "count()I", at = @At("HEAD"), cancellable = true)
+    private static void count(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(42); }
+}"#,
+        ),
+        write(
+            &work.0.join("CrossKt.java"),
+            "public class CrossKt { public static int seen; public static void run() { seen = kotlin.decafb1.Target.count(); } }",
+        ),
+    ];
+    javac(
+        &["-sourcepath", annotations.to_str().unwrap()],
+        &sources,
+        &rt.fixture,
+    );
+    let primary = work.0.join("alpha2.jar");
+    fs::write(
+        &primary,
+        jar(
+            json!({"schemaVersion":1,"id":"alpha2","version":"1","entrypoints":{"main":["alpha2.Noop::run"]}}),
+            vec![(
+                "alpha2/Noop.class",
+                class(&rt.fixture, "alpha2/Noop.class"),
+            )],
+        ),
+    )
+    .unwrap();
+    let secondary = work.0.join("beta2.jar");
+    fs::write(
+        &secondary,
+        jar(
+            json!({"schemaVersion":1,"id":"beta2","version":"1","mixins":["hkt.json"],
+                "entrypoints":{"main":["CrossKt::run"]}}),
+            vec![
+                (
+                    "kotlin/decafb1/Target.class",
+                    class(&rt.fixture, "kotlin/decafb1/Target.class"),
+                ),
+                ("CrossKt.class", class(&rt.fixture, "CrossKt.class")),
+                (
+                    "hooks_kt/CountMixin.class",
+                    class(&rt.fixture, "hooks_kt/CountMixin.class"),
+                ),
+                (
+                    "hkt.json",
+                    br#"{"package":"hooks_kt","mixins":["CountMixin"]}"#.to_vec(),
+                ),
+            ],
+        ),
+    )
+    .unwrap();
+
+    let census = launch(&rt, &[&primary, &secondary], "main", true);
+    assert_eq!(census["verdict"], "hollow", "{census}");
+    assert_eq!(
+        phase(&census, "entrypoints")["failures"],
+        json!([]),
+        "{census}"
+    );
+    assert_eq!(
+        census["counted_calls"],
+        json!({"kotlin/decafb1/Target#<load>()V": 1}),
+        "{census}"
+    );
+}

@@ -2,8 +2,8 @@
 //! archive is both a class path entry and an entrypoint provider.
 use horizon_native_java::{
     BootstrapUnit, Entrypoint, ExecutionBudget, FabricExactJar, FabricExactMod, FabricExactOrigin,
-    Host, MethodRef, MixinSide, MixinSkipReason, NativeJar, StdHost, dependencies,
-    run_selected_bootstrap_injectors,
+    Host, LinkedClassTable, MethodRef, MixinSide, MixinSkipReason, NativeJar, StdHost,
+    dependencies, is_platform_class, run_selected_bootstrap_injectors,
 };
 use jni::JNIEnv;
 use jni::objects::{JObject, JObjectArray, JValue};
@@ -332,6 +332,40 @@ fn parse_roots(paths: &[String]) -> Vec<Result<NativeJar, String>> {
 
 /// Move (or copy on cross-device fallback) each selected nested jar into `archives_dir` and
 /// parse it in parallel across cores, returning results in exact `nested` order so error
+/// Exact equivalent of `providers.iter().any(|p| p.contains_class(name))` once
+/// `providers[1..]` have been linked into `linked`. `LinkedClassTable` intentionally
+/// skips `PLATFORM_CLASS_ROOTS` (`net/fabricmc/`, `kotlin/`, `org/slf4j/`,
+/// `org/apache/logging/log4j/`), so platform-rooted names fall back to scanning
+/// `providers[1..]`.
+fn provider_has_class(
+    name: &str,
+    primary: &NativeJar,
+    providers: &[Cow<'_, NativeJar>],
+    linked: &LinkedClassTable,
+) -> bool {
+    if primary.contains_class(name) {
+        return true;
+    }
+    if is_platform_class(name) {
+        providers[1..].iter().any(|p| p.contains_class(name))
+    } else {
+        linked.contains_key(name)
+    }
+}
+
+/// Move `src` to `dst` and read its bytes, falling back to read+write when `fs::rename`
+/// fails (e.g. `EXDEV` across mounts). `try_rename` is `true` in production and `false` in
+/// tests exercising the fallback path directly.
+fn move_or_copy_nested_bytes(src: &Path, dst: &Path, try_rename: bool) -> Result<Vec<u8>, String> {
+    if try_rename && fs::rename(src, dst).is_ok() {
+        fs::read(dst).map_err(|e| format!("{}: {e}", dst.display()))
+    } else {
+        let bytes = fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
+        fs::write(dst, &bytes).map_err(|e| format!("{}: {e}", dst.display()))?;
+        Ok(bytes)
+    }
+}
+
 /// reporting and provider ordering are identical to the serial loop.
 fn parse_nested(
     nested: &[super::real::Nested],
@@ -349,14 +383,7 @@ fn parse_nested(
             // `item.file` lives in `RealResolver`'s ephemeral 0700 folder on the same temp
             // filesystem and is dropped right after this loop. Moving it avoids writing all
             // nested jar bytes a second time; fall back to read+write if rename fails (e.g. EXDEV).
-            let bytes = if fs::rename(&item.file, &file).is_ok() {
-                fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?
-            } else {
-                let bytes =
-                    fs::read(&item.file).map_err(|e| format!("{}: {e}", item.file.display()))?;
-                fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
-                bytes
-            };
+            let bytes = move_or_copy_nested_bytes(&item.file, &file, true)?;
             // lazyjars: the jar is read from the private copy so its entries stay on disk there;
             // the copy lives in `archives`, which the plan keeps through the last callback and the
             // jar's file source keeps until its last entry is dropped.
@@ -1035,9 +1062,12 @@ fn resolve(
                 if !matches!(
                     skipped.reason,
                     MixinSkipReason::NotInConfig | MixinSkipReason::OtherSide
-                ) && (primary.contains_class(&skipped.target.owner)
-                    || host.linked_classes().contains_key(&skipped.target.owner))
-                {
+                ) && provider_has_class(
+                    &skipped.target.owner,
+                    primary,
+                    &providers,
+                    host.linked_classes(),
+                ) {
                     weave_counted.insert(skipped.target.owner.replace('/', "."));
                 }
             }
@@ -1118,7 +1148,7 @@ fn resolve(
     // config plugins an entrypoint check runs both set them on the same host. Count a
     // Java load that can initialize a second copy until bootstrap itself runs on the JVM.
     for name in host.persistent_class_state_shared().1.iter() {
-        if primary.contains_class(name) || host.linked_classes().contains_key(name) {
+        if provider_has_class(name, primary, &providers, host.linked_classes()) {
             if bootstrap_state.contains(name) {
                 counted_classes.insert(name.replace('/', "."));
             } else {
@@ -3275,5 +3305,100 @@ mod tests {
         // On a client it loads.
         let (_, _, plan) = prepare(&[client_only, main], "fabric-client", &[]).unwrap();
         assert_eq!(plan.entries.len(), 2);
+    }
+
+    /// M2 regression: `parse_nested` preserves input order under parallel workers, reports the
+    /// first failing nested jar's error deterministically when multiple fail, and falls back to
+    /// read+write copy when `fs::rename` is unavailable (e.g. EXDEV).
+    #[test]
+    fn parse_nested_preserves_order_first_error_and_copy_fallback() {
+        let src_dir = Archives::new().unwrap();
+        let dst_dir = std::sync::Arc::new(Archives::new().unwrap());
+
+        // 1) Copy fallback when rename is skipped, plus rename path when enabled.
+        let sample_bytes = archive(
+            json!({"schemaVersion": 1, "id": "fallback_mod", "version": "1.0.0"}),
+            &[],
+        );
+        let src_file = src_dir.0.join("fallback.jar");
+        fs::write(&src_file, &sample_bytes).unwrap();
+        let copied_dst = dst_dir.0.join("copied.jar");
+        let got_copy = move_or_copy_nested_bytes(&src_file, &copied_dst, false).unwrap();
+        assert_eq!(got_copy, sample_bytes);
+        assert_eq!(fs::read(&copied_dst).unwrap(), sample_bytes);
+        assert!(src_file.exists(), "copy fallback must leave source intact");
+        let moved_dst = dst_dir.0.join("moved.jar");
+        let got_move = move_or_copy_nested_bytes(&src_file, &moved_dst, true).unwrap();
+        assert_eq!(got_move, sample_bytes);
+        assert!(!src_file.exists(), "rename path must move source");
+
+        // 2) Parallel `parse_nested` preserves exact input order across 8 nested jars.
+        let mut items = Vec::new();
+        for i in 0..8 {
+            let id = format!("nested_{i}");
+            let bytes = archive(
+                json!({"schemaVersion": 1, "id": id, "version": "1.0.0"}),
+                &[],
+            );
+            let f = src_dir.0.join(format!("in_{i}.jar"));
+            fs::write(&f, &bytes).unwrap();
+            items.push(crate::loader::real::Nested {
+                file: f,
+                id,
+                version: "1.0.0".into(),
+                origin: format!("origin_{i}"),
+                parents: vec!["parent".into()],
+                entry: format!("META-INF/jars/in_{i}.jar"),
+                entry_certain: true,
+            });
+        }
+        let parsed = parse_nested(&items, 10, &dst_dir.0, &dst_dir);
+        assert_eq!(parsed.len(), 8);
+        for (i, res) in parsed.into_iter().enumerate() {
+            let (path, jar) = res.expect("valid nested jar");
+            assert_eq!(
+                path.file_name().and_then(|s| s.to_str()),
+                Some(format!("{}.jar", 10 + i).as_str())
+            );
+            assert_eq!(
+                jar.fabric_id.as_deref(),
+                Some(format!("nested_{i}").as_str())
+            );
+        }
+
+        // 3) When two nested jars fail, input-order collection reports the first one's error.
+        let mut bad_items = Vec::new();
+        for i in 0..6 {
+            let id = format!("bad_{i}");
+            let f = src_dir.0.join(format!("err_{i}.jar"));
+            if i == 1 || i == 4 {
+                fs::write(&f, b"not a zip archive").unwrap();
+            } else {
+                let bytes = archive(
+                    json!({"schemaVersion": 1, "id": id, "version": "1.0.0"}),
+                    &[],
+                );
+                fs::write(&f, &bytes).unwrap();
+            }
+            bad_items.push(crate::loader::real::Nested {
+                file: f,
+                id,
+                version: "1.0.0".into(),
+                origin: format!("bad-origin-{i}"),
+                parents: vec!["parent".into()],
+                entry: format!("META-INF/jars/err_{i}.jar"),
+                entry_certain: true,
+            });
+        }
+        let err = parse_nested(&bad_items, 20, &dst_dir.0, &dst_dir)
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect_err("must fail on corrupt nested jar");
+        assert_eq!(err.stage, "load");
+        assert!(
+            err.reason.contains("bad-origin-1"),
+            "must report first failing nested jar (index 1), got: {}",
+            err.reason
+        );
     }
 }

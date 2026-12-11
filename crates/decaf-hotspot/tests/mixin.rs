@@ -4893,3 +4893,141 @@ public class GameMixin {}"#
         );
     }
 }
+
+/// M2 regression: `Configs.isGame` short-circuits on `findResource(path) == null` for game-named
+/// targets, so when a mod jar itself ships a `net.minecraft.*` class, `findResource` is non-null,
+/// `isGame` falls through to `ownerOf` (`Owner.MOD`), and real Mixin weaves the mod-shipped class
+/// rather than misclassifying it as an unwoven parent game class.
+#[test]
+fn mod_shipped_minecraft_class_is_woven_by_configs_is_game_fast_path() {
+    let work = work("m2-mod-mc-class");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        (
+            "net/minecraft/m2probe/ModShipped.java",
+            r#"package net.minecraft.m2probe;
+public class ModShipped {
+    public static int value() { return 1; }
+}"#,
+        ),
+        (
+            "m2probe/mixin/ModShippedMixin.java",
+            r#"package m2probe.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(net.minecraft.m2probe.ModShipped.class)
+public class ModShippedMixin {
+    @Inject(method = "value()I", at = @At("HEAD"), cancellable = true)
+    private static void overrideValue(CallbackInfoReturnable<Integer> cir) {
+        cir.setReturnValue(42);
+    }
+}"#,
+        ),
+        (
+            "m2probe/Main.java",
+            r#"package m2probe;
+public final class Main {
+    public static void run() {
+        int v = net.minecraft.m2probe.ModShipped.value();
+        throw new IllegalStateException("OBSERVED value=" + v);
+    }
+}"#,
+        ),
+    ]);
+    let mod_jar = rt.jar(
+        "mod-mc.jar",
+        json!({"schemaVersion":1,"id":"m2probe","version":"1","mixins":["m2probe.mixins.json"],
+               "entrypoints":{"main":["m2probe.Main::run"]}}),
+        &[
+            "net/minecraft/m2probe/ModShipped",
+            "m2probe/mixin/ModShippedMixin",
+            "m2probe/Main",
+        ],
+        vec![(
+            "m2probe.mixins.json",
+            br#"{"required":true,"package":"m2probe.mixin","mixins":["ModShippedMixin"]}"#.to_vec(),
+        )],
+    );
+    let report = rt.launch(&[&mod_jar], "main", true, "");
+    assert_eq!(observed(&report), "value=42", "{report}");
+    assert_eq!(report["mixin"]["left_to_h5a"], 0, "{report}");
+}
+
+/// M2 regression: differential fuzz of `Service.isDecafName` fast path against the normalized
+/// slow path (`Service.normalized(n).replace('.', '/')`) over 200,000 random combinations plus
+/// boundary cases.
+#[test]
+fn service_refuse_decaf_fast_path_matches_slow_path_fuzz() {
+    let work = work("m2-refuse-decaf-fuzz");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let fuzz_src = write(
+        &work
+            .0
+            .join("fuzz/decaf/rt/mixin/impl/RefuseDecafFuzzTest.java"),
+        r#"package decaf.rt.mixin.impl;
+import java.util.Random;
+public final class RefuseDecafFuzzTest {
+    private static boolean slowRefuses(String name) {
+        String path = Service.normalized(name).replace('.', '/');
+        return path.equals("decaf") || path.startsWith("decaf/");
+    }
+    public static void main(String[] args) {
+        String[] edge = {
+            "", ".", "..", "/", "\\", "decaf", "decaf/", "decaf.", "decaf/rt", "decaf.rt",
+            "decaf/.", "decaf/..", "decafX", "decaf_x", "/decaf", "./decaf", "../decaf",
+            "a/../decaf", "a/../decaf/x", "decaf\\rt", "decaf//rt", "decaf/./rt",
+            "net/minecraft/decaf", "net.decaf", "decaf/a/..", "x/y/../../decaf"
+        };
+        for (String n : edge) {
+            if (Service.isDecafName(n) != slowRefuses(n)) {
+                throw new AssertionError("edge mismatch for: " + n);
+            }
+        }
+        String[] parts = {"decaf", "dec", "af", "x", ".", "..", "/", "\\", "rt", "a"};
+        var rng = new Random(1);
+        for (int i = 0; i < 200_000; i++) {
+            var sb = new StringBuilder();
+            int k = rng.nextInt(6);
+            for (int j = 0; j < k; j++) sb.append(parts[rng.nextInt(parts.length)]);
+            String n = sb.toString();
+            if (Service.isDecafName(n) != slowRefuses(n)) {
+                throw new AssertionError("fuzz mismatch at " + i + " for: " + n);
+            }
+        }
+    }
+}"#,
+    );
+    let fuzz_out = work.0.join("fuzz-classes");
+    fs::create_dir_all(&fuzz_out).unwrap();
+    let cp_entries: Vec<&Path> = std::iter::once(rt.classes.as_path())
+        .chain(rt.libs.iter().map(PathBuf::as_path))
+        .collect();
+    let cp = class_path(&cp_entries);
+    let compiled = Command::new("javac")
+        .args(["-cp", &cp, "-d"])
+        .arg(&fuzz_out)
+        .arg(&fuzz_src)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let run_cp = format!("{}:{cp}", fuzz_out.display());
+    let out = Command::new("java")
+        .args(["-cp", &run_cp, "decaf.rt.mixin.impl.RefuseDecafFuzzTest"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "fuzz failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
