@@ -2057,6 +2057,7 @@ fn cache_contents(dir: &Path) -> String {
         let bytes = fs::read(dir.join(&name)).unwrap();
         let int = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
         let short = |at: usize| u16::from_be_bytes(bytes[at..at + 2].try_into().unwrap()) as usize;
+        let format = int(0);
         let mut at = 4;
         let deps = int(at);
         at += 4;
@@ -2076,6 +2077,9 @@ fn cache_contents(dir: &Path) -> String {
             let n = short(at);
             let key = String::from_utf8_lossy(&bytes[at + 2..at + 2 + n]).into_owned();
             at += 2 + n;
+            if format >= 0x4843_3604 {
+                at += 32; // original-class SHA-256 digest
+            }
             let size = int(at);
             at += 4 + size;
             out += &format!("  entry {} ({size} bytes)\n", key.replace('\n', " | "));
