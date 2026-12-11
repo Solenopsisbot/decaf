@@ -3119,7 +3119,8 @@ public class ModApi {
             r.run();
             return "OK";
         } catch (NullPointerException e) {
-            return "NPE(" + e.getMessage() + ")";
+            // Quotes as ': `observed` stops at the report's first escaped quote.
+            return "NPE(" + String.valueOf(e.getMessage()).replace('"', '\'') + ")";
         }
     }
     public static void loggernull() {
@@ -3386,7 +3387,8 @@ fn mixin_api_for_mods_is_gated() {
     assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
     // Review r19 B1': a null message throws Fabric's NullPointerException at INFO and above (and
     // at a null level, which is INFO), uncounted; DEBUG runs nothing.
-    let npe = r#"NPE(Cannot invoke "String.trim()" because "msg" is null)"#;
+    // The message exactly, its quotes as ' (`outcome`).
+    let npe = "NPE(Cannot invoke 'String.trim()' because 'msg' is null)";
     let report = rt.launch(&[&jar], "loggernull", true, "");
     assert_eq!(
         observed(&report),
