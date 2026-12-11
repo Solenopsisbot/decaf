@@ -610,7 +610,7 @@ public class Probe implements ModInitializer {{
             throw new AssertionError("CvArray.forEach: " + seenBadges);
         var seenKeys = new java.util.ArrayList<String>();
         modmenuObj.forEach(e -> seenKeys.add(e.getKey()));
-        if (!seenKeys.equals(java.util.List.of("badges")))
+        if (!seenKeys.equals(java.util.List.of("badges", "hard_doubles")))
             throw new AssertionError("CvObject.forEach: " + seenKeys);
         try {{
             var it = badgesArr.iterator();
