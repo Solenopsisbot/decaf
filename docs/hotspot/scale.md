@@ -2031,12 +2031,13 @@ model, the allow-list and the legality argument. In short:
   `AsynchronousFileChannel` member: its only nightconfig counts are the three `FormatDetector` probes. zfastnoise gets
   past Mixin selection and stops where r14 said it would, at Fabric API's `BiomeModifiersImpl` (a counted
   `ExtraCodecs#idResolverCodec`, the codec-carrier cluster).
-- **In greedy** (the 188 kept plus zfastnoise), it never reaches a save. During Mixin config selection, other mods'
-  plugins make 25 counted `MixinService#getService` calls, and the first one sets the file epoch
-  (`DECAF_EPOCH_TRACE`). zconfig's later config read (`Files#newInputStream`) is therefore counted, and the stream's
-  `read` refuses selection. The stop is the same as on the baseline and on r14.
-- So zfastnoise in greedy waits on `MixinService#getService` (or the epoch's treatment of it), not on the file
-  channel.
+- **In greedy** (the 188 kept plus zfastnoise), it never reaches a save. zconfig's config read during Mixin config
+  selection (`Files#newInputStream`) is counted, so the stream's `read` refuses selection. The stop is the same as on
+  the baseline and on r14. *Corrected in r17 (below):* this section blamed `MixinService#getService` for the epoch,
+  from `DECAF_EPOCH_TRACE`. That trace records only the first setter in the process, which came from the interpreter's
+  run of the config plugins, and `restore_files` rolls that run's epoch back. It is the r12 misreading again (r13,
+  "The r12 epoch chain was a misreading"). The epoch the JVM's selection sees is set by `Properties#store`.
+- So zfastnoise in greedy does not wait on the file channel.
 
 **Results against `213e34230`.**
 - Verdicts on the real pack: equal, apart from three line numbers that moved in stack traces
@@ -2058,6 +2059,54 @@ model, the allow-list and the legality argument. In short:
   - save-again uncounted;
   - wedge unrefused;
   - counted steps trusted.
+
+#### On `254634778` (realpack-r17)
+
+*Branch `hotspot-realpack-r17`, cut from the r16 tip `254634778` (which has `origin/hotspot` `213e34230` merged).
+Same agentbox host class, pinned jars and shims, 2026-12-11. The baselines are from `254634778`, measured in the same
+run.*
+
+**`MixinService#getService` is file-inert** (allow-list entry F, [sandbox.md](sandbox.md), the epoch). It stays
+counted, but it no longer sets the file epoch. The entry is by exact owner, name and descriptor, so a jar's own or
+relocated `MixinService` and the other statics still set it. In sponge-mixin 0.17.5+mixin.0.8.7 the call is the
+singleton's `service` field. It is built by a `ServiceLoader` lookup only while that field is null, and Knot runs
+`MixinBootstrap.init` before any config plugin.
+
+**What greedy does with it: nothing changes for the cluster.**
+- To check this, `DECAF_EPOCH_TRACE` was patched (box only) to record every transition into the epoch, and every
+  `restore_files`. The trace covered three launches: zfastnoise alone, the 188 kept, and the 188 kept plus zfastnoise.
+  - `getService` is gone from the setters.
+  - The interpreter's plugin run still sets the epoch through other members of Mixin's API and of mods (for example
+    `Object2BooleanSortedMap$FastSortedEntrySet#iterator`, `Mixins#registerErrorHandlerClass`,
+    `MixinEnvironment#getActiveTransformer`, `Properties#store`). `restore_files` then rolls it back, as designed.
+  - **The JVM's first setter**, in both kept launches, is `java/util/Properties#store(OutputStream, String)`, with an
+    Other receiver. The kept jars that reference it are packet-fixer (`Config`), scalablelux, worldedit,
+    configurable, crawl, rei, spark and Fabric API's Indigo. packet-fixer is the likely caller during selection,
+    since its config is read in Mixin selection (r13). The caller was not confirmed with a stack. From then on, zconfig's and distanthorizons' config reads
+    (`Files#newInputStream`) are counted, and selection refuses them.
+- **zfastnoise** and **distanthorizons** are still dropped, with the same stops as on `254634778`: "mixin config
+  selection: refused while selecting: `InputStream#read`: unknown value from counted host call
+  `Files#newInputStream`". packet-fixer stays kept.
+- **Next stop**: `Properties#store` over a model file stream. Modelling it is file I/O, but its second line is
+  `new Date().toString()`, a clock read, so it needs a clock answer the model does not have yet. Not done in r17.
+
+**Results against `254634778`.**
+- Verdicts on the real pack: the files are byte-identical.
+- Greedy: the files are byte-identical (188 kept). The launch of the kept set:
+
+  | | entrypoints | failed | counted | refusals |
+  |---|---:|---:|---:|---:|
+  | `254634778` | 197 | 112 | 1000 | 41 |
+  | r17 | 197 | 112 | 999 | 41 |
+
+  The one count dropped is a `Files#exists` in the interpreter's plugin run. That run used to come after a
+  `getService` had set the epoch, and the call is now answered.
+- Settled 198: the verdict and greedy files are byte-identical; the report differs only in timing, heap and RSS.
+- Parity board: identical root causes and rows.
+- Revert proofs:
+  - With entry F disabled, the unit test (`mixin_get_service_is_inert_by_exact_member`) fails, and so does the route
+    test (`mixin_get_service_counted_leaves_the_io_epoch_alone`).
+  - With F matching any `MixinService` member, the route test fails on `getInstance`.
 
 ### Reproduce
 
