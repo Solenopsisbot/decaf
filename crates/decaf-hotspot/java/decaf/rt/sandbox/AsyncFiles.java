@@ -458,7 +458,11 @@ public final class AsyncFiles {
     private static void enqueue(Pending pending) {
         QUEUE.get().add(pending);
         QUEUED.incrementAndGet();
-        PENDING.computeIfAbsent(pending.guard, guard -> new int[1])[0]++;
+        // Review r19 L1: the increment under the same monitor as `dequeued`'s decrement and
+        // removal, so neither is lost to the other.
+        synchronized (PENDING) {
+            PENDING.computeIfAbsent(pending.guard, guard -> new int[1])[0]++;
+        }
     }
 
     /** {@code pending} left the queue (it is about to run, or was dropped). */
