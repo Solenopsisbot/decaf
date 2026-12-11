@@ -1417,8 +1417,23 @@ VillagerNames, Distant Horizons and Emotecraft.
 Interpreter code that runs before the launch (a config plugin or a bootstrap injector) reads the
 stripped metadata files. That isn't counted, and no known mod reads its own loader metadata there.
 
-Tests: `a_dual_loader_jar_on_fabric_keeps_only_fabric_mixin_configs` and
-`a_dual_loader_jar_on_fabric_weaves_only_its_fabric_mixins`.
+Tests: `a_dual_loader_jar_on_fabric_keeps_only_fabric_mixin_configs`,
+`a_dual_loader_jar_on_fabric_weaves_only_its_fabric_mixins`, and
+`a_neoforge_only_mixin_config_is_nobodys_on_a_fabric_launch` (in `tests/embed_dual.rs`).
+
+The last one is the review's `ri4` probe, made into a test. Its jar is the probe's own:
+`fabric.mod.json` names no Mixin config, and `neoforge.mods.toml` names one that targets
+`dual.Target`. The JVM is started in the test's own process, and the test reads the host's counts
+directly after the start. It asserts:
+
+- one entrypoint ran, with no failures;
+- the console shows `DUAL_SIDE=fabric`;
+- nothing was counted.
+
+It gets its own test binary because a process holds only one JVM, and `embed_ticks` already starts
+one in-process. With the Fabric view reverted (`if true || changed.is_empty()`), it fails with
+`[("dual/Target#<load>()V", 1)]`. That is the count the review saw. The `ticks` command's report
+doesn't show it, which is why the `embed_ticks` fixture couldn't catch it.
 
 ### One server object per single player world (r5, review M2)
 
@@ -1461,8 +1476,10 @@ Revert checks, run by the delegate in agentbox:
 | M2 (mod): the stop never reaches the owner thread | `an_integrated_server_stop_always_reaches_the_owner_thread` (`["shutdown"]`) |
 | M3: the mode isn't checked | `under_decaf_engine_hotspot_a_client_pass_that_runs_first_claims_nothing` |
 
-The `dual.nfmixin` variant (the review's ri4 hijack) didn't fail under the B5 revert in the delegate's
-fixture; it stays as the check that Fabric's own Mixin still applies.
+The `dual.nfmixin` variant didn't fail under the B5 revert in the delegate's `ticks` fixture. It
+stays as the check that Fabric's own Mixin still applies. The revert check for the review's `ri4`
+case is `a_neoforge_only_mixin_config_is_nobodys_on_a_fabric_launch`, which fails with
+`[("dual/Target#<load>()V", 1)]` under the same revert.
 
 ## Packaging
 
