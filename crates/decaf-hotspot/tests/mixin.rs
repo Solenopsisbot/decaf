@@ -5697,3 +5697,127 @@ public class GameTargetMixin {}"#,
         "unexpected B1 H5a extension count when left_to_h5a == 0: {alone_plugin}"
     );
 }
+
+/// N1 (calls-r2 re-review, probe A1): when `configs.excluded == 0` because every listed mixin
+/// targets a mod class, a plugin's `getMixins()` companion targeting a game class is still
+/// applied by H5a. Pairing that jar with a non-builtin `IExtension` must record the B1 count
+/// rather than reporting `ran-clean`.
+#[test]
+fn non_builtin_mixin_extension_with_plugin_companion_game_mixin_is_counted() {
+    let work = work("mixin-ext-companion");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        (
+            "ra/Ext.java",
+            r#"package ra;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.transformer.ext.IExtension;
+import org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext;
+public class Ext implements IExtension {
+    @Override public boolean checkActive(MixinEnvironment env) { return true; }
+    @Override public void preApply(ITargetClassContext context) {}
+    @Override public void postApply(ITargetClassContext context) {}
+    @Override public void export(MixinEnvironment env, String name, boolean force, ClassNode classNode) {}
+}"#,
+        ),
+        (
+            "ra/Main.java",
+            r#"package ra;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.transformer.IMixinTransformer;
+import org.spongepowered.asm.mixin.transformer.ext.Extensions;
+public class Main {
+    public static void run() {
+        Extensions ext = (Extensions) ((IMixinTransformer) MixinEnvironment.getDefaultEnvironment()
+                .getActiveTransformer()).getExtensions();
+        ext.add(new Ext());
+    }
+}"#,
+        ),
+        (
+            "rb/Dummy.java",
+            "package rb; public class Dummy { public static int v() { return 1; } }",
+        ),
+        (
+            "rb/mixin/DummyMixin.java",
+            "package rb.mixin; @org.spongepowered.asm.mixin.Mixin(rb.Dummy.class) public class DummyMixin {}",
+        ),
+        (
+            "rb/mixin/GameCompanion.java",
+            "package rb.mixin; @org.spongepowered.asm.mixin.Mixin(targets = \"net.minecraft.client.KeyMapping\") public class GameCompanion {}",
+        ),
+        (
+            "rb/Plugin.java",
+            r#"package rb;
+import java.util.List;
+import java.util.Set;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
+import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
+public class Plugin implements IMixinConfigPlugin {
+    @Override public void onLoad(String mixinPackage) {}
+    @Override public String getRefMapperConfig() { return null; }
+    @Override public boolean shouldApplyMixin(String t, String m) { return true; }
+    @Override public void acceptTargets(Set<String> my, Set<String> other) {}
+    @Override public List<String> getMixins() { return List.of("GameCompanion"); }
+    @Override public void preApply(String t, ClassNode tc, String m, IMixinInfo i) {}
+    @Override public void postApply(String t, ClassNode tc, String m, IMixinInfo i) {}
+}"#,
+        ),
+        (
+            "rb/Main.java",
+            "package rb; public class Main { public static void run() { Dummy.v(); } }",
+        ),
+    ]);
+
+    let ext_jar = rt.jar(
+        "ra.jar",
+        json!({"schemaVersion":1,"id":"ra","version":"1","entrypoints":{"main":["ra.Main::run"]}}),
+        &["ra/Main", "ra/Ext"],
+        vec![],
+    );
+    let comp_jar = rt.jar(
+        "rb.jar",
+        json!({"schemaVersion":1,"id":"rb","version":"1","mixins":["rb.mixins.json"],
+               "entrypoints":{"main":["rb.Main::run"]}}),
+        &[
+            "rb/Main",
+            "rb/Dummy",
+            "rb/Plugin",
+            "rb/mixin/DummyMixin",
+            "rb/mixin/GameCompanion",
+        ],
+        vec![(
+            "rb.mixins.json",
+            br#"{"package":"rb.mixin","plugin":"rb.Plugin","mixins":["DummyMixin"]}"#.to_vec(),
+        )],
+    );
+
+    let expected_key = "org/spongepowered/asm/mixin/transformer/ext/Extensions#preApply(Mixin extension may cancel or adjust mixins H5a applies)V";
+    let has_b1 = |report: &serde_json::Value| {
+        report["unknown_host_calls"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r[0] == expected_key && r[1] == 1))
+    };
+
+    // Control: companion jar alone (no non-builtin extension) has no B1 count.
+    let alone = rt.launch(&[&comp_jar], "main", true, "");
+    assert!(
+        !has_b1(&alone),
+        "unexpected B1 count without non-builtin extension: {alone}"
+    );
+
+    // Probe A1: non-builtin extension + companion game-target mixin (left_to_h5a == 0):
+    // must record the B1 count and never report ran-clean.
+    let paired = rt.launch(&[&ext_jar, &comp_jar], "main", true, "");
+    assert_eq!(paired["mixin"]["left_to_h5a"], 0, "{paired}");
+    assert_ne!(paired["verdict"], "ran-clean", "{paired}");
+    assert_eq!(paired["verdict"], "ran-hollow", "{paired}");
+    assert!(
+        has_b1(&paired),
+        "expected B1 H5a extension count {expected_key} for plugin companion game mixin in {paired}"
+    );
+}
