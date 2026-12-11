@@ -51,13 +51,14 @@ fn runnable_jar(root: &Path) -> PathBuf {
     jar
 }
 
-/// A jar with no code that only declares a Mixin config (rule (a)).
+/// A jar that declares a Mixin config (rule (a)) and a `server` entrypoint (its class is absent:
+/// nothing gets as far as loading it).
 fn mixin_jar(root: &Path) -> PathBuf {
     let jar = root.join("b-mixin.jar");
     let mut zip = zip::ZipWriter::new(fs::File::create(&jar).unwrap());
     let options = SimpleFileOptions::default();
     zip.start_file("fabric.mod.json", options).unwrap();
-    zip.write_all(br#"{"schemaVersion":1,"id":"b","version":"1.0","mixins":["b.mixins.json"]}"#)
+    zip.write_all(br#"{"schemaVersion":1,"id":"b","version":"1.0","entrypoints":{"server":["demo.BServer"]},"mixins":["b.mixins.json"]}"#)
         .unwrap();
     zip.finish().unwrap();
     jar
@@ -111,9 +112,21 @@ fn a_linked_mixin_jar_refuses_the_run_at_load() {
         );
     }
 
-    // The Mixin jar as the probed jar itself.
+    // The Mixin jar as the probed jar itself, for the kind it has an entrypoint for.
+    let (code, report) = probe(&["--json".as_ref(), b.as_os_str(), "server".as_ref()]);
+    assert_eq!(code, Some(1), "{report}");
+    assert_eq!(
+        report,
+        serde_json::json!({"status": "error", "stage": "load", "error": REFUSAL})
+    );
+    // A kind it has no entrypoint for still answers `no entrypoint`: discovery (metadata, no
+    // Java) comes first, so the parity board's walk over a jar's kinds, which stops at the first
+    // other answer and runs HotSpot under that kind, is the same with or without the rule.
     let (code, report) = probe(&["--json".as_ref(), b.as_os_str(), "main".as_ref()]);
     assert_eq!(code, Some(1), "{report}");
-    assert_eq!(report["stage"], "load", "{report}");
-    assert_eq!(report["error"], REFUSAL, "{report}");
+    assert_eq!(
+        (&report["stage"], &report["error"]),
+        (&"discover".into(), &"no entrypoint".into()),
+        "{report}"
+    );
 }

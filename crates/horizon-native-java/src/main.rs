@@ -928,20 +928,6 @@ fn main() -> ExitCode {
         println!("{}", mixin_plans_json(&jar));
         return ExitCode::SUCCESS;
     }
-    // The interpreter cannot apply Mixin, so it runs no pack that has any (`pack_mixins.rs`): the
-    // jar and its `--link`ed jars are checked from their bytes before anything below runs. The
-    // refusal is a `load` stop, which the census and the parity board read as a refusal.
-    if let Some(reason) = pack_mixin_refusal_of(&path, &links) {
-        if json {
-            println!(
-                "{}",
-                serde_json::json!({"status": "error", "stage": "load", "error": reason})
-            );
-        } else {
-            eprintln!("refused: {reason}");
-        }
-        return ExitCode::FAILURE;
-    }
     // `main,server` names several stages, run in that order the way the
     // loader runs them (Fabric's `Hooks.startServer`: `main`, then `server`).
     let requested_stages: Vec<String> = requested_kind
@@ -1012,6 +998,24 @@ fn main() -> ExitCode {
         }
         return ExitCode::FAILURE;
     };
+    // The interpreter cannot apply Mixin, so it runs no pack that has any (`pack_mixins.rs`): the
+    // jar and its `--link`ed jars are checked from their bytes before the host is seeded, so
+    // before any of their Java runs. The refusal is a `load` stop, which the census and the
+    // parity board read as a refusal. It comes after entrypoint discovery (metadata only, no
+    // Java) so that a kind the jar has no entrypoint for still answers `no entrypoint`: the
+    // parity board walks a jar's kinds on that answer and runs HotSpot under the kind it stops
+    // at, which must not depend on this rule.
+    if let Some(reason) = pack_mixin_refusal_of(&path, &links) {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"status": "error", "stage": "load", "error": reason})
+            );
+        } else {
+            eprintln!("refused: {reason}");
+        }
+        return ExitCode::FAILURE;
+    }
     // A probe run is a dedicated server unless it asked for the client role.
     // A multi-stage run containing `client` is a physical client run.
     let force_client = force_client || kind.split(',').any(|stage| stage == "client");

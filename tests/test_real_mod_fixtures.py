@@ -159,20 +159,18 @@ class RealModFixtureTest(unittest.TestCase):
         self.assertEqual(len(payload["plans"]), 1)
         self.assertEqual(payload["targets"], ["demo/cr/Target#tick"])
         self.assertEqual(payload["plans"][0]["callback"], "demo/cr/mixin/ClassRetentionMixin#head")
-        # The interpreter runs no pack with Mixin (`crates/horizon-native-java/src/
-        # pack_mixins.rs`), so the corpus's main probe stops at load, before it looks for an
-        # entrypoint, and the row says why; the plan above is still discovered.
+        # The corpus folds the same probe into the fallback reason, so discovery is visible
+        # without a loader: no entrypoint, but one plan instead of "one config, no plans". (The
+        # interpreter's Mixin refusal, `crates/horizon-native-java/src/pack_mixins.rs`, comes
+        # after entrypoint discovery, and this jar has no entrypoint, so nothing reaches it.)
         shutil.copy2(jar, self.fabric_root / jar.name)
         rows = {row["file"]: row for row in self.corpus("--fabric-jars")["jars"]}
         row = rows[jar.name]
-        self.assertEqual(row["verdict"], "unsupported")
-        # `jar --create` stores `cr.mixins.json` before `fabric.mod.json`, so the config itself
-        # is the first trigger found.
-        self.assertEqual(
-            row["reason"],
-            f"cannot load jar: {MIXIN_REFUSAL}{jar.name}: "
-            'resource cr.mixins.json is a Mixin config ("package" with "mixins", "client" or "server")',
-        )
+        self.assertEqual(row["verdict"], "fallback")
+        self.assertEqual(row["reason"], "no entrypoint; 1 mixin plan(s) need the loader")
+        self.assertEqual(row["plans"], 1)
+        self.assertEqual(row["unresolved"], 0)
+        self.assertEqual(row["configs"], 1)
 
     def test_manifest_is_deterministic_and_fabric_nested_probe_is_folded(self) -> None:
         self.require_probes()
