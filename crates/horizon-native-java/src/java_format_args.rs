@@ -68,7 +68,7 @@ impl<H: Host> Runtime<'_, H> {
     /// class it (`class_of_value`).
     fn format_arg(&mut self, value: &Value) -> Result<Arg, NativeError> {
         if self
-            .uncertain_identity_root(value, &crate::jar_text::object_to_string())
+            .uncertain_reachable(value, &crate::jar_text::object_to_string())
             .is_some()
         {
             return Ok(Arg::Opaque);

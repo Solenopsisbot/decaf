@@ -642,9 +642,62 @@ fn modify_variable_entries(
     }).collect()
 }
 
+fn interface_plan_entries(
+    plans: &[horizon_native_java::MixinInterfacePlan],
+) -> Vec<serde_json::Value> {
+    plans
+        .iter()
+        .map(|plan| {
+            serde_json::json!({
+                "mixin": plan.mixin,
+                "target": plan.target,
+                "interfaces": plan.interfaces,
+                "added_fields": plan.added_fields.iter().map(method_label).collect::<Vec<_>>(),
+                "added_methods": plan.added_methods.iter().map(method_label).collect::<Vec<_>>(),
+                "has_initializer": plan.has_initializer,
+            })
+        })
+        .collect()
+}
+
+fn overwrite_plan_entry(plan: &MixinInjectionPlan, reason: Option<&str>) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "target": plan.target.owner,
+        "method": plan.target.name,
+        "descriptor": plan.target.descriptor,
+        "method_descriptor": plan.target.descriptor,
+        "mixin": plan.callback.owner,
+        "callback": format!("{}#{}", plan.callback.owner, plan.callback.name),
+        "callback_descriptor": plan.callback.descriptor,
+    });
+    if let Some(reason) = reason {
+        entry["reason"] = serde_json::Value::String(reason.to_owned());
+    }
+    entry
+}
+
+fn overwrite_plan_entries(plans: &[MixinInjectionPlan]) -> Vec<serde_json::Value> {
+    plans
+        .iter()
+        .map(|plan| overwrite_plan_entry(plan, None))
+        .collect()
+}
+
+fn unresolved_overwrite_plan_entries(
+    plans: &[(MixinInjectionPlan, String)],
+) -> Vec<serde_json::Value> {
+    plans
+        .iter()
+        .map(|(plan, reason)| overwrite_plan_entry(plan, Some(reason)))
+        .collect()
+}
+
 fn mixin_plans_json(jar: &NativeJar) -> serde_json::Value {
     let plans = jar.mixin_injection_plans();
+    let interface_plans = jar.mixin_interface_plans();
     let unresolved = jar.unresolved_invoke_plans();
+    let overwrite_plans = jar.mixin_overwrite_plans();
+    let unresolved_overwrite_plans = jar.unresolved_overwrite_plans();
     let class_warnings = jar.class_annotation_warnings();
     let selectors = jar.mixin_plan_selectors();
     let configs = jar
@@ -667,9 +720,12 @@ fn mixin_plans_json(jar: &NativeJar) -> serde_json::Value {
         "status": "ok",
         "targets": mixin_target_labels(plans.iter().map(|plan| &plan.target)),
         "plans": mixin_plan_entries(&plans, &selectors),
+        "interface_plans": interface_plan_entries(&interface_plans),
         "unresolved": mixin_plan_entries(&unresolved, &selectors),
         "anchor_plans": anchor_plan_entries(&jar.mixin_anchor_plans(), &selectors),
         "unresolved_anchor_plans": anchor_plan_entries(&jar.unresolved_anchor_plans().into_iter().map(|(plan, _)| plan).collect::<Vec<_>>(), &selectors),
+        "overwrite_plans": overwrite_plan_entries(&overwrite_plans),
+        "unresolved_overwrite_plans": unresolved_overwrite_plan_entries(&unresolved_overwrite_plans),
         "modify_arg_plans": modify_arg_entries(&jar.mixin_modify_arg_plans(), &selectors),
         "unresolved_modify_arg_plans": modify_arg_entries(&jar.unresolved_modify_arg_plans().into_iter().map(|(plan, _)| plan).collect::<Vec<_>>(), &selectors),
         "modify_variable_plans": modify_variable_entries(&jar.mixin_modify_variable_plans(), &selectors),
@@ -687,6 +743,27 @@ fn mixin_plans_json(jar: &NativeJar) -> serde_json::Value {
             .collect::<Vec<_>>(),
         "class_annotation_warnings_total": class_warnings.len(),
     })
+}
+
+/// The jar's own menu types ([`NativeJar::menu_type_declarations`]) as the bake reads them:
+/// `[{"id", "file"}]` for each one with an exact declaration, and `[{"id", "reason"}]` for each
+/// one without.
+fn menu_declarations_json(
+    jar: &NativeJar,
+    host: &mut StdHost,
+) -> (serde_json::Value, serde_json::Value) {
+    let mut menus = Vec::new();
+    let mut refusals = Vec::new();
+    for declaration in jar.menu_type_declarations(host) {
+        match declaration.layout {
+            Ok(layout) => menus
+                .push(serde_json::json!({ "id": declaration.id, "file": layout.declaration() })),
+            Err(reason) => {
+                refusals.push(serde_json::json!({ "id": declaration.id, "reason": reason }))
+            }
+        }
+    }
+    (menus.into(), refusals.into())
 }
 
 fn execution_json(
@@ -708,6 +785,13 @@ fn execution_json(
             })
             .collect()
     };
+    let interface_plans = jar.mixin_interface_plans();
+    let mut interface_targets: Vec<String> = interface_plans
+        .iter()
+        .map(|plan| plan.target.clone())
+        .collect();
+    interface_targets.sort();
+    interface_targets.dedup();
     serde_json::json!({
         "status": "ok",
         "kind": kind,
@@ -735,13 +819,26 @@ fn execution_json(
         "content": {
             "blocks": content(true),
             "items": content(false),
+            // The mods `isModLoaded` finds from this jar: its own, then the nested jars it
+            // loaded. The bake makes exactly these its packages (`_mod_packages`).
+            "mods": host.loaded_jar_mods(jar.fabric_id.as_deref().or(jar.neoforge_id.as_deref())),
+            // The data component types the jar built and registered with a persistent codec:
+            // Sunrise's NBT component types, which the items' `components` may name.
+            "component_types": host
+                .jar_component_types()
+                .into_iter()
+                .filter(|kind| kind.persistent)
+                .map(|kind| kind.id)
+                .collect::<Vec<_>>(),
         },
         "listeners": host.listener_registrations().count(),
-        "events": host.posted_events().len(),
+        "events": host.posted_event_count(),
         "mixin_targets": mixin_target_labels(
             jar.discovered_mixin_targets().iter()
         ),
         "mixin_plans": jar.mixin_injection_plans().len(),
+        "mixin_interface_plans": interface_plans.len(),
+        "mixin_interface_targets": interface_targets,
         "mixin_configs": jar.mixin_configs().len(),
     })
 }
@@ -785,7 +882,7 @@ fn main() -> ExitCode {
             k
         }
     });
-    let jar = match NativeJar::from_path(&PathBuf::from(path)) {
+    let jar = match NativeJar::from_path(&PathBuf::from(&path)) {
         Ok(jar) => jar,
         Err(error) => {
             if json {
@@ -818,6 +915,40 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         kind = requested_stages.join(",");
+    }
+    // Fabric Loader resolves the selected mods before it registers any
+    // entrypoint (`FabricLoaderImpl.load` -> `ModResolver.resolve`), so a
+    // `depends` nothing answers refuses the launch even when the jar declares
+    // the entrypoint asked for. The selected set is this jar and its `--link`s.
+    {
+        let resolve_client = force_client
+            || kind == "client"
+            || requested_stages.iter().any(|stage| stage == "client");
+        let linked_jars: Vec<(String, NativeJar)> = links
+            .iter()
+            .filter_map(|link| {
+                NativeJar::from_path(&PathBuf::from(link))
+                    .ok()
+                    .map(|dependency| (link.clone(), dependency))
+            })
+            .collect();
+        let mut selected: Vec<(&str, &NativeJar)> = vec![(path.as_str(), &jar)];
+        selected.extend(linked_jars.iter().map(|(name, jar)| (name.as_str(), jar)));
+        if let Some(reason) = horizon_native_java::dependencies::fabric_refusal(
+            &selected,
+            if resolve_client { "CLIENT" } else { "SERVER" },
+            game_version.as_deref(),
+        ) {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"status": "error", "stage": "resolve", "error": reason})
+                );
+            } else {
+                eprintln!("error resolving mods: {reason}");
+            }
+            return ExitCode::FAILURE;
+        }
     }
     // The stage each entrypoint below runs under, when several are named.
     let mut entry_stages = Vec::new();
@@ -884,7 +1015,7 @@ fn main() -> ExitCode {
     } else {
         "SERVER"
     };
-    let mut seed = StdHost::new().with_environment_type(side);
+    let mut seed = StdHost::with_counted_history().with_environment_type(side);
     if let Some(version) = game_version {
         seed = seed.with_game_version(version);
     }
@@ -918,6 +1049,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let mut linked = Vec::new();
     for link in &links {
         let dependency = match NativeJar::from_path(&PathBuf::from(link)) {
             Ok(dependency) => dependency,
@@ -944,6 +1076,7 @@ fn main() -> ExitCode {
             }
             return ExitCode::FAILURE;
         }
+        linked.push(dependency);
     }
     // Each entrypoint runs under the stage that names it. A failing one is
     // recorded and the rest still run, as in the game's loader (`load_jar`
@@ -951,9 +1084,20 @@ fn main() -> ExitCode {
     // drop an entrypoint the jar ships. The verdict is the game's own.
     let mut calls = 0;
     let mut ran = 0;
-    let mut failures = Vec::new();
     let mut failed_classes = Vec::new();
-    for (index, entry) in entrypoints.iter().enumerate() {
+    // The Mixin callbacks a real server runs as it bootstraps game classes, before any
+    // entrypoint (`bootstrap_mixins.rs`): the jar's, its nested jars' and the `--link`ed jars'
+    // (all on this one host), in one pass. One that throws stops the game: no entrypoint runs.
+    let mut failures = horizon_native_java::run_bootstrap_injectors(
+        &mut [horizon_native_java::BootstrapUnit {
+            runner: &jar,
+            host: &mut host,
+            sources: std::iter::once(&jar).chain(linked.iter()).collect(),
+        }],
+        &horizon_native_java::ExecutionBudget::UNBOUNDED,
+    );
+    let booted = failures.is_empty();
+    for (index, entry) in entrypoints.iter().enumerate().filter(|_| booted) {
         let stage = entry_stages.get(index).unwrap_or(&kind);
         if let Some(adapter) = entry.adapter.as_deref() {
             failures.push(format!(
@@ -985,6 +1129,8 @@ fn main() -> ExitCode {
             failures.extend(jar.run_deferred_work(&mut host, &budget));
         }
         jar.populate_block_shapes(&mut host, &budget);
+        // The items' default components of the jar's own types, once those are registered.
+        jar.declare_jar_component_defaults(&mut host);
     }
     let error = (ran == 0).then(|| failures.join("; "));
     match error {
@@ -1033,6 +1179,11 @@ fn main() -> ExitCode {
                     if !(kind != "client" && !force_client) {
                         report["frame"] = frame_census(&jar, &mut host.clone(), &layers);
                     }
+                    // The jar's menu types as content menu declarations, for the bake: each
+                    // built on a copy of the host, so building them changes nothing above.
+                    let (menus, menu_refusals) = menu_declarations_json(&jar, &mut host.clone());
+                    report["content"]["menus"] = menus;
+                    report["content"]["menu_refusals"] = menu_refusals;
                     report
                 });
             } else {
@@ -1252,8 +1403,8 @@ fn frame_census(
         render_distance: 12,
         metrics: Arc::new(TextMetrics {
             advances: vec![6.0; 128],
-            fallback: 6.0,
             translations: Default::default(),
+            answers: Default::default(),
         }),
         ..ClientSnapshot::default()
     });
@@ -1720,6 +1871,13 @@ mod tests {
         let report = mixin_plans_json(&jar);
         assert_eq!(report["status"], "ok");
         assert!(report["plans"].as_array().unwrap().is_empty());
+        assert!(report["overwrite_plans"].as_array().unwrap().is_empty());
+        assert!(
+            report["unresolved_overwrite_plans"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
         let configs = report["configs"].as_array().unwrap();
         assert_eq!(configs.len(), 1, "unexpected configs: {configs:#?}");
         assert_eq!(configs[0]["path"], "demo.mixins.json");

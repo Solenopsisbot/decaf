@@ -124,7 +124,7 @@ pub enum Prediction {
 }
 
 impl Prediction {
-    fn from_value(value: &Value) -> Option<Self> {
+    pub(crate) fn from_value(value: &Value) -> Option<Self> {
         match expect_ref(value)?.strip_prefix(PREDICTION_PREFIX)? {
             "PREDICTED" => Some(Self::Predicted),
             "SERVER_ONLY" => Some(Self::ServerOnly),
@@ -156,6 +156,8 @@ pub struct MenuPlayerFacts {
     pub instabuild: Option<bool>,
     /// `Entity.getEyePosition()`, for `Player.isWithinBlockInteractionRange`.
     pub eye_position: Option<[f64; 3]>,
+    /// `Entity.position()`: what the player's `getX()`, `getY()` and `getZ()` answer.
+    pub position: Option<[f64; 3]>,
     /// `Player.blockInteractionRange()` (the `minecraft:block_interaction_range` attribute).
     pub block_interaction_range: Option<f64>,
     /// The block at the menu's `ContainerLevelAccess` position (`Level.getBlockState`), as a
@@ -168,6 +170,15 @@ pub struct MenuPlayerFacts {
     pub disconnected: bool,
     /// `LivingEntity.isDeadOrDying()`.
     pub dead: bool,
+    /// The player's `Entity.tickCount`. A jar's `getfield tickCount` on the live player (the
+    /// field `Entity` declares, read through any class of the player's hierarchy) answers it;
+    /// `None` leaves that read counted.
+    pub tick_count: Option<i32>,
+    /// The held menu's cursor as the embedder shows it (`AbstractContainerMenu.carried`), when
+    /// the embedder moved it itself: e.g. a window close that already put the cursor stack back
+    /// into the inventory before the menu's `removed` runs. The call then starts from this
+    /// stack (an unchanged stack keeps its Java object). `None` keeps the menu's own.
+    pub carried: Option<Value>,
 }
 
 /// What a live-menu call did, in bytecode order, for the embedder to carry out.
@@ -240,6 +251,11 @@ pub enum LiveMenuEffect {
     /// `ServerPlayer.closeContainer()` (from a tick whose `stillValid` failed) sent the client
     /// `ClientboundContainerClosePacket(containerId)`.
     Closed { container_id: i32 },
+    /// `Slot.onTake(player, stack)` ran on menu slot `slot` (`Slot.index`; `None` for a jar
+    /// `Slot` Decaf keeps no state for), once per call (a vanilla body's, a jar method's on a
+    /// vanilla slot, or a jar override `vcall` dispatched to): the moment an embedder's own take
+    /// notice (Sunrise's `menu_slot_take`) is heard. Nothing is sent for it.
+    SlotTaken { slot: Option<i32> },
 }
 
 /// A click the client sent for the menu it shows: `ServerboundContainerClickPacket`.
@@ -282,7 +298,14 @@ pub struct LiveMenuOutcome {
     /// Unmodelled host calls this call made.
     pub unknown_host_calls: BTreeMap<String, usize>,
     pub unknown_host_call_count: usize,
-    /// Why the call didn't finish (an exception Java didn't catch, a budget).
+    /// The key in `unknown_host_calls` of the call as a whole (the packet handler,
+    /// `ServerPlayer.tick` or `doTick`) when it stopped at a step that counted on its own: that
+    /// one count says where the call stopped, not that a fact was missing (the step's own
+    /// counted call is in `unknown_host_calls` under its name). `None` otherwise.
+    pub stopped_at_counted_step: Option<String>,
+    /// Why the call didn't finish (an exception Java didn't catch, a budget). A click whose
+    /// `doClick` threw fails with `clicked`'s `ReportedException`, and the line names the
+    /// exception it wrapped (`...; caused by ...`).
     pub failure: Option<String>,
 }
 
@@ -351,8 +374,11 @@ pub(crate) enum Flow {
     /// A Java exception (or a runtime error) propagating out of the body, as the JVM does.
     Java(NativeError),
     /// A step needed something Decaf can't answer exactly: the outermost modelled method is
-    /// counted and nothing more of it runs.
-    Counted,
+    /// counted and nothing more of it runs. `nested` when the step that stopped it was a call
+    /// that counted on its own (a jar override, the generic chain, a modelled call it reached),
+    /// already in the counted calls under its own name: the outer count then records only where
+    /// the body stopped, no fact missing of its own ([`counted_step`]).
+    Counted { nested: bool },
 }
 
 impl From<NativeError> for Flow {
@@ -363,8 +389,15 @@ impl From<NativeError> for Flow {
 
 type R<T> = Result<T, Flow>;
 
+/// A step this module can't answer itself: a fact Decaf doesn't have.
 fn counted() -> Flow {
-    Flow::Counted
+    Flow::Counted { nested: false }
+}
+
+/// A step that counted on its own (a call whose counted-call count grew across it): the body
+/// stops there, and the call is already counted under its own name.
+fn counted_step() -> Flow {
+    Flow::Counted { nested: true }
 }
 
 fn npe() -> Flow {
@@ -423,7 +456,7 @@ fn exact<H: Host, T>(rt: &mut Runtime<'_, H>, f: impl FnOnce(&mut Runtime<'_, H>
     let before = rt.host.counted_unknown_calls();
     let value = f(rt)?;
     if rt.host.counted_unknown_calls() != before {
-        return Err(counted());
+        return Err(counted_step());
     }
     Ok(value)
 }
@@ -821,12 +854,15 @@ fn body_applies(host: &StdHost, body: Body, receiver: &Value) -> bool {
         | AcmIncrementStateId
         | AcmSetRemoteSlot
         | AcmSetItem
-        | AcmSetData
-        | AcmAddDataSlot
-        | AcmAddDataSlots
         | AcmFindSlot
         | AcmAddSlotListener => {
             matches!(state, Some(menu_models::Object::Menu(menu)) if !menu_has_client_slots(host, menu))
+        }
+        // The data slots are the menu's own bookkeeping, the same on either side: a client
+        // screen's menu (`client/inventory` slots) keeps them too, so the screen bridge can write
+        // the server's values (`setData`) and a jar's `DataSlot.get` reads them.
+        AcmSetData | AcmAddDataSlot | AcmAddDataSlots => {
+            matches!(state, Some(menu_models::Object::Menu(_)))
         }
         IcmQuickMoveStack
         | IcmCanMoveIntoInputSlots
@@ -978,7 +1014,7 @@ pub(crate) fn invoke<H: Host>(
     match run(rt, body, receiver, args) {
         Ok(value) => Ok(Some(value)),
         Err(Flow::Java(error)) => Err(error),
-        Err(Flow::Counted) => rt
+        Err(Flow::Counted { .. }) => rt
             .host
             .unknown_operand_call(&mref(owner, &r.name, &r.descriptor))
             .map(Some),
@@ -1004,9 +1040,24 @@ fn vcall<H: Host>(
     let op = if site == Site::Interface { 0xb9 } else { 0xb6 };
     let before = rt.host.counted_unknown_calls();
     if let Some(body_owner) = rt.jvm_selected_jar_body(&r, op, Some(receiver))? {
-        let value = rt.invoke(&body_owner, name, descriptor, Some(receiver.clone()), args)?;
+        // A jar `Slot.onTake` override is a take, told once: its own direct `super.onTake`,
+        // which runs in the override's frame (one deeper than this call), isn't told again.
+        let take = owner == SLOT && name == "onTake" && descriptor == D_PLAYER_STACK_V;
+        if take {
+            note_take(rt, receiver)?;
+            let frame = rt.depth + 1;
+            std_host(rt)?
+                .block_use
+                .taking
+                .push((receiver.clone(), frame));
+        }
+        let value = rt.invoke(&body_owner, name, descriptor, Some(receiver.clone()), args);
+        if take && let Some(host) = rt.host.as_std_host_mut() {
+            host.block_use.taking.pop();
+        }
+        let value = value?;
         if rt.host.counted_unknown_calls() != before {
-            return Err(counted());
+            return Err(counted_step());
         }
         return Ok(value);
     }
@@ -1021,7 +1072,7 @@ fn vcall<H: Host>(
     }
     let value = rt.call_virtual(site, owner, name, descriptor, receiver, args)?;
     if rt.host.counted_unknown_calls() != before {
-        return Err(counted());
+        return Err(counted_step());
     }
     Ok(value)
 }
@@ -1489,6 +1540,7 @@ fn run<H: Host>(rt: &mut Runtime<'_, H>, body: Body, this: &Value, args: &[Value
         SlotOnTake => {
             #[inline(never)]
             fn arm(rt: &mut Runtime<'_, impl Host>, this: &Value, _args: &[Value]) -> R<Value> {
+                note_take(rt, this)?;
                 // 26.3 `Slot.onTake` offsets 0-4: `setChanged()`.
                 vcall(rt, Site::Virtual, SLOT, "setChanged", "()V", this, &[])?;
                 Ok(Value::Void)
@@ -1630,6 +1682,7 @@ fn run<H: Host>(rt: &mut Runtime<'_, H>, body: Body, this: &Value, args: &[Value
         ResultSlotOnTake => {
             #[inline(never)]
             fn arm(rt: &mut Runtime<'_, impl Host>, this: &Value, args: &[Value]) -> R<Value> {
+                note_take(rt, this)?;
                 // 26.3 `ItemCombinerMenu$3.onTake` offsets 0-9: `this$0.onTake(player, stack)`.
                 let menu = slot_menu(rt, this)?;
                 vcall(
@@ -2338,6 +2391,20 @@ fn is_server_player(rt: &mut Runtime<'_, impl Host>, player: &Value) -> R<bool> 
     })
 }
 
+/// The running call's active player (server or client), checked against `player`.
+fn active_player(rt: &mut Runtime<'_, impl Host>, player: &Value) -> R<()> {
+    if *player == Value::Ref(None) {
+        return Err(npe());
+    }
+    with_active(rt, |active| {
+        if *player == active.player {
+            Ok(())
+        } else {
+            Err(counted())
+        }
+    })
+}
+
 /// The running call's server player, checked against `player`.
 fn server_player(rt: &mut Runtime<'_, impl Host>, player: &Value) -> R<()> {
     if *player == Value::Ref(None) {
@@ -2352,7 +2419,7 @@ fn server_player(rt: &mut Runtime<'_, impl Host>, player: &Value) -> R<()> {
 
 /// `player.getInventory()`.
 fn player_inventory(rt: &mut Runtime<'_, impl Host>, player: &Value) -> R<Value> {
-    server_player(rt, player)?;
+    active_player(rt, player)?;
     with_active(rt, |active| Ok(active.player_inventory.clone()))
 }
 
@@ -2360,17 +2427,97 @@ fn facts(rt: &mut Runtime<'_, impl Host>) -> R<MenuPlayerFacts> {
     with_active(rt, |active| active.facts.clone().ok_or_else(counted))
 }
 
+/// The classes a jar can name the player's `tickCount` through: `Entity` declares the
+/// field (`public int tickCount`, `server-26.3.jar`), and javac names the static type of the
+/// receiver expression, so a Mixin on `Player` reads `getfield Player.tickCount:I`.
+const TICK_COUNT_OWNERS: &[&str] = &[
+    "net/minecraft/world/entity/Entity",
+    "net/minecraft/world/entity/LivingEntity",
+    "net/minecraft/world/entity/Avatar",
+    "net/minecraft/world/entity/player/Player",
+    SERVER_PLAYER,
+    "net/minecraft/client/player/AbstractClientPlayer",
+    "net/minecraft/client/player/LocalPlayer",
+];
+
+/// A `getfield` on the active player of the running block use, item part, or live-menu call that
+/// the embedder's facts answer: `Entity.tickCount` ([`MenuPlayerFacts::tick_count`]). `None`
+/// leaves the read to the host's ordinary (counted) path.
+#[inline(never)]
+pub(crate) fn player_field(host: &StdHost, receiver: &Value, r: &MethodRef) -> Option<Value> {
+    if r.name != "tickCount" || r.descriptor != "I" || !TICK_COUNT_OWNERS.contains(&&*r.owner) {
+        return None;
+    }
+    let active = host.block_use.active_use.as_ref()?;
+    if *receiver != active.player {
+        return None;
+    }
+    active.facts.as_ref()?.tick_count.map(Value::Int)
+}
+
 /// `Player.hasInfiniteMaterials()`: `abilities.instabuild`.
 fn has_infinite_materials(rt: &mut Runtime<'_, impl Host>, player: &Value) -> R<bool> {
-    server_player(rt, player)?;
+    active_player(rt, player)?;
     facts(rt)?.instabuild.ok_or_else(counted)
 }
 
 fn record(rt: &mut Runtime<'_, impl Host>, effect: LiveMenuEffect) -> R<()> {
+    // Carried out after the call returns: one that may draw a lent level
+    // stream puts every later lent draw out of order (`level_random.rs`).
+    let quiet = draws_no_level_random(&effect);
     with_active(rt, |active| {
         active.live_effects.push(effect);
         Ok(())
-    })
+    })?;
+    std_host(rt)?.note_deferred_effect(quiet);
+    Ok(())
+}
+
+/// The allow-list of recorded effects whose carrying out draws no level's
+/// `Level.random`: packets, stats and notices (`level_random.rs`). Not on it:
+/// - `InventoryChangedCriterion`, `RecipeCrafted` and `AwardRecipes`: a
+///   criterion (a recipe unlock fires `RECIPE_UNLOCKED`) can complete an
+///   advancement at once, and `AdvancementRewards.grant` rolls its loot with
+///   `LootContext$Builder.create(Optional.empty())`, which falls back to
+///   `ServerLevel.getRandom()`;
+/// - `Drop`. Vanilla 26.3's own drop draws only entity randoms
+///   (`ServerPlayer.drop` -> `LivingEntity.drop`: `createItemStackToDrop`
+///   the player's `Entity.random`, `new ItemEntity(level, x, y, z, stack)`
+///   the item's own; javap), but the embedder's drop runs other mods' code
+///   after the Java call returned, where vanilla would run it during
+///   `Player.drop`, before Java's later draw. Sunrise's `drop_stack`
+///   (SDK `host/player_inventory.rs` 46-55: "the main hand swinging and
+///   `item_toss` asked first") swings through `try_swing_hand` (the held
+///   item's `on_entity_swing` part and the swing event, `game/items/hand.rs`
+///   250-262 at `3d34bbe63d`), fires `item_toss`
+///   (`game/native_hooks/item_toss.rs` 37-43) and joins (56) the entity through
+///   `native_joins_flush`, which tells `entity_join_level`
+///   (`game/items/item_entity_spawn.rs` 46-73). A listener of any of them
+///   can draw the level stream through `LevelRef::with_random` (SDK
+///   `world/types.rs` 349), and the SDK can't say none does: its only
+///   query, the engine's `__private::enabled_listened(HookId)`, answers
+///   whether *any* enabled mod listens, and this mod's own
+///   `entity_join_level` (Fabric's `ENTITY_LOAD`, `mod/src/lib.rs`) always
+///   does. So a draw after a drop is counted, and an embedder that stops
+///   there (`mod/src/item_parts.rs` `server_use`) carries out only what came
+///   before it ([`crate::level_random::DrawStop`]).
+///
+/// A new effect must take a side here.
+fn draws_no_level_random(effect: &LiveMenuEffect) -> bool {
+    match effect {
+        LiveMenuEffect::InitialData { .. }
+        | LiveMenuEffect::SlotChanged { .. }
+        | LiveMenuEffect::CarriedChanged { .. }
+        | LiveMenuEffect::DataChanged { .. }
+        | LiveMenuEffect::AwardStat { .. }
+        | LiveMenuEffect::InventorySlotSent { .. }
+        | LiveMenuEffect::Closed { .. }
+        | LiveMenuEffect::SlotTaken { .. } => true,
+        LiveMenuEffect::InventoryChangedCriterion { .. }
+        | LiveMenuEffect::RecipeCrafted { .. }
+        | LiveMenuEffect::AwardRecipes { .. }
+        | LiveMenuEffect::Drop { .. } => false,
+    }
 }
 
 /// `player.drop(stack, retainOwnership, prediction)` (`ServerPlayer.drop` over
@@ -2494,12 +2641,42 @@ fn slot_set_changed(rt: &mut Runtime<'_, impl Host>, slot: &Value) -> R<()> {
     vcall(rt, Site::Virtual, SLOT, "setChanged", "()V", slot, &[]).map(drop)
 }
 
+/// `Slot.onTake` began on `slot`: report the take ([`LiveMenuEffect::SlotTaken`]) unless it is
+/// the direct `super.onTake` of a jar override already reported: the vanilla body running on
+/// that slot in the override's own frame (`BlockUseHostState::taking`). Any other `onTake`
+/// inside the override is a take of its own and is told: one on another slot, or the override
+/// taking from its own slot again (a nested `onTake` runs in a deeper frame, so its
+/// `super.onTake` is told). Every vanilla body's take, and a jar
+/// method's `slot.onTake(...)` on a vanilla slot, reaches the vanilla arms; a jar override is
+/// reported where `vcall` dispatches to it. (A jar override a jar method calls directly runs in
+/// the interpreter and is not seen here; a menu with a jar `Slot` class gets no Sunrise
+/// declaration, so the bridge never shows one.)
+fn note_take(rt: &mut Runtime<'_, impl Host>, slot: &Value) -> R<()> {
+    let depth = rt.depth;
+    let super_call = std_host(rt)?
+        .block_use
+        .taking
+        .iter()
+        .any(|(taking, frame)| taking == slot && *frame == depth);
+    if super_call {
+        return Ok(());
+    }
+    // No active call (a jar calling `onTake` outside one): nothing to tell.
+    if std_host(rt)?.block_use.active_use.is_none() {
+        return Ok(());
+    }
+    let index = slot_index(rt, slot).ok();
+    record(rt, LiveMenuEffect::SlotTaken { slot: index })
+}
+
 fn slot_on_take(
     rt: &mut Runtime<'_, impl Host>,
     slot: &Value,
     player: &Value,
     stack: &Value,
 ) -> R<()> {
+    // The take is reported where `onTake` runs (`note_take`): in the vanilla bodies' arms, or
+    // at `vcall`'s dispatch to a jar override.
     vcall(
         rt,
         Site::Virtual,
@@ -2719,7 +2896,13 @@ fn is_java_exception(rt: &Runtime<'_, impl Host>, class: &str) -> Option<bool> {
         let Some(file) = rt.class(&current) else {
             break;
         };
-        if file.super_name.is_empty() || file.super_name == current {
+        if file.super_name.is_empty() {
+            if current == "java/lang/Object" {
+                break;
+            }
+            return None;
+        }
+        if file.super_name == current {
             return None;
         }
         current = file.super_name.clone();
@@ -2742,12 +2925,16 @@ fn acm_clicked(
     player: &Value,
 ) -> R<()> {
     match acm_do_click(rt, menu, slot, button, input, player) {
-        Err(Flow::Java(NativeError::UncaughtException { class, .. })) => {
+        Err(Flow::Java(error @ NativeError::UncaughtException { .. })) => {
+            let NativeError::UncaughtException { class, .. } = &error else {
+                unreachable!("matched an uncaught exception")
+            };
+            let class = class.clone();
             match is_java_exception(rt, &class) {
-                Some(true) => Err(throw(
-                    "net/minecraft/ReportedException",
-                    "Container click".to_owned(),
-                )),
+                Some(true) => {
+                    note_wrapped_click_cause(rt, &error);
+                    Err(throw(REPORTED_EXCEPTION, CONTAINER_CLICK.to_owned()))
+                }
                 Some(false) => Err(Flow::Java(NativeError::UncaughtException {
                     class,
                     message: None,
@@ -2757,6 +2944,39 @@ fn acm_clicked(
             }
         }
         other => other,
+    }
+}
+
+/// `ReportedException` and the crash report title `clicked` gives it.
+const REPORTED_EXCEPTION: &str = "net/minecraft/ReportedException";
+const CONTAINER_CLICK: &str = "Container click";
+
+/// Keep the exception `clicked` wrapped on the running call, for its failure line (vanilla's
+/// `ReportedException.getCause()`): nothing Java reads. Outside a live call (no active use)
+/// there is no failure line to name it in.
+fn note_wrapped_click_cause(rt: &mut Runtime<'_, impl Host>, error: &NativeError) {
+    if let Some(host) = rt.host.as_std_host_mut()
+        && let Some(active) = host.block_use.active_use.as_mut()
+    {
+        active.wrapped_click_cause = Some(error.to_string());
+    }
+}
+
+/// A live call's failure line: the error, and when it is `clicked`'s `ReportedException`, the
+/// exception that handler wrapped (`caused by ...`), as a crash report's `Caused by:` names it.
+fn failure_line(error: &NativeError, wrapped_click_cause: Option<&str>) -> String {
+    match (error, wrapped_click_cause) {
+        (
+            NativeError::UncaughtException {
+                class,
+                message: Some(message),
+                ..
+            },
+            Some(cause),
+        ) if class == REPORTED_EXCEPTION && message == CONTAINER_CLICK => {
+            format!("{error}; caused by {cause}")
+        }
+        _ => error.to_string(),
     }
 }
 
@@ -3122,7 +3342,7 @@ fn pickup_or_quick_move(
     // second `getItem()` still runs; `ServerPlayer` keeps `Player`'s empty body.
     slot_get_item(rt, &slot)?;
     server_player(rt, player)?;
-    if !try_item_click_behaviour_override(rt, &slot_item, &carried)? {
+    if !try_item_click_behaviour_override(rt, menu, player, primary, &slot, &slot_item, &carried)? {
         if stack_is_empty(rt, &slot_item)? {
             // 801-849.
             if !stack_is_empty(rt, &carried)? {
@@ -3264,19 +3484,86 @@ fn click_override_is_false(rt: &mut Runtime<'_, impl Host>, stack: &Value) -> R<
 }
 
 /// 26.3 `AbstractContainerMenu.tryItemClickBehaviourOverride` offsets 0-64: the carried
-/// stack's `overrideStackedOnOther`, then the slot stack's `overrideOtherStackedOnMe`, each
-/// behind `isItemEnabled(level.enabledFeatures())`. Answered only when both are `Item`'s own
-/// `false`; anything else (a bundle, a jar item's override) counts.
+/// stack's `overrideStackedOnOther(slot, action, player)`, then the slot stack's
+/// `overrideOtherStackedOnMe(carried, slot, action, player, createCarriedSlotAccess())`, each
+/// behind `isItemEnabled(level.enabledFeatures())`. `Item`'s own `false` is answered without
+/// running anything; a jar item's override runs here, exactly where vanilla runs it, with the
+/// cursor's `SlotAccess` over this menu (`item_parts.rs`). A vanilla bundle's override, a jar
+/// item whose required features may be off, or an override that counted, counts.
+#[allow(clippy::too_many_arguments)]
 fn try_item_click_behaviour_override(
     rt: &mut Runtime<'_, impl Host>,
+    menu: &Value,
+    player: &Value,
+    primary: bool,
+    slot: &Value,
     slot_item: &Value,
     carried: &Value,
 ) -> R<bool> {
-    if click_override_is_false(rt, carried)? && click_override_is_false(rt, slot_item)? {
-        Ok(false)
-    } else {
-        Err(counted())
+    use crate::item_parts::{ItemHook, item_enabled_in_any_level, jar_override_owner};
+    let action = Value::Ref(Some(format!(
+        "enum/net/minecraft/world/inventory/ClickAction/{}",
+        if primary { "PRIMARY" } else { "SECONDARY" }
+    )));
+    for (stack, hook) in [
+        (carried, ItemHook::StackedOnOther),
+        (slot_item, ItemHook::OtherStackedOnMe),
+    ] {
+        if click_override_is_false(rt, stack)? {
+            continue;
+        }
+        // `isItemEnabled(level.enabledFeatures())`: an item outside the vanilla flag needs the
+        // level's features, which the embedder doesn't give.
+        if item_enabled_in_any_level(std_host(rt)?, stack) != Some(true) {
+            return Err(counted());
+        }
+        let item = stack_call(
+            rt,
+            "getItem",
+            "()Lnet/minecraft/world/item/Item;",
+            stack,
+            &[],
+        )?;
+        // A vanilla bundle's own override isn't run here.
+        let Some(owner) = jar_override_owner(rt, &item, hook)? else {
+            return Err(counted());
+        };
+        let (name, descriptor) = hook.method();
+        let handled = match hook {
+            ItemHook::StackedOnOther => exact(rt, |rt| {
+                Ok(rt.invoke(
+                    &owner,
+                    name,
+                    descriptor,
+                    Some(item.clone()),
+                    &[stack.clone(), slot.clone(), action.clone(), player.clone()],
+                )?)
+            })?,
+            _ => {
+                let access = crate::item_parts::menu_carried_access(menu);
+                exact(rt, |rt| {
+                    Ok(rt.invoke(
+                        &owner,
+                        name,
+                        descriptor,
+                        Some(item.clone()),
+                        &[
+                            stack.clone(),
+                            carried.clone(),
+                            slot.clone(),
+                            action.clone(),
+                            player.clone(),
+                            access.handle.clone(),
+                        ],
+                    )?)
+                })?
+            }
+        };
+        if as_bool(&handled)? {
+            return Ok(true);
+        }
     }
+    Ok(false)
 }
 
 /// `doClick` offsets 1081-1380: `SWAP` with a hotbar slot or the offhand.
@@ -4752,7 +5039,7 @@ fn list_values(rt: &mut Runtime<'_, impl Host>, list: &Value) -> R<Vec<Value>> {
     if *list == Value::Ref(None) {
         return Err(npe());
     }
-    rt.collection_elements(list).map_err(|_| Flow::Counted)
+    rt.collection_elements(list).map_err(|_| counted())
 }
 
 // ---------------------------------------------------------------------------
@@ -5194,7 +5481,7 @@ pub(crate) fn run_init_menu<H: Host>(
     match init_menu(rt, menu) {
         Ok(()) => Ok(true),
         Err(Flow::Java(error)) => Err(error),
-        Err(Flow::Counted) => {
+        Err(Flow::Counted { .. }) => {
             rt.host.unknown_operand_call(&mref(
                 SERVER_PLAYER,
                 "initMenu",
@@ -5278,6 +5565,34 @@ pub(crate) fn fill_inventory(host: &mut StdHost, inventory: &Value, facts: &Menu
 }
 
 /// The `Inventory` object's stacks, in the facts' layout (36 or 43 entries).
+/// The stack `inventory` (an `Inventory` model) holds at `index` (`items` 0-35, then the
+/// equipment 36-42), from Decaf's state.
+pub(crate) fn inventory_item(host: &StdHost, inventory: &Value, index: i32) -> Option<Value> {
+    let key = expect_ref(inventory)?;
+    let Some(menu_models::Object::Inventory {
+        contents: Some(contents),
+        ..
+    }) = host.menu_states.get(key)
+    else {
+        return None;
+    };
+    let index = usize::try_from(index).ok()?;
+    match index.checked_sub(menu_models::INVENTORY_ITEMS) {
+        None => contents.items.get(index).cloned(),
+        Some(equipment) => contents.equipment.as_ref()?.get(equipment).cloned(),
+    }
+}
+
+/// Record `effect` on the running call (`record` without the interpreter), for the item-part
+/// player façade (`item_parts.rs`).
+pub(crate) fn record_effect(host: &mut StdHost, effect: LiveMenuEffect) {
+    let quiet = draws_no_level_random(&effect);
+    if let Some(active) = host.block_use.active_use.as_mut() {
+        active.live_effects.push(effect);
+    }
+    host.note_deferred_effect(quiet);
+}
+
 pub(crate) fn inventory_out(
     host: &StdHost,
     inventory: &Value,
@@ -5363,7 +5678,7 @@ pub(crate) fn invoke_helper<H: Host>(
     match result {
         Ok(value) => Ok(value),
         Err(Flow::Java(error)) => Err(error),
-        Err(Flow::Counted) => rt.host.unknown_operand_call(r).map(Some),
+        Err(Flow::Counted { .. }) => rt.host.unknown_operand_call(r).map(Some),
     }
 }
 
@@ -5751,6 +6066,12 @@ impl NativeJar {
         let level = game_object::server_value(format!("game/level/{dimension}"));
         let player_value = block_use::server_player_value(player);
         fill_inventory(host, &inventory, facts);
+        // The embedder's cursor, when it moved the stack itself (a close that already put it
+        // back into the inventory): whether a non-empty Java cursor was replaced.
+        let carried_replaced = facts
+            .carried
+            .as_ref()
+            .is_some_and(|carried| replace_carried(host, &menu, carried));
         // The block at the menu's access position, for `stillValid`'s `getBlockState`.
         let block = access_pos.and_then(|pos| {
             let (id, properties) = facts.access_block.as_ref()?;
@@ -5777,6 +6098,7 @@ impl NativeJar {
             menu_effects: Vec::new(),
             facts: Some(facts.clone()),
             live_effects: Vec::new(),
+            wrapped_click_cause: None,
         });
         if closing {
             // The window is gone; the menu stays installed until `doCloseContainer` offset 19.
@@ -5787,8 +6109,22 @@ impl NativeJar {
             roots.push(state.clone());
         }
         let mut handled = false;
+        let mut stopped_at_counted_step = None;
         let call_result = self.with_persistent_runtime_with_budget(host, &roots, budget, |rt| {
-            handled = run_call(rt, &menu, &player_value, call)?;
+            // A close whose cursor the embedder already put back: vanilla's `removed` would put
+            // it back itself (`AbstractContainerMenu.removed` offsets 0-38), which the embedder
+            // did, so the menu's own `removed` is exact. A jar `removed` override could read the
+            // cursor before `super.removed` and see it empty where Java's would not: counted.
+            if closing
+                && carried_replaced
+                && rt
+                    .jvm_selected_jar_body(&mref(ACM, "removed", D_PLAYER_V), 0xb6, Some(&menu))?
+                    .is_some()
+            {
+                rt.host
+                    .unknown_operand_call(&mref(SERVER_PLAYER, "doCloseContainer", "()V"))?;
+            }
+            handled = run_call(rt, &menu, &player_value, call, &mut stopped_at_counted_step)?;
             Ok(Value::Void)
         });
         let finished_active = host.block_use.active_use.take();
@@ -5796,8 +6132,14 @@ impl NativeJar {
         host.rewind_call_log(mark);
         let (unknown_host_calls, unknown_host_call_count) =
             block_use::unknown_calls_since(host, &unknowns_before);
-        let (effects, menu_effects) = finished_active
-            .map(|active| (active.live_effects, active.menu_effects))
+        let (effects, menu_effects, wrapped_click_cause) = finished_active
+            .map(|active| {
+                (
+                    active.live_effects,
+                    active.menu_effects,
+                    active.wrapped_click_cause,
+                )
+            })
             .unwrap_or_default();
         let still_held = host
             .block_use
@@ -5819,9 +6161,310 @@ impl NativeJar {
             handled,
             unknown_host_calls,
             unknown_host_call_count,
-            failure: call_result.err().map(|error| error.to_string()),
+            stopped_at_counted_step,
+            failure: call_result
+                .err()
+                .map(|error| failure_line(&error, wrapped_click_cause.as_deref())),
         }))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Menu-type declarations (the layout an embedder's menu type needs)
+// ---------------------------------------------------------------------------
+
+/// The size `Container.getMaxStackSize()` answers (`server-26.3.jar`: `bipush 99`), which
+/// `SimpleContainer`, `ResultContainer` and the combiner's anonymous containers inherit, and
+/// which `Slot.getMaxStackSize()` returns for each of their slots.
+const CONTAINER_MAX_STACK_SIZE: i64 = 99;
+
+/// What one menu slot shows, as an embedder lays a menu type out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuSlotRole {
+    /// A slot of the menu's own vanilla container (`SimpleContainer`, `ResultContainer`, the
+    /// combiner's), holding `Slot.getMaxStackSize()` (99); `input` for a combiner input slot
+    /// (`ItemCombinerMenu$2`).
+    Owned { input: bool },
+    /// The player's `Inventory` slot `.0`.
+    Player(i32),
+}
+
+/// A menu's slot layout and data slot count, for a menu type's declaration or a live menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuLayout {
+    pub slots: Vec<MenuSlotRole>,
+    pub data_slots: usize,
+}
+
+impl MenuLayout {
+    /// The menu's own slots (the owned ones come first).
+    pub fn owned_slots(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|role| matches!(role, MenuSlotRole::Owned { .. }))
+            .count()
+    }
+
+    /// As a Sunrise content menu declaration (`data/<ns>/sunrise/menu/<path>.json`): one owned
+    /// slot per container slot, the standard player group when the menu has it, the combiner's
+    /// input slots as `inputs`, and the data slots. No `results`: a declared result makes Sunrise
+    /// return the inputs itself on close, where the Java menu's own `removed` decides that.
+    pub fn declaration(&self) -> serde_json::Value {
+        let owned = self.owned_slots();
+        let inputs: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, role)| matches!(role, MenuSlotRole::Owned { input: true }))
+            .map(|(index, _)| index)
+            .collect();
+        let mut file = serde_json::Map::new();
+        file.insert("slots".into(), owned.into());
+        if owned > 0 {
+            file.insert(
+                "owned_slots".into(),
+                vec![CONTAINER_MAX_STACK_SIZE; owned].into(),
+            );
+        }
+        if !inputs.is_empty() {
+            file.insert("inputs".into(), inputs.into());
+        }
+        file.insert("player_inventory".into(), (self.slots.len() > owned).into());
+        if self.data_slots > 0 {
+            file.insert("data_slots".into(), self.data_slots.into());
+        }
+        serde_json::Value::Object(file)
+    }
+}
+
+/// One `MenuType` a jar registered, as an embedder needs to declare it before any menu opens:
+/// the layout every menu its `MenuSupplier` builds has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuTypeDeclaration {
+    /// The registry id (`minecraft:menu`).
+    pub id: String,
+    /// The layout ([`MenuLayout::declaration`] is its Sunrise file), or why it can't be declared.
+    pub layout: Result<MenuLayout, String>,
+}
+
+/// Classify a built `menu`'s slots, whose player slots show `inventory`. Exact only for vanilla
+/// slot and container classes (`Slot` and the combiner's own, `SimpleContainer`,
+/// `ResultContainer`): a jar `Slot` or `Container` can answer its own stack size and rules. The
+/// container slots come first, then the player's 36 in `addStandardInventorySlots` order (27
+/// main, then the hotbar), the order Sunrise appends them in, so a Java slot index is the
+/// embedder's slot index.
+fn classify_layout(host: &StdHost, menu: &Value, inventory: &Value) -> Result<MenuLayout, String> {
+    let Some(menu_models::Object::Menu(state)) =
+        expect_ref(menu).and_then(|key| host.menu_states.get(key))
+    else {
+        return Err("its menu is not one Decaf models".to_owned());
+    };
+    let data_slots = state.live.data_slots.len();
+    let slots = menu_models::menu_broadcast_slots(&host.menu_states, menu)
+        .ok_or_else(|| "its slots are not ones Decaf models".to_owned())?;
+    let mut roles = Vec::with_capacity(slots.len());
+    let mut player = Vec::new();
+    let mut storages = std::collections::BTreeSet::new();
+    for slot in &slots {
+        let slot_class = jar_object::object_class(&slot.slot).unwrap_or("?");
+        if !matches!(slot_class, SLOT | ICM_INPUT_SLOT | ICM_RESULT_SLOT) {
+            return Err(format!(
+                "slot {} is a {slot_class}, whose own rules a declaration can't carry",
+                slot.index
+            ));
+        }
+        if slot.container == *inventory {
+            player.push(slot.container_slot);
+            roles.push(MenuSlotRole::Player(slot.container_slot));
+            continue;
+        }
+        if !player.is_empty() {
+            return Err(format!(
+                "container slot {} comes after player inventory slots",
+                slot.index
+            ));
+        }
+        let container_class = jar_object::object_class(&slot.container).unwrap_or("?");
+        if !matches!(
+            container_class,
+            SIMPLE_CONTAINER | RESULT_CONTAINER | ICM_INPUT_CONTAINER | ICM_RESULT_CONTAINER
+        ) {
+            return Err(format!(
+                "slot {} shows a {container_class}, whose stack size a declaration can't carry",
+                slot.index
+            ));
+        }
+        if !storages.insert((format!("{:?}", slot.container), slot.container_slot)) {
+            return Err(format!(
+                "slot {} shows storage another slot already shows",
+                slot.index
+            ));
+        }
+        roles.push(MenuSlotRole::Owned {
+            input: slot_class == ICM_INPUT_SLOT,
+        });
+    }
+    let standard: Vec<i32> = (9..36).chain(0..9).collect();
+    if !player.is_empty() && player != standard {
+        return Err("its player slots are not vanilla's 27 main slots then the hotbar".to_owned());
+    }
+    Ok(MenuLayout {
+        slots: roles,
+        data_slots,
+    })
+}
+
+impl StdHost {
+    /// The layout of the Java menu Decaf holds for `uuid` (what [`MenuLayout::declaration`]
+    /// declares for a menu type), read from Decaf's own state: an embedder compares it with the
+    /// menu type it declared before showing the menu. `Err` when no menu is held or its layout
+    /// isn't one a declaration carries.
+    pub fn held_menu_layout(&self, uuid: u128) -> Result<MenuLayout, String> {
+        let entry = self
+            .block_use
+            .players
+            .get(&uuid)
+            .ok_or_else(|| "no menu is held".to_owned())?;
+        let open = entry
+            .open
+            .as_ref()
+            .ok_or_else(|| "no menu is held".to_owned())?;
+        let inventory = entry
+            .inventory
+            .as_ref()
+            .ok_or_else(|| "the menu's inventory is unknown".to_owned())?;
+        classify_layout(self, &open.menu, inventory)
+    }
+}
+
+impl NativeJar {
+    /// Each `MenuType` the jar registered under its own namespace, with the layout every menu its
+    /// `MenuSupplier` builds has: declared only when `menu_structure` proves from the bytecode that
+    /// the layout can't depend on the player, inventory, level or static state, and then read
+    /// off one construction (`MenuType.create(0, inventory)`, as a server player's). Every other
+    /// type gets the reason it can't be declared, never a guessed layout.
+    pub fn menu_type_declarations(&self, host: &mut StdHost) -> Vec<MenuTypeDeclaration> {
+        let types: Vec<(String, Value)> = host
+            .registrations()
+            .iter()
+            .filter(|entry| entry.registry == "minecraft:menu")
+            .filter(|entry| !entry.id.starts_with("minecraft:"))
+            .map(|entry| (entry.id.clone(), entry.value.clone()))
+            .collect();
+        types
+            .into_iter()
+            .map(|(id, menu_type)| MenuTypeDeclaration {
+                layout: self.menu_type_layout(host, menu_type),
+                id,
+            })
+            .collect()
+    }
+
+    fn menu_type_layout(&self, host: &mut StdHost, menu_type: Value) -> Result<MenuLayout, String> {
+        let before = host.unknown_host_call_count();
+        let (menu, inventory) = self.build_menu_for_declaration(host, menu_type)?;
+        if host.unknown_host_call_count() != before {
+            return Err("building its menu leaned on an unmodelled call".to_owned());
+        }
+        if menu == Value::Ref(None) {
+            return Err("its MenuSupplier returned null".to_owned());
+        }
+        classify_layout(host, &menu, &inventory)
+    }
+
+    /// `MenuType.create(0, inventory)` (26.3 offsets 0-11: the type's `MenuSupplier`) for a
+    /// server player of no one in particular, in the overworld, once `menu_structure` found its
+    /// layout fixed: the menu and the `Inventory` its player slots show. A server player's, since
+    /// that is the menu the live-menu bridge runs and a constructor may read
+    /// `inventory.player.level()` (Runes' does), which only the server side of a block use
+    /// answers here.
+    fn build_menu_for_declaration(
+        &self,
+        host: &mut StdHost,
+        menu_type: Value,
+    ) -> Result<(Value, Value), String> {
+        let player_data = BlockUsePlayerData {
+            uuid: 0,
+            name: "Player".to_owned(),
+            entity_id: None,
+            incarnation: None,
+            container: PlayerContainer::Inventory,
+            sneaking: false,
+            spectator: false,
+            main_hand: None,
+            off_hand: None,
+        };
+        let dimension = "minecraft:overworld";
+        let level = game_object::server_value(format!("game/level/{dimension}"));
+        let player = block_use::server_player_value(&player_data);
+        let inventory = menu_models::allocate_inventory(
+            &mut host.menu_states,
+            &mut host.next_menu_object,
+            player.clone(),
+        );
+        let previous_active = host.block_use.active_use.replace(ActiveBlockUse {
+            side: BlockUseSide::Server,
+            dimension: dimension.to_owned(),
+            level: level.clone(),
+            block: None,
+            player: player.clone(),
+            player_data,
+            player_inventory: inventory.clone(),
+            container: PlayerContainer::Inventory,
+            menu_effects: Vec::new(),
+            facts: None,
+            live_effects: Vec::new(),
+            wrapped_click_cause: None,
+        });
+        let roots = [menu_type.clone(), level, player, inventory.clone()];
+        let mut refusal = None;
+        let built = self.with_persistent_runtime(host, &roots, |runtime| {
+            if let Err(reason) = crate::menu_structure::check(runtime, &menu_type) {
+                refusal = Some(reason);
+                return Ok(Value::Ref(None));
+            }
+            let create = mref(
+                menu_models::MENU_TYPE,
+                "create",
+                "(ILnet/minecraft/world/entity/player/Inventory;)Lnet/minecraft/world/inventory/AbstractContainerMenu;",
+            );
+            runtime
+                .invoke_menu_model(&create, &menu_type, &[Value::Int(0), inventory.clone()])?
+                .ok_or_else(|| {
+                    NativeError::Metadata("MenuType was not constructed with a MenuSupplier".into())
+                })
+        });
+        host.block_use.active_use = previous_active;
+        if let Some(reason) = refusal {
+            return Err(reason);
+        }
+        let menu =
+            built.map_err(|error| format!("its MenuSupplier did not build a menu: {error}"))?;
+        Ok((menu, inventory))
+    }
+}
+
+/// Start the held `menu` from the embedder's cursor `carried` ([`MenuPlayerFacts::carried`]): a
+/// stack equal to the menu's own keeps the menu's Java object. Answers whether a non-empty
+/// cursor was replaced by a different stack.
+fn replace_carried(host: &mut StdHost, menu: &Value, carried: &Value) -> bool {
+    let Some(key) = expect_ref(menu).cloned() else {
+        return false;
+    };
+    let old = match host.menu_states.get(&key) {
+        Some(menu_models::Object::Menu(state)) => state.live.carried.clone(),
+        _ => return false,
+    };
+    if same_stack(host, &old, carried) {
+        return false;
+    }
+    // An opaque or unmodelled old cursor counts as non-empty: it may have held something.
+    let old_non_empty =
+        recipe_models::extract_stack_components(host, &old).is_none_or(|stack| stack.count > 0);
+    if let Some(menu_models::Object::Menu(state)) = host.menu_states.get_mut(&key) {
+        state.live.carried = carried.clone();
+    }
+    old_non_empty
 }
 
 /// The held menu's carried stack and slot contents, read from Decaf's own state (a slot or
@@ -5889,11 +6532,17 @@ fn held_menu_contents(host: &StdHost, menu: &Value) -> (Option<Value>, Option<Ve
 }
 
 /// One live-menu call on the held `menu`; `Ok(true)` when vanilla's handler acted on it.
+///
+/// A call that stops at a counted step is counted as a whole under its outer method (the
+/// packet handler, `ServerPlayer.tick` or `doTick`). When that step was a call that counted on
+/// its own ([`Flow::Counted`]'s `nested`), the outer count records only where the call stopped,
+/// and `stopped` is set to its key, so an embedder never reports it as one more unmodelled call.
 fn run_call<H: Host>(
     rt: &mut Runtime<'_, H>,
     menu: &Value,
     player: &Value,
     call: LiveCall<'_>,
+    stopped: &mut Option<String>,
 ) -> Result<bool, NativeError> {
     let outer = match call {
         LiveCall::Click(_) => mref(
@@ -5919,8 +6568,14 @@ fn run_call<H: Host>(
     match result {
         Ok(handled) => Ok(handled),
         Err(Flow::Java(error)) => Err(error),
-        Err(Flow::Counted) => {
+        Err(Flow::Counted { nested }) => {
             rt.host.unknown_operand_call(&outer)?;
+            if nested {
+                *stopped = Some(format!(
+                    "{}#{}{}",
+                    outer.owner, outer.name, outer.descriptor
+                ));
+            }
             Ok(true)
         }
     }

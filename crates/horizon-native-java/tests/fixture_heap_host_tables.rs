@@ -5,8 +5,9 @@
 //! collector, so `System.getProperties()` lost what a jar put into it after
 //! a collection, and every fresh map's views stayed cached forever.
 //!
-//! `fixtures/heap_host_tables/demo/Rc226d.java` runs unchanged on both sides
-//! (its `main` on Java 25 is `java25.txt`); `Roots.java` needs Fabric's
+//! `fixtures/heap_host_tables/demo/Rc226d.java` and `SubListTick.java` run
+//! unchanged on both sides (their `main`s on Java 25 are `java25.txt`);
+//! `Roots.java` needs Fabric's
 //! loader, so its answer is the one before any collection, which a
 //! collection must not change.
 
@@ -51,6 +52,10 @@ fn fixture() -> javac_fixture::Fixture {
         (
             "demo/Rc226d.java".to_owned(),
             include_str!("fixtures/heap_host_tables/demo/Rc226d.java").to_owned(),
+        ),
+        (
+            "demo/SubListTick.java".to_owned(),
+            include_str!("fixtures/heap_host_tables/demo/SubListTick.java").to_owned(),
         ),
         (
             "demo/Roots.java".to_owned(),
@@ -106,8 +111,30 @@ fn what_a_jar_keeps_in_cached_collections_survives_collections() {
         call(&fixture, &mut host, "demo/Rc226d", "check"),
         expected("check")
     );
+    let license_refused = |host: &mut StdHost| {
+        let before = host.unknown_host_call_count();
+        let error = fixture
+            .jar
+            .invoke_method(
+                "demo/Roots",
+                "checkLicense",
+                "()Ljava/lang/String;",
+                None,
+                host,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                horizon_native_java::NativeError::UnknownValueUsed { .. }
+            ),
+            "{error:?}"
+        );
+        assert!(host.unknown_host_call_count() > before);
+    };
     let roots = call(&fixture, &mut host, "demo/Roots", "check");
-    assert_eq!(roots, "true|/horizon/mods/moda|true|1|true");
+    assert_eq!(roots, "true|/horizon/mods/moda|true|1");
+    license_refused(&mut host);
     for round in 1..=3 {
         for _ in 0..40 {
             call(&fixture, &mut host, "demo/Rc226d", "garbage");
@@ -122,6 +149,7 @@ fn what_a_jar_keeps_in_cached_collections_survives_collections() {
             roots,
             "round {round}"
         );
+        license_refused(&mut host);
     }
     assert_eq!(
         host.unknown_host_calls(),
@@ -152,5 +180,31 @@ fn a_fresh_maps_views_go_with_the_map() {
         most = most.max(host.cached_collection_count());
     }
     assert!(most < 10_000, "{most} cached collections");
+    assert!(host.unknown_host_calls().is_empty());
+}
+
+/// A fresh sub-list per call keeps no class row once the list is collected: the host's
+/// `getClass` answer for a sub-list (`sub_list_class_names`) follows the live lists, not how
+/// many were made. Unpruned, a pouch tooltip's per-frame `subList` left one row a draw for good
+/// (#609 round 5, about 116 bytes a draw). Every call answers Java 25's classes.
+#[test]
+fn a_fresh_sub_lists_class_goes_with_the_list() {
+    let fixture = fixture();
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let oracle = expected("subListTick");
+    let mark = host.call_log_mark();
+    let collections = host.collection_count();
+    let mut most = 0;
+    for call_number in 0..20_000 {
+        assert_eq!(
+            call(&fixture, &mut host, "demo/SubListTick", "tick"),
+            oracle,
+            "call {call_number}"
+        );
+        host.rewind_call_log(mark);
+        most = most.max(host.sub_list_class_count());
+    }
+    assert!(host.collection_count() > collections + 2, "collections ran");
+    assert!(most < 5_000, "{most} sub-list classes kept");
     assert!(host.unknown_host_calls().is_empty());
 }

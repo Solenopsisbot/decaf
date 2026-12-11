@@ -1,0 +1,1 @@
+{"schemaVersion":1,"id":"reflectionprobe","version":"1.0.0","entrypoints":{"main":["probe.Probe"]},"mixins":["probe.mixins.json"]}

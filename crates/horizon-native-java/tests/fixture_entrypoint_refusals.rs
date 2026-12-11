@@ -10,7 +10,7 @@
 #[path = "support/scratch.rs"]
 mod scratch;
 
-use horizon_native_java::{NativeJar, StdHost, Value};
+use horizon_native_java::{NativeError, NativeJar, StdHost, Value};
 use std::{collections::BTreeMap, fs, io::Write, path::Path, process::Command};
 use zip::write::SimpleFileOptions;
 
@@ -586,8 +586,12 @@ public final class Main {
     }
     public static void main() {
         Handler first = HANDLERS.computeIfAbsent("demo", Handler::new);
-        Probe.check("modid", "demo".equals(first.modid));
-        Probe.check("cached", HANDLERS.computeIfAbsent("demo", Handler::new) == first);
+        boolean modid = "demo".equals(first.modid);
+        boolean cached = HANDLERS.computeIfAbsent("demo", Handler::new) == first;
+        // Probe is deliberately omitted from the jar. Observe both answers
+        // before calling an opaque reporter that could mutate jar statics.
+        Probe.check("modid", modid);
+        Probe.check("cached", cached);
     }
 }
 "#,
@@ -799,7 +803,7 @@ public final class Main {
 /// never answers null in the game, and mods `requireNonNull` what they
 /// register from it.
 #[test]
-fn game_builder_chains_never_answer_null() {
+fn counted_game_builder_chains_refuse_instead_of_observing_a_placeholder() {
     let mut sources = BTreeMap::new();
     sources.insert(
         "net/minecraft/world/item/CreativeModeTab.java",
@@ -827,17 +831,27 @@ public final class Main {
 }
 "#,
     );
-    assert_eq!(
-        run(
-            "builder",
-            sources,
-            &[
-                "net/minecraft/world/item/CreativeModeTab.class",
-                "net/minecraft/world/item/CreativeModeTab$Builder.class",
-            ],
-        ),
-        all_true(&["built"])
+    let jar = NativeJar::from_path(&build_jar(
+        "builder",
+        sources,
+        &[],
+        &[
+            "net/minecraft/world/item/CreativeModeTab.class",
+            "net/minecraft/world/item/CreativeModeTab$Builder.class",
+        ],
+    ))
+    .unwrap();
+    let mut host = jar.seed_host(StdHost::new());
+    let error = jar
+        .execute("demo.Main", Some("main"), "main", &mut host)
+        .unwrap_err();
+    assert!(
+        matches!(error, NativeError::UnknownValueUsed { ref call }
+        if call.owner == "net/minecraft/world/item/CreativeModeTab" && call.name == "builder"),
+        "{error:?}"
     );
+    assert_eq!(host.unknown_host_call_count(), 1);
+    assert!(checks(&host).is_empty());
 }
 
 /// Reflection a config registry and a service binder use: listing a type's

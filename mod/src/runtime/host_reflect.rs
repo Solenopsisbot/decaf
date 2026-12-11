@@ -135,7 +135,7 @@ impl PublicMethod {
 
 /// Whether a class file method is one reflection lists (no `<init>` or
 /// `<clinit>`: the JDK's declared-method list has neither).
-fn is_member_method(method: &crate::runtime::Method) -> bool {
+pub(crate) fn is_member_method(method: &crate::runtime::Method) -> bool {
     method.name != "<init>" && method.name != "<clinit>"
 }
 
@@ -199,8 +199,7 @@ impl Declared {
             access: method.access,
             interface: crate::runtime::jdk_model::class_access_flags(file)
                 .is_some_and(|access| access & ACC_INTERFACE != 0),
-            throws: crate::runtime::neoforge_subscribe::method_exceptions(file, name, descriptor)
-                .unwrap_or_default(),
+            throws: method.exceptions.clone(),
         })
     }
 }
@@ -253,8 +252,8 @@ impl<H: Host> Runtime<'_, H> {
             })
             .map(|method| PublicMethod {
                 class: class.into(),
-                name: method.name.clone(),
-                descriptor: method.descriptor.clone(),
+                name: method.name.to_string(),
+                descriptor: method.descriptor.to_string(),
                 is_static: method.is_static(),
             })
             .collect();
@@ -363,8 +362,8 @@ impl<H: Host> Runtime<'_, H> {
             })
             .map(|method| PublicMethod {
                 class: class.into(),
-                name: method.name.clone(),
-                descriptor: method.descriptor.clone(),
+                name: method.name.to_string(),
+                descriptor: method.descriptor.to_string(),
                 is_static: method.is_static(),
             })
             .collect();
@@ -419,8 +418,8 @@ impl<H: Host> Runtime<'_, H> {
                 &mut list,
                 PublicMethod {
                     class: class.into(),
-                    name: method.name.clone(),
-                    descriptor: method.descriptor.clone(),
+                    name: method.name.to_string(),
+                    descriptor: method.descriptor.to_string(),
                     is_static: method.is_static(),
                 },
             )?;
@@ -498,8 +497,8 @@ impl<H: Host> Runtime<'_, H> {
         for field in file.fields.iter().filter(|field| field.access & 1 != 0) {
             let entry = (
                 class.to_owned(),
-                field.name.clone(),
-                field.descriptor.clone(),
+                field.name.to_string(),
+                field.descriptor.to_string(),
                 field.access,
             );
             if !out.contains(&entry) {
@@ -518,7 +517,10 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     fn field_search(&self, class: &str, name: &str, declared: bool, depth: usize) -> FieldLookup {
-        if !declared && class == "java/lang/Object" {
+        // Enum and its JDK superinterfaces have no public fields (JDK 25).
+        // Finish a public lookup here rather than inventing an unresolved
+        // Field. Declared private fields of Enum still require a lookup.
+        if !declared && matches!(class, "java/lang/Object" | "java/lang/Enum") {
             return FieldLookup::Absent;
         }
         let Some(file) = self.class(class).filter(|_| depth < MAX_FIELD_SEARCH) else {
@@ -529,7 +531,7 @@ impl<H: Host> Runtime<'_, H> {
             .iter()
             .find(|field| field.name == name && (declared || field.access & 1 != 0))
         {
-            return FieldLookup::Found(class.into(), field.descriptor.clone(), field.access);
+            return FieldLookup::Found(class.into(), field.descriptor.to_string(), field.access);
         }
         if declared {
             return FieldLookup::Absent;

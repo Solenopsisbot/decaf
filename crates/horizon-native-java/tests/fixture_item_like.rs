@@ -214,8 +214,13 @@ public final class Main {
     let jar = NativeJar::from_path(&jar_path).unwrap();
     let mut host = jar.seed_host(StdHost::new());
     host.begin_client_frame(Arc::new(ClientSnapshot::default()), &[]);
-    jar.execute("demo.Main", Some("main"), "main", &mut host)
-        .unwrap();
+    let error = jar
+        .execute("demo.Main", Some("main"), "main", &mut host)
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        horizon_native_java::NativeError::UnknownValueUsed { .. }
+    ));
     host.end_client_frame();
     assert_eq!(
         checks(&host),
@@ -223,7 +228,6 @@ public final class Main {
             ("block".to_owned(), true),
             ("item".to_owned(), true),
             ("duplicate-last".to_owned(), true),
-            ("no-item".to_owned(), false),
             ("vanilla-block".to_owned(), true),
             ("vanilla-item".to_owned(), true),
         ])

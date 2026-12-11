@@ -34,12 +34,14 @@
 //! match, never one record per match. The caller turns a counted call into
 //! an unknown host call, never a guessed answer.
 
+mod cursor;
 mod engine;
 pub(crate) mod stack;
 mod syntax;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use cursor::{Compiled, Cursor, Found};
 use engine::{Limits, Matcher, Program};
 
 /// Why a call is outside the modelled subset; the caller counts it.
@@ -147,6 +149,11 @@ impl Regex {
         self.program.groups
     }
 
+    /// Whether the pattern has a quantifier (see [`Program::repeats`]).
+    pub(crate) fn repeats(&self) -> bool {
+        self.program.repeats
+    }
+
     /// The group a name refers to.
     pub(crate) fn named_group(&self, name: &str) -> Option<usize> {
         self.program
@@ -163,6 +170,15 @@ impl Regex {
         Ok(matcher
             .match_at_start(whole)?
             .then(|| Match::owned(&matcher, self)))
+    }
+
+    /// `Matcher.find()` on a fresh matcher: search from position 0. Java's
+    /// first `find` on a fresh matcher is exactly this; repeated finds advance
+    /// past empty matches, but `Predicate.test` is a fresh matcher each time.
+    pub(crate) fn find_anywhere(&self, input: &str) -> R<bool> {
+        let chars = units(input)?;
+        let mut matcher = Matcher::new(&self.program, &chars, Limits::JAVA);
+        matcher.search(0)
     }
 
     /// `Matcher.find()` from a fresh matcher, repeated: each match in order
@@ -427,6 +443,18 @@ pub(crate) fn matches(pattern: &str, input: &str) -> R<bool> {
     Ok(Regex::compile(pattern, 0)?
         .match_start(input, true)?
         .is_some())
+}
+
+/// Whether the engine compiles `pattern` (flags 0): false for a pattern Java
+/// rejects and for one outside the modelled subset, which are not told apart.
+pub(crate) fn compiles(pattern: &str) -> bool {
+    Regex::compile(pattern, 0).is_ok()
+}
+
+/// `Matcher.find()` on a fresh matcher: does the pattern occur anywhere in
+/// the input? This is what `Pattern.asPredicate()`'s `test(Object)` uses.
+pub(crate) fn find(pattern: &str, input: &str) -> R<bool> {
+    Regex::compile(pattern, 0)?.find_anywhere(input)
 }
 
 /// `String.replaceAll` (`all`) / `replaceFirst`.

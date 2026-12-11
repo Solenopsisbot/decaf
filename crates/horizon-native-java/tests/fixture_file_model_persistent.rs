@@ -24,8 +24,8 @@ public final class Probe {
     public static String write() {
         try {
             Files.writeString(Path.of("audit.txt"), "alpha");
-            Files.writeString(Path.of("é.txt"), "é");
-            return new File("audit.txt").getAbsolutePath() + "|" + new File("é.txt").length();
+            Files.writeString(Path.of("utf8.txt"), "é");
+            return new File("audit.txt").getAbsolutePath() + "|" + new File("utf8.txt").length();
         } catch (IOException error) {
             return "write-failed";
         }
@@ -35,7 +35,7 @@ public final class Probe {
         try {
             String text = Files.readString(Path.of("audit.txt"));
             File file = new File("audit.txt");
-            File unicode = new File("é.txt");
+            File unicode = new File("utf8.txt");
             return text + "|" + file.length() + "|" + unicode.length() + "|"
                 + file.getAbsolutePath();
         } catch (IOException error) {
@@ -125,6 +125,7 @@ fn virtual_files_persist_between_callbacks_but_not_fresh_hosts() {
         "alpha|5|2|/horizon/game/audit.txt"
     );
 
+    assert_eq!(host.unknown_host_call_count(), 0);
     let mut fresh = fixture.jar.seed_host(StdHost::new());
     assert_eq!(fixture.text_on(&mut fresh, "missing"), "missing");
 }

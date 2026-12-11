@@ -1,0 +1,2 @@
+true|true|true|true|true|false|true|minecraft:stone|minecraft:diamond|true|true
+net.minecraft.core.Holder$Reference|true|true|true|true|true|true|false|true|true|ResourceKey[minecraft:block / minecraft:stone]|true

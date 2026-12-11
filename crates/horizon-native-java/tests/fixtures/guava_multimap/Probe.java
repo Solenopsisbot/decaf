@@ -208,12 +208,14 @@ public final class Probe {
     try { m.size(); } catch (RuntimeException ignored) {}
     return "done";
   }
+  // Each later read is made, but a counted reference answer is never observed:
+  // it is opaque, and observing it refuses the whole run (it used to be null).
   private static void laterReads(Multimap<String,Integer> m) {
     try { m.size(); } catch (RuntimeException ignored) {}
-    try { m.get("a").size(); } catch (RuntimeException ignored) {}
+    try { m.get("a"); } catch (RuntimeException ignored) {}
     try { m.containsKey("a"); } catch (RuntimeException ignored) {}
-    try { m.asMap().entrySet().iterator().hasNext(); } catch (RuntimeException ignored) {}
-    try { m.entries().size(); } catch (RuntimeException ignored) {}
+    try { m.asMap(); } catch (RuntimeException ignored) {}
+    try { m.entries(); } catch (RuntimeException ignored) {}
   }
   private static String countedMutationReads(int which) {
     ArrayListMultimap<String,Integer> m = ArrayListMultimap.create();
@@ -351,16 +353,39 @@ public final class Probe {
     int sum = 0; for (Integer value : m.get("k")) sum += value;
     return sum + "|" + m.size() + "|" + m.containsKey("k");
   }
+  // Every excluded member is called; no counted reference answer is observed.
   public static String excluded(){
     Multimap<String,Integer> m=ArrayListMultimap.create(); m.put("a",1);
     m.asMap(); m.entries(); m.keySet(); m.keys(); m.values();
-    try { m.entries().iterator(); } catch (NullPointerException ignored) {}
-    try { m.keySet().iterator(); } catch (NullPointerException ignored) {}
     m.replaceValues("a", java.util.List.of(9));
-    m.asMap().remove("a");
     m.equals(m); m.toString();
     m.put(null, 1); m.get(null); m.containsKey(null);
     m.containsEntry(null, 1); m.remove(null, 1);
+    m.removeAll("a");
+    return "done";
+  }
+  // Iterating an excluded member's counted view: the view is opaque, so this
+  // refuses (it used to be a null that threw a catchable NullPointerException).
+  public static String excludedEntriesIterator(){
+    Multimap<String,Integer> m=ArrayListMultimap.create(); m.put("a",1);
+    try { m.entries().iterator(); } catch (NullPointerException ignored) {}
+    return "done";
+  }
+  public static String excludedKeySetIterator(){
+    Multimap<String,Integer> m=ArrayListMultimap.create(); m.put("a",1);
+    try { m.keySet().iterator(); } catch (NullPointerException ignored) {}
+    return "done";
+  }
+  // After the counted replaceValues taints the multimap, asMap() is counted too, so
+  // removing through its opaque view refuses.
+  public static String excludedAsMapRemove(){
+    Multimap<String,Integer> m=ArrayListMultimap.create(); m.put("a",1);
+    m.replaceValues("a", java.util.List.of(9));
+    m.asMap().remove("a");
+    return "done";
+  }
+  public static String excludedRemoveAllIterator(){
+    Multimap<String,Integer> m=ArrayListMultimap.create(); m.put("a",1);
     try { m.removeAll("a").iterator(); } catch (NullPointerException ignored) {}
     return "done";
   }

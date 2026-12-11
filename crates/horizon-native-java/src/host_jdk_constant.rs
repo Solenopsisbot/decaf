@@ -21,6 +21,10 @@
 //!   needs a per-allocation key.
 //! * **`Pattern`** (`final`): key `[serial, text]`, a serial per `compile`: one key one object.
 //!   `toString`/`pattern()` is the text, `equals` identity, `hashCode` identity (counted).
+//! * **`Predicate` from `Pattern.asPredicate()`**: key `[serial, text]`, a serial per call (the
+//!   JDK builds a new lambda each time). Only `test(String)` is answered (`regex_calls.rs`); `toString`,
+//!   `hashCode` and the class are counted (the JDK's is a hidden lambda class, `ClassRule::Unknown`),
+//!   `instanceof` is `Object`/`Predicate` only, `equals` is identity.
 //! * **`ArtifactVersion`** (NeoForge's `DefaultArtifactVersion`, Maven's `ComparableVersion`
 //!   behind it): key its text, class unknown (`ArtifactVersion`, `Comparable` declared).
 //!   `toString` is the text; `equals` is `compareTo == 0`: `true` for one text, counted for two
@@ -81,6 +85,23 @@ const STACK_WALKER_OPTIONS: [&str; 4] = [
     "SHOW_REFLECT_FRAMES",
     "SHOW_HIDDEN_FRAMES",
 ];
+
+/// Complete captured JDK enum universes, in declaration order. Other constant
+/// families in this module are not necessarily enums or complete ordered lists.
+pub(crate) fn enum_values(class: &str) -> Option<Vec<Value>> {
+    match class {
+        "java/util/concurrent/TimeUnit" => {
+            Some(TIME_UNITS.iter().map(|name| time_unit(name)).collect())
+        }
+        "java/lang/StackWalker$Option" => Some(
+            STACK_WALKER_OPTIONS
+                .iter()
+                .map(|name| stack_walker_option(name))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
 
 /// The `StackWalker.Option` enum constant `name`.
 pub(crate) fn stack_walker_option(name: &str) -> Value {
@@ -238,30 +259,76 @@ pub(crate) fn pattern(text: &str) -> Value {
 
 static NEXT_MATCHER: AtomicU64 = AtomicU64::new(0);
 
+/// The serial the next `matcher` call takes: every matcher made so far has a smaller one.
+pub(crate) fn next_matcher_serial() -> u64 {
+    NEXT_MATCHER.load(Ordering::Relaxed)
+}
+
 /// `pattern.matcher(input)`: a new `Matcher` object per call, holding the pattern
-/// text and the input. Only `matches()` is answered (`jdk_model.rs`); every other
-/// `Matcher` method is counted.
-pub(crate) fn matcher(pattern: &str, input: &str) -> Value {
+/// text and the input. `fixed` says the input is a `String`, which never changes;
+/// a `StringBuilder`'s text is copied, so a later append would show in Java's
+/// matcher but not here. The calls it answers, and its search state, are
+/// `regex_matcher.rs`'s; every other `Matcher` method is counted.
+pub(crate) fn matcher(pattern: &str, input: &str, fixed: bool) -> Value {
     Value::Host(HostRef::of_values(
         HostKind::RegexMatcher,
         &[
             Value::Long(NEXT_MATCHER.fetch_add(1, Ordering::Relaxed) as i64),
             Value::Ref(Some(pattern.to_owned())),
             Value::Ref(Some(input.to_owned())),
+            Value::Int(i32::from(fixed)),
         ],
     ))
 }
 
-/// The pattern text and input of a `Matcher` handle.
-pub(crate) fn matcher_parts(value: &Value) -> Option<(String, String)> {
+/// What a `Matcher` handle holds (see [`matcher`]).
+pub(crate) struct MatcherParts {
+    pub(crate) serial: u64,
+    pub(crate) pattern: String,
+    pub(crate) input: String,
+    pub(crate) fixed: bool,
+}
+
+/// A matcher's serial and whether its input is fixed, without copying the
+/// pattern and the input: what every call on a matcher needs, however long
+/// its text.
+pub(crate) fn matcher_identity(value: &Value) -> Option<(u64, bool)> {
     let Value::Host(handle) = value else {
         return None;
     };
     if handle.kind() != HostKind::RegexMatcher {
         return None;
     }
-    match <[Value; 3]>::try_from(handle.values()?) {
-        Ok([_, Value::Ref(Some(pattern)), Value::Ref(Some(input))]) => Some((pattern, input)),
+    match handle.held() {
+        [Value::Long(serial), _, _, Value::Int(fixed)] => Some((*serial as u64, *fixed != 0)),
+        // A handle rebuilt from its key holds nothing: read it back.
+        [] => matcher_parts(value).map(|parts| (parts.serial, parts.fixed)),
+        _ => None,
+    }
+}
+
+/// The parts of a `Matcher` handle.
+pub(crate) fn matcher_parts(value: &Value) -> Option<MatcherParts> {
+    let Value::Host(handle) = value else {
+        return None;
+    };
+    if handle.kind() != HostKind::RegexMatcher {
+        return None;
+    }
+    match <[Value; 4]>::try_from(handle.values()?) {
+        Ok(
+            [
+                Value::Long(serial),
+                Value::Ref(Some(pattern)),
+                Value::Ref(Some(input)),
+                Value::Int(fixed),
+            ],
+        ) => Some(MatcherParts {
+            serial: serial as u64,
+            pattern,
+            input,
+            fixed: fixed != 0,
+        }),
         _ => None,
     }
 }
@@ -276,6 +343,35 @@ pub(crate) fn pattern_text(value: &Value) -> Option<String> {
 
 fn handle_pattern(handle: &HostRef) -> Option<String> {
     if handle.kind() != HostKind::RegexPattern {
+        return None;
+    }
+    match <[Value; 2]>::try_from(handle.values()?) {
+        Ok([_, Value::Ref(Some(text))]) => Some(text),
+        _ => None,
+    }
+}
+
+static NEXT_PREDICATE: AtomicU64 = AtomicU64::new(0);
+
+/// `pattern.asPredicate()`: a new `Predicate` object (a serial per call, as the
+/// JDK allocates a new lambda each time) carrying the pattern's text, so its
+/// `test` can run the same `java_regex` engine `Matcher#matches` uses.
+pub(crate) fn predicate(pattern: &str) -> Value {
+    Value::Host(HostRef::of_values(
+        HostKind::RegexPredicate,
+        &[
+            Value::Long(NEXT_PREDICATE.fetch_add(1, Ordering::Relaxed) as i64),
+            Value::Ref(Some(pattern.to_owned())),
+        ],
+    ))
+}
+
+/// The pattern text of a `Predicate` handle.
+pub(crate) fn predicate_text(value: &Value) -> Option<String> {
+    let Value::Host(handle) = value else {
+        return None;
+    };
+    if handle.kind() != HostKind::RegexPredicate {
         return None;
     }
     match <[Value; 2]>::try_from(handle.values()?) {
@@ -379,7 +475,7 @@ pub(crate) const LOCALE_METHODS: Methods =
     };
 
 /// A `Matcher`'s `toString` reports its region and last match, which the model
-/// does not keep, and its hash is an identity hash: both are counted.
+/// keeps only as a search position, and its hash is an identity hash: both are counted.
 pub(crate) const MATCHER_METHODS: Methods = Methods {
     to_string: |_, _| Ok(None),
     hash_code: |_, _| Ok(None),
@@ -388,6 +484,37 @@ pub(crate) const MATCHER_METHODS: Methods = Methods {
 
 pub(crate) const PATTERN_METHODS: Methods = Methods {
     to_string: |handle, _| Ok(handle_pattern(handle)),
+    ..CONSTANT_METHODS
+};
+
+/// The types a `Pattern.asPredicate()` object surely is: its hidden lambda
+/// class implements `Predicate` and nothing else.
+pub(crate) fn predicate_types(_: &str) -> &'static [&'static str] {
+    &["java/util/function/Predicate"]
+}
+
+/// `instanceof`/casts on a `Pattern.asPredicate()` object. The JDK 25 object is
+/// a final hidden lambda class whose superclass is `Object` and whose only
+/// interface is `Predicate` (`getInterfaces()` has the one entry), so it is an
+/// `Object` and a `Predicate` and nothing else; its name and modifiers are not
+/// modelled (`getClass()` is counted).
+fn predicate_instance_of(
+    _: &HostRef,
+    wanted: &str,
+    _: &dyn crate::host_ref::ClassHierarchy,
+) -> Option<bool> {
+    Some(matches!(
+        wanted,
+        "java/lang/Object" | "java/util/function/Predicate"
+    ))
+}
+
+/// A `Predicate` from `Pattern.asPredicate()`: `toString`/`hashCode` and the
+/// class are not modelled (counted); `equals` is identity.
+pub(crate) const PREDICATE_METHODS: Methods = Methods {
+    to_string: |_, _| Ok(None),
+    hash_code: |_, _| Ok(None),
+    instance_of: predicate_instance_of,
     ..CONSTANT_METHODS
 };
 

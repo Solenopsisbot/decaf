@@ -330,6 +330,10 @@ pub enum HostKind {
     ExecutorCallable,
     /// `Executors.defaultThreadFactory()`: key its allocation marker.
     ThreadFactory,
+    /// A `java.util.Base64.Encoder` (`jdk_base64.rs`): key its configuration or allocation key.
+    Base64Encoder,
+    /// A `java.util.Base64.Decoder`: key its variant (`basic`, `url`, `mime`).
+    Base64Decoder,
     /// A `ServiceLoader`: key its service and load serial (`host_services.rs`).
     ServiceLoader,
     /// A `ServiceLoader` iterator: key its serial.
@@ -540,6 +544,9 @@ pub enum HostKind {
     ArtifactVersion,
     /// `java.util.UUID`: key its canonical text (`host_jdk_value.rs`).
     Uuid,
+    /// Fabric Loader's `SemanticVersion`: key its version text, one of the texts
+    /// `fabric_version.rs` has an oracle row for.
+    FabricVersion,
     /// `java.time.Duration`: key its nanoseconds (`host_jdk_value.rs`).
     Duration,
     /// `java.net.URI`: key its text (`host_jdk_value.rs`).
@@ -624,8 +631,13 @@ pub enum HostKind {
     PartDefinition,
     LayerDefinition,
     /// A `java.util.regex.Matcher` from `Pattern.matcher(input)`: a serial (one
-    /// object per call), the pattern text and the input (`host_jdk_constant.rs`).
+    /// object per call), the pattern text, the input and whether the input is a
+    /// `String` (`host_jdk_constant.rs`). Its search state is kept by serial in
+    /// `regex_matcher.rs`.
     RegexMatcher,
+    /// A `java.util.function.Predicate` from `Pattern.asPredicate()`: a serial
+    /// (one object per call) and the pattern text (`host_jdk_constant.rs`).
+    RegexPredicate,
     /// Vanilla's ItemStackTemplate (`host_item_stack_template.rs`).
     ItemStackTemplate,
     /// Vanilla's `DataComponentPatch` (`recipe_models.rs`).
@@ -698,6 +710,8 @@ pub enum HostKind {
     InteractionResult,
     /// Vanilla 26.3 `InteractionResult$ItemContext` record (`block_use.rs`).
     InteractionItemContext,
+    /// Opaque reference returned by a counted host call. Key encodes its MethodRef.
+    UnknownValue,
 }
 
 /// How a kind's Java class follows from its key.
@@ -1775,6 +1789,27 @@ const KINDS: &[KindInfo] = &[
         methods: &crate::host_executors::OBJECT_METHODS,
     },
     KindInfo {
+        kind: HostKind::Base64Encoder,
+        tag: "b64enc",
+        class: ClassRule::Unknown {
+            declared: crate::jdk_base64::encoder_types,
+        },
+        // One per key: the three shared encoders have their own keys, every other encoder
+        // is allocated per call.
+        canonical: always_canonical,
+        methods: &crate::jdk_base64::OBJECT_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::Base64Decoder,
+        tag: "b64dec",
+        class: ClassRule::Unknown {
+            declared: crate::jdk_base64::decoder_types,
+        },
+        // The three decoders are shared.
+        canonical: always_canonical,
+        methods: &crate::jdk_base64::OBJECT_METHODS,
+    },
+    KindInfo {
         kind: HostKind::ServiceLoader,
         tag: "svl",
         class: ClassRule::Unknown {
@@ -2548,6 +2583,16 @@ const KINDS: &[KindInfo] = &[
         methods: &crate::host_jdk_value::UUID_METHODS,
     },
     KindInfo {
+        kind: HostKind::FabricVersion,
+        tag: "fver",
+        class: ClassRule::Unknown {
+            declared: crate::fabric_version::declared_types,
+        },
+        // A mod's version object; another with the same text may be another object.
+        canonical: never_canonical,
+        methods: &crate::fabric_version::METHODS,
+    },
+    KindInfo {
         kind: HostKind::Duration,
         tag: "dur",
         class: ClassRule::Fixed("java/time/Duration"),
@@ -2861,6 +2906,20 @@ const KINDS: &[KindInfo] = &[
         methods: &crate::host_jdk_constant::MATCHER_METHODS,
     },
     KindInfo {
+        kind: HostKind::RegexPredicate,
+        tag: "rxp",
+        // The JDK's object is a hidden lambda class (`Pattern$$Lambda/0x...`),
+        // not the interface: its class is not modelled, so `getClass()` and
+        // what follows from it are counted; `instanceof` is exact
+        // (`PREDICATE_METHODS`).
+        class: ClassRule::Unknown {
+            declared: crate::host_jdk_constant::predicate_types,
+        },
+        // A serial per `asPredicate` call.
+        canonical: always_canonical,
+        methods: &crate::host_jdk_constant::PREDICATE_METHODS,
+    },
+    KindInfo {
         kind: HostKind::ItemStackTemplate,
         tag: "ist",
         class: ClassRule::FromKey(|_| "net/minecraft/world/item/ItemStackTemplate"),
@@ -3102,6 +3161,13 @@ const KINDS: &[KindInfo] = &[
         class: ClassRule::Fixed(crate::block_use::INTERACTION_RESULT_ITEM_CONTEXT),
         canonical: always_canonical,
         methods: &crate::block_use::INTERACTION_ITEM_CONTEXT_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::UnknownValue,
+        tag: "unknown",
+        class: ClassRule::Unknown { declared: |_| &[] },
+        canonical: never_canonical,
+        methods: &crate::UNKNOWN_VALUE_METHODS,
     },
 ];
 

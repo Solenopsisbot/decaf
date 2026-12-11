@@ -144,7 +144,7 @@ fn positional_from_hash_of_stays_counted() {
         &mut host,
     );
     assert!(
-        matches!(answer, Ok(Value::Ref(Some(ref text))) if text == "null"),
+        matches!(answer, Err(crate::runtime::NativeError::UnknownValueUsed { .. })),
         "{answer:?}"
     );
     assert_eq!(

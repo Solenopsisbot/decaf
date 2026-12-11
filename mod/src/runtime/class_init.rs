@@ -38,6 +38,23 @@
 //!   0). A constant whose pool entry does not fit the field's type is a
 //!   format error the JVM refuses at load; it is left unassigned here.
 //!
+//! * A `@Mixin` class applied to exactly one jar class has no initialization of its
+//!   own: Mixin moves its static fields onto the target and appends its `<clinit>`
+//!   to the target's (`MixinApplicatorStandard.appendInsns`, before the target
+//!   `<clinit>`'s first `RETURN`). Touching the mixin's statics initializes the
+//!   target, and the target's initialization runs its own `<clinit>`, then each such
+//!   mixin's in apply order, as one initializer: a throw from either makes the
+//!   target erroneous. Mixins on host-modelled game classes (whose initializers ran
+//!   in the game, not here) and multi-target mixins keep their own initialization.
+//!
+//! * A jar class a rejected mixin (`InvalidMixinException`) of a `required` Mixin
+//!   config targets never loads in real Fabric: Mixin rethrows, and Knot fails the
+//!   class load with `RuntimeException: Mixin transformation of <class> failed`.
+//!   The jar's own references to it are counted where they resolve it
+//!   (`mixin_class_loading.rs`); an initialization that still reaches it is refused
+//!   here (a later load's behavior is not modelled), or counted when the failure
+//!   depends on a config plugin answer that is not known.
+//!
 //! The state lives in the runtime's initialized-class set, which the host
 //! persists between entrypoints and callbacks. An erroneous class is recorded
 //! there under a key no internal class name can collide with (it starts with a
@@ -48,6 +65,11 @@ use super::*;
 /// Prefix of an erroneous-class record in the initialized-class set:
 /// `\0erroneous\0<internal name>\0<cause>`.
 const ERRONEOUS_PREFIX: &str = "\u{0}erroneous\u{0}";
+/// Whether an initialized-class set entry is an erroneous-class record.
+pub(crate) fn is_erroneous_record(entry: &str) -> bool {
+    entry.starts_with(ERRONEOUS_PREFIX)
+}
+
 /// The cause tag of a class whose `<clinit>` threw a Java exception.
 const JAVA_FAILURE: &str = "java";
 /// The cause tag prefix of a class whose `<clinit>` the interpreter refused.
@@ -58,29 +80,36 @@ const MAX_REFUSAL_CHARS: usize = 512;
 const MAX_INITIALIZED_SUPERINTERFACES: usize = 256;
 
 /// `(name, descriptor, value)` of every static field of a class file that has
-/// a `ConstantValue` attribute whose constant fits the field's type.
-fn static_constant_values(raw: &[u8]) -> Result<Vec<(String, String, Value)>, NativeError> {
-    let mut reader = Reader::new(raw);
-    reader.skip(8)?;
-    let pool = read_pool(&mut reader)?;
+/// a `ConstantValue` attribute whose constant fits the field's type. The value
+/// is `None` for a `String` constant over a lone surrogate (`Cp::LossyString`,
+/// #447): the field has that constant, which no value here can stand for.
+fn static_constant_values(
+    file: &ClassFile,
+) -> Result<Vec<(String, String, Option<Value>)>, NativeError> {
+    let mut reader = file.reader_after_pool().ok_or(NativeError::Truncated)?;
+    let pool = &file.pool;
     reader.skip(6)?; // access, this, super
     let interfaces = reader.u2()? as usize;
     reader.skip(interfaces * 2)?;
     let mut constants = Vec::new();
     for _ in 0..reader.u2()? {
         let access = reader.u2()?;
-        let name = utf8(&pool, reader.u2()?)?;
-        let descriptor = utf8(&pool, reader.u2()?)?;
+        let name = utf8(pool, reader.u2()?)?;
+        let descriptor = utf8(pool, reader.u2()?)?;
         for _ in 0..reader.u2()? {
-            let attribute = utf8(&pool, reader.u2()?)?;
+            let attribute = utf8(pool, reader.u2()?)?;
             let length = reader.u4()? as usize;
             if access & 0x0008 == 0 || attribute != "ConstantValue" || length != 2 {
                 reader.skip(length)?;
                 continue;
             }
             let index = reader.u2()?;
-            if let Some(value) = constant_for_field(&pool, index, &descriptor) {
-                constants.push((name.clone(), descriptor.clone(), value));
+            if descriptor == "Ljava/lang/String;"
+                && matches!(pool.get(index as usize), Some(Cp::LossyString))
+            {
+                constants.push((name.clone(), descriptor.clone(), None));
+            } else if let Some(value) = constant_for_field(pool, index, &descriptor) {
+                constants.push((name.clone(), descriptor.clone(), Some(value)));
             }
         }
     }
@@ -152,14 +181,20 @@ impl<H: Host> Runtime<'_, H> {
         if !self.has_class(class) {
             return Ok(());
         }
+        // An applied mixin's statics are its jar target's (module docs).
+        if let Some(target) = self.merged_initializer_owner(class) {
+            return self.ensure_initialized(&target);
+        }
+        self.refuse_failed_mixin_target(class)?;
         if let Some(cause) = self.erroneous_cause(class) {
             return Err(erroneous_access(class, &cause));
         }
         // Done, or in progress on this (the only) thread: either way the JVM
         // returns at once.
-        if !self.initialized_classes.insert(class.to_owned()) {
+        if self.initialized_classes.contains(class) {
             return Ok(());
         }
+        std::sync::Arc::make_mut(&mut self.initialized_classes).insert(class.to_owned());
         // Step 6: the `ConstantValue` statics, before anything else runs.
         self.assign_constant_values(class)?;
         let supertypes = self.initialize_supertypes(class);
@@ -168,6 +203,7 @@ impl<H: Host> Runtime<'_, H> {
             Err(error) => Err(error),
             Ok(()) => self
                 .run_class_initializer(class)
+                .and_then(|()| self.run_merged_mixin_initializers(class))
                 .map_err(|error| match error {
                     NativeError::UncaughtException {
                         class: thrown,
@@ -178,7 +214,8 @@ impl<H: Host> Runtime<'_, H> {
                 }),
         };
         if let Err(error) = &outcome {
-            self.initialized_classes.remove(class);
+            let initialized = std::sync::Arc::make_mut(&mut self.initialized_classes);
+            initialized.remove(class);
             let cause = match error {
                 NativeError::UncaughtException { .. } => JAVA_FAILURE.to_owned(),
                 refusal => {
@@ -190,8 +227,7 @@ impl<H: Host> Runtime<'_, H> {
                     format!("{REFUSED_FAILURE}{text}")
                 }
             };
-            self.initialized_classes
-                .insert(format!("{}{cause}", erroneous_class_prefix(class)));
+            initialized.insert(format!("{}{cause}", erroneous_class_prefix(class)));
         }
         outcome
     }
@@ -209,7 +245,7 @@ impl<H: Host> Runtime<'_, H> {
         };
         if !file.raw.is_empty() {
             // Validate the attributes now, as preparation would.
-            static_constant_values(&file.raw)?;
+            static_constant_values(file)?;
         }
         Ok(())
     }
@@ -240,10 +276,19 @@ impl<H: Host> Runtime<'_, H> {
         if file.raw.is_empty() {
             return Ok(None);
         }
-        Ok(static_constant_values(&file.raw)?
+        match static_constant_values(file)?
             .into_iter()
             .find(|(field, desc, _)| field == name && desc == descriptor)
-            .map(|(_, _, value)| value))
+        {
+            Some((_, _, Some(value))) => Ok(Some(value)),
+            // javac inlines a constant variable, so only reflection or
+            // hand-made bytecode reads this one: refuse it by name rather
+            // than answer a `null` or the replaced text.
+            Some((_, _, None)) => Err(NativeError::UnknownHostCall(
+                crate::runtime::lossy_string_constant_call(),
+            )),
+            None => Ok(None),
+        }
     }
 
     /// The recorded cause of an erroneous class, or `None`.
@@ -287,6 +332,71 @@ impl<H: Host> Runtime<'_, H> {
             if defaults {
                 self.ensure_initialized(&interface)?;
             }
+        }
+        Ok(())
+    }
+
+    /// The jar class whose initialization stands for `class`'s, when `class` is a
+    /// `@Mixin` applied to that one jar target (module docs). The annotation check keeps
+    /// the mixin index out of every other class's initialization check.
+    #[inline(never)]
+    fn merged_initializer_owner(&self, class: &str) -> Option<String> {
+        let is_mixin = self.class(class).is_some_and(|file| {
+            file.annotations
+                .iter()
+                .any(|annotation| annotation.descriptor == MIXIN_ANNOTATION_DESCRIPTOR)
+        });
+        if !is_mixin {
+            return None;
+        }
+        self.merged_initializer_target(class)
+            .filter(|target| target != class)
+    }
+
+    /// Refuse a jar class a `required` Mixin config's rejected mixin targets (module
+    /// docs): real Fabric fails its class load with a `RuntimeException` from Knot, and
+    /// what a later load does is not modelled, so this is a refusal, not a Java throw.
+    /// The jar's own references to the class are counted before they get here
+    /// (`mixin_class_loading.rs`); this is what is left, a load the jar's code does not
+    /// resolve itself. A failure that depends on a config plugin answer that is not known
+    /// is counted instead, and the class initialises.
+    #[inline(never)]
+    fn refuse_failed_mixin_target(&mut self, class: &str) -> Result<(), NativeError> {
+        let Some(failure) = self.required_mixin_failure(class) else {
+            return Ok(());
+        };
+        if !failure.certain {
+            return self
+                .host
+                .unknown_operand_call(&crate::runtime::MethodRef {
+                    owner: class.to_owned(),
+                    name: "<load>".to_owned(),
+                    descriptor: "()V".to_owned(),
+                })
+                .map(|_| ());
+        }
+        Err(NativeError::Metadata(format!(
+            "jar class {class} fails to load: {}; Mixin rethrows for a required config and Fabric's Knot throws \"Mixin transformation of {} failed\"",
+            failure.reason,
+            class.replace('/', ".")
+        )))
+    }
+
+    /// The `<clinit>` of every mixin Mixin appends to `class`'s, in apply order, after
+    /// `class`'s own (module docs). An apply order this runtime cannot read exactly
+    /// (initializers from more than one jar) is counted, then run in name order.
+    #[inline(never)]
+    fn run_merged_mixin_initializers(&mut self, class: &str) -> Result<(), NativeError> {
+        let (mixins, exact) = self.merged_initializers(class);
+        if !exact {
+            self.host.unknown_operand_call(&crate::runtime::MethodRef {
+                owner: class.to_owned(),
+                name: "<clinit>".to_owned(),
+                descriptor: "()V".to_owned(),
+            })?;
+        }
+        for mixin in mixins {
+            self.invoke(&mixin, "<clinit>", "()V", None, &[])?;
         }
         Ok(())
     }

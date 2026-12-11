@@ -36,7 +36,7 @@
 //!
 //! **The Fabric API modules the host provides** (`fabric-api`,
 //! `fabric-api-base`, `fabric-command-api-v2`, `fabric-lifecycle-events-v1`,
-//! `fabric-resource-loader-v1`) answer the metadata those modules carry in
+//! `fabric-resource-loader-v1`, `fabric-resource-loader-v0`) answer the metadata those modules carry in
 //! `fabric-api-0.165.0+26.3`, the release the host's Fabric API model
 //! reproduces (`events.rs`): the same named departure, Horizon reports the
 //! release whose behaviour it reproduces. A jar in the run that ships its own
@@ -44,6 +44,10 @@
 //!
 //! **`java` and `minecraft`** are the loader's `BuiltinModMetadata` (see
 //! `builtin_metadata`).
+//!
+//! **Version:** `getVersion()` is a `SemanticVersion` object for the texts
+//! `fabric_version.rs` has an oracle row for, and counted for every other text (the loader
+//! answers those with a `StringVersion`, which is not modelled).
 //!
 //! **Counted, not answered:** iterating a custom object or array
 //! (`serde_json` here keeps object keys sorted, not in file order),
@@ -90,12 +94,56 @@ const FABRIC_API_BASE_METADATA: &str = r#"{"schemaVersion":1,"id":"fabric-api-ba
 const FABRIC_COMMAND_API_V2_METADATA: &str = r#"{"schemaVersion":1,"id":"fabric-command-api-v2","name":"Fabric Command API (v2)","version":"3.1.2+fcdff87f5d","environment":"*","description":"Adds command-related hooks.","license":"Apache-2.0","icon":"assets/fabric-command-api-v2/icon.png","contact":{"homepage":"https://fabricmc.net","irc":"irc://irc.esper.net:6667/fabric","issues":"https://github.com/FabricMC/fabric/issues","sources":"https://github.com/FabricMC/fabric"},"authors":["FabricMC"],"custom":{"fabric-api:module-lifecycle":"stable"}}"#;
 const FABRIC_LIFECYCLE_EVENTS_V1_METADATA: &str = r#"{"schemaVersion":1,"id":"fabric-lifecycle-events-v1","name":"Fabric Lifecycle Events (v1)","version":"4.1.9+ffef5f675d","environment":"*","description":"Events for the game's lifecycle.","license":"Apache-2.0","icon":"assets/fabric-lifecycle-events-v1/icon.png","contact":{"homepage":"https://fabricmc.net","irc":"irc://irc.esper.net:6667/fabric","issues":"https://github.com/FabricMC/fabric/issues","sources":"https://github.com/FabricMC/fabric"},"authors":["FabricMC"],"custom":{"fabric-api:module-lifecycle":"stable"}}"#;
 const FABRIC_RESOURCE_LOADER_V1_METADATA: &str = r#"{"schemaVersion":1,"id":"fabric-resource-loader-v1","name":"Fabric Resource Loader (v1)","version":"3.1.0+5af7744b5d","environment":"*","description":"Asset and data resource loading.","license":"Apache-2.0","icon":"assets/fabric-resource-loader-v1/icon.png","contact":{"homepage":"https://fabricmc.net","irc":"irc://irc.esper.net:6667/fabric","issues":"https://github.com/FabricMC/fabric/issues","sources":"https://github.com/FabricMC/fabric"},"authors":["FabricMC"],"custom":{"fabric-api:module-lifecycle":"stable"}}"#;
+/// `fabric-resource-loader-v0` is the deprecated module `fabric-api-0.165.0+26.3` still
+/// bundles (`custom` carries `fabric-api:module-lifecycle: deprecated`). It is kept the same
+/// way as the others; it differs only in version, lifecycle and its `depends` on
+/// `fabric-resource-loader-v1` (dropped here, like every module's).
+const FABRIC_RESOURCE_LOADER_V0_METADATA: &str = r#"{"schemaVersion":1,"id":"fabric-resource-loader-v0","name":"Fabric Resource Loader (v0)","version":"3.3.27+4fc5413f5d","environment":"*","description":"Asset and data resource loading.","license":"Apache-2.0","icon":"assets/fabric-resource-loader-v0/icon.png","contact":{"homepage":"https://fabricmc.net","irc":"irc://irc.esper.net:6667/fabric","issues":"https://github.com/FabricMC/fabric/issues","sources":"https://github.com/FabricMC/fabric"},"authors":["FabricMC"],"custom":{"fabric-api:module-lifecycle":"deprecated"}}"#;
 
 /// `java.specification.version` on the Java 25 that Minecraft 26.3 requires
 /// (`ModDiscoverer.createJavaMod` strips a leading `1.`; there is none).
 const JAVA_SPECIFICATION_VERSION: &str = "25";
 
 use crate::host_fabric_loader::{self as loader, Pointed};
+
+/// The `fabric.mod.json` text the host answers for a Fabric container it builds
+/// without a jar (the loader, MixinExtras and the Fabric API modules it models).
+fn builtin_metadata_text(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "fabricloader" => LOADER_METADATA,
+        "mixinextras" => MIXINEXTRAS_METADATA,
+        "fabric-api" => FABRIC_API_METADATA,
+        "fabric-api-base" => FABRIC_API_BASE_METADATA,
+        "fabric-command-api-v2" => FABRIC_COMMAND_API_V2_METADATA,
+        "fabric-lifecycle-events-v1" => FABRIC_LIFECYCLE_EVENTS_V1_METADATA,
+        "fabric-resource-loader-v1" => FABRIC_RESOURCE_LOADER_V1_METADATA,
+        "fabric-resource-loader-v0" => FABRIC_RESOURCE_LOADER_V0_METADATA,
+        _ => return None,
+    })
+}
+
+/// The game version a probe that was not seeded with one answers for
+/// `minecraft` when it resolves `depends` (the prepared 26.3 game data).
+pub(crate) const TARGET_GAME_VERSION: &str = "26.3";
+
+/// The version the host answers for a host-provided mod id
+/// ([`dependencies::HOST_PROVIDED_MODS`]), read from the same sources
+/// [`StdHost::fabric_version`] reads when a mod asks: `java` is
+/// [`JAVA_SPECIFICATION_VERSION`], `minecraft` the seeded `game_version`
+/// (else [`TARGET_GAME_VERSION`]), and every other id its built-in
+/// `*_METADATA` document's `version`. `None` for an id with no known version
+/// (`neoforge`, `forge`), so a caller must not guess one.
+pub(crate) fn host_provided_version(id: &str, game_version: Option<&str>) -> Option<String> {
+    match id {
+        "java" => Some(JAVA_SPECIFICATION_VERSION.to_owned()),
+        "minecraft" => Some(game_version.unwrap_or(TARGET_GAME_VERSION).to_owned()),
+        _ => serde_json::from_str::<serde_json::Value>(builtin_metadata_text(id)?)
+            .ok()?
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+    }
+}
 
 fn enum_marker(owner: &str, name: &str) -> Value {
     Value::Ref(Some(format!("enum/{owner}/{name}")))
@@ -293,16 +341,7 @@ impl StdHost {
         if let Some(document) = own {
             return Some(std::borrow::Cow::Owned(document));
         }
-        let loader = match id {
-            "fabricloader" => LOADER_METADATA,
-            "mixinextras" => MIXINEXTRAS_METADATA,
-            "fabric-api" => FABRIC_API_METADATA,
-            "fabric-api-base" => FABRIC_API_BASE_METADATA,
-            "fabric-command-api-v2" => FABRIC_COMMAND_API_V2_METADATA,
-            "fabric-lifecycle-events-v1" => FABRIC_LIFECYCLE_EVENTS_V1_METADATA,
-            "fabric-resource-loader-v1" => FABRIC_RESOURCE_LOADER_V1_METADATA,
-            _ => return None,
-        };
+        let loader = builtin_metadata_text(id)?;
         serde_json::from_str(loader)
             .ok()
             .map(std::borrow::Cow::Owned)
@@ -313,6 +352,38 @@ impl StdHost {
         BUILTIN_MODS.contains(&id)
             || (dependencies::HOST_PROVIDED_MODS.contains(&id)
                 && !matches!(id, "neoforge" | "forge"))
+    }
+
+    /// The mods this run loaded from jars, as the offline bake reads them (`tools/bake.py`
+    /// `_mod_packages`): `primary` (the jar's own id) first when it was loaded, then the rest
+    /// in id order, each once. They are the jar-backed half of what [`Self::fabric_mod_present`]
+    /// (`isModLoaded`) answers true for, and answered the same way:
+    /// - every Fabric container recorded from a jar (the jar's and each nested jar
+    ///   `fabric.mod.json` `jars` selected; a nested one replaced by a newer copy is gone);
+    /// - every `provides` alias of those containers, since Fabric Loader's mod map indexes an
+    ///   alias to its container, so `isModLoaded("<alias>")` is true;
+    /// - every NeoForge `[[mods]]` entry of a linked mod file.
+    ///
+    /// An id `fabric_mod_present` refuses (a duplicate id or alias is a resolution error, so
+    /// Fabric loads neither) is left out, and so are the loader's built-in mods and the
+    /// dependencies the host assumes: no jar of the run supplies them, so no package of the
+    /// bake may claim them.
+    pub fn loaded_jar_mods(&self, primary: Option<&str>) -> Vec<String> {
+        let ids: BTreeSet<&str> = self
+            .fabric_metadata
+            .keys()
+            .chain(self.fabric_aliases.keys())
+            .filter(|id| self.fabric_mod_present(id))
+            .chain(self.neoforge_mod_files.keys())
+            .map(String::as_str)
+            .filter(|id| !Self::builtin_fabric_mod(id) && !is_always_loaded_mod(id))
+            .collect();
+        primary
+            .filter(|id| ids.contains(id))
+            .into_iter()
+            .chain(ids.iter().copied().filter(|id| Some(*id) != primary))
+            .map(str::to_owned)
+            .collect()
     }
 
     /// Every container `getAllMods` lists, in mod-id order.
@@ -653,9 +724,15 @@ impl StdHost {
         match (r.name.as_str(), r.descriptor.as_str()) {
             ("getId", "()Ljava/lang/String;") => Ok(text(id)),
             ("getType", "()Ljava/lang/String;") => Ok(text("fabric")),
-            ("getVersion", "()Lnet/fabricmc/loader/api/Version;") => Ok(field("version")
-                .and_then(serde_json::Value::as_str)
-                .map_or(Value::Ref(None), text)),
+            ("getVersion", "()Lnet/fabricmc/loader/api/Version;") => {
+                match field("version").and_then(serde_json::Value::as_str) {
+                    None => Ok(Value::Ref(None)),
+                    Some(version) => match crate::fabric_version::version_value(version) {
+                        Some(value) => Ok(value),
+                        None => self.unknown_host_call(r),
+                    },
+                }
+            }
             ("getName", "()Ljava/lang/String;") => Ok(text(
                 field("name")
                     .and_then(serde_json::Value::as_str)
@@ -774,9 +851,11 @@ impl StdHost {
             ("getType", "()Ljava/lang/String;") => Some(text("builtin")),
             ("getVersion", "()Lnet/fabricmc/loader/api/Version;") => {
                 if id == "java" {
-                    Some(text(JAVA_SPECIFICATION_VERSION))
+                    crate::fabric_version::version_value(JAVA_SPECIFICATION_VERSION)
                 } else {
-                    self.game_version.clone().map(text)
+                    self.game_version
+                        .as_deref()
+                        .and_then(crate::fabric_version::version_value)
                 }
             }
             ("getName", "()Ljava/lang/String;") if id == "minecraft" => Some(text("Minecraft")),
@@ -934,7 +1013,10 @@ mod tests {
             r#"{{"schemaVersion":1,"id":"{id}","version":"{version}","provides":[{aliases}]}}"#
         );
         NativeJar {
-            resource_bytes: BTreeMap::from([(String::from("fabric.mod.json"), json.into_bytes())]),
+            resource_bytes: BTreeMap::from([(
+                String::from("fabric.mod.json"),
+                json.into_bytes().into(),
+            )]),
             ..NativeJar::default()
         }
     }
@@ -959,6 +1041,29 @@ mod tests {
             host.fabric_resolution_errors
                 .iter()
                 .any(|error| error == "duplicate mod alias")
+        );
+    }
+
+    /// `isModLoaded` finds a `provides` alias, so the bake must make it a package too; an alias
+    /// two jars claim is a resolution error that loads neither, and is left out.
+    #[test]
+    fn loaded_jar_mods_lists_provides_aliases_as_is_mod_loaded_finds_them() {
+        let mut host = StdHost::new();
+        host.record_fabric_metadata(&fabric("provider", &["provided_api", "zz_alias"]));
+        assert!(host.fabric_mod_present("provided_api"));
+        assert_eq!(
+            host.loaded_jar_mods(Some("provider")),
+            ["provider", "provided_api", "zz_alias"]
+        );
+
+        let mut host = StdHost::new();
+        host.record_fabric_metadata(&fabric("one", &["shared"]));
+        host.record_fabric_metadata(&fabric("two", &["shared"]));
+        assert!(!host.fabric_mod_present("shared"));
+        assert!(
+            !host
+                .loaded_jar_mods(Some("one"))
+                .contains(&"shared".to_owned())
         );
     }
 

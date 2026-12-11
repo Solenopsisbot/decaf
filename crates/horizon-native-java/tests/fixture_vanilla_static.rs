@@ -76,16 +76,28 @@ fn vanilla_static_hash_is_counted_on_fresh_host() {
 }
 /// `Identifier.CODEC` reaches the jar as an opaque host codec, so its
 /// `fieldOf("id")` is counted (#410's opaque-product rule: an opaque receiver
-/// never becomes an exact codec). The counted result is still a non-null
-/// opaque handle, so the `!= null` check prints `true`, as Java 25 does
-/// (README, `CaptureCounted`).
+/// never becomes an exact codec). Its null check observes an opaque result
+/// and refuses instead of choosing a Java branch from the placeholder.
 #[test]
 fn vanilla_static_field_of_is_counted_on_fresh_host() {
     let mut f = STUBS.to_vec();
     f.push(("demo/Probe.java", PROBE));
     let x = Fixture::build("vanilla-static-counted", &f);
     let mut h = x.jar.seed_host(StdHost::new());
-    assert_eq!(x.text_on(&mut h, "counted"), "true");
+    let error = x
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "counted",
+            "()Ljava/lang/String;",
+            None,
+            &mut h,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, horizon_native_java::NativeError::UnknownValueUsed { ref call } if call.name == "fieldOf"),
+        "{error:?}"
+    );
     assert_eq!(
         h.unknown_host_calls(),
         vec![(

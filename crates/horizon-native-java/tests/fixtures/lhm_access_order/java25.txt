@@ -1,0 +1,16 @@
+getOrder={b=2, c=3, a=1}
+getOrDefaultOrder={b=2, c=3, a=1}
+putIfAbsentOrder={b=2, c=3, a=1}
+replaceOrder={b=2, c=3, a=9}
+replaceMismatchOrder={a=1, b=2, c=3}
+iterGet=aCME|{a=1, c=3, b=2}
+entryIterGet=aCME|{a=1, c=3, b=2}
+computeNestedGet=CME|{a=1, c=3, b=2}
+computeIfPresentNestedGet=CME|{a=1, c=3, b=2}
+mergeNestedGet=CME|{a=1, c=3, b=2}
+computeIfAbsentNestedGet=CME|3|{b=2, c=3, a=1}
+computeIfAbsentExisting=ok 1|{b=2, c=3, a=1}
+computeIfPresentTail=ok 4|{a=1, b=2, c=4}
+forEachNestedGet=acb|CME|{a=1, c=3, b=2}
+setHashRemoveIf=ab|false|[a, b]
+setLinkedRemoveIf=ba|false|[b, a]

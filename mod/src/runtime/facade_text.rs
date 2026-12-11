@@ -298,29 +298,14 @@ impl<H: Host> Runtime<'_, H> {
             if name == "literal"
                 && descriptor == "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;"
             {
-                let made = crate::runtime::host_component::literal(
-                    expect_ref(
-                        args.first()
-                            .ok_or_else(|| NativeError::Metadata("literal missing text".into()))?,
-                    )
-                    .map_or("", String::as_str),
-                );
-                if let Some(states) = self.host.component_states_mut()
-                    && let Value::Host(handle) = &made
-                {
-                    states.insert(
-                        crate::runtime::host_component::marker(handle).to_owned(),
-                        ComponentState {
-                            base: Map::from_iter([(
-                                "text".into(),
-                                json!(expect_ref(args.first().unwrap()).map_or("", String::as_str)),
-                            )]),
-                            siblings: Vec::new(),
-                            args: None,
-                        },
-                    );
-                }
-                return Ok(Some(made));
+                let text = args
+                    .first()
+                    .ok_or_else(|| NativeError::Metadata("literal missing text".into()))?;
+                // The handle already contains its initial text. state_of reads it
+                // from there until the first mutation creates a state row.
+                return Ok(Some(crate::runtime::host_component::literal(
+                    expect_ref(text).map_or("", String::as_str),
+                )));
             }
             if name == "translatableWithFallback"
                 && descriptor == format!("(Ljava/lang/String;Ljava/lang/String;{RETURNS_MUTABLE}")
@@ -369,7 +354,7 @@ impl<H: Host> Runtime<'_, H> {
                     let escaped = self.escape_translation_arg(&value, class, method)?;
                     if let Some(array_key) = crate::runtime::host_array::array_key(array)
                         && let Some(crate::runtime::array_data::ArrayData::Ref(elements)) =
-                            self.arrays.get_mut(array_key)
+                            self.array_data_mut(array_key)
                         && let Some(slot) = elements.get_mut(index)
                     {
                         *slot = escaped.clone();

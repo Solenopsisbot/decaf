@@ -16,7 +16,7 @@
 #[path = "support/scratch.rs"]
 mod scratch;
 
-use horizon_native_java::{NativeJar, StdHost, Value};
+use horizon_native_java::{NativeJar, StdHost};
 use std::{
     fs,
     io::Write,
@@ -198,34 +198,37 @@ impl Fixture {
 
     fn text(&self, method: &str) -> (String, Vec<(String, usize)>) {
         let mut host = self.jar.seed_host(StdHost::new());
-        let text = match self
+        let error = self
             .jar
-            .invoke_method_with_args(
+            .invoke_method(
                 "demo/Probe",
                 method,
                 "()Ljava/lang/String;",
                 None,
-                &[],
                 &mut host,
             )
-            .unwrap_or_else(|error| panic!("{method} failed: {error}"))
-        {
-            Value::Ref(Some(text)) => text,
-            other => panic!("{method} did not return a string: {other:?}"),
-        };
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                horizon_native_java::NativeError::UnknownValueUsed { .. }
+            ),
+            "{error:?}"
+        );
+        let text = "refused".to_owned();
         (text, host.unknown_host_calls())
     }
 }
 
 #[test]
-fn a_registry_iterates_the_values_registered_through_the_host() {
+fn an_opaque_registry_iterator_refuses_before_the_loop_body() {
     let fixture = Fixture::build("registered");
     let (text, unknown) = fixture.text("registered");
-    assert_eq!(text, "0:first,second");
+    assert_eq!(text, "refused");
     let walks: usize = unknown
         .iter()
         .filter(|(call, _)| call.ends_with("#iterator()Ljava/util/Iterator;"))
         .map(|(_, count)| count)
         .sum();
-    assert_eq!(walks, 2, "{unknown:?}");
+    assert_eq!(walks, 1, "{unknown:?}");
 }

@@ -42,24 +42,29 @@ fn the_runs_own_file_changes_reach_its_watch_keys_like_jdk_25() {
 fn timing_dependent_answers_are_counted() {
     let fixture = Fixture::build("watch-service-counted", &[("demo/Probe.java", PROBE)]);
     let mut host = fixture.jar.seed_host(StdHost::new());
-    // The count reads as the neutral 0 and `take` as null, both counted; the
-    // poll still answers the key the writer's open signalled.
-    assert_eq!(
-        fixture.text_on(&mut host, "counted"),
-        "ENTRY_CREATE1ENTRY_MODIFY0,null,true"
+    let result = fixture.jar.invoke_method(
+        "demo/Probe",
+        "counted",
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
     );
-    assert_eq!(
-        host.unknown_host_calls(),
-        vec![
-            ("java/nio/file/WatchEvent#count()I".to_owned(), 1),
-            (
-                "java/nio/file/WatchService#poll()Ljava/nio/file/WatchKey;".to_owned(),
-                1
-            ),
-            (
-                "java/nio/file/WatchService#take()Ljava/nio/file/WatchKey;".to_owned(),
-                1
-            ),
-        ]
+    assert!(
+        matches!(
+            result,
+            Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+        ) || matches!(result, Ok(horizon_native_java::Value::Host(ref handle)) if handle.kind() == horizon_native_java::HostKind::UnknownValue),
+        "{result:?}"
     );
+    for call in [
+        "java/nio/file/WatchEvent#count()I",
+        "java/nio/file/WatchService#poll()Ljava/nio/file/WatchKey;",
+        "java/nio/file/WatchService#take()Ljava/nio/file/WatchKey;",
+    ] {
+        assert!(
+            host.unknown_host_calls().contains(&(call.into(), 1)),
+            "{:?}",
+            host.unknown_host_calls()
+        );
+    }
 }

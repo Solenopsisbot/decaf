@@ -155,8 +155,28 @@ fn all_mods_lists_the_runs_containers_in_mod_id_order() {
     assert_eq!(
         text(&run, &mut host, "ids"),
         "alpha,beta,fabric-api,fabric-api-base,fabric-command-api-v2,\
-         fabric-lifecycle-events-v1,fabric-resource-loader-v1,fabricloader,gamma,java,\
+         fabric-lifecycle-events-v1,fabric-resource-loader-v0,fabric-resource-loader-v1,\
+         fabricloader,gamma,java,\
          minecraft,mixinextras"
+    );
+    assert_eq!(
+        host.unknown_host_call_count(),
+        0,
+        "{:?}",
+        host.unknown_host_calls()
+    );
+}
+
+/// `fabric-resource-loader-v0` is a module Fabric API 26.3 still ships (deprecated), so the
+/// host answers it as a loaded mod, with the metadata of the v0 jar bundled in
+/// `fabric-api-0.165.0+26.3`.
+#[test]
+fn fabric_resource_loader_v0_is_loaded_with_its_bundled_metadata() {
+    let run = build("frl-v0");
+    let mut host = host(&run, Some("26.3"));
+    assert_eq!(
+        text(&run, &mut host, "resourceLoaderV0"),
+        "true,3.3.27+4fc5413f5d,Fabric Resource Loader (v0),true"
     );
     assert_eq!(
         host.unknown_host_call_count(),
@@ -183,43 +203,24 @@ fn each_container_answers_from_its_own_fabric_mod_json() {
 fn builtin_containers_answer_only_what_is_known() {
     let run = build("builtins");
     let mut host = host(&run, Some("26.3"));
-    // Fabric Loader is the 0.19.5 the runtime reproduces; `java` is Java 25,
-    // whose `java.vm.name` depends on the JDK vendor, so it is counted (and
-    // answers `null`); `minecraft` is the seeded game version.
-    assert_eq!(
-        text(&run, &mut host, "builtins"),
-        "loader-name=Fabric Loader;java=null/25/builtin/false;\
-         minecraft=Minecraft/26.3/UNIVERSAL/-;"
-    );
-    assert_eq!(
-        host.unknown_host_calls(),
-        vec![(
-            "net/fabricmc/loader/api/metadata/ModMetadata#getName()Ljava/lang/String;".to_owned(),
-            1
-        )]
-    );
-    // Without a seeded game version, `minecraft`'s version is unknown too:
-    // counted, and its neutral `null` then fails the probe's
-    // `getFriendlyString`, as an unanswered call does.
-    let mut host = self::host(&run, None);
-    assert!(
-        run.alpha
-            .invoke_method_with_args(
-                "demo/Probe",
-                "builtins",
-                "()Ljava/lang/String;",
-                None,
-                &[],
-                &mut host,
-            )
-            .is_err()
-    );
-    assert!(
-        host.unknown_host_calls().iter().any(|(call, _)| call
-            == "net/fabricmc/loader/api/metadata/ModMetadata#getVersion()Lnet/fabricmc/loader/api/Version;"),
-        "{:?}",
-        host.unknown_host_calls()
-    );
+    // Java's vendor-dependent name is unknown. Appending it makes the
+    // builder opaque; the chained append then refuses instead of using "null".
+    let error = run
+        .alpha
+        .invoke_method(
+            "demo/Probe",
+            "builtins",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        horizon_native_java::NativeError::UnknownValueUsed { .. }
+    ));
+    assert!(host.unknown_host_calls().iter().any(|(call, _)| call
+        == "net/fabricmc/loader/api/metadata/ModMetadata#getName()Ljava/lang/String;"));
 }
 
 /// What `IdentityOracle` printed on Java 25 (Temurin 25.0.5) for
@@ -266,7 +267,27 @@ fn identity_hashes_object_text_and_classes_are_counted() {
         ("containerClass", "#getClass()Ljava/lang/Class;"),
     ] {
         let mut host = host(&run, Some("26.3"));
-        text(&run, &mut host, method);
+        let result = run.alpha.invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        match method {
+            "metadataText" => assert!(
+                matches!(
+                    result,
+                    Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+                ),
+                "{result:?}"
+            ),
+            "containerClass" => assert!(
+                matches!(result, Ok(Value::Host(ref handle)) if handle.kind() == horizon_native_java::HostKind::UnknownValue),
+                "{result:?}"
+            ),
+            _ => assert!(matches!(result, Ok(Value::Ref(Some(_)))), "{result:?}"),
+        }
         assert!(
             host.unknown_host_calls()
                 .iter()
@@ -298,11 +319,22 @@ fn shared_contacts_and_constant_custom_values_are_one_object() {
     assert_eq!(text(&run, &mut host, "shared"), SHARED_ORACLE);
     assert_eq!(host.unknown_host_calls(), Vec::<(String, usize)>::new());
     let mut host = self::host(&run, Some("26.3"));
-    let sets = text(&run, &mut host, "sharedSets");
-    assert!(
-        sets == SHARED_SETS_ORACLE || !host.unknown_host_calls().is_empty(),
-        "{sets}"
+    let result = run.alpha.invoke_method(
+        "demo/Probe",
+        "sharedSets",
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
     );
+    match result {
+        Ok(Value::Ref(Some(text))) => {
+            assert!(text == SHARED_SETS_ORACLE || !host.unknown_host_calls().is_empty())
+        }
+        Err(horizon_native_java::NativeError::UnknownValueUsed { .. }) => {
+            assert!(!host.unknown_host_calls().is_empty())
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 /// `getModContainer(id)` is `modMap.get(id)` and `isModLoaded(id)`
@@ -345,4 +377,12 @@ fn all_mods_is_the_loader_owned_unmodifiable_wrapper() {
         "{:?}",
         host.unknown_host_calls()
     );
+}
+
+#[test]
+fn unseeded_minecraft_version_is_independently_counted() {
+    let run = build("unseeded-version");
+    let mut host = host(&run, None);
+    assert_eq!(text(&run, &mut host, "unseededVersion"), "version-read");
+    assert_eq!(host.unknown_host_calls(), vec![("net/fabricmc/loader/api/metadata/ModMetadata#getVersion()Lnet/fabricmc/loader/api/Version;".into(), 1)]);
 }

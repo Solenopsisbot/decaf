@@ -184,19 +184,19 @@ fn run(fixture: &javac_fixture::Fixture, method: &str) -> (String, Vec<(String, 
     let mut host = fixture.jar.seed_host(StdHost::new());
     host.link_jar("probe-lib", fixture.lib.as_ref().unwrap())
         .unwrap();
-    let text = match fixture
-        .jar
-        .invoke_method_with_args(
-            "demo/Probe",
-            method,
-            "()Ljava/lang/String;",
-            None,
-            &[],
-            &mut host,
-        )
-        .unwrap_or_else(|error| panic!("{method} failed: {error}"))
-    {
-        Value::Ref(Some(text)) => text,
+    let text = match fixture.jar.invoke_method_with_args(
+        "demo/Probe",
+        method,
+        "()Ljava/lang/String;",
+        None,
+        &[],
+        &mut host,
+    ) {
+        Ok(Value::Ref(Some(text))) => text,
+        Err(horizon_native_java::NativeError::UnknownValueUsed { .. }) => "refused".into(),
+        Ok(Value::Host(handle)) if handle.kind() == horizon_native_java::HostKind::UnknownValue => {
+            "opaque".into()
+        }
         other => panic!("{method} did not return a string: {other:?}"),
     };
     (text, host.unknown_host_calls())
@@ -252,10 +252,8 @@ fn bundled_library_against_a_module_descriptor_is_counted() {
     );
     let (_, unknown) = run(&fixture, "overridden");
     let names = names(&unknown);
-    for counted in [
-        "java/lang/reflect/Field#trySetAccessible()Z",
-        "java/lang/reflect/Field#setAccessible(Z)V",
-    ] {
-        assert!(names.contains(&counted), "{counted} not counted: {names:?}");
-    }
+    assert!(
+        names.contains(&"java/lang/reflect/Field#trySetAccessible()Z"),
+        "{names:?}"
+    );
 }

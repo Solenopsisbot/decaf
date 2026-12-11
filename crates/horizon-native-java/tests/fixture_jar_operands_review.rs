@@ -141,7 +141,25 @@ fn run(method: &str) -> (String, Vec<(String, usize)>) {
         &[("demo/Probe.java", PROBE)],
     );
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let text = fixture.text_on(&mut host, method);
+    let text = if method == "overriddenIterator" {
+        let error = fixture
+            .jar
+            .invoke_method(
+                "demo/Probe",
+                method,
+                "()Ljava/lang/String;",
+                None,
+                &mut host,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, horizon_native_java::NativeError::UnknownValueUsed { ref call } if call.owner == "java/util/ArrayList" && call.name == "toString"),
+            "{error:?}"
+        );
+        "refused".into()
+    } else {
+        fixture.text_on(&mut host, method)
+    };
     (text, host.unknown_host_calls())
 }
 
@@ -182,18 +200,27 @@ fn string_join_prints_jar_char_sequences_through_their_to_string() {
     assert_eq!(unknown, Vec::new());
 }
 
-/// JDK 25: `2|false`: `removeEldestEntry` evicts. The host keeps all three
-/// and every `put` is counted.
+/// JDK 25: `2|false`: `removeEldestEntry` evicts. Opaque puts must count,
+/// and later reads cannot trust the map snapshot left by those calls.
 #[test]
 fn an_lru_map_counts_its_puts() {
-    let (text, unknown) = run("lru");
-    assert_eq!(text, "3|true");
+    let (_, unknown) = run("lru");
+    // Owners pinned: the override's own calls and the one `super.put` that
+    // reaches `LinkedHashMap`, so a count moving between them is noticed.
     assert_eq!(
         unknown,
-        calls(&[(
-            "java/util/LinkedHashMap#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-            3
-        )])
+        calls(&[
+            ("demo/Probe$Lru#containsKey(Ljava/lang/Object;)Z", 1),
+            (
+                "demo/Probe$Lru#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                2
+            ),
+            ("demo/Probe$Lru#size()I", 1),
+            (
+                "java/util/LinkedHashMap#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                1
+            ),
+        ])
     );
 }
 
@@ -201,20 +228,16 @@ fn an_lru_map_counts_its_puts() {
 #[test]
 fn an_overridden_iterator_counts_what_iterates_it() {
     let (text, unknown) = run("overriddenIterator");
-    assert_eq!(text, "[a, b]|a,b");
+    assert_eq!(text, "refused");
+    // Unknown list text refuses before String.join can run.
     assert_eq!(
         unknown,
-        calls(&[
-            (
-                "java/lang/String#join(Ljava/lang/CharSequence;Ljava/lang/Iterable;)Ljava/lang/String;",
-                1
-            ),
-            ("java/util/ArrayList#toString()Ljava/lang/String;", 1),
-        ])
+        calls(&[("java/util/ArrayList#toString()Ljava/lang/String;", 1)])
     );
 }
 
 /// JDK 25: `true`: `containsAll` asks the overridden `contains`.
+
 #[test]
 fn an_overridden_contains_counts_contains_all() {
     let (text, unknown) = run("overriddenContains");

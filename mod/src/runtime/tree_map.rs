@@ -56,6 +56,12 @@ pub struct RedBlackTree {
 }
 
 impl RedBlackTree {
+    pub(crate) fn root_texts<'a>(&'a self, out: &mut Vec<&'a str>) {
+        for node in self.nodes.iter().flatten() {
+            crate::runtime::heap::visit_value_texts(&node.key, |t| out.push(t));
+        }
+    }
+
     /// How many node slots the tree has used (freed ones included).
     pub(crate) fn slots(&self) -> usize {
         self.nodes.len()
@@ -432,6 +438,20 @@ fn thrown(class: &str) -> NativeError {
     }
 }
 
+/// `((Comparable) k1).compareTo(k2)` with `k1` null: the JDK 25 detailed
+/// `NullPointerException` message from `TreeMap.compare` / `TreeSet`'s
+/// backing `TreeMap`.
+fn tree_null_compare_error() -> NativeError {
+    NativeError::UncaughtException {
+        class: "java/lang/NullPointerException".into(),
+        message: Some(
+            "Cannot invoke \"java.lang.Comparable.compareTo(Object)\" because \"k1\" is null"
+                .into(),
+        ),
+        frame: None,
+    }
+}
+
 /// The views a tree map hands out, which this module does not model.
 fn navigable_view(name: &str) -> bool {
     matches!(
@@ -468,6 +488,12 @@ impl<H: Host> Runtime<'_, H> {
         a: &Value,
         b: &Value,
     ) -> Result<i32, NativeError> {
+        // `addEntryToEmptyMap` / a nearest-key walk compares the null key
+        // with itself: `((Comparable) null).compareTo(...)` throws the JDK's
+        // detailed message about the receiver being null.
+        if comparator.is_none() && *a == Value::Ref(None) {
+            return Err(tree_null_compare_error());
+        }
         self.ordered_compare(comparator, a, b)
     }
 
@@ -585,7 +611,7 @@ impl<H: Host> Runtime<'_, H> {
 
     /// The tree of `value`, built from the host's list (in its order, as
     /// `buildFromSorted` would) when this runtime did not see it built.
-    fn take_tree(&mut self, marker: &str, entries: &[Value], map: bool) -> RedBlackTree {
+    pub(crate) fn take_tree(&mut self, marker: &str, entries: &[Value], map: bool) -> RedBlackTree {
         self.host.take_red_black_tree(marker).unwrap_or_else(|| {
             let step = if map { 2 } else { 1 };
             let keys: Vec<Value> = entries.iter().step_by(step).cloned().collect();
@@ -597,7 +623,7 @@ impl<H: Host> Runtime<'_, H> {
     /// or removed): removed keys are deleted, an added key is placed while
     /// its comparisons cannot show (pure keys, natural order), else the
     /// tree's order is unknown.
-    fn resync_tree(
+    pub(crate) fn resync_tree(
         &mut self,
         tree: &mut RedBlackTree,
         comparator: &Option<Value>,
@@ -684,6 +710,18 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(None);
         };
         if navigable_view(&r.name) {
+            // `headMap(null)` / `tailMap(null)` / `headSet(null)` /
+            // `tailSet(null)` with natural order compare the null bound with
+            // itself and throw before the view exists.
+            if matches!(
+                r.name.as_str(),
+                "headMap" | "tailMap" | "headSet" | "tailSet"
+            ) && args.len() == 1
+                && args[0] == Value::Ref(None)
+                && self.host.collection_comparator(&marker).is_none()
+            {
+                return Err(tree_null_compare_error());
+            }
             return self.host.unknown_operand_call(r).map(|_| None);
         }
         if let Some(callback) = TreeCallback::of(map, r) {
@@ -783,6 +821,15 @@ impl<H: Host> Runtime<'_, H> {
                 } else {
                     default.clone()
                 }
+            }
+            // `Map.remove(key, value)` reads `get(key)` first and `replace(key,
+            // old, new)` calls `getEntry(key)`: a null key is the same
+            // `requireNonNull` failure as `get(null)`. Other keys stay with
+            // the rest of the dispatch.
+            (true, "remove", [key, _]) | (true, "replace", [key, _, _])
+                if comparator.is_none() && *key == Value::Ref(None) =>
+            {
+                return Err(thrown("java/lang/NullPointerException"));
             }
             (_, "remove", [key]) if r.descriptor.ends_with(")Ljava/lang/Object;") || !map => {
                 match self.tree_get(tree, comparator, key)? {
@@ -891,9 +938,6 @@ impl<H: Host> Runtime<'_, H> {
                     "higherKey" | "higherEntry" | "higher" => Nearest::Higher,
                     _ => Nearest::Lower,
                 };
-                if comparator.is_none() && *key == Value::Ref(None) {
-                    return Err(thrown("java/lang/NullPointerException"));
-                }
                 let node = self.tree_nearest(tree, comparator, key, nearest)?;
                 let found = key_of(tree, node);
                 if matches!(
@@ -1207,16 +1251,16 @@ impl<H: Host> Runtime<'_, H> {
         let comparator = self.host.collection_comparator(marker);
         let (tree, entries) = self.load_tree(receiver, marker, &comparator, map)?;
         if tree.tainted {
-            // Keys this tree could not place: the host answers, counted.
+            // Keys this tree could not place: counted and tainted without mutating.
             self.host.store_red_black_tree(marker, tree);
-            return self.host.unknown_operand_call(r).map(|_| None);
+            return self.count_and_taint_collection(r, receiver).map(Some);
         }
         match callback {
             TreeCallback::ReplaceAll => self
-                .tree_replace_all(receiver, marker, &comparator, tree, entries, &function)
+                .tree_replace_all(r, receiver, marker, &comparator, tree, entries, &function)
                 .map(Some),
             TreeCallback::SetRemoveIf => self
-                .tree_set_remove_if(receiver, marker, &comparator, tree, &function)
+                .tree_set_remove_if(r, receiver, marker, &comparator, tree, &function)
                 .map(Some),
             TreeCallback::MapForEach | TreeCallback::SetForEach => self
                 .tree_for_each(
@@ -1231,6 +1275,7 @@ impl<H: Host> Runtime<'_, H> {
                 .map(Some),
             _ => self
                 .tree_compute(
+                    r,
                     receiver,
                     marker,
                     callback,
@@ -1247,6 +1292,7 @@ impl<H: Host> Runtime<'_, H> {
     #[allow(clippy::too_many_arguments)]
     fn tree_compute(
         &mut self,
+        r: &MethodRef,
         receiver: &Value,
         marker: &str,
         callback: TreeCallback,
@@ -1298,14 +1344,35 @@ impl<H: Host> Runtime<'_, H> {
         };
         let (value, mut tree, entries) = match call {
             Some(call) => {
-                let function = function.clone();
-                let (value, live) =
-                    self.tree_callback(receiver, marker, comparator, true, tree, |this| {
-                        this.apply_callback(&function, &call)
-                    })?;
-                let Some((tree, entries)) = live else {
-                    return Err(concurrent_modification());
+                let (iface, desc) = if callback == TreeCallback::ComputeIfAbsent {
+                    (
+                        "java/util/function/Function",
+                        "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    )
+                } else {
+                    (
+                        "java/util/function/BiFunction",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    )
                 };
+                let expected = tree.mod_count;
+                self.host.store_red_black_tree(marker, tree);
+                let value =
+                    match self.run_checked_callback(iface, "apply", desc, function, &call)? {
+                        crate::runtime::map_compute::CallbackOutcome::Exact(v) => v,
+                        crate::runtime::map_compute::CallbackOutcome::Counted => {
+                            return self.count_and_taint_collection(r, receiver);
+                        }
+                    };
+                let (tree, entries) = self.load_tree(receiver, marker, comparator, true)?;
+                if tree.tainted {
+                    self.host.store_red_black_tree(marker, tree);
+                    return self.count_and_taint_collection(r, receiver);
+                }
+                if tree.mod_count != expected {
+                    self.host.store_red_black_tree(marker, tree);
+                    return Err(concurrent_modification());
+                }
                 (value, tree, entries)
             }
             None => (args[1].clone(), tree, entries),
@@ -1596,8 +1663,10 @@ impl<H: Host> Runtime<'_, H> {
     /// `TreeMap.replaceAll`: `e.value = function.apply(e.key, e.value)` in key
     /// order, and a `ConcurrentModificationException` right after the call
     /// that changed the structure (the value is stored first).
+    #[allow(clippy::too_many_arguments)]
     fn tree_replace_all(
         &mut self,
+        r: &MethodRef,
         receiver: &Value,
         marker: &str,
         comparator: &Option<Value>,
@@ -1618,18 +1687,33 @@ impl<H: Host> Runtime<'_, H> {
         while let Some(node) = at {
             let key = tree.node(node).key.clone();
             let value = stored_value(&entries, &key);
-            let function = function.clone();
             let call = [key.clone(), value];
-            let (replaced, live) =
-                self.tree_callback(receiver, marker, comparator, true, tree, |this| {
-                    this.apply_callback(&function, &call)
-                })?;
-            let Some((live, live_entries)) = live else {
+            let expected = tree.mod_count;
+            self.host.store_red_black_tree(marker, tree);
+            let replaced = match self.run_checked_callback(
+                "java/util/function/BiFunction",
+                "apply",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                function,
+                &call,
+            )? {
+                crate::runtime::map_compute::CallbackOutcome::Exact(v) => v,
+                crate::runtime::map_compute::CallbackOutcome::Counted => {
+                    return self.count_and_taint_collection(r, receiver);
+                }
+            };
+            let (live, live_entries) = self.load_tree(receiver, marker, comparator, true)?;
+            if live.tainted {
+                self.host.store_red_black_tree(marker, live);
+                return self.count_and_taint_collection(r, receiver);
+            }
+            if live.mod_count != expected {
+                self.host.store_red_black_tree(marker, live);
                 let mut now = self.collection_elements(receiver)?;
                 set_value(&mut now, &key, replaced);
                 self.host.replace_mutable_collection(receiver, now);
                 return Err(concurrent_modification());
-            };
+            }
             tree = live;
             entries = live_entries;
             set_value(&mut entries, &key, replaced);
@@ -1647,6 +1731,7 @@ impl<H: Host> Runtime<'_, H> {
     /// the predicate made, and a change at the last key ends the loop.
     fn tree_set_remove_if(
         &mut self,
+        r: &MethodRef,
         receiver: &Value,
         marker: &str,
         comparator: &Option<Value>,
@@ -1658,22 +1743,35 @@ impl<H: Host> Runtime<'_, H> {
         while let Some(node) = at {
             let key = tree.node(node).key.clone();
             let mut next = tree.successor(node);
-            let predicate = predicate.clone();
-            let test = key.clone();
-            let (holds, live) =
-                self.tree_callback(receiver, marker, comparator, false, tree, |this| {
-                    Ok(Value::Int(i32::from(
-                        this.predicate_holds(&predicate, &test)?,
-                    )))
-                })?;
-            let holds = holds == Value::Int(1);
-            let Some((live, _)) = live else {
+            let expected = tree.mod_count;
+            self.host.store_red_black_tree(marker, tree);
+            let holds = match self.run_checked_callback(
+                "java/util/function/Predicate",
+                "test",
+                "(Ljava/lang/Object;)Z",
+                predicate,
+                std::slice::from_ref(&key),
+            )? {
+                crate::runtime::map_compute::CallbackOutcome::Exact(answer) => {
+                    matches!(answer, Value::Int(flag) if flag != 0)
+                }
+                crate::runtime::map_compute::CallbackOutcome::Counted => {
+                    return self.count_and_taint_collection(r, receiver);
+                }
+            };
+            let (live, _) = self.load_tree(receiver, marker, comparator, false)?;
+            if live.tainted {
+                self.host.store_red_black_tree(marker, live);
+                return self.count_and_taint_collection(r, receiver);
+            }
+            if live.mod_count != expected {
+                self.host.store_red_black_tree(marker, live);
                 // `remove()` checks first; else `hasNext` is `next != null`.
                 if holds || next.is_some() {
                     return Err(concurrent_modification());
                 }
                 return Ok(Value::Int(i32::from(removed)));
-            };
+            }
             tree = live;
             if holds {
                 if tree.node(node).left.is_some() && tree.node(node).right.is_some() {

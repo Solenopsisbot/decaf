@@ -61,6 +61,10 @@ pub enum RuntimeComponentValue {
     /// The stack holds a component value this boundary cannot represent accurately; callers must
     /// count and skip rather than dropping the component.
     Unsupported,
+    /// A jar data component type's value as the NBT its own persistent codec writes
+    /// (`item_parts.rs`): only [`crate::runtime::NativeJar::make_item_stack`] decodes it, which runs the
+    /// codec; a host-only conversion keeps it opaque.
+    Nbt(crate::runtime::Nbt),
 }
 
 /// Extracted `ItemStack` data for converting a Java stack across the game boundary.
@@ -267,13 +271,176 @@ pub(crate) struct RecipeState {
     pub(crate) tooltip_displays: BTreeMap<String, TooltipDisplayData>,
     pub(crate) extra_item_tags: BTreeMap<String, Vec<String>>,
     pub(crate) loaded: Option<LoadedRecipeCache>,
+    /// Prototype values of jar data component types, by item id, as the game holds them
+    /// (`Item.components()`): what the item-part bridge read from the game
+    /// (`NativeJar::make_item_stack`). They answer before the runtime's own prototype model.
+    pub(crate) game_prototypes: BTreeMap<String, BTreeMap<String, Option<Value>>>,
+    /// How many transient scopes are open ([`crate::runtime::StdHost::begin_transient_rows`]).
+    transient_depth: usize,
+    /// The rows minted while a scope is open. They are roots like any other until the outermost
+    /// scope closes, so nothing the embedder holds between its calls inside the scope can be
+    /// collected under it; then they become [`Self::collectable_rows`].
+    sealing_rows: Vec<String>,
+    /// The rows minted inside a transient scope that has closed: ordinary objects of the heap
+    /// collector, kept only while something reaches them (`heap::collect`), their values edges
+    /// rather than roots. Every other row is a root for the host's life, as before: an embedder
+    /// may hold any stack, template or patch it was handed, and the collector can't see what it
+    /// holds.
+    ///
+    /// Why the split: before it every row was a root, so the client's draw paths, which build
+    /// a fresh `ItemStack` for each draw of a jar item (its model property, bar and tooltip),
+    /// kept every stack and every object its jar component decoded to, for good. The live set
+    /// grew each frame, and collections grew with it until one froze the game.
+    pub(crate) collectable_rows: BTreeSet<String>,
 }
 
 impl RecipeState {
+    /// Record the game's prototype values of jar component types for `item_id`
+    /// ([`RecipeState::game_prototypes`]).
+    pub(crate) fn set_game_prototype(
+        &mut self,
+        item_id: &str,
+        values: BTreeMap<String, Option<Value>>,
+    ) {
+        self.game_prototypes
+            .entry(item_id.to_owned())
+            .or_default()
+            .extend(values);
+    }
+
+    /// A fresh row key, `<prefix>/<n>`. Every row of every table here is minted by this, so
+    /// it is the one place a transient scope marks rows collectable. The key holds no `#`, so
+    /// the collector never reads it as a heap allocation number (`heap::note_numbers`).
     fn next_key(&mut self, prefix: &str) -> String {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
-        format!("{prefix}/{id}")
+        let key = format!("{prefix}/{id}");
+        if self.transient_depth > 0 {
+            self.sealing_rows.push(key.clone());
+        }
+        key
+    }
+
+    /// Open a transient scope (see [`Self::collectable_rows`]); returns the depth to restore.
+    pub(crate) fn enter_transient(&mut self) -> usize {
+        let depth = self.transient_depth;
+        self.transient_depth = depth.saturating_add(1);
+        depth
+    }
+
+    /// Close the scope [`Self::enter_transient`] opened. Closing the outermost one seals what
+    /// the scopes minted: those rows are collectable from now on. A scope never closed (an
+    /// embedder that unwound past it) leaves its rows roots, as rows were before scopes.
+    pub(crate) fn leave_transient(&mut self, depth: usize) {
+        self.transient_depth = depth;
+        if depth == 0 {
+            // A row the scope minted and something already dropped (none can be: rows go only in
+            // a collection, which keeps every unsealed row) still names nothing.
+            let sealed: Vec<String> = std::mem::take(&mut self.sealing_rows)
+                .into_iter()
+                .filter(|key| self.row_exists(key))
+                .collect();
+            self.collectable_rows.extend(sealed);
+        }
+    }
+
+    /// Whether any table holds the row `key`.
+    fn row_exists(&self, key: &str) -> bool {
+        self.stacks.contains_key(key)
+            || self.templates.contains_key(key)
+            || self.patches.contains_key(key)
+            || self.patch_builders.contains_key(key)
+            || self.ingredients.contains_key(key)
+            || self.holders.contains_key(key)
+            || self.common_infos.contains_key(key)
+            || self.custom_data.contains_key(key)
+            || self.tooltip_displays.contains_key(key)
+    }
+
+    /// The values the row `key` holds, which name other objects: a stack's item and
+    /// component values, a template's or patch's component values, a holder's id and value.
+    /// Custom data, tooltip displays, ingredients and common infos hold no object (NBT, ids,
+    /// flags). The collector follows these from a collectable row ([`Self::collectable_rows`])
+    /// it reached; a root row's are roots ([`Self::root_texts`]).
+    pub(crate) fn visit_row_values<'a>(&'a self, key: &str, mut visit: impl FnMut(&'a Value)) {
+        if let Some(stack) = self.stacks.get(key) {
+            if let Some(item) = &stack.item_value {
+                visit(item);
+            }
+            for value in stack.patch.entries.values().flatten() {
+                visit(value);
+            }
+        }
+        if let Some(template) = self.templates.get(key) {
+            for value in template.patch.entries.values().flatten() {
+                visit(value);
+            }
+        }
+        if let Some(patch) = self
+            .patches
+            .get(key)
+            .or_else(|| self.patch_builders.get(key))
+        {
+            for value in patch.entries.values().flatten() {
+                visit(value);
+            }
+        }
+        if let Some(holder) = self.holders.get(key) {
+            visit(&holder.id);
+            visit(&holder.value);
+        }
+    }
+
+    pub(crate) fn row_values<'a>(&'a self, key: &str) -> Vec<&'a Value> {
+        let mut out = Vec::new();
+        self.visit_row_values(key, |v| out.push(v));
+        out
+    }
+
+    /// Drop every collectable row the collector didn't reach (`keep` false). A root row is
+    /// never collectable, so `keep` holds for it.
+    pub(crate) fn prune_rows(&mut self, keep: impl Fn(&str) -> bool) {
+        if self.collectable_rows.is_empty() {
+            return;
+        }
+        let dropped: Vec<String> = self
+            .collectable_rows
+            .iter()
+            .filter(|key| !keep(key))
+            .cloned()
+            .collect();
+        for key in &dropped {
+            if key.starts_with("recipe-stack/") {
+                self.stacks.remove(key);
+            } else if key.starts_with("recipe-template/") {
+                self.templates.remove(key);
+            } else if key.starts_with("recipe-patch/") {
+                self.patches.remove(key);
+            } else if key.starts_with("recipe-patch-builder/") {
+                self.patch_builders.remove(key);
+            } else if key.starts_with("recipe-ingredient/") {
+                self.ingredients.remove(key);
+            } else if key.starts_with("recipe-holder/") {
+                self.holders.remove(key);
+            } else if key.starts_with("recipe-common-info/") {
+                self.common_infos.remove(key);
+            } else if key.starts_with("recipe-custom-data/") {
+                self.custom_data.remove(key);
+            } else if key.starts_with("recipe-tooltip-display/") {
+                self.tooltip_displays.remove(key);
+            } else {
+                self.stacks.remove(key);
+                self.templates.remove(key);
+                self.patches.remove(key);
+                self.patch_builders.remove(key);
+                self.ingredients.remove(key);
+                self.holders.remove(key);
+                self.common_infos.remove(key);
+                self.custom_data.remove(key);
+                self.tooltip_displays.remove(key);
+            }
+            self.collectable_rows.remove(key);
+        }
     }
 
     pub(crate) fn alloc_stack(&mut self, stack: LiveStack) -> Value {
@@ -391,11 +558,19 @@ impl RecipeState {
         self.patches.get(handle.key())
     }
 
+    /// The values of every root row (not [`Self::collectable_rows`]), the game prototypes and
+    /// the loaded recipes.
     pub(crate) fn root_texts<'a>(&'a self, out: &mut Vec<&'a str>) {
         fn push_val<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
             out.extend(crate::runtime::heap::value_texts(value));
         }
-        for stack in self.stacks.values() {
+        let root = |key: &String| !self.collectable_rows.contains(key);
+        for stack in self
+            .stacks
+            .iter()
+            .filter(|(key, _)| root(key))
+            .map(|(_, stack)| stack)
+        {
             if let Some(item) = &stack.item_value {
                 push_val(item, out);
             }
@@ -403,17 +578,38 @@ impl RecipeState {
                 push_val(val, out);
             }
         }
-        for tpl in self.templates.values() {
+        for tpl in self
+            .templates
+            .iter()
+            .filter(|(key, _)| root(key))
+            .map(|(_, tpl)| tpl)
+        {
             for val in tpl.patch.entries.values().flatten() {
                 push_val(val, out);
             }
         }
-        for patch in self.patches.values().chain(self.patch_builders.values()) {
+        for values in self.game_prototypes.values() {
+            for val in values.values().flatten() {
+                push_val(val, out);
+            }
+        }
+        for patch in self
+            .patches
+            .iter()
+            .chain(self.patch_builders.iter())
+            .filter(|(key, _)| root(key))
+            .map(|(_, patch)| patch)
+        {
             for val in patch.entries.values().flatten() {
                 push_val(val, out);
             }
         }
-        for holder in self.holders.values() {
+        for holder in self
+            .holders
+            .iter()
+            .filter(|(key, _)| root(key))
+            .map(|(_, holder)| holder)
+        {
             push_val(&holder.id, out);
             push_val(&holder.value, out);
         }
@@ -818,6 +1014,19 @@ pub(crate) fn prototype_component(
 ) -> Option<Option<Value>> {
     if item_id == "minecraft:air" || !is_known_item_id(host, item_id) {
         return None;
+    }
+    // A jar item's own `Item.Properties.component(jarType, value)`: the object it set.
+    if let Some(value) = crate::runtime::jar_components::recorded_item_default(host, item_id, comp_id) {
+        return value;
+    }
+    // What the game holds for the item, as the item-part bridge read it (`item_parts.rs`).
+    if let Some(value) = host
+        .recipes
+        .game_prototypes
+        .get(item_id)
+        .and_then(|values| values.get(comp_id))
+    {
+        return Some(value.clone());
     }
     match comp_id {
         "minecraft:max_stack_size" => {
@@ -3034,7 +3243,7 @@ pub(crate) fn ensure_recipes_loaded<H: Host>(
         for (pack_id, layer) in ordered.layers {
             for (path, bytes) in layer {
                 if let Some(id) = parse_recipe_resource_id(path) {
-                    by_id.insert(id, (pack_id.to_owned(), bytes.clone()));
+                    by_id.insert(id, (pack_id.to_owned(), bytes.to_vec()));
                 }
             }
         }
@@ -3361,7 +3570,7 @@ pub(crate) fn build_host_stack(
                 });
                 built_patch.entries.insert(comp_id, Some(handle));
             }
-            Some(RuntimeComponentValue::Unsupported) => {
+            Some(RuntimeComponentValue::Unsupported | RuntimeComponentValue::Nbt(_)) => {
                 opaque_components = true;
                 opaque_set.insert(comp_id);
             }

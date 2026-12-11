@@ -58,15 +58,42 @@ fn identity_collections_count_what_identity_decides() {
         ("guavaSet", vec![(ADD, 1), (CONTAINS, 1), (SET_SIZE, 1)]),
     ] {
         let mut host = fixture.jar.seed_host(StdHost::new());
-        let decaf = fixture.text_on(&mut host, method);
-        let expected: Vec<(String, usize)> = counted
+        let result = fixture.jar.invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        if method.ends_with("Map") {
+            assert!(
+                matches!(
+                    result,
+                    Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+                ),
+                "{result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Ok(horizon_native_java::Value::Ref(Some(_)))),
+                "{result:?}"
+            );
+        }
+        let mut expected: Vec<(String, usize)> = counted
             .iter()
             .map(|(call, n)| (call.to_string(), *n))
             .collect();
+        if method.ends_with("Map") {
+            expected.push((
+                "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;".into(),
+                1,
+            ));
+            expected.sort();
+        }
         assert_eq!(
             host.unknown_host_calls(),
             expected,
-            "{method}: Decaf {decaf}, Java {}",
+            "{method}: Decaf {result:?}, Java {}",
             java_row(method)
         );
     }

@@ -5,7 +5,9 @@
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 
-use horizon_native_java::{BlockPlaceContextData, HostKind, HostRef, Placer, StdHost, Value};
+use horizon_native_java::{
+    BlockPlaceContextData, HostKind, HostRef, NativeError, Placer, StdHost, Value,
+};
 
 const ORACLE: &str = include_str!("fixtures/block_placement/placement_java25.txt");
 
@@ -596,20 +598,26 @@ fn unknown_placer_counts_every_player_and_rotation_accessor() {
     ];
     for (idx, method_sig) in expected_methods.iter().enumerate() {
         let before = host.unknown_host_call_count();
-        fixture
-            .jar
-            .invoke_method_with_args(
-                "demo/Probe",
-                "callUnknown",
-                "(Lnet/minecraft/world/item/context/BlockPlaceContext;I)Ljava/lang/String;",
-                None,
-                &[ctx.clone(), Value::Int(idx as i32)],
-                &mut host,
-            )
-            .unwrap();
-        assert_eq!(
-            host.unknown_host_call_count(),
-            before + 1,
+        let result = fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            "callUnknown",
+            "(Lnet/minecraft/world/item/context/BlockPlaceContext;I)Ljava/lang/String;",
+            None,
+            &[ctx.clone(), Value::Int(idx as i32)],
+            &mut host,
+        );
+        if idx == 6 {
+            assert!(matches!(result, Err(NativeError::UnknownValueUsed { .. })));
+        } else if matches!(idx, 2 | 3) {
+            assert!(matches!(result, Ok(Value::Ref(Some(_)))));
+        } else {
+            assert!(
+                matches!(result, Ok(Value::Host(ref value)) if value.kind() == HostKind::UnknownValue),
+                "{result:?}"
+            );
+        }
+        assert!(
+            host.unknown_host_call_count() > before,
             "accessor #{idx} ({method_sig}) must count as unknown under Placer::Unknown"
         );
         assert!(

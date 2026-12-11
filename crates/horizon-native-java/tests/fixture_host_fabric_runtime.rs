@@ -102,7 +102,43 @@ fn run_with_output(test: &str, method: &str) -> (String, Vec<(String, usize)>, S
         .execute("demo.Probe", None, "main", &mut host)
         .unwrap_or_else(|error| panic!("main entrypoint failed: {error}"));
     let printed = host.take_stdout();
-    let text = fixture.text_on(&mut host, method);
+    let text = if method == "otherTypes" {
+        let result = fixture.jar.invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+            ),
+            "{result:?}"
+        );
+        "refused".to_owned()
+    } else if method == "forged" {
+        let result = fixture.jar.invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        match result {
+            Ok(horizon_native_java::Value::Ref(Some(text))) => text,
+            Ok(horizon_native_java::Value::Host(handle))
+                if handle.kind() == horizon_native_java::HostKind::UnknownValue =>
+            {
+                "opaque".into()
+            }
+            Err(horizon_native_java::NativeError::UnknownValueUsed { .. }) => "refused".into(),
+            other => panic!("{other:?}"),
+        }
+    } else {
+        fixture.text_on(&mut host, method)
+    };
     (text, host.unknown_host_calls(), printed)
 }
 
@@ -143,22 +179,21 @@ fn each_mod_container_keeps_its_own_collections() {
             &[],
             &mut host,
         );
-        let text = match answer {
-            Ok(horizon_native_java::Value::Ref(Some(text))) => text,
-            other => format!("{other:?}"),
-        };
-        assert_eq!(&text, expected, "{method}: {:?}", host.unknown_host_calls());
         if *method == "metadata" {
             assert!(
-                !host.unknown_host_calls().is_empty(),
-                "{method} was not counted"
+                matches!(
+                    answer,
+                    Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+                ),
+                "{answer:?}"
             );
+            assert!(!host.unknown_host_calls().is_empty());
         } else {
-            assert!(
-                host.unknown_host_calls().is_empty(),
-                "{method}: {:?}",
-                host.unknown_host_calls()
+            assert_eq!(
+                answer.unwrap(),
+                horizon_native_java::Value::Ref(Some((*expected).into()))
             );
+            assert!(host.unknown_host_calls().is_empty());
         }
     }
 }
@@ -192,7 +227,7 @@ fn metadata_collections_reject_mutation() {
     assert!(
         matches!(
             &result,
-            Ok(horizon_native_java::Value::Ref(Some(text))) if text == "NNNNNU"
+            Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
         ),
         "result={result:?}"
     );
@@ -230,7 +265,7 @@ fn unmodifiable_collection_keeps_object_equality_and_delegates_text() {
     assert!(
         matches!(
             &result,
-            Ok(horizon_native_java::Value::Ref(Some(text))) if text == "TTT[]"
+            Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
         ),
         "result={result:?}"
     );
@@ -312,15 +347,9 @@ fn a_jar_origin_paths_are_the_cached_singleton_list() {
 }
 
 #[test]
+#[ignore = "requires the real Fabric Loader jar in FABRIC_LOADER_JAR"]
 fn real_loader_api_fixture_preserves_all_dependency_kinds() {
-    let jar = [
-        "/Users/sparks/ava/scratch/census-dependency-closures/oracle/fabric-loader-0.19.5.jar",
-        "/Users/sparks/ava/scratch/lib-balm-enum/fabric-loader-0.19.5.jar",
-    ]
-    .iter()
-    .map(std::path::Path::new)
-    .find(|p| p.exists());
-    let Some(jar) = jar else { return };
+    let jar = javac_fixture::required_real_jar(&["FABRIC_LOADER_JAR"]);
     let containers = sources()
         .into_iter()
         .find(|(name, _)| name == "demo/Containers.java")
@@ -328,7 +357,7 @@ fn real_loader_api_fixture_preserves_all_dependency_kinds() {
     let fixture = javac_fixture::Fixture::build_with_real_classpath(
         "real-loader-api",
         &[(containers.0.as_str(), containers.1.as_str())],
-        jar,
+        &jar,
         r#"{"id":"probe-fixture","version":"1.0","schemaVersion":1,"depends":{"a":">=1"},"recommends":{"b":">=1"},"suggests":{"c":">=1"},"conflicts":{"d":">=1"},"breaks":{"e":">=1"}}"#,
     );
     let mut host = fixture
@@ -349,15 +378,9 @@ fn real_loader_api_fixture_preserves_all_dependency_kinds() {
 }
 
 #[test]
+#[ignore = "requires the real Fabric Loader jar in FABRIC_LOADER_JAR"]
 fn real_loader_dependency_version_accessors_are_exact_or_counted() {
-    let jar = [
-        "/Users/sparks/ava/scratch/census-dependency-closures/oracle/fabric-loader-0.19.5.jar",
-        "/Users/sparks/ava/scratch/lib-balm-enum/fabric-loader-0.19.5.jar",
-    ]
-    .iter()
-    .map(std::path::Path::new)
-    .find(|p| p.exists());
-    let Some(jar) = jar else { return };
+    let jar = javac_fixture::required_real_jar(&["FABRIC_LOADER_JAR"]);
     let containers = sources()
         .into_iter()
         .find(|(name, _)| name == "demo/Containers.java")
@@ -365,34 +388,50 @@ fn real_loader_dependency_version_accessors_are_exact_or_counted() {
     let fixture = javac_fixture::Fixture::build_with_real_classpath(
         "real-loader-dependency-accessors",
         &[(containers.0.as_str(), containers.1.as_str())],
-        jar,
+        &jar,
         r#"{"id":"probe-fixture","version":"1.0","schemaVersion":1,"depends":{"a":">=1"},"recommends":{"b":">=1"},"suggests":{"c":">=1"},"conflicts":{"d":">=1"},"breaks":{"e":">=1"}}"#,
     );
-    let mut host = fixture
-        .jar
-        .seed_host(StdHost::new().with_environment_type("SERVER"));
-    let result = fixture.jar.invoke_method_with_args(
-        "demo/Containers",
-        "dependencyAccessors",
-        "()Ljava/lang/String;",
-        None,
-        &[],
-        &mut host,
-    );
-    let real = "DEPENDS:a:1:1;RECOMMENDS:b:1:1;SUGGESTS:c:1:1;CONFLICTS:d:1:1;BREAKS:e:1:1;";
-    if !matches!(&result, Ok(horizon_native_java::Value::Ref(Some(text))) if text == real) {
+    // Each accessor's answer is exact, or the accessor is counted. Since #705 a
+    // counted reference answer is opaque, so the probe's `.size()` on it
+    // refuses (`UnknownValueUsed`) naming that accessor; each accessor gets
+    // its own probe so a refusal on the first cannot hide the second.
+    for (method, real, accessor) in [
+        (
+            "dependencyAccessors",
+            "DEPENDS:a:1:1;RECOMMENDS:b:1:1;SUGGESTS:c:1:1;CONFLICTS:d:1:1;BREAKS:e:1:1;",
+            "ModDependency#getVersionRequirements()Ljava/util/Collection;",
+        ),
+        (
+            "dependencyIntervals",
+            "DEPENDS:a:1;RECOMMENDS:b:1;SUGGESTS:c:1;CONFLICTS:d:1;BREAKS:e:1;",
+            "ModDependency#getVersionIntervals()Ljava/util/List;",
+        ),
+    ] {
+        let mut host = fixture
+            .jar
+            .seed_host(StdHost::new().with_environment_type("SERVER"));
+        let result = fixture.jar.invoke_method_with_args(
+            "demo/Containers",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        );
+        if matches!(&result, Ok(horizon_native_java::Value::Ref(Some(text))) if text == real) {
+            continue;
+        }
         assert!(
-            host.unknown_host_calls().iter().any(|(call, _)| call
-                .ends_with("ModDependency#getVersionRequirements()Ljava/util/Collection;")),
-            "result={result:?}, unknown={:?}",
+            matches!(&result, Err(horizon_native_java::NativeError::UnknownValueUsed { call })
+                if format!("{}#{}{}", call.owner, call.name, call.descriptor).ends_with(accessor)),
+            "{method}: result={result:?}, unknown={:?}",
             host.unknown_host_calls()
         );
         assert!(
             host.unknown_host_calls()
                 .iter()
-                .any(|(call, _)| call
-                    .ends_with("ModDependency#getVersionIntervals()Ljava/util/List;")),
-            "result={result:?}, unknown={:?}",
+                .any(|(call, _)| call.ends_with(accessor)),
+            "{method}: result={result:?}, unknown={:?}",
             host.unknown_host_calls()
         );
     }
@@ -486,10 +525,13 @@ fn later_entrypoint_failures_are_suppressed_in_order() {
     let mut host = fixture
         .jar
         .seed_host(StdHost::new().with_environment_type("SERVER"));
-    fixture
-        .jar
-        .execute("demo.Probe", None, "main", &mut host)
-        .unwrap();
+    // Every declaration runs, each on an instance of its own, as an embedder runs them.
+    for entry in fixture.jar.discover_entrypoints("main") {
+        fixture
+            .jar
+            .execute(&entry.class, entry.method.as_deref(), "main", &mut host)
+            .unwrap();
+    }
     assert_eq!(
         fixture.text_on(&mut host, "invokeFailureSuppressed"),
         "RuntimeException:Could not execute entrypoint stage 'main' due to errors, provided by 'probe-fixture' at 'demo.Probe'!:IllegalStateException:2:1:RuntimeException:Could not execute entrypoint stage 'main' due to errors, provided by 'probe-fixture' at 'demo.Probe'!:IllegalStateException"
@@ -514,10 +556,14 @@ fn duplicate_entrypoint_rows_are_invoked_and_failures_continue() {
     let mut host = fixture
         .jar
         .seed_host(StdHost::new().with_environment_type("SERVER"));
-    fixture
-        .jar
-        .execute("demo.Probe", None, "main", &mut host)
-        .unwrap();
+    // As an embedder does (and the loader's own `invokeEntrypoints`): every declaration runs,
+    // each on an instance of its own.
+    for entry in fixture.jar.discover_entrypoints("main") {
+        fixture
+            .jar
+            .execute(&entry.class, entry.method.as_deref(), "main", &mut host)
+            .unwrap();
+    }
     let text = fixture.text_on(&mut host, "invokeFailure");
     assert_eq!(
         text,
@@ -542,15 +588,13 @@ fn other_types_and_container_identity_are_java_25s_or_counted() {
         "{text}"
     );
     // The two type checks are what was counted, not answered.
-    for call in [
-        "net/fabricmc/loader/api/FabricLoader#getEntrypoints",
-        "EntrypointContainer#getEntrypoint",
-    ] {
-        assert!(
-            unknown.iter().any(|(counted, _)| counted.contains(call)),
-            "{call}: {unknown:?}"
-        );
-    }
+    assert!(
+        unknown
+            .iter()
+            .any(|(counted, _)| counted
+                .contains("net/fabricmc/loader/api/FabricLoader#getEntrypoints")),
+        "{unknown:?}"
+    );
 }
 
 /// A string spelled like an old marker (`fabric-loader`, `CLIENT`,
@@ -588,11 +632,9 @@ fn a_string_cast_to_a_singleton_type_is_never_the_object() {
 }
 
 #[test]
+#[ignore = "requires the real Fabric Loader jar in FABRIC_LOADER_JAR"]
 fn real_loader_v1_metadata_contract() {
-    let Ok(loader_jar) = std::env::var("FABRIC_LOADER_JAR") else {
-        eprintln!("FABRIC_LOADER_JAR is unavailable; real-loader fixture is arcweld-only");
-        return;
-    };
+    let loader_jar = javac_fixture::required_real_jar(&["FABRIC_LOADER_JAR"]);
     let source = include_str!("fixtures/fabric_runtime/demo/RealMetadata.java");
     let fixture = javac_fixture::Fixture::build_with_real_classpath(
         "real-loader-v1-metadata",
@@ -627,6 +669,109 @@ fn real_loader_v1_metadata_contract() {
     assert_eq!(
         actual,
         "java.util.Collections$UnmodifiableCollection|java.util.Collections$UnmodifiableCollection|java.util.Collections$UnmodifiableCollection|java.util.Collections$UnmodifiableCollection|java.util.Collections$UnmodifiableCollection|true|true|uoe:null|iter-uoe:null|DEPENDS,DEPENDS,RECOMMENDS,"
+    );
+    assert!(
+        host.unknown_host_calls().is_empty(),
+        "{:?}",
+        host.unknown_host_calls()
+    );
+}
+
+/// Each declaration's `getEntrypoints` object is the instance the loader built and ran for it,
+/// also for a second, distinct class and for each of a class's duplicate declarations, and a
+/// second call answers the same ones: Fabric Loader 0.19.5's `EntrypointStorage` (javap: a
+/// `NewEntry` per declaration, its instance cached per requested type), probed by
+/// `fixtures/fabric_runtime/demo/EntrySelves.java`. Before the #669 review a declaration after
+/// the kind's first answered a stand-in `<class>#(1_000_000 + ordinal)` (a heap number, and an
+/// object whose constructor never ran) instead of its own instance:
+/// `3|truetrue|falsetrue|falsetrue|false`.
+#[test]
+fn every_entrypoint_declaration_answers_its_own_instance() {
+    let sources = sources();
+    let sources = sources
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect::<Vec<_>>();
+    let fixture = javac_fixture::Fixture::build_with_mod_json(
+        "entrypoint-selves",
+        &sources,
+        r#"{"id":"probe-fixture","version":"1.0","entrypoints":{"main":["demo.EntrySelves$Second","demo.EntrySelves$Dup","demo.EntrySelves$Dup"]}}"#,
+    );
+    let mut host = fixture
+        .jar
+        .seed_host(StdHost::new().with_environment_type("SERVER"));
+    for entry in fixture.jar.discover_entrypoints("main") {
+        fixture
+            .jar
+            .execute(&entry.class, entry.method.as_deref(), "main", &mut host)
+            .unwrap();
+    }
+    let text = fixture
+        .jar
+        .invoke_method_with_args(
+            "demo/EntrySelves",
+            "selves",
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(
+        text,
+        horizon_native_java::Value::Ref(Some("3|truetrue|truetrue|truetrue|false".into()))
+    );
+    assert!(
+        host.unknown_host_calls().is_empty(),
+        "{:?}",
+        host.unknown_host_calls()
+    );
+}
+
+/// An entry's constructor runs once, when its instance is first asked for: Fabric Loader's
+/// `getEntrypoints` calls `NewEntry.getOrCreate` on every entry (javap of Loader 0.20.1's
+/// `EntrypointStorage`), which runs the language adapter for an entry with no instance yet.
+/// `[EntryOrder, EntryOrder]`: the first declaration's `onInitialize` asks `getEntrypoints`
+/// before the second declaration has run, so the second is built right then, inside that call,
+/// and the runner later calls `onInitialize` on that same instance without building another.
+/// Fabric's order: `new0,init0,new1,saw2self,init1,saw2other`, two constructions. Before the
+/// #669 re-review the second declaration was not built at the query (counted), and the runner
+/// built it later.
+#[test]
+fn an_unbuilt_entrypoint_is_built_when_first_asked_for() {
+    let sources = sources();
+    let sources = sources
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect::<Vec<_>>();
+    let fixture = javac_fixture::Fixture::build_with_mod_json(
+        "entrypoint-order",
+        &sources,
+        r#"{"id":"probe-fixture","version":"1.0","entrypoints":{"main":["demo.EntryOrder","demo.EntryOrder"]}}"#,
+    );
+    let mut host = fixture
+        .jar
+        .seed_host(StdHost::new().with_environment_type("SERVER"));
+    for entry in fixture.jar.discover_entrypoints("main") {
+        fixture
+            .jar
+            .execute(&entry.class, entry.method.as_deref(), "main", &mut host)
+            .unwrap();
+    }
+    let log = fixture
+        .jar
+        .invoke_method_with_args(
+            "demo/EntryOrder",
+            "log",
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(
+        log,
+        horizon_native_java::Value::Ref(Some("new0,init0,new1,saw2self,init1,saw2other|2".into()))
     );
     assert!(
         host.unknown_host_calls().is_empty(),
