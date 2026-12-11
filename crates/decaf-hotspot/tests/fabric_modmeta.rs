@@ -1910,6 +1910,10 @@ public final class LibPropsProbe {
         check(SystemPropertyUtil.getInt("mymod.int", 0) == 42, "netty getInt 42");
         check(SystemPropertyUtil.getLong("mymod.long", 0L) == 9876543210L, "netty getLong");
         check("def".equals(SystemPropertyUtil.get("mymod.absent", "def")), "netty absent default");
+        // (b2) Stock-unset keys answer null/default through parent libraries too when unset on host.
+        check(SystemPropertyUtil.get("fabric-api.datagen") == null, "netty stock-unset datagen");
+        check("false".equals(SystemPropertyUtil.get("fabric.development", "false")), "netty stock-unset fabric.dev");
+        check(SystemProperties.getProperty("fabric-api.datagen") == null, "lang3 stock-unset datagen");
 
         // Netty SystemPropertyUtil null/empty key validation passes through unchanged.
         boolean gotNpe = false;

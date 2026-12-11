@@ -1861,8 +1861,8 @@ fn plugin_decision_from_a_placeholder_refuses_the_selection() {
             "demo/Plug.java",
             &plugin(
                 "",
-                // Launch-dependent `(b)` property (`max.bg.threads`): counted on both runtimes.
-                r#"return Integer.getInteger("max.bg.threads") != null;"#,
+                // Launch-/JVM-cached `(b3)` property (`io.netty.allocator.maxOrder`): counted on both runtimes.
+                r#"return Integer.getInteger("io.netty.allocator.maxOrder") != null;"#,
             ),
         ),
         ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),

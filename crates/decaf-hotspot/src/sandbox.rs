@@ -3514,6 +3514,14 @@ mod tests {
                     OverlayProperty::Unset
                 );
                 assert_eq!(
+                    overlay_property(&mut env, "fabric.gameJarPath").unwrap(),
+                    OverlayProperty::Unknown
+                );
+                assert_eq!(
+                    overlay_property(&mut env, "log4j2.formatMsgNoLookups").unwrap(),
+                    OverlayProperty::Set("true".into())
+                );
+                assert_eq!(
                     overlay_property(&mut env, "java.class.path").unwrap(),
                     OverlayProperty::Unknown
                 );

@@ -2603,6 +2603,45 @@ public class SysProps {
         if (System.getProperty("mod.shared.live") != null) throw new AssertionError("reset");
     }
 
+    public static void stockDedicatedServerProps() {
+        // (b1) Stock Fabric 0.20.1 dedicated-server fixed constants
+        if (!"true".equals(System.getProperty("log4j2.formatMsgNoLookups"))) throw new AssertionError("log4j2.formatMsgNoLookups");
+        if (!Boolean.getBoolean("log4j2.formatMsgNoLookups")) throw new AssertionError("bool log4j2.formatMsgNoLookups");
+        if (!"true".equals(System.getProperties().getProperty("log4j2.formatMsgNoLookups"))) throw new AssertionError("props log4j2");
+        if (!System.getProperties().containsKey("log4j2.formatMsgNoLookups")) throw new AssertionError("containsKey log4j2");
+        if (!"net.fabricmc.loader.impl.launch.knot.MixinServiceKnotBootstrap"
+                .equals(System.getProperty("mixin.bootstrapService"))) throw new AssertionError("mixin.bootstrapService");
+        if (!"net.fabricmc.loader.impl.launch.knot.MixinServiceKnot"
+                .equals(System.getProperty("mixin.service"))) throw new AssertionError("mixin.service");
+        if (!"net.fabricmc.loader.impl.launch.knot.MixinServiceKnot"
+                .equals(System.getProperties().get("mixin.service"))) throw new AssertionError("props mixin.service");
+
+        // (b2) Stock dedicated-server unset keys (null / default / false)
+        if (System.getProperty("fabric-api.datagen") != null) throw new AssertionError("fabric-api.datagen");
+        if (!"fallback".equals(System.getProperty("fabric-api.datagen", "fallback"))) throw new AssertionError("fabric-api.datagen def");
+        if (Boolean.getBoolean("fabric-api.datagen")) throw new AssertionError("bool fabric-api.datagen");
+        if (System.getProperty("fabric.development") != null) throw new AssertionError("fabric.development");
+        if (Boolean.parseBoolean(System.getProperty("fabric.development", "false"))) throw new AssertionError("formations fabric.development");
+        if (System.getProperty("fabric.event.dumpInvokers") != null) throw new AssertionError("dumpInvokers");
+        if (System.getProperties().containsKey("fabric.event.dumpInvokers")) throw new AssertionError("containsKey dumpInvokers");
+        if (System.getProperty("fabricloader.log") != null) throw new AssertionError("fabricloader.log");
+        if (System.getProperty("mixin.env.remapRefMap") != null) throw new AssertionError("mixin.env.remapRefMap");
+        if (System.getProperty("org.spongepowered.asm.test") != null) throw new AssertionError("org.spongepowered");
+        if (System.getProperty("max.bg.threads") != null) throw new AssertionError("max.bg.threads");
+        if (Integer.getInteger("max.bg.threads", 4).intValue() != 4) throw new AssertionError("int max.bg.threads");
+        if (System.getProperty("bundlerMainClass") != null) throw new AssertionError("bundlerMainClass");
+        if (System.getProperty("minecraft.launcher.brand") != null) throw new AssertionError("minecraft.launcher.brand");
+        if (System.getProperty("com.mojang.test") != null) throw new AssertionError("com.mojang");
+        if (System.getProperty("net.minecraft.test") != null) throw new AssertionError("net.minecraft");
+        if (System.getProperty("com.google.test") != null) throw new AssertionError("com.google");
+        if (System.getProperty("guava.test") != null) throw new AssertionError("guava");
+        if (System.getProperty("org.apache.commons.test") != null) throw new AssertionError("org.apache.commons");
+        if (System.getProperty("slf4j.detectLoggerNameMismatch") != null) throw new AssertionError("slf4j");
+        if (System.getProperty("org.slf4j.test") != null) throw new AssertionError("org.slf4j");
+        if (System.getProperty("joml.test") != null) throw new AssertionError("joml");
+        if (System.getProperty("oshi.test") != null) throw new AssertionError("oshi");
+    }
+
     // (b) Launch-dependent / reserved writes
     public static void reservedNetty() { System.setProperty("io.netty.allocator.maxOrder", "9"); }
     public static void reservedHeadless() { System.setProperty("java.awt.headless", "false"); }
@@ -2610,6 +2649,8 @@ public class SysProps {
     public static void reservedBgThreads() { System.setProperty("max.bg.threads", "4"); }
     public static void reservedFabric() { System.setProperty("fabric.development", "true"); }
     public static void reservedFabricApiClear() { System.clearProperty("fabric-api.datagen"); }
+    public static void reservedLog4jNoLookupsWrite() { System.setProperty("log4j2.formatMsgNoLookups", "false"); }
+    public static void reservedMixinServiceWrite() { System.clearProperty("mixin.service"); }
     public static void reservedUserDir() { System.setProperty("user.dir", "/tmp"); }
     public static void reservedDecaf() { System.setProperty("decaf.rewrite.cache", "off"); }
     public static void reservedJnaSet() { System.setProperty("jna.tmpdir", "/tmp/jna"); }
@@ -2618,13 +2659,14 @@ public class SysProps {
     public static void reservedGetIntegerNetty() { kept = Integer.getInteger("io.netty.allocator.maxOrder", 9); }
     public static void reservedGetLong() { kept = Long.getLong("sun.misc.reserved", 1L); }
 
-    // (b) Launch-dependent reads (P1 + B2)
+    // (b3) Launch-dependent / JVM-cached reads (stay counted)
     public static void readUserDir() { kept = System.getProperty("user.dir"); }
     public static void readClassPath() { kept = System.getProperty("java.class.path"); }
     public static void readJnaTmpdir() { kept = System.getProperty("jna.tmpdir"); }
     public static void readHeadlessBool() { kept = Boolean.getBoolean("java.awt.headless"); }
-    public static void readLog4jNoLookups() { kept = System.getProperty("log4j2.formatMsgNoLookups"); }
-    public static void readMixinService() { kept = System.getProperty("mixin.service"); }
+    public static void readFabricGameJarPath() { kept = System.getProperty("fabric.gameJarPath"); }
+    public static void readLog4jConfigFile() { kept = System.getProperty("log4j.configurationFile"); }
+    public static void readNettyMaxOrder() { kept = System.getProperty("io.netty.allocator.maxOrder"); }
     public static void readPropsUserDir() { kept = System.getProperties().getProperty("user.dir"); }
     public static void readPropsContainsClassPath() { kept = System.getProperties().containsKey("java.class.path"); }
 
@@ -2724,6 +2766,17 @@ public class SysProps {
     assert_eq!(cross["verdict"], "ran-clean", "{cross}");
     assert_eq!(cross["counted_calls"], json!({}), "{cross}");
 
+    // 2b. Positive (stock Fabric 0.20.1 dedicated-server launch model): (b1) fixed keys answer
+    //     their exact launcher constants and (b2) stock-unset keys answer null/default/false.
+    let stock = mod_jar(
+        "stock.jar",
+        "stockprops",
+        "p.SysProps::stockDedicatedServerProps",
+    );
+    let stock_rep = launch(&rt, &[&stock], "main", true);
+    assert_eq!(stock_rep["verdict"], "ran-clean", "{stock_rep}");
+    assert_eq!(stock_rep["counted_calls"], json!({}), "{stock_rep}");
+
     // 3. Negative: (b) launch/reserved writes (including B2 jna.tmpdir) & (a) intrinsic writes &
     //    (b) launch-dependent reads (P1) count cleanly.
     for (file, entry, expected_count, expect_refused) in [
@@ -2760,6 +2813,18 @@ public class SysProps {
         (
             "fabricapi-clear.jar",
             "p.SysProps::reservedFabricApiClear",
+            "java/lang/System#clearProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "log4j-write.jar",
+            "p.SysProps::reservedLog4jNoLookupsWrite",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "mixin-write.jar",
+            "p.SysProps::reservedMixinServiceWrite",
             "java/lang/System#clearProperty(Ljava/lang/String;)Ljava/lang/String;",
             true,
         ),
@@ -2830,14 +2895,20 @@ public class SysProps {
             false,
         ),
         (
-            "read-log4j.jar",
-            "p.SysProps::readLog4jNoLookups",
+            "read-gamejar.jar",
+            "p.SysProps::readFabricGameJarPath",
             "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
             true,
         ),
         (
-            "read-mixin.jar",
-            "p.SysProps::readMixinService",
+            "read-log4jcfg.jar",
+            "p.SysProps::readLog4jConfigFile",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-nettymax.jar",
+            "p.SysProps::readNettyMaxOrder",
             "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
             true,
         ),

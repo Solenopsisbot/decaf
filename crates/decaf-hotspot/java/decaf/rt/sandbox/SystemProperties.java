@@ -124,36 +124,38 @@ public final class SystemProperties {
             "user.timezone");                       // Optional host default timezone
 
     /**
-     * (b) Launch-dependent exact keys not already matched by {@link #RESERVED_PREFIXES}. Both
-     * reads and writes are counted.
+     * (b1) Stock Fabric 0.20.1 dedicated-server fixed keys: unconditionally set to fixed
+     * constants by {@code fabric-loader-0.20.1.jar} before any Mixin plugin or mod entrypoint
+     * runs on {@code java -jar fabric-server-launch.jar}. Direct reads answer the exact constant
+     * (unless tainted); writes count and taint; parent-library reads stay counted because Decaf's
+     * host JVM does not hold Fabric's values for these keys.
      */
-    private static final Set<String> LAUNCH_EXACT = Set.of(
-            // MC 26.3 net.minecraft.util.Util background worker thread pool cap
-            "max.bg.threads",
-            // Fabric Loader 0.20.1 BundlerProcessor (fabric-loader-0.20.1.jar)
-            "bundlerMainClass",
-            // MC 26.3 26.3.json arguments.jvm: -Djna.tmpdir=${natives_directory} (also covered by "jna.")
+    private static final Map<String, String> STOCK_FIXED = Map.of(
+            // fabric-loader-0.20.1.jar MinecraftGameProvider#setupLogHandler bc 0-7
+            "log4j2.formatMsgNoLookups", "true",
+            // fabric-loader-0.20.1.jar FabricMixinBootstrap#init bc 16-26
+            "mixin.bootstrapService", "net.fabricmc.loader.impl.launch.knot.MixinServiceKnotBootstrap",
+            // fabric-loader-0.20.1.jar FabricMixinBootstrap#init bc 27-37
+            "mixin.service", "net.fabricmc.loader.impl.launch.knot.MixinServiceKnot");
+
+    /**
+     * (b3) Launch-/host-dependent exact keys (checked before {@link #STOCK_UNSET_PREFIXES}). Both
+     * reads and writes stay counted.
+     */
+    private static final Set<String> LAUNCH_COUNTED_EXACT = Set.of(
+            // fabric-loader-0.20.1.jar FabricServerLauncher#setup bc 14-20: host path to server-26.3.jar
+            "fabric.gameJarPath",
+            // MC 26.3 26.3.json / JNA natives (also covered by "jna.")
             "jna.tmpdir",
-            // MC 26.3 26.3.json arguments.jvm: -Dorg.lwjgl.system.SharedLibraryExtractPath=${natives_directory}
+            // MC 26.3 26.3.json / LWJGL natives (also covered by "org.lwjgl.")
             "org.lwjgl.system.SharedLibraryExtractPath",
-            // MC 26.3 26.3.json arguments.jvm: -Dio.netty.native.workdir=${natives_directory}
+            // MC 26.3 26.3.json / Netty natives (also covered by "io.netty.")
             "io.netty.native.workdir",
-            // MC 26.3 26.3.json arguments.jvm: -Dminecraft.launcher.brand=${launcher_name}
-            "minecraft.launcher.brand",
-            // MC 26.3 26.3.json arguments.jvm: -Dminecraft.launcher.version=${launcher_version}
-            "minecraft.launcher.version",
-            // MC 26.3 26.3.json logging.client.argument: -Dlog4j.configurationFile=${path}
+            // MC 26.3 logging config path (also covered by "log4j.")
             "log4j.configurationFile",
-            // MC 26.3 net.minecraft.client.main.Main.main bytecode 0: System.setProperty("java.awt.headless", "true")
+            // Decaf Vm::create sets -Djava.awt.headless=true; JDK AWT caches headless once per JVM
             "java.awt.headless",
-            // Fabric Loader 0.20.1 MinecraftGameProvider.setupLogHandler bytecode 0
-            "log4j2.formatMsgNoLookups",
-            // Fabric Loader 0.20.1 FabricMixinBootstrap + Sponge Mixin 0.17.5
-            "mixin.bootstrapService",
-            "mixin.service",
-            "mixin.env.remapRefMap",
-            "mixin.hotSwap",
-            // Launcher JVM invocation / classpath / cwd keys (differ between real game and Decaf)
+            // Launcher JVM invocation / classpath / cwd keys (differ between real server and Decaf)
             "java.class.path",
             "java.library.path",
             "jdk.module.path",
@@ -162,38 +164,64 @@ public final class SystemProperties {
             "user.dir");
 
     /**
-     * (b) Reserved key prefixes (for any key not in {@link #INTRINSIC_EXACT}). Both reads and
-     * writes are counted. Covers JDK/JVM/OS/net/XML/security namespaces, MC 26.3 / Fabric Loader
-     * 0.20.1 / Sponge Mixin 0.17.5 launch flags, every 26.3 parent-loaded library family, and
-     * Decaf's own runtime properties (leaving {@code decaf.h6.*} mod-owned for sandbox tests).
+     * (b3) Launch-/host-dependent and once-per-JVM cached prefixes (for keys not in
+     * {@link #INTRINSIC_EXACT} or {@link #STOCK_FIXED}). Both reads and writes stay counted.
      */
-    private static final String[] RESERVED_PREFIXES = {
-            // JDK / JVM / OS / IO / net / AWT / XML / security / JDBC (non-intrinsic keys)
+    private static final String[] LAUNCH_COUNTED_PREFIXES = {
+            // Non-intrinsic JDK / JVM / OS / IO / net / AWT / XML / security / JDBC namespaces
             "java.", "jdk.", "sun.", "os.", "user.", "file.", "path.", "line.",
             "awt.", "swing.", "javax.", "com.sun.", "org.xml.", "org.w3c.",
             "org.ietf.", "org.jcp.", "org.openjdk.", "jdbc.",
             "http.", "https.", "ftp.", "socks", "networkaddress.",
             "apple.", "prism.", "glass.", "quantum.",
-            // Fabric Loader 0.20.1 (SystemProperties, FabricServerLauncher, FabricMixinBootstrap)
-            "fabric.", "fabric-api.", "fabricloader.",
-            // Sponge Mixin 0.17.5
-            "mixin.", "org.spongepowered.",
-            // Minecraft 26.3 (26.3.json arguments.jvm, Main, Util, AppletFrame)
-            "com.mojang.", "net.minecraft.", "minecraft.",
-            // Parent-loaded 26.3 libraries (all families on the real 26.3 classpath)
+            // Netty: PooledByteBufAllocator.<clinit> caches io.netty.allocator.* once per JVM in
+            // parent-loaded AppClassLoader (Family.TAINT, methods PASS in LibraryMembers), so
+            // per-launch isolation across launches in a shared JVM cannot be guaranteed.
             "io.netty.",
-            "log4j.", "log4j2.", "Log4j", "LOG4J_", "org.apache.logging.", "slf4j.", "org.slf4j.",
-            "com.google.", "guava.",
-            "org.lwjgl.", "org.objectweb.",
+            // Log4j: log4j-core sets runtime properties and caches configuration once per JVM.
+            "log4j.", "log4j2.", "Log4j", "LOG4J_", "org.apache.logging.",
+            // LWJGL & JNA: runtime/native path properties and per-JVM static Configuration caches.
+            "org.lwjgl.",
             "jna.", "jnidispatch.",
+            // Decaf's own runtime properties (RewriteCache, ModClassLoader, JarIndex, Rewrite, Mixin Log)
+            "decaf.rewrite.", "decaf.loader.", "decaf.spike.", "decaf.mixin.", "decaf.placeholders."
+    };
+
+    /**
+     * (b2) Exact keys verified via {@code javap} to be unset ({@code null}) on a stock Fabric
+     * 0.20.1 dedicated-server launch ({@code java -jar fabric-server-launch.jar}, no {@code -D}
+     * flags). Direct reads answer {@code null}; writes stay counted and taint the key.
+     */
+    private static final Set<String> STOCK_UNSET_EXACT = Set.of(
+            // server-26.3.jar net.minecraft.util.Util#getMaxThreads reads only; 0 setProperty calls
+            "max.bg.threads",
+            // fabric-loader-0.20.1.jar BundlerProcessor clears via System.clearProperty in finally
+            "bundlerMainClass");
+
+    /**
+     * (b2) Prefixes verified via {@code javap} across stock HotSpot, {@code fabric-loader-0.20.1},
+     * {@code sponge-mixin-0.17.5}, {@code fabric-api-0.168.0+26.3}, {@code server-26.3.jar}, and
+     * all 39 MC 26.3 dedicated-server library jars to be unset ({@code null}) on a stock
+     * dedicated-server launch (excluding {@link #STOCK_FIXED} and {@link #LAUNCH_COUNTED_EXACT}).
+     * Direct reads answer {@code null}; writes stay counted and taint the key.
+     */
+    private static final String[] STOCK_UNSET_PREFIXES = {
+            // Fabric Loader / Fabric API (fabric.gameJarPath is caught earlier by LAUNCH_COUNTED_EXACT)
+            "fabric.", "fabric-api.", "fabricloader.",
+            // Sponge Mixin (mixin.bootstrapService & mixin.service are caught earlier by STOCK_FIXED)
+            "mixin.", "org.spongepowered.",
+            // Minecraft 26.3 server (0 setProperty calls in server-26.3.jar; applet/launcher are client-only)
+            "com.mojang.", "net.minecraft.", "minecraft.",
+            // Dedicated-server libraries with 0 setProperty calls and no stock-launch -D flags
+            "com.google.", "guava.",
+            "org.objectweb.",
             "oshi.",
             "joml.",
             "com.ibm.icu.",
             "org.apache.commons.",
             "it.unimi.dsi.",
             "joptsimple.",
-            // Decaf's own runtime properties (RewriteCache, ModClassLoader, JarIndex, Rewrite, Mixin Log)
-            "decaf.rewrite.", "decaf.loader.", "decaf.spike.", "decaf.mixin.", "decaf.placeholders."
+            "slf4j.", "org.slf4j."
     };
 
     private SystemProperties() {}
@@ -203,30 +231,50 @@ public final class SystemProperties {
         return key != null && INTRINSIC_EXACT.contains(key);
     }
 
-    /** (b) True iff {@code key} is launch-dependent or reserved (reads and writes both count). */
-    static boolean isLaunchOrReserved(String key) {
-        if (key == null || INTRINSIC_EXACT.contains(key)) return false;
-        if (LAUNCH_EXACT.contains(key)) return true;
-        for (String prefix : RESERVED_PREFIXES) {
+    /** (b1) True iff {@code key} has a fixed constant value on a stock Fabric 0.20.1 server launch. */
+    static boolean isStockFixed(String key) {
+        return key != null && STOCK_FIXED.containsKey(key);
+    }
+
+    /** (b3) True iff {@code key} is launch-/host-dependent or JVM-cached (reads and writes both count). */
+    static boolean isLaunchCounted(String key) {
+        if (key == null || INTRINSIC_EXACT.contains(key) || STOCK_FIXED.containsKey(key)) return false;
+        if (LAUNCH_COUNTED_EXACT.contains(key)) return true;
+        for (String prefix : LAUNCH_COUNTED_PREFIXES) {
             if (key.startsWith(prefix)) return true;
         }
         return false;
     }
 
-    /** True iff writes to {@code key} must be counted (both (a) intrinsic and (b) launch/reserved). */
+    /** (b2) True iff {@code key} is verified unset ({@code null}) on a stock Fabric 0.20.1 server launch. */
+    static boolean isStockUnset(String key) {
+        if (key == null || INTRINSIC_EXACT.contains(key) || STOCK_FIXED.containsKey(key) || isLaunchCounted(key)) {
+            return false;
+        }
+        if (STOCK_UNSET_EXACT.contains(key)) return true;
+        for (String prefix : STOCK_UNSET_PREFIXES) {
+            if (key.startsWith(prefix)) return true;
+        }
+        return false;
+    }
+
+    /** True iff writes to {@code key} must be counted (all non-(c) keys: (a), (b1), (b2), (b3)). */
     static boolean isWriteProtected(String key) {
-        return isIntrinsic(key) || isLaunchOrReserved(key);
+        return isIntrinsic(key) || isStockFixed(key) || isStockUnset(key) || isLaunchCounted(key);
     }
 
     /**
      * Whether a parent-loaded library reading {@code key} on the mod's behalf (Guava
      * {@code StandardSystemProperty}, commons-lang3 {@code SystemUtils}/{@code SystemProperties},
-     * Log4j {@code PropertiesUtil}) may read real {@code System.props} uncounted: allowed for
-     * untainted (a) intrinsic and (c) mod-owned keys, counted for (b) launch/reserved or tainted.
+     * Log4j {@code PropertiesUtil}, Netty {@code SystemPropertyUtil}) may read real
+     * {@code System.props} uncounted: allowed for untainted (a) intrinsic, (c) mod-owned, and
+     * (b2) stock-unset keys that are also unset on Decaf's host JVM; counted for (b1) stock-fixed
+     * (host JVM may not hold Fabric's value), (b3) launch-counted, or tainted keys.
      */
     static boolean canLibraryRead(ClassLoader loader, String key) {
         if (key == null) return true;
-        if (isLaunchOrReserved(key)) return false;
+        if (isLaunchCounted(key) || isStockFixed(key)) return false;
+        if (isStockUnset(key) && java.lang.System.getProperty(key) != null) return false;
         State state;
         synchronized (STATES) {
             state = STATES.get(loader);
@@ -276,8 +324,15 @@ public final class SystemProperties {
                 return lookupLocked(state, key);
             }
         }
+        if (isLaunchCounted(key)) {
+            return new OverlayLookup(OverlayStatus.UNKNOWN, null);
+        }
+        String fixed = STOCK_FIXED.get(key);
+        if (fixed != null) {
+            return new OverlayLookup(OverlayStatus.SET, fixed);
+        }
         String hostVal = java.lang.System.getProperty(key);
-        if (isLaunchOrReserved(key)) {
+        if (isStockUnset(key)) {
             return hostVal == null
                     ? new OverlayLookup(OverlayStatus.UNSET, null)
                     : new OverlayLookup(OverlayStatus.UNKNOWN, null);
@@ -291,13 +346,20 @@ public final class SystemProperties {
         if (state.isTainted(key)) {
             return new OverlayLookup(OverlayStatus.UNKNOWN, null);
         }
+        if (isLaunchCounted(key)) {
+            return new OverlayLookup(OverlayStatus.UNKNOWN, null);
+        }
         if (isIntrinsic(key)) {
             String val = state.intrinsicSnapshot.get(key);
             return val == null
                     ? new OverlayLookup(OverlayStatus.UNSET, null)
                     : new OverlayLookup(OverlayStatus.SET, val);
         }
-        if (isLaunchOrReserved(key)) {
+        String fixed = STOCK_FIXED.get(key);
+        if (fixed != null) {
+            return new OverlayLookup(OverlayStatus.SET, fixed);
+        }
+        if (isStockUnset(key)) {
             String hostVal = java.lang.System.getProperty(key);
             return hostVal == null
                     ? new OverlayLookup(OverlayStatus.UNSET, null)
@@ -504,7 +566,7 @@ public final class SystemProperties {
                 case "getProperty" -> {
                     String key = (String) args[0];
                     checkKey(key);
-                    if (state.isTainted(key) || isLaunchOrReserved(key)) {
+                    if (state.isTainted(key) || isLaunchCounted(key)) {
                         yield Boundary.counted(owner, name, desc, String.class);
                     }
                     String value = readUntainted(state, key);
@@ -515,7 +577,7 @@ public final class SystemProperties {
             case "java/lang/Boolean" -> {
                 String key = (String) args[0];
                 if (key == null || key.isEmpty()) yield Boolean.FALSE;
-                if (state.isTainted(key) || isLaunchOrReserved(key)) {
+                if (state.isTainted(key) || isLaunchCounted(key)) {
                     yield Boundary.counted(owner, name, desc, boolean.class);
                 }
                 yield "true".equalsIgnoreCase(readUntainted(state, key));
@@ -524,7 +586,7 @@ public final class SystemProperties {
                 String nm = (String) args[0];
                 Integer fallback = args.length == 1 ? null : (Integer) args[1];
                 if (nm == null || nm.isEmpty()) yield fallback;
-                if (state.isTainted(nm) || isLaunchOrReserved(nm)) {
+                if (state.isTainted(nm) || isLaunchCounted(nm)) {
                     yield Boundary.counted(owner, name, desc, Integer.class);
                 }
                 String v = readUntainted(state, nm);
@@ -540,7 +602,7 @@ public final class SystemProperties {
                 String nm = (String) args[0];
                 Long fallback = args.length == 1 ? null : (Long) args[1];
                 if (nm == null || nm.isEmpty()) yield fallback;
-                if (state.isTainted(nm) || isLaunchOrReserved(nm)) {
+                if (state.isTainted(nm) || isLaunchCounted(nm)) {
                     yield Boundary.counted(owner, name, desc, Long.class);
                 }
                 String v = readUntainted(state, nm);
@@ -559,6 +621,13 @@ public final class SystemProperties {
     private static String readUntainted(State state, String key) {
         if (isIntrinsic(key)) {
             return state.intrinsicSnapshot.get(key);
+        }
+        String fixed = STOCK_FIXED.get(key);
+        if (fixed != null) {
+            return fixed;
+        }
+        if (isStockUnset(key)) {
+            return null;
         }
         return ensureProperties(state).getPropertyInternal(key);
     }
@@ -611,6 +680,9 @@ public final class SystemProperties {
             for (Map.Entry<String, String> entry : intrinsic.entrySet()) {
                 super.put(entry.getKey(), entry.getValue());
             }
+            for (Map.Entry<String, String> entry : STOCK_FIXED.entrySet()) {
+                super.put(entry.getKey(), entry.getValue());
+            }
             for (int i = 0; i + 1 < modEntries.length; i += 2) {
                 super.put(modEntries[i], modEntries[i + 1]);
             }
@@ -647,7 +719,7 @@ public final class SystemProperties {
 
         private boolean readBlocked(Object key) {
             if (isDetached()) return false;
-            return state.isTainted(key) || (key instanceof String s && isLaunchOrReserved(s));
+            return state.isTainted(key) || (key instanceof String s && isLaunchCounted(s));
         }
 
         private boolean wholeTableCounted() {
