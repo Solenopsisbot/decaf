@@ -96,7 +96,9 @@ const API: &[(&str, &str)] = &[
         "net/fabricmc/fabric/api/event/Event",
         "package net.fabricmc.fabric.api.event; public abstract class Event<T> { \
          public abstract void register(T listener); \
-         public void register(net.minecraft.resources.Identifier phase, T listener) {} }",
+         public void register(net.minecraft.resources.Identifier phase, T listener) {} \
+         public void addPhaseOrdering(net.minecraft.resources.Identifier first, \
+         net.minecraft.resources.Identifier second) {} }",
     ),
     (
         "net/fabricmc/fabric/api/event/lifecycle/v1/ServerTickEvents",
@@ -130,6 +132,44 @@ const API: &[(&str, &str)] = &[
     (
         "net/minecraft/server/level/ServerLevel",
         "package net.minecraft.server.level; public class ServerLevel {}",
+    ),
+    // `UseBlockCallback` and what it is handed and answers (H10 in-game round 3). The answer's
+    // constants are typed as their records, as in the game (the shims' fields are).
+    (
+        "net/fabricmc/fabric/api/event/player/UseBlockCallback",
+        "package net.fabricmc.fabric.api.event.player; \
+         import net.fabricmc.fabric.api.event.Event; \
+         public interface UseBlockCallback { \
+           Event<UseBlockCallback> EVENT = null; \
+           net.minecraft.world.InteractionResult interact( \
+             net.minecraft.world.entity.player.Player player, \
+             net.minecraft.world.level.Level world, net.minecraft.world.InteractionHand hand, \
+             net.minecraft.world.phys.BlockHitResult hitResult); }",
+    ),
+    (
+        "net/minecraft/world/InteractionResult",
+        "package net.minecraft.world; public interface InteractionResult { \
+         InteractionResult.Success SUCCESS = null; InteractionResult.Fail FAIL = null; \
+         InteractionResult.Pass PASS = null; \
+         final class Success implements InteractionResult {} \
+         final class Fail implements InteractionResult {} \
+         final class Pass implements InteractionResult {} }",
+    ),
+    (
+        "net/minecraft/world/InteractionHand",
+        "package net.minecraft.world; public enum InteractionHand { MAIN_HAND, OFF_HAND }",
+    ),
+    (
+        "net/minecraft/world/entity/player/Player",
+        "package net.minecraft.world.entity.player; public class Player {}",
+    ),
+    (
+        "net/minecraft/world/level/Level",
+        "package net.minecraft.world.level; public class Level {}",
+    ),
+    (
+        "net/minecraft/world/phys/BlockHitResult",
+        "package net.minecraft.world.phys; public class BlockHitResult {}",
     ),
     (
         "net/minecraft/resources/Identifier",
@@ -245,6 +285,36 @@ const TICK_C: &[(&str, &str)] = &[
          net.minecraft.resources.Identifier.decafNotInTheGame(); } }",
     ),
 ];
+
+/// `tick-d` (H10 in-game round 3): two listeners of `START_SERVER_TICK` in the phases
+/// `tick_d:a` and `tick_d:b`, which sort `a` first by name, and `addPhaseOrdering(b, a)`, so
+/// Fabric runs `b`'s first. Its `END_SERVER_TICK` listener prints the order so far and throws.
+const TICK_D: &[(&str, &str)] = &[(
+    "d/D",
+    r#"package d;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.MinecraftServer;
+public class D implements ModInitializer {
+    public static final StringBuilder order = new StringBuilder();
+    @Override public void onInitialize() {
+        Identifier a = Identifier.fromNamespaceAndPath("tick_d", "a");
+        Identifier b = Identifier.fromNamespaceAndPath("tick_d", "b");
+        ServerTickEvents.START_SERVER_TICK.register(a, server -> order.append('a'));
+        ServerTickEvents.START_SERVER_TICK.register(b, server -> order.append('b'));
+        ServerTickEvents.START_SERVER_TICK.addPhaseOrdering(b, a);
+        ServerTickEvents.END_SERVER_TICK.register(new Thrower());
+    }
+    static final class Thrower implements ServerTickEvents.EndTick {
+        @Override public void onEndTick(MinecraftServer server) {
+            System.out.println("tick-d order " + order);
+            throw new IllegalStateException("tick-d threw");
+        }
+    }
+}
+"#,
+)];
 
 fn javac(classpath: &str, sources: &[PathBuf], out: &Path) {
     let compiled = Command::new("javac")
@@ -535,6 +605,159 @@ fn start_failures_trace_to_a_refusal_or_a_counted_shim_gap() {
         report["start_shim_gaps"],
         json!({"bridge: hotspot: shim gap: java.lang.NoSuchMethodError: \
                 'void net.minecraft.resources.Identifier.decafNotInTheGame()'": 1}),
+        "{report}"
+    );
+}
+
+/// H10 in-game round 3: `ticks` runs each event's listeners in Fabric's phase order, as the mod
+/// does (review m1), and a listener's failure names its callback's class.
+/// `tick-e`: three `UseBlockCallback` listeners. The first answers `PASS`, the second
+/// `SUCCESS`, and the third (`FAIL`) must never run: Fabric's invoker stops at the first answer
+/// that isn't `PASS`.
+const TICK_E: &[(&str, &str)] = &[(
+    "e/E",
+    r#"package e;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
+import net.minecraft.world.InteractionResult;
+public class E implements ModInitializer {
+    @Override public void onInitialize() {
+        UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
+            System.out.println("use-e pass");
+            return InteractionResult.PASS;
+        });
+        UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
+            System.out.println("use-e success");
+            return InteractionResult.SUCCESS;
+        });
+        UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
+            System.out.println("use-e never");
+            return InteractionResult.FAIL;
+        });
+    }
+}
+"#,
+)];
+
+/// One fixture of `files` (package `package`, entrypoint `<package>.<Main>`) as a mod jar in
+/// `work`.
+fn fixture(work: &Path, files: &[(&str, &str)], package: &str, main: &str) -> PathBuf {
+    let stub_classes = stubs(work);
+    let classes = work.join("classes");
+    javac(
+        stub_classes.to_str().unwrap(),
+        &sources(&work.join("src"), files),
+        &classes,
+    );
+    let jar = work.join(format!("tick-{package}.jar"));
+    fs::write(
+        &jar,
+        mod_jar(
+            json!({"schemaVersion": 1, "id": format!("tick-{package}"), "version": "1.0.0",
+                   "entrypoints": {"main": [format!("{package}.{main}")]}}),
+            &classes,
+            package,
+        ),
+    )
+    .unwrap();
+    jar
+}
+
+/// The pack's last console lines that start with `prefix`.
+fn console_lines<'r>(report: &'r Value, prefix: &str) -> Vec<&'r str> {
+    report["console"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|line| line.starts_with(prefix))
+        .collect()
+}
+
+/// H10 in-game round 3: `UseBlockCallback` listeners are dispatched on HotSpot, and none of
+/// them is answered for while its arguments can't cross. The player is the one that can't yet:
+/// the bridge has no shim object for a player (`GameEntity`), nor for the counted marker of an
+/// unnamed one (routed to game models). So each listener fails, counted under `no …Player; to
+/// hand it` with the bridge's reason in its failure, none runs, and the firing decides nothing.
+///
+/// What `TICK_E` pins once a player crosses: `{"SUCCESS after 2 ran": 2}` (the `PASS` listener,
+/// then the `SUCCESS` one, whose answer stops the firing before the `FAIL` one), and the console
+/// `use-e pass`, `use-e success` each tick. Until then this test fails if a listener's call is
+/// ever skipped silently or answered for.
+#[test]
+fn use_block_listeners_are_dispatched_and_fail_counted_on_the_player() {
+    let Some(inputs) = inputs() else { return };
+    let work = Work(std::env::temp_dir().join(format!("decaf-embed-use-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&work.0);
+    fs::create_dir_all(&work.0).unwrap();
+
+    let e = fixture(&work.0.join("e"), TICK_E, "e", "E");
+    let report = ticks(&inputs, &[e], 2, &["--use-block"]);
+    eprintln!("{report}");
+    assert_eq!(report["start"]["ran"], 1, "{report}");
+    assert_eq!(
+        report["listeners"]["dispatched"]["use_block"], 3,
+        "{report}"
+    );
+    assert_eq!(
+        report["ticks"]["by_event"]["use_block"],
+        json!({"dispatched": 6, "ok": 0, "failed": 6}),
+        "{report}"
+    );
+    let player = "bridge: hotspot: listener for UseBlockCallback.EVENT: no \
+                  Lnet/minecraft/world/entity/player/Player; to hand it";
+    assert_eq!(report["gaps"][player], 6, "{report}");
+    assert_eq!(
+        report["use_block"],
+        json!({"PASS after 0 ran": 2}),
+        "{report}"
+    );
+    assert!(console_lines(&report, "use-e").is_empty(), "{report}");
+}
+
+#[test]
+fn listeners_run_in_phase_order_and_a_failure_names_its_class() {
+    let Some(inputs) = inputs() else { return };
+    let work =
+        Work(std::env::temp_dir().join(format!("decaf-embed-phases-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&work.0);
+    fs::create_dir_all(&work.0).unwrap();
+    let stub_classes = stubs(&work.0);
+    let classes = work.0.join("classes");
+    javac(
+        stub_classes.to_str().unwrap(),
+        &sources(&work.0.join("src"), TICK_D),
+        &classes,
+    );
+    let d = work.0.join("tick-d.jar");
+    fs::write(
+        &d,
+        mod_jar(
+            json!({"schemaVersion": 1, "id": "tick-d", "version": "1.0.0",
+                   "entrypoints": {"main": ["d.D"]}}),
+            &classes,
+            "d",
+        ),
+    )
+    .unwrap();
+    let report = ticks(&inputs, &[d], 2, &[]);
+    eprintln!("{report}");
+    assert_eq!(report["start"]["ran"], 1, "{report}");
+    let console: Vec<&str> = report["console"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|line| line.starts_with("tick-d order"))
+        .collect();
+    assert_eq!(
+        console,
+        ["tick-d order ba", "tick-d order baba"],
+        "{report}"
+    );
+    assert_eq!(
+        report["failures"],
+        json!({"d.D$Thrower: java.lang.IllegalStateException: tick-d threw": 2}),
         "{report}"
     );
 }

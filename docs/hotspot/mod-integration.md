@@ -10,7 +10,7 @@ silent wrong answer, so the design is mostly about where that can't happen.
 | Piece | State |
 |---|---|
 | Engine seam (`mod/src/engine.rs`), interpreter as the default | Done. The default build behaves as before |
-| HotSpot engine (`mod/src/engine_hotspot.rs`) | In-game rounds 1 and 2: a whole Fabric pack, its entrypoints, and its server lifecycle and tick listeners on HotSpot, run in Sunrise with greedy-188 ("In-game round 2"). Every other listener, hook and part is counted |
+| HotSpot engine (`mod/src/engine_hotspot.rs`) | In-game rounds 1 to 3: a whole Fabric pack, its entrypoints, and its server lifecycle and tick listeners on HotSpot, run in Sunrise with greedy-188 ("In-game round 2"). Round 3: idle levels counted, and the six deciding Fabric callbacks dispatched, blocked on a `Player` shim ("In-game round 3"). Every other listener, hook and part is counted |
 | Library API in `crates/decaf-hotspot` (`embed.rs`, the crate is a library) | Done |
 | Compiling HotSpot into the mod (`tools/vendor_hotspot.py`, `--cfg decaf_hotspot`) | Development builds only |
 | Runtime provisioning in Rust, shim generation at install, other listeners and game hooks, NeoForge, client pass | Designed below, not built |
@@ -777,6 +777,222 @@ tick vanilla skips after the loss reads as skipped, not as not dispatched), but 
 | `shim_gap` finds nothing | `a_linkage_error_in_the_shims_is_a_shim_gap`; `start_failures_trace_…` (`untraced`, not `shim_gap`) |
 | `supported_pack` refuses NeoForge entrypoints again | `a_pack_of_fabric_jars_with_a_server_side_entrypoint_is_taken` ("a dual-loader jar is refused") |
 
+## In-game round 3
+
+Branch `hotspot-ingame-r3`, from round 2's `f629192a5`. It does five things:
+
+- counts the level-tick listeners of the levels Sunrise leaves idle;
+- classifies the tick listeners' failures;
+- adds the revert tests round 2 left out;
+- measures where a dispatch window's time goes;
+- dispatches the first listeners whose answer decides.
+
+Every number from the game below carries the round-2 caveat: it was measured with the prepared
+resources `sunrise-prepared-bd3f-snd`, which a different Sunrise commit than the SDK pin `814d486` built.
+This round's own numbers are headless (agentbox), not from the game.
+
+### Levels Sunrise leaves idle
+
+Round 2 saw `START/END_WORLD_TICK` fire for one level per server tick, though three were loaded. That's
+Sunrise, not Decaf's wiring:
+
+- **Sunrise.** At `814d486`, `tick_server_body` ticks only the levels `select_tick_levels` picks: one with
+  a player, forced chunks, a portal arrival, a viewed ticking area and the like. With none, it ticks the
+  Overworld. Every other level runs as `ServerTickPhase::IdleLevel` (its environment and the dragon
+  fight only), and Sunrise calls no level tick hook for it.
+- **Vanilla and Fabric.** Vanilla's `tickChildren` ticks every level, and Fabric fires `START_WORLD_TICK`
+  and `END_WORLD_TICK` around each.
+- **Decaf.** `lib.rs`'s `level_tick_pre`/`post` hooks fire the events faithfully for the levels they're
+  called for.
+
+Sunrise PRs are paused, so this is counted, not fixed:
+
+- At each server tick's end, when vanilla runs the tick's body, `lib.rs` hands the engine the server's
+  levels (`State::levels`, the list `getAllLevels()` answers).
+- The engine records which `(event, level)` pairs fired this tick (`Owner::ticked_levels`).
+- For every level whose `START_WORLD_TICK` or `END_WORLD_TICK` didn't fire, it counts one call per pack
+  listener of that event, under `bridge: hotspot: listener for level_tick_start not dispatched: Sunrise
+  left the level minecraft:the_nether idle`.
+- The dispatch summary adds `idle_levels`, the listener calls not run for idle levels.
+- A tick vanilla skips (`server_ticks` not `Some(true)`) counts nothing.
+
+greedy-188 has 2 `START_WORLD_TICK` and 2 `END_WORLD_TICK` listeners. With the Overworld ticking and two
+levels idle, that's 8 counted calls a tick. The cost harness below counted 3,200 over 400 ticks.
+
+### The tick listeners' failures, classified
+
+Failures now name the listener's class: `call_listener` prefixes a Java exception with the callback
+object's class. A lambda's class is cut at `$$Lambda`, because the address after it changes from run to
+run. In the headless greedy-188 runs, the failures that repeat every tick are:
+
+| Event | Listener | Failure | Lane |
+|---|---|---|---|
+| `START_SERVER_TICK` | `journeymap.common.event.FabricServerEvents` | Tick 1: a counted `Charset#forName`, which the sandbox counts on purpose (`Policy.java`: `forName`, `isSupported` and `availableCharsets` read the installed providers). Every later tick: an NPE, because `PropertiesManager.getGlobalProperties()` is null after that first load failed | Sandbox policy (routed) |
+| `END_SERVER_TICK` | `fuzs.forgeconfigapiport.fabric.impl.ForgeConfigAPIPortFabric` lambda | `game/player-list` (`PlayerList`): no shim class | Game models (routed) |
+| `END_WORLD_TICK` | (3 a tick headless) | Headless: `ServerLevel#getGameRules` unknown, the command's synthetic facade. In game: a `GameRule` value with no shim class | Game models (routed) |
+
+None of them is in this lane. The lifecycle failures name their mods the same way. Among them:
+
+- Collective: `level-resource/.`, no shim class;
+- yanny's ALI: two NPEs;
+- Forge Config API Port: `ConfigTracker`'s initializer;
+- fzzy_config: a counted `Thread#ofVirtual`.
+
+### Where a window's time goes (measured only)
+
+The engine now times every leg of a window (`Legs` and `DispatchStats`), and the dispatch summary
+prints each per window:
+
+| Leg | What it is |
+|---|---|
+| `queued` | The job's wait in the owner thread's queue: the hop from the game thread and the owner's wake-up |
+| `before` | The owner's work between taking the job and the first listener |
+| `listeners` | The listeners |
+| `collecting` | The collection point (once per tick by default) |
+| `handing_back` | `Session::hand_over` before the reply: the drain of the bridge's counts, and the host swap |
+| `returning` | The reply's hop back, and the game thread's wake-up |
+| `game_thread` | The rest of the round trip: the game thread's own work in the window |
+
+The game couldn't be rebuilt for this: the host had 1.8 GB free. So `a_real_packs_dispatch_windows_by_leg`
+(`engine_hotspot.rs`, ignored) measures headlessly:
+
+- It starts greedy-188 through `HotSpot::start_pack`, as the content phase does.
+- It fires 400 ticks through the engine's own window path, as `lib.rs` fires them on a Sunrise server with
+  one level ticking.
+- It ran in agentbox on a release build, 4 runs.
+- Its firings have an empty facade, so the listener time isn't the game's. The legs around the listeners
+  are the same code.
+
+| Per window (1,602 windows) | Run 1 | Run 2 | Run 3 | Run 4 |
+|---|---|---|---|---|
+| Round trip | 424 µs | 343 µs | 285 µs | 307 µs |
+| Listeners | 326 | 273 | 240 | 246 |
+| Outside the listeners | 98 | 70 | 45 | 60 |
+| of which `returning` | 48.7 | 32.0 | 19.3 | 26.9 |
+| of which `queued` | 16.9 | 12.6 | 9.3 | 11.5 |
+| of which the collection point (per window) | 15.0 | 12.5 | 9.6 | 11.1 |
+| of which `game_thread` | 14.0 | 9.8 | 4.1 | 7.2 |
+| of which `handing_back` | 2.6 | 2.3 | 2.3 | 2.7 |
+| of which `before` | 1.2 | 1.0 | 0.8 | 0.9 |
+| Collection point, per collection | 60 | 50 | 38 | 44 |
+
+**The window's overhead is mostly the two thread hops.** `returning` plus `queued` is 29–66 µs, about
+two thirds of the time outside the listeners:
+
+- each window wakes the owner thread and then the game thread;
+- the drain and the host swap cost 1.5–1.7 µs;
+- the owner's work before the listeners costs about 1 µs.
+
+**The collection point.** Runs 3 and 4 split it with timers patched into the frozen interpreter's
+vendored copy, in the box only and never committed (`HostSession::collection_point`, µs per
+collection):
+
+| Part | Run 3 | Run 4 |
+|---|---|---|
+| `persistent_runtime`: building the next runtime | 17.5 | 19.9 |
+| `persist_io_state` | 16.0 | 18.8 |
+| Dropping the stored runtime | 2.4 | 2.5 |
+| `persist_class_state`, `persist_resident_heap`, `adopt_resident_heap`, the stream tables | 2.3 | 2.6 |
+
+Rebuilding the runtime and storing its I/O state are nine tenths of it. In game the collection point
+took 80 µs; the game's host holds more. This is for the perf lane; nothing here changes either.
+
+### Listeners whose answer decides
+
+The census of the listeners greedy-188 registers that the engine withheld (headless `ticks`):
+
+- `register_commands` 16, `player_join` 8, `player_leave` 6;
+- `player_copy` 4, `level_unload` 4, `level_load` 3;
+- the six whose answer decides:
+  - `use_block` 3 and `block_break_before` 2;
+  - `attack_block`, `attack_entity`, `use_entity` and `use_item`, 1 each.
+
+`JOIN` and `DISCONNECT` return nothing. Commands are a separate brigadier job. This round takes the
+deciding six (`embed::DECIDING_EVENTS`):
+
+- **Dispatched.** `embed::dispatched` takes a Fabric listener of those events when its interface method
+  answers a `boolean` or an `InteractionResult`.
+- **Read exactly.** `call_listener` calls with the real descriptor:
+  - A `boolean` is the JNI value.
+  - An `InteractionResult` is named only by identity (`interaction_name`): the same object as one of the
+    shims' five constants (`SUCCESS`, `SUCCESS_SERVER`, `CONSUME`, `FAIL`, `PASS`), or a `Fail` made anew
+    (a record without components).
+  - Anything else isn't read. That includes a `Success` made anew (a swing source and an item the firing
+    can't hold), a `Pass` made anew, and `null`.
+  - Fabric's invoker compares with `PASS` by identity, so an unread answer stops it. The engine stops
+    too (`Decided::Unread`), cancels, names no result, and counts `listener for <field> answered an
+    InteractionResult Decaf can't read`. The interpreter reads an unknown result as `PASS`; HotSpot
+    doesn't.
+- **Decided as Fabric does.** `Decided::apply` is the interpreter's `GameListener::decide`, after
+  `leave`:
+  - `false`, and any result but `PASS`, cancel the firing and stop it;
+  - the result is the firing's `interaction`.
+- **Stopped across jars.** `embed::run_listeners` runs nothing after a stop in its batch, and `lib.rs`'s
+  `run_listeners_with_sounds` ends the firing when a HotSpot batch stopped, as it does for an
+  interpreter listener.
+- **Collected at the tick's end.** A player's use or attack fires inside the tick, so its collection
+  point is the tick's (`Collect::after`).
+
+**Blocked on the player.** None of these listeners runs yet. Every one is handed a `Player`, and the
+bridge has no shim object for one:
+
+- a named player is a `GameEntity` handle;
+- an unnamed one is the counted `game/unknown/player` marker;
+- both are refused at `encode_value`'s carrier step.
+
+So each listener fails, counted under `listener for UseBlockCallback.EVENT: no
+Lnet/minecraft/world/entity/player/Player; to hand it`. Its failure carries the bridge's reason
+(`bridge::java_for_or_why`, new). The firing decides nothing, which is exactly what vanilla does with no
+listener.
+
+- greedy-188 headless with `--use-block`: 150 of 150 calls failed on the player.
+- `use_block_listeners_are_dispatched_and_fail_counted_on_the_player` pins that state. Its doc gives the
+  answer `TICK_E` must give once a player crosses: `SUCCESS after 2 ran`.
+
+The player shim is routed to game models. Until it lands, the reading of answers is tested only at the
+unit level (`an_answer_decides_the_firing_as_fabric_does`) and through the mock owner
+(`a_deciding_hotspot_listener_stops_the_whole_firing`), not on a JVM.
+
+`decaf-hotspot ticks --use-block` fires a player's `UseBlockCallback` inside every tick, before
+`END_SERVER_TICK`. The report's `use_block` keys each firing's answer with how many listeners ran.
+
+### Tests that fail on revert (round 3)
+
+Checked by mutation in agentbox. Each mutation reverts one change, and each named test then fails on an
+assertion. The unmutated tree passes them all.
+
+**Round 2's review findings, the ones round 2 left out:**
+
+| Finding | Mutation | Fails |
+|---|---|---|
+| m1 | `ticks` orders the listeners without the pack's phase orderings | `listeners_run_in_phase_order_and_a_failure_names_its_class` (`ab`, not `ba`) |
+| m3 | A skipped tick on a lost JVM is checked after the loss | `a_lost_host_keeps_its_counts_…` (an `Err`, not a skip) |
+| m4 | `interpreter_commands` translates a HotSpot pack's commands | `a_hotspot_packs_commands_are_never_translated_for_the_interpreter` (`(1, 1, 0)`, not `(0, 0, 0)`) |
+| m6 (drain) | The drain's refusal watermark isn't advanced | `a_drain_moves_only_what_was_refused_since_the_last` (4, not 1) |
+| m6 (`read_jar`) | Every refused read is counted | `a_refused_jar_read_is_counted_once` (2, not 1) |
+| m6 (`read_jar`) | A refused read unwinds | the same test ("unwound past read_jar") |
+
+The `Session::close` half of m5 has no revert test:
+
+- a `Session` needs a full pack start (`fabric::Plan`);
+- without the exception clear, the next JNI call with an exception pending is undefined behaviour, not a
+  failure a test can assert.
+
+**Round 3's own changes:**
+
+| Mutation | Fails |
+|---|---|
+| A failure doesn't name its callback's class | `listeners_run_in_phase_order_…` (the failure key) |
+| A lambda keeps its address | `a_lambda_callback_is_named_by_its_owner` |
+| An idle level's listeners aren't counted | `a_level_sunrise_left_idle_counts_its_tick_listeners` (0, not 2) |
+| The levels that ticked aren't forgotten at the tick's end | the same test (0, not 2, on the second tick) |
+| No level is recorded as ticked | the same test (2, not 0, for the Overworld) |
+| `lib.rs` runs on after a HotSpot listener stopped the firing | `a_deciding_hotspot_listener_stops_the_whole_firing` (the later jar ran) |
+| A deciding firing collects right after it | `the_collection_point_runs_once_per_tick_unless_asked_per_firing` |
+| A stop doesn't cancel | `an_answer_decides_the_firing_as_fabric_does` |
+| The deciding events aren't dispatched | `only_the_events_run_on_hotspot_are_dispatched`; `use_block_listeners_…` |
+| A listener whose argument can't cross isn't counted | `use_block_listeners_…` |
+
 ## Packaging
 
 **Code.** Three parts:
@@ -971,7 +1187,7 @@ whole `cargo test --lib` took 824 s against 412 s. So compare times within a rou
 | `mod/src/engine.rs` | H10 | `Engine`, `Interpreter`, `preference`, `runs_on_interpreter`, `run_listeners`, `tick_ended`, `dispatch_summary` |
 | `mod/src/engine_hotspot.rs` | H10 | The HotSpot engine, owner thread, listener dispatch, shutdown, harness |
 | `tools/vendor_hotspot.py` | H10 | Generates `mod/src/hotspot/` |
-| `crates/decaf-hotspot/src/embed.rs` | H10 | `prepare_fabric`, `start_prepared` (`start_fabric` is both), `FabricStart`, `Session` (`hand_over`, `collection_point`, `with_host`, `close`), `run_listeners`, `DISPATCHED_EVENTS`, `dispatched` |
+| `crates/decaf-hotspot/src/embed.rs` | H10 | `prepare_fabric`, `start_prepared` (`start_fabric` is both), `FabricStart`, `Session` (`hand_over`, `collection_point`, `with_host`, `close`), `run_listeners`, `DISPATCHED_EVENTS`, `DECIDING_EVENTS`, `dispatched`; round 3: answers read exactly (`interaction_name`, `Decided`), failures named by class |
 | `crates/decaf-hotspot/src/loader/ticks.rs`, `tests/embed_ticks.rs` | H10 | `decaf-hotspot ticks` (headless ticks) and its test |
 | `crates/decaf-hotspot/src/bridge/mod.rs` (`State::bridge_counts`; `close_with_host` removed, now unused) | shared, smallest hook | The bridge's own counts without the host's keys |
 | `crates/horizon-native-java/src/events.rs`, `events/order.rs` (vendored to `mod/src/runtime/`) | shared, smallest hook | `GameListener::registered`/`fabric_void_server_or_level`, `game_listeners_in_jvm`, `EventContext::server_ticks`, `fabric_in_jvm` (tests) |
@@ -982,3 +1198,6 @@ whole `cargo test --lib` took 824 s against 412 s. So compare times within a rou
 | `mod/src/client.rs` (`CLIENT_ON_HOTSPOT`) | shared, smallest hook | Round 2 (review M1): the client pass refuses a jar HotSpot holds, through `engine::client_may_interpret` |
 | `crates/decaf-hotspot/src/bridge/mod.rs` (round 2) | shared, smallest hook | The server's exact shim class (`set_server_class`, session pin); `COLLECTION_POINT_FAILED` (review B1) |
 | `crates/decaf-hotspot/src/bridge/routes.rs` (round 2) | shared, smallest hook | `Keeps::new` keeps a phase-registered listener |
+| `crates/decaf-hotspot/src/bridge/mod.rs` (round 3) | shared, smallest hook | `java_for_or_why`: why a value can't cross, for a listener's failure |
+| `mod/src/lib.rs` (round 3) | shared, smallest hook | `interpreter_commands` (review m4's guard, testable); the server's levels to `engine::tick_ended`; a HotSpot batch's stop ends the firing |
+| `crates/decaf-hotspot/src/main.rs` (round 3) | shared, smallest hook | `ticks --use-block` |

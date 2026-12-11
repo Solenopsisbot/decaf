@@ -3846,8 +3846,15 @@ fn native_call<'l, T: Copy>(
 /// The Java object for a host value, for Rust code that holds no bridge borrow:
 /// the NeoForge constructor arguments and the tick bench's level.
 pub fn java_for(env: &mut JNIEnv<'_>, value: Value, ty: &str) -> Option<GlobalRef> {
-    let obj = retrying(env, |s, env| s.encode_value(env, value.clone(), ty)).ok()?;
-    env.new_global_ref(obj).ok()
+    java_for_or_why(env, value, ty).ok()
+}
+
+/// [`java_for`], with why the value can't cross when it can't (H10 in-game round 3: an
+/// embedder's listener failure says which bridge rule refused its argument).
+pub fn java_for_or_why(env: &mut JNIEnv<'_>, value: Value, ty: &str) -> Result<GlobalRef, String> {
+    let obj = retrying(env, |s, env| s.encode_value(env, value.clone(), ty))
+        .map_err(|fail| format!("{fail:?}"))?;
+    env.new_global_ref(obj).map_err(|error| error.to_string())
 }
 
 #[cold]

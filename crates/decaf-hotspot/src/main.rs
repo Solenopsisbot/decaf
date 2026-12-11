@@ -78,6 +78,8 @@ struct Args {
     collect_per_firing: bool,
     /// `ticks --gc-between`: Java collects while the host is out (`loader::ticks`).
     gc_between: bool,
+    /// `ticks --use-block`: a player's `UseBlockCallback` firing every tick (`loader::ticks`).
+    use_block: bool,
     jars: Vec<String>,
     /// Repeatable `--link JAR`: sibling metadata for a NeoForge run (`loader::neoforge`).
     links: Vec<String>,
@@ -98,6 +100,7 @@ fn parse_args() -> Args {
         n: 1,
         collect_per_firing: false,
         gc_between: false,
+        use_block: false,
         jars: Vec::new(),
         links: Vec::new(),
     };
@@ -119,6 +122,7 @@ fn parse_args() -> Args {
             "--n" => a.n = it.next().and_then(|v| v.parse().ok()).unwrap_or(1),
             "--collect-per-firing" => a.collect_per_firing = true,
             "--gc-between" => a.gc_between = true,
+            "--use-block" => a.use_block = true,
             _ => a.jars.push(x),
         }
     }

@@ -140,17 +140,19 @@ pub(crate) fn run_listeners(
 }
 
 /// A server tick ended: each jar another engine started finishes the tick there
-/// (`engine_hotspot::tick_ended`: the model session's collection point).
-pub(crate) fn tick_ended(jars: &mut [crate::LoadedJar]) {
+/// (`engine_hotspot::tick_ended`: the model session's collection point, and the count of level
+/// tick listeners Sunrise gave no hook for). `levels` is the server's levels when vanilla ran
+/// the tick's body, `None` when it didn't.
+pub(crate) fn tick_ended(jars: &mut [crate::LoadedJar], levels: Option<&[String]>) {
     #[cfg(decaf_hotspot)]
     for jar in jars
         .iter_mut()
         .filter(|jar| !runs_on_interpreter(&jar.row.file))
     {
-        crate::engine_hotspot::tick_ended(jar);
+        crate::engine_hotspot::tick_ended(jar, levels);
     }
     #[cfg(not(decaf_hotspot))]
-    let _ = jars;
+    let _ = (jars, levels);
 }
 
 /// What another engine's listener dispatch did this process, as one log line, if it did

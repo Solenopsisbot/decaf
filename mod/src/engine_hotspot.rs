@@ -160,12 +160,18 @@ impl Collect {
     }
 
     /// Whether the collection point runs right after a firing of `event`: the tick's last
-    /// firing and every lifecycle firing, or every firing under [`Collect::Firing`].
+    /// firing and every lifecycle firing, or every firing under [`Collect::Firing`]. A firing
+    /// inside the tick (a level tick, a player's use or attack, `embed::DECIDING_EVENTS`)
+    /// leaves it to the tick's end ([`tick_ended`]).
     fn after(self, event: GameEvent) -> bool {
         self == Self::Firing
-            || !matches!(
+            || matches!(
                 event,
-                GameEvent::ServerTickStart | GameEvent::LevelTickStart | GameEvent::LevelTickEnd
+                GameEvent::ServerStarting
+                    | GameEvent::ServerStarted
+                    | GameEvent::ServerStopping
+                    | GameEvent::ServerStopped
+                    | GameEvent::ServerTickEnd
             )
     }
 }
@@ -844,6 +850,9 @@ pub(crate) struct DispatchStats {
     pub(crate) skipped: u64,
     /// Listener calls not made because the pack's host was lost (see [`run_listeners`]).
     pub(crate) not_dispatched: u64,
+    /// Level tick listener calls Fabric would have made for a level Sunrise left idle that
+    /// tick ([`tick_ended`]), each counted in the pack's host.
+    pub(crate) idle_levels: u64,
     /// Calls counted in the pack's host during the windows.
     pub(crate) counted: u64,
     /// Collection points run.
@@ -853,25 +862,37 @@ pub(crate) struct DispatchStats {
     pub(crate) round_trip: Duration,
     pub(crate) listeners: Duration,
     pub(crate) collecting: Duration,
+    /// The rest of every window, by leg ([`Legs`]), and the hop back to the game thread.
+    pub(crate) queued: Duration,
+    pub(crate) before: Duration,
+    pub(crate) handing_back: Duration,
+    pub(crate) returning: Duration,
 }
 
 impl DispatchStats {
     /// One log line, `None` when nothing was dispatched or skipped.
     fn summary(&self, collect: Collect) -> Option<String> {
-        if self.windows == 0 && self.skipped == 0 && self.not_dispatched == 0 {
+        if self.windows == 0
+            && self.skipped == 0
+            && self.not_dispatched == 0
+            && self.idle_levels == 0
+        {
             return None;
         }
         let per = |total: Duration, n: u64| total.as_secs_f64() * 1e6 / n.max(1) as f64;
         Some(format!(
             "HotSpot listeners: {} window(s), {} call(s), {} failed, {} skipped as vanilla \
-             skips tickServer, {} not dispatched, {} call(s) counted; {:.1} us round trip and \
+             skips tickServer, {} not dispatched, {} not run for levels Sunrise left idle, {} \
+             call(s) counted; {:.1} us round trip and \
              {:.1} us in the listeners per window; {} collection point(s) of {:.1} us (collect \
-             per {})",
+             per {}); the rest of a window: {:.1} us queued, {:.1} us before the listeners, \
+             {:.1} us handing back, {:.1} us returning, {:.1} us on the game thread",
             self.windows,
             self.dispatched,
             self.failed,
             self.skipped,
             self.not_dispatched,
+            self.idle_levels,
             self.counted,
             per(self.round_trip, self.windows),
             per(self.listeners, self.windows),
@@ -881,7 +902,25 @@ impl DispatchStats {
                 Collect::Tick => "tick",
                 Collect::Firing => "firing",
             },
+            per(self.queued, self.windows),
+            per(self.before, self.windows),
+            per(self.handing_back, self.windows),
+            per(self.returning, self.windows),
+            per(self.game_thread(), self.windows),
         ))
+    }
+
+    /// The round trips' time none of the measured legs account for: the game thread's own work
+    /// inside the window (taking the host back, reading its counts).
+    fn game_thread(&self) -> Duration {
+        self.round_trip.saturating_sub(
+            self.listeners
+                + self.collecting
+                + self.queued
+                + self.before
+                + self.handing_back
+                + self.returning,
+        )
     }
 }
 
@@ -953,6 +992,11 @@ fn run_listeners_within(
             drop(guard);
             return stopped(loaded, slots, event);
         };
+        if matches!(event, GameEvent::LevelTickStart | GameEvent::LevelTickEnd)
+            && let Some(level) = &firing.context.level
+        {
+            owner.ticked_levels.insert((event, level.clone()));
+        }
         if let Some(lost) = owner.lost.clone() {
             owner.stats.not_dispatched += slots.len() as u64;
             drop(guard);
@@ -979,11 +1023,12 @@ fn run_listeners_within(
 /// The tick is over: when a firing of it ran listeners and its collection point has not run
 /// yet (no listener of `END_SERVER_TICK`), run it alone, on the owner thread. `lib.rs` calls it
 /// after each server tick's end for a jar [`runs_on_interpreter`] refuses.
-pub(crate) fn tick_ended(loaded: &mut LoadedJar) {
-    tick_ended_within(loaded, crate::JAR_BUDGET);
+pub(crate) fn tick_ended(loaded: &mut LoadedJar, levels: Option<&[String]>) {
+    tick_ended_within(loaded, levels, crate::JAR_BUDGET);
 }
 
-fn tick_ended_within(loaded: &mut LoadedJar, budget: Duration) {
+fn tick_ended_within(loaded: &mut LoadedJar, levels: Option<&[String]>, budget: Duration) {
+    count_idle_levels(loaded, levels);
     let pending = owner_slot()
         .as_ref()
         .is_some_and(|owner| owner.dirty && owner.lost.is_none());
@@ -994,6 +1039,51 @@ fn tick_ended_within(loaded: &mut LoadedJar, budget: Duration) {
             runtime::events::EventContext::default(),
         );
         window(loaded, &[], &mut firing, true, budget);
+    }
+}
+
+/// Count the level tick listener calls Fabric would have made this tick but Sunrise gave no
+/// hook for. Vanilla's `tickChildren` ticks every level of the server, and Fabric fires
+/// `START_WORLD_TICK` and `END_WORLD_TICK` around each. Sunrise ticks only the levels with a
+/// player, forced chunks, a portal arrival and the like (`select_tick_levels`, at the SDK pin
+/// 814d486), and runs the rest as idle levels, without the level tick hooks. A Sunrise
+/// departure Decaf can't fix (Sunrise PRs are paused), so it's counted: for each server level
+/// (`levels`, the list `getAllLevels()` answers) whose event didn't fire, one
+/// `listener for <event> not dispatched: Sunrise left the level <id> idle` per pack listener
+/// of that event. `levels` is `None` for a tick vanilla doesn't run the body of, where nothing
+/// would have fired. The record of the levels that ticked starts over either way.
+fn count_idle_levels(loaded: &mut LoadedJar, levels: Option<&[String]>) {
+    let Some(ticked) = owner_slot()
+        .as_mut()
+        .map(|owner| std::mem::take(&mut owner.ticked_levels))
+    else {
+        return;
+    };
+    let Some(levels) = levels else { return };
+    let mut missed = 0;
+    for event in [GameEvent::LevelTickStart, GameEvent::LevelTickEnd] {
+        let listeners = loaded
+            .listeners
+            .iter()
+            .filter(|listener| listener.event == event)
+            .count();
+        if listeners == 0 {
+            continue;
+        }
+        for level in levels {
+            if !ticked.contains(&(event, level.clone())) {
+                count_not_dispatched(
+                    loaded,
+                    event,
+                    listeners,
+                    &format!("{IDLE_LEVEL} {level} idle"),
+                );
+                missed += listeners as u64;
+            }
+        }
+    }
+    if let Some(owner) = owner_slot().as_mut() {
+        owner.stats.idle_levels += missed;
     }
 }
 
@@ -1033,6 +1123,7 @@ fn window(
         firing: std::mem::replace(firing, stay),
         collect,
         reply,
+        sent: Instant::now(),
     };
     let begun = Instant::now();
     if let Err(mpsc::SendError(job)) = jobs.send(Job::Fire(fire)) {
@@ -1052,6 +1143,7 @@ fn window(
     }
     match answer.recv_timeout(budget) {
         Ok(fired) => {
+            let returning = fired.sent.elapsed();
             loaded.host = fired.host;
             *firing = fired.firing;
             loaded.row.host_calls = usize::try_from(fired.host_calls).unwrap_or(usize::MAX);
@@ -1068,6 +1160,10 @@ fn window(
                 stats.counted += counted as u64;
                 stats.round_trip += begun.elapsed();
                 stats.listeners += fired.listeners;
+                stats.queued += fired.legs.queued;
+                stats.before += fired.legs.before;
+                stats.handing_back += fired.legs.handing_back;
+                stats.returning += returning;
                 if collect {
                     stats.collections += 1;
                     stats.collecting += fired.collecting;
@@ -1137,6 +1233,8 @@ fn lose(
 const LOST_IN_WINDOW: &str = "the window was lost with the pack's host";
 const LOST: &str = "the pack's host was lost";
 const STOPPED: &str = "the pack's JVM has shut down";
+/// [`count_idle_levels`]'s reason, before the level's id.
+const IDLE_LEVEL: &str = "Sunrise left the level";
 
 /// Count `n` listener calls of `event` the pack did not get, in its host: the report's
 /// `counted_since_start` reads it, so a pack that lost listeners never reads clean.
@@ -1201,6 +1299,8 @@ struct Fire {
     firing: EventFiring,
     collect: bool,
     reply: Sender<Fired>,
+    /// When the game thread sent it, for [`Legs::queued`].
+    sent: Instant,
 }
 
 /// The owner thread's answer to a [`Fire`].
@@ -1211,6 +1311,22 @@ struct Fired {
     host_calls: u64,
     listeners: Duration,
     collecting: Duration,
+    /// Where the rest of the window's time went on the owner thread, and when it sent this.
+    legs: Legs,
+    sent: Instant,
+}
+
+/// A window's legs outside the listeners and the collection point (H10 in-game round 3,
+/// measured only): the job's wait in the owner thread's queue (the hop from the game thread,
+/// with the owner thread's wake-up), the owner thread's work between taking the job and the
+/// first listener, and its work between the collection point and sending the answer (the
+/// session's drain of the bridge's counts and the host swap, `Session::hand_over`). The hop
+/// back is measured on the game thread, from [`Fired::sent`].
+#[derive(Clone, Copy, Debug, Default)]
+struct Legs {
+    queued: Duration,
+    before: Duration,
+    handing_back: Duration,
 }
 
 /// The owner thread's handle, the private folder the pack's jars are copied to (the JVM's class
@@ -1238,6 +1354,9 @@ struct Owner {
     /// when the total moved: on this path counts only grow (nothing rewinds a HotSpot pack's
     /// host), so an unchanged total is an unchanged record.
     kept: Option<(usize, runtime::UnknownCallsMark)>,
+    /// The levels whose `START_WORLD_TICK` and `END_WORLD_TICK` fired this server tick, inside
+    /// `tickServer`'s body ([`tick_ended`] compares them with the server's levels).
+    ticked_levels: BTreeSet<(GameEvent, String)>,
     stats: DispatchStats,
 }
 
@@ -1308,6 +1427,7 @@ impl Owner {
             dirty: false,
             lost: None,
             kept: None,
+            ticked_levels: BTreeSet::new(),
             stats: DispatchStats::default(),
         }
     }
@@ -1520,13 +1640,16 @@ fn dispatch(
     started: &Sender<Result<Started, String>>,
     inbox: &Receiver<Job>,
 ) -> Option<Sender<Result<(), String>>> {
-    /// A window's answer, sent when the host goes out again.
+    /// A window's answer, sent when the host goes out again: with its legs so far, and when it
+    /// was ready (the start of [`Legs::handing_back`]).
     type Answer = (
         Sender<Fired>,
         EventFiring,
         Vec<ListenerOutcome>,
         Duration,
         Duration,
+        Legs,
+        Instant,
     );
     let mut start = Some(start);
     let mut answer: Option<Answer> = None;
@@ -1540,8 +1663,13 @@ fn dispatch(
                         host,
                         host_calls,
                     }));
-                } else if let Some((reply, firing, outcomes, listeners, collecting)) = answer.take()
+                } else if let Some((reply, firing, outcomes, listeners, collecting, legs, ready)) =
+                    answer.take()
                 {
+                    let legs = Legs {
+                        handing_back: ready.elapsed(),
+                        ..legs
+                    };
                     let _ = reply.send(Fired {
                         host,
                         firing,
@@ -1549,6 +1677,8 @@ fn dispatch(
                         host_calls,
                         listeners,
                         collecting,
+                        legs,
+                        sent: Instant::now(),
                     });
                 }
             },
@@ -1561,6 +1691,7 @@ fn dispatch(
                         fire.firing,
                         fire.collect,
                         fire.reply,
+                        (fire.sent.elapsed(), Instant::now()),
                     ),
                 )),
                 Ok(Job::Shutdown { reply }) => {
@@ -1571,8 +1702,13 @@ fn dispatch(
             },
         );
         match next {
-            Ok(Some((listeners, slots, mut firing, collect, reply))) => {
+            Ok(Some((listeners, slots, mut firing, collect, reply, (queued, taken)))) => {
                 let begun = Instant::now();
+                let legs = Legs {
+                    queued,
+                    before: begun.saturating_duration_since(taken),
+                    handing_back: Duration::ZERO,
+                };
                 let outcomes = crate::caught("the HotSpot listeners", || {
                     embed::run_listeners(
                         env,
@@ -1591,7 +1727,16 @@ fn dispatch(
                 if collect && let Err(error) = session.collection_point() {
                     log::warn!("{LOG}: HotSpot collection point: {error}");
                 }
-                answer = Some((reply, firing, outcomes, ran, begun.elapsed()));
+                let collecting = begun.elapsed();
+                answer = Some((
+                    reply,
+                    firing,
+                    outcomes,
+                    ran,
+                    collecting,
+                    legs,
+                    Instant::now(),
+                ));
             }
             Ok(None) => return shutdown,
             Err(error) => {
@@ -1845,11 +1990,15 @@ mod tests {
                 .unwrap_err()
                 .contains("neither tick nor firing")
         );
+        // A player's use or attack fires inside the tick too (H10 in-game round 3).
         for event in [
             GameEvent::ServerTickStart,
             GameEvent::LevelTickStart,
             GameEvent::LevelTickEnd,
-        ] {
+        ]
+        .into_iter()
+        .chain(embed::DECIDING_EVENTS)
+        {
             assert!(!Collect::Tick.after(event), "{event:?}");
             assert!(Collect::Firing.after(event), "{event:?}");
         }
@@ -2100,21 +2249,38 @@ mod tests {
                         firing.sounds.push(runtime::SoundRecord::SeedDrawn {
                             dimension: "minecraft:overworld".into(),
                         });
+                        // A firing whose answer decides: the first listener answers `SUCCESS`
+                        // and stops the batch, as `embed::run_listeners` does.
+                        let deciding = embed::DECIDING_EVENTS.contains(&firing.event);
+                        if deciding {
+                            firing.interaction = Some("SUCCESS".into());
+                            firing.cancelled = true;
+                        }
                         let _ = reply.send(Fired {
                             host,
                             firing,
                             outcomes: slots
                                 .iter()
-                                .map(|_| {
-                                    Ok(ListenerRun {
-                                        ran: true,
-                                        stop: false,
+                                .enumerate()
+                                .map(|(at, _)| {
+                                    Ok(match (deciding, at) {
+                                        (true, 0) => ListenerRun {
+                                            ran: true,
+                                            stop: true,
+                                        },
+                                        (true, _) => ListenerRun::default(),
+                                        _ => ListenerRun {
+                                            ran: true,
+                                            stop: false,
+                                        },
                                     })
                                 })
                                 .collect(),
                             host_calls: 7,
                             listeners: Duration::from_micros(3),
                             collecting: Duration::ZERO,
+                            legs: Legs::default(),
+                            sent: Instant::now(),
                         });
                     }
                     Job::Shutdown { reply } => {
@@ -2205,12 +2371,12 @@ mod tests {
         assert_eq!(jar.row.host_calls, 7);
         assert_eq!(tick.event, GameEvent::LevelTickStart);
         // No listener of END_SERVER_TICK ran: the tick's collection point runs alone.
-        tick_ended_within(&mut jar, Duration::from_secs(5));
+        tick_ended_within(&mut jar, None, Duration::from_secs(5));
         // Nothing ran since: no second one.
-        tick_ended_within(&mut jar, Duration::from_secs(5));
+        tick_ended_within(&mut jar, None, Duration::from_secs(5));
         let mut end = firing(GameEvent::ServerTickEnd, Some(true));
         run_listeners_within(&mut jar, &[1], &mut end, Duration::from_secs(5));
-        tick_ended_within(&mut jar, Duration::from_secs(5));
+        tick_ended_within(&mut jar, None, Duration::from_secs(5));
         assert_eq!(counted(&jar.host, key), 3);
         let stats = dispatch_stats().unwrap();
         assert_eq!((stats.windows, stats.dispatched, stats.failed), (3, 2, 0));
@@ -2523,6 +2689,164 @@ mod tests {
         assert!(!started);
     }
 
+    /// `dispatcher.register(Commands.literal(name).executes(…))` in `host`, as a jar's
+    /// registration callback records it: the dispatcher is the one the event hands its listeners.
+    fn register_test_command(host: &mut StdHost, name: &str) {
+        let mut firing = EventFiring::new(
+            GameEvent::RegisterCommands,
+            Arc::default(),
+            runtime::events::EventContext::default(),
+        );
+        let listener =
+            GameListener::fabric_in_jvm(GameEvent::RegisterCommands, runtime::Value::Int(0))
+                .unwrap();
+        let call = listener.enter(&mut firing, host).unwrap().unwrap();
+        let dispatcher = call.arguments[0].clone();
+        let method = |owner: &str, name: &str, descriptor: &str| runtime::MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let builder = "com/mojang/brigadier/builder/LiteralArgumentBuilder";
+        let literal = host
+            .brigadier_invoke(
+                &method(
+                    "net/minecraft/commands/Commands",
+                    "literal",
+                    "(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;",
+                ),
+                &[runtime::Value::Ref(Some(name.into()))],
+            )
+            .unwrap()
+            .unwrap();
+        host.brigadier_call(
+            &method(
+                builder,
+                "executes",
+                "(Lcom/mojang/brigadier/Command;)Lcom/mojang/brigadier/builder/ArgumentBuilder;",
+            ),
+            &literal,
+            &[runtime::callback_test_token("run")],
+        )
+        .unwrap()
+        .unwrap();
+        host.brigadier_call(
+            &method(
+                "com/mojang/brigadier/CommandDispatcher",
+                "register",
+                "(Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;)\
+                 Lcom/mojang/brigadier/tree/LiteralCommandNode;",
+            ),
+            &dispatcher,
+            &[literal],
+        )
+        .unwrap()
+        .unwrap();
+        listener.leave(call, &mut firing, host);
+    }
+
+    /// H10 in-game review m4: `register_commands` translates no command of a HotSpot pack for
+    /// the interpreter, though its host holds a command tree; the same jar on the interpreter
+    /// would have its command translated.
+    #[test]
+    fn a_hotspot_packs_commands_are_never_translated_for_the_interpreter() {
+        let _serial = serial();
+        let mut jar = pack_jar("commands.jar", Vec::new());
+        register_test_command(&mut jar.host, "demo");
+        assert_eq!(jar.host.command_tree().roots().count(), 1);
+        let (native, commands, refused) = crate::interpreter_commands(&mut jar);
+        assert_eq!((native.len(), commands.len(), refused), (0, 0, 0));
+        not_interpreted().remove("commands.jar");
+        let (native, _, refused) = crate::interpreter_commands(&mut jar);
+        assert!(
+            native.len() + refused > 0,
+            "the interpreter translates the tree"
+        );
+    }
+
+    /// H10 in-game round 3: Sunrise fires the level tick hooks only for the levels it doesn't
+    /// leave idle (`select_tick_levels`), where vanilla's tick body ticks every level and Fabric
+    /// fires around each. Every level the pack's listeners missed is counted, one per listener
+    /// and event; a tick vanilla doesn't run counts none, and each tick starts its record over.
+    #[test]
+    fn a_level_sunrise_left_idle_counts_its_tick_listeners() {
+        let _serial = serial();
+        let listeners = vec![
+            listener(GameEvent::LevelTickStart),
+            listener(GameEvent::LevelTickStart),
+            listener(GameEvent::LevelTickEnd),
+        ];
+        let _log = install_mock(listeners.clone(), true);
+        let mut jar = pack_jar("idle.jar", listeners);
+        let budget = Duration::from_secs(5);
+        let levels = [
+            "minecraft:overworld",
+            "minecraft:the_nether",
+            "minecraft:the_end",
+        ]
+        .map(String::from);
+        let fire = |jar: &mut LoadedJar, event, slots: &[usize], level: &str| {
+            let mut tick = firing(event, Some(true));
+            tick.context.level = Some(level.to_owned());
+            let outcomes = run_listeners_within(jar, slots, &mut tick, budget);
+            assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        };
+        let key = |event: &str, level: &str| {
+            format!(
+                "bridge: hotspot: listener for {event} not dispatched: Sunrise left the level \
+                 {level} idle"
+            )
+        };
+        // Sunrise ticked the Overworld; the End's START fired too, but not its END.
+        fire(&mut jar, GameEvent::LevelTickStart, &[0, 1], &levels[0]);
+        fire(&mut jar, GameEvent::LevelTickEnd, &[2], &levels[0]);
+        fire(&mut jar, GameEvent::LevelTickStart, &[0, 1], &levels[2]);
+        tick_ended_within(&mut jar, Some(&levels), budget);
+        assert_eq!(counted(&jar.host, &key("level_tick_start", &levels[0])), 0);
+        assert_eq!(counted(&jar.host, &key("level_tick_start", &levels[1])), 2);
+        assert_eq!(counted(&jar.host, &key("level_tick_start", &levels[2])), 0);
+        assert_eq!(counted(&jar.host, &key("level_tick_end", &levels[1])), 1);
+        assert_eq!(counted(&jar.host, &key("level_tick_end", &levels[2])), 1);
+        assert_eq!(dispatch_stats().unwrap().idle_levels, 4);
+        // A tick vanilla doesn't run the body of counts nothing.
+        tick_ended_within(&mut jar, None, budget);
+        assert_eq!(dispatch_stats().unwrap().idle_levels, 4);
+        // The next tick starts over: what ticked last tick is no tick of this one.
+        fire(&mut jar, GameEvent::LevelTickStart, &[0, 1], &levels[0]);
+        fire(&mut jar, GameEvent::LevelTickEnd, &[2], &levels[0]);
+        tick_ended_within(&mut jar, Some(&levels), budget);
+        assert_eq!(counted(&jar.host, &key("level_tick_start", &levels[1])), 4);
+        assert_eq!(counted(&jar.host, &key("level_tick_start", &levels[2])), 2);
+        assert_eq!(counted(&jar.host, &key("level_tick_end", &levels[2])), 2);
+        assert_eq!(dispatch_stats().unwrap().idle_levels, 10);
+        shutdown();
+    }
+
+    /// H10 in-game round 3: a HotSpot listener whose answer decides stops the firing there:
+    /// the rest of its batch doesn't run, and neither does any later listener of another jar
+    /// (`lib.rs`'s `run_listeners`), as Fabric's invoker stops at the first deciding answer. The
+    /// answer comes back in the firing.
+    #[test]
+    fn a_deciding_hotspot_listener_stops_the_whole_firing() {
+        let _serial = serial();
+        let listeners = vec![listener(GameEvent::UseBlock), listener(GameEvent::UseBlock)];
+        let log = install_mock(listeners.clone(), true);
+        let pack = pack_jar("deciding.jar", listeners);
+        // A jar the interpreter runs, whose listener would fail if it ran: its receiver is no
+        // object.
+        let mut later = pack_jar("later.jar", vec![listener(GameEvent::UseBlock)]);
+        not_interpreted().remove("later.jar");
+        later.row.id = "later".into();
+        let mut jars = vec![pack, later];
+        let mut use_block = firing(GameEvent::UseBlock, None);
+        let counts = crate::run_listeners(&mut jars, &[(0, 0), (0, 1), (1, 0)], &mut use_block);
+        assert_eq!(counts, [(1, 0), (0, 0)]);
+        assert!(use_block.cancelled);
+        assert_eq!(use_block.interaction.as_deref(), Some("SUCCESS"));
+        assert_eq!(*log.lock().unwrap(), ["use_block [0, 1] collect=false"]);
+        shutdown();
+    }
+
     /// H10 in-game review B2: a window that never answers keeps the host on the owner thread.
     /// What the pack counted before it stays counted in the host the game thread keeps (the
     /// report's `counted_since_start`), the lost window's listener is counted, and so is every
@@ -2794,6 +3118,98 @@ mod tests {
         shutdown();
         assert!(owner_slot().is_none());
         shutdown();
+    }
+
+    /// H10 in-game round 3, item 4 (measure only): where a dispatch window's time goes outside
+    /// the listeners. Starts a real pack (`DECAF_PACK_LIST`, a file of jar paths, one per line)
+    /// through `HotSpot::start_pack`, as the content phase does, then runs `DECAF_COST_TICKS`
+    /// ticks (default 200) the way `lib.rs` fires them on a Sunrise server with one ticked
+    /// level: START_SERVER_TICK, START_WORLD_TICK and END_WORLD_TICK for the Overworld,
+    /// END_SERVER_TICK, then the tick's end with three server levels. Prints the dispatch
+    /// summary, whose legs [`Legs`] splits. The firings carry an empty façade, so listeners that
+    /// read the server meet misses the game would answer: the listener time differs from the
+    /// game's, the legs around it don't. Starts the process's one JVM: run it alone, on a
+    /// release build.
+    #[test]
+    #[ignore = "requires a Java 25 runtime, generated shims and a real pack"]
+    fn a_real_packs_dispatch_windows_by_leg() {
+        let list = std::fs::read_to_string(required("DECAF_PACK_LIST")).unwrap();
+        let ticks: u64 = std::env::var("DECAF_COST_TICKS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(200);
+        configured();
+        let files: Vec<JarFile> = list
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|path| {
+                let path = Path::new(path.trim());
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read(path).unwrap())
+            })
+            .collect();
+        let jars = files.len();
+        let mut state = State::default();
+        let begun = Instant::now();
+        if let Err(declined) = HotSpot.start_pack(&mut state, files, &[], Some("26.3")) {
+            panic!("the HotSpot engine declined the pack: {}", declined.reason);
+        }
+        eprintln!(
+            "started {jars} jar(s) in {:?}: {} row(s), {} refused",
+            begun.elapsed(),
+            state.jars.len(),
+            state.refused.len()
+        );
+        let jar = &mut state.jars[0];
+        let slots = |jar: &LoadedJar, event: GameEvent| -> Vec<usize> {
+            (0..jar.listeners.len())
+                .filter(|&slot| jar.listeners[slot].event == event)
+                .collect()
+        };
+        let budget = crate::JAR_BUDGET;
+        let fire = |jar: &mut LoadedJar, event, level: Option<&str>, ticks: Option<bool>| {
+            let slots = slots(jar, event);
+            if slots.is_empty() {
+                return;
+            }
+            let mut firing = firing(event, ticks);
+            firing.context.level = level.map(str::to_owned);
+            run_listeners_within(jar, &slots, &mut firing, budget);
+        };
+        let levels = [
+            "minecraft:overworld",
+            "minecraft:the_nether",
+            "minecraft:the_end",
+        ]
+        .map(String::from);
+        for event in [GameEvent::ServerStarting, GameEvent::ServerStarted] {
+            fire(jar, event, None, None);
+        }
+        let begun = Instant::now();
+        for _ in 0..ticks {
+            fire(jar, GameEvent::ServerTickStart, None, Some(true));
+            fire(jar, GameEvent::LevelTickStart, Some(&levels[0]), Some(true));
+            fire(jar, GameEvent::LevelTickEnd, Some(&levels[0]), Some(true));
+            fire(jar, GameEvent::ServerTickEnd, None, Some(true));
+            tick_ended_within(jar, Some(&levels), budget);
+        }
+        let ticking = begun.elapsed();
+        let stats = dispatch_stats().unwrap();
+        eprintln!(
+            "{ticks} tick(s) in {ticking:?} ({:.1} us a tick); listeners per event: {:?}",
+            ticking.as_secs_f64() * 1e6 / ticks as f64,
+            embed::DISPATCHED_EVENTS
+                .iter()
+                .map(|&event| (event.name(), slots(jar, event).len()))
+                .collect::<Vec<_>>()
+        );
+        eprintln!("{stats:?}");
+        eprintln!("{}", dispatch_summary().unwrap());
+        for event in [GameEvent::ServerStopping, GameEvent::ServerStopped] {
+            fire(jar, event, None, None);
+        }
+        shutdown();
+        assert!(stats.windows > 0);
     }
 
     /// A jar whose entrypoint never returns is refused once the budget runs out, and the game

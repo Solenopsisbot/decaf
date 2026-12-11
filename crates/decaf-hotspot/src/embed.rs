@@ -31,7 +31,7 @@
 //! arrives in `bootstrap_failures`, which [`start_prepared`] already honours.
 
 use crate::{bridge, facts, loader::fabric};
-use horizon_native_java::events::{EventFiring, GameEvent, GameListener};
+use horizon_native_java::events::{EventFiring, EventLoader, GameEvent, GameListener};
 use horizon_native_java::{NativeJar, StdHost};
 use jni::JNIEnv;
 
@@ -640,11 +640,93 @@ pub const DISPATCHED_EVENTS: [GameEvent; 8] = [
     GameEvent::LevelTickEnd,
 ];
 
+/// The Fabric events whose listeners answer, run since H10's in-game round 3 (the greedy-188
+/// pack registers these most among the answering ones): `UseBlockCallback`, `UseItemCallback`,
+/// `UseEntityCallback`, `AttackBlockCallback` and `AttackEntityCallback` answer an
+/// `InteractionResult`, `PlayerBlockBreakEvents.BEFORE` a `boolean`. Fabric's invoker stops at
+/// the first answer that decides (not `PASS`, or `false`), and that answer is the event's;
+/// [`run_listeners`] reads each answer exactly ([`interaction_name`]) or counts it.
+pub const DECIDING_EVENTS: [GameEvent; 6] = [
+    GameEvent::UseBlock,
+    GameEvent::UseItem,
+    GameEvent::UseEntity,
+    GameEvent::AttackBlock,
+    GameEvent::AttackEntity,
+    GameEvent::BlockBreakBefore,
+];
+
 /// Whether [`run_listeners`] runs `listener`: a Fabric listener of one of
-/// [`DISPATCHED_EVENTS`] that returns nothing and is handed the server or one level. An
-/// embedder counts every other listener the start recorded as not dispatched.
+/// [`DISPATCHED_EVENTS`] that returns nothing and is handed the server or one level, or a
+/// Fabric listener of one of [`DECIDING_EVENTS`] whose callback answers a `boolean` or an
+/// `InteractionResult`. An embedder counts every other listener the start recorded as not
+/// dispatched.
 pub fn dispatched(listener: &GameListener) -> bool {
-    listener.fabric_void_server_or_level() && DISPATCHED_EVENTS.contains(&listener.event)
+    (listener.fabric_void_server_or_level() && DISPATCHED_EVENTS.contains(&listener.event))
+        || (listener.loader == EventLoader::Fabric
+            && DECIDING_EVENTS.contains(&listener.event)
+            && matches!(
+                answer_of(listener),
+                Some(Answer::Allow | Answer::Interaction)
+            ))
+}
+
+/// What a Fabric callback answers, by its interface method's return type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    /// `void`
+    Nothing,
+    /// `boolean`: `false` stops the invoker and cancels.
+    Allow,
+    /// `InteractionResult`: anything but `PASS` stops the invoker and is the event's result.
+    Interaction,
+}
+
+/// The internal name of `InteractionResult`, and its descriptor.
+const INTERACTION_RESULT: &str = "net/minecraft/world/InteractionResult";
+const INTERACTION_RESULT_TYPE: &str = "Lnet/minecraft/world/InteractionResult;";
+
+fn answer_of(listener: &GameListener) -> Option<Answer> {
+    let (_, descriptor) = listener.fabric_interface_method()?;
+    match descriptor.rsplit_once(')')?.1 {
+        "V" => Some(Answer::Nothing),
+        "Z" => Some(Answer::Allow),
+        INTERACTION_RESULT_TYPE => Some(Answer::Interaction),
+        _ => None,
+    }
+}
+
+/// What one listener's Java answer was, read exactly ([`call_listener`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decided {
+    Nothing,
+    Allow(bool),
+    /// The `InteractionResult` constant's name (`SUCCESS`, `PASS`...).
+    Interaction(&'static str),
+    /// An `InteractionResult` [`interaction_name`] can't read, counted. It is not the `PASS`
+    /// constant, so Fabric's invoker stops at it and the event is cancelled with it; which
+    /// result the game then gets is not known, so the firing names none (the game reads that as
+    /// `PASS`).
+    Unread,
+}
+
+impl Decided {
+    /// What the answer does to the firing, as Fabric's invoker and the interpreter's
+    /// `GameListener::decide` take it: `false` cancels, an `InteractionResult` other than
+    /// `PASS` cancels and is the event's result; either stops the invoker.
+    fn apply(self, firing: &mut EventFiring) -> horizon_native_java::events::ListenerRun {
+        let stop = match self {
+            Self::Nothing | Self::Allow(true) | Self::Interaction("PASS") => false,
+            Self::Allow(false) | Self::Unread => true,
+            Self::Interaction(name) => {
+                firing.interaction = Some(name.to_owned());
+                true
+            }
+        };
+        if stop {
+            firing.cancelled = true;
+        }
+        horizon_native_java::events::ListenerRun { ran: true, stop }
+    }
 }
 
 /// Run `listeners` for `firing`, in order, on the attached thread that owns the open session,
@@ -654,8 +736,11 @@ pub fn dispatched(listener: &GameListener) -> bool {
 /// `GameListener::enter` builds exactly as the interpreter's run does (`fabric_arguments`) and
 /// the bridge hands over as the game objects' shims (`bridge::java_for`).
 ///
-/// Only listeners [`dispatched`] accepts are run: nothing they return decides anything. Any
-/// other is refused, counted. A listener that cannot be reached
+/// Only listeners [`dispatched`] accepts are run; any other is refused, counted. A listener
+/// whose answer decides stops the batch, as Fabric's invoker stops: the ones after it don't run
+/// (`ListenerRun::default()`), and the embedder runs no later listener of the firing either.
+/// An answer that can't be read exactly is counted, and stops as Fabric's invoker stops at it
+/// ([`Decided::Unread`]). A listener that cannot be reached
 /// (its object was not pinned, an argument has no shim object) is counted in the host as
 /// `bridge: hotspot: ...` and fails; a Java exception out of it fails it, as on the
 /// interpreter.
@@ -671,24 +756,30 @@ pub fn run_listeners<'a>(
     let server = bridge::try_with(|state| state.set_server_class(firing.facade.dedicated))
         .map_err(|fail| format!("bridge session: {fail:?}"))
         .and_then(|said| said.map_err(count));
+    let mut stopped = false;
     listeners
         .into_iter()
         .map(|listener| {
+            if stopped {
+                return Ok(horizon_native_java::events::ListenerRun::default());
+            }
             if let Err(why) = &server {
                 return Err(why.clone());
             }
             if !dispatched(listener) {
                 return Err(count(format!(
-                    "listener for {} not dispatched (not a void server or level event)",
+                    "listener for {} not dispatched (not an event Decaf runs on HotSpot)",
                     listener.source
                 )));
             }
-            run_one(listener, firing, |arguments| {
+            let run = run_one(listener, firing, |arguments| {
                 env.with_local_frame(16, |env| {
                     Ok::<_, jni::errors::Error>(call_listener(env, listener, arguments))
                 })
                 .unwrap_or_else(|error| Err(format!("{error}: {}", crate::java_error(env))))
-            })
+            });
+            stopped = run.as_ref().is_ok_and(|run| run.stop);
+            run
         })
         .collect()
 }
@@ -701,7 +792,7 @@ pub fn run_listeners<'a>(
 fn run_one(
     listener: &GameListener,
     firing: &mut EventFiring,
-    call: impl FnOnce(&[horizon_native_java::Value]) -> Result<(), String>,
+    call: impl FnOnce(&[horizon_native_java::Value]) -> Result<Decided, String>,
 ) -> ListenerOutcome {
     let entered = bridge::try_with(|state| listener.enter(firing, state.backend.host()))
         .map_err(|fail| format!("bridge session: {fail:?}"))?
@@ -711,15 +802,14 @@ fn run_one(
     };
     let leave = Leave {
         listener,
-        firing,
+        firing: &mut *firing,
         call: Some(entered),
     };
     let result = call(&leave.call.as_ref().expect("entered").arguments);
     drop(leave);
-    result.map(|()| horizon_native_java::events::ListenerRun {
-        ran: true,
-        stop: false,
-    })
+    // After `leave`, which puts back what the call did to the host's copy of the firing: the
+    // interpreter decides after it too (`run_game_listener`).
+    result.map(|decided| decided.apply(firing))
 }
 
 /// Runs `GameListener::leave` for an entered listener call when dropped ([`run_one`]).
@@ -751,12 +841,12 @@ fn count(what: String) -> String {
     what
 }
 
-/// One listener's Java call (see [`run_listeners`]).
+/// One listener's Java call (see [`run_listeners`]), and its answer.
 fn call_listener(
     env: &mut JNIEnv<'_>,
     listener: &GameListener,
     arguments: &[horizon_native_java::Value],
-) -> Result<(), String> {
+) -> Result<Decided, String> {
     let (Some(registered), Some((name, descriptor))) =
         (listener.registered(), listener.fabric_interface_method())
     else {
@@ -790,16 +880,18 @@ fn call_listener(
     }
     let mut objects = Vec::with_capacity(arguments.len());
     for (value, ty) in arguments.iter().zip(&types) {
-        match bridge::java_for(env, value.clone(), ty) {
-            Some(object) => objects.push(object),
-            None => {
+        match bridge::java_for_or_why(env, value.clone(), ty) {
+            Ok(object) => objects.push(object),
+            Err(why) => {
                 if env.exception_check().unwrap_or(false) {
                     let _ = env.exception_clear();
                 }
-                return Err(count(format!(
+                // The count's key stays one per listener and type; the failure says why.
+                let what = count(format!(
                     "listener for {}: no {ty} to hand it",
                     listener.source
-                )));
+                ));
+                return Err(format!("{what} ({why})"));
             }
         }
     }
@@ -807,9 +899,111 @@ fn call_listener(
         .iter()
         .map(|object| jni::objects::JValue::Object(object.as_obj()))
         .collect();
-    env.call_method(object.as_obj(), name, descriptor, &args)
-        .map(|_| ())
-        .map_err(|_| crate::java_error(env))
+    let answer = env
+        .call_method(object.as_obj(), name, descriptor, &args)
+        .map_err(|_| {
+            // The exception first, then the class whose listener threw it: the text alone
+            // doesn't say which mod's listener failed.
+            let error = crate::java_error(env);
+            match callback_class(env, object.as_obj()) {
+                Some(class) => format!("{class}: {error}"),
+                None => error,
+            }
+        })?;
+    match answer_of(listener) {
+        Some(Answer::Allow) => answer.z().map(Decided::Allow).map_err(|_| {
+            count(format!(
+                "listener for {} answered no boolean",
+                listener.source
+            ))
+        }),
+        Some(Answer::Interaction) => {
+            let result = answer.l().ok();
+            match result.and_then(|result| interaction_name(env, &result)) {
+                Some(name) => Ok(Decided::Interaction(name)),
+                None => {
+                    count(format!(
+                        "listener for {} answered an InteractionResult Decaf can't read",
+                        listener.source
+                    ));
+                    Ok(Decided::Unread)
+                }
+            }
+        }
+        Some(Answer::Nothing) | None => Ok(Decided::Nothing),
+    }
+}
+
+/// The name of the `InteractionResult` a listener answered, exactly, or `None`.
+///
+/// Fabric's invoker compares the answer with `InteractionResult.PASS` by identity and hands any
+/// other object on as the event's result, so only identity names a constant here: the answer
+/// is the same object as one of the five constants the shims carry (`SUCCESS`,
+/// `SUCCESS_SERVER`, `CONSUME`, `FAIL`, `PASS`), or a `Fail` made anew (a record with no
+/// components: every one is the same answer as `FAIL`). Anything else is `None`: a `Success`
+/// made anew carries a swing source and an item the firing can't hold, a `Pass` made anew stops
+/// the invoker where `PASS` doesn't, and `null` is no answer. A Java exception on the way (the
+/// constants' class failing to initialize) is cleared and reads as `None` too.
+fn interaction_name(
+    env: &mut JNIEnv<'_>,
+    result: &jni::objects::JObject<'_>,
+) -> Option<&'static str> {
+    const CONSTANTS: [(&str, &str); 5] = [
+        ("SUCCESS", "Success"),
+        ("SUCCESS_SERVER", "Success"),
+        ("CONSUME", "Success"),
+        ("FAIL", "Fail"),
+        ("PASS", "Pass"),
+    ];
+    if result.is_null() {
+        return None;
+    }
+    let named = (|| {
+        let class = env.find_class(INTERACTION_RESULT).ok()?;
+        for (name, record) in CONSTANTS {
+            let ty = format!("L{INTERACTION_RESULT}${record};");
+            let constant = env.get_static_field(&class, name, &ty).ok()?.l().ok()?;
+            let same = env.is_same_object(result, &constant).ok()?;
+            let _ = env.delete_local_ref(constant);
+            if same {
+                return Some(name);
+            }
+        }
+        let fail = format!("{INTERACTION_RESULT}$Fail");
+        env.is_instance_of(result, fail.as_str())
+            .ok()?
+            .then_some("FAIL")
+    })();
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    named
+}
+
+/// The class of a listener's callback object, for its failures (H10 in-game round 3). A
+/// lambda's hidden class is named `Owner$$Lambda/0x…`, an address that changes from run to run,
+/// so the name stops at `$$Lambda`: the `ticks` report keys failures by their text. `None` when
+/// Java can't say (the call's own exception is already cleared).
+fn callback_class(env: &mut JNIEnv<'_>, object: &jni::objects::JObject<'_>) -> Option<String> {
+    let class = env.get_object_class(object).ok()?;
+    let name = env
+        .call_method(&class, "getName", "()Ljava/lang/String;", &[])
+        .ok()?
+        .l()
+        .ok()?;
+    let name: String = env.get_string((&name).into()).ok()?.into();
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    Some(lambda_owner(&name).to_owned())
+}
+
+/// A class name up to `$$Lambda` (a lambda's hidden class), or the whole name.
+fn lambda_owner(name: &str) -> &str {
+    match name.find("$$Lambda") {
+        Some(at) => &name[..at + "$$Lambda".len()],
+        None => name,
+    }
 }
 
 /// The parameter types of a method descriptor whose parameters are all references
@@ -924,20 +1118,136 @@ mod tests {
     }
 
     /// H10 in-game review m6: `dispatched` takes the eight void server and level events, and
-    /// nothing else: not a listener whose answer decides (`ALLOW_DAMAGE`), not a void event
-    /// outside the eight (`JOIN`), not the same event on another loader.
+    /// since round 3 the six Fabric events whose answer decides that it reads
+    /// (`DECIDING_EVENTS`), and nothing else: not another answering event (`ALLOW_DAMAGE`),
+    /// not a void event outside the eight (`JOIN`), not the same event on another loader.
     #[test]
-    fn only_void_server_or_level_listeners_of_the_eight_events_are_dispatched() {
+    fn only_the_events_run_on_hotspot_are_dispatched() {
         let fabric =
             |event| GameListener::fabric_in_jvm(event, horizon_native_java::Value::Int(0)).unwrap();
-        for event in DISPATCHED_EVENTS {
+        for event in DISPATCHED_EVENTS.into_iter().chain(DECIDING_EVENTS) {
             assert!(dispatched(&fabric(event)), "{event:?}");
         }
+        assert_eq!(
+            answer_of(&fabric(GameEvent::UseBlock)),
+            Some(Answer::Interaction)
+        );
+        assert_eq!(
+            answer_of(&fabric(GameEvent::BlockBreakBefore)),
+            Some(Answer::Allow)
+        );
+        assert_eq!(
+            answer_of(&fabric(GameEvent::ServerStarted)),
+            Some(Answer::Nothing)
+        );
         assert!(!dispatched(&fabric(GameEvent::LivingAllowDamage)));
         assert!(!dispatched(&fabric(GameEvent::PlayerJoin)));
-        let mut neoforge = fabric(GameEvent::ServerStarted);
-        neoforge.loader = horizon_native_java::events::EventLoader::NeoForge;
-        assert!(!dispatched(&neoforge));
+        for event in [GameEvent::ServerStarted, GameEvent::UseBlock] {
+            let mut neoforge = fabric(event);
+            neoforge.loader = horizon_native_java::events::EventLoader::NeoForge;
+            assert!(!dispatched(&neoforge), "{event:?}");
+        }
+    }
+
+    /// H10 in-game round 3: an answer decides the firing as Fabric's invoker and the
+    /// interpreter's `GameListener::decide` take it: `false` and any `InteractionResult` but
+    /// `PASS` stop and cancel, the result naming the event's; an unread answer stops and cancels
+    /// naming none; `true`, `PASS` and `void` change nothing.
+    #[test]
+    fn an_answer_decides_the_firing_as_fabric_does() {
+        let decide = |decided: Decided| {
+            let mut firing = EventFiring::new(
+                GameEvent::UseBlock,
+                std::sync::Arc::default(),
+                horizon_native_java::events::EventContext::default(),
+            );
+            let run = decided.apply(&mut firing);
+            assert!(run.ran);
+            (run.stop, firing.cancelled, firing.interaction)
+        };
+        assert_eq!(decide(Decided::Nothing), (false, false, None));
+        assert_eq!(decide(Decided::Allow(true)), (false, false, None));
+        assert_eq!(decide(Decided::Interaction("PASS")), (false, false, None));
+        assert_eq!(decide(Decided::Allow(false)), (true, true, None));
+        assert_eq!(decide(Decided::Unread), (true, true, None));
+        for name in ["SUCCESS", "SUCCESS_SERVER", "CONSUME", "FAIL"] {
+            assert_eq!(
+                decide(Decided::Interaction(name)),
+                (true, true, Some(name.to_owned())),
+                "{name}"
+            );
+        }
+    }
+
+    /// H10 in-game round 3 (review m6): a drain moves into the host only what the bridge
+    /// refused since the last one, each refusal once however many hand-overs follow.
+    #[test]
+    fn a_drain_moves_only_what_was_refused_since_the_last() {
+        let facts = crate::facts::Facts::read("facts/fabric.txt").unwrap();
+        let mut state = bridge::State::try_new(StdHost::default(), facts).unwrap();
+        let mut moved = Moved::default();
+        state.refusals.push("first".into());
+        Session::drain_counts(&mut moved, &mut state);
+        Session::drain_counts(&mut moved, &mut state);
+        state.refusals.push("second".into());
+        Session::drain_counts(&mut moved, &mut state);
+        Session::drain_counts(&mut moved, &mut state);
+        // The host's keys, not the drains' totals: those also move the process-wide refusals
+        // outside the bridge context, which other tests may raise meanwhile.
+        let counted = state.backend.host().unknown_host_calls();
+        let count = |key: &str| {
+            counted
+                .iter()
+                .find(|(site, _)| site == key)
+                .map_or(0, |(_, n)| *n)
+        };
+        assert_eq!(count("bridge: hotspot: first"), 1, "{counted:?}");
+        assert_eq!(count("bridge: hotspot: second"), 1, "{counted:?}");
+    }
+
+    /// H10 in-game round 3 (review m6): a read refused because the jar changed on disk answers
+    /// `Err`, counted once in the host however many reads were refused; an answer passes, and
+    /// any other panic goes on unwinding.
+    #[test]
+    fn a_refused_jar_read_is_counted_once() {
+        let refusal = || "refused to read probe.jar: it changed on disk".to_owned();
+        let payload: Box<dyn std::any::Any + Send> = Box::new(refusal());
+        assert!(horizon_native_java::is_jar_source_refusal(&*payload));
+        let mut host = StdHost::default();
+        for _ in 0..2 {
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                read_jar(&mut host, |_| -> usize { std::panic::panic_any(refusal()) })
+            }));
+            assert!(answer.is_ok(), "a refused jar read unwound past read_jar");
+            let why = answer.unwrap().unwrap_err();
+            assert!(why.starts_with(bridge::POISONED_BY_JAR), "{why}");
+        }
+        let key = format!("bridge: hotspot: {}", bridge::POISONED_BY_JAR);
+        let counted = host.unknown_host_calls();
+        assert_eq!(
+            counted
+                .iter()
+                .find(|(site, _)| *site == key)
+                .map(|(_, n)| *n),
+            Some(1),
+            "{counted:?}"
+        );
+        assert_eq!(read_jar(&mut host, |_| 7), Ok(7));
+        let other = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            read_jar(&mut host, |_| -> usize { panic!("another panic") })
+        }));
+        assert!(other.is_err());
+    }
+
+    /// H10 in-game round 3: a listener's failure names its callback's class, a lambda's without
+    /// the run's address.
+    #[test]
+    fn a_lambda_callback_is_named_by_its_owner() {
+        assert_eq!(
+            lambda_owner("journeymap.common.Fabric$$Lambda/0x00007f3c1c4a2b10"),
+            "journeymap.common.Fabric$$Lambda"
+        );
+        assert_eq!(lambda_owner("a.b.Handler"), "a.b.Handler");
     }
 
     /// H10 in-game review m5: only an all-reference descriptor has parameter types.
@@ -984,7 +1294,7 @@ mod tests {
         let ran = bridge::admitted(|| {
             run_one(&listener, &mut firing, |_| {
                 cancel_in_host();
-                Ok(())
+                Ok(Decided::Nothing)
             })
         });
         assert!(ran.is_ok() && firing.cancelled, "{ran:?}");

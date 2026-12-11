@@ -994,15 +994,7 @@ impl Hooks for HorizonJava {
                     run_listeners(std::slice::from_mut(loaded), &order, &mut firing)[0];
                 let listener_unknown = loaded.host.unknown_host_call_count().saturating_sub(before);
                 let before = loaded.host.unknown_host_call_count();
-                // A HotSpot pack's Brigadier tree is in the JVM (the real brigadier jar), never
-                // in the interpreter's command model: nothing to translate, and no command of it
-                // may run on the interpreter (H10 in-game review m4). Its registration listeners
-                // are withheld, counted, at the start.
-                let (native, commands, refused) = if engine::runs_on_interpreter(&loaded.row.file) {
-                    translate_commands(&loaded.jar, &mut loaded.host, &loaded.row.id)
-                } else {
-                    (Vec::new(), Vec::new(), 0)
-                };
+                let (native, commands, refused) = interpreter_commands(loaded);
                 let translation_unknown =
                     loaded.host.unknown_host_call_count().saturating_sub(before);
                 // Registration is a callback like any other: its listeners' work and failures
@@ -1095,8 +1087,12 @@ impl Hooks for HorizonJava {
             let mut state = self.lock();
             state.tick_open = false;
             // The tick is over: another engine's pack runs its collection point now, if its
-            // listeners ran this tick and `END_SERVER_TICK` ran none.
-            crate::engine::tick_ended(&mut state.jars);
+            // listeners ran this tick and `END_SERVER_TICK` ran none. Vanilla's tick body ticked
+            // every level (`getAllLevels()`, the façade's list), where Sunrise fires the level
+            // tick hooks only for the levels it doesn't leave idle: the engine counts the rest.
+            let levels: Option<Vec<String>> =
+                open.then(|| state.levels.iter().map(|level| level.id.clone()).collect());
+            crate::engine::tick_ended(&mut state.jars, levels.as_deref());
         }
         if !open {
             return;
@@ -2884,8 +2880,9 @@ fn run_listeners_with_sounds(
         if !crate::engine::runs_on_interpreter(&jars[at].row.file) {
             // Another engine's pack (HotSpot): its listeners run on its JVM, one batch for
             // each run of consecutive listeners of it in the loaders' order, with its host
-            // and the firing handed over and back (`engine_hotspot::run_listeners`). Every
-            // listener it holds returns nothing (`embed::dispatched`), so none stops the firing.
+            // and the firing handed over and back (`engine_hotspot::run_listeners`). A listener
+            // whose answer decides (`embed::DECIDING_EVENTS`) stops the batch there and the
+            // firing with it, as a stopping interpreter listener does below.
             let end = order[next..]
                 .iter()
                 .position(|&(other, _)| other != at)
@@ -2905,11 +2902,18 @@ fn run_listeners_with_sounds(
             }
             // The engine logs a failing listener once (a tick listener fails every tick); the
             // row counts each failure.
+            let mut stop = false;
             for outcome in outcomes {
                 match outcome {
-                    Ok(run) => counts[at].0 += usize::from(run.ran),
+                    Ok(run) => {
+                        counts[at].0 += usize::from(run.ran);
+                        stop |= run.stop;
+                    }
                     Err(_) => counts[at].1 += 1,
                 }
+            }
+            if stop {
+                break;
             }
             continue;
         }
@@ -3398,6 +3402,18 @@ struct Translator<'a> {
     native: Vec<Command>,
     commands: Vec<JavaCommand>,
     refused: usize,
+}
+
+/// [`translate_commands`] for an interpreter jar, nothing for another engine's. A HotSpot pack's
+/// Brigadier tree is in the JVM (the real brigadier jar), never in the interpreter's command
+/// model: nothing to translate, and no command of it may run on the interpreter (H10 in-game
+/// review m4). Its registration listeners are withheld, counted, at the start.
+fn interpreter_commands(loaded: &mut LoadedJar) -> (Vec<Command>, Vec<JavaCommand>, usize) {
+    if engine::runs_on_interpreter(&loaded.row.file) {
+        translate_commands(&loaded.jar, &mut loaded.host, &loaded.row.id)
+    } else {
+        (Vec::new(), Vec::new(), 0)
+    }
 }
 
 fn translate_commands(

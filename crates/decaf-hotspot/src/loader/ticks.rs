@@ -18,11 +18,14 @@
 //!   collection point, per firing and per tick;
 //! * the host's retained values after the start, after the ticks and after a final collection:
 //!   a count that grows with the ticks is a leak (`--gc-between` collects Java's garbage while
-//!   the host is out, so the handle reaper's releases queue behind the session's lock).
+//!   the host is out, so the handle reaper's releases queue behind the session's lock);
+//! * with `--use-block`, a player's `UseBlockCallback` firing inside every tick (before
+//!   `END_SERVER_TICK`): what its listeners answered (an `InteractionResult`, read exactly by
+//!   `embed::run_listeners`), and how many ran before one decided (H10 in-game round 3).
 //!
 //! ```text
 //! decaf-hotspot ticks --facts F --cp CP [--kind fabric] [--n TICKS] [--collect-per-firing]
-//!     [--gc-between] JAR...
+//!     [--gc-between] [--use-block] JAR...
 //! ```
 //! `DECAF_FABRIC_RESOLVER_CP` names the real Fabric Loader, as for `run`.
 
@@ -190,6 +193,8 @@ struct Firings {
     collect: Samples,
     /// Counts the bridge kept on its own side that the hand-overs moved into the host.
     drained: usize,
+    /// `--use-block`: each firing's answer, and how many listeners ran.
+    decided: BTreeMap<String, usize>,
 }
 
 impl Firings {
@@ -248,12 +253,19 @@ impl Firings {
                 .collect(),
             ..EventFacade::default()
         };
-        let context = EventContext {
+        let mut context = EventContext {
             level: level.map(str::to_owned),
             has_time: Some(true),
             server_ticks: Some(true),
             ..EventContext::default()
         };
+        if event == GameEvent::UseBlock {
+            // Player 1 uses the block at 1,64,2 with the main hand, from above.
+            context.player = Some(1);
+            context.pos = Some([1, 64, 2]);
+            context.face = Some([0, 1, 0]);
+            context.off_hand = Some(false);
+        }
         let mut firing = EventFiring::new(event, Arc::new(facade), context);
         self.swap(env, session)?;
         let listeners = self
@@ -266,7 +278,26 @@ impl Firings {
         self.listeners.push(t.elapsed());
         let mut tally = Tally::default();
         tally.add(&outcomes, &mut self.failures);
-        if self.per_firing || event == GameEvent::ServerTickEnd || !is_tick(event) {
+        if event == GameEvent::UseBlock {
+            let ran = outcomes
+                .iter()
+                .filter(|outcome| outcome.as_ref().is_ok_and(|run| run.ran))
+                .count();
+            let answer = match (&firing.interaction, firing.cancelled) {
+                (Some(name), _) => name.clone(),
+                (None, true) => "cancelled, no result".to_owned(),
+                (None, false) => "PASS".to_owned(),
+            };
+            *self
+                .decided
+                .entry(format!("{answer} after {ran} ran"))
+                .or_default() += 1;
+        }
+        // A player's use fires inside the tick: its collection point is the tick's.
+        if self.per_firing
+            || event == GameEvent::ServerTickEnd
+            || (!is_tick(event) && !embed::DECIDING_EVENTS.contains(&event))
+        {
             let t = Instant::now();
             session.collection_point()?;
             self.collect.push(t.elapsed());
@@ -335,6 +366,7 @@ fn ticks(
         listeners: Samples::default(),
         collect: Samples::default(),
         drained: 0,
+        decided: BTreeMap::new(),
     };
     // The start's own bridge counts first, so the counts below are the firings'.
     run.swap(env, session)?;
@@ -359,6 +391,9 @@ fn ticks(
         for level in LEVELS {
             firings.push((GameEvent::LevelTickStart, Some(level)));
             firings.push((GameEvent::LevelTickEnd, Some(level)));
+        }
+        if args.use_block {
+            firings.push((GameEvent::UseBlock, Some(LEVELS[0])));
         }
         firings.push((GameEvent::ServerTickEnd, None));
         for (event, level) in firings {
@@ -446,6 +481,7 @@ fn ticks(
         "gaps": gaps,
         "start_shim_gaps": start_shim_gaps,
         "bridge_counts_drained": run.drained,
+        "use_block": run.decided,
         "failures": run.failures,
         "notes": [FACADE_NOTE],
         "timing": {
