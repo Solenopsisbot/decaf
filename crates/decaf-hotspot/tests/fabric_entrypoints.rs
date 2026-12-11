@@ -2314,3 +2314,416 @@ public class CountMixin {
         "{census}"
     );
 }
+
+/// hotspot-calls-r3: per-launch `System` property overlay (docs/hotspot/sandbox.md, "System
+/// properties"). Mod-owned keys update the per-launch `OverlayProperties` live and are visible
+/// across mods through `System.getProperty`, `Boolean.getBoolean`, `Integer.getInteger`,
+/// `Long.getLong`, `System.getProperties()`, `System.clearProperty`, and untainted
+/// `System.setProperties(null)`, matching a real JDK 25 oracle verbatim. Reserved JDK /
+/// parent-library / Fabric / MC / Decaf keys, non-null `System.setProperties(custom)`, tainted
+/// `System.setProperties(null)`, and whole-table clears stay counted and taint affected reads.
+#[test]
+fn system_property_overlay_models_mod_keys_and_counts_reserved_and_set_properties() {
+    let work = work("sysprops");
+    let rt = runtime(&work);
+    let oracle_src = write(
+        &work.0.join("p/SysPropsOracle.java"),
+        r##"package p;
+import java.io.StringReader;
+import java.util.Map;
+import java.util.Properties;
+import java.util.TreeMap;
+import java.util.function.Function;
+public class SysPropsOracle {
+    public static String transcript() throws Exception {
+        StringBuilder sb = new StringBuilder();
+        // 1. setProperty / getProperty / clearProperty & previous-value semantics
+        sb.append("init=").append(System.getProperty("com.ishland.c2me.opts.natives_math.duringGameInit")).append('\n');
+        sb.append("def=").append(System.getProperty("com.ishland.c2me.opts.natives_math.duringGameInit", "def")).append('\n');
+        sb.append("set1=").append(System.setProperty("com.ishland.c2me.opts.natives_math.duringGameInit", "true")).append('\n');
+        sb.append("get1=").append(System.getProperty("com.ishland.c2me.opts.natives_math.duringGameInit")).append('\n');
+        sb.append("set2=").append(System.setProperty("com.ishland.c2me.opts.natives_math.duringGameInit", "false")).append('\n');
+        sb.append("clr1=").append(System.clearProperty("com.ishland.c2me.opts.natives_math.duringGameInit")).append('\n');
+        sb.append("afterClr=").append(System.getProperty("com.ishland.c2me.opts.natives_math.duringGameInit")).append('\n');
+        sb.append("clr2=").append(System.clearProperty("com.ishland.c2me.opts.natives_math.duringGameInit")).append('\n');
+
+        // 2. Boolean.getBoolean
+        sb.append("bNull=").append(Boolean.getBoolean(null)).append('\n');
+        sb.append("bEmpty=").append(Boolean.getBoolean("")).append('\n');
+        sb.append("bAbs=").append(Boolean.getBoolean("mymod.flag")).append('\n');
+        System.setProperty("mymod.flag", "TrUe");
+        sb.append("bTrue=").append(Boolean.getBoolean("mymod.flag")).append('\n');
+        System.setProperty("mymod.flag", "yes");
+        sb.append("bYes=").append(Boolean.getBoolean("mymod.flag")).append('\n');
+        System.clearProperty("mymod.flag");
+        sb.append("bClr=").append(Boolean.getBoolean("mymod.flag")).append('\n');
+
+        // 3. Integer.getInteger & Long.getLong (all 3 overloads + decode formats)
+        sb.append("iNull=").append(Integer.getInteger(null)).append('\n');
+        sb.append("iEmpty=").append(Integer.getInteger("", 7)).append('\n');
+        sb.append("iDef=").append(Integer.getInteger("jctools.mpmc.max.lookahead.step", 4096)).append('\n');
+        sb.append("iAbs=").append(Integer.getInteger("jctools.mpmc.max.lookahead.step")).append('\n');
+        System.setProperty("jctools.mpmc.max.lookahead.step", "0x20");
+        sb.append("iHex=").append(Integer.getInteger("jctools.mpmc.max.lookahead.step", 4096)).append('\n');
+        System.setProperty("jctools.mpmc.max.lookahead.step", "#10");
+        sb.append("iHash=").append(Integer.getInteger("jctools.mpmc.max.lookahead.step", Integer.valueOf(9))).append('\n');
+        System.setProperty("jctools.mpmc.max.lookahead.step", "notanint");
+        sb.append("iBad=").append(Integer.getInteger("jctools.mpmc.max.lookahead.step", 99)).append('\n');
+
+        sb.append("lNull=").append(Long.getLong(null)).append('\n');
+        sb.append("lEmpty=").append(Long.getLong("", 9L)).append('\n');
+        sb.append("lDef=").append(Long.getLong("rx3.io-keep-alive-time", 60L)).append('\n');
+        System.setProperty("rx3.io-keep-alive-time", "010");
+        sb.append("lOct=").append(Long.getLong("rx3.io-keep-alive-time", 60L)).append('\n');
+        System.setProperty("rx3.io-keep-alive-time", "bad");
+        sb.append("lBad=").append(Long.getLong("rx3.io-keep-alive-time", Long.valueOf(12L))).append('\n');
+
+        // 4. Live System.getProperties() identity, getClass, iteration, views, load, clone
+        Properties props = System.getProperties();
+        sb.append("same=").append(props == System.getProperties()).append('\n');
+        sb.append("cls=").append(props.getClass().getName()).append('\n');
+        Function<Object, Class<?>> classFn = Object::getClass;
+        sb.append("fnCls=").append(classFn.apply(props).getName()).append('\n');
+
+        props.setProperty("fancymenu.afma.temp_dir", "/horizon/game/config/afma");
+        sb.append("pToSys=").append(System.getProperty("fancymenu.afma.temp_dir")).append('\n');
+        System.setProperty("fancymenu.afma.temp_dir", "/horizon/game/config/afma2");
+        sb.append("sysToP=").append(props.getProperty("fancymenu.afma.temp_dir")).append('\n');
+
+        props.load(new StringReader("mymod.loaded=42\nmymod.iter=hello\n"));
+        sb.append("loaded=").append(Integer.getInteger("mymod.loaded", 0)).append('\n');
+        TreeMap<String, String> modEntries = new TreeMap<>();
+        for (Map.Entry<Object, Object> e : props.entrySet()) {
+            if (e.getKey() instanceof String k && k.startsWith("mymod.")) {
+                modEntries.put(k, String.valueOf(e.getValue()));
+            }
+        }
+        sb.append("iter=").append(modEntries).append('\n');
+        sb.append("ksRm=").append(props.keySet().remove("mymod.loaded")).append('\n');
+        sb.append("afterKsRm=").append(System.getProperty("mymod.loaded")).append('\n');
+
+        props.setProperty("mymod.view", "v1");
+        for (Map.Entry<Object, Object> e : props.entrySet()) {
+            if ("mymod.view".equals(e.getKey())) e.setValue("v2");
+        }
+        sb.append("entrySet=").append(System.getProperty("mymod.view")).append('\n');
+        sb.append("valRm=").append(props.values().remove("v2")).append('\n');
+        sb.append("afterValRm=").append(System.getProperty("mymod.view")).append('\n');
+
+        Properties copy = (Properties) props.clone();
+        sb.append("cloneDiff=").append(copy != props).append('\n');
+        sb.append("cloneCls=").append(copy.getClass().getName()).append('\n');
+        copy.setProperty("mymod.onlyClone", "yes");
+        sb.append("cloneIsolated=").append(System.getProperty("mymod.onlyClone")).append('\n');
+
+        // 5. Exact checkKey / null-value / non-String ClassCastException behavior
+        try { System.setProperty(null, "a"); sb.append("setNull=no\n"); }
+        catch (Throwable t) { sb.append("setNull=").append(t.getClass().getName()).append(':').append(t.getMessage()).append('\n'); }
+        try { System.setProperty("", "a"); sb.append("setEmpty=no\n"); }
+        catch (Throwable t) { sb.append("setEmpty=").append(t.getClass().getName()).append(':').append(t.getMessage()).append('\n'); }
+        try { System.setProperty("mymod.k", null); sb.append("setValNull=no\n"); }
+        catch (Throwable t) { sb.append("setValNull=").append(t.getClass().getName()).append('\n'); }
+        try { System.clearProperty(null); sb.append("clrNull=no\n"); }
+        catch (Throwable t) { sb.append("clrNull=").append(t.getClass().getName()).append(':').append(t.getMessage()).append('\n'); }
+        try { System.clearProperty(""); sb.append("clrEmpty=no\n"); }
+        catch (Throwable t) { sb.append("clrEmpty=").append(t.getClass().getName()).append(':').append(t.getMessage()).append('\n'); }
+
+        props.put("mymod.obj", Integer.valueOf(123));
+        sb.append("nonStrGet=").append(System.getProperty("mymod.obj")).append('\n');
+        try { System.setProperty("mymod.obj", "str"); sb.append("nonStrSet=no\n"); }
+        catch (ClassCastException e) { sb.append("nonStrSet=CCE\n"); }
+        sb.append("nonStrSetVal=").append(System.getProperty("mymod.obj")).append('\n');
+
+        props.put("mymod.obj2", Integer.valueOf(456));
+        try { System.clearProperty("mymod.obj2"); sb.append("nonStrClr=no\n"); }
+        catch (ClassCastException e) { sb.append("nonStrClr=CCE\n"); }
+        sb.append("nonStrClrHas=").append(props.containsKey("mymod.obj2")).append('\n');
+
+        // 6. System.setProperties(null): resets to initial properties, returns new instance, detaches old handle
+        Properties beforeNull = System.getProperties();
+        System.setProperty("mymod.beforeReset", "alive");
+        System.setProperties(null);
+        Properties afterNull = System.getProperties();
+        sb.append("resetNewInst=").append(afterNull != beforeNull).append('\n');
+        sb.append("resetCleared=").append(System.getProperty("mymod.beforeReset")).append('\n');
+        sb.append("resetOldKept=").append(beforeNull.getProperty("mymod.beforeReset")).append('\n');
+        beforeNull.setProperty("mymod.onDetached", "detached");
+        sb.append("detachedNoLeak=").append(System.getProperty("mymod.onDetached")).append('\n');
+        beforeNull.clear();
+        afterNull.setProperty("mymod.afterReset", "fresh");
+        sb.append("afterResetLive=").append(System.getProperty("mymod.afterReset")).append('\n');
+        sb.append("hasLineSep=").append(System.getProperty("line.separator") != null).append('\n');
+        return sb.toString();
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.print(transcript());
+    }
+}"##,
+    );
+    let src = write(
+        &work.0.join("p/SysProps.java"),
+        r##"package p;
+import java.io.StringReader;
+import java.util.Properties;
+public class SysProps {
+    public static Object kept;
+
+    public static void oracleMatch() throws Exception {
+        String actual = SysPropsOracle.transcript();
+        String expected = new String(
+            SysProps.class.getResourceAsStream("/oracle.txt").readAllBytes(),
+            java.nio.charset.StandardCharsets.UTF_8);
+        if (!actual.equals(expected)) {
+            throw new AssertionError("mismatch vs real JDK 25:\n--- ACTUAL ---\n" + actual + "\n--- EXPECTED ---\n" + expected);
+        }
+        // Also verify initial seeded launch properties survive setProperties(null)
+        if (!"/horizon/game".equals(System.getProperty("user.dir"))) throw new AssertionError("user.dir");
+        if (!"Linux".equals(System.getProperty("os.name"))) throw new AssertionError("os.name");
+    }
+
+    public static void writerMod() {
+        System.setProperty("mod.shared.alpha", "from-writer");
+        System.setProperty("mod.shared.flag", "true");
+        System.setProperty("mod.shared.num", "0x2a");
+        System.setProperty("mod.shared.long", "9001");
+        System.getProperties().setProperty("mod.shared.live", "via-props");
+    }
+
+    public static void readerMod() {
+        if (!"from-writer".equals(System.getProperty("mod.shared.alpha"))) throw new AssertionError("alpha");
+        if (!Boolean.getBoolean("mod.shared.flag")) throw new AssertionError("flag");
+        if (Integer.getInteger("mod.shared.num", 0).intValue() != 42) throw new AssertionError("num");
+        if (Long.getLong("mod.shared.long", 0L).longValue() != 9001L) throw new AssertionError("long");
+        if (!"via-props".equals(System.getProperty("mod.shared.live"))) throw new AssertionError("live");
+        if (!"from-writer".equals(System.clearProperty("mod.shared.alpha"))) throw new AssertionError("clear");
+        if (System.getProperty("mod.shared.alpha") != null) throw new AssertionError("cleared");
+        System.setProperties(null);
+        if (System.getProperty("mod.shared.live") != null) throw new AssertionError("reset");
+    }
+
+    public static void reservedNetty() { System.setProperty("io.netty.allocator.maxOrder", "9"); }
+    public static void reservedHeadless() { System.setProperty("java.awt.headless", "false"); }
+    public static void reservedAwt() { System.setProperty("awt.useSystemAAFontSettings", "lcd"); }
+    public static void reservedBgThreads() { System.setProperty("max.bg.threads", "4"); }
+    public static void reservedFabric() { System.setProperty("fabric.development", "true"); }
+    public static void reservedFabricApiClear() { System.clearProperty("fabric-api.datagen"); }
+    public static void reservedUserDir() { System.setProperty("user.dir", "/tmp"); }
+    public static void reservedDecaf() { System.setProperty("decaf.rewrite.cache", "off"); }
+    public static void reservedGetInteger() { kept = Integer.getInteger("java.specification.version"); }
+    public static void reservedGetIntegerNetty() { kept = Integer.getInteger("io.netty.allocator.maxOrder", 9); }
+    public static void reservedGetLong() { kept = Long.getLong("sun.misc.reserved", 1L); }
+
+    public static void propsSetReservedThenRead() {
+        System.getProperties().setProperty("io.netty.allocator.maxOrder", "9");
+        kept = System.getProperty("io.netty.allocator.maxOrder");
+    }
+    public static void keySetRemoveReservedThenRead() {
+        System.getProperties().keySet().remove("user.dir");
+        kept = System.getProperty("user.dir");
+    }
+    public static void propsClearThenRead() {
+        System.setProperty("mymod.beforeclear", "v");
+        System.getProperties().clear();
+        kept = System.getProperty("mymod.beforeclear");
+    }
+    public static void setPropertiesCustomThenRead() {
+        System.setProperty("mymod.beforesetprops", "v");
+        System.setProperties(new Properties());
+        kept = System.getProperty("mymod.beforesetprops");
+    }
+    public static void taintedThenSetPropertiesNull() {
+        try { System.setProperty("java.awt.headless", "false"); } catch (Throwable ignored) {}
+        System.setProperties(null);
+        kept = Boolean.getBoolean("mymod.afterTaintNull");
+    }
+    public static void propsLoadReservedThenRead() throws Exception {
+        System.getProperties().load(new StringReader("java.awt.headless=false\n"));
+        kept = System.getProperty("java.awt.headless");
+    }
+}"##,
+    );
+    javac(&["--release", "25"], &[oracle_src, src], &rt.fixture);
+
+    // Run real JDK 25 oracle to capture the ground-truth transcript.
+    let oracle_out = Command::new("java")
+        .arg("-cp")
+        .arg(&rt.fixture)
+        .arg("p.SysPropsOracle")
+        .output()
+        .unwrap();
+    assert!(
+        oracle_out.status.success(),
+        "real JDK 25 oracle failed: {}",
+        String::from_utf8_lossy(&oracle_out.stderr)
+    );
+    let oracle_bytes = oracle_out.stdout;
+    assert!(!oracle_bytes.is_empty());
+
+    let classes = || {
+        vec![
+            (
+                "p/SysPropsOracle.class",
+                class(&rt.fixture, "p/SysPropsOracle.class"),
+            ),
+            ("p/SysProps.class", class(&rt.fixture, "p/SysProps.class")),
+            ("oracle.txt", oracle_bytes.clone()),
+        ]
+    };
+    let mod_jar = |file: &str, id: &str, entry: &str| {
+        let path = work.0.join(file);
+        fs::write(
+            &path,
+            jar(
+                json!({"schemaVersion":1,"id":id,"version":"1","entrypoints":{"main":[entry]}}),
+                classes(),
+            ),
+        )
+        .unwrap();
+        path
+    };
+
+    // 1. Positive (real-JVM oracle): every mod-owned overlay operation + setProperties(null) matches
+    //    real JDK 25 verbatim with 0 counts.
+    let ok = mod_jar("ok.jar", "sysprops", "p.SysProps::oracleMatch");
+    let census = launch(&rt, &[&ok], "main", true);
+    assert_eq!(census["verdict"], "ran-clean", "{census}");
+    assert_eq!(census["counted_calls"], json!({}), "{census}");
+
+    // 2. Positive (cross-mod visibility): Mod A writes properties, Mod B reads and clears/resets them.
+    let writer = mod_jar("writer.jar", "aaa_writer", "p.SysProps::writerMod");
+    let reader = mod_jar("reader.jar", "zzz_reader", "p.SysProps::readerMod");
+    let cross = launch(&rt, &[&writer, &reader], "main", true);
+    assert_eq!(cross["verdict"], "ran-clean", "{cross}");
+    assert_eq!(cross["counted_calls"], json!({}), "{cross}");
+
+    // 3. Negative: reserved setProperty / clearProperty / getInteger / getLong count and refuse at return.
+    for (file, entry, expected_count) in [
+        (
+            "netty.jar",
+            "p.SysProps::reservedNetty",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "headless.jar",
+            "p.SysProps::reservedHeadless",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "awt.jar",
+            "p.SysProps::reservedAwt",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "bg.jar",
+            "p.SysProps::reservedBgThreads",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "fabric.jar",
+            "p.SysProps::reservedFabric",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "fabricapi-clear.jar",
+            "p.SysProps::reservedFabricApiClear",
+            "java/lang/System#clearProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "userdir.jar",
+            "p.SysProps::reservedUserDir",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "decaf.jar",
+            "p.SysProps::reservedDecaf",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "int-java.jar",
+            "p.SysProps::reservedGetInteger",
+            "java/lang/Integer#getInteger(Ljava/lang/String;)Ljava/lang/Integer;",
+        ),
+        (
+            "int-netty.jar",
+            "p.SysProps::reservedGetIntegerNetty",
+            "java/lang/Integer#getInteger(Ljava/lang/String;I)Ljava/lang/Integer;",
+        ),
+        (
+            "long-sun.jar",
+            "p.SysProps::reservedGetLong",
+            "java/lang/Long#getLong(Ljava/lang/String;J)Ljava/lang/Long;",
+        ),
+    ] {
+        let j = mod_jar(file, "sysprops", entry);
+        let census = launch(&rt, &[&j], "main", true);
+        assert_eq!(census["verdict"], "refused", "{file}: {census}");
+        assert!(
+            census["counted_calls"].get(expected_count).is_some(),
+            "{file}: expected count {expected_count} in {census}"
+        );
+    }
+
+    // 4. Negative: live OverlayProperties reserved mutations, clear(), load(), non-null
+    //    System.setProperties(custom), and tainted System.setProperties(null) count and taint reads.
+    for (file, entry, first_count, second_count, refused) in [
+        (
+            "props-set.jar",
+            "p.SysProps::propsSetReservedThenRead",
+            "java/util/Properties#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "keyset-rm.jar",
+            "p.SysProps::keySetRemoveReservedThenRead",
+            "java/util/Set#remove(Ljava/lang/Object;)Z",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "props-clear.jar",
+            "p.SysProps::propsClearThenRead",
+            "java/util/Properties#clear()V",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "setprops-custom.jar",
+            "p.SysProps::setPropertiesCustomThenRead",
+            "java/lang/System#setProperties(Ljava/util/Properties;)V",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "setprops-tainted-null.jar",
+            "p.SysProps::taintedThenSetPropertiesNull",
+            "java/lang/System#setProperties(Ljava/util/Properties;)V",
+            "java/lang/Boolean#getBoolean(Ljava/lang/String;)Z",
+            true,
+        ),
+        (
+            "props-load.jar",
+            "p.SysProps::propsLoadReservedThenRead",
+            "java/util/Properties#load(Ljava/io/Reader;)V",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+    ] {
+        let j = mod_jar(file, "sysprops", entry);
+        let census = launch(&rt, &[&j], "main", true);
+        if refused {
+            assert_eq!(census["verdict"], "refused", "{file}: {census}");
+        } else {
+            assert_eq!(census["verdict"], "ran-hollow", "{file}: {census}");
+        }
+        assert!(
+            census["counted_calls"].get(first_count).is_some(),
+            "{file}: expected {first_count} in {census}"
+        );
+        assert!(
+            census["counted_calls"].get(second_count).is_some(),
+            "{file}: expected {second_count} in {census}"
+        );
+    }
+}

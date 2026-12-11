@@ -124,6 +124,7 @@ public final class FileStreams {
      * see the JDK type. The channel streams' JDK classes are internal to {@code java.base}.
      */
     public static Class<?> jdkClass(Class<?> type) {
+        if (type == SystemProperties.OverlayProperties.class) return java.util.Properties.class;
         if (type == null || type.getEnclosingClass() != FileStreams.class) return type;
         if (type == Output.class) return FileOutputStream.class;
         if (type == Input.class) return FileInputStream.class;

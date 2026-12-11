@@ -125,12 +125,11 @@ final class Policy {
         if (name.equals("<init>") && jdk(owner) && !internal(owner) && Audited.throwable(owner)) return Action.PASS;
         return switch (owner) {
             case "java/lang/System" -> switch (name) {
-                case "getenv", "getProperty", "getProperties", "currentTimeMillis", "nanoTime",
-                        "lineSeparator" -> Action.MODEL;
+                case "getenv", "getProperty", "getProperties", "setProperty", "clearProperty",
+                        "setProperties", "currentTimeMillis", "nanoTime", "lineSeparator" -> Action.MODEL;
                 case "load", "loadLibrary", "setIn", "setOut", "setErr", "setSecurityManager",
                         "console", "in", "out", "err" -> Action.REFUSE;
-                case "exit", "setProperty", "clearProperty", "setProperties", "gc",
-                        "runFinalization" -> Action.COUNT;
+                case "exit", "gc", "runFinalization" -> Action.COUNT;
                 case "arraycopy", "identityHashCode" -> Action.PASS;
                 // realpack-r5: the JDK's own answer, run in the mod's frame (the caller's module
                 // picks the logger). No `System.LoggerFinder` provider is on the game's class
@@ -142,8 +141,7 @@ final class Policy {
                 default -> Action.COUNT;
             };
             case "java/lang/Boolean", "java/lang/Integer", "java/lang/Long" -> switch (name) {
-                case "getBoolean" -> Action.MODEL;
-                case "getInteger", "getLong" -> Action.COUNT;
+                case "getBoolean", "getInteger", "getLong" -> Action.MODEL;
                 default -> Action.PASS;
             };
             case "java/lang/Runtime" -> switch (name) {

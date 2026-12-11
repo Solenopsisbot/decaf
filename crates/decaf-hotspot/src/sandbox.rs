@@ -1535,8 +1535,8 @@ mod tests {
         let mutated_policy = scratch.0.join("Policy.java");
         let policy = std::fs::read_to_string(rt.join("sandbox/Policy.java")).unwrap();
         let changed = policy.replace("\"currentTimeMillis\", ", "").replace(
-            "case \"exit\", \"setProperty\"",
-            "case \"currentTimeMillis\", \"exit\", \"setProperty\"",
+            "case \"exit\", \"gc\"",
+            "case \"currentTimeMillis\", \"exit\", \"gc\"",
         );
         assert_ne!(policy, changed);
         std::fs::write(&mutated_policy, changed).unwrap();
@@ -3153,11 +3153,6 @@ mod tests {
                 Some("java/lang/invoke/MethodHandles$Lookup#lookupClass()Ljava/lang/Class;"),
             ),
             (
-                "getInteger",
-                "java/lang/Integer#getInteger(Ljava/lang/String;I)Ljava/lang/Integer;",
-                Some("java/lang/Integer#getInteger(Ljava/lang/String;I)Ljava/lang/Integer;"),
-            ),
-            (
                 "localDate",
                 "java/time/LocalDate#now()Ljava/time/LocalDate;",
                 Some("java/time/LocalDate#now()Ljava/time/LocalDate;"),
@@ -3303,10 +3298,6 @@ mod tests {
                 "define",
                 "java/lang/invoke/MethodHandles$Lookup#defineClass([B)Ljava/lang/Class;",
             ),
-            (
-                "propertySetter",
-                "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-            ),
         ];
         // The message `Boundary.counted` refuses a counted call's placeholder with.
         let refused_at =
@@ -3439,6 +3430,62 @@ mod tests {
                     s.refusals[refused..].to_vec(),
                 )
             });
+            if method == "propertySetter" {
+                // hotspot-calls-r2: mod-owned keys run against the per-launch SystemProperties
+                // overlay (exact JDK 25 answer, 0 counts), while the frozen interpreter still
+                // counts `System#setProperty` and answers `"null"`. Decaf's own JVM `System.props`
+                // must stay completely untouched.
+                assert_eq!(actual, Ok(Some("changed".into())));
+                assert!(hotspot_counts.is_empty(), "{hotspot_counts:?}");
+                assert!(refusals.is_empty(), "{refusals:?}");
+                let host_key = env.new_string("decaf.h6.absent").unwrap();
+                let host_val = env
+                    .call_static_method(
+                        "java/lang/System",
+                        "getProperty",
+                        "(Ljava/lang/String;)Ljava/lang/String;",
+                        &[JValue::Object(&host_key)],
+                    )
+                    .unwrap()
+                    .l()
+                    .unwrap();
+                assert!(
+                    host_val.is_null(),
+                    "mod System.setProperty leaked into host JVM System.props"
+                );
+                assert!(matches!(reference, Ok(Value::Ref(Some(ref s))) if s == "null"));
+                assert_eq!(
+                    interpreter_counts,
+                    [(
+                        "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"
+                            .to_owned(),
+                        1
+                    )]
+                );
+                continue;
+            }
+            if method == "getInteger" {
+                // hotspot-calls-r2: `Integer.getInteger` over a mod-owned untainted key answers
+                // from the per-launch overlay (exact JDK 25 default `5`, 0 counts), while the
+                // frozen interpreter still counts `Integer#getInteger` and refuses since #705.
+                assert_eq!(actual, Ok(Some("5".into())));
+                assert!(hotspot_counts.is_empty(), "{hotspot_counts:?}");
+                assert!(refusals.is_empty(), "{refusals:?}");
+                assert!(matches!(
+                    reference,
+                    Err(NativeError::UnknownValueUsed { ref call })
+                        if call.owner == "java/lang/Integer" && call.name == "getInteger"
+                ));
+                assert_eq!(
+                    interpreter_counts,
+                    [(
+                        "java/lang/Integer#getInteger(Ljava/lang/String;I)Ljava/lang/Integer;"
+                            .to_owned(),
+                        1
+                    )]
+                );
+                continue;
+            }
             if method == "date" {
                 assert_eq!(actual, Ok(Some("0".into())));
                 assert_eq!(hotspot_counts, [("java/util/Date#<init>()V".into(), 1)]);

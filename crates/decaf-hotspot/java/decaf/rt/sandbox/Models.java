@@ -17,7 +17,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -75,7 +74,6 @@ final class Models {
     }
 
     private static final class SystemValues {
-        Properties properties;
         Map<String, String> environment;
     }
 
@@ -129,7 +127,16 @@ final class Models {
             return ParallelStreams.concat(type, (java.util.stream.BaseStream<?, ?>) args[0],
                     (java.util.stream.BaseStream<?, ?>) args[1]);
         }
-        if (owner.equals("java/lang/System") || owner.equals("java/lang/Boolean")) {
+        if (owner.equals("java/lang/Boolean") || owner.equals("java/lang/Integer")
+                || owner.equals("java/lang/Long")) {
+            return SystemProperties.invoke(loader, owner, name, desc, args);
+        }
+        if (owner.equals("java/lang/System")) {
+            if (name.equals("getProperty") || name.equals("getProperties")
+                    || name.equals("setProperty") || name.equals("clearProperty")
+                    || name.equals("setProperties")) {
+                return SystemProperties.invoke(loader, owner, name, desc, args);
+            }
             return system(loader, owner, name, desc, args);
         }
         if (owner.equals("java/lang/Runtime")) return Boundary.model(owner, name, desc, new String[0]);
@@ -416,7 +423,6 @@ final class Models {
     }
 
     private static Object systemValue(SystemValues system, String owner, String name, String desc, Object[] args) {
-        if (name.equals("getProperties")) return properties(system, owner, name, desc);
         if (name.equals("getenv") && args.length == 0) {
             if (system.environment == null) {
                 Map<String, String> env = new HashMap<>();
@@ -426,24 +432,7 @@ final class Models {
             }
             return system.environment;
         }
-        if (system.properties != null && (name.equals("getProperty") || name.equals("getBoolean"))) {
-            String key = (String) args[0];
-            if (key == null) return name.equals("getBoolean") ? Boolean.FALSE : null;
-            String value = system.properties.getProperty(key);
-            if (name.equals("getBoolean")) return "true".equalsIgnoreCase(value);
-            return value == null && args.length > 1 ? args[1] : value;
-        }
         return Boundary.model(owner, name, desc, java.util.Arrays.copyOf(args, args.length, String[].class));
-    }
-
-    private static Properties properties(SystemValues system, String owner, String name, String desc) {
-        if (system.properties == null) {
-            String[] entries = (String[]) Boundary.model(owner, name, desc, new String[0]);
-            Properties properties = new Properties();
-            for (int i = 0; i < entries.length; i += 2) properties.setProperty(entries[i], entries[i + 1]);
-            system.properties = properties;
-        }
-        return system.properties;
     }
 
     private static Object resource(String name, Object[] args) {
