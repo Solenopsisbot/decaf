@@ -33,12 +33,26 @@
 //! proves its return word in the callee's frame ([`clean_return`]): constants, its own
 //! uncounted call sites, and (only when the frame was entered straight from a call site with the
 //! same name and descriptor, so its parameters are that site's arguments) its numeric
-//! parameters. A return it cannot prove marks the caller's call site as a counted one
-//! (`Runtime::return_unproven`, round 19, review18 M2). A number that reaches a host collection
-//! and comes back out of it still reads as that call's result, and control flow is not followed
-//! into the proof: a constant chosen by a branch on a counted value (an implicit flow) still reads
-//! as a constant. `jsr`/`ret`, a method too large for the budget or a class it cannot decode
-//! proves nothing.
+//! parameters. A return it cannot prove marks the caller's call site as unproven in the caller's
+//! frame (round 19, review18 M2).
+//!
+//! Round 20 (review19): a host call given a receiver or reference argument the frame cannot prove
+//! (a field, a reference parameter, a `new` object, a lambda, an array) answers something
+//! unproven ([`clean_inputs`]); the only proven reference static is a game `static final` the host
+//! models exactly ([`STATIC`]); a jar method's returned reference is proven as a number is; an
+//! unproven return survives the other jar frames one call instruction runs; a jar member answered
+//! without a return instruction (`@Accessor`, a static shadow body, a host-answered jar call) is
+//! unproven; a `@ModifyVariable` replacement voids its frame ([`FrameProof::void`]).
+//!
+//! Limitations (the interpreter is frozen since round 20: HotSpot is the main line, and these are
+//! not going to be closed here). A number put into a host object through a call whose receiver is
+//! proven (`builder.add(n)`, `list.add(n)` on a list a proven call made) and read back out of it
+//! reads as that call's result. Control flow is not followed into the proof: a constant chosen by
+//! a branch on a counted value (an implicit flow) still reads as a constant. A numeric parameter at
+//! a setter in its own frame is never proven (exact values are lost there, not leaked). The
+//! `@ModifyArg` half of the direct-entry rule is not observable on its own: a replaced argument is
+//! a handler's return, proven in the handler's frame. `jsr`/`ret`, a method too large for the
+//! budget or a class it cannot decode proves nothing.
 
 use super::*;
 use std::{cell::Cell, collections::BTreeMap, rc::Rc};
@@ -53,6 +67,14 @@ const MAX_SOURCES: usize = 8;
 /// (its first local): proven only where the caller's argument is (a direct call's return), never
 /// at a setter in this frame.
 const PARAMETER: u32 = 1 << 20;
+/// A source at or above this is not a call site but a static field read, its constant-pool
+/// index `source - STATIC`: a game `static final` the host models exactly (`ArmorType.BOOTS`) is
+/// proven, any other static is not (round 20, review19 N1). The runtime decides which
+/// ([`static_field`], `Runtime::source_unproven`).
+const STATIC: u32 = 1 << 21;
+/// The index of an invoke's entry that stands for its receiver and reference arguments together
+/// ([`clean_inputs`]): present only when every one of them is proven, with their sources.
+const INPUTS: usize = usize::MAX;
 
 /// One word: `None` when it is not proven, else the call-site pcs it may be made of (sorted;
 /// empty for a constant).
@@ -60,7 +82,8 @@ type Word = Option<Vec<u32>>;
 /// Per invoke pc: for each argument (descriptor order, receiver excluded) that is proven, its
 /// index and the call sites it may be made of. Per value-return pc: index 0 with the returned
 /// word's sources, when it is proven.
-type Proofs = BTreeMap<u32, Vec<(usize, Vec<u32>)>>;
+/// Per invoke pc also an [`INPUTS`] entry when its receiver and every reference argument are proven.
+pub(crate) type Proofs = BTreeMap<u32, Vec<(usize, Vec<u32>)>>;
 type Cache = BTreeMap<String, (Rc<[u8]>, Option<Rc<Proofs>>)>;
 
 thread_local! {
@@ -68,8 +91,9 @@ thread_local! {
     /// A jar body's value return was not proven ([`clean_return`]) since the caller's invoke
     /// instruction last cleared it: that call site's results are not proven either.
     static RETURN_UNPROVEN: Cell<bool> = const { Cell::new(false) };
-    /// The next call's arguments were replaced by a `@ModifyArg` handler.
-    static ARGS_MODIFIED: Cell<bool> = const { Cell::new(false) };
+    /// The (runtime, frame id) whose value return [`note_returned`] saw last: a frame that
+    /// answers without one ran no return instruction the proof could check.
+    static LAST_RETURN: Cell<(usize, u64)> = const { Cell::new((0, u64::MAX)) };
     /// The next frame `Runtime::invoke` starts is entered straight from a call site with its own
     /// name and descriptor and unmodified arguments: its parameters are that site's arguments.
     static DIRECT_NEXT: Cell<bool> = const { Cell::new(false) };
@@ -87,14 +111,85 @@ pub(crate) fn take_return_unproven() -> bool {
     RETURN_UNPROVEN.with(|flag| flag.replace(false))
 }
 
-/// Note whether the call being dispatched had arguments replaced by a `@ModifyArg` handler.
-pub(crate) fn note_args_modified(modified: bool) {
-    ARGS_MODIFIED.with(|flag| flag.set(modified));
+/// Note that `frame_id` of `runtime` reached a value return instruction.
+pub(crate) fn note_returned(runtime: usize, frame_id: u64) {
+    LAST_RETURN.with(|last| last.set((runtime, frame_id)));
 }
 
-/// Whether the call being dispatched had arguments replaced, clearing it.
-pub(crate) fn take_args_modified() -> bool {
-    ARGS_MODIFIED.with(|flag| flag.replace(false))
+/// Whether the last value return [`note_returned`] saw was `frame_id`'s of `runtime`: a frame
+/// that has just answered did so through its own return instruction (no frame runs after it).
+pub(crate) fn returned(runtime: usize, frame_id: u64) -> bool {
+    LAST_RETURN.with(|last| last.get() == (runtime, frame_id))
+}
+
+/// The constant-pool index of the static field a source stands for, when it is one.
+pub(crate) fn static_field(source: u32) -> Option<u16> {
+    source
+        .checked_sub(STATIC)
+        .and_then(|index| u16::try_from(index).ok())
+}
+
+/// One frame's proof state in the run loop: the method's proofs, read once
+/// ([`FrameProof::proofs`]), and the call sites of this frame whose results are not proven though
+/// nothing counted (a host call given an unproven receiver or reference argument, [`clean_inputs`]).
+/// Kept in the frame rather than in the host's counted sites, so a frame with many such calls
+/// never fills that table, and they end with the frame.
+pub(crate) struct FrameProof {
+    proofs: Option<Option<Rc<Proofs>>>,
+    unproven: Vec<u32>,
+    /// A `@ModifyVariable` handler replaced one of this frame's locals (round 20, review19 N4): the
+    /// proofs read the bytecode's own word for it, so nothing in the frame is proven from then on.
+    /// Only this frame: a frame it calls gets the replaced value as an argument, which only a
+    /// direct return accepts, and the caller's word for that result is this (void) frame's.
+    voided: bool,
+}
+
+impl FrameProof {
+    /// A frame's state as it starts.
+    pub(crate) fn new() -> Self {
+        Self {
+            proofs: None,
+            unproven: Vec::new(),
+            voided: false,
+        }
+    }
+
+    /// Whether a `@ModifyVariable` handler replaced one of this frame's locals: nothing in it is
+    /// proven then.
+    pub(crate) fn void(&self) -> bool {
+        self.voided
+    }
+
+    /// A `@ModifyVariable` handler replaced one of this frame's locals ([`Self::void`]).
+    pub(crate) fn note_variable_modified(&mut self) {
+        self.voided = true;
+    }
+
+    /// The frame's proofs, analysed (or taken from the cache) the first time they are asked for.
+    pub(crate) fn proofs(
+        &mut self,
+        file: &ClassFile,
+        method: &str,
+        desc: &str,
+        is_static: bool,
+        code: &[u8],
+    ) -> Option<Rc<Proofs>> {
+        self.proofs
+            .get_or_insert_with(|| method_proofs(file, method, desc, is_static, code))
+            .clone()
+    }
+
+    /// The call at `pc` answered something that is not proven.
+    pub(crate) fn note_unproven(&mut self, pc: u32) {
+        if !self.unproven.contains(&pc) {
+            self.unproven.push(pc);
+        }
+    }
+
+    /// Whether the call at `pc` answered something not proven ([`Self::note_unproven`]).
+    pub(crate) fn is_unproven(&self, pc: u32) -> bool {
+        self.unproven.contains(&pc)
+    }
 }
 
 /// Set whether the next frame started is entered directly ([`DIRECT_NEXT`]).
@@ -126,24 +221,48 @@ pub(crate) fn is_direct(runtime: usize, frame_id: u64) -> bool {
 /// `i` for argument `i`): each is made only of constants and of results of call sites in this
 /// frame for which `counted(pc)` is false. `0` when nothing is proven. A parameter of this frame
 /// is not proven here: a caller may pass a counted value.
-pub(crate) fn clean_arguments(
-    file: &ClassFile,
-    method: &str,
-    desc: &str,
-    is_static: bool,
-    code: &[u8],
-    at: usize,
-    counted: impl Fn(u32) -> bool,
-) -> u64 {
-    let Some(arguments) = proof_at(file, method, desc, is_static, code, at) else {
+///
+/// `counted(source)` answers for a call site of this frame and for a static field read
+/// ([`static_field`]); a parameter is decided here.
+pub(crate) fn clean_arguments(proofs: &Proofs, at: usize, counted: impl Fn(u32) -> bool) -> u64 {
+    let Some(arguments) = proofs.get(&(at as u32)) else {
         return 0;
     };
     arguments
         .iter()
         .filter(|(index, sources)| {
-            *index < 64 && !sources.iter().any(|pc| *pc >= PARAMETER || counted(*pc))
+            *index < 64
+                && sources
+                    .iter()
+                    .all(|source| clean_source(*source, false, &counted))
         })
         .fold(0, |mask, (index, _)| mask | 1 << index)
+}
+
+/// Whether one source of a word is proven not to come from a counted call: a parameter only when
+/// `parameters` (a direct frame's return), anything else as `counted` answers.
+fn clean_source(source: u32, parameters: bool, counted: impl Fn(u32) -> bool) -> bool {
+    if (PARAMETER..STATIC).contains(&source) {
+        parameters
+    } else {
+        !counted(source)
+    }
+}
+
+/// Whether the call at `at` was given only proven inputs: its receiver (when it has one) and every
+/// reference argument are made of constants, of this frame's uncounted call sites and of the
+/// statics `counted` accepts (round 20, review19 N1). A host call answering from an unproven
+/// reference (`BOXED.intValue()` of a static `Integer` field, `unbox(Integer b) { return b; }`,
+/// `ATOMIC.get()`) answers something the proof cannot see either.
+pub(crate) fn clean_inputs(proofs: &Proofs, at: usize, counted: impl Fn(u32) -> bool) -> bool {
+    proofs.get(&(at as u32)).is_some_and(|words| {
+        words.iter().any(|(index, sources)| {
+            *index == INPUTS
+                && sources
+                    .iter()
+                    .all(|source| clean_source(*source, false, &counted))
+        })
+    })
 }
 
 /// Whether the value the return instruction at `at` in `method` hands back is proven not to come
@@ -152,38 +271,29 @@ pub(crate) fn clean_arguments(
 /// whose arguments are its parameters, so the caller's word for the result already holds them),
 /// of its numeric parameters.
 pub(crate) fn clean_return(
-    file: &ClassFile,
-    method: &str,
-    desc: &str,
-    is_static: bool,
-    code: &[u8],
+    proofs: &Proofs,
     at: usize,
     direct: bool,
     counted: impl Fn(u32) -> bool,
 ) -> bool {
-    proof_at(file, method, desc, is_static, code, at).is_some_and(|words| {
+    proofs.get(&(at as u32)).is_some_and(|words| {
         words.iter().any(|(index, sources)| {
             *index == 0
-                && sources.iter().all(|pc| {
-                    if *pc >= PARAMETER {
-                        direct
-                    } else {
-                        !counted(*pc)
-                    }
-                })
+                && sources
+                    .iter()
+                    .all(|source| clean_source(*source, direct, &counted))
         })
     })
 }
 
-/// The cached proof at `at` (an invoke or a value return) in `method`.
-fn proof_at(
+/// `method`'s proofs, from the cache or analysed; `None` when it cannot be analysed.
+fn method_proofs(
     file: &ClassFile,
     method: &str,
     desc: &str,
     is_static: bool,
     code: &[u8],
-    at: usize,
-) -> Option<Vec<(usize, Vec<u32>)>> {
+) -> Option<Rc<Proofs>> {
     let key = format!("{}.{method}{desc}", file.name);
     let cached = PROOFS.with(|cache| {
         cache
@@ -193,7 +303,7 @@ fn proof_at(
             .filter(|(bytes, _)| **bytes == *code)
             .map(|(_, proofs)| proofs.clone())
     });
-    let proofs = match cached {
+    match cached {
         Some(proofs) => proofs,
         None => {
             let proofs = analyse(file, desc, is_static, method, code).map(Rc::new);
@@ -209,8 +319,7 @@ fn proof_at(
             });
             proofs
         }
-    };
-    proofs.as_ref()?.get(&(at as u32)).cloned()
+    }
 }
 
 /// The words a merge or an operation over `words` is made of: the union of their call sites,
@@ -369,12 +478,24 @@ fn analyse(
                 let total: usize = arguments.iter().map(|a| reference_identity::words(a)).sum();
                 let mut offset = state.stack.len().checked_sub(total)?;
                 let mut proven = Vec::new();
+                // The receiver and the reference arguments, for [`clean_inputs`].
+                let mut inputs = Vec::new();
+                if code[pc] != 0xb8 {
+                    inputs.push(state.stack.get(offset.checked_sub(1)?)?.clone());
+                }
                 for (position, argument) in arguments.iter().enumerate() {
                     let width = reference_identity::words(argument);
-                    if let Some(sources) = join(state.stack.get(offset..offset + width)?) {
+                    let words = state.stack.get(offset..offset + width)?;
+                    if let Some(sources) = join(words) {
                         proven.push((position, sources));
                     }
+                    if !is_numeric_descriptor(argument) {
+                        inputs.extend_from_slice(words);
+                    }
                     offset += width;
+                }
+                if let Some(sources) = join(&inputs) {
+                    proven.push((INPUTS, sources));
                 }
                 // A block reprocessed later starts from a merged (never more proven) state, so
                 // the last visit holds the fixpoint's proof.
@@ -483,23 +604,30 @@ fn step(file: &ClassFile, code: &[u8], pc: usize, state: &mut State) -> Option<(
             let word = join(&operands);
             state.stack.extend(std::iter::repeat_n(word, pushed));
         }
-        // Field reads and writes: a field is never proven.
+        // Field reads and writes: a field is never proven, except that a static reference is the
+        // static it was read from ([`STATIC`]), which the runtime accepts when a game class holds
+        // it (an enum constant such as `ArmorType.BOOTS`, a vanilla `ToolMaterial`).
         0xb2..=0xb5 => {
-            let field = file.field_ref(u2(1)?).ok()?;
+            let index = u2(1)?;
+            let field = file.field_ref(index).ok()?;
             let size = reference_identity::words(&field.descriptor);
             pop(
                 &mut state.stack,
                 [0, size, 1, 1 + size][usize::from(op - 0xb2)],
             )?;
-            if matches!(op, 0xb2 | 0xb4) {
+            if op == 0xb2 && field.descriptor.starts_with(['L', '[']) {
+                state.stack.push(Some(vec![STATIC + u32::from(index)]));
+            } else if matches!(op, 0xb2 | 0xb4) {
                 state.stack.extend(std::iter::repeat_n(None, size));
             }
         }
         // Calls: a result is made of its own call site and of its numeric arguments (a modelled
         // `getDurability(n)` given a placeholder answers from it), and of whatever a proven
-        // receiver or reference argument is made of (`Integer.valueOf(n).intValue()`): one that
-        // is not proven (a field, a parameter) adds nothing, as before. An `invokedynamic` result
-        // is not proven.
+        // receiver or reference argument is made of (`Integer.valueOf(n).intValue()`). One that
+        // is not proven (a field, a parameter) adds nothing to the word: a jar body's answer is
+        // proven in its own frame, and a host call given one is a site the run loop marks
+        // ([`clean_inputs`], [`FrameProof::note_unproven`]). An `invokedynamic` result is not
+        // proven.
         0xb6..=0xba => {
             let descriptor = if op == 0xba {
                 file.invoke_dynamic_descriptor(u2(1)?).ok()?
@@ -575,6 +703,26 @@ fn store(state: &mut State, kind: u8, index: usize) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round 20 (review19 N5): only the frame its call site marks is entered directly (a jar call
+    /// with its own name, descriptor and unreplaced arguments). The mark is taken once, so any
+    /// other frame (a host callback, a Mixin handler, a class initialiser) is not, and its numeric
+    /// parameters are never proven.
+    #[test]
+    fn only_the_marked_frame_is_entered_directly() {
+        assert!(!take_direct_next());
+        set_direct_next(true);
+        assert!(take_direct_next());
+        assert!(!take_direct_next());
+        set_direct_next(false);
+        assert!(!take_direct_next());
+        enter_direct(1, 7);
+        assert!(is_direct(1, 7));
+        assert!(!is_direct(1, 8));
+        assert!(!is_direct(2, 7));
+        leave_direct();
+        assert!(!is_direct(1, 7));
+    }
 
     /// The proof on single instructions: a constant (`bipush 16`) and constant arithmetic are
     /// made of no call; a parameter and arithmetic over one are not proven; a call's result is

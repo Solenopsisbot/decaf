@@ -381,14 +381,13 @@ public class TargetMixin {
         .unwrap();
     let native = runner.execute("Cross", Some("run"), "main", &mut native_host);
     assert!(native.is_ok(), "{native:?}");
-    // Known interpreter bug (#714): a mixin whose target is in another jar weaves
-    // nothing, and the interpreter records no count for running the target unwoven.
-    // The assertion pins that answer so a fix in `horizon-native-java` shows up here;
-    // HotSpot counts the load below.
-    assert!(
-        native_host.unknown_host_calls().is_empty(),
-        "{:?}",
-        native_host.unknown_host_calls()
+    // #714: the interpreter weaves no mixin into a mod class, so a target in another jar
+    // runs unwoven. Since `hotspot-gamemodels-r20` it counts that once, at the target's
+    // first initialization, naming the config (`docs/hotspot/mixin.md`); HotSpot counts the
+    // load below.
+    assert_eq!(
+        native_host.unknown_host_calls(),
+        [("demo/Target#<mixin hooks.json>()V".to_owned(), 1)]
     );
     for roots in [
         &[external.as_path()][..],

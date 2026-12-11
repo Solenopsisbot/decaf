@@ -562,7 +562,8 @@ fn entrypoints_run_in_mod_id_order() {
 }
 
 /// A mixin in one mod targets a class of another (#714). The interpreter weaves nothing
-/// there and counts nothing; HotSpot weaves it, sibling jar or nested.
+/// there (since r20 it counts the target, `docs/hotspot/mixin.md`); HotSpot weaves it,
+/// sibling jar or nested.
 #[test]
 fn cross_mod_target_weaves_on_hotspot() {
     let work = work("cross");
