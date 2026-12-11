@@ -700,6 +700,17 @@ pub(crate) fn exact_value_class(key: &str) -> Option<&'static str> {
     }
 }
 
+/// Exact runtime class for `HostKind::GameRegistryObject` keys whose class is proven. A
+/// `game-rule/<id>` marker stands for one of the 26.3 `GameRules`' static `GameRule` fields
+/// (`facade_server::static_field` makes one only for a rule the 26.3 jar declares), and
+/// `GameRule` is `final` there (`javap`: `public final class GameRule<T> implements
+/// FeatureElement`), so every rule is exactly that class. Every other registry object is of
+/// many classes (`Item`, `Block` subclasses...) and keeps its declared types.
+pub(crate) fn exact_registry_class(key: &str) -> Option<&'static str> {
+    key.starts_with(crate::runtime::server_values::GAME_RULE)
+        .then_some("net/minecraft/world/level/gamerules/GameRule")
+}
+
 pub(crate) fn value_canonical(key: &str) -> bool {
     crate::runtime::client_values::canonical(key)
         || crate::runtime::server_values::canonical(key)
@@ -844,5 +855,43 @@ mod tests {
                 "net/minecraft/world/level/Level",
             ]
         );
+    }
+
+    /// A `GameRules` field's rule is exactly a `GameRule` (gamemodels r21): 26.3's `GameRule`
+    /// is `final`, and the host makes a rule handle only for a field the jar declares, so the
+    /// HotSpot bridge can hand out that exact class. Any other registry object (an `Item`, a
+    /// `Block`, a client registry entry) is of many classes and keeps only its declared types.
+    #[test]
+    fn a_game_rule_is_exactly_a_game_rule() {
+        let field = |name: &str| crate::runtime::MethodRef {
+            owner: "net/minecraft/world/level/gamerules/GameRules".into(),
+            name: name.into(),
+            descriptor: "Lnet/minecraft/world/level/gamerules/GameRule;".into(),
+        };
+        let Some(Value::Host(rule)) = crate::runtime::facade_server::static_field(&field("KEEP_INVENTORY"))
+        else {
+            panic!("GameRules.KEEP_INVENTORY is a handle");
+        };
+        assert_eq!(rule.kind(), HostKind::GameRegistryObject);
+        assert_eq!(
+            rule.class(),
+            Some("net/minecraft/world/level/gamerules/GameRule")
+        );
+        // No handle for a field 26.3's `GameRules` lacks.
+        assert_eq!(
+            crate::runtime::facade_server::static_field(&field("NOT_A_RULE")),
+            None
+        );
+        for other in [
+            "game/item/minecraft:stone",
+            "game/block-state/minecraft:stone",
+            "client/mob-effect/minecraft:speed",
+        ] {
+            let Some(Value::Host(handle)) = value(other) else {
+                panic!("{other} is a handle");
+            };
+            assert_eq!(handle.kind(), HostKind::GameRegistryObject, "{other}");
+            assert_eq!(handle.class(), None, "{other}");
+        }
     }
 }

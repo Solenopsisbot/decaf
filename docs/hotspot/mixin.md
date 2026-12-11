@@ -622,18 +622,38 @@ common and 836 client classes, including 201 `@Overwrite` and 201 `@Redirect` me
 
 ## Parity per kind of mixin (for H8)
 
-"Interpreter" means Decaf's interpreter on `main`. "HotSpot before" is `origin/hotspot` with H5a. "HotSpot H7" is
-this branch.
+"Interpreter" means Decaf's interpreter as `hotspot-gamemodels-r20` left it (the production path: `prepare_jar` /
+`run_prepared`, and `horizon-native-java --parity-facts` for the board's interpreter side). "HotSpot before" is
+`origin/hotspot` with H5a. "HotSpot H7" is this branch.
+
+**The interpreter applies no mixin injector to a mod class.** Until r20 this column said the bounded weaver wove own-jar
+`@Inject`s. It does not on the production path: `plan_load_time_weave` / `with_woven_classes` /
+`with_mixin_bridge_instances` and `execute_discovered_mixins` have no production caller, so a mod class ran its own
+bytecode and nothing was counted (review19 item 6). Since r20 the first initialization of a mod class that a
+selected mixin with an injector member targets anywhere in the pack is counted once per launch (`demo/T#<mixin za.mixins.json>()V`,
+naming every config that targets it), or refused when one of those configs is `required`
+(`Runtime::count_unapplied_mixins`, `class_init.rs`). Selection is `plan_load_time_weave`'s: the config's side,
+and a config plugin's `shouldApplyMixin` (a rejected mixin is not counted; one the plugin accepts, or that the
+interpreter cannot decide exactly, is). Every injector family counts, own-jar and cross-jar
+(`pack_mixin_targets`, handed to each jar by `start_pack_interpreted`), including targets named by string and
+nested or private classes. An injector member is any annotation in Mixin's `injection` package, `@Overwrite`,
+or a MixinExtras injector. A mixin with none (accessors, invokers, `@Shadow`/`@Unique` members, added methods
+and interfaces) is not counted: the interpreter merges those members into the target at run time
+(`interface_mixins.rs`, `invoke_mixin_accessor`). Game targets stay on the hook tier.
+**This is the end state.** The interpreter is frozen (HotSpot is the main line), so exact interpreter weaving
+of mod-class targets will not be built; the count or refusal is the interpreter's answer.
+`horizon-native-java/src/mixin_unapplied_tests.rs` pins it (own jar, string target, accessor-only, cross jar,
+`required`, plugin veto).
 
 | Kind (mod-class target) | Interpreter | HotSpot before | HotSpot H7 | Grade H8 should give |
 |---|---|---|---|---|
-| `@Inject` `HEAD`/`RETURN`/`TAIL`, non-cancellable | woven by the bounded weaver | load refused (own-jar weave target) | woven by Mixin | MATCH if the interpreter's weave is exact |
-| Cancellable `@Inject` `HEAD` on a value-returning method | skipped (`Cancellable`), load counted | load counted, original class runs | woven | **HotSpot more correct** |
-| `@Redirect`, `@ModifyArg(s)`, `@ModifyVariable`, `@ModifyConstant`, `@Overwrite`, `INVOKE` anchors, slices | skipped (`UnsupportedFamily`/`NonHeadAnchor`/`SelectorModifier`), counted | counted | woven | **HotSpot more correct** |
-| MixinExtras on mod classes (`@WrapOperation`, `@ModifyExpressionValue`, `@WrapMethod`…) | discovered, not applied | counted | woven (host MixinExtras 0.5.5) | **HotSpot more correct** |
-| `@Accessor`/`@Invoker` on mod classes | woven | refused (accessor owner) | woven | MATCH |
-| Config plugin (`onLoad`, `shouldApplyMixin`) | runs on the interpreter heap; plugin-gated plans skipped (`ConfigPlugin`) | second Java initialization counted (`Main#<load>()V`) | runs once in the JVM, veto honoured; its interpreted state still counts while any mixin is left to H5a | **HotSpot more correct** |
-| Cross-mod target (#714) | **wrong**: weaves nothing and counts nothing | load counted | woven | **HotSpot more correct**: the interpreter's answer is silently wrong |
+| `@Inject` `HEAD`/`RETURN`/`TAIL`, non-cancellable | not applied: target counted at first initialization, refused if `required` (r20; before r20 nothing was counted) | load refused (own-jar weave target) | woven by Mixin | **HotSpot more correct** |
+| Cancellable `@Inject` `HEAD` on a value-returning method | not applied: counted, or refused if `required` | load counted, original class runs | woven | **HotSpot more correct** |
+| `@Redirect`, `@ModifyArg(s)`, `@ModifyVariable`, `@ModifyConstant`, `@Overwrite`, `INVOKE` anchors, slices | not applied: counted, or refused if `required` | counted | woven | **HotSpot more correct** |
+| MixinExtras on mod classes (`@WrapOperation`, `@ModifyExpressionValue`, `@WrapMethod`…) | not applied: counted, or refused if `required` | counted | woven (host MixinExtras 0.5.5) | **HotSpot more correct** |
+| `@Accessor`/`@Invoker` on mod classes | the interpreter runs the generated contract itself (`invoke_mixin_accessor`); a mixin with no injector member is not counted | refused (accessor owner) | woven | MATCH |
+| Config plugin (`onLoad`, `shouldApplyMixin`) | runs on the interpreter heap; a mixin it rejects is not counted, one it accepts or cannot decide exactly is counted (or refused if `required`) | second Java initialization counted (`Main#<load>()V`) | runs once in the JVM, veto honoured; its interpreted state still counts while any mixin is left to H5a | **HotSpot more correct** |
+| Cross-mod target (#714) | not applied: counted at the target's first initialization, refused if `required` (r20; before r20 silently wrong) | load counted | woven | **HotSpot more correct** |
 | Weave Mixin rejects (`require` unmet, invalid mixin in a required config) | `RequiredMixinFailed`: first use counted or refused | counted or refused | refused + counted (`Mixin transformation of X failed`) | MATCH in kind (both refuse); HotSpot's reason is Mixin's own |
 | Mixin with game and mod targets | game part via hooks, mod part as above | counted | mod target counted on every load | MATCH (both count) |
 | Game targets | hook tier / interface mixins / counted | H5a | H5a (unchanged) | unchanged |

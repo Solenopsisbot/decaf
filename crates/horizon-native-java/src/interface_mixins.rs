@@ -1125,13 +1125,16 @@ impl JarMetaCache {
 pub(crate) struct RuntimeMixinState {
     pub(crate) configs: std::sync::Arc<Vec<MixinConfig>>,
     pub(crate) config_sides: std::sync::Arc<BTreeMap<String, MixinSide>>,
-    plugins: std::sync::Arc<ConfigPlugins>,
+    pub(crate) plugins: std::sync::Arc<ConfigPlugins>,
     pub(crate) side: Option<MixinSide>,
     require_config: bool,
     /// Classes (jar and game) a `required` config's rejected mixin fails to load, with
     /// why ([`NativeJar::failed_required_targets`]).
     pub(crate) failed_required_targets: std::sync::Arc<BTreeMap<String, FailedTarget>>,
     pub(crate) cache: std::sync::Arc<SharedRuntimeCache>,
+    /// The jar came through [`NativeJar::with_woven_classes`] (a test harness): its mixins were
+    /// woven in, so no target is counted as unapplied (`Runtime::count_unapplied_mixins`).
+    pub(crate) mixins_woven: bool,
 }
 
 impl RuntimeMixinState {
@@ -1164,6 +1167,7 @@ impl RuntimeMixinState {
             require_config: true,
             failed_required_targets: jar.failed_required_targets_arc(side),
             cache,
+            mixins_woven: jar.mixins_woven,
         }
     }
 
@@ -1179,6 +1183,7 @@ impl RuntimeMixinState {
             require_config: false,
             failed_required_targets: std::sync::Arc::new(BTreeMap::new()),
             cache: std::sync::Arc::new(SharedRuntimeCache::default()),
+            mixins_woven: false,
         }
     }
 
