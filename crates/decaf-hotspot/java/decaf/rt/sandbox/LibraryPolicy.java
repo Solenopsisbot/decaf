@@ -142,7 +142,10 @@ final class LibraryPolicy {
                 int slash = owner.lastIndexOf('/');
                 if (!LibraryMembers.analysed(owner.substring(0, Math.max(slash, 0)))) yield counted(name);
                 Action action = LibraryMembers.action(owner, name, type);
-                if (action == Action.PASS && unverifiedHiddenClassReader(owner, name)) yield Action.GUARD;
+                if (action == Action.PASS
+                        && (unverifiedHiddenClassReader(owner, name) || stackTraceReader(owner, name))) {
+                    yield Action.GUARD;
+                }
                 yield action;
             }
         };
@@ -280,6 +283,23 @@ final class LibraryPolicy {
                     "com/electronwill/nightconfig/core/conversion/ObjectConverter",
                     "com/electronwill/nightconfig/core/serde/ObjectSerializer",
                     "com/electronwill/nightconfig/core/serde/ObjectDeserializer" -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * M-stack: parent-library helpers that format a {@link Throwable}'s stack trace into a
+     * mod-visible string or array. Guarded in {@code Boundary} so observing any {@code decaf.*}
+     * runtime frame is counted while normal mod exceptions pass with zero counts.
+     */
+    static boolean stackTraceReader(String owner, String name) {
+        return switch (owner) {
+            case "org/apache/commons/lang3/exception/ExceptionUtils" -> switch (name) {
+                case "getStackTrace", "getStackFrames", "getRootCauseStackTrace",
+                        "getRootCauseStackTraceList", "printRootCauseStackTrace" -> true;
+                default -> false;
+            };
+            case "com/google/common/base/Throwables" -> name.equals("getStackTraceAsString");
             default -> false;
         };
     }

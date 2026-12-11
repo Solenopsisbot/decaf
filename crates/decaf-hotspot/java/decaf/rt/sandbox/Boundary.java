@@ -413,6 +413,82 @@ public final class Boundary {
     }
 
     /**
+     * Frames belonging strictly to the bottom entrypoint launcher harness (below a mod's
+     * entrypoint method). Any {@code decaf.*} frame outside this trailing bottom tail is an
+     * internal Decaf runtime frame (e.g. {@code decaf.rt.DfuCodecs}, {@code decaf.rt.ops.*},
+     * {@code decaf.rt.Bridge}, {@code decaf.rt.sandbox.Boundary} dispatch) whose observation must
+     * be counted (M-stack).
+     */
+    private static boolean isLauncherHarnessTailFrame(StackTraceElement frame) {
+        if (frame == null) return false;
+        String cls = frame.getClassName();
+        if (cls.equals("decaf.rt.Driver") || cls.startsWith("decaf.rt.Driver$")
+                || cls.equals("decaf.rt.fabric.Entrypoints") || cls.startsWith("decaf.rt.fabric.Entrypoints$")
+                || cls.equals("decaf.rt.neoforge.Lifecycle") || cls.startsWith("decaf.rt.neoforge.Lifecycle$")) {
+            return true;
+        }
+        if (cls.equals("decaf.rt.sandbox.Boundary") && "stageGuard".equals(frame.getMethodName())) {
+            return true;
+        }
+        return cls.startsWith("jdk.internal.reflect.")
+                || cls.equals("java.lang.reflect.Method")
+                || cls.equals("java.lang.reflect.Constructor")
+                || cls.startsWith("java.lang.invoke.");
+    }
+
+    private static boolean isBoundaryGlueFrame(String className) {
+        return className.equals("decaf.rt.sandbox.Boundary")
+                || className.startsWith("decaf.rt.sandbox.Boundary$")
+                || className.startsWith("java.lang.invoke.");
+    }
+
+    private static boolean hasDecafRuntimeFrame(StackTraceElement[] trace) {
+        if (trace == null || trace.length == 0) return false;
+        int end = trace.length;
+        while (end > 0 && isLauncherHarnessTailFrame(trace[end - 1])) {
+            end--;
+        }
+        for (int i = 0; i < end; i++) {
+            StackTraceElement el = trace[i];
+            if (el != null && el.getClassName().startsWith("decaf.")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasDecafRuntimeFrame(Throwable root, boolean includeLinked) {
+        if (root == null) return false;
+        if (!includeLinked) {
+            return hasDecafRuntimeFrame(root.getStackTrace());
+        }
+        IdentityHashMap<Throwable, Boolean> seen = new IdentityHashMap<>();
+        Deque<Throwable> queue = new ArrayDeque<>();
+        queue.add(root);
+        while (!queue.isEmpty()) {
+            Throwable cur = queue.poll();
+            if (cur == null || seen.put(cur, Boolean.TRUE) != null) continue;
+            if (hasDecafRuntimeFrame(cur.getStackTrace())) return true;
+            Throwable cause = cur.getCause();
+            if (cause != null) queue.add(cause);
+            for (Throwable suppressed : cur.getSuppressed()) {
+                if (suppressed != null) queue.add(suppressed);
+            }
+        }
+        return false;
+    }
+
+    private static boolean argsContainDecafThrowable(Object[] args, int fromIndex) {
+        if (args == null) return false;
+        for (int i = fromIndex; i < args.length; i++) {
+            if (args[i] instanceof Throwable t && hasDecafRuntimeFrame(t, true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * B1″(b): whether any argument (starting at {@code fromIndex}) directly or transitively
      * references an unverified Decaf hidden class (either as a {@link Class} or an instance).
      * Only invoked when {@link decaf.rt.DfuCodecs#hasUnverifiedHiddenClasses()} is {@code true}.
@@ -725,6 +801,21 @@ public final class Boundary {
                             if (argsContainUnverifiedHidden(args, 1)) {
                                 return counted(owner, name, desc, result);
                             }
+                        } else if (decision.action == Action.GUARD
+                                && LibraryPolicy.stackTraceReader(
+                                        internal(member.getDeclaringClass()), member.getName())) {
+                            if (argsContainDecafThrowable(args, 1)) {
+                                return counted(owner, name, desc, result);
+                            }
+                        } else if (decision.action == Action.GUARD
+                                && Throwable.class.isAssignableFrom(member.getDeclaringClass())
+                                && (member.getName().equals("getStackTrace")
+                                        || member.getName().equals("printStackTrace"))) {
+                            Object targetObj = args.length > 1 ? args[1] : null;
+                            if (targetObj instanceof Throwable t
+                                    && hasDecafRuntimeFrame(t, member.getName().equals("printStackTrace"))) {
+                                return counted(owner, name, desc, result);
+                            }
                         } else {
                             // A counted reflective call may be any member: it sets the epoch
                             // (review round 5: reflection is on no allow-list).
@@ -869,6 +960,142 @@ public final class Boundary {
                     args[0] = InlineExecutor.forPool((ThreadPoolExecutor) receiver);
                 } else if (!Models.isLocalModel(receiver)) {
                     return counted(owner, name, desc, result);
+                }
+            } else if (owner.equals("java/lang/StackWalker")) {
+                if (receiver instanceof StackWalker walker) {
+                    if (name.equals("getCallerClass")) {
+                        // First preserve StackWalker's exact UnsupportedOperationException when
+                        // RETAIN_CLASS_REFERENCE was not requested.
+                        walker.walk(s -> {
+                            s.findFirst().ifPresent(StackWalker.StackFrame::getDeclaringClass);
+                            return null;
+                        });
+                        Class<?> callerCls = walker.walk(stream -> {
+                            var it = stream.iterator();
+                            while (it.hasNext()) {
+                                StackWalker.StackFrame f = it.next();
+                                if (!isBoundaryGlueFrame(f.getClassName())) {
+                                    while (it.hasNext()) {
+                                        StackWalker.StackFrame caller = it.next();
+                                        String cn = caller.getClassName();
+                                        if (!cn.startsWith("jdk.internal.reflect.")
+                                                && !cn.equals("java.lang.reflect.Method")) {
+                                            return caller.getDeclaringClass();
+                                        }
+                                    }
+                                    return null;
+                                }
+                            }
+                            return null;
+                        });
+                        if (callerCls == null || callerCls.getName().startsWith("decaf.")) {
+                            return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                        }
+                        return callerCls;
+                    } else if (name.equals("walk") && args.length > 1 && args[1] != null) {
+                        @SuppressWarnings("unchecked")
+                        var fn = (java.util.function.Function<
+                                java.util.stream.Stream<StackWalker.StackFrame>, Object>) args[1];
+                        boolean[] sawDecaf = new boolean[1];
+                        boolean normal = false;
+                        try {
+                            Object out = walker.walk(stream -> {
+                                boolean[] pastGlue = new boolean[1];
+                                var filtered = stream.filter(f -> {
+                                    if (!pastGlue[0]) {
+                                        if (isBoundaryGlueFrame(f.getClassName())) return false;
+                                        pastGlue[0] = true;
+                                    }
+                                    if (f.getClassName().startsWith("decaf.")) {
+                                        sawDecaf[0] = true;
+                                    }
+                                    return true;
+                                });
+                                return fn.apply(filtered);
+                            });
+                            normal = true;
+                            if (sawDecaf[0]) {
+                                return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                            }
+                            return out;
+                        } finally {
+                            if (!normal && sawDecaf[0]) {
+                                count(owner, name, desc, operandTier(owner, name, desc, args));
+                            }
+                        }
+                    } else if (name.equals("forEach") && args.length > 1 && args[1] != null) {
+                        @SuppressWarnings("unchecked")
+                        var action = (java.util.function.Consumer<StackWalker.StackFrame>) args[1];
+                        boolean[] sawDecaf = new boolean[1];
+                        boolean normal = false;
+                        try {
+                            walker.walk(stream -> {
+                                boolean[] pastGlue = new boolean[1];
+                                stream.filter(f -> {
+                                    if (!pastGlue[0]) {
+                                        if (isBoundaryGlueFrame(f.getClassName())) return false;
+                                        pastGlue[0] = true;
+                                    }
+                                    if (f.getClassName().startsWith("decaf.")) {
+                                        sawDecaf[0] = true;
+                                        return false;
+                                    }
+                                    return true;
+                                }).forEach(action);
+                                return null;
+                            });
+                            normal = true;
+                            if (sawDecaf[0]) {
+                                return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                            }
+                            return null;
+                        } finally {
+                            if (!normal && sawDecaf[0]) {
+                                count(owner, name, desc, operandTier(owner, name, desc, args));
+                            }
+                        }
+                    }
+                }
+            } else if (receiver instanceof Thread && name.equals("getStackTrace")) {
+                StackTraceElement[] trace = (StackTraceElement[]) originalArray.invokeExact(args);
+                int start = 0;
+                if (start < trace.length
+                        && trace[start].getClassName().equals("java.lang.Thread")
+                        && trace[start].getMethodName().equals("getStackTrace")) {
+                    start++;
+                }
+                int glueEnd = start;
+                while (glueEnd < trace.length && isBoundaryGlueFrame(trace[glueEnd].getClassName())) {
+                    glueEnd++;
+                }
+                StackTraceElement[] cleaned;
+                if (glueEnd > start) {
+                    cleaned = new StackTraceElement[start + (trace.length - glueEnd)];
+                    System.arraycopy(trace, 0, cleaned, 0, start);
+                    System.arraycopy(trace, glueEnd, cleaned, start, trace.length - glueEnd);
+                } else {
+                    cleaned = trace;
+                }
+                if (hasDecafRuntimeFrame(cleaned)) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
+                return cleaned;
+            } else if (receiver instanceof Throwable t
+                    && (name.equals("getStackTrace") || name.equals("printStackTrace"))) {
+                if (name.equals("printStackTrace")) {
+                    if (hasDecafRuntimeFrame(t, true)) {
+                        return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                    }
+                } else {
+                    StackTraceElement[] trace = (StackTraceElement[]) originalArray.invokeExact(args);
+                    if (hasDecafRuntimeFrame(trace)) {
+                        return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                    }
+                    return trace;
+                }
+            } else if (LibraryPolicy.stackTraceReader(owner, name)) {
+                if (argsContainDecafThrowable(args, isStatic ? 0 : 1)) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
             } else if (LibraryPolicy.unverifiedHiddenClassReader(owner, name)) {
                 if (argsContainUnverifiedHidden(args, 0)) {

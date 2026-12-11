@@ -54,6 +54,7 @@ final class Policy {
     private static boolean named(String name) {
         return switch (name) {
             case "java/lang/Object", "java/lang/System", "java/lang/Runtime", "java/lang/IO",
+                    "java/lang/StackWalker",
                     "java/lang/Boolean", "java/lang/Integer", "java/lang/Long", "java/lang/Math",
                     "java/lang/StrictMath", "java/util/Arrays", "java/util/Collections",
                     "java/util/Collection", "java/util/List", "java/util/Set", "java/util/Random",
@@ -123,6 +124,9 @@ final class Policy {
         if (name.equals("printStackTrace") && type.equals("()V") && jdk(owner) &&
                 !internal(owner) && Audited.throwable(owner)) return Action.MODEL;
         if (name.equals("<init>") && jdk(owner) && !internal(owner) && Audited.throwable(owner)) return Action.PASS;
+        if (jdk(owner) && !internal(owner) && Audited.throwable(owner) && stackTraceObservation(name, type)) {
+            return Action.GUARD;
+        }
         return switch (owner) {
             case "java/lang/System" -> switch (name) {
                 case "getenv", "getProperty", "getProperties", "currentTimeMillis", "nanoTime",
@@ -159,10 +163,15 @@ final class Policy {
                 case "start", "sleep", "join", "yield", "onSpinWait", "interrupt", "interrupted", "setPriority", "activeCount",
                         "setContextClassLoader", "setDefaultUncaughtExceptionHandler" -> Action.COUNT;
                 case "setName" -> Action.MODEL;
+                case "getStackTrace" -> Action.GUARD;
                 case "<init>", "currentThread", "getName", "getId", "threadId", "setDaemon",
-                        "isDaemon", "getContextClassLoader", "getStackTrace", "run", "isInterrupted", "isAlive",
+                        "isDaemon", "getContextClassLoader", "run", "isInterrupted", "isAlive",
                         "holdsLock" -> Action.PASS;
                 default -> Action.COUNT;
+            };
+            case "java/lang/StackWalker" -> switch (name) {
+                case "walk", "forEach", "getCallerClass" -> Action.GUARD;
+                default -> Action.PASS;
             };
             case "java/lang/ThreadGroup", "java/util/Timer" -> Action.REFUSE;
             case "java/util/concurrent/RecursiveTask", "java/util/concurrent/RecursiveAction" ->
@@ -570,6 +579,12 @@ final class Policy {
      */
     static boolean trusted(String owner) {
         return jdk(owner) || internal(owner) || LibraryPolicy.library(owner);
+    }
+
+    private static boolean stackTraceObservation(String name, String type) {
+        return name.equals("getStackTrace") && type.equals("()[Ljava/lang/StackTraceElement;")
+                || name.equals("printStackTrace")
+                        && (type.equals("(Ljava/io/PrintStream;)V") || type.equals("(Ljava/io/PrintWriter;)V"));
     }
 
     static boolean internal(String owner) {

@@ -73,8 +73,11 @@ import java.util.stream.IntStream;
  *       {@code Weighted::new} singleton cached once per session ({@code weightedMaker}).</li>
  *   <li>{@code Identifier.CODEC}, {@code Vec3i.CODEC}, {@code ExtraCodecs.NON_NEGATIVE_INT}: static
  *       once (Java-cached + Rust pin); no printed lambda identity; error suppliers are exact-shape
- *       owner-named hidden lambdas (with {@code Identifier.CODEC} falling back to an unverified
- *       shape counted by {@code Boundary} when {@code IdentifierException(String)} is unmodelled).</li>
+ *       owner-named hidden lambdas (on {@code fdcd7c055} production shims
+ *       {@code IdentifierException(String)} runs cleanly and takes the verified
+ *       {@code [String, IdentifierException]} shape; only on stripped surfaces lacking
+ *       {@code IdentifierException} does it fall back to the unverified shape guarded by
+ *       {@code Boundary} for both direct and parent-library reflection).</li>
  *   <li>{@code Vec3i.offsetCodec}, {@code ResourceKey.codec}: fresh per call over cached base.</li>
  *   <li>{@code ExtraCodecs.intRange}, {@code nonEmptyList}, {@code idResolverCodec} x2: fresh per
  *       call; no printed lambda identity; error suppliers are exact-shape {@code ExtraCodecs$$Lambda}
@@ -283,9 +286,21 @@ public final class DfuCodecs {
         MethodHandle opNonEmptyListValidate;
         MethodHandle opIdentifierIndexOf;
         MethodHandle opStreamCodecApply;
-        MethodHandle opBlockPosGetX;
+        MethodHandle opVec3iToIntStream;
+        MethodHandle opVec3iOffsetCheck;
+        MethodHandle opBlockPosToIntStream;
+        MethodHandle opIntProviderValidate;
 
         // Cached static codecs & non-capturing singletons.
+        Function<Object, Object> weightedValueGetter;
+        Function<Object, Object> weightedWeightGetter;
+        Function<Object, Object> resourceKeyIdentifierGetter;
+        Function<Object, Object> structurePoolElementProjectionGetter;
+        Function<Object, Object> commonInfoShowNotificationGetter;
+        Function<Object, Object> vec3iToIntStreamFn;
+        Function<Object, Object> blockPosToIntStreamFn;
+        MethodHandle vec3iOffsetCheckCtor;
+        MethodHandle intProviderValidateCtor;
         Object identifierCodec;
         Object vec3iCodec;
         Object nonNegativeIntCodec;
@@ -951,8 +966,8 @@ public final class DfuCodecs {
         Object nonNegInt = getOrBuildNonNegativeIntCodec(codecCls, dataResultCls);
         Object weightMapCodec = invokeUnwrapped(fieldOf, nonNegInt, "weight");
 
-        Function<Object, Object> getValue = raw -> invokeUnwrapped(valueMethod, weightedCls.cast(raw));
-        Function<Object, Object> getWeight = raw -> invokeUnwrapped(weightMethod, weightedCls.cast(raw));
+        Function<Object, Object> getValue = getOrBuildWeightedValueGetter(valueMethod);
+        Function<Object, Object> getWeight = getOrBuildWeightedWeightGetter(weightMethod);
         BiFunction<Object, Object, Object> makeWeighted = getOrBuildWeightedMaker();
 
         Function<Object, Object> builder = instance -> {
@@ -1020,29 +1035,11 @@ public final class DfuCodecs {
      */
     public static Object intProvidersValidateCodec(
             int minInclusive, int maxInclusive, Object codec) throws Throwable {
-        ClassLoader parent = DfuCodecs.class.getClassLoader();
-        Class<?> dataResultCls = Class.forName("com.mojang.serialization.DataResult", true, parent);
         Class<?> ipCls = Driver.classFor(INT_PROVIDER);
         if (ipCls == null) return null;
-        Method minMethod = ipCls.getMethod("minInclusive");
-        Method maxMethod = ipCls.getMethod("maxInclusive");
-        Method drSuccess = dataResultCls.getMethod("success", Object.class);
-        Method drError = dataResultCls.getMethod("error", Supplier.class);
-
-        Function<Object, Object> checker = raw -> {
-            Object provider = ipCls.cast(raw);
-            int lo = (Integer) invokeUnwrapped(minMethod, provider);
-            if (lo < minInclusive) {
-                Supplier<String> msg = newIntProviderTooLowErr(minInclusive, provider);
-                return invokeUnwrapped(drError, null, msg);
-            }
-            int hi = (Integer) invokeUnwrapped(maxMethod, provider);
-            if (hi > maxInclusive) {
-                Supplier<String> msg = newIntProviderTooHighErr(maxInclusive, provider);
-                return invokeUnwrapped(drError, null, msg);
-            }
-            return invokeUnwrapped(drSuccess, null, provider);
-        };
+        ipCls.getMethod("minInclusive");
+        ipCls.getMethod("maxInclusive");
+        Function<Object, Object> checker = newIntProviderValidateFn(ipCls, minInclusive, maxInclusive);
         return invokeOp(getOpValidateCodec(), codec, checker);
     }
 
@@ -1281,25 +1278,13 @@ public final class DfuCodecs {
         Class<?> dataResultCls = Class.forName("com.mojang.serialization.DataResult", true, parent);
         Class<?> vecCls = Driver.classFor(VEC3I);
         if (vecCls == null) return null;
-        Method getX = vecCls.getMethod("getX");
-        Method getY = vecCls.getMethod("getY");
-        Method getZ = vecCls.getMethod("getZ");
+        vecCls.getMethod("getX");
+        vecCls.getMethod("getY");
+        vecCls.getMethod("getZ");
         Method validate = codecCls.getMethod("validate", Function.class);
-        Method drSuccess = dataResultCls.getMethod("success", Object.class);
-        Method drError = dataResultCls.getMethod("error", Supplier.class);
         Object base = getOrBuildVec3iCodec(codecCls, dataResultCls);
 
-        Function<Object, Object> checker = raw -> {
-            Object v = vecCls.cast(raw);
-            int x = (Integer) invokeUnwrapped(getX, v);
-            int y = (Integer) invokeUnwrapped(getY, v);
-            int z = (Integer) invokeUnwrapped(getZ, v);
-            if (Math.abs(x) <= maxOffset && Math.abs(y) <= maxOffset && Math.abs(z) <= maxOffset) {
-                return invokeUnwrapped(drSuccess, null, v);
-            }
-            Supplier<String> msg = newVec3iOffsetErr(maxOffset, v);
-            return invokeUnwrapped(drError, null, msg);
-        };
+        Function<Object, Object> checker = newVec3iOffsetCheckFn(vecCls, maxOffset);
         return invokeUnwrapped(validate, base, checker);
     }
 
@@ -1340,7 +1325,7 @@ public final class DfuCodecs {
         Object idCodec = getOrBuildIdentifierCodec(codecCls, dataResultCls);
 
         Function<Object, Object> toKey = id -> invokeUnwrapped(create, null, registryKey, id);
-        Function<Object, Object> fromKey = rk -> invokeUnwrapped(identifier, rkCls.cast(rk));
+        Function<Object, Object> fromKey = getOrBuildResourceKeyIdentifierGetter(identifier);
         return invokeUnwrapped(xmap, idCodec, toKey, fromKey);
     }
 
@@ -1766,7 +1751,7 @@ public final class DfuCodecs {
         Method fieldOf = codecCls.getMethod("fieldOf", String.class);
         Method forGetter = mapCodecCls.getMethod("forGetter", Function.class);
         Object field = invokeUnwrapped(fieldOf, projCodec, "projection");
-        Function<Object, Object> getter = raw -> invokeUnwrapped(getProjection, speCls.cast(raw));
+        Function<Object, Object> getter = getOrBuildStructurePoolElementProjectionGetter(getProjection);
         return invokeUnwrapped(forGetter, field, getter);
     }
 
@@ -2364,14 +2349,14 @@ public final class DfuCodecs {
      * Exact reproduction of MC 26.3 {@code Vec3i.<clinit>}:
      * {@code Codec.INT_STREAM.comapFlatMap(s -> Util.fixedSize(s, 3).map(a -> new Vec3i(a[0], a[1], a[2])), v -> IntStream.of(v.getX(), v.getY(), v.getZ()))}.
      */
-    private static Object buildVec3iCodec(Class<?> codecCls, Class<?> dataResultCls) throws Exception {
+    private static Object buildVec3iCodec(Class<?> codecCls, Class<?> dataResultCls) throws Throwable {
         if (Driver.loader == null) return null;
         Class<?> vecCls = Driver.classFor(VEC3I);
         if (vecCls == null) return null;
         Constructor<?> ctor = vecCls.getConstructor(int.class, int.class, int.class);
-        Method getX = vecCls.getMethod("getX");
-        Method getY = vecCls.getMethod("getY");
-        Method getZ = vecCls.getMethod("getZ");
+        vecCls.getMethod("getX");
+        vecCls.getMethod("getY");
+        vecCls.getMethod("getZ");
         Object intStreamCodec = codecCls.getField("INT_STREAM").get(null);
         Method comapFlatMap = codecCls.getMethod("comapFlatMap", Function.class, Function.class);
         Method drSuccess = dataResultCls.getMethod("success", Object.class);
@@ -2392,13 +2377,7 @@ public final class DfuCodecs {
             Object v = newInstanceUnwrapped(ctor, arr[0], arr[1], arr[2]);
             return invokeUnwrapped(drSuccess, null, v);
         };
-        Function<Object, Object> from = raw -> {
-            Object v = vecCls.cast(raw);
-            int x = (Integer) invokeUnwrapped(getX, v);
-            int y = (Integer) invokeUnwrapped(getY, v);
-            int z = (Integer) invokeUnwrapped(getZ, v);
-            return IntStream.of(x, y, z);
-        };
+        Function<Object, Object> from = getOrBuildVec3iToIntStreamFn(vecCls);
         return invokeUnwrapped(comapFlatMap, intStreamCodec, to, from);
     }
 
@@ -2430,7 +2409,7 @@ public final class DfuCodecs {
         Method p1Apply = p1Cls.getMethod("apply", applicativeCls, Function.class);
 
         Object showNotifField = invokeUnwrapped(optFieldOf, boolCodec, "show_notification", Boolean.TRUE);
-        Function<Object, Object> getter = raw -> invokeUnwrapped(showNotification, ciCls.cast(raw));
+        Function<Object, Object> getter = getOrBuildCommonInfoShowNotificationGetter(showNotification);
         Function<Object, Object> maker = getOrBuildCommonInfoCtorFunction();
 
         Function<Object, Object> builder = instance -> {
@@ -3023,31 +3002,497 @@ public final class DfuCodecs {
         }
     }
 
-    private static MethodHandle getOpBlockPosGetX(Class<?> posCls) {
+    // ---- M-M1 / m1: exact bytecode getters, casts & LVT op helpers -------------------------
+
+    private static final ClassDesc INT_STREAM_DESC = ClassDesc.of("java.util.stream.IntStream");
+    private static final ClassDesc INTEGER_DESC = ClassDesc.of("java.lang.Integer");
+    private static final ClassDesc BOOLEAN_DESC = ClassDesc.of("java.lang.Boolean");
+
+    @SuppressWarnings("unchecked")
+    private static Function<Object, Object> defineMethodRefGetter(
+            String ownerInternal, String targetInternal, Method targetMethod) throws Throwable {
+        ClassDesc targetDesc = ClassDesc.ofInternalName(targetInternal);
+        Class<?> retType = targetMethod.getReturnType();
+        ClassDesc retDesc = classDescFor(retType);
+        boolean isInterface = targetMethod.getDeclaringClass().isInterface();
+        String methodName = targetMethod.getName();
+        MethodHandle ctor = defineExactLambda(
+                ownerInternal,
+                FN_DESC,
+                "apply",
+                MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object),
+                new ClassDesc[0],
+                new Class<?>[0],
+                (selfDesc, mb) -> {
+                    mb.aload(1);
+                    mb.checkcast(targetDesc);
+                    if (isInterface) {
+                        mb.invokeinterface(targetDesc, methodName, MethodTypeDesc.of(retDesc));
+                    } else {
+                        mb.invokevirtual(targetDesc, methodName, MethodTypeDesc.of(retDesc));
+                    }
+                    if (retType == int.class) {
+                        mb.invokestatic(
+                                INTEGER_DESC, "valueOf", MethodTypeDesc.of(INTEGER_DESC, ConstantDescs.CD_int));
+                    } else if (retType == boolean.class) {
+                        mb.invokestatic(
+                                BOOLEAN_DESC, "valueOf", MethodTypeDesc.of(BOOLEAN_DESC, ConstantDescs.CD_boolean));
+                    }
+                    mb.areturn();
+                },
+                true);
+        return (Function<Object, Object>) ctor.invoke();
+    }
+
+    private static ClassDesc classDescFor(Class<?> cls) {
+        if (cls.isPrimitive()) {
+            if (cls == int.class) return ConstantDescs.CD_int;
+            if (cls == boolean.class) return ConstantDescs.CD_boolean;
+            if (cls == long.class) return ConstantDescs.CD_long;
+            if (cls == float.class) return ConstantDescs.CD_float;
+            if (cls == double.class) return ConstantDescs.CD_double;
+            if (cls == byte.class) return ConstantDescs.CD_byte;
+            if (cls == short.class) return ConstantDescs.CD_short;
+            if (cls == char.class) return ConstantDescs.CD_char;
+            return ConstantDescs.CD_void;
+        }
+        return ClassDesc.ofDescriptor(cls.descriptorString());
+    }
+
+    private static Function<Object, Object> getOrBuildWeightedValueGetter(Method valueMethod) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.weightedValueGetter == null) {
+                st.weightedValueGetter = defineMethodRefGetter(WEIGHTED, WEIGHTED, valueMethod);
+            }
+            return st.weightedValueGetter;
+        }
+    }
+
+    private static Function<Object, Object> getOrBuildWeightedWeightGetter(Method weightMethod) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.weightedWeightGetter == null) {
+                st.weightedWeightGetter = defineMethodRefGetter(WEIGHTED, WEIGHTED, weightMethod);
+            }
+            return st.weightedWeightGetter;
+        }
+    }
+
+    private static Function<Object, Object> getOrBuildResourceKeyIdentifierGetter(Method identifierMethod)
+            throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.resourceKeyIdentifierGetter == null) {
+                st.resourceKeyIdentifierGetter = defineMethodRefGetter(RESOURCE_KEY, RESOURCE_KEY, identifierMethod);
+            }
+            return st.resourceKeyIdentifierGetter;
+        }
+    }
+
+    private static Function<Object, Object> getOrBuildStructurePoolElementProjectionGetter(Method getProjection)
+            throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.structurePoolElementProjectionGetter == null) {
+                st.structurePoolElementProjectionGetter =
+                        defineMethodRefGetter(STRUCTURE_POOL_ELEMENT, STRUCTURE_POOL_ELEMENT, getProjection);
+            }
+            return st.structurePoolElementProjectionGetter;
+        }
+    }
+
+    private static Function<Object, Object> getOrBuildCommonInfoShowNotificationGetter(Method showNotification)
+            throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.commonInfoShowNotificationGetter == null) {
+                st.commonInfoShowNotificationGetter =
+                        defineMethodRefGetter(COMMON_INFO, COMMON_INFO, showNotification);
+            }
+            return st.commonInfoShowNotificationGetter;
+        }
+    }
+
+    private static void emitVecToIntStreamBody(CodeBuilder mb, ClassDesc vecDesc) {
+        mb.iconst_3();
+        mb.newarray(java.lang.classfile.TypeKind.INT);
+        mb.dup();
+        mb.iconst_0();
+        mb.aload(0);
+        mb.invokevirtual(vecDesc, "getX", MethodTypeDesc.of(ConstantDescs.CD_int));
+        mb.iastore();
+        mb.dup();
+        mb.iconst_1();
+        mb.aload(0);
+        mb.invokevirtual(vecDesc, "getY", MethodTypeDesc.of(ConstantDescs.CD_int));
+        mb.iastore();
+        mb.dup();
+        mb.iconst_2();
+        mb.aload(0);
+        mb.invokevirtual(vecDesc, "getZ", MethodTypeDesc.of(ConstantDescs.CD_int));
+        mb.iastore();
+        mb.invokestatic(
+                INT_STREAM_DESC, "of", MethodTypeDesc.of(INT_STREAM_DESC, ConstantDescs.CD_int.arrayType()));
+        mb.areturn();
+    }
+
+    private static void ensureVec3iOps(SessionState st, Class<?> vecCls) throws Throwable {
+        synchronized (st) {
+            if (st.opVec3iToIntStream != null) return;
+            ClassDesc vecDesc = ClassDesc.ofInternalName(VEC3I);
+            Class<?> helperCls = defineOpClass(st, "Vec3iOps", cb -> {
+                emitLvtMethod(
+                        cb,
+                        "toIntStream",
+                        MethodTypeDesc.of(INT_STREAM_DESC, vecDesc),
+                        new String[] {"pos"},
+                        new ClassDesc[] {vecDesc},
+                        mb -> emitVecToIntStreamBody(mb, vecDesc));
+                emitLvtMethod(
+                        cb,
+                        "checkOffset",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_int, vecDesc),
+                        new String[] {"maxOffset", "value"},
+                        new ClassDesc[] {ConstantDescs.CD_int, vecDesc},
+                        mb -> {
+                            mb.aload(1);
+                            mb.invokevirtual(vecDesc, "getX", MethodTypeDesc.of(ConstantDescs.CD_int));
+                            mb.istore(2);
+                            mb.aload(1);
+                            mb.invokevirtual(vecDesc, "getY", MethodTypeDesc.of(ConstantDescs.CD_int));
+                            mb.istore(3);
+                            mb.aload(1);
+                            mb.invokevirtual(vecDesc, "getZ", MethodTypeDesc.of(ConstantDescs.CD_int));
+                            mb.istore(4);
+                            mb.iload(0);
+                            mb.aload(1);
+                            mb.iload(2);
+                            mb.iload(3);
+                            mb.iload(4);
+                            mb.invokestatic(
+                                    DFU_CODECS_DESC,
+                                    "finishVec3iOffsetCheck",
+                                    MethodTypeDesc.of(
+                                            ConstantDescs.CD_Object,
+                                            ConstantDescs.CD_int,
+                                            ConstantDescs.CD_Object,
+                                            ConstantDescs.CD_int,
+                                            ConstantDescs.CD_int,
+                                            ConstantDescs.CD_int));
+                            mb.areturn();
+                        });
+            });
+            st.opVec3iToIntStream = MethodHandles.publicLookup()
+                    .findStatic(helperCls, "toIntStream", MethodType.methodType(IntStream.class, vecCls));
+            st.opVec3iOffsetCheck = MethodHandles.publicLookup()
+                    .findStatic(helperCls, "checkOffset", MethodType.methodType(Object.class, int.class, vecCls));
+        }
+    }
+
+    /** Called by generated {@code Vec3i$$Lambda} after {@code checkcast Vec3i}. */
+    public static IntStream vec3iToIntStream(Object pos) {
         try {
             SessionState st = session();
-            synchronized (st) {
-                if (st.opBlockPosGetX == null) {
-                    ClassDesc posDesc = ClassDesc.ofInternalName(BLOCK_POS);
-                    Class<?> helperCls = defineOpClass(st, "BlockPosOps", cb -> emitLvtMethod(
-                            cb,
-                            "getX",
-                            MethodTypeDesc.of(ConstantDescs.CD_int, posDesc),
-                            new String[] {"pos"},
-                            new ClassDesc[] {posDesc},
-                            mb -> {
-                                mb.aload(0);
-                                mb.invokevirtual(posDesc, "getX", MethodTypeDesc.of(ConstantDescs.CD_int));
-                                mb.ireturn();
-                            }));
-                    st.opBlockPosGetX = MethodHandles.publicLookup()
-                            .findStatic(helperCls, "getX", MethodType.methodType(int.class, posCls));
-                }
-                return st.opBlockPosGetX;
-            }
+            Class<?> vecCls = Driver.classFor(VEC3I);
+            ensureVec3iOps(st, vecCls);
+            return (IntStream) invokeOp(st.opVec3iToIntStream, pos);
         } catch (Throwable t) {
             throw sneakyThrow(t);
         }
+    }
+
+    /** Called by generated {@code Vec3i$$Lambda} after {@code checkcast Vec3i}. */
+    public static Object vec3iOffsetCheck(int maxOffset, Object value) {
+        try {
+            SessionState st = session();
+            Class<?> vecCls = Driver.classFor(VEC3I);
+            ensureVec3iOps(st, vecCls);
+            return invokeOp(st.opVec3iOffsetCheck, maxOffset, value);
+        } catch (Throwable t) {
+            throw sneakyThrow(t);
+        }
+    }
+
+    /** Called by generated {@code Vec3iOps.checkOffset} after reading x, y, z. */
+    public static Object finishVec3iOffsetCheck(int maxOffset, Object v, int x, int y, int z) {
+        try {
+            if (Math.abs(x) <= maxOffset && Math.abs(y) <= maxOffset && Math.abs(z) <= maxOffset) {
+                return dataResultSuccess(v);
+            }
+            return dataResultError(newVec3iOffsetErr(maxOffset, v));
+        } catch (Throwable t) {
+            throw sneakyThrow(t);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Function<Object, Object> getOrBuildVec3iToIntStreamFn(Class<?> vecCls) throws Throwable {
+        SessionState st = session();
+        ensureVec3iOps(st, vecCls);
+        synchronized (st) {
+            if (st.vec3iToIntStreamFn == null) {
+                ClassDesc vecDesc = ClassDesc.ofInternalName(VEC3I);
+                MethodHandle ctor = defineExactLambda(
+                        VEC3I,
+                        FN_DESC,
+                        "apply",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object),
+                        new ClassDesc[0],
+                        new Class<?>[0],
+                        (selfDesc, mb) -> {
+                            mb.aload(1);
+                            mb.checkcast(vecDesc);
+                            mb.invokestatic(
+                                    DFU_CODECS_DESC,
+                                    "vec3iToIntStream",
+                                    MethodTypeDesc.of(INT_STREAM_DESC, ConstantDescs.CD_Object));
+                            mb.areturn();
+                        },
+                        true);
+                st.vec3iToIntStreamFn = (Function<Object, Object>) ctor.invoke();
+            }
+            return st.vec3iToIntStreamFn;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Function<Object, Object> newVec3iOffsetCheckFn(Class<?> vecCls, int maxOffset) throws Throwable {
+        SessionState st = session();
+        ensureVec3iOps(st, vecCls);
+        MethodHandle ctor;
+        synchronized (st) {
+            if (st.vec3iOffsetCheckCtor == null) {
+                ClassDesc vecDesc = ClassDesc.ofInternalName(VEC3I);
+                st.vec3iOffsetCheckCtor = defineExactLambda(
+                        VEC3I,
+                        FN_DESC,
+                        "apply",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object),
+                        new ClassDesc[] {ConstantDescs.CD_int},
+                        new Class<?>[] {int.class},
+                        (selfDesc, mb) -> {
+                            mb.aload(0);
+                            mb.getfield(selfDesc, "arg$1", ConstantDescs.CD_int);
+                            mb.aload(1);
+                            mb.checkcast(vecDesc);
+                            mb.invokestatic(
+                                    DFU_CODECS_DESC,
+                                    "vec3iOffsetCheck",
+                                    MethodTypeDesc.of(
+                                            ConstantDescs.CD_Object, ConstantDescs.CD_int, ConstantDescs.CD_Object));
+                            mb.areturn();
+                        },
+                        true);
+            }
+            ctor = st.vec3iOffsetCheckCtor;
+        }
+        return (Function<Object, Object>) ctor.invoke(maxOffset);
+    }
+
+    private static void ensureBlockPosOps(SessionState st, Class<?> posCls) throws Throwable {
+        synchronized (st) {
+            if (st.opBlockPosToIntStream != null) return;
+            ClassDesc posDesc = ClassDesc.ofInternalName(BLOCK_POS);
+            Class<?> helperCls = defineOpClass(st, "BlockPosOps", cb -> emitLvtMethod(
+                    cb,
+                    "toIntStream",
+                    MethodTypeDesc.of(INT_STREAM_DESC, posDesc),
+                    new String[] {"pos"},
+                    new ClassDesc[] {posDesc},
+                    mb -> emitVecToIntStreamBody(mb, posDesc)));
+            st.opBlockPosToIntStream = MethodHandles.publicLookup()
+                    .findStatic(helperCls, "toIntStream", MethodType.methodType(IntStream.class, posCls));
+        }
+    }
+
+    /** Called by generated {@code BlockPos$$Lambda} after {@code checkcast BlockPos}. */
+    public static IntStream blockPosToIntStream(Object pos) {
+        try {
+            SessionState st = session();
+            Class<?> posCls = Driver.classFor(BLOCK_POS);
+            ensureBlockPosOps(st, posCls);
+            return (IntStream) invokeOp(st.opBlockPosToIntStream, pos);
+        } catch (Throwable t) {
+            throw sneakyThrow(t);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Function<Object, Object> getOrBuildBlockPosToIntStreamFn(Class<?> posCls) throws Throwable {
+        SessionState st = session();
+        ensureBlockPosOps(st, posCls);
+        synchronized (st) {
+            if (st.blockPosToIntStreamFn == null) {
+                ClassDesc posDesc = ClassDesc.ofInternalName(BLOCK_POS);
+                MethodHandle ctor = defineExactLambda(
+                        BLOCK_POS,
+                        FN_DESC,
+                        "apply",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object),
+                        new ClassDesc[0],
+                        new Class<?>[0],
+                        (selfDesc, mb) -> {
+                            mb.aload(1);
+                            mb.checkcast(posDesc);
+                            mb.invokestatic(
+                                    DFU_CODECS_DESC,
+                                    "blockPosToIntStream",
+                                    MethodTypeDesc.of(INT_STREAM_DESC, ConstantDescs.CD_Object));
+                            mb.areturn();
+                        },
+                        true);
+                st.blockPosToIntStreamFn = (Function<Object, Object>) ctor.invoke();
+            }
+            return st.blockPosToIntStreamFn;
+        }
+    }
+
+    private static void ensureIntProviderOps(SessionState st, Class<?> ipCls) throws Throwable {
+        synchronized (st) {
+            if (st.opIntProviderValidate != null) return;
+            ClassDesc ipDesc = ClassDesc.ofInternalName(INT_PROVIDER);
+            boolean isIface = ipCls.isInterface();
+            Class<?> helperCls = defineOpClass(st, "IntProviderOps", cb -> emitLvtMethod(
+                    cb,
+                    "validate",
+                    MethodTypeDesc.of(
+                            ConstantDescs.CD_Object, ConstantDescs.CD_int, ConstantDescs.CD_int, ipDesc),
+                    new String[] {"minInclusive", "maxInclusive", "value"},
+                    new ClassDesc[] {ConstantDescs.CD_int, ConstantDescs.CD_int, ipDesc},
+                    mb -> {
+                        Label checkMax = mb.newLabel();
+                        Label ok = mb.newLabel();
+                        mb.aload(2);
+                        if (isIface) {
+                            mb.invokeinterface(ipDesc, "minInclusive", MethodTypeDesc.of(ConstantDescs.CD_int));
+                        } else {
+                            mb.invokevirtual(ipDesc, "minInclusive", MethodTypeDesc.of(ConstantDescs.CD_int));
+                        }
+                        mb.iload(0);
+                        mb.if_icmpge(checkMax);
+                        mb.iload(0);
+                        mb.aload(2);
+                        mb.invokestatic(
+                                DFU_CODECS_DESC,
+                                "intProviderTooLowResult",
+                                MethodTypeDesc.of(
+                                        ConstantDescs.CD_Object, ConstantDescs.CD_int, ConstantDescs.CD_Object));
+                        mb.areturn();
+                        mb.labelBinding(checkMax);
+                        mb.aload(2);
+                        if (isIface) {
+                            mb.invokeinterface(ipDesc, "maxInclusive", MethodTypeDesc.of(ConstantDescs.CD_int));
+                        } else {
+                            mb.invokevirtual(ipDesc, "maxInclusive", MethodTypeDesc.of(ConstantDescs.CD_int));
+                        }
+                        mb.iload(1);
+                        mb.if_icmple(ok);
+                        mb.iload(1);
+                        mb.aload(2);
+                        mb.invokestatic(
+                                DFU_CODECS_DESC,
+                                "intProviderTooHighResult",
+                                MethodTypeDesc.of(
+                                        ConstantDescs.CD_Object, ConstantDescs.CD_int, ConstantDescs.CD_Object));
+                        mb.areturn();
+                        mb.labelBinding(ok);
+                        mb.aload(2);
+                        mb.invokestatic(
+                                DFU_CODECS_DESC,
+                                "dataResultSuccess",
+                                MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object));
+                        mb.areturn();
+                    }));
+            st.opIntProviderValidate = MethodHandles.publicLookup()
+                    .findStatic(
+                            helperCls,
+                            "validate",
+                            MethodType.methodType(Object.class, int.class, int.class, ipCls));
+        }
+    }
+
+    /** Called by generated {@code IntProviders$$Lambda} after {@code checkcast IntProvider}. */
+    public static Object intProviderValidate(int minInclusive, int maxInclusive, Object value) {
+        try {
+            SessionState st = session();
+            Class<?> ipCls = Driver.classFor(INT_PROVIDER);
+            ensureIntProviderOps(st, ipCls);
+            return invokeOp(st.opIntProviderValidate, minInclusive, maxInclusive, value);
+        } catch (Throwable t) {
+            throw sneakyThrow(t);
+        }
+    }
+
+    /** Called by generated {@code IntProviderOps.validate} on range underflow. */
+    public static Object intProviderTooLowResult(int minInclusive, Object provider) {
+        return dataResultError(newIntProviderTooLowErr(minInclusive, provider));
+    }
+
+    /** Called by generated {@code IntProviderOps.validate} on range overflow. */
+    public static Object intProviderTooHighResult(int maxInclusive, Object provider) {
+        return dataResultError(newIntProviderTooHighErr(maxInclusive, provider));
+    }
+
+    /** Called by generated op helpers to return {@code DataResult.success(value)}. */
+    public static Object dataResultSuccess(Object value) {
+        try {
+            Class<?> dataResultCls = Class.forName(
+                    "com.mojang.serialization.DataResult", true, DfuCodecs.class.getClassLoader());
+            return invokeUnwrapped(dataResultCls.getMethod("success", Object.class), null, value);
+        } catch (Throwable t) {
+            throw sneakyThrow(t);
+        }
+    }
+
+    private static Object dataResultError(Supplier<String> message) {
+        try {
+            Class<?> dataResultCls = Class.forName(
+                    "com.mojang.serialization.DataResult", true, DfuCodecs.class.getClassLoader());
+            return invokeUnwrapped(dataResultCls.getMethod("error", Supplier.class), null, message);
+        } catch (Throwable t) {
+            throw sneakyThrow(t);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Function<Object, Object> newIntProviderValidateFn(
+            Class<?> ipCls, int minInclusive, int maxInclusive) throws Throwable {
+        SessionState st = session();
+        ensureIntProviderOps(st, ipCls);
+        MethodHandle ctor;
+        synchronized (st) {
+            if (st.intProviderValidateCtor == null) {
+                ClassDesc ipDesc = ClassDesc.ofInternalName(INT_PROVIDER);
+                st.intProviderValidateCtor = defineExactLambda(
+                        INT_PROVIDERS,
+                        FN_DESC,
+                        "apply",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object),
+                        new ClassDesc[] {ConstantDescs.CD_int, ConstantDescs.CD_int},
+                        new Class<?>[] {int.class, int.class},
+                        (selfDesc, mb) -> {
+                            mb.aload(0);
+                            mb.getfield(selfDesc, "arg$1", ConstantDescs.CD_int);
+                            mb.aload(0);
+                            mb.getfield(selfDesc, "arg$2", ConstantDescs.CD_int);
+                            mb.aload(1);
+                            mb.checkcast(ipDesc);
+                            mb.invokestatic(
+                                    DFU_CODECS_DESC,
+                                    "intProviderValidate",
+                                    MethodTypeDesc.of(
+                                            ConstantDescs.CD_Object,
+                                            ConstantDescs.CD_int,
+                                            ConstantDescs.CD_int,
+                                            ConstantDescs.CD_Object));
+                            mb.areturn();
+                        },
+                        true);
+            }
+            ctor = st.intProviderValidateCtor;
+        }
+        return (Function<Object, Object>) ctor.invoke(minInclusive, maxInclusive);
     }
 
     private static Object invokeOp(MethodHandle mh, Object... args) {
@@ -4498,13 +4943,14 @@ public final class DfuCodecs {
      * Exact reproduction of MC 26.3 {@code BlockPos.<clinit>}:
      * {@code Codec.INT_STREAM.comapFlatMap(s -> Util.fixedSize(s, 3).map(a -> new BlockPos(a[0], a[1], a[2])), p -> IntStream.of(p.getX(), p.getY(), p.getZ())).stable()}.
      */
-    private static Object buildBlockPosCodec(Class<?> codecCls, Class<?> dataResultCls) throws Exception {
+    private static Object buildBlockPosCodec(Class<?> codecCls, Class<?> dataResultCls) throws Throwable {
         if (Driver.loader == null) return null;
         Class<?> posCls = Driver.classFor(BLOCK_POS);
         if (posCls == null) return null;
         Constructor<?> ctor = posCls.getConstructor(int.class, int.class, int.class);
-        Method getY = posCls.getMethod("getY");
-        Method getZ = posCls.getMethod("getZ");
+        posCls.getMethod("getX");
+        posCls.getMethod("getY");
+        posCls.getMethod("getZ");
         Object intStreamCodec = codecCls.getField("INT_STREAM").get(null);
         Method comapFlatMap = codecCls.getMethod("comapFlatMap", Function.class, Function.class);
         Method stable = codecCls.getMethod("stable");
@@ -4526,13 +4972,7 @@ public final class DfuCodecs {
             Object pos = newInstanceUnwrapped(ctor, arr[0], arr[1], arr[2]);
             return invokeUnwrapped(drSuccess, null, pos);
         };
-        Function<Object, Object> from = raw -> {
-            Object pos = posCls.cast(raw);
-            int x = (Integer) invokeOp(getOpBlockPosGetX(posCls), pos);
-            int y = (Integer) invokeUnwrapped(getY, pos);
-            int z = (Integer) invokeUnwrapped(getZ, pos);
-            return IntStream.of(x, y, z);
-        };
+        Function<Object, Object> from = getOrBuildBlockPosToIntStreamFn(posCls);
         Object mapped = comapFlatMap.invoke(intStreamCodec, to, from);
         return stable.invoke(mapped);
     }

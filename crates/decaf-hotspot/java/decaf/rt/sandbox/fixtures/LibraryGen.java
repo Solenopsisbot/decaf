@@ -756,6 +756,13 @@ public final class LibraryGen {
                     "java/lang/Class#getNestHost", "java/lang/Class#getPermittedSubclasses",
                     "java/lang/Class#getSigners", "java/lang/Class#getDeclaredAnnotations",
                     "java/lang/Class#getDeclaredAnnotation", "java/lang/Class#getDeclaredAnnotationsByType",
+                    // M-stack: Policy guards stack-trace observation so mod calls seeing decaf.*
+                    // runtime frames are counted. Mod-facing library readers (ExceptionUtils,
+                    // Throwables) are runtime-guarded in LibraryPolicy/Boundary; internal library
+                    // logging uses (e.g. Log4j StackLocator/ThrowableProxy) are non-mod-observable.
+                    "java/lang/Throwable#getStackTrace", "java/lang/Thread#getStackTrace",
+                    "java/lang/StackWalker#walk", "java/lang/StackWalker#forEach",
+                    "java/lang/StackWalker#getCallerClass",
                     // The caller's own action, analysed as its own lambda or class.
                     "java/security/PrivilegedAction#run", "java/security/PrivilegedExceptionAction#run",
                     // The current thread's own interrupt flag (a residual).
