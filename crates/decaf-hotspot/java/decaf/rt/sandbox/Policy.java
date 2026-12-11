@@ -286,16 +286,24 @@ final class Policy {
                 // (a host URL), and its `toString` prints it with no call of the mod's to count
                 // (concatenation, a logger). Fabric's would name the presented install's jar.
                 case "getProtectionDomain" -> Action.COUNT;
-                case "newInstance" -> Action.GUARD;
+                // B1 safety net (codecs-r4): member/shape inspection on any Decaf-defined hidden
+                // class NOT in the oracle-verified exact-shape set is counted in Boundary rather
+                // than leaking synthetic fields/constructors. Fast-path passes every non-hidden
+                // class and every verified-shape hidden lambda.
+                case "newInstance",
+                        "getMethods", "getMethod", "getDeclaredMethods", "getDeclaredMethod",
+                        "getFields", "getField", "getDeclaredFields", "getDeclaredField",
+                        "getConstructor", "getConstructors", "getDeclaredConstructor", "getDeclaredConstructors",
+                        "getClasses", "getDeclaredClasses",
+                        "getRecordComponents", "getNestMembers", "getNestHost",
+                        "getPermittedSubclasses", "getSigners",
+                        "getDeclaredAnnotations", "getDeclaredAnnotation", "getDeclaredAnnotationsByType" -> Action.GUARD;
                 case "forName" -> Action.MODEL;
                 case "getName", "getSimpleName", "getCanonicalName", "getPackageName", "getClassLoader",
                         "getSuperclass", "getInterfaces", "getDeclaringClass", "getEnclosingClass", "getComponentType",
                         "isInstance", "isAssignableFrom", "isInterface", "isArray", "isPrimitive", "isEnum",
                         "isRecord", "isAnnotation", "cast", "asSubclass", "getAnnotations",
-                        "getDeclaredAnnotations", "getAnnotation", "getDeclaredAnnotation", "isAnnotationPresent",
-                        "getMethods", "getMethod", "getDeclaredMethods", "getDeclaredMethod", "getFields", "getField",
-                        "getDeclaredFields", "getDeclaredField", "getConstructor", "getConstructors",
-                        "getDeclaredConstructor", "getDeclaredConstructors", "getEnumConstants",
+                        "getAnnotation", "isAnnotationPresent", "getEnumConstants",
                         "desiredAssertionStatus", "descriptorString", "toString" -> Action.PASS;
                 default -> Action.PASS;
             };

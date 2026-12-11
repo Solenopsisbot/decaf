@@ -44,6 +44,7 @@ public final class Boundary {
         static final MethodHandle EXACT_RECEIVER;
         static final MethodHandle RECEIVER_TARGET;
         static final MethodHandle REFLECTION_PASSES;
+        static final MethodHandle CLASS_REFLECTION_PASSES;
         static final MethodHandle RUNS_DIRECT;
 
         static {
@@ -57,6 +58,8 @@ public final class Boundary {
                         MethodType.methodType(MethodHandle.class, Object.class));
                 REFLECTION_PASSES = lookup.findVirtual(Site.class, "reflectionPasses",
                         MethodType.methodType(boolean.class, Member.class, Object.class));
+                CLASS_REFLECTION_PASSES = lookup.findStatic(Boundary.class, "classReflectionPasses",
+                        MethodType.methodType(boolean.class, Class.class));
                 RUNS_DIRECT = lookup.findVirtual(Site.class, "runsDirect",
                         MethodType.methodType(boolean.class, Object.class));
             } catch (ReflectiveOperationException e) {
@@ -396,6 +399,10 @@ public final class Boundary {
         return receiver != null && receiver.getClass() == expected;
     }
 
+    private static boolean classReflectionPasses(Class<?> target) {
+        return target == null || !target.isHidden() || !decaf.rt.DfuCodecs.isUnverifiedHiddenClass(target);
+    }
+
     private static final class Site {
         final MethodHandles.Lookup lookup;
         final String owner, name, desc;
@@ -470,6 +477,10 @@ public final class Boundary {
                     owner.equals("java/lang/reflect/Method") && name.equals("invoke"))) {
                 MethodHandle test = Handles.REFLECTION_PASSES.bindTo(this)
                         .asType(MethodType.methodType(boolean.class, type.parameterType(0), Object.class));
+                callSite = new ConstantCallSite(MethodHandles.guardWithTest(test, original.asType(type), slow));
+            } else if (plan == Action.GUARD && owner.equals("java/lang/Class") && !name.equals("newInstance")) {
+                MethodHandle test = Handles.CLASS_REFLECTION_PASSES
+                        .asType(MethodType.methodType(boolean.class, type.parameterType(0)));
                 callSite = new ConstantCallSite(MethodHandles.guardWithTest(test, original.asType(type), slow));
             } else {
                 callSite = new ConstantCallSite(slow);
@@ -600,9 +611,20 @@ public final class Boundary {
                     var decision = reflectionRule(member).decision(args.length > 1 ? args[1] : null);
                     if (decision.denied) throw Bridge.refuse(memberKey(decision.member));
                     if (decision.action != Action.PASS) {
-                        // A counted reflective call may be any member: it sets the epoch
-                        // (review round 5: reflection is on no allow-list).
-                        return counted(owner, name, desc, result);
+                        if (member.getDeclaringClass() == Class.class
+                                && !member.getName().equals("newInstance")
+                                && decision.action == Action.GUARD) {
+                            Object targetCls = args.length > 1 ? args[1] : null;
+                            if (!(targetCls instanceof Class<?> c) || classReflectionPasses(c)) {
+                                // Guarded Class reflection passes on normal and verified hidden classes.
+                            } else {
+                                return counted(owner, name, desc, result);
+                            }
+                        } else {
+                            // A counted reflective call may be any member: it sets the epoch
+                            // (review round 5: reflection is on no allow-list).
+                            return counted(owner, name, desc, result);
+                        }
                     }
                 }
             } else if (isStatic && owner.startsWith("java/lang/reflect/") && name.equals("setAccessible")) {
@@ -687,6 +709,10 @@ public final class Boundary {
             } else if (receiver instanceof Class<?> target && name.equals("newInstance")) {
                 if (action(target, "<init>", "()V") != Action.PASS || shim(target)) {
                     throw Bridge.refuse(internal(target) + "#<init>()V");
+                }
+            } else if (receiver instanceof Class<?> target) {
+                if (!classReflectionPasses(target)) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
             } else if (owner.startsWith("java/util/logging/")) {
                 // realpack-r6 NB1 (JulErrors): a handler still holding the JDK's ErrorManager
