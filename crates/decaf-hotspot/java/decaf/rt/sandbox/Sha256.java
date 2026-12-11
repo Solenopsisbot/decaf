@@ -48,12 +48,34 @@ final class Sha256 {
         return hex(text.getBytes(StandardCharsets.UTF_8));
     }
 
+    /** Reset this instance so a caller holding a lock can hash repeatedly without allocating. */
+    private void reset() {
+        System.arraycopy(INITIAL, 0, state, 0, INITIAL.length);
+        queued = 0;
+        length = 0;
+    }
+
+    /** Compute the 32-byte SHA-256 digest of {@code bytes} into {@code out} (allocation-free). */
+    void digestInto(byte[] bytes, byte[] out) {
+        reset();
+        update(bytes);
+        finishInto(out);
+    }
+
+    /** Compute a fresh 32-byte SHA-256 digest of {@code bytes} using this instance's scratch state. */
+    byte[] digest(byte[] bytes) {
+        var out = new byte[32];
+        digestInto(bytes, out);
+        return out;
+    }
+
     Sha256 update(String text) {
         return update(text.getBytes(StandardCharsets.UTF_8));
     }
 
     String hex() {
-        byte[] digest = finish();
+        var digest = new byte[32];
+        finishInto(digest);
         var out = new char[digest.length * 2];
         for (int i = 0; i < digest.length; i++) {
             out[i * 2] = HEX[(digest[i] >>> 4) & 0xF];
@@ -85,7 +107,7 @@ final class Sha256 {
         return this;
     }
 
-    private byte[] finish() {
+    private void finishInto(byte[] out) {
         long bits = length * 8;
         block[queued++] = (byte) 0x80;
         if (queued > 56) {
@@ -96,14 +118,12 @@ final class Sha256 {
         while (queued < 56) block[queued++] = 0;
         for (int i = 7; i >= 0; i--) block[queued++] = (byte) (bits >>> (i * 8));
         compress(block, 0);
-        var out = new byte[32];
         for (int i = 0; i < 8; i++) {
             out[i * 4] = (byte) (state[i] >>> 24);
             out[i * 4 + 1] = (byte) (state[i] >>> 16);
             out[i * 4 + 2] = (byte) (state[i] >>> 8);
             out[i * 4 + 3] = (byte) state[i];
         }
-        return out;
     }
 
     private void compress(byte[] bytes, int at) {
