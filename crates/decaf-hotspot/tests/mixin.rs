@@ -4893,3 +4893,79 @@ public class GameMixin {}"#
         );
     }
 }
+
+/// Guava's `public final ThreadFactoryBuilder` passes its exact 7 builder methods without creating
+/// threads (allowing `Executors.new*` / `new ScheduledThreadPoolExecutor` construction with zero
+/// counts), while calling `ThreadFactory#newThread` directly on the built factory stays counted.
+#[test]
+fn guava_thread_factory_builder_passes_while_new_thread_stays_gated() {
+    let work = work("guava-tfb");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    rt.compile_with(
+        &[(
+            "tfb/Main.java",
+            r#"package tfb;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
+import java.util.concurrent.*;
+public class Main {
+    public static Object kept;
+    public static void buildOnly() {
+        ThreadFactory tf = new ThreadFactoryBuilder()
+                .setNameFormat("mod-worker-%d")
+                .setDaemon(true)
+                .setPriority(Thread.NORM_PRIORITY)
+                .setUncaughtExceptionHandler((t, e) -> {})
+                .build();
+        if (tf == null) throw new AssertionError("null factory");
+        ThreadFactory backed = new ThreadFactoryBuilder()
+                .setThreadFactory(Executors.defaultThreadFactory())
+                .setNameFormat("backed-%d")
+                .build();
+        kept = Executors.newFixedThreadPool(1, tf);
+        kept = new ScheduledThreadPoolExecutor(1, backed);
+    }
+    public static void callNewThread() {
+        ThreadFactory tf = new ThreadFactoryBuilder()
+                .setNameFormat("mod-worker-%d")
+                .setDaemon(true)
+                .build();
+        kept = tf.newThread(() -> {});
+    }
+}"#,
+        )],
+        &extra,
+    );
+    let ok_jar = rt.jar(
+        "tfb-ok.jar",
+        json!({"schemaVersion":1,"id":"tfb_ok","version":"1","entrypoints":{"main":["tfb.Main::buildOnly"]}}),
+        &["tfb/Main"],
+        vec![],
+    );
+    let cwd_ok = work.0.join("cwd-ok");
+    fs::create_dir_all(&cwd_ok).unwrap();
+    let report = rt.launch_with(&cwd_ok, &[&ok_jar], "main", &extra, "");
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(report["unknown_host_call_count"], 0, "{report}");
+
+    let new_thread_jar = rt.jar(
+        "tfb-newthread.jar",
+        json!({"schemaVersion":1,"id":"tfb_nt","version":"1","entrypoints":{"main":["tfb.Main::callNewThread"]}}),
+        &["tfb/Main"],
+        vec![],
+    );
+    let cwd_nt = work.0.join("cwd-nt");
+    fs::create_dir_all(&cwd_nt).unwrap();
+    let report = rt.launch_with(&cwd_nt, &[&new_thread_jar], "main", &extra, "");
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert!(
+        report["unknown_host_calls"].to_string().contains(
+            "java/util/concurrent/ThreadFactory#newThread(Ljava/lang/Runnable;)Ljava/lang/Thread;"
+        ),
+        "{report}"
+    );
+}

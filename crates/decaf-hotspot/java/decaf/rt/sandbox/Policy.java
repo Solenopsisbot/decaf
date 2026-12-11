@@ -99,6 +99,26 @@ final class Policy {
             "java/nio/charset/CharsetDecoder#isCharsetDetected()Z",
             "java/nio/charset/CharsetDecoder#detectedCharset()Ljava/nio/charset/Charset;");
 
+    /**
+     * Exact-descriptor allow-list for {@code CharsetDecoder}'s {@code public final}
+     * configuration and transcoding methods. Each is {@link Action#GUARD}: {@link Boundary} runs
+     * it only when the receiver's runtime class is defined by the boot loader (a JDK decoder over
+     * JDK {@code ByteBuffer}/{@code CharBuffer}); mod subclasses are refused at {@code <init>}
+     * and counted as a backstop. {@code CharsetEncoder} is intentionally unchanged.
+     */
+    private static final java.util.Set<String> CHARSET_DECODER_GUARDED = java.util.Set.of(
+            "charset()Ljava/nio/charset/Charset;",
+            "replacement()Ljava/lang/String;",
+            "replaceWith(Ljava/lang/String;)Ljava/nio/charset/CharsetDecoder;",
+            "onMalformedInput(Ljava/nio/charset/CodingErrorAction;)Ljava/nio/charset/CharsetDecoder;",
+            "onUnmappableCharacter(Ljava/nio/charset/CodingErrorAction;)Ljava/nio/charset/CharsetDecoder;",
+            "averageCharsPerByte()F",
+            "maxCharsPerByte()F",
+            "decode(Ljava/nio/ByteBuffer;Ljava/nio/CharBuffer;Z)Ljava/nio/charset/CoderResult;",
+            "decode(Ljava/nio/ByteBuffer;)Ljava/nio/CharBuffer;",
+            "flush(Ljava/nio/CharBuffer;)Ljava/nio/charset/CoderResult;",
+            "reset()Ljava/nio/charset/CharsetDecoder;");
+
     static Action direct(String owner, String name, String type) {
         if (name.equals("printStackTrace") && type.equals("()V") && jdk(owner) &&
                 !internal(owner) && Audited.throwable(owner)) return Action.MODEL;
@@ -158,8 +178,17 @@ final class Policy {
                     "java/util/concurrent/ExecutorCompletionService",
                     "java/util/concurrent/StructuredTaskScope", "java/util/concurrent/locks/LockSupport" ->
                     name.equals("<init>") ? Action.REFUSE : Action.COUNT;
-            case "java/util/concurrent/ScheduledThreadPoolExecutor" ->
-                    name.equals("<init>") ? Action.PASS : Action.COUNT;
+            case "java/util/concurrent/ScheduledThreadPoolExecutor" -> switch (name) {
+                case "<init>" -> Action.PASS;
+                // Pure policy flag accessors: guarded in Boundary to the exact JDK class so mod
+                // subclasses stay counted. Task scheduling and pool lifecycle methods stay counted.
+                case "setExecuteExistingDelayedTasksAfterShutdownPolicy",
+                        "getExecuteExistingDelayedTasksAfterShutdownPolicy",
+                        "setContinueExistingPeriodicTasksAfterShutdownPolicy",
+                        "getContinueExistingPeriodicTasksAfterShutdownPolicy",
+                        "setRemoveOnCancelPolicy", "getRemoveOnCancelPolicy" -> Action.GUARD;
+                default -> Action.COUNT;
+            };
             case "java/util/concurrent/ThreadPoolExecutor" -> switch (name) {
                 case "<init>", "allowCoreThreadTimeOut", "allowsCoreThreadTimeOut" -> Action.PASS;
                 default -> Action.COUNT;
@@ -294,11 +323,19 @@ final class Policy {
                 default -> CHARSET_ANSWERS.contains(owner + "#" + name + type) ? Action.PASS
                         : other(owner, name, type);
             };
-            // hotspot-compat: an encoder's or decoder's own answers (CHARSET_ANSWERS). Every
-            // other member counts.
-            case "java/nio/charset/CharsetEncoder", "java/nio/charset/CharsetDecoder" ->
+            // hotspot-compat: an encoder's own answers (CHARSET_ANSWERS). Every other member counts.
+            case "java/nio/charset/CharsetEncoder" ->
                     CHARSET_ANSWERS.contains(owner + "#" + name + type) ? Action.PASS
                             : other(owner, name, type);
+            // A JDK decoder's own answers (CHARSET_ANSWERS) and boot-loader-guarded final config
+            // and transcoding methods (CHARSET_DECODER_GUARDED). Constructor and protected hooks
+            // stay refused/counted.
+            case "java/nio/charset/CharsetDecoder" ->
+                    CHARSET_ANSWERS.contains(owner + "#" + name + type) ? Action.PASS
+                            : CHARSET_DECODER_GUARDED.contains(name + type) ? Action.GUARD
+                            : other(owner, name, type);
+            // Pure immutable JDK value types returned by / passed to CharsetDecoder.
+            case "java/nio/charset/CoderResult", "java/nio/charset/CodingErrorAction" -> Action.PASS;
             case "java/lang/reflect/Proxy" ->
                     name.equals("getInvocationHandler") ? Action.COUNT : Action.PASS;
             case "java/lang/reflect/Method", "java/lang/reflect/Constructor", "java/lang/reflect/Field",

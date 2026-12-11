@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.classfile.ClassBuilder;
 import java.lang.classfile.ClassElement;
+import java.lang.classfile.ClassFileVersion;
 import java.lang.classfile.ClassTransform;
 import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.ClassFile;
@@ -618,11 +619,20 @@ public class ModClassLoader extends URLClassLoader {
         String cls = cm.thisClass().asInternalName();
         // Stack maps are regenerated; the hierarchy comes from this loader's cached resolver
         // (the mod, the shims, the JDK), recording every queried type as a rewrite dependency.
+        // Pre-Java-7 classes (e.g. typetools-0.6.3, major version 50) cannot carry invokedynamic
+        // (constant pool tags 15/18) unless upgraded to version 51 with StackMapTables on all
+        // code-bearing methods.
+        boolean bumpVersion = cm.majorVersion() < ClassFile.JAVA_7_VERSION;
+        ClassFile cf = bumpVersion
+                ? rewriteClassFile.withOptions(ClassFile.StackMapsOption.GENERATE_STACK_MAPS)
+                : rewriteClassFile;
         Rewrite.Pass sandboxPass = sandbox.forClass(cm);
-        return rewriteClassFile.transformClass(cm, new ClassTransform() {
+        return cf.transformClass(cm, new ClassTransform() {
             @Override
             public void accept(ClassBuilder clb, ClassElement ce) {
-                if (ce instanceof MethodModel mm && methods.contains(methodKey(mm))) {
+                if (bumpVersion && ce instanceof ClassFileVersion) {
+                    clb.withVersion(ClassFile.JAVA_7_VERSION, 0);
+                } else if (ce instanceof MethodModel mm && methods.contains(methodKey(mm))) {
                     String source = cls + "#" + mm.methodName().stringValue();
                     int[] offset = {0};
                     clb.transformMethod(mm, (mb, me) -> {
@@ -634,6 +644,14 @@ public class ModClassLoader extends URLClassLoader {
                                 }
                                 rewrite(cob, coe, source, siteOffset, sandboxPass);
                             });
+                        } else {
+                            mb.with(me);
+                        }
+                    });
+                } else if (bumpVersion && ce instanceof MethodModel mm && mm.code().isPresent()) {
+                    clb.transformMethod(mm, (mb, me) -> {
+                        if (me instanceof CodeModel code) {
+                            mb.transformCode(code, CodeBuilder::with);
                         } else {
                             mb.with(me);
                         }

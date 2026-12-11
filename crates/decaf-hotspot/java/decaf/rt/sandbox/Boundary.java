@@ -662,6 +662,13 @@ public final class Boundary {
                         || charset.getClass().getClassLoader() != null) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
+            } else if (owner.equals("java/nio/charset/CharsetDecoder")) {
+                // Only a JDK-defined CharsetDecoder (boot loader) runs; a mod subclass is refused
+                // at `<init>` and counted here as a backstop.
+                if (!(receiver instanceof java.nio.charset.CharsetDecoder decoder)
+                        || decoder.getClass().getClassLoader() != null) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
             } else if (owner.equals("java/nio/file/FileSystem")) {
                 // realpack-r7: only a jar root's file system answers (`JarRoots`); any other's
                 // member is counted, as the COUNT plan it had before.
@@ -678,6 +685,11 @@ public final class Boundary {
             } else if (FileStreams.modelledClass(owner) != null) {
                 // H6 ("File streams"): only a modelled stream answers, from its overrides.
                 if (!isStatic && !FileStreams.modelled(receiver)) return counted(owner, name, desc, result);
+            } else if (owner.equals("java/util/concurrent/ScheduledThreadPoolExecutor")) {
+                // Policy flag getters/setters only on the exact JDK class; mod subclasses stay counted.
+                if (receiver.getClass() != java.util.concurrent.ScheduledThreadPoolExecutor.class) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
             } else if (receiver instanceof Executor || receiver instanceof ThreadFactory ||
                     receiver instanceof java.net.http.HttpClient || receiver instanceof java.net.http.HttpClient.Builder) {
                 if (receiver.getClass() == ThreadPoolExecutor.class) {
