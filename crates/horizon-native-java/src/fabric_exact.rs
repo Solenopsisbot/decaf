@@ -100,6 +100,19 @@ pub(crate) const MOD_ORIGIN_IMPL: &str = "net/fabricmc/loader/impl/metadata/ModO
 /// `ModCandidateImpl.createBuiltin` wraps its `BuiltinModMetadata` in one.
 pub(crate) const BUILTIN_METADATA_WRAPPER: &str =
     "net/fabricmc/loader/impl/discovery/BuiltinMetadataWrapper";
+pub(crate) const CUSTOM_VALUE_IMPL: &str = "net/fabricmc/loader/impl/metadata/CustomValueImpl";
+pub(crate) const CUSTOM_VALUE_OBJECT: &str =
+    "net/fabricmc/loader/impl/metadata/CustomValueImpl$ObjectImpl";
+pub(crate) const CUSTOM_VALUE_ARRAY: &str =
+    "net/fabricmc/loader/impl/metadata/CustomValueImpl$ArrayImpl";
+pub(crate) const CUSTOM_VALUE_STRING: &str =
+    "net/fabricmc/loader/impl/metadata/CustomValueImpl$StringImpl";
+pub(crate) const CUSTOM_VALUE_NUMBER: &str =
+    "net/fabricmc/loader/impl/metadata/CustomValueImpl$NumberImpl";
+pub(crate) const CUSTOM_VALUE_BOOLEAN: &str =
+    "net/fabricmc/loader/impl/metadata/CustomValueImpl$BooleanImpl";
+pub(crate) const CUSTOM_VALUE_NULL: &str =
+    "net/fabricmc/loader/impl/metadata/CustomValueImpl$NullImpl";
 /// The ids Fabric Loader 0.20.1 builds with `createBuiltin`: `ModDiscoverer` adds `java`, and
 /// `MinecraftGameProvider.getBuiltinMods` adds `minecraft`.
 const BUILTIN_WRAPPED_IDS: &[&str] = &["java", "minecraft"];
@@ -123,6 +136,18 @@ const METADATA_OWNERS: &[&str] = &[
 const ORIGIN_OWNERS: &[&str] = &[
     "net/fabricmc/loader/api/metadata/ModOrigin",
     MOD_ORIGIN_IMPL,
+];
+const CUSTOM_VALUE_OWNERS: &[&str] = &[
+    "net/fabricmc/loader/api/metadata/CustomValue",
+    "net/fabricmc/loader/api/metadata/CustomValue$CvObject",
+    "net/fabricmc/loader/api/metadata/CustomValue$CvArray",
+    CUSTOM_VALUE_IMPL,
+    CUSTOM_VALUE_OBJECT,
+    CUSTOM_VALUE_ARRAY,
+    CUSTOM_VALUE_STRING,
+    CUSTOM_VALUE_NUMBER,
+    CUSTOM_VALUE_BOOLEAN,
+    CUSTOM_VALUE_NULL,
 ];
 /// Container members that hand out a path. Fabric's answer is the jar's own file system (or the
 /// extracted copy of a nested jar). Since realpack-r7, HotSpot answers the first four for an
@@ -386,6 +411,94 @@ pub fn fabric_version_display_class(text: &str) -> Option<&'static str> {
 }
 pub(crate) fn origin_class(_: &str) -> &'static str {
     MOD_ORIGIN_IMPL
+}
+
+/// The `CustomValueImpl$*` class a `FabricExactCustomValue` handle crosses as, picked from the
+/// key's first marker (`"obj"`, `"arr"`, `"str"`, `"num"`, `"bool"`, `"null"`).
+pub(crate) fn custom_value_class(key: &str) -> &'static str {
+    let tag = crate::split_capture_markers(key)
+        .ok()
+        .and_then(|markers| markers.first().cloned())
+        .and_then(|first| crate::parse_value_marker(&first).ok());
+    match tag {
+        Some(Value::Ref(Some(t))) => match t.as_str() {
+            "obj" => CUSTOM_VALUE_OBJECT,
+            "arr" => CUSTOM_VALUE_ARRAY,
+            "str" => CUSTOM_VALUE_STRING,
+            "num" => CUSTOM_VALUE_NUMBER,
+            "bool" => CUSTOM_VALUE_BOOLEAN,
+            _ => CUSTOM_VALUE_NULL,
+        },
+        _ => CUSTOM_VALUE_NULL,
+    }
+}
+
+/// What a `FabricExactCustomIter` handle is declared as.
+pub(crate) fn custom_iter_types(_: &str) -> &'static [&'static str] {
+    &["java/util/Iterator"]
+}
+
+/// RFC 6901 JSON Pointer token escaping (`~` -> `~0`, `/` -> `~1`).
+fn push_pointer(base: &str, token: &str) -> String {
+    let escaped = token.replace('~', "~0").replace('/', "~1");
+    format!("{base}/{escaped}")
+}
+
+/// Exact `CustomValueImpl$*` handle for one JSON node inside `id`'s `custom` object at RFC 6901
+/// `pointer`. Booleans and null are global singletons (`CustomValueImpl.BOOLEAN_TRUE`,
+/// `BOOLEAN_FALSE`, `NULL` in Fabric Loader 0.20.1 bytecode); every other value is canonical per
+/// `(mod_id, pointer)`.
+fn exact_custom_value(id: &str, pointer: &str, value: &serde_json::Value) -> Value {
+    match value {
+        serde_json::Value::Null => Value::Host(HostRef::of_values(
+            HostKind::FabricExactCustomValue,
+            &[text("null")],
+        )),
+        serde_json::Value::Bool(b) => Value::Host(HostRef::of_values(
+            HostKind::FabricExactCustomValue,
+            &[text("bool"), text(if *b { "true" } else { "false" })],
+        )),
+        serde_json::Value::Object(_) => Value::Host(HostRef::of_values(
+            HostKind::FabricExactCustomValue,
+            &[text("obj"), text(id), text(pointer)],
+        )),
+        serde_json::Value::Array(_) => Value::Host(HostRef::of_values(
+            HostKind::FabricExactCustomValue,
+            &[text("arr"), text(id), text(pointer)],
+        )),
+        serde_json::Value::String(_) => Value::Host(HostRef::of_values(
+            HostKind::FabricExactCustomValue,
+            &[text("str"), text(id), text(pointer)],
+        )),
+        serde_json::Value::Number(_) => Value::Host(HostRef::of_values(
+            HostKind::FabricExactCustomValue,
+            &[text("num"), text(id), text(pointer)],
+        )),
+    }
+}
+
+/// Elements of a `FabricExactCustomIter` handle for HotSpot's bridge to materialize as the exact
+/// JDK `Collections.unmodifiableList(...).iterator()` or
+/// `Collections.unmodifiableMap(linkedHashMap).entrySet().iterator()`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FabricExactCustomIterEntries {
+    Array(Vec<Value>),
+    Object(Vec<(String, Value)>),
+}
+
+/// Exact `ClassCastException` thrown by Fabric Loader 0.20.1 `CustomValueImpl.getAs*`.
+fn custom_cast_error(actual: &str, target: &str) -> NativeError {
+    NativeError::UncaughtException {
+        class: "java/lang/ClassCastException".into(),
+        message: Some(format!("can't convert {actual} to {target}")),
+        frame: None,
+    }
+}
+
+fn cv_type_enum(name: &str) -> Value {
+    Value::Ref(Some(format!(
+        "enum/net/fabricmc/loader/api/metadata/CustomValue$CvType/{name}"
+    )))
 }
 
 /// What a `getCustomValues()` map handle is declared as: it crosses as a carrier of `Map`.
@@ -728,6 +841,9 @@ impl StdHost {
         if let Some(id) = custom_values_id(receiver) {
             return Some(self.exact_custom_values_call(r, id.as_deref(), args));
         }
+        if let Some(parts) = strings(receiver, HostKind::FabricExactCustomValue) {
+            return Some(self.exact_custom_value_call(r, receiver, &parts, args));
+        }
         if !self.fabric_exact_mode() || !CONTAINER_OWNERS.contains(&r.owner.as_str()) {
             return None;
         }
@@ -901,19 +1017,21 @@ impl StdHost {
                 ))),
                 Some(_) => None,
             },
-            // `getCustomValues().get(key)`: `null` for a key `custom` lacks, `null` included. A
-            // present value is a `CustomValueImpl$…` this module does not build (counted).
+            // `getCustomValues().get(key)`: `null` for a key `custom` lacks (including `null`),
+            // or the exact `CustomValueImpl$*` handle for a present key.
             (
                 "getCustomValue" | "getCustomElement",
                 "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue;",
                 [Value::Ref(key)],
             ) => match field("custom") {
                 None => Some(Value::Ref(None)),
-                Some(serde_json::Value::Object(custom))
-                    if key.as_ref().is_none_or(|key| !custom.contains_key(key)) =>
-                {
-                    Some(Value::Ref(None))
-                }
+                Some(serde_json::Value::Object(custom)) => match key {
+                    None => Some(Value::Ref(None)),
+                    Some(key) => match custom.get(key) {
+                        None => Some(Value::Ref(None)),
+                        Some(val) => Some(exact_custom_value(id, &push_pointer("", key), val)),
+                    },
+                },
                 Some(_) => None,
             },
             ("getCustomValues", "()Ljava/util/Map;", []) => match field("custom") {
@@ -995,6 +1113,16 @@ impl StdHost {
                     ("get", false) if r.descriptor.ends_with("Ljava/lang/Object;") => {
                         Some(Value::Ref(None))
                     }
+                    ("get", true) if r.descriptor.ends_with("Ljava/lang/Object;") => {
+                        if let (Some(id), Value::Ref(Some(key))) = (id, key) {
+                            self.exact_mod(id)
+                                .and_then(|exact| exact.document.get("custom"))
+                                .and_then(|custom| custom.get(key))
+                                .map(|val| exact_custom_value(id, &push_pointer("", key), val))
+                        } else {
+                            None
+                        }
+                    }
                     ("containsKey", _) if r.descriptor.ends_with(")Z") => {
                         Some(Value::Int(i32::from(present)))
                     }
@@ -1006,6 +1134,265 @@ impl StdHost {
         match answer {
             Some(value) => Ok(value),
             None => self.unknown_host_call(r),
+        }
+    }
+
+    /// HotSpot bridge helper: entries of a `getCustomValues()` handle in document order:
+    /// `Some(None)` for a built-in's shared `Collections.emptyMap()`, `Some(Some(entries))` for an
+    /// exact mod's `V1ModMetadata` (whose bridge builds `Collections.unmodifiableMap(new HashMap)`
+    /// in the same insertion order as `V1ModMetadataParser`), or `None` for any other handle.
+    pub fn fabric_exact_custom_values_entries(
+        &self,
+        handle: &HostRef,
+    ) -> Option<Option<Vec<(String, Value)>>> {
+        let values = strings(
+            &Value::Host(handle.clone()),
+            HostKind::FabricExactCustomValues,
+        )?;
+        match values.as_slice() {
+            [] => Some(None),
+            [id] => match self.exact_mod(id)?.document.get("custom") {
+                None => Some(Some(Vec::new())),
+                Some(serde_json::Value::Object(map)) => Some(Some(
+                    map.iter()
+                        .map(|(k, v)| (k.clone(), exact_custom_value(id, &push_pointer("", k), v)))
+                        .collect(),
+                )),
+                Some(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// HotSpot bridge helper: elements of a `FabricExactCustomIter` handle (`CvArray#iterator()`
+    /// or `CvObject#iterator()`), in document / index order.
+    pub fn fabric_exact_custom_iter_entries(
+        &self,
+        handle: &HostRef,
+    ) -> Option<FabricExactCustomIterEntries> {
+        let values = strings(
+            &Value::Host(handle.clone()),
+            HostKind::FabricExactCustomIter,
+        )?;
+        match values.as_slice() {
+            [kind, id, ptr, _serial] => {
+                let node = self.exact_mod(id)?.document.get("custom")?.pointer(ptr)?;
+                match (kind.as_str(), node) {
+                    ("arr", serde_json::Value::Array(items)) => {
+                        Some(FabricExactCustomIterEntries::Array(
+                            items
+                                .iter()
+                                .enumerate()
+                                .map(|(i, v)| {
+                                    exact_custom_value(id, &push_pointer(ptr, &i.to_string()), v)
+                                })
+                                .collect(),
+                        ))
+                    }
+                    ("obj", serde_json::Value::Object(map)) => {
+                        Some(FabricExactCustomIterEntries::Object(
+                            map.iter()
+                                .map(|(k, v)| {
+                                    (k.clone(), exact_custom_value(id, &push_pointer(ptr, k), v))
+                                })
+                                .collect(),
+                        ))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Answer a call on an exact `CustomValueImpl$*` receiver (Fabric Loader 0.20.1 bytecode).
+    fn exact_custom_value_call(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        parts: &[String],
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
+        if !CUSTOM_VALUE_OWNERS.contains(&r.owner.as_str()) {
+            return self.unknown_host_call(r);
+        }
+        let Some(tag) = parts.first().map(String::as_str) else {
+            return self.unknown_host_call(r);
+        };
+        let cv_type = match tag {
+            "obj" => "OBJECT",
+            "arr" => "ARRAY",
+            "str" => "STRING",
+            "num" => "NUMBER",
+            "bool" => "BOOLEAN",
+            "null" => "NULL",
+            _ => return self.unknown_host_call(r),
+        };
+        match (r.name.as_str(), r.descriptor.as_str(), args) {
+            ("getType", "()Lnet/fabricmc/loader/api/metadata/CustomValue$CvType;", []) => {
+                Ok(cv_type_enum(cv_type))
+            }
+            ("getAsObject", "()Lnet/fabricmc/loader/api/metadata/CustomValue$CvObject;", []) => {
+                if tag == "obj" {
+                    Ok(receiver.clone())
+                } else {
+                    Err(custom_cast_error(cv_type, "Object"))
+                }
+            }
+            ("getAsArray", "()Lnet/fabricmc/loader/api/metadata/CustomValue$CvArray;", []) => {
+                if tag == "arr" {
+                    Ok(receiver.clone())
+                } else {
+                    Err(custom_cast_error(cv_type, "Array"))
+                }
+            }
+            ("getAsString", "()Ljava/lang/String;", []) => {
+                if tag != "str" {
+                    return Err(custom_cast_error(cv_type, "String"));
+                }
+                let [_, id, ptr] = parts else {
+                    return self.unknown_host_call(r);
+                };
+                match self
+                    .exact_mod(id)
+                    .and_then(|m| m.document.get("custom"))
+                    .and_then(|c| c.pointer(ptr))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    Some(s) => Ok(text(s)),
+                    None => self.unknown_host_call(r),
+                }
+            }
+            ("getAsNumber", "()Ljava/lang/Number;", []) => {
+                if tag != "num" {
+                    return Err(custom_cast_error(cv_type, "Number"));
+                }
+                let [_, id, ptr] = parts else {
+                    return self.unknown_host_call(r);
+                };
+                match self
+                    .exact_mod(id)
+                    .and_then(|m| m.document.get("custom"))
+                    .and_then(|c| c.pointer(ptr))
+                    .and_then(serde_json::Value::as_f64)
+                    .filter(|d| d.is_finite())
+                {
+                    Some(d) => Ok(Value::Float(d)),
+                    None => self.unknown_host_call(r),
+                }
+            }
+            ("getAsBoolean", "()Z", []) => {
+                if tag != "bool" {
+                    return Err(custom_cast_error(cv_type, "Boolean"));
+                }
+                match parts.get(1).map(String::as_str) {
+                    Some("true") => Ok(Value::Int(1)),
+                    Some("false") => Ok(Value::Int(0)),
+                    _ => self.unknown_host_call(r),
+                }
+            }
+            ("size", "()I", []) if tag == "obj" || tag == "arr" => {
+                let [_, id, ptr] = parts else {
+                    return self.unknown_host_call(r);
+                };
+                let len = match (
+                    tag,
+                    self.exact_mod(id)
+                        .and_then(|m| m.document.get("custom"))
+                        .and_then(|c| c.pointer(ptr)),
+                ) {
+                    ("obj", Some(serde_json::Value::Object(map))) => i32::try_from(map.len()).ok(),
+                    ("arr", Some(serde_json::Value::Array(items))) => {
+                        i32::try_from(items.len()).ok()
+                    }
+                    _ => None,
+                };
+                match len {
+                    Some(n) => Ok(Value::Int(n)),
+                    None => self.unknown_host_call(r),
+                }
+            }
+            ("containsKey", "(Ljava/lang/String;)Z", [Value::Ref(key)]) if tag == "obj" => {
+                let [_, id, ptr] = parts else {
+                    return self.unknown_host_call(r);
+                };
+                match self
+                    .exact_mod(id)
+                    .and_then(|m| m.document.get("custom"))
+                    .and_then(|c| c.pointer(ptr))
+                {
+                    Some(serde_json::Value::Object(map)) => Ok(Value::Int(i32::from(
+                        key.as_ref().is_some_and(|k| map.contains_key(k)),
+                    ))),
+                    _ => self.unknown_host_call(r),
+                }
+            }
+            (
+                "get",
+                "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue;",
+                [Value::Ref(key)],
+            ) if tag == "obj" => {
+                let [_, id, ptr] = parts else {
+                    return self.unknown_host_call(r);
+                };
+                match self
+                    .exact_mod(id)
+                    .and_then(|m| m.document.get("custom"))
+                    .and_then(|c| c.pointer(ptr))
+                {
+                    Some(serde_json::Value::Object(map)) => match key {
+                        None => Ok(Value::Ref(None)),
+                        Some(k) => match map.get(k) {
+                            None => Ok(Value::Ref(None)),
+                            Some(val) => Ok(exact_custom_value(id, &push_pointer(ptr, k), val)),
+                        },
+                    },
+                    _ => self.unknown_host_call(r),
+                }
+            }
+            ("get", "(I)Lnet/fabricmc/loader/api/metadata/CustomValue;", [Value::Int(idx)])
+                if tag == "arr" =>
+            {
+                let [_, id, ptr] = parts else {
+                    return self.unknown_host_call(r);
+                };
+                let items = self
+                    .exact_mod(id)
+                    .and_then(|m| m.document.get("custom"))
+                    .and_then(|c| c.pointer(ptr))
+                    .and_then(serde_json::Value::as_array)
+                    .cloned();
+                let Some(items) = items else {
+                    return self.unknown_host_call(r);
+                };
+                if *idx < 0 || (*idx as usize) >= items.len() {
+                    return Err(NativeError::UncaughtException {
+                        class: "java/lang/IndexOutOfBoundsException".into(),
+                        message: Some(format!(
+                            "Index {idx} out of bounds for length {}",
+                            items.len()
+                        )),
+                        frame: None,
+                    });
+                }
+                Ok(exact_custom_value(
+                    id,
+                    &push_pointer(ptr, &idx.to_string()),
+                    &items[*idx as usize],
+                ))
+            }
+            ("iterator", "()Ljava/util/Iterator;", []) if tag == "obj" || tag == "arr" => {
+                let [_, id, ptr] = parts else {
+                    return self.unknown_host_call(r);
+                };
+                self.fabric_exact_paths += 1;
+                let serial = self.fabric_exact_paths.to_string();
+                Ok(Value::Host(HostRef::of_values(
+                    HostKind::FabricExactCustomIter,
+                    &[text(tag), text(id), text(ptr), text(&serial)],
+                )))
+            }
+            _ => self.unknown_host_call(r),
         }
     }
 
@@ -1685,11 +2072,18 @@ mod tests {
             ),
             Value::Ref(None)
         );
-        counted_once(
+        let modmenu = get(
             &mut host,
             &m,
             call(V1_MOD_METADATA, "getCustomValue", CV),
             &[key("modmenu")],
+        );
+        assert_eq!(
+            match &modmenu {
+                Value::Host(h) => h.class(),
+                _ => None,
+            },
+            Some(CUSTOM_VALUE_OBJECT)
         );
         let values = get(
             &mut host,
@@ -1743,11 +2137,14 @@ mod tests {
             ),
             Value::Ref(None)
         );
-        counted_once(
-            &mut host,
-            &values,
-            map("get", "(Ljava/lang/Object;)Ljava/lang/Object;"),
-            &[key("modmenu")],
+        assert_eq!(
+            get(
+                &mut host,
+                &values,
+                map("get", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+                &[key("modmenu")]
+            ),
+            modmenu
         );
         counted_once(
             &mut host,
@@ -2319,6 +2716,209 @@ mod tests {
             "()Lnet/fabricmc/loader/api/metadata/ModMetadata;",
         );
         assert!(host.fabric_exact_instance(&r, &container, &[]).is_none());
+    }
+
+    #[test]
+    fn custom_value_models_all_six_types_singletons_and_errors() {
+        const CV_GET: &str = "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue;";
+        let doc_a = r#"{"schemaVersion":1,"id":"mod_a","version":"1.0.0","custom":{"o":{"k/1~2":"hi","n":42.5,"t":true,"f":false,"z":null},"arr":[1,true,null]}}"#;
+        let doc_b = r#"{"schemaVersion":1,"id":"mod_b","version":"1.0.0","custom":{"t":true,"f":false,"z":null}}"#;
+        let mut host = StdHost::default();
+        host.set_exact_fabric_mods(BTreeMap::from([
+            (
+                "mod_a".to_owned(),
+                exact(doc_a, FabricExactOrigin::Path("/mods/a.jar".into())),
+            ),
+            (
+                "mod_b".to_owned(),
+                exact(doc_b, FabricExactOrigin::Path("/mods/b.jar".into())),
+            ),
+        ]));
+        let ma = metadata("mod_a", false);
+        let mb = metadata("mod_b", false);
+        let obj = answer(
+            &mut host,
+            &ma,
+            call(V1_MOD_METADATA, "getCustomValue", CV_GET),
+            &[text("o")],
+        );
+        assert_eq!(
+            answer(
+                &mut host,
+                &obj,
+                call(
+                    CUSTOM_VALUE_OBJECT,
+                    "getType",
+                    "()Lnet/fabricmc/loader/api/metadata/CustomValue$CvType;"
+                ),
+                &[]
+            ),
+            cv_type_enum("OBJECT")
+        );
+        assert_eq!(
+            answer(
+                &mut host,
+                &obj,
+                call(
+                    CUSTOM_VALUE_IMPL,
+                    "getAsObject",
+                    "()Lnet/fabricmc/loader/api/metadata/CustomValue$CvObject;"
+                ),
+                &[]
+            ),
+            obj
+        );
+        assert_eq!(
+            answer(
+                &mut host,
+                &obj,
+                call(CUSTOM_VALUE_OBJECT, "size", "()I"),
+                &[]
+            ),
+            Value::Int(5)
+        );
+        assert_eq!(
+            answer(
+                &mut host,
+                &obj,
+                call(CUSTOM_VALUE_OBJECT, "containsKey", "(Ljava/lang/String;)Z"),
+                &[text("k/1~2")]
+            ),
+            Value::Int(1)
+        );
+        assert_eq!(
+            answer(
+                &mut host,
+                &obj,
+                call(CUSTOM_VALUE_OBJECT, "containsKey", "(Ljava/lang/String;)Z"),
+                &[Value::Ref(None)]
+            ),
+            Value::Int(0)
+        );
+        let s = answer(
+            &mut host,
+            &obj,
+            call(CUSTOM_VALUE_OBJECT, "get", CV_GET),
+            &[text("k/1~2")],
+        );
+        assert_eq!(
+            answer(
+                &mut host,
+                &s,
+                call(CUSTOM_VALUE_IMPL, "getAsString", "()Ljava/lang/String;"),
+                &[]
+            ),
+            text("hi")
+        );
+        let n = answer(
+            &mut host,
+            &obj,
+            call(CUSTOM_VALUE_OBJECT, "get", CV_GET),
+            &[text("n")],
+        );
+        assert_eq!(
+            answer(
+                &mut host,
+                &n,
+                call(CUSTOM_VALUE_IMPL, "getAsNumber", "()Ljava/lang/Number;"),
+                &[]
+            ),
+            Value::Float(42.5)
+        );
+        // Boolean true/false and null are global singletons across mods.
+        for (k, expected_b) in [("t", Some(1)), ("f", Some(0)), ("z", None)] {
+            let va = answer(
+                &mut host,
+                &obj,
+                call(CUSTOM_VALUE_OBJECT, "get", CV_GET),
+                &[text(k)],
+            );
+            let vb = answer(
+                &mut host,
+                &mb,
+                call(V1_MOD_METADATA, "getCustomValue", CV_GET),
+                &[text(k)],
+            );
+            assert_eq!(va, vb, "singleton {k}");
+            if let Some(b) = expected_b {
+                assert_eq!(
+                    answer(
+                        &mut host,
+                        &va,
+                        call(CUSTOM_VALUE_IMPL, "getAsBoolean", "()Z"),
+                        &[]
+                    ),
+                    Value::Int(b)
+                );
+            }
+        }
+        // Wrong conversion throws Fabric 0.20.1's exact ClassCastException message.
+        let err = host
+            .fabric_exact_instance(
+                &call(CUSTOM_VALUE_IMPL, "getAsString", "()Ljava/lang/String;"),
+                &n,
+                &[],
+            )
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                NativeError::UncaughtException { ref class, ref message, .. }
+                if class == "java/lang/ClassCastException" && message.as_deref() == Some("can't convert NUMBER to String")
+            ),
+            "{err:?}"
+        );
+        // Array bounds and iterator entries.
+        let arr = answer(
+            &mut host,
+            &ma,
+            call(V1_MOD_METADATA, "getCustomValue", CV_GET),
+            &[text("arr")],
+        );
+        assert_eq!(
+            answer(
+                &mut host,
+                &arr,
+                call(CUSTOM_VALUE_ARRAY, "size", "()I"),
+                &[]
+            ),
+            Value::Int(3)
+        );
+        let oob = host
+            .fabric_exact_instance(
+                &call(
+                    CUSTOM_VALUE_ARRAY,
+                    "get",
+                    "(I)Lnet/fabricmc/loader/api/metadata/CustomValue;",
+                ),
+                &arr,
+                &[Value::Int(3)],
+            )
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(
+                oob,
+                NativeError::UncaughtException { ref class, ref message, .. }
+                if class == "java/lang/IndexOutOfBoundsException"
+                    && message.as_deref() == Some("Index 3 out of bounds for length 3")
+            ),
+            "{oob:?}"
+        );
+        let Value::Host(arr_iter) = answer(
+            &mut host,
+            &arr,
+            call(CUSTOM_VALUE_ARRAY, "iterator", "()Ljava/util/Iterator;"),
+            &[],
+        ) else {
+            panic!("expected iter handle");
+        };
+        assert!(matches!(
+            host.fabric_exact_custom_iter_entries(&arr_iter),
+            Some(FabricExactCustomIterEntries::Array(items)) if items.len() == 3
+        ));
+        assert_eq!(host.unknown_host_call_count(), 0);
     }
 
     struct Lines;

@@ -594,6 +594,37 @@ public class Probe implements ModInitializer {{
             throw new AssertionError("an empty map took a value");
         }} catch (UnsupportedOperationException expected) {{
         }}
+        // Present custom values and `getCustomValues()` map are exact JDK + CustomValueImpl$* objects.
+        var fullMeta = FabricLoader.getInstance().getModContainer("modmeta_full").get().getMetadata();
+        try {{
+            fullMeta.getCustomValues().put("k", null);
+            throw new AssertionError("mod getCustomValues() accepted put");
+        }} catch (UnsupportedOperationException expected) {{
+        }}
+        var modmenuObj = fullMeta.getCustomValue("modmenu").getAsObject();
+        var badgesArr = modmenuObj.get("badges").getAsArray();
+        // Iterable default methods (`forEach`, `spliterator`) delegate to exact `iterator()`.
+        var seenBadges = new java.util.ArrayList<String>();
+        badgesArr.forEach(v -> seenBadges.add(v.getAsString()));
+        if (!seenBadges.equals(java.util.List.of("library")))
+            throw new AssertionError("CvArray.forEach: " + seenBadges);
+        var seenKeys = new java.util.ArrayList<String>();
+        modmenuObj.forEach(e -> seenKeys.add(e.getKey()));
+        if (!seenKeys.equals(java.util.List.of("badges")))
+            throw new AssertionError("CvObject.forEach: " + seenKeys);
+        try {{
+            var it = badgesArr.iterator();
+            it.next();
+            it.remove();
+            throw new AssertionError("CvArray.iterator().remove() succeeded");
+        }} catch (UnsupportedOperationException expected) {{
+        }}
+        try {{
+            var it = modmenuObj.iterator();
+            it.next().setValue(fullMeta.getCustomValue(""));
+            throw new AssertionError("CvObject entry.setValue() succeeded");
+        }} catch (UnsupportedOperationException expected) {{
+        }}
         // `V1ModMetadata.getType()` is `ldc "fabric"` in 0.20.1: the interned literal.
         if (FabricLoader.getInstance().getModContainer("modmeta_full").get().getMetadata().getType() != "fabric")
             throw new AssertionError("getType() is not the interned literal");
@@ -630,11 +661,6 @@ public class Counted implements DedicatedServerModInitializer {
         kept = loader.getModContainer("minecraft").get().getRootPaths();
         kept = loader.getModContainer("fabricloader").get().getOrigin();
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getAuthors();
-        // realpack-r5: a value the document has is a `CustomValueImpl` HotSpot does not build.
-        kept = loader.getModContainer("modmeta_full").get().getMetadata().getCustomValue("modmenu");
-        kept = loader.getModContainer("modmeta_full").get().getMetadata().getCustomValues().get("modmenu");
-        // realpack-r5b: a mod's map is not modelled past its reads: a `put` is counted.
-        kept = loader.getModContainer("modmeta_full").get().getMetadata().getCustomValues().put("k", null);
         // A counted `String` cannot be a placeholder: the call throws once counted.
         try {
             kept = loader.getModContainer("modmeta_zeros").get().toString();
@@ -724,20 +750,6 @@ public class Counted implements DedicatedServerModInitializer {
             ),
             (
                 "net/fabricmc/loader/impl/ModContainerImpl#toString()Ljava/lang/String;".to_owned(),
-                1
-            ),
-            (
-                "net/fabricmc/loader/impl/metadata/AbstractModMetadata#getCustomValue(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue;"
-                    .to_owned(),
-                1
-            ),
-            (
-                "java/util/Map#get(Ljava/lang/Object;)Ljava/lang/Object;".to_owned(),
-                1
-            ),
-            (
-                "java/util/Map#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
-                    .to_owned(),
                 1
             ),
         ]),

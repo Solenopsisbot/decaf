@@ -65,6 +65,9 @@ pub(super) struct Route {
     /// keeps in a field, so repeated reads are one Java object. The bridge encodes such an
     /// answer once per receiver (`State::stored_string`).
     pub(super) stored_string: bool,
+    /// The real member answers a boxed `Double` its receiver keeps in a final field
+    /// (`CustomValueImpl$NumberImpl.value`), so repeated reads are one Java `Double` object.
+    pub(super) stored_double: bool,
     /// The real member answers a `String` constant (an `ldc` literal, which the JVM interns), so
     /// every call, on every receiver, is the one interned object a mod's own `"..."` literal is
     /// too. The bridge encodes such an answer with `String#intern` (`Produced::Interned`).
@@ -278,6 +281,7 @@ impl Route {
                 && desc
                     == "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;",
             stored_string: stored_string(spec.kind, &spec.member),
+            stored_double: stored_double(spec.kind, &spec.member),
             interned_string: interned_string(spec.kind, &spec.member),
             kind: spec.kind,
             member: spec.member,
@@ -852,6 +856,10 @@ const STORED_STRING_ACCESSORS: &[(&str, &str)] = &[
         "net/fabricmc/loader/impl/metadata/ModOriginImpl",
         "getParentSubLocation",
     ),
+    (
+        "net/fabricmc/loader/impl/metadata/CustomValueImpl",
+        "getAsString",
+    ),
 ];
 
 /// Accessors that answer an interned `String` constant, so their answer is one object across
@@ -876,6 +884,16 @@ fn interned_string(kind: RouteKind, member: &MethodRef) -> bool {
     kind == RouteKind::Virtual
         && member.descriptor == "()Ljava/lang/String;"
         && INTERNED_STRING_ACCESSORS.contains(&(member.owner.as_str(), member.name.as_str()))
+}
+
+/// Whether a route's answer is a `Double` the real JVM keeps in a final field (checked with
+/// `javap -c -p` on `fabric-loader-0.20.1.jar`: `CustomValueImpl$NumberImpl.value` is stored once
+/// in its constructor and returned by `CustomValueImpl.getAsNumber()`).
+fn stored_double(kind: RouteKind, member: &MethodRef) -> bool {
+    kind == RouteKind::Virtual
+        && member.owner == "net/fabricmc/loader/impl/metadata/CustomValueImpl"
+        && member.name == "getAsNumber"
+        && member.descriptor == "()Ljava/lang/Number;"
 }
 
 /// Whether a route's answer is a `String` the real JVM keeps in a field (see
@@ -1227,7 +1245,7 @@ mod tests {
     /// Everything a call reads of a route.
     fn summary(r: &Route) -> String {
         format!(
-            "{:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {} {:?} {} {:?} {} {} {}",
+            "{:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {} {:?} {} {:?} {} {} {} {}",
             r.kind,
             r.member,
             r.params,
@@ -1245,6 +1263,7 @@ mod tests {
             r.interface_member,
             r.registration_returns_value,
             r.stored_string,
+            r.stored_double,
             r.interned_string,
         )
     }
