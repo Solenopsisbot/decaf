@@ -150,6 +150,15 @@ final class Models {
             String url = (String) Boundary.model(owner, name, desc, new String[] {args[0].toString()});
             return url == null ? null : url(URI.create(url), url);
         }
+        if (name.equals("findClass") && (owner.equals("org/spongepowered/asm/service/IClassProvider")
+                || owner.equals(Policy.MIXIN_SERVICE))) {
+            return mixinFindClass(loader, owner, desc, args);
+        }
+        // Realpack-r20 (Policy.serviceClassExact): a resource read through the Mixin service's
+        // class would be Decaf's runtime's; Knot's class reads the loader jar's. Counted.
+        if (owner.equals("java/lang/Class") && Boundary.isMixinServiceClass(args[0])) {
+            return Boundary.counted(owner, name, desc, name.equals("getResource") ? URL.class : java.io.InputStream.class);
+        }
         if (owner.endsWith("ClassLoader") || owner.equals("java/lang/Class") || args.length > 0 &&
                 args[0] instanceof ClassLoader) return resource(name, args);
         if (args[0] instanceof File file) {
@@ -448,6 +457,34 @@ final class Models {
             system.properties = properties;
         }
         return system.properties;
+    }
+
+    /**
+     * Realpack-r20 (docs/hotspot/mixin.md, "The service's class"): a mod's
+     * {@code IClassProvider#findClass} on Decaf's Mixin service, as Knot's
+     * {@code MixinServiceKnot} answers it: {@code findClass(name)} is
+     * {@code getTargetClassLoader().loadClass(name)} and {@code findClass(name, initialize)} is
+     * {@code Class.forName(name, initialize, getTargetClassLoader())}, where Knot's target loader
+     * is Decaf's mod class loader (the caller's). The two-argument form initializes as a mod's own
+     * {@code Class.forName} does here (only a class that loader defines). Unlike Mixin's own calls
+     * ({@code Service.findClass}, H7), the class is only handed to the mod: whatever the mod then
+     * does with it (a constructor, a method) is its own call, gated as any other. A name in
+     * Decaf's runtime is refused, as everywhere in the service (H7). Any other receiver (a mod's
+     * own {@code IClassProvider}) is counted.
+     */
+    private static Object mixinFindClass(ClassLoader loader, String owner, String desc, Object[] args)
+            throws ClassNotFoundException {
+        if (args[0] == null || !Boundary.isMixinServiceClass(args[0].getClass())) {
+            if (args[0] == null) throw new NullPointerException();
+            return Boundary.counted(owner, "findClass", desc, Class.class);
+        }
+        String binaryName = (String) args[1];
+        if (binaryName != null && DecafNames.isDecafName(binaryName)) {
+            throw Bridge.refuse("Mixin service findClass " + binaryName);
+        }
+        if (args.length == 2) return loader.loadClass(binaryName);
+        Class<?> type = Class.forName(binaryName, false, loader);
+        return (boolean) args[2] && type.getClassLoader() == loader ? Class.forName(binaryName, true, loader) : type;
     }
 
     private static Object resource(String name, Object[] args) {

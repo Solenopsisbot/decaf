@@ -279,7 +279,8 @@ final class LibraryPolicy {
      * else counts: option writes ({@code setOption(DEBUG_EXPORT, true)} made Mixin's exporter
      * write every woven class into the host's working directory), the rest of the transformer
      * and its extension registry, the class provider, resources, the audit trail, bootstrap,
-     * and Mixin's file and print helpers.
+     * and Mixin's file and print helpers. (Realpack-r20 lets through the service members whose
+     * answers are Knot's, the class provider among them; see "IMixinService" below.)
      */
     private static Action mixin(String owner, String name, String type) {
         if (!owner.startsWith("org/spongepowered/asm/")) return Action.COUNT;
@@ -316,13 +317,44 @@ final class LibraryPolicy {
         // plugin then does with it, every `ILogger` member and the `Level` it names, passes
         // too. A mod's own `ILogger` is the mod's code and runs sandboxed as any other.
         if (rest.equals("logging/ILogger") || rest.equals("logging/Level")) return Action.PASS;
+        // Realpack-r20 (docs/hotspot/mixin.md, "The service's class"): Decaf's service is
+        // `net.fabricmc.loader.impl.launch.knot.MixinServiceKnot`, Fabric Loader 0.20.1's name
+        // and shape, and a member passes where its answer is the real one's (javap of the 0.20.1
+        // class): the providers and the tracker are the service itself (`return this`), the
+        // phase, the compatibility levels, the audit trail (null), the feature validator
+        // (ALLOW_ALL), the platform agents (`Collections.singletonList` of the default agent)
+        // and the mixin containers (`Collections.emptyList()`) are constants, and `prepare`,
+        // `init`, `beginPhase` and `checkEnv` do nothing on either. What still counts: `offer`
+        // (it replaces Mixin's transformer), the re-entrance lock (a mod could hold Mixin's own),
+        // the primary container (Knot's is the loader jar's URI, Decaf's virtual), the advice
+        // provider (Knot's names the loader version), and resources (H7's model, not Knot's).
         if (rest.equals("service/IMixinService")) {
             return switch (name) {
-                case "getBytecodeProvider", "getName", "getSideName", "isValid", "getLogger" -> Action.PASS;
+                case "getBytecodeProvider", "getName", "getSideName", "isValid", "getLogger", "getClassProvider",
+                        "getClassTracker", "getTransformerProvider", "getInitialPhase", "getMinCompatibilityLevel",
+                        "getMaxCompatibilityLevel", "getAuditTrail", "getFeatureValidator", "getPlatformAgents",
+                        "getMixinContainers", "prepare", "init", "beginPhase", "checkEnv" -> Action.PASS;
                 default -> Action.COUNT;
             };
         }
         if (rest.equals("service/IClassBytecodeProvider")) return name.equals("getClassNode") ? Action.PASS : Action.COUNT;
+        // Realpack-r20: `findClass` is Knot's `getTargetClassLoader().loadClass(name)` (and
+        // `Class.forName(name, initialize, targetLoader)`), which the boundary models over the
+        // mod's own loader for Decaf's service (`Models`, "mixinFindClass"; any other receiver
+        // counts). `findAgentClass` loads from the loader's own class path (Knot's app loader),
+        // which Decaf does not have: counted, as is `getClassPath`.
+        if (rest.equals("service/IClassProvider")) {
+            return name.equals("findClass") ? Action.MODEL : Action.COUNT;
+        }
+        // Knot's tracker: `registerInvalidClass` does nothing and `getClassRestrictions` is "";
+        // `isClassLoaded` asks Knot's class loader, which Decaf's owners only approximate.
+        if (rest.equals("service/IClassTracker")) {
+            return name.equals("registerInvalidClass") || name.equals("getClassRestrictions")
+                    ? Action.PASS : Action.COUNT;
+        }
+        // Knot's transformer provider: no transformers (`Collections.emptyList()`), and an
+        // exclusion does nothing; Decaf's are the same.
+        if (rest.equals("service/ITransformerProvider")) return Action.PASS;
         if (rest.equals("util/Bytecode")) {
             return name.startsWith("dump") || name.startsWith("print") ? Action.COUNT : Action.PASS;
         }

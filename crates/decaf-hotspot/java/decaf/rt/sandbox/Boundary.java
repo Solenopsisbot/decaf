@@ -45,6 +45,7 @@ public final class Boundary {
         static final MethodHandle RECEIVER_TARGET;
         static final MethodHandle REFLECTION_PASSES;
         static final MethodHandle RUNS_DIRECT;
+        static final MethodHandle NOT_MIXIN_SERVICE_CLASS;
 
         static {
             try {
@@ -58,6 +59,8 @@ public final class Boundary {
                 REFLECTION_PASSES = lookup.findVirtual(Site.class, "reflectionPasses",
                         MethodType.methodType(boolean.class, Member.class, Object.class));
                 RUNS_DIRECT = lookup.findVirtual(Site.class, "runsDirect",
+                        MethodType.methodType(boolean.class, Object.class));
+                NOT_MIXIN_SERVICE_CLASS = lookup.findStatic(Boundary.class, "notMixinServiceClass",
                         MethodType.methodType(boolean.class, Object.class));
             } catch (ReflectiveOperationException e) {
                 throw new ExceptionInInitializerError(e);
@@ -401,6 +404,28 @@ public final class Boundary {
         throw new NullPointerException();
     }
 
+    /**
+     * Realpack-r20 (Policy.serviceClassExact): whether {@code type} is Decaf's Mixin service
+     * class, {@code net.fabricmc.loader.impl.launch.knot.MixinServiceKnot} as the runtime's own
+     * loader defines it (by name and loader, so the sandbox never loads Mixin to ask).
+     */
+    static boolean isMixinServiceClass(Object type) {
+        return type instanceof Class<?> c && c.getClassLoader() == Boundary.class.getClassLoader()
+                && c.getName().equals(MIXIN_SERVICE_NAME);
+    }
+
+    private static final String MIXIN_SERVICE_NAME = Policy.MIXIN_SERVICE.replace('/', '.');
+
+    private static boolean notMixinServiceClass(Object receiver) {
+        return !isMixinServiceClass(receiver);
+    }
+
+    /** Whether the runtime declares {@code type}: {@code decaf/...}, or the Mixin service under Fabric's name. */
+    private static boolean runtimeDeclared(Class<?> type) {
+        String name = internal(type);
+        return name.startsWith("decaf/") || name.equals(Policy.MIXIN_SERVICE) && isMixinServiceClass(type);
+    }
+
     private static boolean sameReceiverClass(Class<?> expected, Object receiver) {
         return receiver != null && receiver.getClass() == expected;
     }
@@ -479,6 +504,13 @@ public final class Boundary {
                     owner.equals("java/lang/reflect/Method") && name.equals("invoke"))) {
                 MethodHandle test = Handles.REFLECTION_PASSES.bindTo(this)
                         .asType(MethodType.methodType(boolean.class, type.parameterType(0), Object.class));
+                callSite = new ConstantCallSite(MethodHandles.guardWithTest(test, original.asType(type), slow));
+            } else if (plan == Action.GUARD && kind != 1 && owner.equals("java/lang/Class")
+                    && !name.equals("newInstance")) {
+                // Realpack-r20 (Policy.serviceClassExact): a `Class` member that may differ on
+                // the Mixin service's class runs as written on every other receiver.
+                MethodHandle test = Handles.NOT_MIXIN_SERVICE_CLASS
+                        .asType(MethodType.methodType(boolean.class, type.parameterType(0)));
                 callSite = new ConstantCallSite(MethodHandles.guardWithTest(test, original.asType(type), slow));
             } else {
                 callSite = new ConstantCallSite(slow);
@@ -667,6 +699,10 @@ public final class Boundary {
                 }
             } else if (isStatic && owner.equals("java/lang/invoke/MethodHandles")) {
                 requireLocal((Class<?>) args[0]);
+            } else if (owner.equals("java/lang/Class") && !name.equals("newInstance") && isMixinServiceClass(receiver)) {
+                // Realpack-r20: what reflection sees of the Mixin service's class beyond its
+                // name and shape (Policy.serviceClassExact) is Decaf's: counted.
+                return counted(owner, name, desc, result);
             } else if (receiver instanceof Class<?> target && name.equals("newInstance")) {
                 if (action(target, "<init>", "()V") != Action.PASS || shim(target)) {
                     throw Bridge.refuse(internal(target) + "#<init>()V");
@@ -856,14 +892,14 @@ public final class Boundary {
      * its own (refusing) declaration.
      */
     private static Method published(Method method) {
-        if (method == null || !internal(method.getDeclaringClass()).startsWith("decaf/")) return method;
+        if (method == null || !runtimeDeclared(method.getDeclaringClass())) return method;
         String desc = descriptor(method);
         Set<Class<?>> seen = new HashSet<>();
         Deque<Class<?>> queue = new ArrayDeque<>(List.of(method.getDeclaringClass()));
         while (!queue.isEmpty()) {
             Class<?> type = queue.poll();
             if (!seen.add(type)) continue;
-            if (!internal(type).startsWith("decaf/")) {
+            if (!runtimeDeclared(type)) {
                 for (Method candidate : type.getDeclaredMethods()) {
                     int modifiers = candidate.getModifiers();
                     if (!Modifier.isStatic(modifiers) && !Modifier.isPrivate(modifiers)

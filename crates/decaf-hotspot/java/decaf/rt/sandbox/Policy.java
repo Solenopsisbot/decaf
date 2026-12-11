@@ -99,7 +99,66 @@ final class Policy {
             "java/nio/charset/CharsetDecoder#isCharsetDetected()Z",
             "java/nio/charset/CharsetDecoder#detectedCharset()Ljava/nio/charset/Charset;");
 
+    /**
+     * Realpack-r20 (docs/hotspot/mixin.md, "The service's class"): Decaf's Mixin service, under
+     * Fabric Loader 0.20.1's name. It is Decaf's runtime ({@link #internal}), and a mod's call
+     * that names it as the owner gets the policy of the member it implements ({@link #mixinService}).
+     */
+    static final String MIXIN_SERVICE = "net/fabricmc/loader/impl/launch/knot/MixinServiceKnot";
+
+    /**
+     * A call naming the service's class as its owner (a mod that casts to
+     * {@code MixinServiceKnot}, as it could on Fabric): an interface member has that interface's
+     * policy (LibraryPolicy), and {@code Object}'s members their own (the service overrides none
+     * of them, as Knot's does not). Knot's own {@code getClassBytes} reads Knot's transformed
+     * bytes, which Decaf does not have: counted. A new service, and the package-private
+     * {@code getTransformer()}, are refused.
+     */
+    private static Action mixinService(String name, String type) {
+        String api = "org/spongepowered/asm/service/";
+        return switch (name) {
+            case "toString", "hashCode", "equals", "getClass", "wait", "notify", "notifyAll" ->
+                    direct("java/lang/Object", name, type);
+            case "getClassBytes" -> Action.COUNT;
+            case "<init>", "getTransformer" -> Action.REFUSE;
+            case "getClassNode" -> LibraryPolicy.action(api + "IClassBytecodeProvider", name, type);
+            case "getClassPath", "findClass", "findAgentClass" -> LibraryPolicy.action(api + "IClassProvider", name, type);
+            case "registerInvalidClass", "isClassLoaded", "getClassRestrictions" ->
+                    LibraryPolicy.action(api + "IClassTracker", name, type);
+            case "getTransformers", "getDelegatedTransformers", "addTransformerExclusion" ->
+                    LibraryPolicy.action(api + "ITransformerProvider", name, type);
+            default -> LibraryPolicy.action(api + "IMixinService", name, type);
+        };
+    }
+
+    /**
+     * Realpack-r20: the {@code Class} members whose answer for the service's class is the real
+     * {@code MixinServiceKnot}'s, because the class has its name, modifiers ({@code public},
+     * not final), superclass, interfaces in their order, no type parameters, no class
+     * annotations and no enclosing class. Every other {@code Class} member is a GUARD site
+     * ({@link Boundary}): it runs as written on any other class, and is counted on the
+     * service's, whose declared members, loader, protection domain, package, module, nest and
+     * resources are Decaf's.
+     */
+    static boolean serviceClassExact(String name) {
+        return switch (name) {
+            case "getName", "getSimpleName", "getCanonicalName", "getTypeName", "getPackageName",
+                    "getSuperclass", "getGenericSuperclass", "getInterfaces", "getGenericInterfaces",
+                    "getModifiers", "getAccessFlags", "isInterface", "isArray", "isPrimitive", "isEnum",
+                    "isRecord", "isAnnotation", "isSynthetic", "isHidden", "isAnonymousClass", "isLocalClass",
+                    "isMemberClass", "isSealed", "getDeclaringClass", "getEnclosingClass", "getComponentType",
+                    "componentType", "arrayType", "isInstance", "isAssignableFrom", "cast", "asSubclass",
+                    "getTypeParameters", "getEnumConstants", "descriptorString", "toString", "toGenericString",
+                    "hashCode", "equals", "getAnnotations", "getDeclaredAnnotations", "getAnnotation",
+                    "getDeclaredAnnotation", "isAnnotationPresent", "getAnnotationsByType",
+                    "getDeclaredAnnotationsByType", "getClass", "forName", "newInstance", "wait", "notify",
+                    "notifyAll" -> true;
+            default -> false;
+        };
+    }
+
     static Action direct(String owner, String name, String type) {
+        if (owner.equals(MIXIN_SERVICE)) return mixinService(name, type);
         if (name.equals("printStackTrace") && type.equals("()V") && jdk(owner) &&
                 !internal(owner) && Audited.throwable(owner)) return Action.MODEL;
         if (name.equals("<init>") && jdk(owner) && !internal(owner) && Audited.throwable(owner)) return Action.PASS;
@@ -294,8 +353,10 @@ final class Policy {
                         "getMethods", "getMethod", "getDeclaredMethods", "getDeclaredMethod", "getFields", "getField",
                         "getDeclaredFields", "getDeclaredField", "getConstructor", "getConstructors",
                         "getDeclaredConstructor", "getDeclaredConstructors", "getEnumConstants",
-                        "desiredAssertionStatus", "descriptorString", "toString" -> Action.PASS;
-                default -> Action.PASS;
+                        "desiredAssertionStatus", "descriptorString", "toString" ->
+                        serviceClassExact(name) ? Action.PASS : Action.GUARD;
+                // Realpack-r20: counted on the Mixin service's class (serviceClassExact).
+                default -> serviceClassExact(name) ? Action.PASS : Action.GUARD;
             };
             case "java/nio/charset/Charset" -> switch (name) {
                 case "defaultCharset" -> Action.MODEL;
@@ -546,6 +607,7 @@ final class Policy {
     }
 
     static boolean internal(String owner) {
-        return owner.startsWith("decaf/rt/") || owner.startsWith("jdk/internal/") || owner.startsWith("sun/misc/");
+        return owner.startsWith("decaf/rt/") || owner.startsWith("jdk/internal/") || owner.startsWith("sun/misc/")
+                || owner.equals(MIXIN_SERVICE);
     }
 }

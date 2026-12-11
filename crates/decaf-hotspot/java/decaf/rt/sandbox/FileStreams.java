@@ -139,9 +139,12 @@ public final class FileStreams {
         }
         if (type == null) return type;
         if (type.getEnclosingClass() != FileStreams.class) {
-            // Review r19 B2: the Mixin service and its logger (`decaf.rt.mixin.impl.*`), which
-            // `MixinService.getService()` and `getLogger` hand mods uncounted, would leak a
-            // `decaf.` name where Fabric's are `MixinServiceKnot`/`MixinLogger`: counted.
+            // Review r19 B2: the Mixin logger (`decaf.rt.mixin.impl.Log`), which the service's
+            // `getLogger` hands mods uncounted, would leak a `decaf.` name where Fabric's is
+            // `MixinLogger`: counted. (Realpack-r20: the service itself is
+            // `net.fabricmc.loader.impl.launch.knot.MixinServiceKnot`, Fabric's name and shape,
+            // and its class passes; what reflection sees beyond that is counted at the boundary,
+            // Policy.serviceClassExact.)
             // (Other `decaf.` classes a mod can reach are other lanes' documented residuals,
             // e.g. the bridge's `decaf.impl.carrier.*` carriers; placeholders and
             // `decaf.rt.Refused` only follow a counted call.)
