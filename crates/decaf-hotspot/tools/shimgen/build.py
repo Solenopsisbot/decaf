@@ -88,6 +88,9 @@ def main():
     parser.add_argument('--neoforge-rules', type=Path, action='append', default=[], metavar='MOD_JAR',
                         help="Include the access transformers declared by this mod and its nested jars")
     parser.add_argument('--classpath', default='', help="Real libraries used for host-value adapters")
+    parser.add_argument('--abi', choices=('lanes', 'boxed'), default='lanes',
+                        help="Stub call ABI: H2's lanes where the runtime Bridge has them (default), or the "
+                             "boxed Bridge.call ABI every stub of the pinned Fabric release uses")
     args = parser.parse_args()
     args.out = args.out.resolve()
     args.api = [path.resolve() for path in args.api]
@@ -163,7 +166,8 @@ def main():
                             here / 'neoforge/NeoForgeSurface.java'], check=True)
             subprocess.run(['java', '-cp', tool_cp, 'decaf.tools.NeoForgeSurface', stage, *inputs], check=True, cwd=stage)
             inputs.insert(0, stage / 'neo-surface.jar')
-        subprocess.run(['java', '-Xmx1800m', '-cp', os.pathsep.join(filter(None, [str(classes), args.classpath])),
+        subprocess.run(['java', '-Xmx1800m', f'-Ddecaf.shimgen.abi={args.abi}',
+                        '-cp', os.pathsep.join(filter(None, [str(classes), args.classpath])),
                         'decaf.rt.ShimGen', '--full', stage, *inputs], check=True, cwd=stage)
         (stage / 'sources.json').write_text(json.dumps(origins, indent=2) + '\n')
         for name in ('shims.jar', 'facts.txt', 'sources.json'):

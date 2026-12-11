@@ -300,7 +300,6 @@ public final class ShimGen {
     }
 
     final Map<String, String> externalRoots = new HashMap<>();
-    final Map<String, Set<String>> safeLibraryConstructors = new HashMap<>();
 
     String externalRoot(Cls cls) {
         var chain = new ArrayList<String>();
@@ -328,62 +327,227 @@ public final class ShimGen {
         return ins instanceof LoadInstruction load && load.typeKind() == TypeKind.REFERENCE && load.slot() == 0;
     }
 
-    /** A library constructor that calls Object() and only stores its arguments or literals
-     * into its own fields cannot start a thread, perform I/O, or enter a mod callback. */
-    static boolean dataOnlyConstructor(MethodModel method) {
+    /** Static methods a copied constructor prologue may call, by exact owner, name and
+     * descriptor. Each is pure: it reads only its arguments and constants and returns a value,
+     * with no state of its own to change, so computing it in the shim computes what the game
+     * computes. Every entry is justified from its bytecode in docs/hotspot/shims.md
+     * ("Constructor prologues"); add one only with that proof. */
+    static final Set<String> PURE_STATICS = Set.of(
+            // commons-lang3 3.20.0: `getstatic ESCAPE_JAVA; aload_0; invokevirtual
+            // CharSequenceTranslator.translate(CharSequence)String; areturn`. ESCAPE_JAVA is a
+            // static final translator built once by <clinit>; translate answers null for null and
+            // otherwise writes into a fresh StringWriter and returns its text.
+            "org/apache/commons/lang3/StringEscapeUtils.escapeJava(Ljava/lang/String;)Ljava/lang/String;");
+
+    /** Library objects a copied prologue may allocate as an argument, by exact constructor. Each
+     * must also pass {@link #libraryConstructorSafe}, so it only fills its own new object. */
+    static final Set<String> PURE_NEW = Set.of(
+            // JDK 25: `super(); this.elementData = DEFAULTCAPACITY_EMPTY_ELEMENTDATA;`
+            // (AbstractList(): `super(); this.modCount = 0;`; AbstractCollection(): `super();`).
+            "java/util/ArrayList.<init>()V");
+
+    static String key(String owner, String name, String desc) { return owner + "." + name + desc; }
+
+    static final Map<String, Boolean> safeLibraryConstructors = new HashMap<>();
+
+    /** A library constructor that cannot start a thread, perform I/O, or enter a mod callback:
+     * a JDK throwable's, or one that passes only its arguments and literals to a constructor of
+     * its direct superclass that is itself safe (ending at {@code Object()}), then only stores its
+     * arguments, literals or its own class's static final fields into its own fields. */
+    static boolean libraryConstructorSafe(String owner, String desc) {
+        if (owner.equals("java/lang/Object")) return desc.equals("()V");
+        String k = key(owner, INIT_NAME, desc);
+        Boolean known = safeLibraryConstructors.get(k);
+        if (known != null) return known;
+        safeLibraryConstructors.put(k, false);
+        boolean safe = false;
+        try (var in = ShimGen.class.getClassLoader().getResourceAsStream(owner + ".class")) {
+            if (in != null) {
+                var model = CF.parse(in.readAllBytes());
+                boolean throwable = owner.startsWith("java/") && Throwable.class.isAssignableFrom(
+                        Class.forName(owner.replace('/', '.'), false, null));
+                for (var method : model.methods())
+                    if (method.methodName().equalsString(INIT_NAME) && method.methodType().equalsString(desc))
+                        safe = throwable || dataOnlyConstructor(model, method);
+            }
+        } catch (ClassNotFoundException ignored) {
+            // The JDK bootstrap loader cannot supply this class.
+        } catch (IOException e) { throw new UncheckedIOException(e); }
+        safeLibraryConstructors.put(k, safe);
+        return safe;
+    }
+
+    static boolean dataOnlyConstructor(ClassModel model, MethodModel method) {
         if (method.code().isEmpty() || !method.code().get().exceptionHandlers().isEmpty()) return false;
         var ops = method.code().get().elementStream().filter(Instruction.class::isInstance)
                 .map(Instruction.class::cast).toList();
-        if (ops.size() < 3 || ops.getLast().opcode() != Opcode.RETURN || !loadsThis(ops.getFirst())
-                || !(ops.get(1) instanceof InvokeInstruction init) || init.opcode() != Opcode.INVOKESPECIAL
-                || !init.owner().asSymbol().equals(CD_Object) || !init.name().equalsString(INIT_NAME)
-                || !init.typeSymbol().equals(MTD_void) || (ops.size() - 3) % 3 != 0) return false;
-        for (int i = 2; i < ops.size() - 1; i += 3) {
-            if (!loadsThis(ops.get(i)) || !localOrLiteral(ops.get(i + 1))
-                    || !(ops.get(i + 2) instanceof FieldInstruction field) || field.opcode() != Opcode.PUTFIELD
-                    || !field.owner().equals(method.parent().orElseThrow().thisClass())) return false;
+        if (ops.size() < 3 || ops.getLast().opcode() != Opcode.RETURN || !loadsThis(ops.getFirst())) return false;
+        int i = 1;
+        while (i < ops.size() && localOrLiteral(ops.get(i)) && !loadsThis(ops.get(i))) i++;
+        String sup = model.superclass().map(java.lang.classfile.constantpool.ClassEntry::asInternalName).orElse(null);
+        if (i >= ops.size() || !(ops.get(i) instanceof InvokeInstruction init) || init.opcode() != Opcode.INVOKESPECIAL
+                || !init.name().equalsString(INIT_NAME) || !init.owner().asInternalName().equals(sup)
+                || init.typeSymbol().parameterCount() != i - 1
+                || !libraryConstructorSafe(sup, init.type().stringValue())) return false;
+        int stores = i + 1;
+        if ((ops.size() - 1 - stores) % 3 != 0) return false;
+        for (int j = stores; j < ops.size() - 1; j += 3) {
+            if (!loadsThis(ops.get(j)) || !(localOrLiteral(ops.get(j + 1)) || ownStaticFinal(model, ops.get(j + 1)))
+                    || !(ops.get(j + 2) instanceof FieldInstruction field) || field.opcode() != Opcode.PUTFIELD
+                    || !field.owner().equals(model.thisClass())) return false;
         }
         return true;
     }
 
-    static Set<String> inspectLibrary(String name) {
-        var allowed = new HashSet<String>();
-        try (var in = ShimGen.class.getClassLoader().getResourceAsStream(name + ".class")) {
-            if (in == null) return allowed;
-            boolean throwable = name.startsWith("java/") && Throwable.class.isAssignableFrom(
-                    Class.forName(name.replace('/', '.'), false, null));
-            for (var method : CF.parse(in.readAllBytes()).methods())
-                if (method.methodName().equalsString(INIT_NAME) && (throwable || dataOnlyConstructor(method)))
-                    allowed.add(method.methodType().stringValue());
-        } catch (ClassNotFoundException ignored) {
-            // The JDK bootstrap loader cannot supply this class.
-        } catch (IOException e) { throw new UncheckedIOException(e); }
-        return allowed;
+    /** A read of one of the class's own static final fields: no code runs but its own initializer. */
+    static boolean ownStaticFinal(ClassModel model, Instruction ins) {
+        return ins instanceof FieldInstruction f && f.opcode() == Opcode.GETSTATIC && f.owner().equals(model.thisClass())
+                && model.fields().stream().anyMatch(d -> d.fieldName().equals(f.name()) && d.fieldType().equals(f.type())
+                        && (d.flags().flagsMask() & (ACC_STATIC | ACC_FINAL)) == (ACC_STATIC | ACC_FINAL));
     }
 
-    /** Project the actual arguments of a direct safe super call, including e.g. the
-     * constant changesType boolean supplied by a data fixer. Discard the original body. */
-    boolean emitExternalSuper(CodeBuilder c, Cls cls, MethodModel method) {
-        if (sources.containsKey(cls.sup()) || !method.code().orElseThrow().exceptionHandlers().isEmpty()) return false;
-        var allowed = safeLibraryConstructors.computeIfAbsent(cls.sup(), ShimGen::inspectLibrary);
-        if (allowed.isEmpty()) return false;
-        List<Instruction> arguments = new ArrayList<>();
-        for (var element : method.code().orElseThrow()) {
-            if (!(element instanceof Instruction ins)) continue;
-            if (localOrLiteral(ins)) { arguments.add(ins); continue; }
-            if (arguments.isEmpty() || !loadsThis(arguments.getFirst()) || !(ins instanceof InvokeInstruction target)
-                    || target.opcode() != Opcode.INVOKESPECIAL || !target.name().equalsString(INIT_NAME)
-                    || !target.owner().asInternalName().equals(cls.sup()) || !allowed.contains(target.type().stringValue())
-                    || target.typeSymbol().parameterCount() + 1 != arguments.size()) return false;
-            for (var arg : arguments) {
-                if (arg instanceof LoadInstruction load) c.loadLocal(load.typeKind(), load.slot());
-                else if (arg.opcode() == Opcode.ACONST_NULL) c.aconst_null();
-                else c.loadConstant(((ConstantInstruction)arg).constantValue());
-            }
-            c.invokespecial(target.owner().asSymbol(), INIT_NAME, target.typeSymbol());
-            return true;
+    /** A constant string concatenation (`"index " + i + "."`) whose operands are primitives or
+     * strings, so no operand's own toString() runs. */
+    static boolean stringConcat(InvokeDynamicInstruction indy) {
+        var bootstrap = indy.bootstrapMethod();
+        return bootstrap.owner().descriptorString().equals("Ljava/lang/invoke/StringConcatFactory;")
+                && bootstrap.methodName().equals("makeConcatWithConstants")
+                && indy.typeSymbol().returnType().equals(CD_String)
+                && indy.typeSymbol().parameterList().stream().allMatch(p -> p.isPrimitive() || p.equals(CD_String))
+                && indy.bootstrapArgs().stream().allMatch(String.class::isInstance);
+    }
+
+    /** A constructor's code up to its one super(...) or this(...) call, the call, and the rest. */
+    record Head(List<Instruction> prologue, InvokeInstruction call, List<Instruction> tail) {}
+
+    static final Object THIS = new Object(), VALUE = new Object();
+
+    /** Split a constructor at its super(...) or this(...) call when everything before it is a
+     * computation the shim may run itself: loads, literals, a {@link #PURE_STATICS} call, a
+     * constant string concatenation, or a {@link #PURE_NEW} allocation. Null otherwise. */
+    static Head head(MethodModel method) {
+        var code = method.code().orElse(null);
+        if (code == null || !code.exceptionHandlers().isEmpty()) return null;
+        var ops = code.elementStream().filter(Instruction.class::isInstance).map(Instruction.class::cast).toList();
+        var stack = new ArrayList<Object>();
+        var allocated = new IdentityHashMap<Object, String>();
+        for (int i = 0; i < ops.size(); i++) {
+            var ins = ops.get(i);
+            if (loadsThis(ins)) stack.add(THIS);
+            else if (localOrLiteral(ins)) stack.add(VALUE);
+            else if (ins instanceof NewObjectInstruction n) {
+                var token = new Object();
+                allocated.put(token, n.className().asInternalName());
+                stack.add(token);
+            } else if (ins.opcode() == Opcode.DUP && !stack.isEmpty()) stack.add(stack.getLast());
+            else if (ins instanceof InvokeDynamicInstruction indy && stringConcat(indy)) {
+                if (!pop(stack, indy.typeSymbol().parameterCount())) return null;
+                stack.add(VALUE);
+            } else if (ins instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKESTATIC
+                    && PURE_STATICS.contains(key(call.owner().asInternalName(), call.name().stringValue(), call.type().stringValue()))) {
+                if (!pop(stack, call.typeSymbol().parameterCount())) return null;
+                stack.add(VALUE);
+            } else if (ins instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKESPECIAL
+                    && call.name().equalsString(INIT_NAME)) {
+                int n = call.typeSymbol().parameterCount();
+                if (stack.size() < n + 1 || stack.subList(stack.size() - n, stack.size()).contains(THIS)) return null;
+                Object receiver = stack.get(stack.size() - n - 1);
+                stack.subList(stack.size() - n - 1, stack.size()).clear();
+                if (receiver == THIS) return stack.isEmpty() ? new Head(ops.subList(0, i), call, ops.subList(i + 1, ops.size())) : null;
+                String owner = allocated.get(receiver), desc = call.type().stringValue();
+                if (owner == null || !owner.equals(call.owner().asInternalName())
+                        || !PURE_NEW.contains(key(owner, INIT_NAME, desc)) || !libraryConstructorSafe(owner, desc)) return null;
+                stack.replaceAll(v -> v == receiver ? VALUE : v);
+            } else return null;
         }
-        return false;
+        return null;
+    }
+
+    static boolean pop(List<Object> stack, int n) {
+        if (stack.size() < n || stack.subList(stack.size() - n, stack.size()).contains(THIS)) return false;
+        stack.subList(stack.size() - n, stack.size()).clear();
+        return true;
+    }
+
+    final Map<String, Boolean> constructibleShims = new HashMap<>();
+
+    /** Whether a shim constructor's generated body runs rather than refuses: it shares the
+     * {@link #prologue} rule below (an Object- or Record-rooted shim never refuses). */
+    boolean constructible(String owner, String desc) {
+        String k = key(owner, INIT_NAME, desc);
+        Boolean known = constructibleShims.get(k);
+        if (known != null) return known;
+        constructibleShims.put(k, false);
+        boolean ok = false;
+        try {
+            ClassModel cm = sources.get(owner).model();
+            var cls = new Cls(cm.flags().flagsMask(), owner, cm.superclass().orElseThrow().asInternalName(),
+                    cm.interfaces().stream().map(java.lang.classfile.constantpool.ClassEntry::asInternalName).toList(), true);
+            for (var m : cm.methods()) {
+                if (!m.methodName().equalsString(INIT_NAME) || !m.methodType().equalsString(desc)) continue;
+                String root = externalRoot(cls);
+                ok = !enumFamily(cls) && (root.equals("java/lang/Object") || root.equals("java/lang/Record")
+                        || prologue(cls, m) != null);
+            }
+        } catch (IOException e) { throw new UncheckedIOException(e); }
+        constructibleShims.put(k, ok);
+        return ok;
+    }
+
+    /** The head of a constructor of `cls` (whose superclasses end at a library class) when the
+     * shim can run it: its super(...) call reaches a safe library constructor or a constructible
+     * shim one, or its this(...) call reaches another constructible constructor of `cls`. */
+    Head prologue(Cls cls, MethodModel method) {
+        Head head = head(method);
+        if (head == null) return null;
+        String target = head.call().owner().asInternalName(), desc = head.call().type().stringValue();
+        boolean ok;
+        if (target.equals(cls.name())) ok = !desc.equals(method.methodType().stringValue()) && constructible(target, desc);
+        else if (target.equals(cls.sup())) ok = sources.containsKey(target) ? constructible(target, desc)
+                : libraryConstructorSafe(target, desc);
+        else ok = false;
+        return ok ? head : null;
+    }
+
+    /** What a shim constructor's copied prologue leaves to do. */
+    enum Prologue { REFUSE, ROUTE, COMPLETE }
+
+    /** Copy the prologue and super(...) or this(...) call of a constructor whose superclasses end
+     * at a library class, when {@link #prologue} allows it: e.g. the constant changesType boolean
+     * a data fixer passes, `StringEscapeUtils.escapeJava(message)` for IdentifierException, or
+     * `this(new ArrayList())` for ListTag. Discard the rest of the original body: the object then
+     * goes through its own host constructor route ({@code ROUTE}), unless the call was this(...)
+     * and the body ends there, when the delegated constructor already routed it ({@code COMPLETE}). */
+    Prologue emitExternalSuper(CodeBuilder c, Cls cls, MethodModel method) {
+        Head head = prologue(cls, method);
+        if (head == null) return Prologue.REFUSE;
+        for (var ins : head.prologue()) replay(c, ins);
+        var call = head.call();
+        c.invokespecial(call.owner().asSymbol(), INIT_NAME, call.typeSymbol());
+        boolean delegated = call.owner().asInternalName().equals(cls.name());
+        if (delegated && head.tail().size() == 1 && head.tail().getFirst().opcode() == Opcode.RETURN) {
+            c.return_();
+            return Prologue.COMPLETE;
+        }
+        return Prologue.ROUTE;
+    }
+
+    /** Re-emit one admitted prologue instruction symbolically into the shim's own constant pool. */
+    static void replay(CodeBuilder c, Instruction ins) {
+        switch (ins) {
+            case LoadInstruction load -> c.loadLocal(load.typeKind(), load.slot());
+            case ConstantInstruction k when ins.opcode() == Opcode.ACONST_NULL -> c.aconst_null();
+            case ConstantInstruction k -> c.loadConstant(k.constantValue());
+            case NewObjectInstruction n -> c.new_(n.className().asSymbol());
+            case InvokeDynamicInstruction d -> c.invokedynamic(DynamicCallSiteDesc.of(d.bootstrapMethod(),
+                    d.name().stringValue(), d.typeSymbol(), d.bootstrapArgs().toArray(new ConstantDesc[0])));
+            case InvokeInstruction i -> c.invoke(i.opcode(), i.owner().asSymbol(), i.name().stringValue(),
+                    i.typeSymbol(), i.isInterface());
+            default -> {
+                if (ins.opcode() != Opcode.DUP) throw new IllegalStateException("not a prologue instruction: " + ins);
+                c.dup();
+            }
+        }
     }
 
     void body(CodeBuilder c, ClassDesc self, Cls cls, MethodModel m, int id,
@@ -421,11 +585,15 @@ public final class ShimGen {
                 if (enumFamily(cls)) c.aload(0).aload(1).iload(2).aconst_null().invokespecial(self, INIT_NAME, ENUM_MARKER_CTOR);
                 else if (root.equals("java/lang/Object") || root.equals("java/lang/Record"))
                     c.aload(0).aconst_null().invokespecial(self, INIT_NAME, MARKER_CTOR);
-                else if (!emitExternalSuper(c, cls, m)) {
-                    line("X " + cls.name() + " " + mt.descriptorString() + " " + root);
-                    c.loadConstant(id).ldc(root).invokestatic(BRIDGE, "refuseConstructor",
-                            MethodTypeDesc.of(ClassDesc.of("decaf.rt.Refused"), CD_int, CD_String)).athrow();
-                    return;
+                else switch (emitExternalSuper(c, cls, m)) {
+                    case REFUSE -> {
+                        line("X " + cls.name() + " " + mt.descriptorString() + " " + root);
+                        c.loadConstant(id).ldc(root).invokestatic(BRIDGE, "refuseConstructor",
+                                MethodTypeDesc.of(ClassDesc.of("decaf.rt.Refused"), CD_int, CD_String)).athrow();
+                        return;
+                    }
+                    case COMPLETE -> { return; }
+                    case ROUTE -> { }
                 }
             }
             boolean instance = (m.flags().flagsMask() & ACC_STATIC) == 0;

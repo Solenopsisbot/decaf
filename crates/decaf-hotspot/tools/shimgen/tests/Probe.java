@@ -22,6 +22,23 @@ public class Probe extends Surface.Middle {
             throw new AssertionError("external throwable arguments");
         var data = new Surface.Data("value");
         if (!data.flag || !"value".equals(data.text)) throw new AssertionError("external data constructor");
+        if (!"escaped:a\tb".equals(built(() -> new Surface.EscapedFailure("a\tb")).getMessage()))
+            throw new AssertionError("pure static prologue");
+        if (!"Missing entry 5.".equals(built(() -> new Surface.IndexFailure(5)).getMessage()))
+            throw new AssertionError("string concatenation prologue");
+        if (!"forwarded".equals(built(() -> new Surface.ForwardedFailure("forwarded")).getMessage()))
+            throw new AssertionError("library constructor forwarding to a JDK throwable");
+        if (!"chained".equals(built(() -> new Surface.ChainedFailure("chained")).getMessage()))
+            throw new AssertionError("shim superclass constructor");
+        var offers = built(Surface.Offers::new);
+        offers.add("x");
+        if (offers.size() != 1 || !offers.get(0).equals("x")) throw new AssertionError("JDK data-only constructor");
+        if (!(built(Surface.Tags::new) instanceof java.util.AbstractList<?>)) throw new AssertionError("this(...) prologue");
+        for (Runnable refusedCtor : new Runnable[]{() -> new Surface.ObjectConcatFailure("x"),
+                () -> new Surface.CallFailure(" x "), () -> new Surface.Offers(3)}) {
+            try { refusedCtor.run(); throw new AssertionError("constructor not refused"); }
+            catch (Error e) { refused(e); }
+        }
         Surface.Order[] order = Surface.Order.values();
         if (order[0] != Surface.Order.THIRD || order[0].getClass() == Surface.Order.class
                 || order[1].ordinal() != 1 || order[2] != Surface.Order.valueOf("SECOND")) throw new AssertionError("enum");
@@ -50,6 +67,15 @@ public class Probe extends Surface.Middle {
 
     static String readMiddle() {
         try { return "" + Surface.UNMODELLED_MIDDLE; } catch (Error e) { return refused(e); }
+    }
+
+    /** A constructor the shim must run, not refuse. */
+    static <T> T built(java.util.function.Supplier<T> constructor) {
+        try { return constructor.get(); }
+        catch (Error e) {
+            if (e.getClass().getName().equals("decaf.rt.Refused")) throw new AssertionError("refused: " + e.getMessage(), e);
+            throw e;
+        }
     }
 
     static String refused(Error e) {

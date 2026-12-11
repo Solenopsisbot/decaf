@@ -98,8 +98,21 @@ HotSpot (next wave, H2):
   part of its result (`Integer.valueOf(n).intValue()`, `Integer.parseInt(String.valueOf(n))`); an argument a
   `@ModifyArg` handler replaced is never proven; and a jar body that returns a number proves its return word in
   its own frame, so a getter, an instance getter or a lambda's capture of a field a counted call filled marks
-  the caller's call site counted. A field or array read is never proven, and neither is a jar method's return of
-  one. What the proof still cannot see is a number that goes into a host collection and comes back out, a method parameter at a
+  the caller's call site counted. `hotspot-gamemodels-r20` (review19) closes the routes that still crossed it: a
+  host call given a receiver or reference argument the frame cannot prove (a jar static `Integer`, an
+  `AtomicInteger` field, a reference parameter, a `new` object, a lambda, a reference a jar method returned
+  that its own frame cannot prove) answers something unproven too, and the
+  only reference statics proven are game `static final`s the host models exactly (an enum constant such as
+  `ArmorType.BOOTS`, a vanilla `ToolMaterial`; a jar's static or any other game static is not); an unproven return is kept when one call instruction runs several jar frames
+  (two `@ModifyArg` handlers; a host callback is already an unproven input); a
+  jar member answered without a return instruction (an `@Accessor` getter, a static shadow body, a jar call the
+  host answers, a Kotlin facade's cached value) is not proven; a local a `@ModifyVariable` handler replaced voids
+  its frame's proofs; and a frame is entered directly (its numeric parameters are its caller's words) only from a
+  jar call site whose arguments no `@ModifyArg` replaced, never from a host callback. A field or array read is
+  never proven, and neither is a jar method's return of one, nor a host call's answer on one. The interpreter is
+  frozen after r20 (HotSpot is the main line), so these limitations stay: the proof cannot see a number that goes
+  into a host object and comes back out (`builder.add(n)` on a builder a proven call made, then read back), a
+  method parameter at a
   setter in its own frame (always unknown after the first counted number, so exact values are lost there, not
   leaked), implicit flows (a constant picked by a branch on a placeholder), and a level-random draw counted at
   an unknown stream position (`level_random.rs`, which counts without `record_counted_host_call`; there is no

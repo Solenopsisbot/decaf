@@ -117,6 +117,12 @@ pub(crate) fn constant_durability(state: &State, value: &Value) -> Option<i32> {
     row(name).map(|row| row.durability)
 }
 
+/// Whether `owner.name` is one of the vanilla constants this model answers exactly (a
+/// `public static final` field of 26.3's `ToolMaterial`).
+pub(crate) fn is_constant(owner: &str, name: &str) -> bool {
+    owner == OWNER && row(name).is_some()
+}
+
 /// Hand out `value` as the constant `name` (tests: a constant normally needs the heap's
 /// allocator, `static_field`).
 #[cfg(test)]

@@ -16,7 +16,7 @@ python3 "$t/build.py" scratch/full/neoforge \
   --classpath 'scratch/deps/*'
 ```
 
-The source manifest in each output directory records SHA-256 for every source jar and expanded API module. The Fabric build used 0.161.0+26.3 with Loader 0.19.3. NeoForge used 26.3.0.101, FML 12.0.12, bus 8.0.5 and the mergetool 2.0.7 API. The NeoForge installer supplies the client patch in `data/client.lzma`. Apply it with its own installertools 4.0.17 `PROCESS_MINECRAFT_JAR --no-mod-manifest --input CLIENT --output PATCHED --apply-patches PATCH`. The installed patched server jar supplies dedicated-server classes. The shims then apply both access-transformer files declared in NeoForge's mod metadata with its own access-transformer engine. This changes 82 member access flags beyond those already changed by the binary patch. A pack can supply additional FML rules with one `--neoforge-rules MOD.jar` per owner. Run the patching step offline.
+Stubs use H2's lane ABI (`Bridge.invokeN`/`objectN`) whenever the runtime `Bridge` the build compiles has the lanes. `--abi boxed` keeps every stub on the boxed `Bridge.call` ABI instead. That is the ABI of the pinned Fabric releases (`70d9b323f` and its successor), so regenerating one changes only what the generator itself changed, not the call path of all 169,174 routes. The source manifest in each output directory records SHA-256 for every source jar and expanded API module. The Fabric build used 0.161.0+26.3 with Loader 0.19.3. NeoForge used 26.3.0.101, FML 12.0.12, bus 8.0.5 and the mergetool 2.0.7 API. The NeoForge installer supplies the client patch in `data/client.lzma`. Apply it with its own installertools 4.0.17 `PROCESS_MINECRAFT_JAR --no-mod-manifest --input CLIENT --output PATCHED --apply-patches PATCH`. The installed patched server jar supplies dedicated-server classes. The shims then apply both access-transformer files declared in NeoForge's mod metadata with its own access-transformer engine. This changes 82 member access flags beyond those already changed by the binary patch. A pack can supply additional FML rules with one `--neoforge-rules MOD.jar` per owner. Run the patching step offline.
 
 After Fabric module selection, the first remaining jar defining a class wins. The published builds include the client declaration and dedicated-server additions. Comparing every field and method in overlapping classes found zero server-only members or modifier differences for shared members in either game distribution. To generate a dedicated-server-only surface, supply its game jar alone with the loader jars. The vanilla server bundler can also be supplied directly. The builder extracts the versioned game jar. It expands Fabric modules and NeoForge coremods, selects the Java 25 multi-release views and keeps MixinExtras on the library classpath.
 
@@ -35,10 +35,110 @@ Route IDs are zero-based positions among **all** `M` and `F` rows, including abs
 * ConstantValue attributes survive as Java constant fields. Enum constant names, declaration order, ordinals and constant-specific subclasses survive. The generated class initializer creates the enum objects. `values()` returns an independent array and `valueOf` uses the JDK enum implementation.
 * The JVM field exists with its real name, declaring class, type and modifiers. Mod bytecode reading dynamic fields calls a synthetic accessor that routes to `Bridge.getStatic` or `Bridge.getField`. Block and item fields therefore use Decaf's vanilla tables on demand. The loader resolves a field through its declaration, superinterfaces and superclass. A declaration on the mod subclass takes precedence. Final writes retain JVM enforcement. Writable fields without a write model use the counted bridge refusal.
 * Every static reference field is one of three kinds. A `ConstantValue` field keeps the jar's exact constant. A declared enum constant is the real field the generated `<clinit>` creates. Everything else is routed: `getstatic` on it becomes `$decaf$get$<name>`, which asks the host. When the host has no exact answer it counts the read and returns the neutral `null`, and the shim refuses that answer with `decaf.rt.Refused: counted static field <owner>#<name><descriptor>` instead of handing the mod a null. A null is indistinguishable from the game's own value: a mod can branch on it or dereference it, so a counted unknown would read as a silent null (the interpreter hands a value that refuses on use). A modelled field, including a modelled empty collection or opaque codec, passes through unchanged. The 70d9b323f Fabric surface has 25,895 static reference fields: 896 constants, 2,597 enum constants, 22,402 routed, none without an accessor; NeoForge has 26,119: 866, 2,583 and 22,670. Note the field's JVM slot is still the default value, so a reflection path into a shim (H6) sees that default, not the host's answer.
-* The two list constructors from `mutable_container.rs` preserve the identity of the live Java list in `SimpleMutableContainer.items`. This lets BundleAPI use the protected final field through its subclass. Marker constructors implement the generated superclass chain. For external superclasses, the generator can forward an actual direct super-call's local arguments and literals to a JDK throwable or a library constructor proven to call `Object()` and store only local values or literals in its own fields. The resulting object then goes through its original host constructor route. More complex argument computations, constructor chains and library calls with side effects use `refuseConstructor`. A refusal increments the exact `owner#<init>descriptor` histogram entry once and records the external superclass in the refusal details. The `X` rows in the facts file enumerate those constructors.
+* The two list constructors from `mutable_container.rs` preserve the identity of the live Java list in `SimpleMutableContainer.items`. This lets BundleAPI use the protected final field through its subclass. Marker constructors implement the generated superclass chain. For external superclasses, the generator copies a constructor's prologue and its super(...) or this(...) call when the shim can run them itself (see [Constructor prologues](#constructor-prologues)). The resulting object then goes through its original host constructor route. Every other argument computation, and every library constructor with side effects, uses `refuseConstructor`. A refusal increments the exact `owner#<init>descriptor` histogram entry once and records the external superclass in the refusal details. The `X` rows in the facts file enumerate those constructors.
 * The bridge allocates a concrete carrier when a host value has an abstract declared type. Sealed types and inaccessible abstract methods can preclude a legal carrier. Such a value requires a modeled concrete subtype or a counted refusal. For a library interface outside the route table, carrier methods use `Bridge.callNamed`.
 
 The full mod loader shares the compact class index by parent loader and builds field-resolution metadata on demand. The Rust bridge reads the complete route table when installing a host. The metaspace measurements cover JVM class loading and exclude that Rust allocation. Reflective reads and field handles need the H6 hooks. Applications need the Decaf loader and bridge to obtain lazy host fields and unknown-call semantics.
+
+## Constructor prologues
+
+A shim whose superclasses end at a library class (`AbstractList`, `RuntimeException`, netty's `ByteBuf`) must run a real library constructor, because the JVM object needs its library state (`modCount`, a throwable's message). `ShimGen.prologue` decides from the original bytecode whether the shim may run the original constructor's prologue and its super(...) or this(...) call itself. It re-emits them symbolically in the shim's own constant pool and discards the rest of the body. Every instruction before the call must be one of:
+
+* a load of a parameter, or a literal (`null`, a number or a string);
+* `dup`;
+* a call to a static method on `ShimGen.PURE_STATICS`, an exact owner, name and descriptor list. Each entry is pure: it reads only its arguments and constants and returns a value, with no state of its own to change. Its bytecode justifies it here, and an entry needs that proof to be added:
+  * `org/apache/commons/lang3/StringEscapeUtils.escapeJava(String)String` (commons-lang3 3.20.0) is `getstatic ESCAPE_JAVA; aload_0; invokevirtual CharSequenceTranslator.translate(CharSequence)String; areturn`. `ESCAPE_JAVA` is a static final translator that `<clinit>` builds once. `translate` answers null for null and otherwise writes into a fresh `StringWriter` and returns its text. `IdentifierException`'s two constructors pass their message through it;
+* a constant string concatenation (`invokedynamic StringConcatFactory.makeConcatWithConstants`) whose operands are primitives or strings, so no operand's own `toString()` runs (`MissingPaletteEntryException(int)`);
+* `new` plus the constructor of a class on `ShimGen.PURE_NEW` that also passes the library rule below. Today that is only `java/util/ArrayList()` (JDK 25: `super(); this.elementData = DEFAULTCAPACITY_EMPTY_ELEMENTDATA;`), which `ListTag()`'s `this(new ArrayList())` allocates.
+
+The call itself must reach one of:
+
+* a safe library constructor of the direct superclass. That is any constructor of a JDK throwable. Otherwise it is a constructor whose bytecode passes only its parameters and literals to a safe constructor of its own direct superclass (ending at `Object()`), then only stores parameters, literals or its own class's static final fields into its own fields. Examples are `AbstractList()`, `ArrayList()`, netty's `ByteBuf()` and `DecoderException(String)`, which forwards to `CodecException(String)` and then `RuntimeException(String)`;
+* a constructor of the shim superclass that is itself constructible by these rules (`RegistryFriendlyByteBuf` runs `FriendlyByteBuf(ByteBuf)`, its route included; `SerializableChunkData$ChunkReadException` runs `NbtException(String)`);
+* another constructible constructor of the same class (this(...)).
+
+After a super(...) call, the constructor takes its own host route as before. After a this(...) call that ends the body, the shim returns, because the constructor it delegated to already took its route (`ListTag()` routes only `ListTag(List)`, as the game runs `ListTag(List)`'s body and nothing after it). A branch, an exception handler, any other call, or an operand whose own code could run still refuses, counted, with `refuseConstructor`.
+
+The generator fixture (`tools/shimgen/test.py`) covers each rule, plus the ones that must still refuse: an `Object` operand in a concatenation, a virtual call, and `ArrayList(int)`, which branches. The fixture's recording transport checks each copied constructor's route runs once, and the delegating one's not at all. With `--hotspot`, the real `StdHost` counts the same routes. The fixture's own `StringEscapeUtils` stands in for commons-lang3's, because the rule admits a static by exact name and never by body.
+
+On the 26.3 Fabric inputs of release `70d9b323f`, the rule takes the constructor refusals (`X` rows) from 546 to 451. The 95 constructors it adds include:
+
+* `ListTag()` and `ListTag(List)`;
+* `RegistryFriendlyByteBuf(ByteBuf, RegistryAccess)`;
+* `MerchantOffers()`;
+* both `IdentifierException` constructors;
+* `MissingPaletteEntryException(int)` and `SerializableChunkData$ChunkReadException(String)`;
+* both constructors each of `SkipPacketDecoderException` and `SkipPacketEncoderException`;
+* `NonNullList(List, Object)` and `CubePointRange(int)`;
+* 32 data fixers.
+
+`MerchantOffers(int)` and `MerchantOffers(Collection)` still refuse: `ArrayList(int)` branches, and `ArrayList(Collection)` calls `toArray`. The rest of the route table is unchanged, so no route renumbers.
+
+### Deferred: `RegistryFriendlyByteBuf`
+
+`new RegistryFriendlyByteBuf(buf, access)` now constructs: its prologue runs `FriendlyByteBuf(ByteBuf)`. But it is still counted twice. `FriendlyByteBuf(ByteBuf)`'s route hands the netty buffer to a host that cannot read it, and the usual `access`, `RegistryAccess.EMPTY`, is a counted static field. It stays counted for now.
+
+An exact model is the `ListTag` approach at a much larger scale ([bridge.md](bridge.md), "`ListTag` on its own list"). `FriendlyByteBuf` keeps its real `private final ByteBuf source` field. Of its roughly 350 public members, most are a single call on `source` (the `ByteBuf` API). The rest (`readVarInt`, `writeUtf`, the codec and NBT helpers) compose those calls with game code. So it would take three things:
+
+* a delegation table generated from the server jar's bytecode, not written by hand;
+* the composed members, either run as the real bytecode on the JVM or modelled one by one;
+* a real `RegistryAccess.EMPTY`: a frozen `ImmutableRegistryAccess(Map.of())` with its identity, and `registryAccess()` answered from the field the constructor stores.
+
+The settled set's 200 realpack jars were scanned for `new RegistryFriendlyByteBuf` (r21):
+* 12 jars construct one.
+* 6 read or write the new buffer in the same method: AdvancedLootInfo, Jade, REI, Architectury, BadPackets and VillagerTradingPlus.
+* 5 only hand it on, to a subclass (CreativeCore's `CreativeByteBuf`), a codec or a packet method: CreativeCore, ResourcefulLib, Immersive Armors, Jamlib and Tom's Storage.
+* Cardinal Components' 4 constructing classes did not split into methods in the scan.
+
+Every use is packet encoding or decoding. No jar builds one and discards it, so making only the constructor exact would not save a count.
+
+## Pinned releases
+
+The parity board (`tools/hotspot_parity.py`'s `SHIM_ARCHIVES`), the pack benches and the scale bench (`tools/hotspot_pack_bench.py`) download one release per surface from agentbox storage (`decaf-hotspot-shims/<release>/<group>.tgz`) and check its SHA-256:
+
+| Surface | Release | Archive SHA-256 |
+|---|---|---|
+| Fabric | `fdcd7c055` | `9d4b106220620a2bf896afec2eebad1421c60d98af1880ea284e2ff849a28835` |
+| Servux (Fabric + Servux) | `fdcd7c055` | `df3183509962084345e37f72f2773cd68a9c7d12a85e3b402885df05e810772f` |
+| NeoForge | `70d9b323f` | `580d9cd00b1f43c6c117185656a01aed0069539afb5a7efe560f891c80515bc1` |
+
+**Why the Fabric surfaces moved (gamemodels r21).** `70d9b323f` links against a `Bridge` that no longer exists. Since `4cb0b2114` (3 December 2026) the runtime's `Bridge.refuse(String)` and `Bridge.refuseConstructor(int, String)` return `decaf.rt.Refused`, but the release's stubs call them as returning `RuntimeException`. Every refusal in the release therefore throws `NoSuchMethodError`: 513 refused-method sites and 546 refused constructors. Being an `Error`, it was never counted as a refusal. The regenerated release links against today's `Bridge`. It also carries the constructor prologues above: 546 refused constructors become 451, and every refusal that remains is now counted.
+
+**Reproducing it.** The inputs are the ones `facts/26.3-fabric-sources.json` records: client `4508d006…`, server game `a362163e…`, Fabric Loader 0.19.3 and Fabric API 0.161.0+26.3, with the same expanded modules. The new `sources.json` is byte-identical to `70d9b323f`'s. Servux supplies `servux-fabric-26.3-0.12.3.jar` (`192fbd8d…`, the parity board's `SERVUX`) as a pack mod with `--fabric-rules`, as `70d9b323f/servux` did. Build with the generator at `fdcd7c055` and the boxed ABI:
+
+```sh
+t=crates/decaf-hotspot/tools/shimgen
+python3 "$t/build.py" out/fabric --abi boxed \
+  in/{client,server-game,fabric-loader,fabric-api}.jar --classpath 'deps/*'
+python3 "$t/build.py" out/servux --abi boxed \
+  in/{client,server-game,fabric-loader,fabric-api}.jar \
+  --fabric-rules in/servux-fabric-26.3-0.12.3.jar --classpath 'deps/*'
+```
+
+`deps/` holds the game's libraries plus ASM 9.10.1, Sponge Mixin 0.17.3 and launchwrapper 1.12 (one shim's superclass needs `ITweaker`). As a control, the same command with the `70d9b323f` generator reproduces both stored `70d9b323f` releases. `facts.txt` is identical and every jar entry is byte-identical, so the inputs are the same.
+
+**What changed against `70d9b323f`.** In both surfaces `facts.txt` differs only in its header digest and the 95 `X` (refused constructor) rows the prologues remove; no route renumbers. The Fabric `shims.jar` files (old and new) share the same 5,654 shim classes. They were compared with `javap -c -p`, ignoring constant-pool indices, column widths and `ldc` versus `ldc_w`. Every difference falls in one of three kinds:
+
+* **4,999 classes:** a counted static field's getter now refuses a null itself, with `dup; ifnonnull; ldc "counted static field …"; Bridge.refuse; athrow`, as SpikeShimGen's `refuseCountedNull` does. That is 23,504 getters. At run time, `ShimFields` already adds the same refusal where a mod reads the field, so a mod sees the same refusal either way.
+* **513 classes:** a refused method's `Bridge.refuse` call now has the `Refused` return type.
+* **522 classes:** constructors changed. The 95 prologues now run, and the 451 that still refuse call `refuseConstructor` with the `Refused` return type.
+
+The jar's 2,677 `$$Impl` adapters also differ, with the same three kinds. The runtime never loads them: `Carriers` makes carriers.
+
+**Why the boxed ABI.** Today's generator emits the lane ABI (`Bridge.invokeN`/`objectN`) whenever the `Bridge` it compiles against has lanes. A default build would therefore move all 169,174 routes to a new call path at once, along with the fixes above. `--abi boxed` keeps the call path of every route as `70d9b323f` had it. The board and the packs can then measure the refusal and constructor fixes by themselves. Moving the releases to lanes is a separate, deliberate change, with its own board and pack runs.
+
+> **Known issue: NeoForge launches on HotSpot cannot be trusted to count refusals.** The pinned NeoForge release, `70d9b323f`, was not regenerated: NeoForge is deprioritized and the current work is Fabric-only. Every refuse site in its stubs, refused methods and refused constructors alike, throws `NoSuchMethodError` instead of a counted `Refused`.
+>
+> That error never reaches the native `Bridge.refuse`, so nothing records it: not the verdict's refusals, and not the `raised` list that `Boundary.stageGuard` reads.
+>
+> * If a mod lets the error escape, it fails its stage as a JVM error, not as a refusal.
+> * If a mod catches it (`catch (Throwable)`, `Error` or `LinkageError`), the refusal disappears, and the launch can still end `ran-clean`.
+>
+> Regenerate the release with `--abi boxed` before relying on any NeoForge-on-HotSpot verdict.
+>
+> **So HotSpot refuses it (gamemodels r21).** `decaf-hotspot run --kind neoforge[-client]` reads the facts first. If their surface digest is `70d9b323f`'s (`b8440b04…`, in `facts::STALE_SURFACES`), the run stops before the jar is opened, the host seeded or a VM created. Without `--facts-json` it exits with `refused: stale NeoForge shim release 70d9b323f: …`; with it, it publishes a `refused` census with that reason and the stage `shims`. The stage matters: `hotspot_parity.py`'s `normalize` makes a refusal's stage and reason the stop, and refuses a HotSpot refusal that names no stage. Without one, the refusal once read as `no entrypoint` on all 30 NeoForge rows, and a jar HotSpot never opened could grade MATCH against the interpreter's discovery refusal (r21 review F2). A regenerated release has a new digest and runs. The test is `loader::neoforge::stale_surface_tests`.
+>
+> **The stale Fabric and Servux releases are refused the same way (r21 review F5).** Nothing pinned reads `70d9b323f/fabric` (`a38186c5…`) or `70d9b323f/servux` (`8ac2c32d…`) any more, but a run handed one would throw where it should count. `facts::STALE_SURFACES` lists all three digests, and every launch path checks them before it runs anything: `decaf-hotspot run` for Fabric and Servux before the real loader selects or a VM is created (`loader::run::stale_surface_tests`), the embedded launch (`embed::prepare_fabric`) before it seeds the pack, and the `copies` bench.
 
 ## Verification
 

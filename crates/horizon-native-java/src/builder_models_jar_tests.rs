@@ -16,6 +16,15 @@
 //! instance getter, a lambda's capture or a helper's parameter, against constant helpers (M2);
 //! a `@ModifyArg` replacement (M3, `M3Mixin` on `M.m3`); a static field and a builder only a
 //! saturated reachability walk reaches (L2); and `useItemDescriptionPrefix()` (L3).
+//!
+//! Round 20 (review19): host calls given an unproven receiver or reference argument, and a jar
+//! method's returned reference (N1); two jar frames under one call instruction (N2, two
+//! `@ModifyArg` handlers, `N20Mixin` on `M.n2`); an `@Accessor` getter (N3, `HAcc`); a
+//! `@ModifyVariable` replacement (N4, `N20Mixin` on `M.mv`); and a jar callee whose argument a
+//! `@ModifyArg` replaced (N5, `N20Mixin` on `M.ma`). A host callback (the review's N2 stream)
+//! is given an unproven object (a lambda, a `new` object, a field), so N1 already makes the
+//! host call's answer unproven. The direct-entry rule is pinned by `m2_lambda` (a lambda's
+//! capture is a parameter of the frame the host enters) and in `primitive_origin.rs`.
 
 use super::*;
 use std::io::Write as _;
@@ -77,7 +86,7 @@ const STUBS: &[(&str, &str)] = &[
     ),
     (
         "net/minecraft/world/item/ToolMaterial.java",
-        "package net.minecraft.world.item; import net.minecraft.tags.TagKey; public final class ToolMaterial { public static final ToolMaterial WOOD = null, STONE = null, COPPER = null, IRON = null, DIAMOND = null, GOLD = null, NETHERITE = null; public ToolMaterial(TagKey<Object> incorrect, int durability, float speed, float damage, int enchantment, TagKey<Object> repair) {} public Item.Properties applyToolProperties(Item.Properties p, TagKey<?> mineable, float damage, float speed, float disable) { return p; } public Item.Properties applySwordProperties(Item.Properties p, float damage, float speed) { return p; } }",
+        "package net.minecraft.world.item; import net.minecraft.tags.TagKey; public final class ToolMaterial { public static final ToolMaterial WOOD = null, STONE = null, COPPER = null, IRON = null, DIAMOND = null, GOLD = null, NETHERITE = null; public ToolMaterial(TagKey<Object> incorrect, int durability, float speed, float damage, int enchantment, TagKey<Object> repair) {} public int durability() { return 0; } public Item.Properties applyToolProperties(Item.Properties p, TagKey<?> mineable, float damage, float speed, float disable) { return p; } public Item.Properties applySwordProperties(Item.Properties p, float damage, float speed) { return p; } }",
     ),
     (
         "net/minecraft/world/item/equipment/ArmorType.java",
@@ -128,6 +137,15 @@ const STUBS: &[(&str, &str)] = &[
     (
         "org/spongepowered/asm/mixin/injection/ModifyArg.java",
         "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD) public @interface ModifyArg { String[] method(); At at(); int index() default 0; }",
+    ),
+    // Round 20 (review19 N3, N4).
+    (
+        "org/spongepowered/asm/mixin/gen/Accessor.java",
+        "package org.spongepowered.asm.mixin.gen; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD) public @interface Accessor { String value() default \"\"; }",
+    ),
+    (
+        "org/spongepowered/asm/mixin/injection/ModifyVariable.java",
+        "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD) public @interface ModifyVariable { String[] method(); At at(); int ordinal() default -1; int index() default -1; }",
     ),
 ];
 
@@ -184,6 +202,21 @@ public final class M implements ModInitializer {
  static final class H { int x; int getX() { return x; } }
  // Review18 M3: `M3Mixin` replaces this `durability` argument with a counted product.
  public static void m3() { reg(\"m3\", new Item(p(\"m3\").durability(300))); }
+ // Round 20 (review19 N1): a boxed static, an atomic, and a box unboxed in a jar method.
+ static Integer BOXED = 300;
+ static final java.util.concurrent.atomic.AtomicInteger ATOMIC = new java.util.concurrent.atomic.AtomicInteger(300);
+ static int unbox(Integer b) { return b; }
+ static java.util.concurrent.atomic.AtomicInteger at() { return ATOMIC; }
+ // N2: `N20Mixin` replaces both arguments of each call, one with the counted field and one with
+ // a constant computed through a call, in both orders.
+ public static void n2() {
+  reg(\"n2_max\", new Item(p(\"n2_max\").durability(Math.max(1, 2))));
+  reg(\"n2_min\", new Item(p(\"n2_min\").durability(Math.min(3, 4)))); }
+ // N4: `N20Mixin` adds the counted field to the local `d` where it is loaded.
+ public static void mv() { int d = 300; reg(\"mv\", new Item(p(\"mv\").durability(d))); }
+ // N5: `N20Mixin` replaces `ident`'s argument with the counted field.
+ static int ident(int d) { return d; }
+ public static void ma() { reg(\"ma_direct\", new Item(p(\"ma_direct\").durability(ident(300)))); }
  public void onInitialize() {
 ",
     );
@@ -285,6 +318,16 @@ public final class M implements ModInitializer {
   reg("box_const", new Item(p("box_const").durability(Integer.valueOf(300).intValue())));
   // L2: a static field is never proven.
   reg("l2_static", new Item(p("l2_static").durability(DUR)));
+  // Round 20 (review19 N1): a host call given an unproven receiver or reference argument (a static
+  // field, a reference parameter) answers something unproven; `box_const` above stays exact.
+  reg("n1_boxed", new Item(p("n1_boxed").durability(BOXED)));
+  reg("n1_unbox", new Item(p("n1_unbox").durability(unbox(300))));
+  reg("n1_atomic", new Item(p("n1_atomic").durability(ATOMIC.get())));
+  reg("n1_tool", new Item(p("n1_tool").durability(ToolMaterial.IRON.durability())));
+  // A jar method's returned reference is proven in its frame as a number is.
+  reg("n1_returned", new Item(p("n1_returned").durability(at().get())));
+  // N3: an `@Accessor` getter answers a field without a return instruction.
+  reg("n3_accessor", new Item(p("n3_accessor").durability(HAcc.getSx())));
   // L3: `useItemDescriptionPrefix()` puts the default description id back.
   reg("desc_block", new Item(p("desc_block").useBlockDescriptionPrefix()));
   reg("desc_item", new Item(p("desc_item").useBlockDescriptionPrefix().useItemDescriptionPrefix()));
@@ -312,6 +355,41 @@ import org.spongepowered.asm.mixin.injection.ModifyArg;
 public abstract class M3Mixin {
   @ModifyArg(method = \"m3()V\", at = @At(value = \"INVOKE\", target = \"Lnet/minecraft/world/item/Item$Properties;durability(I)Lnet/minecraft/world/item/Item$Properties;\"), index = 0)
   private static int scaled(int d) { return d * Gauges.base(); } }
+";
+
+/// Round 20: an `@Accessor` on a jar class's static field (review19 N3).
+const HOLDER: &str = "package demo; public final class Holder { static int sx = 300; }";
+const HACC: &str = "package demo;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.gen.Accessor;
+@Mixin(Holder.class)
+public interface HAcc {
+  @Accessor(\"sx\") static int getSx() { throw new AssertionError(); } }
+";
+
+/// Round 20: a `@ModifyVariable` on `M.mv`'s local (review19 N4), a `@ModifyArg` on `ident`'s
+/// argument inside `M.ma` (N5), and two `@ModifyArg`s on each of `Math.max`/`Math.min` in `M.n2`
+/// (N2), answering the field a counted call filled or a constant through `Math.abs`. `M.mv`,
+/// `M.ma` and `M.n2` run with it after the entrypoint.
+const N20_MIXIN: &str = "package demo;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.ModifyArg;
+import org.spongepowered.asm.mixin.injection.ModifyVariable;
+@Mixin(targets = {\"Ldemo/M;\"})
+public abstract class N20Mixin {
+  @ModifyVariable(method = \"mv()V\", at = @At(\"LOAD\"), ordinal = 0)
+  private static int bump(int d) { return d + M.cached; }
+  @ModifyArg(method = \"ma()V\", at = @At(value = \"INVOKE\", target = \"Ldemo/M;ident(I)I\"), index = 0)
+  private static int replaced(int d) { return M.cached; }
+  @ModifyArg(method = \"n2()V\", at = @At(value = \"INVOKE\", target = \"Ljava/lang/Math;max(II)I\"), index = 0)
+  private static int max0(int d) { return M.cached; }
+  @ModifyArg(method = \"n2()V\", at = @At(value = \"INVOKE\", target = \"Ljava/lang/Math;max(II)I\"), index = 1)
+  private static int max1(int d) { return Math.abs(-2); }
+  @ModifyArg(method = \"n2()V\", at = @At(value = \"INVOKE\", target = \"Ljava/lang/Math;min(II)I\"), index = 0)
+  private static int min0(int d) { return Math.abs(-3); }
+  @ModifyArg(method = \"n2()V\", at = @At(value = \"INVOKE\", target = \"Ljava/lang/Math;min(II)I\"), index = 1)
+  private static int min1(int d) { return M.cached; } }
 ";
 
 fn javac() -> std::path::PathBuf {
@@ -357,6 +435,9 @@ fn run_fixture() -> StdHost {
         write(&root.join("src"), "demo/M.java", &mod_source()),
         write(&root.join("src"), "demo/Charge.java", CHARGE),
         write(&root.join("src"), "demo/M3Mixin.java", M3_MIXIN),
+        write(&root.join("src"), "demo/Holder.java", HOLDER),
+        write(&root.join("src"), "demo/HAcc.java", HACC),
+        write(&root.join("src"), "demo/N20Mixin.java", N20_MIXIN),
     ];
     compile(&root.join("classes"), Some(&root.join("stubs")), &sources);
     let jar_path = root.join("builder-models.jar");
@@ -367,7 +448,7 @@ fn run_fixture() -> StdHost {
         br#"{"schemaVersion":1,"id":"z","version":"1.0","entrypoints":{"main":"demo.M"}}"#,
     )
     .unwrap();
-    // Every class javac made in `demo/` (`M`, its nested `M$H`, `Charge`, `M3Mixin`).
+    // Every class javac made in `demo/` (`M`, its nested `M$H`, `Charge`, the mixins, `Holder`).
     let mut classes = std::fs::read_dir(root.join("classes/demo"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -385,13 +466,15 @@ fn run_fixture() -> StdHost {
     let mut host = jar.seed_host(StdHost::new());
     jar.execute(&entry.class, entry.method.as_deref(), "main", &mut host)
         .unwrap();
-    let m3 = MethodRef {
-        owner: "demo/M".into(),
-        name: "m3".into(),
-        descriptor: "()V".into(),
-    };
-    jar.execute_discovered_mixins(&m3, None, &[], &mut host)
-        .unwrap();
+    for name in ["m3", "mv", "ma", "n2"] {
+        let method = MethodRef {
+            owner: "demo/M".into(),
+            name: name.into(),
+            descriptor: "()V".into(),
+        };
+        jar.execute_discovered_mixins(&method, None, &[], &mut host)
+            .unwrap();
+    }
     host
 }
 
@@ -500,12 +583,30 @@ fn r18_builder_models_through_a_jar_body() {
         ("box_const", "1/300/0"),
         // L2: a static field.
         ("l2_static", "1/?/0"),
+        // Round 20 (review19 N1): the host's answer from an unproven receiver or reference
+        // argument (a jar static `Integer`, a reference parameter, a jar static `AtomicInteger`).
+        ("n1_boxed", "1/?/0"),
+        ("n1_unbox", "1/?/0"),
+        ("n1_atomic", "1/?/0"),
+        // A vanilla `ToolMaterial` constant is a game `static final` the host models exactly.
+        ("n1_tool", "1/250/0"),
+        ("n1_returned", "1/?/0"),
+        // N3: the `@Accessor` getter's answer is not proven.
+        ("n3_accessor", "1/?/0"),
         ("desc_block", "64/absent/absent"),
         ("desc_item", "64/absent/absent"),
         // L2: reached only through the walk's saturation.
         ("sat", "?/?/?"),
         // M3: the `@ModifyArg` replacement is not proven.
         ("m3", "1/?/0"),
+        // Round 20 (review19 N4): the `@ModifyVariable` replacement is not proven.
+        ("mv", "1/?/0"),
+        // N5: nor is a jar callee's parameter a `@ModifyArg` replaced.
+        ("ma_direct", "1/?/0"),
+        // N2: two handlers under one call; the first one's unproven return survives the
+        // second's call (`Math.abs`), in either order.
+        ("n2_max", "1/?/0"),
+        ("n2_min", "1/?/0"),
     ];
     for (id, row) in cases {
         ids.push(id.to_owned());
@@ -616,4 +717,34 @@ fn r18_builder_models_through_a_jar_body() {
             properties: BTreeMap::from([("max_stack_size".into(), "16".into())]),
         })
     );
+}
+
+/// Round 20 (review19 N1): the only reference statics a frame's proof accepts are the game's
+/// `static final`s the host models exactly; any other game static may hold anything.
+#[test]
+fn r20_only_exactly_modelled_game_statics_are_proven() {
+    assert!(proven_game_static(
+        "net/minecraft/world/item/equipment/ArmorType",
+        "BOOTS"
+    ));
+    assert!(proven_game_static(
+        "net/minecraft/world/item/ToolMaterial",
+        "IRON"
+    ));
+    assert!(!proven_game_static(
+        "net/minecraft/world/item/equipment/ArmorType",
+        "$VALUES"
+    ));
+    assert!(!proven_game_static(
+        "net/minecraft/world/item/ToolMaterial",
+        "MINE"
+    ));
+    assert!(!proven_game_static(
+        "net/minecraft/SharedConstants",
+        "IS_RUNNING_IN_IDE"
+    ));
+    assert!(!proven_game_static(
+        "net/minecraft/world/item/Gauges",
+        "LEVEL"
+    ));
 }

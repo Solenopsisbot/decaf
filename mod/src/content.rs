@@ -244,6 +244,26 @@ impl State {
                 imc.add_mods(&parsed[index].1);
             }
         }
+        // Every jar's mixins into another jar's classes: the interpreter applies none of them,
+        // so each jar's run counts (or, for a `required` config, refuses) the load of a class
+        // another jar mixes into (`runtime::pack_mixin_targets`). A jar refused for a missing
+        // dependency never runs, and neither do its mixins.
+        let mut pack_targets: BTreeMap<usize, _> = {
+            let running: Vec<usize> = (0..parsed.len())
+                .filter(|index| !plan.missing.contains_key(index))
+                .collect();
+            let jars: Vec<&runtime::NativeJar> = running
+                .iter()
+                .map(|&index| parsed[index].1.as_ref())
+                .collect();
+            running
+                .into_iter()
+                .zip(runtime::pack_mixin_targets(
+                    &jars,
+                    runtime::MixinSide::Server,
+                ))
+                .collect()
+        };
         let mut prepared = Vec::new();
         for &index in &plan.order {
             let (file, jar) = parsed[index].clone();
@@ -265,7 +285,8 @@ impl State {
                     (file.clone(), Arc::clone(jar))
                 })
                 .collect();
-            match prepare_jar(file, jar, &links, &imc, game_version) {
+            let targets = pack_targets.remove(&index).unwrap_or_default();
+            match prepare_jar(file, jar, &links, &imc, game_version, targets) {
                 Ok(jar) => prepared.push(jar),
                 Err(row) => {
                     log::info!("{LOG}: {row}");
