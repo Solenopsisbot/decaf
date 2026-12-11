@@ -1036,7 +1036,8 @@ public final class FileProbe {
 
     /**
      * Realpack-r18: the stored file itself holds the host clock, so reading it back is counted
-     * (through {@code new FileOutputStream}, the other stand-in). JDK 25: "read".
+     * (through {@code new FileOutputStream}, the other stand-in): its {@code exists} is
+     * counted and answers the placeholder {@code false}. JDK 25: "true".
      */
     public static String r18StoreFileUnknown() throws Exception {
         Path p = Path.of("config/h6-fs-r18-own.properties");
@@ -1044,8 +1045,7 @@ public final class FileProbe {
         props.setProperty("k", "v");
         OutputStream out = new java.io.FileOutputStream(p.toFile());
         props.store(out, null);
-        Files.readString(p);
-        return "read";
+        return "" + Files.exists(p);
     }
 
     /**

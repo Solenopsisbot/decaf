@@ -2528,14 +2528,14 @@ mod tests {
             ),
             (
                 "r18StoreFileUnknown",
-                "read",
+                "false",
                 &[
                     (
-                        "java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V",
+                        "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
                         1,
                     ),
                     (
-                        "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                        "java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V",
                         1,
                     ),
                 ],
@@ -2546,11 +2546,11 @@ mod tests {
                 "true|false",
                 &[
                     (
-                        "java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V",
+                        "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
                         1,
                     ),
                     (
-                        "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                        "java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V",
                         1,
                     ),
                 ],
@@ -2561,11 +2561,11 @@ mod tests {
                 "false",
                 &[
                     (
-                        "java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V",
+                        "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
                         1,
                     ),
                     (
-                        "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                        "java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V",
                         1,
                     ),
                 ],
