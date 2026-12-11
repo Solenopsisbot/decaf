@@ -500,6 +500,35 @@ def probe_json(archive: Path, *arguments: str) -> tuple[int, dict | None, str]:
         return 1, None, output
 
 
+# The interpreter's refusal of a pack with Mixin (`crates/horizon-native-java/src/pack_mixins.rs`),
+# up to the jar's name.
+MIXIN_REFUSAL = "the interpreter cannot apply Mixin, so it runs no pack with any: "
+
+
+def expect_mixin_refusal(name: str, archive: Path) -> dict | None:
+    """A run of a jar with Mixin is refused at load, naming the jar, before any of its Java runs.
+
+    The interpreter cannot apply Mixin, so since r20fix2 it runs no pack with any. Returns the
+    refusal report, or ``None`` (after printing why) when the run was not that refusal.
+    """
+    result = run_probe(archive, "main")
+    output = f"{result.stderr}{result.stdout}"
+    try:
+        report = json.loads(result.stdout.strip().splitlines()[-1])
+    except (IndexError, json.JSONDecodeError):
+        report = None
+    if (
+        result.returncode != 1
+        or not isinstance(report, dict)
+        or report.get("status") != "error"
+        or report.get("stage") != "load"
+        or not str(report.get("error", "")).startswith(f"{MIXIN_REFUSAL}{archive.name}: ")
+    ):
+        print(f"native {name} was not refused for its Mixin ({result.returncode}):\n{output}", file=sys.stderr)
+        return None
+    return report
+
+
 def expect_probe(
     name: str,
     archive: Path,
@@ -560,7 +589,11 @@ def expect_probe(
 
 
 def expect_mixin_probe(archive: Path) -> dict | None:
-    """Check plan discovery plus a normal run of the same compiled Mixin jar."""
+    """Check plan discovery of a compiled Mixin jar, and that a run of it is refused.
+
+    Plan discovery (``--mixin-plans``) only reads the jar; a run would execute its classes unwoven,
+    so the interpreter refuses it (``expect_mixin_refusal``).
+    """
     expected_plans = [
         {
             "target": "demo/Target",
@@ -681,33 +714,9 @@ def expect_mixin_probe(archive: Path) -> dict | None:
                 problems.append(
                     f"config error reason {reason!r} does not name the shape"
                 )
-    status, run_report, output = probe_json(archive, "main")
+    run_report = expect_mixin_refusal("mixin run", archive)
     if run_report is None:
-        print(f"native mixin run failed ({status}):\n{output}", file=sys.stderr)
         return None
-    if run_report.get("status") != "ok":
-        problems.append(f"run status {run_report.get('status')!r}")
-    if run_report.get("entrypoints") != ["demo.MixinEntry"]:
-        problems.append(f"run entrypoints {run_report.get('entrypoints')!r}")
-    if run_report.get("mixin_plans") != len(expected_plans):
-        problems.append(
-            f"run mixin plans {run_report.get('mixin_plans')!r}, "
-            f"expected {len(expected_plans)}"
-        )
-    if run_report.get("mixin_configs") != len(expected_configs):
-        problems.append(
-            f"run mixin configs {run_report.get('mixin_configs')!r}, "
-            f"expected {len(expected_configs)}"
-        )
-    if run_report.get("mixin_targets") != expected_targets:
-        problems.append(
-            f"run mixin targets {run_report.get('mixin_targets')!r}, "
-            f"expected {expected_targets!r}"
-        )
-    # The entrypoint calls the packaged target, whose Probe.mark crosses the
-    # host, so at least one call proves the normal run executed the class.
-    if not isinstance(run_report.get("host_calls"), int) or run_report["host_calls"] < 1:
-        problems.append(f"run host calls {run_report.get('host_calls')!r}, expected >= 1")
     if problems:
         print(
             f"native mixin probe failed: {', '.join(problems)}: "
@@ -718,8 +727,8 @@ def expect_mixin_probe(archive: Path) -> dict | None:
     return {"plans": plans_report, "run": run_report}
 
 
-def expect_weave(archive: Path, root: Path, plan_count: int) -> dict | None:
-    """``--weave`` writes a jar that keeps its resources and still runs.
+def expect_weave(archive: Path, root: Path) -> dict | None:
+    """``--weave`` writes a jar that keeps its resources; a run of it is refused like the original's.
 
     The fixture's ``INVOKE`` plan is outside the bounded weaver, so the report
     must count it as skipped instead of failing the jar; the ``HEAD`` and
@@ -764,36 +773,11 @@ def expect_weave(archive: Path, root: Path, plan_count: int) -> dict | None:
         )
         return None
 
-    # The woven jar is still a mod the probe loads and runs: the entrypoint
-    # executes, the plan report is unchanged, and the target still crosses the
-    # host through Probe.mark.
-    status, run_report, output = probe_json(out, "main")
+    # The woven jar keeps its mixin classes and configs, so a run of it is refused like the
+    # original's: the bounded weaver applies only some plans, and the interpreter runs no pack
+    # with Mixin (`expect_mixin_refusal`).
+    run_report = expect_mixin_refusal("woven run", out)
     if run_report is None:
-        print(f"native woven run failed ({status}):\n{output}", file=sys.stderr)
-        return None
-    run_problems = []
-    if run_report.get("status") != "ok":
-        run_problems.append(f"woven run status {run_report.get('status')!r}")
-    if run_report.get("entrypoints") != ["demo.MixinEntry"]:
-        run_problems.append(f"woven run entrypoints {run_report.get('entrypoints')!r}")
-    if run_report.get("mixin_plans") != plan_count:
-        run_problems.append(
-            f"woven run mixin plans {run_report.get('mixin_plans')!r}, expected {plan_count}"
-        )
-    if run_report.get("mixin_targets") != ["demo/Target#run(I)V"]:
-        run_problems.append(
-            f"woven run mixin targets {run_report.get('mixin_targets')!r}"
-        )
-    if not isinstance(run_report.get("host_calls"), int) or run_report["host_calls"] < 1:
-        run_problems.append(
-            f"woven run host calls {run_report.get('host_calls')!r}, expected >= 1"
-        )
-    if run_problems:
-        print(
-            f"native woven run failed: {', '.join(run_problems)}: "
-            f"{json.dumps(run_report, sort_keys=True)}",
-            file=sys.stderr,
-        )
         return None
     return {"report": report, "run": run_report}
 
@@ -1054,11 +1038,9 @@ def main() -> int:
         mixin_report = expect_mixin_probe(mixin_jar)
         if mixin_report is None:
             return 1
-        # ``--weave`` must produce a jar that keeps every resource, carries the
-        # plans the bounded weaver can apply, and still loads.
-        weave_report = expect_weave(
-            mixin_jar, root, len(mixin_report["plans"]["plans"])
-        )
+        # ``--weave`` must produce a jar that keeps every resource and carries the plans the
+        # bounded weaver can apply; a run of it is refused like the original's.
+        weave_report = expect_weave(mixin_jar, root)
         if weave_report is None:
             return 1
         print("weave: ok")
