@@ -2152,6 +2152,61 @@ selection: zfastnoise, distanthorizons and do-a-barrel-roll.*
   - `getLogger` counted;
   - `ILogger` counted.
 
+#### On `ea7f6e26e` + `origin/hotspot` 4246c01a6 (realpack-r19)
+
+*Branch `hotspot-realpack-r19`, cut from the r18 tip, with perf-r1 merged. Same host class, jars and shims,
+2026-12-11. Targets: the file-I/O stops that `hotspot-calls-r1` (b26b185e6, in review) exposed for three
+boot blockers: servercore's `FileChannel#open`, vmp-fabric's `Files#newOutputStream` and c2me-fabric's
+`File#listFiles(FileFilter)`.*
+
+**What was found and done**:
+- **servercore, `FileChannel#open`.** Its config library, dazzleconf, opens its YAML three times in Mixin
+  selection: `(CREATE_NEW, WRITE)`, `(READ)` and `(WRITE, TRUNCATE_EXISTING)`. Each goes through
+  `Channels.newReader`/`newWriter`. Fixed ([sandbox.md](sandbox.md), "File channels"): read-only and write-only
+  opens are answered over the file model, and the channel's whole-file reads and writes go through the model's
+  stand-in streams. With calls-r1, servercore now gets past all three opens. Its next stop is
+  `Proxy#getInvocationHandler` in dazzleconf (the calls lane).
+- **vmp-fabric, `Files#newOutputStream`.** This was the open in front of its config's `Properties.store`, which
+  r18 already scopes. Nothing new was needed. Its next stop is log4j `LogManager#getContext(Z)`, then
+  `instanceof core.LoggerContext` (the calls lane; [sandbox.md](sandbox.md), "Game logging").
+- **c2me-fabric, `File#listFiles(FileFilter)`.** The caller is not c2me. It is Kiwi's Mixin plugin:
+  `CustomizationServiceFinder.shouldEnable` lists `kiwipacks/` with a filter and checks only `!= null && length > 0`.
+  The listing model already answers a missing directory (`null`), but not under the file epoch. In c2me's
+  traced launch, c2me's own selection sets the epoch first, through `io/netty/util/internal/PlatformDependent`
+  (library policy), `Thread#start` ×3 and `Runtime#maxMemory`. Kiwi's read is the first file read after that.
+  This is not a file-model gap: it is the calls lane's, or library policy's. In the greedy, c2me stops earlier,
+  at its own `System#setProperty` (the calls lane).
+- **distanthorizons** is unchanged: its `ThreadPoolExecutor#execute` sets the epoch, then its config read is counted.
+  Thread execution was not built.
+
+**Greedy over settled-198** (merged tree, on r19 alone and on r19 + calls-r1 `45591c983`):
+
+| | kept | dropped |
+|---|---:|---:|
+| r18 | 187 | 11 |
+| r19 | 187 | 11 |
+| r19 + calls-r1 | 190 | 8 |
+
+- **r19 alone:** the greedy and every per-mod verdict are identical to r18. servercore still stops at
+  `Module#addReads`, before the channels, without calls-r1.
+- **r19 + calls-r1:** axiom, subtle-effects and do-a-barrel-roll stay in (calls-r1's reflection fixes; for
+  do-a-barrel-roll, r18's logger fix as well). Still dropped:
+  - servercore: `Proxy#getInvocationHandler` (calls);
+  - vmp-fabric: log4j `getContext` (calls);
+  - c2me-fabric: `System#setProperty` (calls);
+  - distanthorizons: thread execution;
+  - betterend, betternether, bclib, worldweaver: wover's `CherryFoliagePlacer` codec (codecs).
+- The one launch of all 198 is 229 / 2 / 56 / 2 on r19, and 229 / 2 / 56 / 1 with calls-r1.
+- No timings are reported for this round.
+
+**Tests and reverts**:
+- `FileProbe.r19Channel*` adds four rows to the probe table (HotSpot-only, since the interpreter counts
+  `FileChannel`). Three answer as JDK 25 does; `r19ChannelAppend`'s expected answer is the refusal of the
+  counted open.
+- Both reverts fail the table:
+  - the `FileChannel.open` row counted (`Policy` MODEL → COUNT);
+  - every option set without `READ` taken as write-only.
+
 ### Reproduce
 
 ```
