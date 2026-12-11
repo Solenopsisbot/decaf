@@ -27,6 +27,7 @@ public final class Bridge {
     /** Compatibility for shims generated before library-method IDs were linked in the stub. */
     public static Object callNamed(String owner, String name, String desc, Object receiver,
             Object[] args) {
+        requireAdmitted();
         var methods = NAMED.computeIfAbsent(owner, unused -> new ConcurrentHashMap<>());
         var signatures = methods.computeIfAbsent(name, unused -> new ConcurrentHashMap<>());
         Integer route = signatures.get(desc);
@@ -155,8 +156,33 @@ public final class Bridge {
     private static final ThreadLocal<Lookup> LOOKUP = ThreadLocal.withInitial(Lookup::new);
     private static final Thread REAPER;
     private static volatile boolean closed;
+    /** Active session's dispatch thread (Stage 0); null between sessions. */
+    private static volatile Thread dispatchThread;
     /** Monotonic table epoch bumped by {@link #resetHandles} and {@link #shutdown}. */
     private static volatile long tableEpoch;
+
+    /** Called by Rust on session open / register so the hot path avoids a JNI check. */
+    static void bindDispatchThread() {
+        dispatchThread = Thread.currentThread();
+    }
+
+    /** Called by Rust on session close / drop. */
+    static void clearDispatchThread() {
+        dispatchThread = null;
+    }
+
+    private static native void checkAdmitted();
+
+    /**
+     * Stage 0 (`docs/hotspot/threads.md`): gate Bridge entry points before touching
+     * {@link #LOOKUP}, {@link #HANDLE_LOCK} ({@link #IDS}/{@link #OBJECTS}/{@link #FREE}), or
+     * {@link #NAMED} so an un-admitted thread refuses without mutating handle tables.
+     */
+    private static void requireAdmitted() {
+        if (Thread.currentThread() != dispatchThread) {
+            checkAdmitted();
+        }
+    }
 
     static {
         OBJECTS.add(null); // Slot zero is reserved for null.
@@ -193,6 +219,7 @@ public final class Bridge {
     /** Called by Rust after closing native admission, while the owner is still attached. */
     private static void shutdown() {
         closed = true;
+        dispatchThread = null;
         isShimLinked = false;
         REAPER.interrupt();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
@@ -408,6 +435,7 @@ public final class Bridge {
     /** Link a reference lane. Callers must fence the original object after using the ID. */
     public static long linkHandle(Object object) {
         if (object == null) return 0;
+        requireAdmitted();
         Entry e = entry(object);
         try {
             if (!e.linked) {
@@ -427,6 +455,7 @@ public final class Bridge {
      */
     public static long linkReceiver(Object object) {
         if (object == null) return 0;
+        requireAdmitted();
         Entry e = entry(object);
         try {
             if (!e.linked) {

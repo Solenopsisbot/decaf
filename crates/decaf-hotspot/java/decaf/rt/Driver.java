@@ -27,11 +27,28 @@ public final class Driver {
     public static ModClassLoader loader;
 
     /**
+     * Stage 0 (`docs/hotspot/threads.md`): reset ambient dispatch-thread state (interrupt flag,
+     * priority, uncaught exception handler) at session open so a prior session in the same JVM
+     * cannot leak thread state into Session N+1.
+     */
+    public static void resetDispatchThread() {
+        Thread current = Thread.currentThread();
+        Thread.interrupted();
+        if (current.getPriority() != Thread.NORM_PRIORITY) {
+            current.setPriority(Thread.NORM_PRIORITY);
+        }
+        if (current.getUncaughtExceptionHandler() != current.getThreadGroup()) {
+            current.setUncaughtExceptionHandler(null);
+        }
+    }
+
+    /**
      * One mod set's loader: the jar plus its extracted nested jars. The launch start of every
      * launch but Fabric's ({@code Entrypoints.open}, which resets the same way): a NeoForge launch
      * after a Fabric one in the same JVM closes that launch's jar file systems (realpack-r10, F6).
      */
     public static void open(String[] jars, String facts) throws Exception {
+        resetDispatchThread();
         decaf.rt.sandbox.JarRoots.reset();
         DfuCodecs.resetSession();
         loader = new ModClassLoader(jars, facts, Driver.class.getClassLoader());

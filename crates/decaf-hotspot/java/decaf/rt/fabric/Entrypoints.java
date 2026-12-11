@@ -66,6 +66,7 @@ public final class Entrypoints {
             int n = 6 * i;
             declarations[i] = new Declaration(rows[n], rows[n + 1], rows[n + 2], rows[n + 3], rows[n + 4], rows[n + 5]);
         }
+        Driver.resetDispatchThread();
         resetLaunchState();
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
                 pluginCounted, side, mixinRows);

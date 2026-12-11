@@ -1,0 +1,578 @@
+//! Stage 0 concurrency hardening tests (`docs/hotspot/threads.md`, Stage 0):
+//!
+//! 1. `Counted.total()` on an un-admitted thread produces a counted `Refused` (never an
+//!    uncounted `InternalError` panic) and increments `SessionLedger.outside_context_refusals`.
+//! 2. `Counted.total()` is strictly per-thread (a counted call on admitted thread B never
+//!    mutates thread A's `Counted.total()`, preserving `MixinWeaver.java:435-440`).
+//! 3. `Boundary.refusalCount()` / `refusalAt(int)` / `stageGuard` are strictly per-thread
+//!    (a refusal logged on thread B never trips thread A's `stageGuard`).
+//! 4. `Bridge.linkHandle` / `linkReceiver` / `callNamed` refuse un-admitted threads *before*
+//!    mutating `Bridge.IDS`/`OBJECTS`/`FREE` or `NAMED`.
+//! 5. `Driver.open` resets dispatch-thread ambient state (interrupt flag, priority, UEH) across
+//!    sessions in the same JVM.
+//! 6. 8-thread concurrent `ModClassLoader` stress test with cold and warm `RewriteCache` verifies
+//!    exact atomic `cacheHits` / `transformed` / `transformNanos`, byte-identical rewrites, and
+//!    shared thread-safe `Boundary.console(...)` streams.
+//!
+//! One HotSpot VM per process, so the test runs itself in a child process.
+
+use super::{Facts, State, install, outside_context_refusals, with, with_thread};
+use horizon_native_java::StdHost;
+use jni::objects::{JObject, JString, JValue};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+fn java_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            if path.ends_with("mixin/impl")
+                || path.ends_with("logging/impl")
+                || path.ends_with("fixtures")
+            {
+                continue;
+            }
+            java_sources(&path, out);
+        } else if path.extension().is_some_and(|e| e == "java") {
+            out.push(path);
+        }
+    }
+}
+
+fn write_java(base: &Path, rel: &str, content: &str) -> PathBuf {
+    let path = base.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, content).unwrap();
+    path
+}
+
+const PROBE: &str = r#"package decaf.rt;
+
+import decaf.rt.mixin.Counted;
+import decaf.rt.sandbox.Boundary;
+import java.io.PrintStream;
+import java.net.URL;
+import java.util.Arrays;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicReference;
+
+public final class Stage0Probe {
+    /** 1. Un-admitted Java thread calling Counted.total() must throw Refused, never InternalError. */
+    public static String countedTotalOffThread() throws Exception {
+        AtomicReference<String> outcome = new AtomicReference<>();
+        Thread t = new Thread(() -> {
+            try {
+                long v = Counted.total();
+                outcome.set("returned:" + v);
+            } catch (Throwable ex) {
+                outcome.set(ex.getClass().getName() + ":" + ex.getMessage());
+            }
+        }, "stage0-counted-offthread");
+        t.start();
+        t.join();
+        return outcome.get();
+    }
+
+    /** 2. Read Counted.total() on the current admitted thread. */
+    public static long readCountedTotal() {
+        return Counted.total();
+    }
+
+    /** 2b. Trigger one counted call on the current admitted thread. */
+    public static void countOneOnCurrentThread(String name) {
+        Boundary.countTrusted("java/lang/Thread", name, "()V");
+    }
+
+    /**
+     * 3. A refusal logged on thread B must NOT appear in thread A's refusalCount/refusalAt or
+     * trip thread A's stageGuard; thread A's own refusal MUST still trip thread A's stageGuard.
+     */
+    public static String perThreadRefusalWindows() throws Exception {
+        int before = Boundary.refusalCount();
+        AtomicReference<Throwable> workerErr = new AtomicReference<>();
+        Thread other = new Thread(() -> {
+            try {
+                Boundary.logRaised("thread-b-raised");
+                Boundary.logRefusal("thread-b-refused");
+            } catch (Throwable ex) {
+                workerErr.set(ex);
+            }
+        }, "stage0-refusal-other");
+        other.start();
+        other.join();
+        if (workerErr.get() != null) {
+            return "worker-failed:" + workerErr.get();
+        }
+        int afterOther = Boundary.refusalCount();
+        String atBefore = Boundary.refusalAt(before);
+        if (afterOther != before || atBefore != null) {
+            return "bleed:before=" + before + ",after=" + afterOther + ",at=" + atBefore;
+        }
+        // stageGuard on thread A must pass cleanly despite thread B's logged refusals.
+        Boundary.stageGuard(() -> {});
+        // Thread A's own refusal must still be observed and trip stageGuard.
+        String ownCaught = "none";
+        try {
+            Boundary.stageGuard(() -> Boundary.logRaised("thread-a-own"));
+        } catch (IllegalStateException expected) {
+            ownCaught = expected.getMessage();
+        }
+        int afterOwn = Boundary.refusalCount();
+        String atOwn = Boundary.refusalAt(before);
+        return "ok:before=" + before + ",afterOwn=" + afterOwn + ",atOwn=" + atOwn + ",guard=" + ownCaught;
+    }
+
+    /**
+     * 4. Un-admitted thread calling Bridge.linkHandle / linkReceiver / callNamed must refuse
+     * before mutating Bridge.IDS / OBJECTS / FREE.
+     */
+    public static String bridgeOffThreadGate() throws Exception {
+        int entriesBefore = Bridge.identityEntries();
+        AtomicReference<String> outcome = new AtomicReference<>();
+        Thread t = new Thread(() -> {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 3; i++) {
+                try {
+                    if (i == 0) Bridge.linkHandle(new Object());
+                    else if (i == 1) Bridge.linkReceiver(new Object());
+                    else Bridge.callNamed("demo/Foo", "bar", "()V", null, new Object[0]);
+                    sb.append("passed;");
+                } catch (Throwable ex) {
+                    sb.append(ex.getClass().getName()).append(':').append(ex.getMessage()).append(';');
+                }
+            }
+            outcome.set(sb.toString());
+        }, "stage0-bridge-gate");
+        t.start();
+        t.join();
+        int entriesAfter = Bridge.identityEntries();
+        return "entries=" + entriesBefore + "->" + entriesAfter + "|" + outcome.get();
+    }
+
+    /** 5. Pollute dispatch-thread ambient state, then call Driver.open and verify reset. */
+    public static String dispatchThreadReset(String factsPath) throws Exception {
+        Thread cur = Thread.currentThread();
+        cur.setPriority(Thread.MIN_PRIORITY);
+        cur.setUncaughtExceptionHandler((th, ex) -> {});
+        cur.interrupt();
+        Driver.open(new String[0], factsPath);
+        boolean interrupted = cur.isInterrupted();
+        int prio = cur.getPriority();
+        boolean uehIsGroup = cur.getUncaughtExceptionHandler() == cur.getThreadGroup();
+        return "interrupted=" + interrupted + ",prio=" + prio + ",uehIsGroup=" + uehIsGroup;
+    }
+
+    /**
+     * 6. 8-thread concurrent ModClassLoader cold & warm stress test + shared console check.
+     */
+    public static String modClassLoaderStress(String jarPath, String factsPath, String cacheDir, int count)
+            throws Exception {
+        // Shared thread-safe PrintStream pair (no ThreadLocal consoles).
+        PrintStream mainOut = Boundary.console(false);
+        PrintStream mainErr = Boundary.console(true);
+        AtomicReference<Boolean> sameConsoles = new AtomicReference<>(false);
+        Thread consoleCheck = new Thread(() -> {
+            sameConsoles.set(Boundary.console(false) == mainOut && Boundary.console(true) == mainErr);
+        }, "stage0-console-check");
+        consoleCheck.start();
+        consoleCheck.join();
+        if (!Boolean.TRUE.equals(sameConsoles.get())) {
+            return "consoles-not-shared";
+        }
+
+        System.setProperty("decaf.rewrite.cache", cacheDir);
+        try {
+            byte[][] coldBytes = new byte[count][];
+            int coldHits, coldTransformed;
+            long coldNanos;
+            try (ModClassLoader cold = new ModClassLoader(new String[] { jarPath }, factsPath,
+                    Stage0Probe.class.getClassLoader())) {
+                runConcurrentTransforms(cold, count, coldBytes);
+                coldHits = cold.cacheHits;
+                coldTransformed = cold.transformed;
+                coldNanos = cold.transformNanos;
+            }
+            byte[][] warmBytes = new byte[count][];
+            int warmHits, warmTransformed;
+            try (ModClassLoader warm = new ModClassLoader(new String[] { jarPath }, factsPath,
+                    Stage0Probe.class.getClassLoader())) {
+                runConcurrentTransforms(warm, count, warmBytes);
+                warmHits = warm.cacheHits;
+                warmTransformed = warm.transformed;
+            }
+            for (int i = 0; i < count; i++) {
+                if (coldBytes[i] == null || !Arrays.equals(coldBytes[i], warmBytes[i])) {
+                    return "byte-mismatch-at-" + i;
+                }
+            }
+            return "coldHits=" + coldHits + ",coldTransformed=" + coldTransformed
+                    + ",coldNanosPositive=" + (coldNanos > 0)
+                    + ",warmHits=" + warmHits + ",warmTransformed=" + warmTransformed;
+        } finally {
+            System.clearProperty("decaf.rewrite.cache");
+        }
+    }
+
+    private static void runConcurrentTransforms(ModClassLoader loader, int count, byte[][] out)
+            throws Exception {
+        int threads = 8;
+        CyclicBarrier barrier = new CyclicBarrier(threads);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread[] workers = new Thread[threads];
+        for (int t = 0; t < threads; t++) {
+            final int tid = t;
+            workers[t] = new Thread(() -> {
+                try {
+                    barrier.await();
+                    for (int i = tid; i < count; i += threads) {
+                        String entry = "stress/C" + i + ".class";
+                        URL url = loader.findResource(entry);
+                        if (url == null) throw new AssertionError("missing " + entry);
+                        byte[] raw;
+                        try (var in = url.openStream()) {
+                            raw = in.readAllBytes();
+                        }
+                        byte[] rewritten = loader.transform(raw, url);
+                        out[i] = rewritten;
+                        // Also load via loadClass to exercise parallel-capable defineClass + transformNanos.
+                        Class<?> cls = loader.loadClass("stress.C" + i);
+                        if (cls == null) throw new AssertionError("null class " + i);
+                    }
+                } catch (Throwable ex) {
+                    failure.compareAndSet(null, ex);
+                }
+            }, "stage0-loader-" + t);
+            workers[t].start();
+        }
+        for (Thread w : workers) w.join();
+        if (failure.get() != null) {
+            throw new AssertionError("concurrent load failed", failure.get());
+        }
+    }
+}
+"#;
+
+fn build_stress_jar(work: &Path, count: usize) -> PathBuf {
+    let src = work.join("stress_src/stress");
+    let cls = work.join("stress_classes");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&cls).unwrap();
+    let mut files = Vec::with_capacity(count);
+    for i in 0..count {
+        let p = src.join(format!("C{i}.java"));
+        std::fs::write(
+            &p,
+            format!(
+                "package stress;\n\
+                 import java.io.File;\n\
+                 public class C{i} {{\n\
+                     public static String run() {{\n\
+                         long now = System.currentTimeMillis();\n\
+                         String name = Thread.currentThread().getName();\n\
+                         return name + ':' + now + ':' + new File(\"a{i}\").getName();\n\
+                     }}\n\
+                 }}\n"
+            ),
+        )
+        .unwrap();
+        files.push(p);
+    }
+    let javac = Command::new("javac")
+        .args(["--release", "21", "-nowarn", "-d"])
+        .arg(&cls)
+        .args(&files)
+        .output()
+        .expect("javac stress jar");
+    assert!(
+        javac.status.success(),
+        "javac stress jar failed:\n{}",
+        String::from_utf8_lossy(&javac.stderr)
+    );
+    let jar_path = work.join("stress.jar");
+    let file = std::fs::File::create(&jar_path).unwrap();
+    let mut zip = ZipWriter::new(file);
+    for i in 0..count {
+        let rel = format!("stress/C{i}.class");
+        zip.start_file(&rel, SimpleFileOptions::default()).unwrap();
+        zip.write_all(&std::fs::read(cls.join(&rel)).unwrap())
+            .unwrap();
+    }
+    zip.finish().unwrap();
+    jar_path
+}
+
+#[test]
+fn threads_stage0_concurrency_hardening() {
+    if std::env::var_os("DECAF_THREADS_STAGE0_CHILD").is_none() {
+        let name = "bridge::threads_stage0_tests::threads_stage0_concurrency_hardening";
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env("DECAF_THREADS_STAGE0_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = crate_dir.join(format!(
+        "../../scratch/threads-stage0-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&out);
+    let src = out.join("src");
+    let classes = out.join("classes");
+    let cache_dir = out.join("rewrite-cache");
+    std::fs::create_dir_all(&classes).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let mut sources = Vec::new();
+    java_sources(&crate_dir.join("java/decaf/rt"), &mut sources);
+    sources.push(write_java(&src, "decaf/rt/Stage0Probe.java", PROBE));
+    let javac = Command::new("javac")
+        .args(["--release", "25", "-nowarn", "-d"])
+        .arg(&classes)
+        .args(&sources)
+        .output()
+        .unwrap();
+    assert!(
+        javac.status.success(),
+        "javac failed:\n{}",
+        String::from_utf8_lossy(&javac.stderr)
+    );
+
+    let stress_count = 64;
+    let stress_jar = build_stress_jar(&out, stress_count);
+    let empty_facts = out.join("empty.facts");
+    std::fs::write(&empty_facts, "").unwrap();
+
+    use decaf_hotspot::vm::{Vm, VmConfig};
+    let mut config = VmConfig::from_env(&classes.to_string_lossy()).unwrap();
+    config
+        .options
+        .push("--enable-native-access=ALL-UNNAMED".into());
+    config.options.push("-Ddecaf.spike.facts=1".into());
+    let vm = Vm::create(&config).unwrap();
+    let mut attachment = vm.attach().unwrap();
+    // SAFETY: every JNI reference the test makes is released before detaching.
+    let mut env = unsafe { attachment.raw_env() };
+    let vm_ref = &vm;
+
+    let result = super::scope(&mut env, |env| -> Result<(), String> {
+        crate::sandbox::register(env)?;
+        crate::mixin::register(env)?;
+
+        let state = State::try_new(StdHost::with_counted_history(), Facts::default())?;
+        let session = install(state);
+
+        // 1. Counted.total() from an un-admitted thread must be a counted Refused, never InternalError.
+        let (outside_before, refusals_before) =
+            with(|s| (outside_context_refusals(), s.refusals.len()));
+        let off = env
+            .call_static_method(
+                "decaf/rt/Stage0Probe",
+                "countedTotalOffThread",
+                "()Ljava/lang/String;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        let off_str: String = env.get_string(&JString::from(off)).unwrap().into();
+        assert!(
+            off_str.starts_with("decaf.rt.Refused:")
+                && off_str.contains("no active bridge context on this thread"),
+            "Counted.total() off-thread must throw counted Refused, got: {off_str}"
+        );
+        with(|s| {
+            assert_eq!(
+                outside_context_refusals(),
+                outside_before + 1,
+                "Counted.total() off-thread must increment ledger outside_context_refusals once"
+            );
+            assert_eq!(
+                s.refusals.len(),
+                refusals_before,
+                "Counted.total() off-thread must not double-count into state.refusals"
+            );
+        });
+
+        // 2. Per-thread Counted.total() isolation: a counted call on admitted thread B must NOT
+        // mutate thread A's Counted.total().
+        let a_before = env
+            .call_static_method("decaf/rt/Stage0Probe", "readCountedTotal", "()J", &[])
+            .and_then(|v| v.j())
+            .map_err(|_| crate::java_error(env))?;
+        assert_eq!(a_before, 0);
+
+        let b_total = std::thread::scope(|threads| {
+            threads
+                .spawn(|| {
+                    with_thread(|| {
+                        let mut worker = vm_ref.attach().unwrap();
+                        // SAFETY: references dropped before detach.
+                        let mut wenv = unsafe { worker.raw_env() };
+                        let name = wenv.new_string("sleep").unwrap();
+                        wenv.call_static_method(
+                            "decaf/rt/Stage0Probe",
+                            "countOneOnCurrentThread",
+                            "(Ljava/lang/String;)V",
+                            &[JValue::Object(&JObject::from(name))],
+                        )
+                        .unwrap();
+                        let total = wenv
+                            .call_static_method(
+                                "decaf/rt/Stage0Probe",
+                                "readCountedTotal",
+                                "()J",
+                                &[],
+                            )
+                            .and_then(|v| v.j())
+                            .unwrap();
+                        worker.detach().unwrap();
+                        total
+                    })
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(b_total, 1, "thread B should see its own 1 counted call");
+
+        let a_after_b = env
+            .call_static_method("decaf/rt/Stage0Probe", "readCountedTotal", "()J", &[])
+            .and_then(|v| v.j())
+            .map_err(|_| crate::java_error(env))?;
+        assert_eq!(
+            a_after_b, 0,
+            "thread B's counted call must not mutate thread A's Counted.total()"
+        );
+
+        let yname = env.new_string("yield").unwrap();
+        env.call_static_method(
+            "decaf/rt/Stage0Probe",
+            "countOneOnCurrentThread",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&JObject::from(yname))],
+        )
+        .map_err(|_| crate::java_error(env))?;
+        let a_after_own = env
+            .call_static_method("decaf/rt/Stage0Probe", "readCountedTotal", "()J", &[])
+            .and_then(|v| v.j())
+            .map_err(|_| crate::java_error(env))?;
+        assert_eq!(
+            a_after_own, 1,
+            "thread A should see only its own 1 counted call (not thread B's)"
+        );
+
+        // 3. Per-thread refusal windows: thread B's refusals do not trip thread A's stageGuard.
+        let win = env
+            .call_static_method(
+                "decaf/rt/Stage0Probe",
+                "perThreadRefusalWindows",
+                "()Ljava/lang/String;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        let win_str: String = env.get_string(&JString::from(win)).unwrap().into();
+        assert_eq!(
+            win_str,
+            "ok:before=0,afterOwn=1,atOwn=thread-a-own,guard=sandbox refusal: thread-a-own",
+            "per-thread refusal windows failed: {win_str}"
+        );
+
+        // 4. Bridge off-thread gate: refuses without mutating Bridge.IDS/OBJECTS/FREE.
+        let outside_before_bridge = outside_context_refusals();
+        let gate = env
+            .call_static_method(
+                "decaf/rt/Stage0Probe",
+                "bridgeOffThreadGate",
+                "()Ljava/lang/String;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        let gate_str: String = env.get_string(&JString::from(gate)).unwrap().into();
+        assert!(
+            gate_str.starts_with("entries=0->0|"),
+            "off-thread Bridge calls must not leak handle-table entries: {gate_str}"
+        );
+        assert_eq!(
+            gate_str
+                .matches("decaf.rt.Refused:no active bridge context on this thread;")
+                .count(),
+            3,
+            "all 3 off-thread Bridge calls must refuse cleanly: {gate_str}"
+        );
+        assert_eq!(
+            outside_context_refusals(),
+            outside_before_bridge + 3,
+            "all 3 off-thread Bridge calls must increment outside_context_refusals"
+        );
+
+        // 5. Dispatch-thread ambient reset across sessions.
+        let facts_j = env.new_string(empty_facts.to_string_lossy()).unwrap();
+        let reset = env
+            .call_static_method(
+                "decaf/rt/Stage0Probe",
+                "dispatchThreadReset",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&JObject::from(facts_j))],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        let reset_str: String = env.get_string(&JString::from(reset)).unwrap().into();
+        assert_eq!(
+            reset_str, "interrupted=false,prio=5,uehIsGroup=true",
+            "Driver.open must reset interrupt flag, priority, and UEH: {reset_str}"
+        );
+
+        // 6. 8-thread concurrent ModClassLoader stress test (cold & warm RewriteCache + shared consoles).
+        let jar_j = env.new_string(stress_jar.to_string_lossy()).unwrap();
+        let facts_j2 = env.new_string(empty_facts.to_string_lossy()).unwrap();
+        let cache_j = env.new_string(cache_dir.to_string_lossy()).unwrap();
+        let stress = env
+            .call_static_method(
+                "decaf/rt/Stage0Probe",
+                "modClassLoaderStress",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;",
+                &[
+                    JValue::Object(&JObject::from(jar_j)),
+                    JValue::Object(&JObject::from(facts_j2)),
+                    JValue::Object(&JObject::from(cache_j)),
+                    JValue::Int(stress_count as i32),
+                ],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        let stress_str: String = env.get_string(&JString::from(stress)).unwrap().into();
+        // Each class is transformed once directly via transform() and once via loadClass() if
+        // loadClass misses cache? Wait: loadClass calls findClass -> transform(bytes, url), which
+        // hits the in-memory RewriteCache populated by the preceding transform(raw, url) call!
+        // So cold loader sees: 64 cold transforms + 64 in-memory cache hits; warm loader sees:
+        // 128 cache hits + 0 transforms! Assert exact totals so any lost atomic increment fails.
+        assert_eq!(
+            stress_str,
+            format!(
+                "coldHits={stress_count},coldTransformed={stress_count},coldNanosPositive=true,warmHits={},warmTransformed=0",
+                stress_count * 2
+            ),
+            "8-thread ModClassLoader stress test failed: {stress_str}"
+        );
+
+        drop(session);
+        Ok(())
+    });
+    assert!(result.is_ok(), "{result:?}");
+    attachment.detach().unwrap();
+    // SAFETY: all JNI references released and worker threads joined.
+    unsafe { vm.destroy() }.unwrap();
+    let _ = std::fs::remove_dir_all(&out);
+}

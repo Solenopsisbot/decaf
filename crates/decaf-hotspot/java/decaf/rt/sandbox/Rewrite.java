@@ -156,6 +156,11 @@ public final class Rewrite {
         return new Pass(model);
     }
 
+    /** Stage 0: ensure {@link #SUPERCLASS} is always cleared on exception paths too. */
+    public static void clearSuperclass() {
+        SUPERCLASS.remove();
+    }
+
     /** The modelled class standing for a construction of {@code owner} here, or null. */
     private static String swapped(String owner) {
         String swap = FileStreams.modelledClass(owner);

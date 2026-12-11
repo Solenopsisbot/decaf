@@ -225,8 +225,9 @@ public final class Boundary {
         }
     }
 
-    private static final ThreadLocal<PrintStream[]> CONSOLES = ThreadLocal.withInitial(
-            () -> new PrintStream[] { newConsole(), newConsole() });
+    /** Stage 0: shared thread-safe PrintStream pair (PrintStream synchronizes writes internally). */
+    private static final PrintStream CONSOLE_OUT = newConsole();
+    private static final PrintStream CONSOLE_ERR = newConsole();
 
     private static PrintStream newConsole() {
         return new PrintStream(new OutputStream() {
@@ -238,7 +239,7 @@ public final class Boundary {
     }
 
     public static PrintStream console(boolean error) {
-        return CONSOLES.get()[error ? 1 : 0];
+        return error ? CONSOLE_ERR : CONSOLE_OUT;
     }
     public static native int refusalCount();
     public static native String refusalAt(int index);

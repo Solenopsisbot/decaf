@@ -106,9 +106,15 @@ public class ModClassLoader extends URLClassLoader {
     };
     /** Scale-2: package to jars, so a lookup asks only the jars that can answer (null: off). */
     private final JarIndex index;
-    public int cacheHits;
-    public int transformed;
-    public long transformNanos;
+    public volatile int cacheHits;
+    public volatile int transformed;
+    public volatile long transformNanos;
+    private static final java.util.concurrent.atomic.AtomicIntegerFieldUpdater<ModClassLoader> CACHE_HITS =
+            java.util.concurrent.atomic.AtomicIntegerFieldUpdater.newUpdater(ModClassLoader.class, "cacheHits");
+    private static final java.util.concurrent.atomic.AtomicIntegerFieldUpdater<ModClassLoader> TRANSFORMED =
+            java.util.concurrent.atomic.AtomicIntegerFieldUpdater.newUpdater(ModClassLoader.class, "transformed");
+    private static final java.util.concurrent.atomic.AtomicLongFieldUpdater<ModClassLoader> TRANSFORM_NANOS =
+            java.util.concurrent.atomic.AtomicLongFieldUpdater.newUpdater(ModClassLoader.class, "transformNanos");
 
     static {
         registerAsParallelCapable();
@@ -406,7 +412,7 @@ public class ModClassLoader extends URLClassLoader {
         } finally {
             Scale.end(Scale.REWRITE);
         }
-        transformNanos += System.nanoTime() - t0;
+        TRANSFORM_NANOS.addAndGet(this, System.nanoTime() - t0);
         return timedDefine(name, bytes, bytes != woven);
     }
 
@@ -492,7 +498,7 @@ public class ModClassLoader extends URLClassLoader {
         if (cache == null || !inputs.cacheable()) return rewriteClass(bytes);
         byte[] cached = cache.lookup(key, bytes);
         if (cached != null) {
-            cacheHits++;
+            CACHE_HITS.incrementAndGet(this);
             return cached;
         }
         Set<String> previous = inputs.begin();
@@ -619,7 +625,7 @@ public class ModClassLoader extends URLClassLoader {
         sandbox.validate(cm);
         Set<String> methods = rewrittenMethods(cm);
         if (methods.isEmpty()) return bytes;
-        transformed++;
+        TRANSFORMED.incrementAndGet(this);
         String cls = cm.thisClass().asInternalName();
         // Stack maps are regenerated; the hierarchy comes from this loader's cached resolver
         // (the mod, the shims, the JDK), recording every queried type as a rewrite dependency.
@@ -696,6 +702,8 @@ public class ModClassLoader extends URLClassLoader {
         } catch (RuntimeException e) {
             throw Bridge.refuse(cls + ": bytecode rewrite failed ("
                     + e.getClass().getSimpleName() + ": " + e.getMessage() + ")");
+        } finally {
+            Rewrite.clearSuperclass();
         }
     }
 

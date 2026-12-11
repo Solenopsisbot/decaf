@@ -48,9 +48,17 @@ pub fn register(env: &mut JNIEnv) -> Result<(), String> {
 }
 
 extern "system" fn counted_total(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
-    decaf_hotspot::native::boundary(&mut env, -1, |_| {
-        crate::bridge::with(|s| s.unknown_count() as i64)
-    })
+    decaf_hotspot::native::boundary(
+        &mut env,
+        -1,
+        |env| match crate::bridge::try_with_thread_counted() {
+            Ok(total) => total as i64,
+            Err(fail) => {
+                crate::bridge::reject(env, fail);
+                -1
+            }
+        },
+    )
 }
 
 /// Why [`config_rows`] gave no rows: a mod set whose MixinExtras is not the host's
