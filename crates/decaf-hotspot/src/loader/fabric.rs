@@ -260,6 +260,45 @@ fn raise_open_file_limit() {
     }
 }
 
+/// Review of r5 (B5): `host`, with the jars' real bytes in its own resource table for every
+/// metadata file a Fabric view rewrote ([`super::fabric_view::real_entries_of_path`]).
+///
+/// The view is for hnj's Mixin scan only (`parse_roots`, `parse_nested`), but hnj answers the
+/// interpreter's `getResource`, `getResourceAsStream` and `getResources` from the same jar
+/// models. It answers from the host's own table first, then from the linked jars in link order,
+/// the first one that holds the name (`linked_resources.rs`): one copy for the whole class path,
+/// as the JVM's class loader gives. The host's own table is seeded from the primary, and the
+/// links are the other providers in order. So the copy it answers is the first provider's that
+/// holds the name; when that provider's model is a view, its real bytes go in under the marker
+/// the host already answers (the JVM loads `urls`, so that file is the one to read).
+fn real_metadata(
+    mut host: StdHost,
+    providers: &[Cow<'_, NativeJar>],
+    urls: &[String],
+) -> Result<StdHost, Refusal> {
+    use super::fabric_view::{MANIFEST, TOML_METADATA, real_entries_of_path};
+    for name in TOML_METADATA.iter().chain([&MANIFEST]) {
+        let Some(marker) = host.resource(name).map(str::to_owned) else {
+            continue;
+        };
+        // `resource_names` is sorted, so the walk stops at the first name not before `name`.
+        let Some(owner) = providers
+            .iter()
+            .position(|jar| jar.resource_names().find(|held| *held >= *name) == Some(*name))
+        else {
+            continue;
+        };
+        let real =
+            real_entries_of_path(Path::new(&urls[owner])).map_err(|e| Refusal::at("seed", e))?;
+        if let Some((_, bytes)) = real.into_iter().find(|(entry, _)| entry == name) {
+            host = host
+                .with_resource(*name, marker)
+                .with_resource_bytes(*name, bytes);
+        }
+    }
+    Ok(host)
+}
+
 fn resolve_worker_count(items: usize) -> usize {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     std::env::var("DECAF_RESOLVE_THREADS")
@@ -997,7 +1036,7 @@ fn resolve(
         .collect();
     // The host answers the mod set Fabric selected and its builtins, and nothing else as
     // loaded: no Fabric API stand-in (`StdHost::with_real_fabric_selection`).
-    let mut host = primary
+    let host = primary
         .seed_selected_fabric(
             StdHost::with_counted_history()
                 .with_environment_type(side)
@@ -1006,6 +1045,10 @@ fn resolve(
             &links,
         )
         .map_err(|e| Refusal::at("seed", e))?;
+    // Review of r5 (B5): a dual-loader jar's model is its Fabric view, and hnj answers the
+    // interpreter's resource reads from the models. The real bytes of what a view rewrote go in
+    // the host's own table, so a config plugin or bootstrap injector reads the jar as it is.
+    let mut host = real_metadata(host, &providers, &urls)?;
     // Only with an exact shim for every class it hands out (`loader/exact.rs`); without one
     // the run keeps the interpreter's loader model.
     if loader_exact {

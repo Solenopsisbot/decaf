@@ -1414,12 +1414,34 @@ Before this, two things went wrong:
 In greedy-188 this affects Collective, DifficultyLock, DoubleDoors, StarterKit, TreeHarvester,
 VillagerNames, Distant Horizons and Emotecraft.
 
-Interpreter code that runs before the launch (a config plugin or a bootstrap injector) reads the
-stripped metadata files. That isn't counted, and no known mod reads its own loader metadata there.
+**Every mod still reads the real files (r5 re-review).** At r5 (79fd8eef0) the view leaked. hnj
+answers resource reads from the same jar models its Mixin scan reads: the interpreter's directly,
+and the JVM's too, because the sandbox models `Class.getResource*` and `ClassLoader.getResource*`
+on the host (`sandbox/Policy.java`, `Models.resource`). So every mod got the view's copy of
+`neoforge.mods.toml`, `mods.toml` and the manifest, without their `[[mixins]]` tables and
+`MixinConfigs` attribute. That includes entrypoints on the JVM, not only code run before the launch.
+The file was never missing; its lines were. That's a wrong answer, not a gap, and r5 called it
+"not counted".
 
-Tests: `a_dual_loader_jar_on_fabric_keeps_only_fabric_mixin_configs`,
-`a_dual_loader_jar_on_fabric_weaves_only_its_fabric_mixins`, and
-`a_neoforge_only_mixin_config_is_nobodys_on_a_fabric_launch` (in `tests/embed_dual.rs`).
+The fix keeps the view in the Mixin scan and takes it out of every read. After the host is seeded,
+`loader::fabric::real_metadata` puts the jar's real bytes for each rewritten file
+(`fabric_view::real_entries_of_path`) in the host's own resource table, under the marker the host
+already answers:
+
+- the host answers its own table first, then the linked jars in order, so the copy it gives is the
+  first provider's that holds the name, as on the JVM's class path;
+- the file it reads is the one the JVM loads (`Plan::paths`);
+- the override is at most three entries, read from at most three jars.
+
+Mixin config selection is unchanged: hnj's scan still reads the view, and the JVM's Mixin gets only
+Fabric's configs (`Plan::configs`).
+
+Tests:
+
+- `a_dual_loader_jar_on_fabric_keeps_only_fabric_mixin_configs`;
+- `a_dual_loader_jar_on_fabric_weaves_only_its_fabric_mixins`;
+- `a_neoforge_only_mixin_config_is_nobodys_on_a_fabric_launch` (in `tests/embed_dual.rs`);
+- `a_dual_loader_jar_reads_as_it_is_on_both_sides` (in `tests/embed_dual_reads.rs`).
 
 The last one is the review's `ri4` probe, made into a test. Its jar is the probe's own:
 `fabric.mod.json` names no Mixin config, and `neoforge.mods.toml` names one that targets
@@ -1434,6 +1456,30 @@ It gets its own test binary because a process holds only one JVM, and `embed_tic
 one in-process. With the Fabric view reverted (`if true || changed.is_empty()`), it fails with
 `[("dual/Target#<load>()V", 1)]`. That is the count the review saw. The `ticks` command's report
 doesn't show it, which is why the `embed_ticks` fixture couldn't catch it.
+
+`a_dual_loader_jar_reads_as_it_is_on_both_sides` uses the same jar plus three things:
+
+- the manifest's `MixinConfigs` line;
+- a Fabric Mixin config that has a plugin and no Mixin;
+- a reader class.
+
+The entrypoint and the plugin's `onLoad` each read `neoforge.mods.toml` and the manifest, through
+both `Class.getResourceAsStream` and `ClassLoader.getResourceAsStream`. The plugin's `onLoad` runs
+twice: on the interpreter, then in the JVM's real Mixin. The test asserts that all of these reads,
+two lines per run, are the jar's bytes. It also asserts `DUAL_SIDE=fabric` and that nothing was
+counted.
+
+With `real_metadata` reverted (r5's behaviour), it fails: "the entrypoint reads the jar as it is".
+The toml came back without `[[mixins]]` and the manifest without `MixinConfigs`. It's a separate
+binary: once its jar declares a Fabric config, a start without the view no longer counts the
+`<load>`, and `embed_dual` must keep its revert check. The same box confirmed each revert fails
+only its own test:
+
+- with the view reverted, `embed_dual` fails and `embed_dual_reads` passes;
+- with `real_metadata` reverted, it's the other way round.
+
+`ClassLoader.getResource(name).openStream()` isn't read here. The sandbox counts `URL#openStream` on
+a modeled resource URL, so a mod that reads that way is counted, not answered wrong.
 
 ### One server object per single player world (r5, review M2)
 

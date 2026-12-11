@@ -13,13 +13,16 @@
 //! [`fabric_view`], the same jar with exactly the lines that scan would read as a non-Fabric
 //! Mixin declaration taken out. Every other entry is copied raw, byte for byte.
 //!
-//! Only Decaf's interpreter-side model reads the view. The JVM's class path, and so the mod's
-//! own Java and the real Fabric Loader and Mixin there, keep the jar on disk.
+//! Only Decaf's interpreter-side model is built from the view. The JVM loads classes from the
+//! jar on disk.
 //!
-//! What it changes besides the Mixin configs: the interpreter's copy of those two or three
-//! metadata files, which code run on the interpreter before the launch (a config plugin, a
-//! bootstrap injector) would read without the stripped lines. No known mod reads its own
-//! loader metadata there; the JVM's copy of the same code reads the real files.
+//! Resources are another matter. hnj answers resource reads from the same model: the
+//! interpreter's directly, and the JVM's too, because the sandbox models `Class.getResource*`
+//! and `ClassLoader.getResource*` on the host (`sandbox/Policy.java`). So without more, every mod
+//! would read the view's copy of those two or three metadata files (r5 did: the r5 re-review).
+//! `loader::fabric::real_metadata` seeds the host's own resource table with their real bytes
+//! ([`real_entries_of_path`]); that table answers ahead of the jars'. So every read, on the
+//! interpreter or the JVM, gets the jar's real bytes; only hnj's Mixin scan sees the view.
 
 use std::borrow::Cow;
 use std::io::{Cursor, Read, Seek, Write};
@@ -44,24 +47,52 @@ pub fn fabric_view(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
     fabric_view_of(Cursor::new(bytes))
 }
 
-fn fabric_view_of<R: Read + Seek>(reader: R) -> Result<Option<Vec<u8>>, String> {
-    let mut zip = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
-    // A jar without Fabric metadata is not a Fabric mod; its callers refuse it as before, from
-    // the jar as it is.
+/// The entries of the jar at `path` that its Fabric view rewrites, with the bytes the jar
+/// really holds: empty when the view is the jar itself.
+///
+/// Review of r5 (B5): the view is for hnj's Mixin scan only, but hnj answers the interpreter's
+/// `getResource` and `getResourceAsStream` from the same jar model. So code the interpreter runs
+/// before the launch (a config plugin's first run, a bootstrap injector) would read the view's
+/// copy of these files. `loader::fabric` seeds the host with these real bytes instead, so every
+/// mod reads the jar as it is, on the interpreter as on the JVM.
+pub fn real_entries_of_path(path: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(rewrites(&mut zip)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .into_iter()
+        .map(|rewrite| (rewrite.name, rewrite.real))
+        .collect())
+}
+
+/// One metadata entry a Fabric view rewrites.
+struct Rewrite {
+    name: String,
+    /// The bytes the jar holds.
+    real: Vec<u8>,
+    /// The bytes the view holds: the same, without the Mixin declarations Fabric never reads.
+    view: Vec<u8>,
+}
+
+/// The entries of `zip` whose Fabric view differs from the jar, in [`TOML_METADATA`] then
+/// [`MANIFEST`] order. None for a jar without `fabric.mod.json`: that is not a Fabric mod, and
+/// its callers refuse it from the jar as it is.
+fn rewrites<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Result<Vec<Rewrite>, String> {
+    let mut changed = Vec::new();
     if zip.index_for_name("fabric.mod.json").is_none() {
-        return Ok(None);
+        return Ok(changed);
     }
-    let mut changed: Vec<(String, Vec<u8>)> = Vec::new();
     for name in TOML_METADATA.iter().chain([&MANIFEST]) {
         let Some(index) = zip.index_for_name(name) else {
             continue;
         };
-        let mut text = Vec::new();
+        let mut real = Vec::new();
         zip.by_index(index)
-            .and_then(|mut entry| entry.read_to_end(&mut text).map_err(Into::into))
+            .and_then(|mut entry| entry.read_to_end(&mut real).map_err(Into::into))
             .map_err(|e| format!("{name}: {e}"))?;
         // hnj reads these files only as UTF-8 text; any other bytes declare nothing to it.
-        let Ok(text) = std::str::from_utf8(&text) else {
+        let Ok(text) = std::str::from_utf8(&real) else {
             continue;
         };
         let stripped = if *name == MANIFEST {
@@ -69,10 +100,23 @@ fn fabric_view_of<R: Read + Seek>(reader: R) -> Result<Option<Vec<u8>>, String> 
         } else {
             strip_toml_mixins(text)
         };
-        if let Cow::Owned(stripped) = stripped {
-            changed.push(((*name).to_owned(), stripped.into_bytes()));
+        if let Cow::Owned(view) = stripped {
+            changed.push(Rewrite {
+                name: (*name).to_owned(),
+                real,
+                view: view.into_bytes(),
+            });
         }
     }
+    Ok(changed)
+}
+
+fn fabric_view_of<R: Read + Seek>(reader: R) -> Result<Option<Vec<u8>>, String> {
+    let mut zip = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
+    let changed: Vec<(String, Vec<u8>)> = rewrites(&mut zip)?
+        .into_iter()
+        .map(|rewrite| (rewrite.name, rewrite.view))
+        .collect();
     if changed.is_empty() {
         return Ok(None);
     }
