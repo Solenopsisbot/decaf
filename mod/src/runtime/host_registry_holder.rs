@@ -12,7 +12,7 @@
 use crate::runtime::dfu_either;
 use crate::runtime::host_ids;
 use crate::runtime::host_ref::{ClassHierarchy, HostKind, HostRef, Methods, Nested, exact_class_rules_out};
-use crate::runtime::{Host, MethodRef, NativeError, StdHost, Value};
+use crate::runtime::{Holding, Host, MethodRef, NativeError, StdHost, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const OWNER: &str = "net/minecraft/core/Holder$Reference";
@@ -639,12 +639,7 @@ fn registry_call(
             if let Some(id) = vanilla_value_id(registry, value) {
                 return Some(Ok(vanilla(registry, id, value.clone())));
             }
-            if let Some(entry) = host
-                .registrations()
-                .iter()
-                .rev()
-                .find(|entry| entry.registry == registry && entry.value == *value)
-            {
+            if let Holding::Entry(entry) = host.registration_holding(registry, value) {
                 return Some(Ok(entry_holder(
                     registry,
                     &entry.id,
@@ -654,6 +649,7 @@ fn registry_call(
             }
             // Real registries already hold vanilla, NeoForge, and other mods' entries
             // whose values Decaf does not tabulate; returning Holder$Direct would guess.
+            // So would an entry equal to `value` that may be another object (r21 F1).
             Some(host.unknown_host_call(r))
         }
         ("getValue", "(Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;")
@@ -691,12 +687,8 @@ fn registry_call(
                     ),
                 )));
             }
-            let Some(entry) = host
-                .registrations()
-                .iter()
-                .rev()
-                .find(|entry| entry.registry == registry && entry.value == *value)
-            else {
+            // Only the registered object itself has a key (`byValue` is an IdentityHashMap).
+            let Holding::Entry(entry) = host.registration_holding(registry, value) else {
                 return Some(host.unknown_host_call(r));
             };
             Some(Ok(crate::runtime::host_optional::optional_wrap(
@@ -720,12 +712,7 @@ fn registry_call(
             {
                 return Some(Ok(host_ids::identifier_of_text(id)));
             }
-            let Some(entry) = host
-                .registrations()
-                .iter()
-                .rev()
-                .find(|entry| entry.registry == registry && entry.value == *value)
-            else {
+            let Holding::Entry(entry) = host.registration_holding(registry, value) else {
                 return Some(host.unknown_host_call(r));
             };
             Some(Ok(host_ids::identifier_of_text(&entry.id)))
@@ -1120,6 +1107,118 @@ mod tests {
             owner: "net/minecraft/core/Registry".into(),
             name: name.into(),
             descriptor: descriptor.into(),
+        }
+    }
+
+    /// r21 review F1. 26.3's `MappedRegistry.byValue` is an `IdentityHashMap` (`javap -c -p
+    /// net.minecraft.core.MappedRegistry`), so `getKey`, `getResourceKey` and `wrapAsHolder`
+    /// find only the very object registered. The reviewer's live oracle
+    /// (`hj-scratch/rv21/OracleRegistryIdentity.java`, 26.3 under `unshare -rn`) registers
+    /// `stat1 = Identifier.fromNamespaceAndPath("demo", "kills")` in `CUSTOM_STAT` and asks with
+    /// an equal `stat2`: `getKey(stat2) == null`, `getResourceKey(stat2)` is empty and
+    /// `wrapAsHolder(stat2)` is a keyless `Holder$Direct`, while `stat1` gets `demo:kills`.
+    ///
+    /// Here the registered objects themselves answer. An equal but distinct object, or a value
+    /// whose identity the models do not carry (a `String`, a box), is counted: the host does not
+    /// hold vanilla's entries, so it cannot prove the registry lacks the object, and an equal
+    /// entry is no proof that it holds it.
+    #[test]
+    fn reverse_lookups_find_only_the_registered_object_itself() {
+        let mut host = StdHost::new();
+        let stat = crate::runtime::host_registry::registry("minecraft:custom_stat");
+        let text = |t: &str| Value::Ref(Some(t.into()));
+        let identifier = MethodRef {
+            owner: "net/minecraft/resources/Identifier".into(),
+            name: "fromNamespaceAndPath".into(),
+            descriptor:
+                "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;".into(),
+        };
+        let literal = MethodRef {
+            owner: "net/minecraft/network/chat/Component".into(),
+            name: "literal".into(),
+            descriptor: "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;".into(),
+        };
+        let stat1 = host
+            .invoke(&identifier, &[text("demo"), text("kills")])
+            .unwrap();
+        let stat2 = host
+            .invoke(&identifier, &[text("demo"), text("kills")])
+            .unwrap();
+        let comp1 = host.invoke(&literal, &[text("x")]).unwrap();
+        let comp2 = host.invoke(&literal, &[text("x")]).unwrap();
+        // Equal values, two objects each (`stat1.equals(stat2)`, `stat1 != stat2`).
+        assert_eq!(stat1, stat2);
+        assert_eq!(crate::runtime::same_java_object(&stat1, &stat2), None);
+        assert_eq!(crate::runtime::same_java_object(&stat1, &stat1.clone()), Some(true));
+        assert_eq!(crate::runtime::same_java_object(&comp1, &comp2), Some(false));
+        let register = method(
+            "register",
+            "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+        for (id, value) in [
+            ("kills", stat1.clone()),
+            ("comp", comp1.clone()),
+            ("text", text("registered")),
+            ("boxed", Value::Int(1000)),
+        ] {
+            let id = crate::runtime::host_ids::identifier("demo", id);
+            host.invoke(&register, &[stat.clone(), id, value]).unwrap();
+        }
+        let get_key = method(
+            "getKey",
+            "(Ljava/lang/Object;)Lnet/minecraft/resources/Identifier;",
+        );
+        let get_resource_key = method("getResourceKey", "(Ljava/lang/Object;)Ljava/util/Optional;");
+        let wrap = method(
+            "wrapAsHolder",
+            "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;",
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+
+        // The registered objects themselves: their own keys, nothing counted.
+        for (value, id) in [(&stat1, "demo:kills"), (&comp1, "demo:comp")] {
+            let key = host
+                .invoke_instance(&get_key, &stat, std::slice::from_ref(value))
+                .unwrap();
+            assert_eq!(host_ids::identifier_key(&key), Some(id));
+            let resource_key = host
+                .invoke_instance(&get_resource_key, &stat, std::slice::from_ref(value))
+                .unwrap();
+            let resource_key =
+                crate::runtime::host_optional::optional_payload(&resource_key).expect("a present Optional");
+            assert_eq!(
+                resource_key,
+                host_ids::resource_key(
+                    &host_ids::registry_key_of("minecraft:custom_stat"),
+                    &host_ids::identifier_of_text(id),
+                    Some(id.to_owned()),
+                )
+            );
+            let holder = host
+                .invoke_instance(&wrap, &stat, std::slice::from_ref(value))
+                .unwrap();
+            assert!(
+                matches!(&holder, Value::Host(h) if h.kind() == HostKind::RegistryHolder),
+                "{holder:?}"
+            );
+            assert_eq!(host.unknown_host_call_count(), 0, "{id}");
+        }
+
+        // Equal but distinct objects (an `Identifier` and a `Component` built again), and the
+        // registered `String` and box (whose `Value` carries no identity), each counted on
+        // every lookup, never answered with the equal entry's key.
+        for value in [stat2, comp2, text("registered"), Value::Int(1000)] {
+            for lookup in [&get_key, &get_resource_key, &wrap] {
+                let before = host.unknown_host_call_count();
+                host.invoke_instance(lookup, &stat, std::slice::from_ref(&value))
+                    .unwrap();
+                assert_eq!(
+                    host.unknown_host_call_count(),
+                    before + 1,
+                    "{}({value:?}) must be counted",
+                    lookup.name
+                );
+            }
         }
     }
 

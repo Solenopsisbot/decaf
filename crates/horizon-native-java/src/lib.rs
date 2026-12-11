@@ -283,6 +283,7 @@ pub use live_menu::{
 };
 mod method_handles;
 mod mixin_class_loading;
+pub use mixin_class_loading::pack_mixin_targets;
 mod mixin_extras;
 mod mixin_plugins;
 mod mod_config_register;
@@ -344,6 +345,8 @@ mod host_minted_keys_tests;
 #[cfg(test)]
 #[path = "memo_cache_tests.rs"]
 mod memo_cache_tests;
+#[cfg(test)]
+mod mixin_unapplied_tests;
 mod primitive_origin;
 mod priority_queue;
 mod pure_helpers;
@@ -2229,6 +2232,10 @@ struct PendingJarInvoke {
     args: Vec<Value>,
     taint_receiver: Option<Value>,
     unknown_before: usize,
+    /// A `@ModifyArg` handler replaced arguments after the bytecode computed them: the callee is
+    /// not entered directly (`primitive_origin.rs`; carried here, not in a thread-local that a
+    /// jar frame run between the dispatch and the call could clear, round 20 review19 N5).
+    args_modified: bool,
 }
 
 /// A call to a callback (a lambda, method reference or composite of them) behind a
@@ -2607,6 +2614,38 @@ pub struct HostInvocation {
     pub method: MethodRef,
     pub receiver: Option<Value>,
     pub args: Vec<Value>,
+}
+
+/// What [`StdHost::registration_holding`] found for one object.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Holding<'a> {
+    /// The newest registration holding the object itself.
+    Entry(&'a RegistryEntry),
+    /// No registration this host saw holds it (vanilla's entries are not among them).
+    NotSeen,
+    /// A registration might hold it: the models cannot tell whether its value is this object.
+    Unknown,
+}
+
+/// JVM reference equality (`a == b`) of two values, where the models can tell it.
+///
+/// Host handles answer it themselves ([`HostRef::same_object`]): a canonical kind's equal
+/// handles are one object (a serial per allocation, or a singleton), a non-canonical kind's
+/// only when they come from one construction. `null` is `null`. No host kind is a `String` or
+/// a box, so a handle is never one of those. A `String`, a box or a legacy `Ref` marker has
+/// no identity in its `Value`: two equal ones may be two objects (`new String("x")`,
+/// `Integer.valueOf(1000)` twice), so equal ones are `None`. Values of different shapes may
+/// still be one object (an `Integer` as `Int` or as `Boxed`), so only unequal values of one
+/// shape are surely two objects.
+pub(crate) fn same_java_object(a: &Value, b: &Value) -> Option<bool> {
+    match (a, b) {
+        (Value::Host(a), Value::Host(b)) => a.same_object(b),
+        (Value::Ref(None), Value::Ref(None)) => Some(true),
+        (Value::Ref(None), _) | (_, Value::Ref(None)) => Some(false),
+        (Value::Host(_), _) | (_, Value::Host(_)) => Some(false),
+        _ if a != b && std::mem::discriminant(a) == std::mem::discriminant(b) => Some(false),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4787,6 +4826,11 @@ pub struct StdHost {
     /// [`MAX_COUNTED_SITES`]; past it every call site reads as counted.
     counted_sites: std::collections::HashSet<(u64, u32)>,
     counted_sites_overflowed: bool,
+    /// Jar classes another jar of the pack mixes into, with the configs (path, `required`)
+    /// whose mixins target each (round 20, `mixin_class_loading::unapplied_mixin_configs`):
+    /// the pack's loader hands them over ([`Self::with_pack_mixin_targets`]), since this jar's
+    /// own run never links a jar that depends on it.
+    pack_mixin_targets: std::sync::Arc<BTreeMap<String, Vec<(String, bool)>>>,
     /// Properties captured from each mod block's virtual state-definition hook.
     block_state_properties: BTreeMap<String, BTreeMap<String, StatePropertyInfo>>,
     state_definition_builders: BTreeMap<String, String>,
@@ -5305,6 +5349,7 @@ impl StdHost {
             clean_primitive_args: None,
             counted_sites: std::collections::HashSet::new(),
             counted_sites_overflowed: false,
+            pack_mixin_targets: Default::default(),
             block_state_properties: BTreeMap::new(),
             state_definition_builders: BTreeMap::new(),
             block_states: BTreeMap::new(),
@@ -7606,11 +7651,10 @@ impl StdHost {
         {
             return vanilla_items::field_id(field);
         }
-        self.registrations
-            .iter()
-            .rev()
-            .find(|entry| entry.registry == "minecraft:item" && entry.value == *item)
-            .map(|entry| entry.id.clone())
+        match self.registration_holding("minecraft:item", item) {
+            Holding::Entry(entry) => Some(entry.id.clone()),
+            Holding::NotSeen | Holding::Unknown => None,
+        }
     }
 
     fn item_required_features_mask_impl(&self, item: &Value) -> Option<u64> {
@@ -7879,6 +7923,32 @@ impl StdHost {
 
     pub fn registrations(&self) -> &[RegistryEntry] {
         &self.registrations
+    }
+
+    /// The registration of `registry` that holds `value` itself: the reverse lookup of
+    /// 26.3's `MappedRegistry.byValue`, an `IdentityHashMap`. Real `getKey`, `getResourceKey`
+    /// and `wrapAsHolder` find an entry only for the very object registered. An equal but
+    /// distinct object (a second `Identifier.fromNamespaceAndPath("demo", "kills")`) is not
+    /// found (r21 review F1), so equal values are not enough here; [`same_java_object`] says
+    /// when they are one object.
+    ///
+    /// The newest registration wins, as `byValue.put` overwrites. An entry whose identity with
+    /// `value` the models cannot tell, newer than any match, makes the answer
+    /// [`Holding::Unknown`]: it might be the one `byValue` holds.
+    /// [`Holding::NotSeen`] only says no registration this host saw holds it. Vanilla's own
+    /// entries are not in the table, so it never proves the registry lacks the object.
+    pub(crate) fn registration_holding(&self, registry: &str, value: &Value) -> Holding<'_> {
+        for entry in self.registrations.iter().rev() {
+            if entry.registry != registry {
+                continue;
+            }
+            match same_java_object(&entry.value, value) {
+                Some(true) => return Holding::Entry(entry),
+                Some(false) => {}
+                None => return Holding::Unknown,
+            }
+        }
+        Holding::NotSeen
     }
 
     /// Record a registry entry whose id and value were observed by a bounded
@@ -9163,6 +9233,25 @@ impl StdHost {
     /// The interpreter's proof for the call it dispatches next (`None` clears it).
     pub(crate) fn set_clean_primitive_args(&mut self, call: Option<(MethodRef, u64)>) {
         self.clean_primitive_args = call;
+    }
+
+    /// The pack's other jars' mixins into this jar's classes: target class → (config path,
+    /// `required`) of each config whose selected mixins target it
+    /// ([`pack_mixin_targets`], `mixin_class_loading.rs`). The interpreter applies none of them:
+    /// a load of such a class is counted, and a `required` config's refuses.
+    pub fn with_pack_mixin_targets(
+        mut self,
+        targets: BTreeMap<String, Vec<(String, bool)>>,
+    ) -> Self {
+        self.pack_mixin_targets = std::sync::Arc::new(targets);
+        self
+    }
+
+    /// The configs [`Self::with_pack_mixin_targets`] named for jar class `class`.
+    pub(crate) fn pack_mixin_configs(&self, class: &str) -> &[(String, bool)] {
+        self.pack_mixin_targets
+            .get(class)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Note that the interpreter's call at `pc` in frame `frame_id` counted something: a result
@@ -20315,6 +20404,15 @@ pub(crate) fn game_enum_class(class: &str) -> bool {
 ///
 /// Only enums whose declaration order vanilla pins are listed; a mod calling
 /// `values()` on anything else still gets the host's neutral answer.
+/// Whether a reference read from game static `owner.name` is proven (round 20, review19 N1): only a
+/// `static final` the host models exactly, a game enum constant ([`game_enum_constants`],
+/// `ArmorType.BOOTS`) or a vanilla `ToolMaterial` constant (`tool_material.rs`). Any other game
+/// static may hold anything (a mutable one, or one the host answers with a placeholder).
+fn proven_game_static(owner: &str, name: &str) -> bool {
+    game_enum_constants(owner).is_some_and(|names| names.contains(&name))
+        || tool_material::is_constant(owner, name)
+}
+
 fn game_enum_constants(owner: &str) -> Option<&'static [&'static str]> {
     Some(match owner {
         "net/minecraft/core/Direction" => &["DOWN", "UP", "NORTH", "SOUTH", "WEST", "EAST"],
@@ -25477,6 +25575,7 @@ pub fn rehome_after_resolve_with(
         server_failed_required_targets: Arc::new(std::sync::OnceLock::new()),
         client_failed_required_targets: Arc::new(std::sync::OnceLock::new()),
         meta_cache: Arc::new(interface_mixins::JarMetaCache::default()),
+        mixins_woven: root.mixins_woven,
     };
 
     // 3. Deep-clone `host` onto this thread's arena, rehoming every `Arc` payload
@@ -25767,6 +25866,10 @@ pub struct NativeJar {
     /// Cached immutable jar metadata and per-`(side, linked, precedence)` runtime
     /// lookup tables (mixin configs, mixin index, unloadable pools, supertype queries).
     meta_cache: Arc<interface_mixins::JarMetaCache>,
+    /// Set by [`Self::with_woven_classes`] (a test harness with no production caller): the
+    /// load-time weave applied this jar's mixins, so the interpreter's count of unapplied mixins
+    /// (`Runtime::count_unapplied_mixins`, round 20) does not run for it.
+    mixins_woven: bool,
 }
 
 /// Entry `index`'s stored data when the jar deflated it, for [`JarBytes`] to
@@ -27931,6 +28034,7 @@ impl NativeJar {
         self.server_failed_required_targets = Arc::new(std::sync::OnceLock::new());
         self.client_failed_required_targets = Arc::new(std::sync::OnceLock::new());
         self.meta_cache = Arc::new(interface_mixins::JarMetaCache::default());
+        self.mixins_woven = true;
         Ok(self)
     }
 
@@ -30064,6 +30168,8 @@ impl NativeJar {
         args: &[Value],
         host: &mut H,
     ) -> Result<MixinExecutionReport, NativeError> {
+        // A test harness that applies the mixin itself (`count_unapplied_mixins`).
+        let _applying = mixin_class_loading::HarnessAppliesMixins::enter();
         let mut gate = ExecutionConfigGate::new(self, None);
         if gate.skips(plan) {
             return self.execute_target_without_mixin(
@@ -30422,6 +30528,8 @@ impl NativeJar {
         args: &[Value],
         host: &mut H,
     ) -> Result<MixinExecutionReport, NativeError> {
+        // A test harness that applies the mixin itself (`count_unapplied_mixins`).
+        let _applying = mixin_class_loading::HarnessAppliesMixins::enter();
         let Some(first) = plans.first() else {
             return Err(NativeError::Metadata("native Mixin chain is empty".into()));
         };
@@ -30683,6 +30791,8 @@ impl NativeJar {
         args: &[Value],
         host: &mut H,
     ) -> Result<MixinExecutionReport, NativeError> {
+        // A test harness that applies the mixin itself (`count_unapplied_mixins`).
+        let _applying = mixin_class_loading::HarnessAppliesMixins::enter();
         let mut gate = ExecutionConfigGate::new(self, None);
         if gate.skips(plan) {
             return self.execute_target_without_mixin(
@@ -30868,6 +30978,8 @@ impl NativeJar {
         args: &[Value],
         host: &mut H,
     ) -> Result<MixinExecutionReport, NativeError> {
+        // A test harness that applies the mixin itself (`count_unapplied_mixins`).
+        let _applying = mixin_class_loading::HarnessAppliesMixins::enter();
         let Some(first) = plans.first() else {
             return Err(NativeError::Metadata(
                 "native Mixin @At(INVOKE) chain is empty".into(),
@@ -31102,6 +31214,8 @@ impl NativeJar {
         host: &mut H,
         side: Option<MixinSide>,
     ) -> Result<MixinExecutionReport, NativeError> {
+        // This harness applies the target's mixins itself: no "unapplied" count while it runs.
+        let _applying = mixin_class_loading::HarnessAppliesMixins::enter();
         let mut gate = ExecutionConfigGate::new(self, side);
         let overwrites = self
             .mixin_overwrite_plans()
@@ -31818,6 +31932,8 @@ impl NativeJar {
         args: &[Value],
         host: &mut H,
     ) -> Result<MixinExecutionReport, NativeError> {
+        // A test harness that applies the mixin itself (`count_unapplied_mixins`).
+        let _applying = mixin_class_loading::HarnessAppliesMixins::enter();
         let mut gate = ExecutionConfigGate::new(self, None);
         if gate.skips(plan) {
             return self.execute_target_without_mixin(
@@ -32889,6 +33005,7 @@ impl<H: Host> Runtime<'_, H> {
         descriptor: &str,
         pc: usize,
         frame_modified_identity: &mut bool,
+        frame_proof: &mut primitive_origin::FrameProof,
     ) -> Result<Value, NativeError> {
         if self
             .modify_hooks
@@ -32908,6 +33025,7 @@ impl<H: Host> Runtime<'_, H> {
         let outcome = self.run_modify_variable_callbacks(&entries, value);
         self.set_modify_dispatching(false);
         let value = outcome?;
+        frame_proof.note_variable_modified();
         self.record_modify_variable_site(class, method, pc);
         if instruction_type == "Ljava/lang/Object;" {
             *frame_modified_identity = true;
@@ -44270,6 +44388,10 @@ impl<H: Host> Runtime<'_, H> {
         // Whether this frame's parameters are its call site's arguments (`primitive_origin.rs`);
         // taken before a `<clinit>` this runs can start a frame of its own.
         let direct = primitive_origin::take_direct_next();
+        // An unproven return an earlier frame left for the instruction that is still running (a
+        // host call that runs several jar callbacks): this frame's own invokes clear the bit, so
+        // it is set aside and given back when this frame ends (round 20, review19 N2).
+        let outer_unproven = primitive_origin::take_return_unproven();
         unknown_observation::note(&mut *self.host, receiver.as_ref(), args);
         if !frame_bound::admits_frame(self.depth) {
             return Err(NativeError::CallDepthExceeded {
@@ -44318,6 +44440,12 @@ impl<H: Host> Runtime<'_, H> {
             .and_then(|value| self.refuse_exhausted_allocations(class).map(|()| value));
         if direct {
             primitive_origin::leave_direct();
+        }
+        if result.is_ok() {
+            self.prove_shortcut_answer(desc, frame_id);
+        }
+        if outer_unproven {
+            primitive_origin::note_return_unproven();
         }
         stack_walk::leave();
         self.check_shape_probes = prev_check_shape_probes;
@@ -45337,6 +45465,7 @@ impl<H: Host> Runtime<'_, H> {
         locals: &mut [Value],
         pc: usize,
         frame_modified_identity: bool,
+        frame_proof: &mut primitive_origin::FrameProof,
     ) -> Result<(InvokeFrameStep, usize, bool), NativeError> {
         let mut pc = pc;
         let mut frame_modified_identity = frame_modified_identity;
@@ -45411,7 +45540,6 @@ impl<H: Host> Runtime<'_, H> {
         } else {
             Vec::new()
         };
-        primitive_origin::note_args_modified(!modified_args.is_empty());
         if !modified_args.is_empty()
             && r.owner == "java/lang/String"
             && r.name == "valueOf"
@@ -45532,16 +45660,15 @@ impl<H: Host> Runtime<'_, H> {
                 .as_std_host()
                 .is_some_and(|host| host.wants_clean_primitive_args(receiver.as_ref()))
         {
-            let host = self.host.as_std_host();
-            let mut mask = primitive_origin::clean_arguments(
-                file,
-                method,
-                desc,
-                target.is_static(),
-                code,
-                at,
-                |pc| host.is_none_or(|host| host.counted_site(frame_id, pc)),
-            );
+            let proofs = frame_proof.proofs(file, method, desc, target.is_static(), code);
+            let mut mask = match proofs {
+                Some(proofs) if !frame_proof.void() => {
+                    primitive_origin::clean_arguments(&proofs, at, |source| {
+                        self.source_unproven(file, frame_id, frame_proof, source)
+                    })
+                }
+                _ => 0,
+            };
             for index in &modified_args {
                 if *index < 64 {
                     mask &= !(1u64 << index);
@@ -45880,6 +46007,7 @@ impl<H: Host> Runtime<'_, H> {
                             args,
                             taint_receiver,
                             unknown_before,
+                            args_modified: !modified_args.is_empty(),
                         })),
                         pc,
                         frame_modified_identity,
@@ -46611,6 +46739,7 @@ impl<H: Host> Runtime<'_, H> {
                             args,
                             taint_receiver,
                             unknown_before,
+                            args_modified: !modified_args.is_empty(),
                         })),
                         pc,
                         frame_modified_identity,
@@ -46884,10 +47013,35 @@ impl<H: Host> Runtime<'_, H> {
         std::ptr::from_ref(self).cast::<()>() as usize
     }
 
+    /// Whether `source` of a word in frame `frame_id` (`primitive_origin.rs`) is not proven: a call
+    /// site that counted, or that answered from an unproven input ([`primitive_origin::FrameProof`]),
+    /// or a static field read other than a game enum constant the host lists
+    /// ([`game_enum_constants`], final and answered exactly). A jar class's static, or any other
+    /// game static (mutable, or a model the host may not answer exactly), is not proven.
+    fn source_unproven(
+        &self,
+        file: &ClassFile,
+        frame_id: u64,
+        frame: &primitive_origin::FrameProof,
+        source: u32,
+    ) -> bool {
+        if let Some(index) = primitive_origin::static_field(source) {
+            return !file.field_ref(index).is_ok_and(|field| {
+                self.class(&field.owner).is_none() && proven_game_static(&field.owner, &field.name)
+            });
+        }
+        frame.is_unproven(source)
+            || self
+                .host
+                .as_std_host()
+                .is_none_or(|host| host.counted_site(frame_id, source))
+    }
+
     /// Rule (a) across calls (round 19, review18 M2): once a counted call has answered a number,
-    /// a jar body returning a number (or a box of one) proves its return word in its own frame
-    /// (`primitive_origin::clean_return`). One it cannot prove (a field, a lambda's capture, a
-    /// counted call's result) marks the caller's call site as counted.
+    /// a jar body returning a number or (round 20, review19 N1) any reference proves its return
+    /// word in its own frame (`primitive_origin::clean_return`). One it cannot prove (a field, a
+    /// lambda's capture, a counted call's result, a `new` object) marks the caller's call site
+    /// unproven in the caller's frame.
     #[allow(clippy::too_many_arguments)]
     fn prove_return(
         &self,
@@ -46897,29 +47051,90 @@ impl<H: Host> Runtime<'_, H> {
         is_static: bool,
         code: &[u8],
         frame_id: u64,
+        frame_proof: &mut primitive_origin::FrameProof,
         at: usize,
         op: u8,
-        top: Option<&Value>,
     ) {
+        // This frame answers through its own return instruction (`Runtime::invoke`).
+        primitive_origin::note_returned(self.runtime_identity(), frame_id);
         let Some(host) = self.host.as_std_host() else {
             return;
         };
         if !host.counted_numeric_answered {
             return;
         }
-        let number = if op == 0xb0 {
-            matches!(top, Some(Value::Boxed(boxed)) if !matches!(boxed, Boxed::Boolean(_)))
-        } else {
-            is_numeric_descriptor(return_desc(desc))
-        };
-        if !number {
+        // A reference too (round 20, review19 N1): a host call on what this frame returns
+        // (`at().get()` of an `AtomicInteger` field) answers from it, and the caller's word for
+        // the result is only its call site.
+        if op != 0xb0 && !is_numeric_descriptor(return_desc(desc)) {
             return;
         }
         let direct = primitive_origin::is_direct(self.runtime_identity(), frame_id);
-        if !primitive_origin::clean_return(file, method, desc, is_static, code, at, direct, |pc| {
-            host.counted_site(frame_id, pc)
-        }) {
+        let clean = !frame_proof.void()
+            && frame_proof
+                .proofs(file, method, desc, is_static, code)
+                .is_some_and(|proofs| {
+                    primitive_origin::clean_return(&proofs, at, direct, |source| {
+                        self.source_unproven(file, frame_id, frame_proof, source)
+                    })
+                });
+        if !clean {
             primitive_origin::note_return_unproven();
+        }
+    }
+
+    /// Rule (a) for a jar member answered without its own return instruction (round 20, review19
+    /// N3): an `@Accessor` getter, a static shadow body, a jar call the host answers
+    /// (`JarCallRedirect::Host`), a Kotlin facade's cached value, a cancelled callback's return
+    /// value. Once a counted call has answered a number, a number or a reference that frame
+    /// answers is not proven, so its caller's site is marked as `prove_return` would.
+    fn prove_shortcut_answer(&self, desc: &str, frame_id: u64) {
+        if primitive_origin::returned(self.runtime_identity(), frame_id)
+            || !self
+                .host
+                .as_std_host()
+                .is_some_and(|host| host.counted_numeric_answered)
+        {
+            return;
+        }
+        let answered = return_desc(desc);
+        if is_numeric_descriptor(answered) || answered.starts_with(['L', '[']) {
+            primitive_origin::note_return_unproven();
+        }
+    }
+
+    /// Rule (a) for a host call (round 20, review19 N1): once a counted call has answered a number,
+    /// a call the host answered (not a jar body) from a receiver or reference argument the frame
+    /// cannot prove answers something unproven too, so its site is marked in the frame.
+    #[allow(clippy::too_many_arguments)]
+    fn prove_host_inputs(
+        &self,
+        file: &ClassFile,
+        method: &str,
+        desc: &str,
+        is_static: bool,
+        code: &[u8],
+        frame_id: u64,
+        frame_proof: &mut primitive_origin::FrameProof,
+        at: usize,
+    ) {
+        if !self
+            .host
+            .as_std_host()
+            .is_some_and(|host| host.counted_numeric_answered)
+        {
+            return;
+        }
+        let clean = !frame_proof.void()
+            && frame_proof
+                .proofs(file, method, desc, is_static, code)
+                .is_some_and(|proofs| {
+                    primitive_origin::clean_inputs(&proofs, at, |source| {
+                        self.source_unproven(file, frame_id, frame_proof, source)
+                    })
+                });
+        if !clean {
+            frame_proof.note_unproven(at as u32);
         }
     }
 
@@ -46937,6 +47152,7 @@ impl<H: Host> Runtime<'_, H> {
             args,
             taint_receiver,
             unknown_before,
+            args_modified,
         } = match pending {
             PendingInvoke::Jar(pending) => pending,
             PendingInvoke::Callback(pending) => return self.invoke_pending_callback(*pending),
@@ -46944,7 +47160,7 @@ impl<H: Host> Runtime<'_, H> {
         // Its parameters are the call site's arguments when it is that method, called with the
         // arguments the bytecode computed (`primitive_origin.rs`, a direct return).
         primitive_origin::set_direct_next(
-            !primitive_origin::take_args_modified()
+            !args_modified
                 && method.name == call_site.name
                 && method.descriptor == call_site.descriptor,
         );
@@ -47249,6 +47465,8 @@ impl<H: Host> Runtime<'_, H> {
         // reference in this frame so static bytecode provenance is no longer
         // relied upon.
         let mut frame_modified_identity = false;
+        // This frame's primitive-origin proofs and unproven sites (`primitive_origin.rs`).
+        let mut frame_proof = primitive_origin::FrameProof::new();
         let mut locals = vec![Value::Ref(None); target.max_locals.max(1) as usize];
         let mut local = 0;
         if !target.is_static() {
@@ -47392,6 +47610,7 @@ impl<H: Host> Runtime<'_, H> {
                         desc,
                         at,
                         &mut frame_modified_identity,
+                        &mut frame_proof,
                     )?);
                 }
                 0x12 => {
@@ -47438,6 +47657,7 @@ impl<H: Host> Runtime<'_, H> {
                                 desc,
                                 at,
                                 &mut frame_modified_identity,
+                                &mut frame_proof,
                             )?);
                         }
                         0x36..=0x3a => {
@@ -47452,6 +47672,7 @@ impl<H: Host> Runtime<'_, H> {
                                 desc,
                                 at,
                                 &mut frame_modified_identity,
+                                &mut frame_proof,
                             )?;
                             if let Some(local) = locals.get_mut(index) {
                                 *local = value;
@@ -47735,6 +47956,7 @@ impl<H: Host> Runtime<'_, H> {
                         desc,
                         at,
                         &mut frame_modified_identity,
+                        &mut frame_proof,
                     )?);
                 }
                 0x1e..=0x21 => {
@@ -47750,6 +47972,7 @@ impl<H: Host> Runtime<'_, H> {
                         desc,
                         at,
                         &mut frame_modified_identity,
+                        &mut frame_proof,
                     )?);
                 }
                 0x22..=0x25 => {
@@ -47765,6 +47988,7 @@ impl<H: Host> Runtime<'_, H> {
                         desc,
                         at,
                         &mut frame_modified_identity,
+                        &mut frame_proof,
                     )?);
                 }
                 0x26..=0x29 => {
@@ -47780,6 +48004,7 @@ impl<H: Host> Runtime<'_, H> {
                         desc,
                         at,
                         &mut frame_modified_identity,
+                        &mut frame_proof,
                     )?);
                 }
                 0x2a..=0x2d => {
@@ -47795,6 +48020,7 @@ impl<H: Host> Runtime<'_, H> {
                         desc,
                         at,
                         &mut frame_modified_identity,
+                        &mut frame_proof,
                     )?);
                 }
                 0x3b..=0x3e => {
@@ -47810,6 +48036,7 @@ impl<H: Host> Runtime<'_, H> {
                         desc,
                         at,
                         &mut frame_modified_identity,
+                        &mut frame_proof,
                     )?;
                 }
                 0x3f..=0x42 => {
@@ -47825,6 +48052,7 @@ impl<H: Host> Runtime<'_, H> {
                         desc,
                         at,
                         &mut frame_modified_identity,
+                        &mut frame_proof,
                     )?;
                 }
                 0x43..=0x46 => {
@@ -47840,6 +48068,7 @@ impl<H: Host> Runtime<'_, H> {
                         desc,
                         at,
                         &mut frame_modified_identity,
+                        &mut frame_proof,
                     )?;
                 }
                 0x47..=0x4a => {
@@ -47855,6 +48084,7 @@ impl<H: Host> Runtime<'_, H> {
                         desc,
                         at,
                         &mut frame_modified_identity,
+                        &mut frame_proof,
                     )?;
                 }
                 0x4b..=0x4e => {
@@ -47870,6 +48100,7 @@ impl<H: Host> Runtime<'_, H> {
                         desc,
                         at,
                         &mut frame_modified_identity,
+                        &mut frame_proof,
                     )?;
                 }
                 0x36..=0x3a => {
@@ -47886,6 +48117,7 @@ impl<H: Host> Runtime<'_, H> {
                         desc,
                         at,
                         &mut frame_modified_identity,
+                        &mut frame_proof,
                     )?;
                     if let Some(local) = locals.get_mut(index) {
                         *local = value;
@@ -48517,6 +48749,7 @@ impl<H: Host> Runtime<'_, H> {
                         &mut locals,
                         pc,
                         frame_modified_identity,
+                        &mut frame_proof,
                     );
                     // A constant proof no setter took must not reach a later call
                     // (`primitive_origin.rs`).
@@ -48526,6 +48759,20 @@ impl<H: Host> Runtime<'_, H> {
                     let (step, next_pc, next_frame_modified_identity) = invoked?;
                     pc = next_pc;
                     frame_modified_identity = next_frame_modified_identity;
+                    // A jar body's answer is proven in its own frame (`prove_return`); the host's
+                    // from this frame's words for the call's inputs (round 20, review19 N1).
+                    if !matches!(step, InvokeFrameStep::Invoke(_)) {
+                        self.prove_host_inputs(
+                            file,
+                            method,
+                            desc,
+                            target.is_static(),
+                            code,
+                            frame_id,
+                            &mut frame_proof,
+                            at,
+                        );
+                    }
                     let value = match step {
                         InvokeFrameStep::Continue => None,
                         InvokeFrameStep::Next => Some(None),
@@ -48533,13 +48780,16 @@ impl<H: Host> Runtime<'_, H> {
                             Some(Some(invoke_or_catch!(at, self.invoke_pending(pending))))
                         }
                     };
-                    primitive_origin::take_args_modified();
                     // A call here that counted anything (itself, or anything it ran) may have
                     // answered a placeholder, and so may a jar body whose return was not proven
                     // (a getter of a field, a lambda's capture, round 19 review18 M2): its
                     // results are not proven from now on in this frame (`primitive_origin.rs`).
-                    let unproven = primitive_origin::take_return_unproven();
-                    if (unproven || self.host.counted_unknown_calls() != counted_before)
+                    // The unproven return is marked in the frame (round 20): reference returns
+                    // are proven too, and the host's table of counted sites is bounded.
+                    if primitive_origin::take_return_unproven() {
+                        frame_proof.note_unproven(at as u32);
+                    }
+                    if self.host.counted_unknown_calls() != counted_before
                         && let Some(host) = self.host.as_std_host_mut()
                     {
                         host.note_counted_site(frame_id, at as u32);
@@ -48699,9 +48949,9 @@ impl<H: Host> Runtime<'_, H> {
                         target.is_static(),
                         code,
                         frame_id,
+                        &mut frame_proof,
                         at,
                         op,
-                        stack.last(),
                     );
                     let value = pop(&mut stack, class, method, at)?;
                     return Ok(boxed_float(&value).map_or(value, float_value));
@@ -48714,9 +48964,9 @@ impl<H: Host> Runtime<'_, H> {
                         target.is_static(),
                         code,
                         frame_id,
+                        &mut frame_proof,
                         at,
                         op,
-                        stack.last(),
                     );
                     let value = pop(&mut stack, class, method, at)?;
                     return Ok(boxed_float(&value).map_or(value, double_value));
@@ -48729,9 +48979,9 @@ impl<H: Host> Runtime<'_, H> {
                         target.is_static(),
                         code,
                         frame_id,
+                        &mut frame_proof,
                         at,
                         op,
-                        stack.last(),
                     );
                     return pop(&mut stack, class, method, at);
                 }

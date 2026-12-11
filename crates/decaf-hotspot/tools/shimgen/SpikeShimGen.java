@@ -493,7 +493,7 @@ final class SpikeShimGen {
         boolean instance = (flags & ACC_STATIC) == 0;
         cb.withMethodBody(m.name, mt, flags, code -> {
             String result = mt.returnType().descriptorString();
-            if (mt.parameterCount() == 0 && switch (result) {
+            if (BridgeLanes.enabled() && mt.parameterCount() == 0 && switch (result) {
                 case "Z", "B", "C", "S", "I", "J" -> true;
                 default -> false;
             }) {

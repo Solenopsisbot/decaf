@@ -2793,8 +2793,11 @@ const KINDS: &[KindInfo] = &[
     KindInfo {
         kind: HostKind::GameRegistryObject,
         tag: "greg",
-        // The exact class comes with the family's producer (#156 P16b–e).
-        class: ClassRule::Unknown {
+        // Exact where proven (a `game-rule/` marker is a `GameRule`, a final class),
+        // otherwise the family's declared types until its producer gives the class
+        // (#156 P16b–e).
+        class: ClassRule::MaybeFromKey {
+            class_of: crate::runtime::game_object::exact_registry_class,
             declared: crate::runtime::game_object::declared_types,
         },
         // One object per registry entry; a block state whose key names no

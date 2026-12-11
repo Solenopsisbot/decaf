@@ -251,6 +251,24 @@ impl State {
             .collect();
         let plan = runtime::dependencies::plan(&refs);
         let imc = runtime::neoforge_imc::ImcBus::new();
+        // Every jar's mixins into another jar's classes, as the server's loader hands them over
+        // (`content::State::start_pack_interpreted`), on the client side.
+        let mut pack_targets: BTreeMap<usize, _> = {
+            let running: Vec<usize> = (0..parsed.len())
+                .filter(|index| !plan.missing.contains_key(index))
+                .collect();
+            let jars: Vec<&NativeJar> = running
+                .iter()
+                .map(|&index| parsed[index].1.as_ref())
+                .collect();
+            running
+                .into_iter()
+                .zip(runtime::pack_mixin_targets(
+                    &jars,
+                    runtime::MixinSide::Client,
+                ))
+                .collect()
+        };
         let mut prepared = Vec::new();
         for &index in &plan.order {
             let (file, jar) = parsed[index].clone();
@@ -273,7 +291,8 @@ impl State {
                     (name.clone(), Arc::clone(jar))
                 })
                 .collect();
-            match prepare_jar(file, jar, &links, &imc, game_version) {
+            let targets = pack_targets.remove(&index).unwrap_or_default();
+            match prepare_jar(file, jar, &links, &imc, game_version, targets) {
                 Ok(jar) => prepared.push(jar),
                 Err(row) => self.refused.push(row),
             }
@@ -1590,6 +1609,7 @@ fn prepare_jar(
     links: &[(String, Arc<NativeJar>)],
     imc: &runtime::neoforge_imc::ImcBus,
     game_version: Option<&str>,
+    pack_targets: BTreeMap<String, Vec<(String, bool)>>,
 ) -> Result<PreparedJar, Row> {
     let id = jar_id(&jar, &file);
     let entrypoints = jar.role_entrypoints(true);
@@ -1599,7 +1619,8 @@ fn prepare_jar(
     let is_neoforge = entrypoints.iter().any(|(kind, _)| *kind == "neoforge");
     let mut seed = StdHost::with_counted_history()
         .with_environment_type("CLIENT")
-        .with_neoforge_game_classes(is_neoforge);
+        .with_neoforge_game_classes(is_neoforge)
+        .with_pack_mixin_targets(pack_targets);
     if let Some(version) = game_version {
         seed = seed.with_game_version(version);
     }

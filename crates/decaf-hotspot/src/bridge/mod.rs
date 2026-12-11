@@ -37,8 +37,8 @@ use routes::{DfuCodecCall, Keeps, Route, Routes};
 pub use routes::{RouteKind, RouteSpec};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 
 /// Why a call could not be answered.
 #[derive(Debug)]
@@ -399,6 +399,134 @@ const ACTIVE: u8 = 2;
 static LIFECYCLE: AtomicU8 = AtomicU8::new(QUIESCED);
 static REENTRANT_REFUSALS: AtomicUsize = AtomicUsize::new(0);
 static OUTSIDE_CONTEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the installed session is poisoned ([`State::poisoned`]), for the `call` native's
+/// fast paths, which borrow no state. Set from the session's own poisoning, when a session is
+/// installed.
+static SESSION_POISONED: AtomicBool = AtomicBool::new(false);
+const UTIL: &str = "net/minecraft/util/Util";
+const MAKE_SUPPLIER: &str = "(Ljava/util/function/Supplier;)Ljava/lang/Object;";
+const MAKE_CONSUMER: &str = "(Ljava/lang/Object;Ljava/util/function/Consumer;)Ljava/lang/Object;";
+
+/// A route the `call` native answers in Java, with no bridge state borrowed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fast {
+    /// 26.3's `Util.make(Supplier)` (`consumer: false`) or `Util.make(T, Consumer)`, run as
+    /// its Java trampoline ([`util_make`]).
+    UtilMake { consumer: bool },
+    /// A `ListTag` member run on the shim's own Java list ([`list_tag`]).
+    ListTag(ListOp),
+}
+
+/// The routes the `call` native answers in Java ([`Fast`]): the declared rows [`install`]
+/// finds, and each alias [`alias`] links to one of them (a mod's subclass of the non-final
+/// `Util` calling `make` through its own name, r21 review F6.4, as `ListTag`'s
+/// `CollectionTag` aliases). Empty when no session is installed.
+static FAST_ROUTES: RwLock<Vec<(i32, Fast)>> = RwLock::new(Vec::new());
+const LIST_TAG: &str = "net/minecraft/nbt/ListTag";
+
+/// One `ListTag` member whose 26.3 body is a single call on its `private final List list`
+/// field (`javap -c -p net.minecraft.nbt.ListTag`, server jar), so running that call on the
+/// shim's own list is the game's code. [`list_tag`] has each body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListOp {
+    /// `ListTag(List)`: `super(); this.list = list;`. The shim's prologue already ran
+    /// `AbstractList()` (`ListTag()` is `this(new ArrayList())`).
+    Init,
+    Size,
+    IsEmpty,
+    /// `get(int)`, and its bridge `get(int)Object`: `(Tag) list.get(i)`.
+    Get,
+    /// `set(int, Tag)`: `(Tag) list.set(i, t)`. `checked`: the bridge `set(int, Object)`,
+    /// which casts its argument to `Tag` first.
+    Set {
+        checked: bool,
+    },
+    /// `add(int, Tag)`: `list.add(i, t)`. `checked`: the bridge `add(int, Object)`, which
+    /// `AbstractList.add(E)` calls.
+    Add {
+        checked: bool,
+    },
+    /// `addTag(int, Tag)`: `list.add(i, t); return true;`.
+    AddTag,
+    /// `setTag(int, Tag)`: `list.set(i, t); return true;` (no cast on the old element).
+    SetTag,
+    /// `remove(int)`, and its bridge: `(Tag) list.remove(i)`.
+    Remove,
+    Clear,
+    /// `hashCode()`: `list.hashCode()`.
+    HashCode,
+    /// `equals(Object)`: `this == o || o instanceof ListTag t && Objects.equals(list, t.list)`.
+    Equals,
+    /// `toString()`: `StringTagVisitor.visitList(this)`, which for a list of `size() == 0`
+    /// builds `"[]"`. A non-empty list's text needs each element's own visitor, so it goes
+    /// to the host as before.
+    ToString,
+}
+
+const LIST_TAG_OPS: &[(&str, &str, ListOp)] = &[
+    ("<init>", "(Ljava/util/List;)V", ListOp::Init),
+    ("size", "()I", ListOp::Size),
+    ("isEmpty", "()Z", ListOp::IsEmpty),
+    ("get", "(I)Lnet/minecraft/nbt/Tag;", ListOp::Get),
+    ("get", "(I)Ljava/lang/Object;", ListOp::Get),
+    (
+        "set",
+        "(ILnet/minecraft/nbt/Tag;)Lnet/minecraft/nbt/Tag;",
+        ListOp::Set { checked: false },
+    ),
+    (
+        "set",
+        "(ILjava/lang/Object;)Ljava/lang/Object;",
+        ListOp::Set { checked: true },
+    ),
+    (
+        "add",
+        "(ILnet/minecraft/nbt/Tag;)V",
+        ListOp::Add { checked: false },
+    ),
+    (
+        "add",
+        "(ILjava/lang/Object;)V",
+        ListOp::Add { checked: true },
+    ),
+    ("addTag", "(ILnet/minecraft/nbt/Tag;)Z", ListOp::AddTag),
+    ("setTag", "(ILnet/minecraft/nbt/Tag;)Z", ListOp::SetTag),
+    ("remove", "(I)Lnet/minecraft/nbt/Tag;", ListOp::Remove),
+    ("remove", "(I)Ljava/lang/Object;", ListOp::Remove),
+    ("clear", "()V", ListOp::Clear),
+    ("hashCode", "()I", ListOp::HashCode),
+    ("equals", "(Ljava/lang/Object;)Z", ListOp::Equals),
+    ("toString", "()Ljava/lang/String;", ListOp::ToString),
+];
+
+/// The declared rows of 26.3's two `Util.make` statics and of [`LIST_TAG_OPS`] in `routes`.
+fn fast_routes(routes: &Routes) -> Vec<(i32, Fast)> {
+    let make = [(MAKE_SUPPLIER, false), (MAKE_CONSUMER, true)]
+        .into_iter()
+        .filter_map(|(descriptor, consumer)| {
+            routes
+                .declared(UTIL, "make", descriptor)
+                .filter(|&id| routes.get(id).is_some_and(|r| r.kind == RouteKind::Static))
+                .map(|id| (id, Fast::UtilMake { consumer }))
+        });
+    let list_tag = LIST_TAG_OPS.iter().filter_map(|&(name, descriptor, op)| {
+        routes
+            .declared(LIST_TAG, name, descriptor)
+            .map(|id| (id, Fast::ListTag(op)))
+    });
+    make.chain(list_tag).collect()
+}
+
+fn fast_route(id: i32) -> Option<Fast> {
+    FAST_ROUTES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|&&(route, _)| route == id)
+        .map(|&(_, fast)| fast)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ThreadContext {
     Outside,
@@ -457,6 +585,8 @@ pub fn install(state: State) -> Installation {
     reset_java_handles();
     *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&state.facts));
     FACTS_EPOCH.fetch_add(1, Ordering::AcqRel);
+    *FAST_ROUTES.write().unwrap_or_else(|e| e.into_inner()) = fast_routes(&state.routes);
+    SESSION_POISONED.store(state.poisoned.is_some(), Ordering::Release);
     *STATE.lock().as_mut() = Some(state);
     REENTRANT_REFUSALS.store(0, Ordering::Relaxed);
     OUTSIDE_CONTEXT.store(0, Ordering::Relaxed);
@@ -472,6 +602,10 @@ impl Drop for Installation {
         // here as well as on `install` so sessions opened without `scope` never leak
         // stale `Bridge.IDS` entries into the next session; `scope` joins the reaper.
         LIFECYCLE.store(STARTING_OR_CLOSING, Ordering::Release);
+        FAST_ROUTES
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         FACTS_EPOCH.fetch_add(1, Ordering::AcqRel);
         if let Some(mut state) = STATE.lock().as_mut().take() {
@@ -845,6 +979,13 @@ impl State {
         self.poisoned.as_deref()
     }
 
+    /// Poison the session with `text`, unless it already is: the first reason stays. The
+    /// `call` native's Java fast paths see it through [`SESSION_POISONED`], without the lock.
+    fn mark_poisoned(&mut self, text: &str) {
+        self.poisoned.get_or_insert_with(|| text.to_owned());
+        SESSION_POISONED.store(true, Ordering::Release);
+    }
+
     /// Mark the session poisoned by a panic that unwound out of a call into it (its payload),
     /// count the call, and give the refusal Java sees in its place. The model's state is
     /// whatever the unwind left: see the `poisoned` field.
@@ -863,7 +1004,7 @@ impl State {
         decaf_hotspot::native::catch(|| drop(payload));
         *self.poison_counts.entry(key.to_owned()).or_default() += 1;
         let text = format!("{key}: {why}");
-        self.poisoned.get_or_insert_with(|| text.clone());
+        self.mark_poisoned(&text);
         Fail::Poisoned(text)
     }
 
@@ -899,7 +1040,7 @@ impl State {
             .entry(POISONED_BY_JAR.to_owned())
             .or_insert(1);
         let text = format!("{POISONED_BY_JAR}: {why}");
-        self.poisoned.get_or_insert_with(|| text.clone());
+        self.mark_poisoned(&text);
         self.report_refused.get_or_insert_with(|| text.clone());
         Err(text)
     }
@@ -916,7 +1057,7 @@ impl State {
                 .entry(POISONED_BY_FACTS.to_owned())
                 .or_insert(1);
             let text = format!("{POISONED_BY_FACTS}: {why}");
-            self.poisoned.get_or_insert_with(|| text.clone());
+            self.mark_poisoned(&text);
             self.report_refused.get_or_insert_with(|| text.clone());
             return Err(text);
         }
@@ -932,7 +1073,7 @@ impl State {
             .entry(POISONED_BY_REWRITE_CACHE.to_owned())
             .or_insert(1);
         let text = format!("{POISONED_BY_REWRITE_CACHE}: {why}");
-        self.poisoned.get_or_insert_with(|| text.clone());
+        self.mark_poisoned(&text);
         self.report_refused.get_or_insert(text);
     }
 
@@ -1029,6 +1170,53 @@ impl State {
         Ok(())
     }
 
+    /// `Object#hashCode` on a `ServerLevel` a dedicated server keeps for its whole run
+    /// (`StdHost::level_lives_for_the_run`): the identity hash of the one Java object
+    /// standing for that level, pinned for the session first, so the JVM keeps that
+    /// object, and its hash, for as long as the level lives. `ServerLevel` keeps
+    /// `Object.hashCode` (26.3), so this is an identity hash with every property Java
+    /// gives vanilla's: the same for the object all run, and agreeing with its identity
+    /// `equals` (one key, one pinned object). It is also what `System.identityHashCode`
+    /// gives on that object, which the sandbox lets through, as for the real level.
+    /// `None` for every other call and receiver, which the host model answers (an
+    /// identity hash it cannot give is counted there).
+    fn level_identity_hash(
+        &mut self,
+        env: &mut JNIEnv,
+        route: &Route,
+        receiver: Option<&Value>,
+        recv: &JObject,
+    ) -> Result<Option<i32>, Fail> {
+        let member = &route.member;
+        if member.name != "hashCode"
+            || member.descriptor != "()I"
+            || member.owner != "java/lang/Object"
+        {
+            return Ok(None);
+        }
+        let Some(value) = receiver else {
+            return Ok(None);
+        };
+        if !self.backend.host().level_lives_for_the_run(value) {
+            return Ok(None);
+        }
+        // Not pinned, the object could be collected and made again with another hash
+        // while the level lives on: no exact answer without the pin.
+        let Some(id) = self.handles.id(value) else {
+            return Ok(None);
+        };
+        self.pin_for_session(env, id, recv)?;
+        let hash = env
+            .call_static_method(
+                "java/lang/System",
+                "identityHashCode",
+                "(Ljava/lang/Object;)I",
+                &[JValue::Object(recv)],
+            )?
+            .i()?;
+        Ok(Some(hash))
+    }
+
     /// Pin an already-allocated `GlobalRef` in [`Self::session_pins`] (used when a
     /// lifecycle registration binds a mod-created object such as `AttachmentType` into a
     /// strongly reachable registry).
@@ -1056,6 +1244,13 @@ impl State {
                 }
                 PinPolicy::ValueObject(_) => false,
             };
+        }
+        // A dedicated server's vanilla level lives for the run: its one Java object is pinned
+        // the moment it crosses, not at its first `hashCode()` (r21 review F6.3). A mod that
+        // took `System.identityHashCode(level)` first and then dropped the object would
+        // otherwise see another object, with another hash, for the same level after a GC.
+        if self.backend.host().level_lives_for_the_run(value) {
+            return true;
         }
         self.backend.host().is_strongly_reachable_handle(handle)
     }
@@ -3050,6 +3245,9 @@ impl State {
         {
             return Ok(Produced::Imc(read));
         }
+        if let Some(hash) = self.level_identity_hash(env, &route, receiver.as_ref(), recv)? {
+            return Ok(Produced::Value(Value::Int(hash), Arc::clone(&route.result)));
+        }
         let arrays = self.boxed_arrays(env, &route, &args)?;
         let answer = self
             .backend
@@ -4593,9 +4791,10 @@ pub(crate) struct ExactShimEntry {
 /// - all-shim superclass chain up to `Object` (or `Record` with shim-declared bridge stubs for
 ///   `toString`/`equals`/`hashCode`, never javac `ObjectMethods`);
 /// - ZERO unguarded non-shim interface `default` methods on [`EXACT_SHIM_OBJECT_OVERRIDDEN`] and
-///   [`EXACT_SHIM_IDENTITY_OBJECT`] (`MappedRegistry` and `DefaultedMappedRegistry` were removed
-///   because their frozen `70d9b323f` shims inherit `Iterable#spliterator` and `Iterable#forEach`
-///   defaults);
+///   [`EXACT_SHIM_IDENTITY_OBJECT`], except the ones the real class inherits too
+///   ([`REAL_INHERITED_DEFAULTS`]): `MappedRegistry` and `DefaultedMappedRegistry` inherit
+///   `Iterable#forEach` and `Iterable#spliterator` from the JDK in 26.3 exactly as their shims do,
+///   so those two run the same JDK bodies on both (gamemodels r21);
 /// - [`EXACT_SHIM_DFU_CODEC`] admits only audited DFU `Codec` shim classes whose non-shim
 ///   interface defaults come exclusively from parent-loaded DFU `Codec`/`Encoder`/`Decoder`,
 ///   bare-allocated exclusively through [`allocate_exact_dfu_shim`] (`Bridge.allocateExactDfuShim`)
@@ -4604,9 +4803,9 @@ pub(crate) struct ExactShimEntry {
 ///   or verified on `javap` to genuinely inherit `Object`'s identity semantics in the real game)
 ///   paired with an explicit [`PinPolicy`].
 ///
-/// Any class not listed in these three tables (including `MappedRegistry`,
-/// `DefaultedMappedRegistry`, unverified `Record` shims, and every `ClassRule::Unknown` kind) is
-/// NEVER bare-allocated.
+/// Any class not listed in these three tables (including unverified `Record` shims and every
+/// `ClassRule::Unknown` kind) is NEVER bare-allocated. The registries are on
+/// [`EXACT_SHIM_IDENTITY_OBJECT`].
 pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: "net/minecraft/resources/Identifier",
@@ -4815,6 +5014,32 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
             "pinned for exact static final ResourceKey fields (Registries.*, Enchantments.*, CreativeModeTabs.*, DamageTypes.*, Level.OVERWORLD/NETHER/END, and NeoForgeRegistries$Keys.* on NeoForge only); not pinned for other dynamic ResourceKey.create calls (weak in real ResourceKey.VALUES)",
         ),
         why: "super=Object; toString is a shim bridge stub; equals/hashCode are Object identity on 26.3 (interned singleton)",
+    },
+    // The host makes a `GameRule` handle only for a `GameRules.<FIELD>` the 26.3 jar declares
+    // (`facade_server::static_field`), so every one is a static final of `GameRules`.
+    ExactShimEntry {
+        class: "net/minecraft/world/level/gamerules/GameRule",
+        pin: PinPolicy::Always(
+            "pinned: every modelled rule is a GameRules static final (the host makes `game-rule/` handles only for those fields), so the real object lives for the JVM's lifetime",
+        ),
+        why: "final, super=Object, ifaces=[FeatureElement] (a shim, so its isEnabled default routes); toString is a shim bridge stub (host-answered id); equals/hashCode are Object identity in the 26.3 server jar and NeoForge 26.3.0.101's patched one",
+    },
+    // `BuiltInRegistries.*` (and `NeoForgeRegistries.*` on NeoForge). Both registry classes
+    // inherit `Iterable#forEach` and `#spliterator` from the JDK, as the real classes do
+    // ([`REAL_INHERITED_DEFAULTS`]).
+    ExactShimEntry {
+        class: "net/minecraft/core/MappedRegistry",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned iff a BuiltInRegistries.* (or NeoForgeRegistries.* on NeoForge) static final registry; any other registry is unpinned",
+        ),
+        why: "super=Object (BaseMappedRegistry, a NeoForge shim, on NeoForge); toString is a shim bridge stub; equals/hashCode are Object identity in 26.3 and NeoForge 26.3.0.101; non-shim defaults only Iterable#forEach/#spliterator, which the real class inherits too",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/core/DefaultedMappedRegistry",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned iff a BuiltInRegistries.* (or NeoForgeRegistries.* on NeoForge) static final registry; any other registry is unpinned",
+        ),
+        why: "super=MappedRegistry; toString is MappedRegistry's shim bridge stub; equals/hashCode are Object identity in 26.3 and NeoForge 26.3.0.101; non-shim defaults only Iterable#forEach/#spliterator, which the real class inherits too",
     },
     ExactShimEntry {
         class: "net/neoforged/neoforge/attachment/AttachmentType",
@@ -5273,6 +5498,33 @@ fn is_verified_dfu_codec_shim(class: &str) -> bool {
     exact_dfu_codec_shim_entry(class).is_some()
 }
 
+/// Non-shim interface defaults an allow-listed class may inherit, because the real class
+/// inherits the very same default: the method resolves to the JDK interface's own body in the
+/// real game too, so running it on the shim (where it calls the shim's routed methods, as it
+/// calls the real class's) is what the game runs. Each row was checked by reflection over the
+/// real 26.3 server jar and NeoForge 26.3.0.101's patched one (`Class#getMethod` resolving to
+/// the interface). `B4B5Scanner.auditAllowlist` refuses every other non-shim default. A row
+/// names the method with its descriptor, so an overload of an exempt default is still refused
+/// (r21 review F6.5).
+// Only the audits read it (B4B5Scanner.auditAllowlist and the lock tests); nothing at run time.
+#[cfg(test)]
+pub(crate) const REAL_INHERITED_DEFAULTS: &[(&str, &[&str])] = &[
+    (
+        "net/minecraft/core/MappedRegistry",
+        &[
+            "java/lang/Iterable#forEach(Ljava/util/function/Consumer;)V",
+            "java/lang/Iterable#spliterator()Ljava/util/Spliterator;",
+        ],
+    ),
+    (
+        "net/minecraft/core/DefaultedMappedRegistry",
+        &[
+            "java/lang/Iterable#forEach(Ljava/util/function/Consumer;)V",
+            "java/lang/Iterable#spliterator()Ljava/util/Spliterator;",
+        ],
+    ),
+];
+
 /// Look up an exact-shim entry by exact string equality (rejects non-canonical spellings such as
 /// `$+1` or `$01`).
 pub(crate) fn exact_shim_entry(class: &str) -> Option<&'static ExactShimEntry> {
@@ -5421,11 +5673,478 @@ extern "system" fn call<'l>(
     recv: JObject<'l>,
     args: JObjectArray<'l>,
 ) -> jobject {
+    // 26.3's `Util.make` only runs the mod's own lambda. Run it here, in Java, with no
+    // bridge state borrowed, instead of handing the lambda to the host's model.
+    //
+    // Only in an active, unpoisoned session (r21 review F6.4): a session that is closing, or
+    // that a panic poisoned, refuses every call, counted, and these must not answer past it.
+    // Falling through, the call meets the same refusal as any other native.
+    if id >= 0
+        && THREAD_CONTEXT.get() == ThreadContext::Ready
+        && LIFECYCLE.load(Ordering::Acquire) == ACTIVE
+        && !SESSION_POISONED.load(Ordering::Acquire)
+    {
+        match fast_route(id) {
+            Some(Fast::UtilMake { consumer }) => return util_make(&mut env, &args, consumer),
+            // A `ListTag` member whose body is one call on its list runs that call on the
+            // shim's own list, unless it hands the call back to the route.
+            Some(Fast::ListTag(op)) => {
+                if let ListTagAnswer::Answered(answer) = list_tag(&mut env, op, &recv, &args) {
+                    return answer;
+                }
+            }
+            None => {}
+        }
+    }
     native_object(
         &mut env,
         |s| s.member_text(id),
         |s, env| s.boxed_answer(env, id, None, &recv, Some(&args)),
     )
+}
+
+/// `Util.make(Supplier)` and `Util.make(T, Consumer)` as 26.3 runs them:
+///
+/// ```text
+/// static <T> T make(Supplier<T> factory) { return factory.get(); }
+/// static <T> T make(T t, Consumer<? super T> consumer) { consumer.accept(t); return t; }
+/// ```
+///
+/// The host models neither. Its model cannot run a Java lambda: there is no trampoline from
+/// the model into Java (docs/hotspot/bridge.md, "Callbacks"). So the lambda went to the
+/// interpreter's callback path, which ran the mod's own lambda body itself and answered
+/// with an object of its own heap, one the JVM cannot hold. puzzleslib's
+/// `ProxyImpl.<clinit>` (`Util.make(() -> ServiceProviderHelper.load(...))`) failed this
+/// way for every puzzleslib mod.
+///
+/// The lambda runs here, on the calling thread, with no bridge state borrowed. Its own
+/// shim calls re-enter the bridge as any Java code's do. An exception it throws propagates
+/// unchanged. A null lambda throws the NullPointerException 26.3's own method throws: the
+/// helpful message names the parameter, from the server jar's LocalVariableTable.
+///
+/// Only the boxed ABI's `Bridge.call` comes here. A lane-ABI release (`Bridge.objectN`)
+/// would still take its `Util.make` calls to the host.
+fn util_make<'l>(env: &mut JNIEnv<'l>, args: &JObjectArray<'l>, consumer: bool) -> jobject {
+    decaf_hotspot::native::boundary(env, std::ptr::null_mut(), |env| {
+        let made = (|| -> jni::errors::Result<Option<JObject<'l>>> {
+            if consumer {
+                let value = env.get_object_array_element(args, 0)?;
+                let action = env.get_object_array_element(args, 1)?;
+                if action.is_null() {
+                    env.throw_new(
+                        "java/lang/NullPointerException",
+                        "Cannot invoke \"java.util.function.Consumer.accept(Object)\" because \"consumer\" is null",
+                    )?;
+                    return Ok(None);
+                }
+                env.call_method(
+                    &action,
+                    "accept",
+                    "(Ljava/lang/Object;)V",
+                    &[JValue::Object(&value)],
+                )?;
+                env.delete_local_ref(action)?;
+                Ok(Some(value))
+            } else {
+                let factory = env.get_object_array_element(args, 0)?;
+                if factory.is_null() {
+                    env.throw_new(
+                        "java/lang/NullPointerException",
+                        "Cannot invoke \"java.util.function.Supplier.get()\" because \"factory\" is null",
+                    )?;
+                    return Ok(None);
+                }
+                let made = env
+                    .call_method(&factory, "get", "()Ljava/lang/Object;", &[])?
+                    .l()?;
+                env.delete_local_ref(factory)?;
+                Ok(Some(made))
+            }
+        })();
+        match made {
+            Ok(Some(object)) => object.into_raw(),
+            // The lambda's own exception (or the NullPointerException) is pending: Java
+            // sees it when the native returns.
+            Ok(None) | Err(jni::errors::Error::JavaException) => std::ptr::null_mut(),
+            Err(_) => {
+                if !env.exception_check().unwrap_or(true) {
+                    let _ = env.throw_new(
+                        "java/lang/IllegalStateException",
+                        "bridge JNI operation failed",
+                    );
+                }
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// What [`list_tag`] did with a call.
+#[derive(Clone, Copy)]
+enum ListTagAnswer {
+    /// The member ran here: its answer (null for `void`), or null with the body's own
+    /// exception pending.
+    Answered(jobject),
+    /// Nothing changed and no exception is pending: the call takes its route, as before.
+    Route,
+}
+
+/// A `ListTag` member ([`ListOp`]) run on the shim's own list, as 26.3 runs it.
+///
+/// The shim keeps the real class's `private final List list` field, but its constructor
+/// used to hand the list to the host, which cannot read a Java list. So `new ListTag()`
+/// counted, and every `size()`, `isEmpty()` or `toString()` after it counted again (30 mods
+/// in the settled set construct one). Here the constructor does what the real one does after
+/// `AbstractList()`, `this.list = list` (JNI writes a final field as the JVM's own
+/// constructor does), and each other member makes the real body's one call on that list. The
+/// list is the Java object the caller passed, with its identity: an element added is the
+/// mod's own `Tag` object, and `get` hands that object back.
+///
+/// A member goes to its route instead, unchanged, when this cannot be the game's answer:
+///
+/// * the shim's list was never set (a `ListTag` the host made, or a constructor that
+///   refused);
+/// * an element is not a `Tag` where the real method casts it, so the real method would
+///   throw a `ClassCastException` (`set` and `remove` look at the old element before changing
+///   anything);
+/// * `equals` meets a `ListTag` whose own list was never set;
+/// * `toString` of a non-empty list, whose text needs each element's own visitor.
+///
+/// Before the list changes, a JNI failure also takes the route (with no exception left
+/// pending). Once the real body's own call runs, its exception, an `IndexOutOfBoundsException`
+/// say, propagates unchanged. `hashCode` and `equals` call each element's own method, so a
+/// shim element's call re-enters the bridge: no bridge state is borrowed here.
+///
+/// Only the boxed ABI's `Bridge.call` comes here. A lane-ABI release (`Bridge.objectN`)
+/// would still take these calls to the host.
+fn list_tag<'l>(
+    env: &mut JNIEnv<'l>,
+    op: ListOp,
+    recv: &JObject<'l>,
+    args: &JObjectArray<'l>,
+) -> ListTagAnswer {
+    decaf_hotspot::native::boundary(env, ListTagAnswer::Answered(std::ptr::null_mut()), |env| {
+        match list_tag_body(env, op, recv, args) {
+            Ok(answer) => ListTagAnswer::Answered(answer),
+            Err(answer) => answer,
+        }
+    })
+}
+
+fn list_tag_body<'l>(
+    env: &mut JNIEnv<'l>,
+    op: ListOp,
+    recv: &JObject<'l>,
+    args: &JObjectArray<'l>,
+) -> Result<jobject, ListTagAnswer> {
+    const LIST: &str = "Ljava/util/List;";
+    const GET: &str = "(I)Ljava/lang/Object;";
+    // A step before the list changes: on failure the call takes its route.
+    macro_rules! pre {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    return Err(ListTagAnswer::Route);
+                }
+            }
+        };
+    }
+    // The real body's own call: its exception is the member's.
+    macro_rules! act {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) => return Err(list_tag_thrown(env, e)),
+            }
+        };
+    }
+    // `set` and `remove`: the element at `i`, looked at before the list changes, since the
+    // real body casts it to `Tag` after the change and a failed cast must change nothing (the
+    // call takes its route then). `true` when there is one to look at.
+    //
+    // An index the list has no element at is the real body's own exception: `List.set` and
+    // `List.remove` run first in 26.3's `ListTag` (`javap -c`), so an `ArrayList` throws
+    // `IndexOutOfBoundsException: Index 0 out of bounds for length 0` and the mod sees it, as
+    // `get`, `add` and `setTag` here already let it (r21 review F4: it was counted). So when the
+    // look-ahead throws `IndexOutOfBoundsException`, the real call runs anyway and throws its
+    // own; `false`.
+    macro_rules! look_ahead {
+        ($list:expr, $i:expr, $tag:expr) => {{
+            match env
+                .call_method($list, "get", GET, &[JValue::Int($i)])
+                .and_then(|v| v.l())
+            {
+                Ok(old) => {
+                    if !pre!(env.is_instance_of(&old, $tag)) {
+                        return Err(ListTagAnswer::Route);
+                    }
+                    true
+                }
+                Err(jni::errors::Error::JavaException) if pre!(take_index_out_of_bounds(env)) => {
+                    false
+                }
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    return Err(ListTagAnswer::Route);
+                }
+            }
+        }};
+    }
+    // After a real call whose index `get` refused: the list's `set`/`remove` did not throw
+    // (a `List` whose `get` and `set` disagree), so the list changed. The real body's cast of
+    // what it returned is a `checkcast` whose JVM message the bridge cannot spell, so a
+    // non-`Tag` there is refused, never answered.
+    macro_rules! cast_after {
+        ($old:expr, $tag:expr, $member:literal) => {{
+            if !act!(env.is_instance_of(&$old, $tag)) {
+                let _ = env.throw_new(
+                    "decaf/rt/Refused",
+                    concat!(
+                        "ListTag#",
+                        $member,
+                        ": the list changed at an index its get refused, and the element it \
+                         returned is no Tag"
+                    ),
+                );
+                return Err(ListTagAnswer::Answered(std::ptr::null_mut()));
+            }
+        }};
+    }
+    let route = Err(ListTagAnswer::Route);
+    if op == ListOp::Init {
+        let list = pre!(env.get_object_array_element(args, 0));
+        pre!(env.set_field(recv, "list", LIST, JValue::Object(&list)));
+        return Ok(std::ptr::null_mut());
+    }
+    let list = pre!(env.get_field(recv, "list", LIST).and_then(|v| v.l()));
+    if list.is_null() {
+        return route;
+    }
+    let answer = match op {
+        ListOp::Init => unreachable!("handled above"),
+        ListOp::Size => {
+            let n = act!(
+                env.call_method(&list, "size", "()I", &[])
+                    .and_then(|v| v.i())
+            );
+            act!(boxed_int(env, n))
+        }
+        ListOp::IsEmpty => {
+            let empty = act!(
+                env.call_method(&list, "isEmpty", "()Z", &[])
+                    .and_then(|v| v.z())
+            );
+            act!(boxed_bool(env, empty))
+        }
+        ListOp::Get => {
+            let i = pre!(list_tag_index(env, args));
+            let tag = pre!(nbt_tag_class(env, recv));
+            let element = act!(
+                env.call_method(&list, "get", GET, &[JValue::Int(i)])
+                    .and_then(|v| v.l())
+            );
+            // `get` changed nothing: a cast the real method fails on is the route's.
+            if !pre!(env.is_instance_of(&element, &tag)) {
+                return route;
+            }
+            element
+        }
+        ListOp::Set { checked } => {
+            let i = pre!(list_tag_index(env, args));
+            let element = pre!(env.get_object_array_element(args, 1));
+            let tag = pre!(nbt_tag_class(env, recv));
+            if checked && !pre!(env.is_instance_of(&element, &tag)) {
+                return route;
+            }
+            // The real method casts the old element after the set: look at it first, unless
+            // there is none (below).
+            let in_bounds = look_ahead!(&list, i, &tag);
+            let old = act!(
+                env.call_method(
+                    &list,
+                    "set",
+                    "(ILjava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Int(i), JValue::Object(&element)],
+                )
+                .and_then(|v| v.l())
+            );
+            if !in_bounds {
+                cast_after!(old, &tag, "set");
+            }
+            old
+        }
+        ListOp::Add { .. } | ListOp::AddTag => {
+            let checked = op == ListOp::Add { checked: true };
+            let i = pre!(list_tag_index(env, args));
+            let element = pre!(env.get_object_array_element(args, 1));
+            if checked {
+                let tag = pre!(nbt_tag_class(env, recv));
+                if !pre!(env.is_instance_of(&element, &tag)) {
+                    return route;
+                }
+            }
+            act!(env.call_method(
+                &list,
+                "add",
+                "(ILjava/lang/Object;)V",
+                &[JValue::Int(i), JValue::Object(&element)],
+            ));
+            if op == ListOp::AddTag {
+                act!(boxed_bool(env, true))
+            } else {
+                JObject::null()
+            }
+        }
+        ListOp::SetTag => {
+            let i = pre!(list_tag_index(env, args));
+            let element = pre!(env.get_object_array_element(args, 1));
+            act!(env.call_method(
+                &list,
+                "set",
+                "(ILjava/lang/Object;)Ljava/lang/Object;",
+                &[JValue::Int(i), JValue::Object(&element)],
+            ));
+            act!(boxed_bool(env, true))
+        }
+        ListOp::Remove => {
+            let i = pre!(list_tag_index(env, args));
+            let tag = pre!(nbt_tag_class(env, recv));
+            // As `set`: the real method casts the removed element, so look at it first.
+            let in_bounds = look_ahead!(&list, i, &tag);
+            let old = act!(
+                env.call_method(&list, "remove", GET, &[JValue::Int(i)])
+                    .and_then(|v| v.l())
+            );
+            if !in_bounds {
+                cast_after!(old, &tag, "remove");
+            }
+            old
+        }
+        ListOp::Clear => {
+            act!(env.call_method(&list, "clear", "()V", &[]));
+            JObject::null()
+        }
+        ListOp::HashCode => {
+            let hash = act!(
+                env.call_method(&list, "hashCode", "()I", &[])
+                    .and_then(|v| v.i())
+            );
+            act!(boxed_int(env, hash))
+        }
+        ListOp::Equals => {
+            let other = pre!(env.get_object_array_element(args, 0));
+            if pre!(env.is_same_object(recv, &other)) {
+                return Ok(act!(boxed_bool(env, true)).into_raw());
+            }
+            // `ListTag` is final: `instanceof ListTag` is this shim's own class.
+            let class = pre!(env.get_object_class(recv));
+            if other.is_null() || !pre!(env.is_instance_of(&other, &class)) {
+                return Ok(act!(boxed_bool(env, false)).into_raw());
+            }
+            let theirs = pre!(env.get_field(&other, "list", LIST).and_then(|v| v.l()));
+            if theirs.is_null() {
+                return route;
+            }
+            // `Objects.equals(list, other.list)`, with `list` not null.
+            let same = pre!(env.is_same_object(&list, &theirs))
+                || act!(
+                    env.call_method(
+                        &list,
+                        "equals",
+                        "(Ljava/lang/Object;)Z",
+                        &[JValue::Object(&theirs)],
+                    )
+                    .and_then(|v| v.z())
+                );
+            act!(boxed_bool(env, same))
+        }
+        ListOp::ToString => {
+            // `StringTagVisitor.visitList` appends `[`, each of `size()` elements, `]`.
+            let n = pre!(
+                env.call_method(&list, "size", "()I", &[])
+                    .and_then(|v| v.i())
+            );
+            if n != 0 {
+                return route;
+            }
+            act!(env.new_string("[]")).into()
+        }
+    };
+    Ok(answer.into_raw())
+}
+
+/// The `int` index a `ListTag` stub boxes as its first argument.
+fn list_tag_index<'l>(env: &mut JNIEnv<'l>, args: &JObjectArray<'l>) -> jni::errors::Result<i32> {
+    let boxed = env.get_object_array_element(args, 0)?;
+    env.call_method(&boxed, "intValue", "()I", &[])?.i()
+}
+
+/// `net.minecraft.nbt.Tag`, from the loader of the `ListTag` shim `recv`.
+fn nbt_tag_class<'l>(env: &mut JNIEnv<'l>, recv: &JObject<'l>) -> jni::errors::Result<JClass<'l>> {
+    let class = env.get_object_class(recv)?;
+    let loader = env
+        .call_method(&class, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+        .l()?;
+    let name = env.new_string("net.minecraft.nbt.Tag")?;
+    let tag = env
+        .call_static_method(
+            "java/lang/Class",
+            "forName",
+            "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+            &[
+                JValue::Object(&name),
+                JValue::Bool(0),
+                JValue::Object(&loader),
+            ],
+        )?
+        .l()?;
+    Ok(JClass::from(tag))
+}
+
+fn boxed_int<'l>(env: &mut JNIEnv<'l>, n: i32) -> jni::errors::Result<JObject<'l>> {
+    env.call_static_method(
+        "java/lang/Integer",
+        "valueOf",
+        "(I)Ljava/lang/Integer;",
+        &[JValue::Int(n)],
+    )?
+    .l()
+}
+
+fn boxed_bool<'l>(env: &mut JNIEnv<'l>, b: bool) -> jni::errors::Result<JObject<'l>> {
+    env.call_static_method(
+        "java/lang/Boolean",
+        "valueOf",
+        "(Z)Ljava/lang/Boolean;",
+        &[JValue::Bool(u8::from(b))],
+    )?
+    .l()
+}
+
+/// The list's own exception is pending: the member throws it. Any other JNI failure throws
+/// the bridge's usual `IllegalStateException`.
+/// Whether the exception pending on `env` is an `IndexOutOfBoundsException`; cleared either way.
+fn take_index_out_of_bounds(env: &mut JNIEnv) -> jni::errors::Result<bool> {
+    let thrown = env.exception_occurred()?;
+    env.exception_clear()?;
+    if thrown.is_null() {
+        return Ok(false);
+    }
+    let out_of_bounds = env.is_instance_of(&thrown, "java/lang/IndexOutOfBoundsException")?;
+    env.delete_local_ref(thrown)?;
+    Ok(out_of_bounds)
+}
+
+fn list_tag_thrown(env: &mut JNIEnv, e: jni::errors::Error) -> ListTagAnswer {
+    if !matches!(e, jni::errors::Error::JavaException) && !env.exception_check().unwrap_or(true) {
+        let _ = env.throw_new(
+            "java/lang/IllegalStateException",
+            "bridge JNI operation failed",
+        );
+    }
+    ListTagAnswer::Answered(std::ptr::null_mut())
 }
 
 extern "system" fn link_virtual<'l>(
@@ -5755,7 +6474,15 @@ extern "system" fn alias(
                     ..route.member.clone()
                 },
             };
-            s.routes.link(spec).map_err(Fail::Refuse)
+            let id = s.routes.link(spec).map_err(Fail::Refuse)?;
+            // An alias of a `Util.make` or `ListTag` row is answered as its declaration is.
+            if let Some(fast) = fast_route(declaration) {
+                let mut routes = FAST_ROUTES.write().unwrap_or_else(|e| e.into_inner());
+                if !routes.iter().any(|&(route, _)| route == id) {
+                    routes.push((id, fast));
+                }
+            }
+            Ok(id)
         },
     )
 }
@@ -6470,12 +7197,36 @@ mod lock_tests {
         assert!(!super::is_verified_dfu_codec_shim(
             "net/minecraft/world/level/storage/LevelResource"
         ));
-        // Unverified, non-canonical ($+1 / $01), or unguarded-default classes (including
-        // MappedRegistry/DefaultedMappedRegistry, whose frozen 70d9b323f shims inherit
-        // Iterable#spliterator and Iterable#forEach defaults) must be rejected.
-        for rejected in [
+        // The registries are verified (r21): the only non-shim defaults they inherit are the
+        // ones the real classes inherit too, and each is listed. The list is exactly what
+        // reflection over the real 26.3 classes resolves to Iterable's own defaults; anything
+        // else would let a shim default leak (the bench scan proves it on the shipped jar).
+        for registry in [
             "net/minecraft/core/MappedRegistry",
             "net/minecraft/core/DefaultedMappedRegistry",
+        ] {
+            assert!(super::is_verified_exact_shim(registry), "{registry}");
+            let listed = super::REAL_INHERITED_DEFAULTS
+                .iter()
+                .find(|(class, _)| *class == registry)
+                .map(|(_, defaults)| *defaults);
+            assert_eq!(
+                listed,
+                Some(
+                    &[
+                        "java/lang/Iterable#forEach(Ljava/util/function/Consumer;)V",
+                        "java/lang/Iterable#spliterator()Ljava/util/Spliterator;"
+                    ][..]
+                ),
+                "{registry}: its inherited defaults"
+            );
+        }
+        // Every exemption names an allow-listed class.
+        for (class, _) in super::REAL_INHERITED_DEFAULTS {
+            assert!(super::is_verified_exact_shim(class), "{class}");
+        }
+        // Unverified, non-canonical ($+1 / $01), or unguarded-default classes must be rejected.
+        for rejected in [
             "net/minecraft/util/StringRepresentable$EnumCodec",
             "com/mojang/serialization/MapCodec$MapCodecCodec",
             "com/mojang/serialization/Codec$RecursiveCodec",
@@ -6661,6 +7412,17 @@ mod door_host_epoch_tests {
         assert_eq!(open_counts(&mut state), 1, "the epoch counts the open");
     }
 }
+
+#[cfg(test)]
+mod game_rule_tests;
+#[cfg(test)]
+mod level_hash_tests;
+#[cfg(test)]
+mod list_tag_tests;
+#[cfg(test)]
+mod registry_tests;
+#[cfg(test)]
+mod util_make_tests;
 
 #[cfg(test)]
 mod session_pin_tests {

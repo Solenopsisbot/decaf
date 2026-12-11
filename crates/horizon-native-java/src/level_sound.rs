@@ -3070,11 +3070,10 @@ impl StdHost {
     }
 
     pub(crate) fn registered_sound_id_impl(&self, sound_value: &Value) -> Option<String> {
-        self.registrations
-            .iter()
-            .rev()
-            .find(|entry| entry.registry == "minecraft:sound_event" && entry.value == *sound_value)
-            .map(|entry| entry.id.clone())
+        match self.registration_holding("minecraft:sound_event", sound_value) {
+            crate::Holding::Entry(entry) => Some(entry.id.clone()),
+            crate::Holding::NotSeen | crate::Holding::Unknown => None,
+        }
     }
 
     pub(crate) fn refuse_client_sound_call(&mut self, r: &MethodRef) -> NativeError {

@@ -29,8 +29,16 @@ def exercise(work, hotspot, interpreter=None):
     data = work / 'LibraryData.java'
     data.write_text('package lib; public class LibraryData { public final String text; public final boolean flag;'
                     ' public LibraryData(String text, boolean flag) { this.text=text; this.flag=flag; } }')
+    failure = work / 'LibraryFailure.java'
+    failure.write_text('package lib; public class LibraryFailure extends RuntimeException {'
+                       ' public LibraryFailure(String message) { super(message); } }')
+    # ShimGen admits a static in a prologue by exact name (PURE_STATICS), never by its body,
+    # so the fixture's stand-in for commons-lang3's escapeJava can mark what it did.
+    escape = work / 'StringEscapeUtils.java'
+    escape.write_text('package org.apache.commons.lang3; public class StringEscapeUtils {'
+                      ' public static String escapeJava(String s) { return "escaped:" + s; } }')
     lib = work / 'library.jar'
-    run('javac', '--release', '25', '-d', work / 'lib', data)
+    run('javac', '--release', '25', '-d', work / 'lib', data, failure, escape)
     jar(lib, work / 'lib')
     identifier = work / 'Identifier.java'
     identifier.write_text('package net.minecraft.resources; public class Identifier extends '
@@ -65,6 +73,9 @@ def exercise(work, hotspot, interpreter=None):
                         ' if(alias.inheritedNumber()!=0) throw new AssertionError();'
                         ' new net.minecraft.shimtest.Surface.ExternalFailure("reason");'
                         ' new net.minecraft.shimtest.Surface.Data("value");'
+                        ' if(!new net.minecraft.shimtest.Surface.IndexFailure(5).getMessage().equals("Missing entry 5."))'
+                        ' throw new AssertionError();'
+                        ' new net.minecraft.shimtest.Surface.Tags();'
                         ' try { new net.minecraft.shimtest.Surface.ExternalThread(); }'
                         ' catch(Error ex) { if(!ex.getClass().getName().equals("decaf.rt.Refused")) throw ex; } }'
                         ' static final class Child extends net.minecraft.shimtest.Surface.Middle {} }')
@@ -84,6 +95,11 @@ def exercise(work, hotspot, interpreter=None):
         for key in ['Surface#absent(I)I', 'Surface$Middle#inheritedNumber()I', 'Surface$ExternalThread#<init>()V']:
             assert counts['net/minecraft/shimtest/' + key] == 1, report
         assert 'net/minecraft/shimtest/Surface#inheritedNumber()I' not in counts, report
+        # A copied prologue then takes the host route the real StdHost counts; this(...) that
+        # ends the body leaves it to the constructor it delegated to.
+        for key in ['Surface$IndexFailure#<init>(I)V', 'Surface$Tags#<init>(Ljava/util/List;)V']:
+            assert counts['net/minecraft/shimtest/' + key] == 1, report
+        assert 'net/minecraft/shimtest/Surface$Tags#<init>()V' not in counts, report
         assert not any('isValidNamespace' in key for key in counts), report
         if interpreter:
             canonical = run(interpreter, '--json', mod, 'main', capture_output=True, text=True)

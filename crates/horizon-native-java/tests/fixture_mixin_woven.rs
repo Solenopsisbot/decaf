@@ -1,9 +1,17 @@
 //! Runtime-built fixtures for the load-time Mixin weave.
 //!
-//! These drive the path the game's loader takes: `NativeJar::from_path`, then
+//! These drive the bounded load-time weave: `NativeJar::from_path`, then
 //! `plan_load_time_weave`, then `with_woven_classes`, then an ordinary
 //! `execute`. No JVM and no `--weave` jar is involved, so a callback that runs
 //! here ran from the rewritten bytecode of its target.
+//!
+//! No production path does this: the interpreter does not apply mod-target mixin
+//! injectors. Its launch (`prepare_jar` / `run_prepared`, `--parity-facts`) runs a
+//! mod class unwoven, and since round 20 counts the first initialization of a class
+//! a selected injecting mixin targets, or refuses it when the config is `required`
+//! (`src/mixin_unapplied_tests.rs`, `docs/hotspot/mixin.md`). The interpreter is
+//! frozen, so this weave stays a test harness and is not wired in; a jar made with
+//! `with_woven_classes` is not counted.
 //!
 //! `demoprobe/Probe` exists only at compile time: leaving it out of the jar makes
 //! every `Probe.mark` call cross the host boundary, where `StdHost` records the
@@ -314,7 +322,8 @@ public abstract class TargetMixin {
         )],
     );
 
-    // The jar alone never runs the mixin: this is what production did before.
+    // The jar alone never runs the mixin. That is still the production path (round 20), which
+    // also counts the target's first initialization (`src/mixin_unapplied_tests.rs`).
     let plain = fixture.load();
     assert_eq!(
         run_main(&plain),

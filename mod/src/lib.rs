@@ -3841,7 +3841,14 @@ fn load_jar(
     imc: &runtime::neoforge_imc::ImcBus,
     game_version: Option<&str>,
 ) -> Result<LoadedJar, JarRow> {
-    let mut prepared = [prepare_jar(file, jar, links, imc, game_version)?];
+    let mut prepared = [prepare_jar(
+        file,
+        jar,
+        links,
+        imc,
+        game_version,
+        BTreeMap::new(),
+    )?];
     let boot = bootstrap_jars(&mut prepared);
     let [prepared] = prepared;
     run_prepared(prepared, boot.as_deref())
@@ -3885,6 +3892,7 @@ pub(crate) fn prepare_jar(
     links: &[(String, Arc<NativeJar>)],
     imc: &runtime::neoforge_imc::ImcBus,
     game_version: Option<&str>,
+    pack_targets: BTreeMap<String, Vec<(String, bool)>>,
 ) -> Result<PreparedJar, JarRow> {
     let id = jar_id(&jar, &file);
     let entrypoints = jar.role_entrypoints(false);
@@ -3901,7 +3909,8 @@ pub(crate) fn prepare_jar(
     // `DetectedVersion` (`State::ensure_loaded`).
     let mut seed = StdHost::with_counted_history()
         .with_environment_type("SERVER")
-        .with_neoforge_game_classes(is_neoforge);
+        .with_neoforge_game_classes(is_neoforge)
+        .with_pack_mixin_targets(pack_targets);
     if let Some(version) = game_version {
         seed = seed.with_game_version(version);
     }

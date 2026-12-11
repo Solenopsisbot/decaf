@@ -1761,6 +1761,37 @@ impl StdHost {
         }
     }
 
+    /// Whether `value` is a `ServerLevel` that is one Java object for the whole run of
+    /// the process, so an embedder that keeps one Java object for it (HotSpot's bridge,
+    /// pinned for its session) may answer its identity `hashCode` with that object's own
+    /// identity hash (`System.identityHashCode`), which has every property Java promises
+    /// for vanilla's: stable for the object's life, equal for one object.
+    ///
+    /// True only for vanilla's three dimensions (`game/level/minecraft:overworld`,
+    /// `the_nether`, `the_end`) while the active firing is a dedicated server's. A
+    /// dedicated server runs one `MinecraftServer` per process, and `createLevels` makes
+    /// those three `ServerLevel`s once and never removes them. Anything else stays
+    /// counted:
+    /// * a client's integrated server makes new `ServerLevel`s for every world it opens,
+    ///   under the same key;
+    /// * another dimension (a mod's or a datapack's) can be created and removed while
+    ///   the server runs, and a new one is a new object under the same key;
+    /// * outside a firing, no facade says which server this is.
+    pub fn level_lives_for_the_run(&self, value: &Value) -> bool {
+        const VANILLA_LEVELS: [&str; 3] = [
+            "game/level/minecraft:overworld",
+            "game/level/minecraft:the_nether",
+            "game/level/minecraft:the_end",
+        ];
+        matches!(value, Value::Host(handle)
+            if handle.kind() == crate::HostKind::GameLevel
+                && VANILLA_LEVELS.contains(&handle.key()))
+            && self
+                .game_event
+                .as_deref()
+                .is_some_and(|firing| firing.facade.dedicated)
+    }
+
     /// Install or clear the active [`EventFiring`] snapshot for direct `invoke_method`
     /// calls against server façade handles.
     pub fn set_game_event_firing(&mut self, firing: Option<EventFiring>) {
@@ -3869,5 +3900,51 @@ mod tests {
             .unwrap();
         assert!(read.is_ok(), "{read:?}");
         assert_eq!(host.unknown_host_call_count(), before + 1);
+    }
+
+    /// Only vanilla's three levels on a dedicated server are one object for the whole
+    /// run (the bridge answers their identity hash from a pinned Java object): a mod's
+    /// dimension, a client's integrated server, a client level and a call outside any
+    /// firing are not, and stay counted.
+    #[test]
+    fn only_vanilla_levels_of_a_dedicated_server_live_for_the_run() {
+        let firing = |dedicated: bool| {
+            EventFiring::new(
+                GameEvent::LevelTickStart,
+                Arc::new(EventFacade {
+                    dedicated,
+                    ..EventFacade::default()
+                }),
+                EventContext::default(),
+            )
+        };
+        let vanilla = [
+            "minecraft:overworld",
+            "minecraft:the_nether",
+            "minecraft:the_end",
+        ];
+        let mut host = StdHost::new();
+        for dimension in vanilla {
+            assert!(!host.level_lives_for_the_run(&StdHost::server_level_handle(dimension)));
+        }
+        host.set_game_event_firing(Some(firing(true)));
+        for dimension in vanilla {
+            assert!(
+                host.level_lives_for_the_run(&StdHost::server_level_handle(dimension)),
+                "{dimension}"
+            );
+        }
+        for other in [
+            StdHost::server_level_handle("demo:mining"),
+            StdHost::server_level_handle("minecraft:overworld_caves"),
+            StdHost::client_level_handle(),
+            Value::Ref(Some("game/level/minecraft:overworld".into())),
+        ] {
+            assert!(!host.level_lives_for_the_run(&other), "{other:?}");
+        }
+        host.set_game_event_firing(Some(firing(false)));
+        for dimension in vanilla {
+            assert!(!host.level_lives_for_the_run(&StdHost::server_level_handle(dimension)));
+        }
     }
 }
