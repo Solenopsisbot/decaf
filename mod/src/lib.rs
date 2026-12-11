@@ -401,6 +401,10 @@ struct State {
     jars: Vec<LoadedJar>,
     /// Jars that could not run, kept for the report.
     refused: Vec<JarRow>,
+    /// Jars that run as part of another jar's pack, on one host: a HotSpot pack is one
+    /// [`LoadedJar`] (`engine_hotspot.rs`), and each other jar of it is reported with the pack's
+    /// row ([`PackMember::row`]).
+    pack_members: Vec<PackMember>,
     /// Whether the jars have been read and run this process. The content hooks run once, before
     /// the server exists; the server hooks reuse what they recorded.
     loaded: bool,
@@ -486,6 +490,43 @@ struct LoadedJar {
     /// on game objects between firings (`game_hooks.rs`).
     hooks: runtime::GameHookRegistrations,
     hook_state: runtime::GameHookState,
+}
+
+/// A jar that runs in another jar's pack (`engine_hotspot.rs`): all of a HotSpot pack's jars are
+/// on one class loader and write into one host, so what the pack did is not split per jar. Its
+/// report row is the pack's row under its own file and id, so it never reads cleaner than the
+/// pack: same verdict, same counts, same listener failures.
+pub(crate) struct PackMember {
+    pub(crate) file: String,
+    pub(crate) id: String,
+    /// The pack's row's file (its [`LoadedJar`]).
+    pub(crate) pack: String,
+    /// The pack's start failures whose entrypoint class this jar declares.
+    pub(crate) failures: Vec<String>,
+}
+
+impl PackMember {
+    /// This jar's row: the pack's, as it stands now, under this jar's file and id.
+    fn row(&self, pack: &JarRow) -> JarRow {
+        let mut row = pack.clone();
+        row.file = self.file.clone();
+        row.id = self.id.clone();
+        let mut reason = format!(
+            "runs on HotSpot in one pack with {}, on one host: this row is the pack's",
+            self.pack
+        );
+        if !self.failures.is_empty() {
+            reason.push_str(&format!(
+                "; its own entrypoint(s) failed: {}",
+                self.failures.join("; ")
+            ));
+        }
+        if let Some(why) = &pack.reason {
+            reason.push_str(&format!("; the pack: {why}"));
+        }
+        row.reason = Some(reason);
+        row
+    }
 }
 
 /// One Java command this bridge can run: its usage, the literal path that selects it, the
@@ -813,16 +854,8 @@ impl Hooks for HorizonJava {
             server_facts::describe(&state.server)
         );
         state.reset_server();
-        let count = |verdict: &str| {
-            state
-                .jars
-                .iter()
-                .map(|jar| jar.row.verdict)
-                .chain(state.refused.iter().map(|row| row.verdict))
-                .filter(|known| *known == verdict)
-                .count()
-        };
-        let total = state.jars.len() + state.refused.len();
+        let count = |verdict: &str| state.rows().filter(|row| row.verdict == verdict).count();
+        let total = state.rows().count();
         let [clean, hollow, partial, refused] =
             ["ran-clean", "ran-hollow", "ran-partial", "refused"].map(count);
         match write_report(host, &mut state, &self.lock_client()) {
@@ -900,7 +933,10 @@ impl Hooks for HorizonJava {
         // call since its start, look like a clean one.
         state.sync_counted();
         for row in state.rows() {
-            log::info!("{LOG}: {row}");
+            log::info!("{LOG}: {}", *row);
+        }
+        if let Some(summary) = crate::engine::dispatch_summary() {
+            log::info!("{LOG}: {summary}");
         }
         if let Err(error) = write_report(host, &mut state, &self.lock_client()) {
             log::warn!("{LOG}: {REPORT} could not be updated at server stopping: {error}");
@@ -1015,8 +1051,29 @@ impl Hooks for HorizonJava {
         let tick_count = event.context.tick.get().min(i32::MAX as u64) as i32;
         self.lock().tick_count = tick_count;
         let dedicated = event.context.authority == Authority::DedicatedServer;
+        // `IntegratedServer.tickServer` pauses while nobody is on the player list (and while
+        // the game is paused, when Horizon ticks nothing): `MinecraftServer.tickServer`, its
+        // HEAD and its TAIL do not run. Horizon ticks an empty integrated server, so a tick
+        // that starts with nobody listed runs neither site; the decision holds for its end, as
+        // vanilla's placement tick runs no TAIL though the host is listed by then (#248's
+        // re-check). A dedicated server always ticks into `tickServer` (`exact_here`).
+        //
+        // Fabric's `START_SERVER_TICK` and `END_SERVER_TICK` fire inside that body too (at its
+        // `tickChildren` call and its tail), so the firing says whether it runs
+        // (`EventContext::server_ticks`). The HotSpot engine reads it and runs no tick
+        // listener of a tick vanilla skips; the interpreter does not read it (it still fires
+        // them: docs/hotspot/mod-integration.md, "Ticks").
+        let open = match event.phase {
+            ServerTickPhase::ServerTickStart { .. } => {
+                let open = dedicated || !host.players().server_players().is_empty();
+                self.lock().tick_open = open;
+                open
+            }
+            _ => self.lock().tick_open,
+        };
         let context = EventContext {
             has_time: Some(host.server_has_time()),
+            server_ticks: Some(open),
             ..EventContext::default()
         };
         self.fire_bridged(
@@ -1027,20 +1084,13 @@ impl Hooks for HorizonJava {
             context,
             |_| true,
         );
-        // `IntegratedServer.tickServer` pauses while nobody is on the player list (and while
-        // the game is paused, when Horizon ticks nothing): `MinecraftServer.tickServer`, its
-        // HEAD and its TAIL do not run. Horizon ticks an empty integrated server, so a tick
-        // that starts with nobody listed runs neither site; the decision holds for its end, as
-        // vanilla's placement tick runs no TAIL though the host is listed by then (#248's
-        // re-check). A dedicated server always ticks into `tickServer` (`exact_here`).
-        let open = match event.phase {
-            ServerTickPhase::ServerTickStart { .. } => {
-                let open = dedicated || !host.players().server_players().is_empty();
-                self.lock().tick_open = open;
-                open
-            }
-            _ => std::mem::take(&mut self.lock().tick_open),
-        };
+        if matches!(event.phase, ServerTickPhase::ServerTickEnd { .. }) {
+            let mut state = self.lock();
+            state.tick_open = false;
+            // The tick is over: another engine's pack runs its collection point now, if its
+            // listeners ran this tick and `END_SERVER_TICK` ran none.
+            crate::engine::tick_ended(&mut state.jars);
+        }
         if !open {
             return;
         }
@@ -1104,6 +1154,8 @@ impl Hooks for HorizonJava {
         let context = EventContext {
             level: Some(event.level.dimension_id().to_owned()),
             has_time: Some(has_time),
+            // A server level ticks inside `tickServer`'s body (`server_tick`).
+            server_ticks: matches!(host, HostSide::Server(_)).then(|| self.lock().tick_open),
             ..EventContext::default()
         };
         match host {
@@ -1130,6 +1182,8 @@ impl Hooks for HorizonJava {
         let context = EventContext {
             level: Some(event.level.dimension_id().to_owned()),
             has_time: Some(side_has_time(&host)),
+            // A server level ticks inside `tickServer`'s body (`server_tick`).
+            server_ticks: matches!(host, HostSide::Server(_)).then(|| self.lock().tick_open),
             ..EventContext::default()
         };
         match host {
@@ -2813,11 +2867,45 @@ fn run_listeners_with_sounds(
     let mut counts = vec![(0, 0); jars.len()];
     let mut recorded_sounds = Vec::new();
     let event = firing.event;
-    for &(at, slot) in order {
+    let mut next = 0;
+    while let Some(&(at, slot)) = order.get(next) {
+        next += 1;
         // Listeners of several jars interleave in one firing: a level sound stream any jar's
         // call left unknown (this firing's or a nested one's) is unknown for this listener's jar
         // too (`sound.rs`).
         let sound_streams = sound::gather_unknown_sound_streams(jars.iter().map(|jar| &jar.host));
+        if !crate::engine::runs_on_interpreter(&jars[at].row.file) {
+            // Another engine's pack (HotSpot): its listeners run on its JVM, one batch for
+            // each run of consecutive listeners of it in the loaders' order, with its host
+            // and the firing handed over and back (`engine_hotspot::run_listeners`). Every
+            // listener it holds returns nothing (`embed::dispatched`), so none stops the firing.
+            let end = order[next..]
+                .iter()
+                .position(|&(other, _)| other != at)
+                .map_or(order.len(), |run| next + run);
+            let slots: Vec<usize> = std::iter::once(slot)
+                .chain(order[next..end].iter().map(|&(_, slot)| slot))
+                .collect();
+            next = end;
+            let loaded = &mut jars[at];
+            sound::share_unknown_sound_streams([&mut loaded.host], &sound_streams);
+            let sounds_before = firing.sounds.len();
+            let outcomes = crate::engine::run_listeners(loaded, &slots, firing);
+            if firing.sounds.len() > sounds_before {
+                for effect in firing.sounds[sounds_before..].iter().cloned() {
+                    recorded_sounds.push((at, effect));
+                }
+            }
+            // The engine logs a failing listener once (a tick listener fails every tick); the
+            // row counts each failure.
+            for outcome in outcomes {
+                match outcome {
+                    Ok(run) => counts[at].0 += usize::from(run.ran),
+                    Err(_) => counts[at].1 += 1,
+                }
+            }
+            continue;
+        }
         let LoadedJar {
             row,
             jar,
@@ -3534,12 +3622,23 @@ impl State {
         }
     }
 
-    /// Every row the report carries, run jars first, in file-name order.
-    fn rows(&self) -> impl Iterator<Item = &JarRow> {
+    /// Every row the report carries, run jars first, in file-name order, then the jars that
+    /// run in their packs, then the refused ones.
+    fn rows(&self) -> impl Iterator<Item = std::borrow::Cow<'_, JarRow>> {
+        use std::borrow::Cow;
         self.jars
             .iter()
-            .map(|jar| &jar.row)
-            .chain(self.refused.iter())
+            .map(|jar| Cow::Borrowed(&jar.row))
+            .chain(self.member_rows().map(|(row, _)| Cow::Owned(row)))
+            .chain(self.refused.iter().map(Cow::Borrowed))
+    }
+
+    /// Each [`PackMember`]'s row as its pack's row stands now, with the member.
+    fn member_rows(&self) -> impl Iterator<Item = (JarRow, &PackMember)> {
+        self.pack_members.iter().filter_map(|member| {
+            let pack = self.jars.iter().find(|jar| jar.row.file == member.pack)?;
+            Some((member.row(&pack.row), member))
+        })
     }
 
     /// Bring each run jar's [`JarRow::counted_since_start`] up to date from its host, the one
@@ -3590,6 +3689,7 @@ impl State {
 }
 
 /// One jar's outcome, the row the report holds and the line the log gets.
+#[derive(Clone)]
 struct JarRow {
     file: String,
     id: String,
@@ -4096,6 +4196,11 @@ fn report_json(state: &State, client: &client::State) -> serde_json::Value {
             }
             row
         })
+        .chain(state.member_rows().map(|(row, member)| {
+            let mut row = row.json();
+            row["pack"] = json!(member.pack);
+            row
+        }))
         .chain(state.refused.iter().map(JarRow::json))
         .collect();
     let client_rows: Vec<_> = client.report_rows().collect();

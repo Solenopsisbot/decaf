@@ -1,0 +1,439 @@
+//! H10's in-game round 1, headless (docs/hotspot/mod-integration.md, "Headless ticks"): a
+//! two-jar Fabric pack started through `embed` exactly as the Sunrise mod starts one, then its
+//! server lifecycle and tick listeners run for synthetic ticks (`decaf-hotspot ticks`).
+//!
+//! `tick-a` registers a `START_LEVEL_TICK` lambda that counts in its statics and crosses a new
+//! `Identifier` each time (which Java then drops), a `START_SERVER_TICK` lambda, an
+//! `END_SERVER_TICK` object and a `SERVER_STOPPED` lambda. `tick-b` (which depends on `tick-a`)
+//! registers an `END_LEVEL_TICK` object of its own class, which reads `tick-a`'s statics and
+//! catches the refusal of a `System.in` read (the sandbox refuses it, and the bridge counts the
+//! refusal on its own side, `State::refusals`), and a `START_SERVER_TICK` lambda in a named phase.
+//!
+//! What it pins:
+//! * the level listeners run on their own Java objects every tick, in order, with the pack's
+//!   statics carried from one window to the next and across the two jars (`tick-b` prints what
+//!   it saw to the host's console, which the report carries);
+//! * `tick-b`'s object listener is found though its class is not in the pack's first jar
+//!   (`game_listeners_in_jvm`);
+//! * two gaps fail their listeners every firing, each counted under its own key and never run
+//!   on a guess: the bridge has no Java object for the `MinecraftServer` a server tick or
+//!   lifecycle listener takes (`java_for`), and it does not pin `register(phase, listener)`'s
+//!   listener (H2 keeps only `register(listener)`'s argument). When either is closed, this test
+//!   changes with it;
+//! * what the bridge counted on its own side during a firing reaches the host at the next
+//!   hand-over (`Session::hand_over`'s drain), every tick;
+//! * the host handed out and back around every firing loses nothing: the `Identifier`s the
+//!   level ticks crossed and Java collected while the host was out (`--gc-between`) are
+//!   released into the host once it is back, so its retained values do not grow with the ticks;
+//! * the same holds with a collection point after every firing (`--collect-per-firing`).
+//!
+//! Inputs as `fabric_modmeta` (skipped without them, failed with `DECAF_REQUIRE_MODMETA=1`):
+//! `DECAF_MODMETA_SHIMS` (the production shim release: Fabric API's event classes are shims
+//! there), `DECAF_FABRIC_CP`, and `DECAF_FABRIC_RESOLVER_CP` (`scripts/fetch_loader.sh`) for the
+//! real Fabric Loader's selection.
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+struct Work(PathBuf);
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Inputs {
+    facts: PathBuf,
+    cp: String,
+}
+
+fn inputs() -> Option<Inputs> {
+    let shims = std::env::var_os("DECAF_MODMETA_SHIMS");
+    let cp = std::env::var("DECAF_FABRIC_CP").ok();
+    let resolver = std::env::var_os("DECAF_FABRIC_RESOLVER_CP");
+    let (Some(shims), Some(cp), Some(_)) = (shims, cp, resolver) else {
+        assert!(
+            std::env::var_os("DECAF_REQUIRE_MODMETA").is_none(),
+            "DECAF_REQUIRE_MODMETA is set but DECAF_MODMETA_SHIMS, DECAF_FABRIC_CP or \
+             DECAF_FABRIC_RESOLVER_CP is not"
+        );
+        eprintln!(
+            "skipped: needs DECAF_MODMETA_SHIMS, DECAF_FABRIC_CP and DECAF_FABRIC_RESOLVER_CP"
+        );
+        return None;
+    };
+    let shims = PathBuf::from(shims);
+    // The build's own shim jar out, the release's in (`fabric_modmeta`'s rule).
+    let cp = std::iter::once(shims.join("shims.jar").to_str().unwrap().to_owned())
+        .chain(
+            cp.split(':')
+                .filter(|entry| !entry.is_empty() && !entry.ends_with("shims-fabric.jar"))
+                .map(str::to_owned),
+        )
+        .collect::<Vec<_>>()
+        .join(":");
+    Some(Inputs {
+        facts: shims.join("facts.txt"),
+        cp,
+    })
+}
+
+/// Compile-only stand-ins for the loader's, Fabric API's and the game's declarations: at run
+/// time the shims answer them.
+const API: &[(&str, &str)] = &[
+    (
+        "net/fabricmc/api/ModInitializer",
+        "package net.fabricmc.api; public interface ModInitializer { void onInitialize(); }",
+    ),
+    (
+        "net/fabricmc/fabric/api/event/Event",
+        "package net.fabricmc.fabric.api.event; public abstract class Event<T> { \
+         public abstract void register(T listener); \
+         public void register(net.minecraft.resources.Identifier phase, T listener) {} }",
+    ),
+    (
+        "net/fabricmc/fabric/api/event/lifecycle/v1/ServerTickEvents",
+        "package net.fabricmc.fabric.api.event.lifecycle.v1; \
+         import net.fabricmc.fabric.api.event.Event; \
+         import net.minecraft.server.MinecraftServer; \
+         import net.minecraft.server.level.ServerLevel; \
+         public final class ServerTickEvents { \
+           public static final Event<StartTick> START_SERVER_TICK = null; \
+           public static final Event<EndTick> END_SERVER_TICK = null; \
+           public static final Event<StartLevelTick> START_LEVEL_TICK = null; \
+           public static final Event<EndLevelTick> END_LEVEL_TICK = null; \
+           public interface StartTick { void onStartTick(MinecraftServer server); } \
+           public interface EndTick { void onEndTick(MinecraftServer server); } \
+           public interface StartLevelTick { void onStartTick(ServerLevel level); } \
+           public interface EndLevelTick { void onEndTick(ServerLevel level); } }",
+    ),
+    (
+        "net/fabricmc/fabric/api/event/lifecycle/v1/ServerLifecycleEvents",
+        "package net.fabricmc.fabric.api.event.lifecycle.v1; \
+         import net.fabricmc.fabric.api.event.Event; \
+         import net.minecraft.server.MinecraftServer; \
+         public final class ServerLifecycleEvents { \
+           public static final Event<ServerStopped> SERVER_STOPPED = null; \
+           public interface ServerStopped { void onServerStopped(MinecraftServer server); } }",
+    ),
+    (
+        "net/minecraft/server/MinecraftServer",
+        "package net.minecraft.server; public class MinecraftServer {}",
+    ),
+    (
+        "net/minecraft/server/level/ServerLevel",
+        "package net.minecraft.server.level; public class ServerLevel {}",
+    ),
+    (
+        "net/minecraft/resources/Identifier",
+        "package net.minecraft.resources; public final class Identifier { \
+         public static Identifier fromNamespaceAndPath(String namespace, String path) { return null; } }",
+    ),
+];
+
+const TICK_A: &str = r#"package a;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.MinecraftServer;
+public class A implements ModInitializer {
+    public static int ticks;
+    public static int levelTicks;
+    @Override public void onInitialize() {
+        ServerTickEvents.START_SERVER_TICK.register(server -> ticks++);
+        ServerTickEvents.START_LEVEL_TICK.register(level -> {
+            levelTicks++;
+            if (Identifier.fromNamespaceAndPath("tick_a", "t" + levelTicks) == null) {
+                throw new IllegalStateException("no Identifier");
+            }
+        });
+        ServerTickEvents.END_SERVER_TICK.register(new End());
+        ServerLifecycleEvents.SERVER_STOPPED.register(server -> System.out.println("tick-a stopped"));
+    }
+    static final class End implements ServerTickEvents.EndTick {
+        @Override public void onEndTick(MinecraftServer server) {
+            ticks--;
+        }
+    }
+}
+"#;
+
+const TICK_B: &str = r#"package b;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.level.ServerLevel;
+public class B implements ModInitializer {
+    public static int seen;
+    public static int refused;
+    public static String caught = "nothing";
+    @Override public void onInitialize() {
+        ServerTickEvents.END_LEVEL_TICK.register(new Seen());
+        ServerTickEvents.START_SERVER_TICK.register(
+            Identifier.fromNamespaceAndPath("tick_b", "late"), server -> seen += 1000);
+    }
+    static final class Seen implements ServerTickEvents.EndLevelTick {
+        @Override public void onEndTick(ServerLevel level) {
+            // Each level's end follows its start: tick-a's count is one ahead of ours.
+            if (++seen != a.A.levelTicks) throw new IllegalStateException("end before start");
+            try {
+                // The sandbox refuses `System.in`: a refusal the bridge counts on its side.
+                if (System.in == null) seen += 1000;
+            } catch (Throwable refusal) {
+                refused++;
+                caught = refusal.getClass().getName();
+            }
+            if (seen % 60 == 0) {
+                System.out.println("tick-b: " + seen + " level ends after " + a.A.levelTicks
+                    + " level starts, " + refused + " refused (" + caught + "), server ticks "
+                    + a.A.ticks);
+            }
+        }
+    }
+}
+"#;
+
+fn javac(classpath: &str, sources: &[PathBuf], out: &Path) {
+    let compiled = Command::new("javac")
+        .args(["--release", "21", "-nowarn", "-cp", classpath, "-d"])
+        .arg(out)
+        .args(sources)
+        .output()
+        .expect("javac");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+}
+
+/// A jar of `metadata` and every class under `classes/<package>`.
+fn mod_jar(metadata: Value, classes: &Path, package: &str) -> Vec<u8> {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("fabric.mod.json", SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(metadata.to_string().as_bytes()).unwrap();
+    let mut names: Vec<_> = fs::read_dir(classes.join(package))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    for name in names {
+        zip.start_file(format!("{package}/{name}"), SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&fs::read(classes.join(package).join(&name)).unwrap())
+            .unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// The two jars, built in `work`.
+fn pack(work: &Path) -> [PathBuf; 2] {
+    let api = work.join("api");
+    let mut stubs = Vec::new();
+    for (name, text) in API {
+        let path = api.join(format!("{name}.java"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        stubs.push(path);
+    }
+    let stub_classes = work.join("api-classes");
+    javac("", &stubs, &stub_classes);
+    let src = work.join("src");
+    fs::create_dir_all(src.join("a")).unwrap();
+    fs::create_dir_all(src.join("b")).unwrap();
+    fs::write(src.join("a/A.java"), TICK_A).unwrap();
+    fs::write(src.join("b/B.java"), TICK_B).unwrap();
+    let classes = work.join("classes");
+    javac(
+        stub_classes.to_str().unwrap(),
+        &[src.join("a/A.java")],
+        &classes,
+    );
+    javac(
+        &format!("{}:{}", stub_classes.display(), classes.display()),
+        &[src.join("b/B.java")],
+        &classes,
+    );
+    let a = work.join("tick-a.jar");
+    let b = work.join("tick-b.jar");
+    fs::write(
+        &a,
+        mod_jar(
+            json!({"schemaVersion": 1, "id": "tick-a", "version": "1.0.0",
+                   "entrypoints": {"main": ["a.A"]}}),
+            &classes,
+            "a",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &b,
+        mod_jar(
+            json!({"schemaVersion": 1, "id": "tick-b", "version": "1.0.0",
+                   "entrypoints": {"main": ["b.B"]}, "depends": {"tick-a": "*"}}),
+            &classes,
+            "b",
+        ),
+    )
+    .unwrap();
+    [a, b]
+}
+
+/// One `decaf-hotspot ticks` over the pack: its report.
+fn ticks(inputs: &Inputs, jars: &[PathBuf], n: usize, extra: &[&str]) -> Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+        .args(["ticks", "--kind", "fabric", "--facts"])
+        .arg(&inputs.facts)
+        .arg("--cp")
+        .arg(&inputs.cp)
+        .args(["--n", &n.to_string()])
+        .args(extra)
+        .args(jars)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let report = stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str::<Value>(line).ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "no JSON report (exit {}): {stdout}\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+    assert!(out.status.success(), "{report}");
+    report
+}
+
+#[test]
+fn a_two_jar_pack_runs_its_tick_listeners_on_hotspot() {
+    let Some(inputs) = inputs() else { return };
+    let work = Work(std::env::temp_dir().join(format!("decaf-embed-ticks-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&work.0);
+    fs::create_dir_all(&work.0).unwrap();
+    let jars = pack(&work.0);
+    const N: usize = 20;
+    for extra in [
+        &["--gc-between"][..],
+        &["--gc-between", "--collect-per-firing"],
+    ] {
+        let report = ticks(&inputs, &jars, N, extra);
+        eprintln!("{extra:?}: {report}");
+        assert_eq!(report["status"], "ok", "{report}");
+        assert_eq!(report["start"]["ran"], 2, "{report}");
+        assert_eq!(report["start"]["failures"], 0, "{report}");
+        // Every listener the pack registered is one the engine runs, `tick-b`'s object
+        // included (its class is not in the pack's first jar).
+        assert_eq!(
+            report["listeners"]["dispatched"],
+            json!({"server_tick_start": 2, "server_tick_end": 1, "level_tick_start": 1,
+                   "level_tick_end": 1, "server_stopped": 1}),
+            "{report}"
+        );
+        assert_eq!(report["listeners"]["withheld"], json!({}), "{report}");
+        let by_event = &report["ticks"]["by_event"];
+        let gaps = &report["gaps"];
+        // The level listeners run every tick on every level, in order, and `tick-b` reads
+        // `tick-a`'s statics: 60 is 3 levels times 20 ticks.
+        assert_eq!(N, 20);
+        assert_eq!(
+            by_event["level_tick_start"],
+            json!({"dispatched": 3 * N, "ok": 3 * N, "failed": 0}),
+            "{report}"
+        );
+        assert_eq!(
+            by_event["level_tick_end"],
+            json!({"dispatched": 3 * N, "ok": 3 * N, "failed": 0}),
+            "{report}"
+        );
+        // No server listener ran (`server ticks 0`): see below. The pack's `System.out` is the
+        // host's console (the sandbox's), which the report carries.
+        let console: Vec<&str> = report["console"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line.as_str().unwrap())
+            .collect();
+        assert!(
+            console.contains(
+                &"tick-b: 60 level ends after 60 level starts, 60 refused (decaf.rt.Refused), server ticks 0"
+            ),
+            "{console:?}"
+        );
+        assert!(
+            !console.iter().any(|line| line.contains("tick-a stopped")),
+            "{console:?}"
+        );
+        // The `MinecraftServer` gap: every server tick and lifecycle listener fails, counted.
+        let no_server = |event: &str| {
+            gaps[format!(
+                "bridge: hotspot: listener for {event}: no Lnet/minecraft/server/MinecraftServer; to hand it"
+            )]
+            .clone()
+        };
+        assert_eq!(
+            no_server("ServerTickEvents.START_SERVER_TICK"),
+            N,
+            "{report}"
+        );
+        assert_eq!(no_server("ServerTickEvents.END_SERVER_TICK"), N, "{report}");
+        assert_eq!(
+            no_server("ServerLifecycleEvents.SERVER_STOPPED"),
+            1,
+            "{report}"
+        );
+        // The phase gap: the phase-registered lambda is not pinned, counted every tick.
+        assert_eq!(
+            gaps["bridge: hotspot: listener for ServerTickEvents.START_SERVER_TICK not pinned by the bridge"],
+            N,
+            "{report}"
+        );
+        assert_eq!(
+            by_event["server_tick_start"],
+            json!({"dispatched": 2 * N, "ok": 0, "failed": 2 * N}),
+            "{report}"
+        );
+        assert_eq!(
+            by_event["server_tick_end"],
+            json!({"dispatched": N, "ok": 0, "failed": N}),
+            "{report}"
+        );
+        assert_eq!(
+            report["lifecycle"]["server_stopped"],
+            json!({"dispatched": 1, "ok": 0, "failed": 1}),
+            "{report}"
+        );
+        // The refused `System.in` `tick-b` caught is the bridge's own count: each tick's three
+        // reach the host at that tick's hand-overs, so every tick counts 3 of them plus its
+        // three failed server listeners.
+        let refused: Vec<_> = gaps
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| {
+                key.starts_with("bridge: hotspot: ") && key.contains("java/lang/System#in")
+            })
+            .collect();
+        assert_eq!(refused.len(), 1, "{report}");
+        assert_eq!(*refused[0].1, 3 * N, "{report}");
+        assert_eq!(report["bridge_counts_drained"], 3 * N, "{report}");
+        assert_eq!(report["ticks"]["last"]["counted"], 6, "{report}");
+        // The level ticks crossed 3N Identifiers, which Java dropped while the host was out:
+        // their releases reached the host, so its retained values did not grow with them.
+        let retained = &report["retained"];
+        let (start, end) = (
+            retained["after_start"].as_u64().unwrap(),
+            retained["after_gc"].as_u64().unwrap(),
+        );
+        assert!(end < start + (N as u64), "{retained}");
+    }
+}

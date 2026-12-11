@@ -100,6 +100,56 @@ pub(crate) fn runs_on_interpreter(file: &str) -> bool {
     }
 }
 
+/// Run `slots` (indices into `loaded.listeners`, in the loaders' order) of a jar
+/// [`runs_on_interpreter`] refuses, on the engine that started it, and answer each one's outcome
+/// in `slots`' order (`engine_hotspot::run_listeners`). Never called in the default build, where
+/// every jar runs on the interpreter.
+pub(crate) fn run_listeners(
+    loaded: &mut crate::LoadedJar,
+    slots: &[usize],
+    firing: &mut crate::runtime::events::EventFiring,
+) -> Vec<Result<crate::runtime::events::ListenerRun, String>> {
+    #[cfg(decaf_hotspot)]
+    {
+        crate::engine_hotspot::run_listeners(loaded, slots, firing)
+    }
+    #[cfg(not(decaf_hotspot))]
+    {
+        let _ = (loaded, firing);
+        slots
+            .iter()
+            .map(|_| Err("this build has no engine but the interpreter".to_owned()))
+            .collect()
+    }
+}
+
+/// A server tick ended: each jar another engine started finishes the tick there
+/// (`engine_hotspot::tick_ended`: the model session's collection point).
+pub(crate) fn tick_ended(jars: &mut [crate::LoadedJar]) {
+    #[cfg(decaf_hotspot)]
+    for jar in jars
+        .iter_mut()
+        .filter(|jar| !runs_on_interpreter(&jar.row.file))
+    {
+        crate::engine_hotspot::tick_ended(jar);
+    }
+    #[cfg(not(decaf_hotspot))]
+    let _ = jars;
+}
+
+/// What another engine's listener dispatch did this process, as one log line, if it did
+/// anything (`engine_hotspot::dispatch_summary`).
+pub(crate) fn dispatch_summary() -> Option<String> {
+    #[cfg(decaf_hotspot)]
+    {
+        crate::engine_hotspot::dispatch_summary()
+    }
+    #[cfg(not(decaf_hotspot))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(not(decaf_hotspot))]

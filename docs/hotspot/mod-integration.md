@@ -10,10 +10,10 @@ silent wrong answer, so the design is mostly about where that can't happen.
 | Piece | State |
 |---|---|
 | Engine seam (`mod/src/engine.rs`), interpreter as the default | Done. The default build behaves as before |
-| HotSpot engine (`mod/src/engine_hotspot.rs`) | Skeleton: one Fabric jar, entrypoints only, everything after the start counted |
+| HotSpot engine (`mod/src/engine_hotspot.rs`) | In-game round 1: a whole Fabric pack, its entrypoints, and its server lifecycle and tick listeners on HotSpot. Every other listener, hook and part is counted ("In-game round 1" below) |
 | Library API in `crates/decaf-hotspot` (`embed.rs`, the crate is a library) | Done |
 | Compiling HotSpot into the mod (`tools/vendor_hotspot.py`, `--cfg decaf_hotspot`) | Development builds only |
-| Runtime provisioning in Rust, shim generation at install, listener and hook dispatch, NeoForge, multi-jar packs, client pass | Designed below, not built |
+| Runtime provisioning in Rust, shim generation at install, other listeners and game hooks, NeoForge, client pass | Designed below, not built |
 
 ## Engine selection
 
@@ -105,8 +105,8 @@ HotSpot gives up on a pack in this order. Under `auto` each is a decline with th
    reads them from the install's shim cache (Packaging).
 3. A bad JVM profile. `DECAF_JVM_PROFILE` and `DECAF_JVM_OPTS` are read with the rest, through
    `VmConfig::with_settings`. Nothing in the engine reads the process environment a second time.
-4. A pack the engine can't take yet. The skeleton takes exactly one Fabric jar with a `main` or `server`
-   entrypoint.
+4. A pack the engine can't take yet. It takes a pack of Fabric jars (no NeoForge entrypoint in any of
+   them) where at least one has a `main` or `server` entrypoint.
 5. **Decaf's resolver refuses the pack** (`embed::prepare_fabric`): a client-only mod on the server, a
    missing dependency, no entrypoint for this side. This runs on the owner thread **before the JVM is
    created**, so `auto` hands such a jar to the interpreter without ever starting a JVM.
@@ -210,6 +210,12 @@ the bootstrap injectors may still be running on that thread.
 and no JVM exists. A panic in step 3 refuses the jar. The thread then goes on to serve jobs, so shutdown
 still drops the session and destroys the JVM. Both use the mod's `caught` (the mod unwinds on panic).
 
+**Listeners after the start (round 1).** Built differently from the design below, for now: the owner
+thread runs them too. The game thread hands it the pack's host and the firing, waits, and takes both
+back ("In-game round 1"). That costs a cross-thread round trip per firing, which the design below
+avoids. It needs no game thread attached and no second thread in the session. Measuring the
+round trip in the game is the in-game smoke run's job.
+
 **Game hooks after the start (design).** H2's session admits several attached threads under one session
 lock (bridge.md, "Native admission"). So:
 
@@ -252,16 +258,20 @@ Debug builds need the 4 MiB guard. H10's next step measures the Sunrise server t
 - **Checked.** The Runes smoke test reads the `SIGHUP`, `SIGINT` and `SIGTERM` handlers before the start
   and after it, and requires them to be unchanged.
 
-**Ticks.** One collection point per server tick:
+**Ticks.** One collection point per server tick (built in round 1):
 
-1. Sunrise's `ServerTickEvent` with phase Post closes the tick. All of the tick's Java dispatch,
-   including level ticks, is done by then.
-2. On the thread holding the session lock, the bridge drains the reaper's release queue. It then calls
-   H4's `HostSession::collection_point()`. That's the bridge's tick boundary (host-context.md).
+1. The tick's `END_SERVER_TICK` firing ends with it, on the owner thread. All of the tick's Java
+   dispatch, including level ticks, is done by then. If that firing ran nothing (vanilla skipped the
+   tick, or no listener), `server_tick`'s end calls `engine::tick_ended`, which runs a collect-only
+   window when the tick dispatched anything.
+2. The reaper's releases wait for the session lock while the host is out, and land in the host once it
+   is back. The collection point is H4's `HostSession::collection_point()`, the bridge's tick boundary
+   (host-context.md).
 3. A failed store is a refusal for that tick (counted), never a crash.
 
-There are no collection points between level ticks. A store mid-tick would publish state that the
-tick's later listeners are still building.
+There are no collection points between level ticks by default. A store mid-tick would publish state that
+the tick's later listeners are still building. `DECAF_HOTSPOT_COLLECT=firing` adds one after every
+firing, to measure store-and-reopen against the swap ("Headless ticks" below).
 
 **Shutdown.** `engine_hotspot::shutdown()` runs on `client_stopping` (the client process ends there,
 after its integrated server) and on `server_stopped` when `dedicated` is true. It sends `Shutdown` to
@@ -292,7 +302,8 @@ would be a silent wrong answer. The later calls are:
 
 | Path | Today (interpreter) | Skeleton, HotSpot jar | Design |
 |---|---|---|---|
-| Lifecycle, tick, player and level listeners | `run_listeners*` over `LoadedJar::listeners` | Empty list. Each recorded listener counted (`listener for <event> not dispatched`) | `ListenerRunner` per engine. HotSpot fires the Java object the bridge pinned (`pinned_object_for(&value)`) on the attached game thread |
+| Server lifecycle and tick listeners | `run_listeners*` over `LoadedJar::listeners` | **Run on HotSpot (round 1)**: the 8 events of `embed::DISPATCHED_EVENTS`, Fabric `void` callbacks taking the server or a level, each on the Java object the bridge pinned | Same, on an attached game thread |
+| Player, level-load, block, entity and command listeners | Same | Each recorded listener counted (`listener for <event> not dispatched`) | Same, with the argument objects they need (`java_for`) |
 | Commands | Listener-built Brigadier tree | None (no listener ran) | Same as listeners, then the shared translator |
 | Game-class Mixin hooks | `game_hooks::register`, `game_dispatch` | Empty registrations. Each hook counted | H7: woven classes on HotSpot. The hook site calls into Java |
 | Block placement, block use, menus, item parts | Parts from `content::attachable_registrations` | Not attached (`runs_on_interpreter`). Each block, item and menu counted | Parts call the owning engine |
@@ -310,18 +321,180 @@ what the interpreter's row carries at the start:
 - `game_hooks`: the hook registration tally, with every hook a bound site would take reported as
   `unbound`, because nothing is bound here.
 
-**Hosts stay with their session (design).** To fire a listener later, the HotSpot jar's host has to be
-back in a bridge session, because the models answer from it while Java runs. The next step keeps the
-host in the session. `LoadedJar` then holds an engine handle instead of owning a `StdHost` outright.
-Content code reads registrations through an accessor that borrows the host from whichever engine owns
-it. The skeleton moves the host out because nothing runs after the start.
+**Hosts stay with their session (round 1: by swapping).** To fire a listener later, the pack's host has to
+be back in the bridge session, because the models answer from it while Java runs. Round 1 keeps the
+session open after the start and swaps the host in and out (`embed::Session::hand_over`):
 
-**Several jars (design).** H5a's launcher puts a whole pack on one class loader with one seeded host.
-That's how real Fabric works, and it's what `FabricLaunch` already accepts (`jars: &[String]`). The mod's
-model is one host per jar (`LoadedJar`, one row per file). A multi-jar HotSpot pack needs the start to
-attribute registrations, listeners and counts to their providing mod. The host records the registering
-class; the launcher maps class to provider. Until then the skeleton declines any pack that isn't one
-jar.
+- The session's lock is held from before the host leaves until it is back. A reaper release that comes
+  in meanwhile waits and then lands in the real host, never in the placeholder.
+- Each hand-over first moves what the bridge counted on its own side into the host (`bridge: hotspot:
+  ...`), so the row read between firings is complete.
+- `LoadedJar` keeps owning a `StdHost`, so the content code is unchanged.
+
+The alternative, store-and-reopen per firing, wasn't needed: no test showed state leaking across the
+swap. The leak check is `embed_ticks.rs`: Java drops 60 `Identifier`s while the host is out, and the
+host's retained values must not grow. With the lock released during the swap it fails: 75 retained
+after the ticks, against 6.
+
+**Several jars (round 1).** H5a's launcher puts a whole pack on one class loader with one seeded host,
+as real Fabric does. The mod keeps one row per file, so the pack is one `LoadedJar`: the first root the
+real Fabric Loader selected. Each other selected jar is a `PackMember`, whose row is the pack's row
+(verdict, counts, hooks) under its own file and id. Its reason says so, and lists the start failures
+whose entrypoint class that jar declares. A member never reads cleaner than the pack. A jar Fabric
+didn't select for the server is refused ("none of its code ran"). Attributing registrations, listeners
+and counts to their providing mod is still open. The host would record the registering class, and the
+launcher would map class to provider.
+
+## In-game round 1
+
+Branch `hotspot-ingame-r1`. What runs on HotSpot after the start, and what's still counted.
+
+### Dispatch
+
+- **What runs.** The server lifecycle (`SERVER_STARTING`, `SERVER_STARTED`, `SERVER_STOPPING`,
+  `SERVER_STOPPED`) and the server and level ticks (`START/END_SERVER_TICK`, `START/END_WORLD_TICK`):
+  `embed::DISPATCHED_EVENTS`.
+- **Which listeners.** `embed::dispatched` takes a listener of those events when it is a Fabric `void`
+  callback whose parameters are the server or a level (`GameListener::fabric_void_server_or_level`).
+  Every other listener the start recorded is counted once, `listener for <event> not dispatched`.
+- **How a listener runs.** The start records listeners as the JVM holds them
+  (`game_listeners_in_jvm`): the callback is the mod's own Java object, whichever of the pack's jars
+  declares its class. `embed::run_listeners` calls its interface method through JNI, with each
+  argument the bridge's Java object for the game value (`java_for`). A listener that can't be called
+  exactly fails, counted, and is never run on a guess. Two such failures are the round's main gaps
+  (below).
+- **Where.** On the owner thread. `lib.rs`'s `run_listeners_with_sounds` sends each run of consecutive
+  slots of a HotSpot jar to `engine::run_listeners`. That swaps the pack's host and the firing to the
+  owner thread (`Job::Fire`) and waits at most `JAR_BUDGET`. Interpreter jars in the same firing run as
+  before, in the loaders' order.
+- **Budget.** Past the budget, the pack is refused. Its host stays on the owner thread, which Java can't
+  stop, and every later firing for it counts its listeners as not dispatched.
+- **Lifecycle order.** `SERVER_STOPPED` fires before `engine_hotspot::shutdown()` on a dedicated
+  server (`server_stopped_listeners_run_before_the_jvm_shuts_down`).
+
+### A mod that's refused, or fails to start
+
+No mod is ever dropped from a pack that runs: what Java sees (`isModLoaded`, dependencies, the mod
+list) is always the set the real Fabric Loader selected.
+
+- **Refused before any Java runs** (the real Fabric Loader refuses the mod set, or Decaf's resolver
+  refuses a mod): the whole pack is declined (`auto`: the interpreter gets it) or refused
+  (`DECAF_ENGINE=hotspot`).
+- **Refused in Mixin's launch or config selection** (`Plan::open`, `bootstrap_failures`): no
+  entrypoint runs (`start_prepared`), and `loaded` refuses every jar of the pack (`ran == 0`). Java
+  ran, so there's no fallback to the interpreter.
+- **Not selected for the server** (a client-only root): refused with "none of its code ran". Real
+  Fabric doesn't load it on a server either, so `isModLoaded` answers `false` on both.
+- **An entrypoint fails:** the failure is counted, and the remaining entrypoints still run. The mod
+  stays in the pack. The pack's row becomes `ran-partial`, and every member's row is the pack's, so
+  nothing reads clean. This departs from real Fabric, where the first throwing entrypoint ends the
+  launch. Later mods run against a pack state the real game never reaches. Every answer they get is
+  still exact for that state or counted.
+
+### Ticks: one discrepancy with the interpreter
+
+Fabric's `START/END_SERVER_TICK` and `START/END_WORLD_TICK` fire inside `MinecraftServer.tickServer`.
+`IntegratedServer.tickServer` skips `super.tickServer` while the game is paused or the player list is
+empty (checked in the 26.3 bytecode). Sunrise ticks an empty, unpaused integrated server, and the
+interpreter path fires the tick listeners there. So:
+
+- `lib.rs` decides per tick whether vanilla runs the body (`tick_open`: dedicated, or someone on the
+  player list at the tick's start) and passes it as `EventContext::server_ticks`.
+- The HotSpot engine runs no tick listener when it's not `Some(true)`. That includes a client level's
+  tick, which the interpreter also fires `LevelTickStart` for. Those firings count as skipped in the
+  engine's stats. They aren't counted calls, because not running them is the exact answer.
+- The interpreter path is frozen and left as it is. Its extra firings on an empty integrated server,
+  and on client level ticks, are a known discrepancy.
+
+Not covered by a test at the hook level: `LifecycleContext` and the event structs are
+`#[non_exhaustive]`, so a test can't build a tick hook call. The engine-level rule is tested
+(`tick_listeners_do_not_run_when_vanilla_skips_tick_server`). The wiring in `lib.rs` is the smoke run's
+to check.
+
+### The gaps, counted
+
+Per the 188-mod run below. Each gap fails the listener exactly, counted under its key:
+
+| Gap | Key | Where it bites |
+|---|---|---|
+| No Java object for the `MinecraftServer` (`java_for` has no server marker) | `listener for <event>: no Lnet/minecraft/server/MinecraftServer; to hand it` | Every server tick and lifecycle listener taking the server: 6 per tick, 44 lifecycle firings |
+| `register(phase, listener)` isn't pinned by the bridge (H2 keeps only `register(listener)`'s argument) | `listener for <event> not pinned by the bridge` | 5 lifecycle listeners in the 188 (none on ticks); one per tick in `embed_ticks.rs` |
+| `ServerLevel#getGameRules` not modelled (game models' lane) | `bridge: hotspot: …ServerLevel#getGameRules()…: host: unknown native host call …` | One `END_WORLD_TICK` listener: 3 per tick |
+| `Object#hashCode` counted on a host-backed value (game models' lane) | `java/lang/Object#hashCode()I` | 6 per tick, one per `START_WORLD_TICK` firing of the 2 listeners on 3 levels |
+
+Not counted on either engine: `GameListeners.unsupported`, registrations on events the game never
+fires (a client event on the server, a mod's own `EventFactory.createArrayBacked` events). Neither are
+the game hooks of nested jar-in-jar mods on HotSpot.
+
+### Headless ticks: the 188-mod pack
+
+`decaf-hotspot ticks` starts a pack through `embed` the way the mod does, then fires synthetic ticks
+through `embed::run_listeners` with the host handed out and back around every firing. The firing has 3
+levels, and each tick is `START_SERVER_TICK`, then (`START_WORLD_TICK`, `END_WORLD_TICK`) per level, then
+`END_SERVER_TICK`. The lifecycle fires around the ticks. It reports listeners dispatched, ok, failed
+and counted per tick, per-gap counts, and timings.
+
+```bash
+# agentbox (decaf-dev), after build.sh, fetch_loader.sh, the 70d9b323f shims and
+# fetch_realpack.sh scratch/realpack/jars; JARS is greedy-r14.json's "kept" (188 mods) in order
+unshare -rn "$BIN" ticks --kind fabric --facts "$shims/facts.txt" \
+  --cp "$OUT/classes:$shims/shims.jar:$(ls scratch/libs/*.jar | paste -sd:)" --n 200 \
+  [--collect-per-firing] --report-file out.json "${JARS[@]}"
+```
+
+Results (agentbox standard-4, release build, 200 ticks, 4 runs: 2 per collect mode, all equal in their
+counts):
+
+- **Start.** The real Fabric Loader selected 176 of the 188 roots. 86 of 197 entrypoints ran; 111
+  failed, as in the realpack runs (scale.md).
+- **Listeners.** 118 recorded:
+  - 59 dispatched: 17 `SERVER_STARTING`, 13 `SERVER_STARTED`, 9 `SERVER_STOPPING`, 10 `SERVER_STOPPED`,
+    3 `START_SERVER_TICK`, 3 `END_SERVER_TICK`, 2 `START_WORLD_TICK`, 2 `END_WORLD_TICK`;
+  - 59 withheld, counted once each (16 command registrations, 8 player joins, 6 player leaves, …).
+  - A further 76 registrations on 64 sources the game never fires are in `unsupported`, 37 of them
+    on mods' own array-backed events.
+- **Per tick (steady state):** 18 dispatched, 9 ok, 9 failed, 15 counted calls. The first tick counts
+  18. The 6 `START/END_SERVER_TICK` firings fail on the server gap, and 3 `END_WORLD_TICK` firings on
+  `getGameRules`. All 6 `START_WORLD_TICK` firings run.
+- **Lifecycle:** 49 dispatched, 0 ok: 44 fail on the server gap, 5 on the phase gap.
+
+| Per tick, p50 (p99) | Swap, collect once per tick (default) | Swap, collect after every firing |
+|---|---|---|
+| Whole tick (9 firings) | 1.98, 2.06 ms (2.85, 2.64) | 2.13, 2.23 ms (3.02, 3.07) |
+| Hand-over, per firing | 2.2 µs (4.3–4.8) | 2.1–2.2 µs (4.7) |
+| Listeners, per firing | 99–104 µs (915–970) | 97–104 µs (928–936) |
+| Collection point | 43–46 µs, once | 27–30 µs, 8 per tick |
+
+Store-and-reopen per firing costs about 0.15 ms more per tick on this pack, which has 8 firings per
+tick with 3 levels. So the default stays once per tick.
+
+The listeners themselves dominate the tick, and most of their time goes to failing: each failure
+builds a refusal and its message. Retained host values were flat across the 200 ticks (3,733 after the
+start, 3,736 after the ticks, 3,710 after a collection).
+
+**The hand-over was 100 µs and is now 2 µs.** The first runs measured 97–110 µs per hand-over and
+3.0–3.25 ms per tick. Two things caused it:
+
+- `drain_counts` read the bridge's own counts through `State::unknown_calls`, which copies every key
+  the host has counted. Twice, on every hand-over. It now reads them directly (`State::bridge_counts`).
+- A new placeholder `StdHost` was built and dropped every time. The session now keeps one.
+
+The counts didn't change.
+
+### Tests that fail on revert
+
+Every behaviour change has a test that fails on an assertion when the change is reverted. Checked by
+mutation in agentbox:
+
+| Mutation | Fails |
+|---|---|
+| `vanilla_fires` always true | `tick_events_fire_only_inside_tick_server`, `tick_listeners_do_not_run_when_vanilla_skips_tick_server` |
+| Collect after every firing by default | `the_collection_point_runs_once_per_tick_unless_asked_per_firing`, `listeners_run_on_the_owner_thread_and_the_host_comes_back`, `tick_listeners_do_not_run_when_vanilla_skips_tick_server` |
+| `shutdown()` before `SERVER_STOPPED` fires | `server_stopped_listeners_run_before_the_jvm_shuts_down` |
+| A firing past its budget leaves the row as it was | `a_firing_past_its_budget_refuses_the_pack` |
+| Every start failure attributed to every member | `a_start_failure_is_attributed_to_the_jar_declaring_its_class` |
+| The session lock released while the host is out | `embed_ticks.rs` (retained values grow: 75 against 6) |
+| No drain of the bridge's counts at a hand-over | `embed_ticks.rs` (the refused `System.in` reads never reach the host) |
 
 ## Packaging
 
@@ -387,6 +560,15 @@ The in-game rig (`~/coding/hj-scratch/sunrise-run-main/run-3d34*.sh` and `ctl.py
   Decaf-on-HotSpot batch rules forbid local cargo.
 - It's written for SDK `3d34bbe63d`, while `mod/` is pinned to `814d486`. Its prepared resources
   (output version 8) would need checking against that pin.
+
+**In-game round 1** didn't run it either, for a different reason. The mod's pin `814d486` checks
+prepared resources for output version 9 (`sunrise-core`'s `prepared_profile.rs`: `Full => 9`). The rig's
+`prepared-3d34` is version 8. Running it needs new prepared resources: either a fresh
+`sunrise-prepare` for the pin, or the existing version-9 set `sunrise-prepared-bd3f`, made by another
+Sunrise commit. The round stopped there, without building anything locally. Until it runs, the
+`lib.rs` wiring of round 1 (the `tick_open` decision per tick, HotSpot batches in
+`run_listeners_with_sounds`, `SERVER_STOPPED` before shutdown on a real server) is covered by the
+engine tests and the headless ticks, not by the game.
 
 The smoke test is a **headless harness** instead. It drives the mod's engine API the way the content
 phase does: `Engine::start_pack` on the interpreter and on HotSpot, for the same Runes jar, in one
@@ -500,11 +682,14 @@ whole `cargo test --lib` took 824 s against 412 s. So compare times within a rou
 
 | File | Owner | What |
 |---|---|---|
-| `mod/src/engine.rs` | H10 | `Engine`, `Interpreter`, `preference`, `runs_on_interpreter` |
-| `mod/src/engine_hotspot.rs` | H10 | The HotSpot engine, owner thread, shutdown, harness |
+| `mod/src/engine.rs` | H10 | `Engine`, `Interpreter`, `preference`, `runs_on_interpreter`, `run_listeners`, `tick_ended`, `dispatch_summary` |
+| `mod/src/engine_hotspot.rs` | H10 | The HotSpot engine, owner thread, listener dispatch, shutdown, harness |
 | `tools/vendor_hotspot.py` | H10 | Generates `mod/src/hotspot/` |
-| `crates/decaf-hotspot/src/embed.rs` | H10 | `prepare_fabric`, `start_prepared` (`start_fabric` is both), `FabricStart`, `Session`; bridge use only in `open_session` and `take_host` |
+| `crates/decaf-hotspot/src/embed.rs` | H10 | `prepare_fabric`, `start_prepared` (`start_fabric` is both), `FabricStart`, `Session` (`hand_over`, `collection_point`, `with_host`, `close`), `run_listeners`, `DISPATCHED_EVENTS`, `dispatched` |
+| `crates/decaf-hotspot/src/loader/ticks.rs`, `tests/embed_ticks.rs` | H10 | `decaf-hotspot ticks` (headless ticks) and its test |
+| `crates/decaf-hotspot/src/bridge/mod.rs` (`State::bridge_counts`; `close_with_host` removed, now unused) | shared, smallest hook | The bridge's own counts without the host's keys |
+| `crates/horizon-native-java/src/events.rs`, `events/order.rs` (vendored to `mod/src/runtime/`) | shared, smallest hook | `GameListener::registered`/`fabric_void_server_or_level`, `game_listeners_in_jvm`, `EventContext::server_ticks`, `fabric_in_jvm` (tests) |
 | `crates/decaf-hotspot/src/vm.rs` (`VmConfig::with_settings`) | H1, smallest hook | `from_env` without reading the process |
 | `.github/workflows/ci.yml` (`mod-hotspot`) | shared, new job | The cfg path, non-blocking |
 | `crates/decaf-hotspot/Cargo.toml`, `src/bin/launcher.rs`, `src/main.rs` (root declarations) | shared, smallest hook | The crate is a library, and the command is a three-line bin |
-| `mod/src/content.rs`, `mod/src/lib.rs`, `mod/Cargo.toml`, `.gitignore` | shared, smallest hook | The engine loop, three `runs_on_interpreter` filters, module declarations, shutdown calls, cfg dependencies |
+| `mod/src/content.rs`, `mod/src/lib.rs`, `mod/Cargo.toml`, `.gitignore` | shared, smallest hook | The engine loop, three `runs_on_interpreter` filters, module declarations, shutdown calls, cfg dependencies; round 1: `PackMember` rows, HotSpot batches in `run_listeners_with_sounds`, `tick_open`/`server_ticks`, `tick_ended` |

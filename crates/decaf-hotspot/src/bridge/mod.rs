@@ -625,31 +625,6 @@ pub fn verify_rewrite_cache(env: &mut JNIEnv) -> Result<(), String> {
     Ok(())
 }
 
-/// End the session's model side and hand its host to an embedder that keeps it
-/// after the session (`embed::start_fabric`). `read` sees the state first, under
-/// the same lock. The session is marked closing before the lock is released, so
-/// from here until the enclosing [`scope`] returns every native refuses as
-/// inactive instead of finding no model session.
-pub fn close_with_host<R>(read: impl FnOnce(&mut State) -> R) -> Result<(R, StdHost), String> {
-    check_thread().map_err(|fail| format!("bridge session: {fail:?}"))?;
-    let mut guard = STATE.lock();
-    check_active().map_err(|fail| format!("bridge session: {fail:?}"))?;
-    let state = guard.as_mut().as_mut().ok_or("no bridge session")?;
-    let _ = state.verify_facts();
-    let answer = read(state);
-    LIFECYCLE.store(STARTING_OR_CLOSING, Ordering::Release);
-    // A poisoned model's state is whatever a panic or mutated facts.bin left: it is not
-    // handed on to be run again, and the launch is not usable (the embedder's `Err`).
-    if let Some(why) = &state.poisoned {
-        return Err(format!("bridge session poisoned: {why}"));
-    }
-    let session = state.backend.session.take().ok_or("no model session")?;
-    let host = session
-        .finish()
-        .map_err(|e| format!("model session did not store its last state: {e}"))?;
-    Ok((answer, host))
-}
-
 /// The host and its counters are reached as the state's own: `s.host` is the
 /// session's host for the loader, the sandbox and the parity report.
 impl std::ops::Deref for State {
@@ -944,6 +919,17 @@ impl State {
             .entry(POISONED_LATER.to_owned())
             .or_default() += 1;
         Err(Fail::Poisoned(text))
+    }
+
+    /// What the bridge counted on its own side, per key: the constructors it counted and the
+    /// calls a poisoning refused. That's [`Self::unknown_calls`] less the host's own counts,
+    /// without copying the host's keys (an embedder drains it around every dispatch window).
+    pub fn bridge_counts(&self) -> BTreeMap<&str, usize> {
+        let mut counts = BTreeMap::new();
+        for (site, count) in self.constructor_counts.iter().chain(&self.poison_counts) {
+            *counts.entry(site.as_str()).or_default() += count;
+        }
+        counts
     }
 
     pub fn unknown_calls(&mut self) -> Vec<(String, usize)> {
