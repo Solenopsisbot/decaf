@@ -1063,34 +1063,39 @@ Round 4 (a2) counts all of them. A counted answer or a refusal is fine; a silent
   (`GameCommands.game`), and `Session::close` forgets them.
 - A mod's call of one of these is planned `MODEL` (`LibraryPolicy`, Brigadier's `TAINT` row). The
   owner is the declaring class, as `Rewrite` resolves it:
-  - on `CommandDispatcher`: `parse`, `execute`, `getAllUsage`, `getSmartUsage`,
-    `getCompletionSuggestions`, `getPath`, `findNode`, `findAmbiguities`;
+  - on `CommandDispatcher`: `getRoot` (r5 re-review B2, below), `parse`, `execute`,
+    `getAllUsage`, `getSmartUsage`, `getCompletionSuggestions`, `getPath`, `findNode`,
+    `findAmbiguities`;
   - on `CommandNode`: `getChild`, `getChildren`, `getRelevantNodes`, `findAmbiguities`, `equals`,
     `hashCode` (`equals` and `hashCode` compare and hash the children);
   - on `RootCommandNode`: `equals`.
 - At each call the receiver decides:
   - **The game's dispatcher or root.** Counted, with the counted call's neutral answer
     (`Boundary.counted`).
-    - A `CommandNode` keeps state, so it can have no placeholder (`Placeholders`). `getChild`
-      therefore refuses at return: a listener that branches on `getChild(..) == null` stops there,
-      counted, and takes neither branch.
+    - A `CommandNode` keeps state, so it can have no placeholder (`Placeholders`). `getRoot` and
+      `getChild` therefore refuse at return: a listener that branches on `getChild(..) == null`
+      stops there, counted, and takes neither branch. Since the r5 re-review it stops one call
+      earlier, at `getRoot`.
     - A collection answer is a placeholder or an empty collection, by the host's shape.
   - **Anything else** (a dispatcher the mod made itself, a mod's own node): the call as written. No
     vanilla node is reachable from them.
 - **Not gated**, because no vanilla node changes the answer:
-  - `getRoot` (the object, not a read of it);
   - `register` and `addChild` (a vanilla name is counted by the walk, below);
   - `setConsumer`;
   - the root's own constants: `getName`, `getUsageText`, `getCommand`, `getRedirect`,
     `getRequirement`, `isFork`, `canUse`, `getExamples`, `listSuggestions`, `compareTo`,
     `toString`.
-- **Known limit.** A call that reaches the root through `Object` (a JDK collection hashing it) is the
-  JDK's site, not Brigadier's, and runs as written.
+- **The root never reaches a mod** (r5 re-review B2). Until then `getRoot` passed, and the
+  per-receiver gates had a hole: a call that reached the root through `Object` (a JDK collection
+  hashing it) or through a dispatcher the mod made around it ran as written. See "The r5
+  re-review's fixes" below for the bypasses and why every other way to the root is closed.
 - **The file epoch.**
-  - Three of the reads are lookups in the game's in-memory tree by a `String` or a `StringReader`:
-    `getChild`, `getChildren` and `getRelevantNodes`. They reach no mod code and no file, in the game
-    either, so they count through `Boundary.countFileInert` (`sandbox.rs`, `count_file_inert`) and
-    leave the file model's epoch alone.
+  - Four of the reads reach no mod code and no file, in the game either: `getRoot` (a field), and
+    the lookups in the game's in-memory tree by a `String` or Brigadier's own `StringReader`:
+    `getChild`, `getChildren` and `getRelevantNodes`. They count through `Boundary.countFileInert`
+    (`sandbox.rs`, `count_file_inert`) and leave the file model's epoch alone. `getRelevantNodes`
+    with a mod's `StringReader` subclass is not file-inert: its overrides can touch files (r5
+    re-review m2).
   - Every other gated read can run a mod's code in the game: an argument type's `parse`, a
     suggestion provider, a requirement, a command, a `Command`'s `equals`. So it sets the epoch, as
     any counted call does.
@@ -1099,20 +1104,25 @@ Round 4 (a2) counts all of them. A counted answer or a refusal is fine; a silent
 
 **A vanilla command's name, left out.**
 
-- `embed::commands::walk` counts a root literal whose name is a vanilla 26.3 dedicated server's root
-  command: `a root command with a vanilla command's name (/tp), which vanilla merges into its own`.
+- `embed::commands::walk` counts a root literal whose name is a vanilla 26.3 root command of the
+  server's side: `a root command with a vanilla command's name (/tp), which vanilla merges into its
+  own`. A dedicated server's names are `CommandSelection.DEDICATED`'s, a single player world's
+  `INTEGRATED`'s (r5 re-review B4).
 - It leaves the literal's subtree out of the tree. In game, the engine counts the gap
   (`hotspot: command tree: ..`), and the usage never reaches Sunrise, where it would also meet
   Sunrise's own command of that name.
-- **The names are generated, not typed** (`embed/vanilla_commands.rs`, 92 names):
+- **The names are generated, not typed** (`embed/vanilla_commands.rs`: 92 dedicated, 79
+  integrated):
   - `tools/generate_vanilla_commands.py` runs `tools/VanillaCommandsExporter.java` against the
     player's own 26.3 server jar and its libraries;
-  - the exporter is `new Commands(CommandSelection.DEDICATED, ..)`, reading the root's children in
-    the dispatcher's order. The integrated-only `publish` is not among them.
+  - the exporter is `new Commands(selection, ..)`, once per selection, reading the root's children
+    in the dispatcher's order. The integrated list adds `publish` and `unpublish` and has none of
+    the dedicated server's 15 own (`op`, `ban`, `stop`, `whitelist` and the rest).
 - **Pinned to a digest.** The file records:
   - `GAME_JAR_SHA256`. `vanilla_commands::tests` checks that it is the `server-game.jar` of
     `facts/26.3-fabric-sources.json`, the jar the shims were built from;
-  - `NAMES_SHA256`. The same tests recompute it over the list, so a hand edit fails;
+  - `DEDICATED_SHA256` and `INTEGRATED_SHA256`. The same tests recompute them over the lists, so
+    a hand edit fails;
   - and `--check` regenerates and compares bytes.
 
 **greedy-188 is unchanged** (headless `ticks --n 2`, with the gate):
@@ -1126,8 +1136,8 @@ Round 4 (a2) counts all of them. A counted answer or a refusal is fine; a silent
 The fixture `the_empty_dispatcher_counts_what_vanilla_would_answer` (`embed_ticks`) pins the
 behaviour:
 
-- `getRoot().getChild("teleport")` on the game's dispatcher is counted, and so is its refusal at
-  return. The listener fails at it and registers no `teleport` of its own.
+- `getRoot().getChild("teleport")` on the game's dispatcher is counted at `getRoot`, and so is its
+  refusal at return. The listener fails there and registers no `teleport` of its own.
 - The same reads on a dispatcher the mod made itself answer `true 1`, as written.
 - `tp` is counted and left out; the mod's `decafc` is kept.
 
@@ -1441,7 +1451,9 @@ Tests:
 - `a_dual_loader_jar_on_fabric_keeps_only_fabric_mixin_configs`;
 - `a_dual_loader_jar_on_fabric_weaves_only_its_fabric_mixins`;
 - `a_neoforge_only_mixin_config_is_nobodys_on_a_fabric_launch` (in `tests/embed_dual.rs`);
-- `a_dual_loader_jar_reads_as_it_is_on_both_sides` (in `tests/embed_dual_reads.rs`).
+- `a_dual_loader_jar_reads_as_it_is_on_both_sides` (in `tests/embed_dual_reads.rs`);
+- `a_plugin_reading_the_real_metadata_weaves_its_fabric_mixin` (in `tests/embed_dual_weave.rs`, r5
+  re-review B1; see "The r5 re-review's fixes").
 
 The last one is the review's `ri4` probe, made into a test. Its jar is the probe's own:
 `fabric.mod.json` names no Mixin config, and `neoforge.mods.toml` names one that targets
@@ -1487,8 +1499,11 @@ A client hosts each single player world on a new `IntegratedServer`. But its JVM
 last until the client stops, and the server's handle was pinned for the session, so world 2's
 listeners got world 1's object.
 
-Now an integrated `SERVER_STOPPED` ends the server in the bridge (`State::end_server`): its handle and
-session pin go after that firing's listeners.
+Now an integrated `SERVER_STOPPED` ends the server in the bridge (`State::end_server`) after that
+firing's listeners. Since the r5 re-review (B3, M1) it ends every handle of the server's life
+(`ends_with_the_server`), not only the server's, and the session forgets the world's
+dispatcher and build context
+(`embed::commands::forget`). See "The r5 re-review's fixes".
 
 - `embed::run_listeners` does this.
 - The mod sends the firing even to a pack with no listener of it (`engine_hotspot::server_stopped`).
@@ -1526,6 +1541,127 @@ The `dual.nfmixin` variant didn't fail under the B5 revert in the delegate's `ti
 stays as the check that Fabric's own Mixin still applies. The revert check for the review's `ri4`
 case is `a_neoforge_only_mixin_config_is_nobodys_on_a_fabric_launch`, which fails with
 `[("dual/Target#<load>()V", 1)]` under the same revert.
+
+### The r5 re-review's fixes
+
+The Neon re-review of r5 (`hj-scratch/ingame-r5-rereview-2026-12-11.md`, probes in `hj-scratch/ri5/`)
+blocked on four findings. They're fixed on top of 79fd8eef0, which stays as it was.
+
+- **B1, every read is the jar's bytes.** The follow-up in "Dual-loader jars" above. The review's
+  `probe_b5` is now `a_plugin_reading_the_real_metadata_weaves_its_fabric_mixin`
+  (`tests/embed_dual_weave.rs`). Its jar names a Fabric config with a plugin, and a NeoForge-only
+  config, in `neoforge.mods.toml` and the manifest. The plugin and the entrypoint read both files
+  through the class, the loader and `FabricLoader#getModContainer(..).findPath`, and branch on
+  what they read:
+  - every read is the jar's length and has its `[[mixins]]` and `MixinConfigs`;
+  - the Fabric Mixin the plugin admits because it read them is woven (`TARGET_PING=FABRIC_WOVEN`);
+  - nothing is counted.
+- **B2, the root never reaches a mod.** At r5 `getRoot` passed and the gates sat on the root's
+  receivers. The review's probes got past them: a dispatcher the mod built around the game's root
+  (`new CommandDispatcher(root).findNode(..)`), `getSmartUsage`/`getAllUsage` on a dispatcher of
+  the mod's own, `Objects.equals`, a `HashSet` and `root.equals(..)` all answered from the empty
+  tree, uncounted. Now `CommandDispatcher#getRoot` on the game's dispatcher is counted every time a
+  mod calls it, and refused at return: a `RootCommandNode` can have no placeholder. Every other way
+  to the root is closed:
+  - **calls.** The gate sits at the Brigadier member, not at the call site, so a method
+    reference counts like a direct call. `Method.invoke` counts a member whose plan isn't `PASS` and
+    refuses, and a `Lookup` refuses a handle to it. Both reach the root with the gate reverted;
+  - **fields.** `CommandDispatcher.root` is private. `setAccessible`, `trySetAccessible` and
+    `privateLookupIn` refuse a class the mod didn't define (`requireLocal`), and `sun.misc.Unsafe`
+    and `jdk.internal` are refused outright;
+  - **Mixin.** A Mixin targeting `CommandDispatcher` is a library target: counted, not woven
+    (`unwoven_library_targets`, `mixin.md`);
+  - **other objects.** No other game object the sandbox hands a mod holds the root.
+  - **Residual.** LibraryGen's one `setAccessible` allowance is Gson's. `gson.toJson(dispatcher)`
+    serializes the empty tree's fields as JSON. It hands out no node, so nothing can be read or
+    changed through it, but the text is the empty tree's, uncounted.
+
+  The per-receiver gates stay (`getChild`, `getChildren`, `getRelevantNodes`, the dispatcher's
+  reads): they're what a node of the game's tree reached some way not listed above would hit.
+  `the_game_root_reaches_no_mod` (`embed_ticks`) runs the review's bypasses and the ways above, 16
+  listeners, each printing `root ..` only if it got the root. None does, and all 16 fail. The
+  counts are pinned: `getRoot` 10 times directly (the eight bypasses and two method references),
+  each refused at return, and once more through the bridge for `Method.invoke`. With `getRoot`
+  ungated, ten of them print the root.
+- **B3, a stopped world forgets its commands.** On an integrated `SERVER_STOPPED`,
+  `embed::run_listeners` now runs `commands::forget` after `State::end_server`, so the next world
+  gets a new `CommandDispatcher` and `CommandBuildContext`. The mod drops a walked tree nobody took
+  (`engine_hotspot::server_stopped_within`). The review's `probe_m2` is the rewritten
+  `a_second_single_player_world_gets_a_new_server_object`: three worlds, each registering
+  `worldN_only`, `publish` and `op`. Each world's tree holds only its own root and `op`; the second
+  and third registrations see neither an old dispatcher nor an old context.
+- **M1, every per-server handle goes.** `State::end_server` releases every handle that ends with
+  the server (`bridge::ends_with_the_server`). That's the `game/` services, entities and
+  transients, and the Brigadier dispatcher, build context, command context and source. Registry
+  objects, client objects and plain values stay. It's one hook shared with gamemodels r22
+  (`bridge.md`, "One `end_server` hook"). r22's half of the predicate names the player list,
+  every player and the integrated levels, and it resets r22's own bridge state (`player_pins`, the
+  list's class). r22 owns the levels, so this branch alone keeps a level across worlds until the
+  two merge. The body (`release_server_models`) and the predicate's shape are r22's, so the
+  branches merge into one.
+- **B4, Sunrise's grammar and vanilla's names.**
+  - An `integer` or `long` argument whose maximum is below its minimum is refused and counted.
+    Sunrise's `integer(min,max)` parser takes the bounds as written.
+  - Vanilla's names are per side (see "The dispatcher starts without vanilla's commands"). On a
+    single player world `publish` is vanilla and `op` isn't.
+  - A root named `modprofile` or `pregen` is refused and counted: Sunrise holds them as its own
+    session tools (`is_session_tool`, `crates/sunrise-command/src/vanilla.rs:613` at 814d486), and
+    `native_server.rs:242` refuses a mod usage under either. `pregen` is left out even when the
+    server has it off. That's stricter than Sunrise, never looser.
+- **Majors M2/M3 of r5, now tested.**
+  - `a_window_that_never_left_counts_its_listeners`: a firing whose owner thread is gone counts each
+    listener it couldn't dispatch.
+  - `a_listener_that_panics_fails_alone_and_is_counted`: the batch logic is `embed::run_batch` now,
+    so a unit test can panic in the middle listener. The outer two keep their outcomes, and the
+    panic is counted once.
+- **Minors.**
+  - m1: an empty argument name is accepted. Sunrise's parser at the pin takes `<:word>`.
+  - m2: `getRelevantNodes` is file-inert only with Brigadier's own `StringReader`. A mod's subclass
+    can override its reads. With B2 no mod reaches a game node, so this has no end-to-end test.
+  - m3: a cycle is counted once, as `a cycle back to a node on its own path`, not unrolled to the
+    depth limit.
+  - m4: a node with a null name is counted and left out, not read as `""`.
+
+**greedy-188, before and after** (`h10r2/g7.sh`). `ticks --n 2`, `70d9b323f` shims, under
+`unshare -rn`, in one box: the fixed tree, then HEAD's files (222ab249d) restored with
+`GatedMembers` regenerated from HEAD's policy (10000 pairs). The two summaries are identical:
+
+- `register_commands` 25 dispatched, 20 ran, 5 failed. The other lifecycle events are unchanged too;
+- 191 nodes and 154 commands under the same 8 roots, with the same command gaps;
+- 54 gaps and 34 failures in all, with the same Brigadier and command keys.
+
+So no greedy-188 command listener calls `getRoot`: a call would be a counted gap and a failed
+listener. `ticks` runs a dedicated server, so the vanilla names are the same 92 as before. The
+other fixes act outside this report: the usages handed to Sunrise (bounds, session tools, cycles)
+aren't in it, and a single player world's stop doesn't happen in it.
+
+Each mutation below reverts one fix, and the named test fails on an assertion. The unmutated
+tests passed in the same box. The scripts are `h10r2/rev6.sh`; `rev7.sh` and `rev8.sh` reran the
+two tests fixed in between; `rev9.sh` reran M1, once the predicate had r22's name and shape.
+
+Gates: the `decaf-hotspot` suite, 25 binaries, 258 passed, 0 failed, 3 ignored. Also clippy and
+fmt for the crate and for the mod with and without `decaf_hotspot`, the mod's tests, the
+engine's tests, the py tests and the vendor check. All pass. They ran before
+`end_server`'s predicate took r22's name and shape. After it, `rev9.sh` reran the bridge's
+test, the engine's tests, both clippies and fmt, and all of them pass.
+
+| Mutation | Fails |
+|---|---|
+| B1: `real_metadata` reverted, so mods read the Fabric view | `a_plugin_reading_the_real_metadata_weaves_its_fabric_mixin`: both plugin runs read `NF_HAS_MIXINS=false MF_HAS_MIXINCONFIGS=false`, 83 and 54 bytes, not 131 and 94 |
+| B2: `getRoot` passes | `the_game_root_reaches_no_mod`: ten listeners print the root (the eight bypasses, `reflect`, `handle`). Also `the_empty_dispatcher_counts_what_vanilla_would_answer` |
+| B3: the integrated stop keeps the dispatcher and context | `a_second_single_player_world_gets_a_new_server_object` (`REG2 sameDisp=true sameCtx=true`) |
+| B3 (mod): the integrated stop keeps the tree nobody took | `an_integrated_server_stop_drops_a_tree_nobody_took` (`walked().is_none()`) |
+| M1: `end_server` releases only the server | `a_stopped_server_leaves_no_handle_for_the_next_world` (1 released, not 9) |
+| B4: inverted bounds pass | `a_usage_sunrise_would_refuse_is_left_out_and_counted` (`inverted <n:integer(10,5)>` registered) |
+| B4: one vanilla list (dedicated) for both sides | `a_second_single_player_world_gets_a_new_server_object` (each world keeps `publish` and drops `op`) |
+| B4: Sunrise's session tools pass | `a_usage_sunrise_would_refuse_is_left_out_and_counted` (`modprofile`, `modprofile start`, `/pregen` registered) |
+| r5's m2: a window that never left counts nothing | `a_window_that_never_left_counts_its_listeners` (only `before the window`) |
+| r5's m3: a Decaf panic in a listener is not counted | `a_listener_that_panics_fails_alone_and_is_counted` (counted `[]`) |
+| m3: a cycle unrolls to the depth limit | `a_usage_sunrise_would_refuse_is_left_out_and_counted` (`deep loop loop ...` registered) |
+| m4: a null name reads as `""` | `the_empty_dispatcher_counts_what_vanilla_would_answer`, on its `commands.gaps` assertion |
+
+There's no revert proof for m1 (the empty name is accepted, which the usages test pins as
+`emptyarg <:word>`) or m2 (unreachable end to end, see above).
 
 ## Packaging
 
@@ -1736,7 +1872,7 @@ whole `cargo test --lib` took 824 s against 412 s. So compare times within a rou
 | `mod/src/lib.rs` (round 3) | shared, smallest hook | `interpreter_commands` (review m4's guard, testable); the server's levels to `engine::tick_ended`; a HotSpot batch's stop ends the firing |
 | `crates/decaf-hotspot/src/embed/commands.rs` (round 4) | H10 | The session's Brigadier `CommandDispatcher` and `CommandBuildContext`; `walk`, the JNI read of the tree (`JvmCommands`) |
 | `crates/decaf-hotspot/java/decaf/rt/sandbox/GameCommands.java`, `LibraryPolicy.java`, `Boundary.java`, `src/sandbox.rs` (round 4 a2) | H10 | A mod's reads of the game dispatcher's tree, counted per receiver; `countFileInert` |
-| `crates/decaf-hotspot/src/embed/vanilla_commands.rs`, `tools/generate_vanilla_commands.py`, `tools/VanillaCommandsExporter.java` (round 4 a2) | H10, generated | The vanilla 26.3 dedicated server's root command names, from the game jar, pinned to its digest |
+| `crates/decaf-hotspot/src/embed/vanilla_commands.rs`, `tools/generate_vanilla_commands.py`, `tools/VanillaCommandsExporter.java` (round 4 a2; per side since the r5 re-review) | H10, generated | The vanilla 26.3 root command names of a dedicated and of an integrated server, from the game jar, pinned to its digest |
 | `crates/decaf-hotspot/src/bridge/routes.rs`, `bridge/mod.rs` (round 4) | H10 | `BrigadierBuilder`: `Commands.literal`/`argument` answered with Brigadier's own builders; `linked_value` |
 | `crates/horizon-native-java/src/brigadier.rs` (round 4) | interpreter, read-only use | `requirement_of`, `StdHost::command_argument_kind`: the interpreter's names for a host value, reused by the walk |
 | `mod/src/engine_hotspot.rs`, `mod/src/engine.rs`, `mod/src/lib.rs` (round 4) | shared, smallest hook | The walk after `RegisterCommands`; `commands` (the tree as usages, gaps counted); `run_command` (counted) |
