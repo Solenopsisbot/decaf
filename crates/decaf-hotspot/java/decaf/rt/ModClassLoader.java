@@ -420,7 +420,14 @@ public class ModClassLoader extends URLClassLoader {
         }
     }
 
-    /** H9: {@code defineClass} as the DEFINE phase; superclasses it loads are charged to their own phases. */
+    /**
+     * H9: {@code defineClass} as the DEFINE phase; superclasses it loads are charged to their own
+     * phases. HotSpot verifies bytecode at link time rather than at define time, so the real
+     * pre-Java-7 verification guard is {@code cf.verify(out)} in {@link #transform}; catching
+     * {@code ClassFormatError} / {@code VerifyError} here turns define-time format/verification
+     * failures on rewritten bytecode (for example a v51 non-static {@code <clinit>}) into a
+     * recorded refusal.
+     */
     private Class<?> timedDefine(String name, byte[] bytes, boolean rewritten) {
         Scale.begin();
         try {

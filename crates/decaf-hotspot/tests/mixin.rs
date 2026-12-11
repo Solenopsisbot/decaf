@@ -5146,6 +5146,31 @@ fn real_mixin_set_accessible_allows_exact_members_and_refuses_shims_standins_and
             "package sa.mixin; @org.spongepowered.asm.mixin.Mixin(sa.Dummy.class) public class DummyMixin {}",
         ),
         (
+            "sa/MutateMixinsExt.java",
+            r#"package sa;
+import java.lang.reflect.Field;
+import java.util.TreeSet;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.transformer.ext.IExtension;
+import org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext;
+public class MutateMixinsExt implements IExtension {
+    @Override public boolean checkActive(MixinEnvironment env) { return true; }
+    @Override public void preApply(ITargetClassContext context) {
+        try {
+            Field f = Class.forName("org.spongepowered.asm.mixin.transformer.TargetClassContext")
+                    .getDeclaredField("mixins");
+            f.setAccessible(true);
+            f.set(context, new TreeSet<>());
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+    @Override public void postApply(ITargetClassContext context) {}
+    @Override public void export(MixinEnvironment env, String name, boolean force, ClassNode classNode) {}
+}"#,
+        ),
+        (
             "sa/Main.java",
             r#"package sa;
 import java.io.FileInputStream;
@@ -5201,11 +5226,22 @@ public class Main {
         f.setAccessible(true);
         kept = f;
     }
+    @SuppressWarnings("unchecked")
     public static void setReadOnlyMixinsField() throws Exception {
-        Field f = Class.forName("org.spongepowered.asm.mixin.transformer.TargetClassContext")
-                .getDeclaredField("mixins");
-        f.setAccessible(true);
-        f.set(null, null);
+        Extensions ext = (Extensions) ((IMixinTransformer) MixinEnvironment.getDefaultEnvironment()
+                .getActiveTransformer()).getExtensions();
+        MutateMixinsExt custom = new MutateMixinsExt();
+        Field fExt = Extensions.class.getDeclaredField("extensions");
+        fExt.setAccessible(true);
+        ((List<Object>) fExt.get(ext)).add(custom);
+        Field fAct = Extensions.class.getDeclaredField("activeExtensions");
+        fAct.setAccessible(true);
+        List<Object> active = new java.util.ArrayList<>(ext.getActiveExtensions());
+        active.add(custom);
+        fAct.set(ext, active);
+        // Trigger weaving of sa.Dummy so MutateMixinsExt.preApply runs with a real
+        // TargetClassContext receiver and writes a non-null TreeSet into its mixins field.
+        kept = Dummy.v();
     }
     public static void setReadOnlyExtensionsField() throws Exception {
         Extensions ext = (Extensions) ((IMixinTransformer) MixinEnvironment.getDefaultEnvironment()
@@ -5222,7 +5258,12 @@ public class Main {
             name,
             json!({"schemaVersion":1,"id":"sa","version":"1","mixins":["sa.mixins.json"],
                    "entrypoints":{"main":[entry]}}),
-            &["sa/Main", "sa/Dummy", "sa/mixin/DummyMixin"],
+            &[
+                "sa/Main",
+                "sa/Dummy",
+                "sa/MutateMixinsExt",
+                "sa/mixin/DummyMixin",
+            ],
             vec![(
                 "sa.mixins.json",
                 br#"{"package":"sa.mixin","mixins":["DummyMixin"]}"#.to_vec(),
