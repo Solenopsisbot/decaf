@@ -1326,6 +1326,69 @@ Round 4 (a2), the empty dispatcher (`h10r2/rev4b.sh`). The unmutated tests passe
 There's no revert proof for `countFileInert`. Whether the epoch moved isn't in the `ticks` report, so
 no assertion reads it. The argument is in the section above.
 
+### Review fixes (r5)
+
+The Neon review of r2 + r3 + r4 (a) (`hj-scratch/ingame-r4-review-2026-12-11.md`) blocked on five
+findings. r5 fixes them, with the review's majors and minors. B5 (dual-loader mixin configs), M2 (a
+new `IntegratedServer` per world) and M3 (`client_claim` under `DECAF_ENGINE=hotspot`) have their own
+sections. The rest:
+
+- **B1, the empty dispatcher.** Round 4 (a2) above. r5 widens the fixture:
+  - `time` is extended with a subcommand and gets a command of its own: one root, counted once;
+  - `getChildren`, `getAllUsage`, `findNode` and `parse` on the game's dispatcher are each counted.
+- **B2, the server's class at a tick's end.** On a dedicated server, the collection point a tick's end
+  runs alone (no `END_SERVER_TICK` listener) used to carry `EventFacade::default()`. That facade names
+  an integrated server, so `embed::run_listeners` counted a change of server every tick.
+  - It now carries the tick's facade. `lib.rs` builds it only when a jar runs on HotSpot, because it
+    clones the players and levels.
+  - A firing that runs no listener names no class at all (`embed::server_class`).
+- **B3 and M4, node classes and `requires(null)`.** See "The walk". The walk reads only Brigadier's
+  own literal and argument classes. A subclass that overrides `canUse` is counted and left out, and so
+  is a `CommandNode` of the mod's own. `requires(null)` is counted and never read as no requirement.
+- **B4, Sunrise's usages.** See "Handed to Sunrise". `NOBODY` is refused, not clamped to op 4. A usage
+  Sunrise's parser would refuse is left out and counted.
+- **M1, Java references off the owner thread.** The tree leaves the owner thread as `CommandsRead`,
+  which has no `GlobalRef` in it. The `Command` objects are dropped on the owner thread
+  (`JvmCommands::into_read`). The review found the game thread attaching once per command on
+  greedy-188, 154 times. `shutdown` drops a tree no `commands` call took.
+- **Minors.**
+  - m1: a `Session` dropped unclosed drops its dispatcher and build context.
+  - m2: a firing never sent (the owner thread gone) counts its listeners.
+  - m3: a Decaf-side panic in one listener fails only that listener and is counted. The listeners
+    before it keep their outcomes.
+  - m4: one instant starts both the round trip and the `queued` leg.
+  - m5: a path deeper than 64 nodes is counted. Brigadier's default requirements are matched by class
+    identity.
+  - m6: `with_local_frame`, and no usage kind for vanilla's resource arguments.
+
+**greedy-188, before and after.** `ticks --n 2`, `70d9b323f` shims. The tree and its gaps are
+unchanged:
+
+- `register_commands` 25 dispatched, 20 ran, 5 failed;
+- 191 nodes and 154 commands under the same 8 roots;
+- requires predicates 34, custom suggestion providers 21;
+- the same five bridge counts.
+
+No greedy-188 node is a subclass or has `requires(null)`. What changes is the usages, which `ticks`
+doesn't report: the `pingwheel:server` root (10 commands) now fails the grammar on its `:`.
+
+Each r5 mutation below (`h10r2/rev5.sh`) fails on an assertion. The unmutated tests passed in the
+same box.
+
+| Mutation | Fails |
+|---|---|
+| R1 (B2): the lone collection point carries a default facade | `a_dedicated_ticks_lone_collection_point_names_the_dedicated_server` (`server_tick_end [] collect=true`, not `... dedicated`) |
+| R2 (B2): a firing with no listener names the server class | `a_firing_with_no_listener_names_no_server_class` (`Err("the session's server is a ...DedicatedServer; a firing named a ...IntegratedServer")`) |
+| R3 (B3/M4): a child of another class is read | `the_empty_dispatcher_counts_what_vanilla_would_answer` (the mod's own node `decafown` is a root) |
+| R4 (B3): `requires(null)` is no requirement | the same test (`decafnull`'s requirement isn't a predicate) |
+| R5 (B4): `NOBODY` is held as a level | `a_usage_sunrise_would_refuse_is_left_out_and_counted` (`("forbidden", 4)` registered) |
+| R6 (B4): Sunrise's grammar isn't checked | the same test (`pingwheel:server`, `Upper`, `<x:word>`, the words after `text` and `<a:b:word>` registered) |
+| R7 (m5): a deep path is cut off uncounted | the same test (no `a path deeper than 64 nodes`) |
+| R8 (M1): shutdown keeps a tree nobody took | `shutdown_drops_a_tree_nobody_took` (`walked().is_none()`) |
+
+M1's other half has no mutation. `CommandsRead` holds no reference by its type, so a revert doesn't
+compile.
+
 ## Packaging
 
 **Code.** Three parts:
