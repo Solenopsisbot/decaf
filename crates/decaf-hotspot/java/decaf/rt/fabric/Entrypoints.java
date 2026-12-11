@@ -161,6 +161,14 @@ public final class Entrypoints {
             } catch (decaf.rt.Refused refused) {
                 throw refused;
             } catch (Throwable t) {
+                // Matches Fabric Loader 0.20.1 `ExceptionUtil.gatherExceptions`: unwrap
+                // `WrappedException`, `UncheckedIOException`, `ExecutionException` and
+                // `CompletionException` recursively, and skip suppressed duplicates by `equals`.
+                // (`fabric.debug.throwDirectly` is never set in Decaf launches.)
+                Throwable unwrapped = unwrapException(t);
+                if (unwrapped instanceof decaf.rt.Refused refused) {
+                    throw refused;
+                }
                 if (gathered == null) {
                     String providerId = (String) call(
                             Class.forName("net.fabricmc.loader.api.metadata.ModMetadata", false, Driver.loader)
@@ -171,13 +179,32 @@ public final class Entrypoints {
                     gathered = new RuntimeException(
                             String.format("Could not execute entrypoint stage '%s' due to errors, provided by '%s' at '%s'!",
                                     name, providerId, def),
-                            t);
-                } else {
-                    gathered.addSuppressed(t);
+                            unwrapped);
+                } else if (unwrapped != gathered) {
+                    boolean duplicate = false;
+                    for (Throwable existing : gathered.getSuppressed()) {
+                        if (unwrapped.equals(existing)) {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if (!duplicate) gathered.addSuppressed(unwrapped);
                 }
             }
         }
         if (gathered != null) throw gathered;
+    }
+
+    /** Fabric Loader 0.20.1 {@code ExceptionUtil.unwrap}: recursively unwraps wrapper throwables. */
+    private static Throwable unwrapException(Throwable t) {
+        if (t.getClass().getName().equals("net.fabricmc.loader.impl.util.ExceptionUtil$WrappedException")
+                || t instanceof java.io.UncheckedIOException
+                || t instanceof java.util.concurrent.ExecutionException
+                || t instanceof java.util.concurrent.CompletionException) {
+            Throwable cause = t.getCause();
+            if (cause != null) return unwrapException(cause);
+        }
+        return t;
     }
 
     /** The declarations of {@code kind}, in storage order (none for a null kind). */

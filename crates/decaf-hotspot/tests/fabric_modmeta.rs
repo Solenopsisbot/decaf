@@ -1430,3 +1430,235 @@ public class FieldEntry implements ModInitializer {
         );
     }
 }
+
+/// B3 oracle test: compares `FabricLoader#invokeEntrypoints` exception gathering in Decaf
+/// directly against real Fabric Loader 0.20.1 `ExceptionUtil.gatherExceptions` running in a
+/// separate JVM against `fabric-loader-0.20.1.jar` under `unshare -rn`. Covers recursive
+/// unwrapping (`CompletionException`, `ExecutionException`, `UncheckedIOException`, null-cause
+/// wrapper) and duplicate suppression (both identity-same and `equals`-equal throwables).
+#[test]
+fn invoke_entrypoints_exception_gathering_matches_real_loader_0_20_1() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = work("b3-gather-oracle");
+    let loader = inputs.loader.to_str().unwrap();
+
+    // 1. Run real Fabric Loader 0.20.1 `ExceptionUtil.gatherExceptions` directly on the loader jar.
+    let oracle_src = work.0.join("oracle_src");
+    fs::create_dir_all(&oracle_src).unwrap();
+    fs::write(
+        oracle_src.join("GatherOracle.java"),
+        r#"import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import net.fabricmc.loader.impl.util.ExceptionUtil;
+
+public final class GatherOracle {
+    static final class EqError extends RuntimeException {
+        final String tag;
+        EqError(String tag) { super(tag); this.tag = tag; }
+        @Override public boolean equals(Object o) { return o instanceof EqError e && tag.equals(e.tag); }
+        @Override public int hashCode() { return tag.hashCode(); }
+    }
+
+    static String render(RuntimeException gathered) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(gathered.getMessage()).append("|cause=")
+                .append(gathered.getCause() == null ? "null" : gathered.getCause().getClass().getName() + ":" + gathered.getCause().getMessage());
+        sb.append("|suppressed=[");
+        Throwable[] sup = gathered.getSuppressed();
+        for (int i = 0; i < sup.length; i++) {
+            if (i > 0) sb.append(",");
+            sb.append(sup[i].getClass().getName()).append(":").append(sup[i].getMessage());
+        }
+        sb.append("]");
+        return sb.toString();
+    }
+
+    static String runScenario(String stage, String modId, String firstDef, Throwable... errors) {
+        RuntimeException gathered = null;
+        for (Throwable t : errors) {
+            gathered = ExceptionUtil.gatherExceptions(t, gathered, cause -> new RuntimeException(
+                    String.format("Could not execute entrypoint stage '%s' due to errors, provided by '%s' at '%s'!",
+                            stage, modId, firstDef),
+                    cause));
+        }
+        return render(gathered);
+    }
+
+    public static void main(String[] args) {
+        Throwable shared = new IllegalArgumentException("same-instance");
+        // Case 1: CompletionException -> nested ExecutionException -> UncheckedIOException -> IOException,
+        // plus duplicate shared instance, plus equals-equal distinct instance, plus null-cause wrapper.
+        System.out.println("case1=" + runScenario(
+                "gather_unwrap", "gather_mod", "probe.GatherMod$E1",
+                new CompletionException(new IllegalStateException("root-cause")),
+                new UncheckedIOException(new IOException("io-1")),
+                new CompletionException(new ExecutionException("exec", new UncheckedIOException(new IOException("deep-io")))),
+                shared,
+                shared,
+                new EqError("dup-tag"),
+                new EqError("dup-tag"),
+                new CompletionException("no-cause", null)));
+        // Case 2: WrappedException directly on real loader verifies unwrap parity for WrappedException too.
+        Throwable wrapped = ExceptionUtil.wrap(new IOException("wrapped-io"));
+        System.out.println("case2=" + runScenario("gather_wrap", "gather_mod", "probe.GatherMod$W1", wrapped));
+    }
+}
+"#,
+    )
+    .unwrap();
+    let oracle_classes = work.0.join("oracle_classes");
+    javac(
+        &["-cp", loader],
+        &[oracle_src.join("GatherOracle.java")],
+        &oracle_classes,
+    );
+    let oracle_cp = format!("{}:{loader}", oracle_classes.display());
+    let oracle_out = Command::new("java")
+        .env("LC_ALL", "C.UTF-8")
+        .args([
+            "-Dfile.encoding=UTF-8",
+            "-Dsun.stdout.encoding=UTF-8",
+            "-cp",
+            &oracle_cp,
+            "GatherOracle",
+        ])
+        .output()
+        .expect("GatherOracle");
+    assert!(
+        oracle_out.status.success(),
+        "GatherOracle failed: {}",
+        String::from_utf8_lossy(&oracle_out.stderr)
+    );
+    let oracle_lines: BTreeMap<String, String> = String::from_utf8_lossy(&oracle_out.stdout)
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    let expected_case1 = oracle_lines["case1"].clone();
+    assert!(
+        expected_case1.contains("cause=java.lang.IllegalStateException:root-cause"),
+        "real 0.20.1 should unwrap CompletionException: {expected_case1}"
+    );
+    assert!(
+        oracle_lines["case2"].contains("cause=java.io.IOException:wrapped-io"),
+        "real 0.20.1 should unwrap WrappedException: {}",
+        oracle_lines["case2"]
+    );
+
+    // 2. Run the exact same case1 sequence inside Decaf via FabricLoader#invokeEntrypoints and
+    // compare rendered output verbatim against real Fabric Loader 0.20.1's `expected_case1`.
+    let mod_src = work.0.join("mod_src/probe");
+    fs::create_dir_all(&mod_src).unwrap();
+    let expected_java = expected_case1.replace('\\', "\\\\").replace('"', "\\\"");
+    fs::write(
+        mod_src.join("GatherMod.java"),
+        format!(
+            r#"package probe;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
+
+public class GatherMod implements ModInitializer {{
+    static final class EqError extends RuntimeException {{
+        final String tag;
+        EqError(String tag) {{ super(tag); this.tag = tag; }}
+        @Override public boolean equals(Object o) {{ return o instanceof EqError e && tag.equals(e.tag); }}
+        @Override public int hashCode() {{ return tag.hashCode(); }}
+    }}
+
+    static final Throwable SHARED = new IllegalArgumentException("same-instance");
+
+    public static class E1 implements Runnable {{
+        public void run() {{ throw new CompletionException(new IllegalStateException("root-cause")); }}
+    }}
+    public static class E2 implements Runnable {{
+        public void run() {{ throw new UncheckedIOException(new IOException("io-1")); }}
+    }}
+    public static class E3 implements Runnable {{
+        public void run() {{ throw new CompletionException(new ExecutionException("exec", new UncheckedIOException(new IOException("deep-io")))); }}
+    }}
+    public static class E4 implements Runnable {{
+        public void run() {{ if (SHARED instanceof RuntimeException r) throw r; }}
+    }}
+    public static class E5 implements Runnable {{
+        public void run() {{ if (SHARED instanceof RuntimeException r) throw r; }}
+    }}
+    public static class E6 implements Runnable {{
+        public void run() {{ throw new EqError("dup-tag"); }}
+    }}
+    public static class E7 implements Runnable {{
+        public void run() {{ throw new EqError("dup-tag"); }}
+    }}
+    public static class E8 implements Runnable {{
+        public void run() {{ throw new CompletionException("no-cause", null); }}
+    }}
+
+    static String render(RuntimeException gathered) {{
+        StringBuilder sb = new StringBuilder();
+        sb.append(gathered.getMessage()).append("|cause=")
+                .append(gathered.getCause() == null ? "null" : gathered.getCause().getClass().getName() + ":" + gathered.getCause().getMessage());
+        sb.append("|suppressed=[");
+        Throwable[] sup = gathered.getSuppressed();
+        for (int i = 0; i < sup.length; i++) {{
+            if (i > 0) sb.append(",");
+            sb.append(sup[i].getClass().getName()).append(":").append(sup[i].getMessage());
+        }}
+        sb.append("]");
+        return sb.toString();
+    }}
+
+    @Override
+    public void onInitialize() {{
+        try {{
+            FabricLoader.getInstance().invokeEntrypoints("gather_unwrap", Runnable.class, Runnable::run);
+            throw new AssertionError("gather_unwrap did not throw");
+        }} catch (RuntimeException e) {{
+            String actual = render(e);
+            String expected = "{expected_java}".replace("GatherOracle$EqError", "probe.GatherMod$EqError");
+            if (!actual.equals(expected)) {{
+                throw new AssertionError("mismatch vs real 0.20.1:\n  actual:   " + actual + "\n  expected: " + expected);
+            }}
+        }}
+    }}
+}}
+"#
+        ),
+    )
+    .unwrap();
+    let mod_classes = work.0.join("mod_classes");
+    javac(
+        &["-cp", loader],
+        &[mod_src.join("GatherMod.java")],
+        &mod_classes,
+    );
+    let mut entries = vec![(
+        "fabric.mod.json",
+        r#"{"schemaVersion":1,"id":"gather_mod","version":"1.0.0","entrypoints":{"main":["probe.GatherMod"],"gather_unwrap":["probe.GatherMod$E1","probe.GatherMod$E2","probe.GatherMod$E3","probe.GatherMod$E4","probe.GatherMod$E5","probe.GatherMod$E6","probe.GatherMod$E7","probe.GatherMod$E8"]}}"#.as_bytes().to_vec(),
+    )];
+    for cls in [
+        "probe/GatherMod.class",
+        "probe/GatherMod$EqError.class",
+        "probe/GatherMod$E1.class",
+        "probe/GatherMod$E2.class",
+        "probe/GatherMod$E3.class",
+        "probe/GatherMod$E4.class",
+        "probe/GatherMod$E5.class",
+        "probe/GatherMod$E6.class",
+        "probe/GatherMod$E7.class",
+        "probe/GatherMod$E8.class",
+    ] {
+        entries.push((cls, fs::read(mod_classes.join(cls)).unwrap()));
+    }
+    let mod_jar = work.0.join("gather-mod.jar");
+    fs::write(&mod_jar, jar(&entries)).unwrap();
+    let rep = launch(&inputs, "main", std::slice::from_ref(&mod_jar));
+    assert_eq!(rep["verdict"], "ran-clean", "{rep}");
+    assert_eq!(counted(&rep), BTreeMap::new(), "{rep}");
+}
