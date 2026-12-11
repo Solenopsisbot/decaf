@@ -437,6 +437,12 @@ pub(crate) fn static_call(
     let [registry, id_or_key, value] = args else {
         return Some(host.unknown_host_call(r));
     };
+    // `registerForHolder` is `MappedRegistry.register`, which starts with
+    // `Objects.requireNonNull(value)`: a null value throws and registers nothing, so the call
+    // is counted and nothing is recorded or bound (r22 review M1, as `register` does, r21 FU1).
+    if matches!(value, Value::Ref(None)) {
+        return Some(host.unknown_host_call(r));
+    }
     // MappedRegistry.register binds both the key and value before returning;
     // the returned reference is therefore bound in every loader.
     let answer = match r.descriptor.as_str() {
@@ -1289,6 +1295,52 @@ mod tests {
             host.unknown_host_call_count(),
             before + 1,
             "getKey(null) answered"
+        );
+    }
+
+    /// `Registry.registerForHolder(registry, id, null)`, by both 26.3 overloads: it is
+    /// `MappedRegistry.register`, which throws on a null value and registers nothing. The host
+    /// counts the call, answers no holder, and records nothing (r22 review M1).
+    #[test]
+    fn a_null_holder_registration_is_counted_and_records_nothing() {
+        let mut host = StdHost::new();
+        let stat = crate::host_registry::registry("minecraft:custom_stat");
+        let id = crate::host_ids::identifier("demo", "n");
+        let key = host_ids::resource_key(
+            &host_ids::registry_key_of("minecraft:custom_stat"),
+            &id,
+            Some("demo:n".to_owned()),
+        );
+        for (descriptor, key_arg) in [
+            (
+                "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;",
+                id.clone(),
+            ),
+            (
+                "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;",
+                key.clone(),
+            ),
+        ] {
+            let before = host.unknown_host_call_count();
+            let answer = host.invoke(
+                &method("registerForHolder", descriptor),
+                &[stat.clone(), key_arg, Value::Ref(None)],
+            );
+            assert!(
+                !matches!(&answer, Ok(Value::Host(handle)) if handle.kind() == HostKind::RegistryHolder),
+                "registerForHolder{descriptor} with null answered a holder: {answer:?}"
+            );
+            assert_eq!(
+                host.unknown_host_call_count(),
+                before + 1,
+                "registerForHolder{descriptor} with null was not counted"
+            );
+        }
+        assert!(
+            host.registrations()
+                .iter()
+                .all(|entry| entry.id != "demo:n"),
+            "a null holder registration was recorded"
         );
     }
 

@@ -125,9 +125,9 @@ pub struct State {
     /// too ([`State::pin_current_player`]). The next life's object, or the player leaving
     /// ([`State::player_left`]), releases it, as vanilla drops the old object.
     player_pins: BTreeMap<u128, PlayerPin>,
-    /// Between [`State::end_server`] and the next server's [`State::set_player_list_class`]:
-    /// no server runs, so no player is a running server's `ServerPlayer` (none crosses as one,
-    /// none is held) and the list has no class.
+    /// Between [`State::end_server`] and the next [`State::start_server`]: no server runs, so
+    /// nothing of a server's crosses (`encode_value` refuses it, counted), no player is held,
+    /// the list has no class, and naming one is refused. A new `State` counts as running.
     server_stopped: bool,
     /// Strong JVM roots for `HostKind::DeferredWork` `CompletableFuture`s and their JDK
     /// `AsyncRun`/`AsyncSupply` runners queued by `ParallelDispatchEvent#enqueueWork`, keyed by
@@ -1188,44 +1188,92 @@ impl State {
     /// Say which server runs, so the server's player list (`game/player-list`, the object
     /// `MinecraftServer#getPlayerList` answers) crosses as the exact class vanilla 26.3 makes:
     /// `IntegratedPlayerList` in a single player game, `DedicatedPlayerList` on a dedicated
-    /// server. The server builds one in its constructor and keeps it in a final field for its
-    /// whole life, so the object is pinned for the session; neither class (nor `PlayerList`)
-    /// overrides `toString`, `equals` or `hashCode`, or implements an interface (javap, 26.3
-    /// server and client jars), so it has `Object`'s identity semantics.
+    /// server. The server holds one in `MinecraftServer.playerList` for its whole run: the field
+    /// is not final, but `setPlayerList` assigns it once, while the server starts
+    /// (`DedicatedServer#initServer`, the `IntegratedServer` constructor), and nothing assigns
+    /// it again. So the object is pinned for the server's run. Neither class, nor
+    /// `PlayerList`, overrides `toString`, `equals` or `hashCode` (javap, 26.3 server and
+    /// client jars), so the list has `Object`'s identity semantics. On NeoForge `PlayerList`
+    /// also implements `IPlayerListExtension`, whose defaults override none of the three.
     ///
-    /// **Hand-off (gamemodels r22).** The in-game embedder says this at each server's start,
-    /// before its first firing, from the same fact that names the server
-    /// (`EventFacade::dedicated`): once on a dedicated server, once per world in a client. Until
-    /// it does, the list crosses as it did before r22 (a carrier of `PlayerList`, whose
-    /// `getClass()` is counted). The class is fixed for the server once said: an object must not
-    /// change class, so saying the other kind is refused with the reason and the class said
-    /// first stays. After [`Self::end_server`] the next server is named afresh, and naming it
-    /// first lets go of anything of the stopped server's that crossed in between, so the new
-    /// server's list and players are new objects.
+    /// **Hand-off (gamemodels r22).** The in-game embedder names the server through
+    /// [`Self::start_server`] at each server's start. Until a server is named, the list crosses
+    /// as it did before r22: a carrier of `PlayerList`, whose `getClass()` is counted. Naming
+    /// the same kind again while the server runs is a no-op, so an embedder may say it at each
+    /// firing.
+    ///
+    /// Refused (the reason comes back, and is already counted, so the embedder must not count
+    /// it again):
+    /// - the other kind: an object must not change class, so the kind said first stays;
+    /// - any kind while the list has already crossed as a carrier of this server (review M3):
+    ///   that object stays the list, so it stays a carrier, never pinned as the exact class;
+    /// - any kind after [`Self::end_server`] (review M2): only [`Self::start_server`] starts
+    ///   the next server, so a late firing or a client-side caller naming a server never
+    ///   re-opens the stopped one.
     #[allow(
         dead_code,
         reason = "hand-off API (bridge.md, r22): the in-game embedder calls it; tests drive it here"
     )]
     pub fn set_player_list_class(&mut self, dedicated: bool) -> Result<(), String> {
-        if self.server_stopped {
-            self.release_server_models();
-            self.server_stopped = false;
-        }
         let class = if dedicated {
             DEDICATED_PLAYER_LIST
         } else {
             INTEGRATED_PLAYER_LIST
         };
+        if self.server_stopped {
+            return Err(self.counted_refusal(format!(
+                "the server was named as a {class} after its server stopped; only start_server \
+                 starts the next server"
+            )));
+        }
         match self.player_list_class {
+            None if self.player_list_crossed() => Err(self.counted_refusal(format!(
+                "the server's player list already crossed as a carrier of PlayerList; it stays \
+                 that object, so it was not named a {class}"
+            ))),
             None => {
                 self.player_list_class = Some(class);
                 Ok(())
             }
             Some(said) if said == class => Ok(()),
-            Some(said) => Err(format!(
+            Some(said) => Err(self.counted_refusal(format!(
                 "the session's player list is a {said}; the server was named as a {class}"
-            )),
+            ))),
         }
+    }
+
+    /// **Hand-off (gamemodels r22, review M2).** A server starts: the in-game embedder calls
+    /// this at each server's start, before the server's first firing (its command registration
+    /// included), with the fact that names it (`EventFacade::dedicated`). It is the one way to
+    /// start the server after [`Self::end_server`]: it clears the stop, lets go of anything of
+    /// the stopped server's still known (nothing crosses between two servers, so this is a
+    /// guard), and names the server's player list ([`Self::set_player_list_class`], whose
+    /// refusals it returns). On a `State` that never stopped a server it only names the list,
+    /// so the first server may start either way.
+    #[allow(
+        dead_code,
+        reason = "hand-off API (bridge.md, r22): the in-game embedder calls it; tests drive it here"
+    )]
+    pub fn start_server(&mut self, dedicated: bool) -> Result<(), String> {
+        if self.server_stopped {
+            self.release_server_models();
+            self.server_stopped = false;
+        }
+        self.set_player_list_class(dedicated)
+    }
+
+    /// Count a refusal the bridge itself makes for an embedder's call, and give its reason
+    /// back.
+    fn counted_refusal(&mut self, reason: String) -> String {
+        self.refusals.push(reason.clone());
+        reason
+    }
+
+    /// Whether the server's player list has a live handle: one that crossed while no class was
+    /// said, so a carrier. One lookup by kind and key, as a crossing finds it.
+    fn player_list_crossed(&self) -> bool {
+        let list = Value::Host(HostRef::new(HostKind::GameSingleton, PLAYER_LIST_KEY));
+        self.handles.id(&list).is_some()
     }
 
     /// The exact class a game-model handle crosses as, when the handle says which object it is
@@ -1237,7 +1285,8 @@ impl State {
     ///   `#respawn`). A player whose session is unknown (`game/player/<uuid>`) may be any of
     ///   their objects, so it stays a carrier, its identity counted.
     ///
-    /// Between two servers ([`Self::end_server`]) neither: no server holds them.
+    /// Between two servers ([`Self::end_server`]) neither: no server holds them, and
+    /// `encode_value` refuses them before asking.
     fn exact_game_class(&self, handle: &HostRef) -> Option<&'static str> {
         if self.server_stopped {
             return None;
@@ -1327,17 +1376,22 @@ impl State {
     /// host keys every world's alike (`game/player-list`, `game/player/<uuid>/<session>.<life>`),
     /// so without this world 2 would be handed world 1's objects. Every handle that ends with
     /// the server ([`ends_with_the_server`]: its list, players, entities, levels, registry
-    /// access, ...) goes, with its session pin; every held player life goes; the list's class
-    /// is unsaid. Until the next server is named
-    /// ([`Self::set_player_list_class`]) no player crosses as a `ServerPlayer` or is held. A mod
-    /// that kept a stopped world's object still has it; handed back, the bridge no longer knows
-    /// it and refuses, where vanilla would answer from a dead server. Answers how many handles
-    /// went.
+    /// access, transients, command dispatcher, ...) goes, with its session pin; every held
+    /// player life goes; the list's class is unsaid; and the host forgets the server's state
+    /// (`StdHost::end_server`: its saved data, levels, command tree, players' menus and
+    /// attachments, levels' streams). A mod that kept a stopped world's object still has it;
+    /// handed back, the bridge no longer knows it and refuses, where vanilla would answer from a
+    /// dead server. Answers how many handles went.
+    ///
+    /// Until the next [`Self::start_server`] nothing of a server's crosses: a late firing that
+    /// hands out a player, the list, a level or any other object of the server is refused at
+    /// the crossing, and counted when the refusal is thrown, and naming a server
+    /// ([`Self::set_player_list_class`]) is refused and counted. So nothing re-pins the stopped
+    /// world.
     ///
     /// One hook for both lanes: the in-game embedder calls it once per integrated
-    /// `SERVER_STOPPED`, after the listeners ran, on the owner thread (`embed::run_listeners`).
-    /// The host's rule already names `game/server`; the in-game lane's own per-server kind (the
-    /// `CommandBuildContext`) joins [`ends_with_the_server`] when the branches meet
+    /// `SERVER_STOPPED`, after the listeners ran (after `java_server_stopped`), on the owner
+    /// thread (`embed::run_listeners`). Calling it again before the next start releases nothing
     /// (docs/hotspot/bridge.md, "Hand-off: the player list and server players").
     #[allow(
         dead_code,
@@ -1345,6 +1399,7 @@ impl State {
     )]
     pub fn end_server(&mut self) -> usize {
         let released = self.release_server_models();
+        self.backend.host().end_server();
         self.player_list_class = None;
         self.server_stopped = true;
         released
@@ -2601,6 +2656,19 @@ impl State {
                 return self.boxed(env, which, argument.as_jni());
             }
             _ => {}
+        }
+        // Between two servers (`end_server` .. `start_server`) nothing of a server's crosses:
+        // a late firing's player, list, level or connection would be a stopped server's
+        // object, and crossing it would mint or pin it for no running server (review M2). The
+        // thrown refusal is counted.
+        if self.server_stopped
+            && let Value::Host(handle) = &value
+            && ends_with_the_server(handle)
+        {
+            return Err(Fail::Refuse(format!(
+                "{handle:?} crossed after its server stopped; no server runs until the next \
+                 start_server"
+            )));
         }
         if let Some(id) = self.handles.id(&value) {
             let obj = self.object_for(env, id)?;
@@ -4968,12 +5036,13 @@ const PLAYER_PREFIX: &str = "game/player/";
 const SERVER_PLAYER: &str = "net/minecraft/server/level/ServerPlayer";
 
 /// Whether `handle` is one of the running server's own objects, which the next server makes
-/// anew ([`State::end_server`]): the host's rule for its game objects
-/// ([`horizon_native_java::ends_with_the_server`]: the server and its player list, players,
-/// entities, levels, commands, rules, registry access, saved data, world borders, recipe
-/// manager and data-pack registries). The in-game lane adds the bridge's own per-server kinds
-/// here (the `CommandBuildContext`). Statics, built-in registries and their entries, values
-/// and the client's objects stay.
+/// anew ([`State::end_server`]): the host's rule ([`horizon_native_java::ends_with_the_server`]:
+/// the server and its player list, players, entities, levels, commands, rules, registry
+/// access, saved data, world borders, recipe manager, data-pack registries, its transients
+/// (connections, stacks, damage sources, block hits, ...), and its command dispatcher, build
+/// context and command runs). The bridge has no per-server kind of its own. Statics, built-in
+/// registries and their entries, values and the client's objects (the client's dispatcher
+/// included) stay.
 fn ends_with_the_server(handle: &HostRef) -> bool {
     horizon_native_java::ends_with_the_server(handle)
 }
@@ -5164,7 +5233,7 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
         pin: PinPolicy::WhenHostStronglyReachable(
             "pinned per life, not for the session (State::player_pins): the game holds the current life's object in PlayerList.players until the next life (respawn, End exit) or the logout (State::player_left)",
         ),
-        why: "javap 26.3 server jar: super=Player -> Avatar -> LivingEntity -> Entity -> Object, all shims; every interface in the closure is a game or Fabric-injected shim (ContainerUser, Attackable, WaypointTransmitter, Waypoint, Nameable, EntityAccess, UniquelyIdentifyable, ScoreHolder, SyncedDataHolder, DataComponentGetter, ItemOwner, SlotProvider, DebugValueSource, TypedInstance; AttachmentTarget, EntityLoadData, PermissionContextOwner, PacketContextProvider), 0 non-shim defaults; toString/equals/hashCode are Entity's shim bridge stubs, which the host's entity model answers (equals and hashCode by entity id)",
+        why: "javap 26.3 server jar: super=Player -> Avatar -> LivingEntity -> Entity -> Object, all shims; every interface in the closure is a game or Fabric-injected shim (ContainerUser, Attackable, WaypointTransmitter, Waypoint, Nameable, EntityAccess, UniquelyIdentifyable, ScoreHolder, SyncedDataHolder, DataComponentGetter, ItemOwner, SlotProvider, DebugValueSource, TypedInstance; AttachmentTarget, EntityLoadData, PermissionContextOwner, PacketContextProvider), 0 non-shim defaults; on NeoForge 26.3.0.101 Entity extends AttachmentHolder and the chain implements IEntityExtension, ILivingEntityExtension and IPlayerExtension, all NeoForge shims that override none of toString/equals/hashCode; toString/equals/hashCode are Entity's shim bridge stubs, which the host's entity model answers (equals and hashCode by entity id)",
     },
 ];
 
@@ -5748,16 +5817,16 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: INTEGRATED_PLAYER_LIST,
         pin: PinPolicy::Always(
-            "pinned: MinecraftServer.playerList is set once in the server's constructor and held for the server's life, and a session lasts one server",
+            "pinned for the server's run: MinecraftServer.playerList is not final, but setPlayerList assigns it once while the server starts (DedicatedServer#initServer, the IntegratedServer constructor) and nothing assigns it again; State::end_server lets go of it when the server stops",
         ),
-        why: "javap 26.3 client jar: super=PlayerList -> Object, both shims; no interfaces anywhere; no toString/equals/hashCode on either",
+        why: "javap 26.3 client jar: super=PlayerList -> Object, both shims; no interfaces on vanilla/Fabric 26.3, while on NeoForge 26.3.0.101 PlayerList implements IPlayerListExtension, a NeoForge shim; no toString/equals/hashCode on either class, PlayerList or the extension",
     },
     ExactShimEntry {
         class: DEDICATED_PLAYER_LIST,
         pin: PinPolicy::Always(
-            "pinned: MinecraftServer.playerList is set once in the server's constructor and held for the server's life, and a session lasts one server",
+            "pinned for the server's run: MinecraftServer.playerList is not final, but setPlayerList assigns it once while the server starts (DedicatedServer#initServer, the IntegratedServer constructor) and nothing assigns it again; State::end_server lets go of it when the server stops",
         ),
-        why: "javap 26.3 server jar: super=PlayerList -> Object, both shims; no interfaces anywhere; no toString/equals/hashCode on either",
+        why: "javap 26.3 server jar: super=PlayerList -> Object, both shims; no interfaces on vanilla/Fabric 26.3, while on NeoForge 26.3.0.101 PlayerList implements IPlayerListExtension, a NeoForge shim; no toString/equals/hashCode on either class, PlayerList or the extension",
     },
 ];
 

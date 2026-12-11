@@ -3119,8 +3119,8 @@ fn fabric_arguments(shape: Shape, firing: &EventFiring) -> Result<Vec<Value>, Na
             ]
         }
         Shape::ClientCommands => vec![
-            crate::host_brigadier::dispatcher(),
-            crate::host_brigadier::build_context(),
+            crate::host_brigadier::client_dispatcher(),
+            crate::host_brigadier::client_build_context(),
         ],
         Shape::Minecraft => vec![crate::game_object::client_value(
             crate::client_surface::MINECRAFT.into(),

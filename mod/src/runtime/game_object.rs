@@ -748,10 +748,25 @@ pub(crate) const REGISTRY_METHODS: Methods = Methods {
 ///   built-in one: a data-pack registry (`minecraft:enchantment`, worldgen) is the world's,
 ///   while the access hands out `BuiltInRegistries`' own object for a built-in one, which
 ///   lives for the JVM.
+/// - Its transients (`HostKind::GameTransient` under `game/`): a player's connection
+///   (`game/connection/<uuid>`, `ServerPlayer.connection`) and packet sender, the stacks the
+///   façade reads out of its players and levels (`game/stack/<uuid>/...`), damage sources
+///   (`game/damage/`), block hits (`game/block-hit/`), the menus' slot accesses and the
+///   firings' opaque and unknown objects (`game/<what>/0`, `game/unknown/...`). Each is made
+///   by this server's game, and its key names what of the server it reads (a player's
+///   connection by UUID, a stack by player and slot), so world 2 would answer a world-1
+///   object's calls from world 2's state.
+/// - Its command objects (`host_brigadier::is_servers`): the dispatcher and build context its
+///   `Commands` holds (keyed apart from the client's), and the contexts and sources of its
+///   command runs.
 ///
 /// Built-in registry entries (`game/item/`, `game/block/`, `game-rule/`, ...), value objects,
-/// transients and every client object stay: none of them is the server's.
+/// the arena's command nodes, builders, argument types and permissions, and every client
+/// object (the client's dispatcher, `client/stack/`, ...) stay: none of them is the server's.
 pub fn ends_with_the_server(handle: &HostRef) -> bool {
+    if crate::runtime::host_brigadier::is_servers(handle) {
+        return true;
+    }
     let Some(rest) = handle.key().strip_prefix("game/") else {
         return false;
     };
@@ -773,7 +788,57 @@ pub fn ends_with_the_server(handle: &HostRef) -> bool {
         HostKind::GameRegistryObject => {
             family == "registry" && !crate::runtime::host_registry::is_stable_built_in(key)
         }
+        HostKind::GameTransient => true,
         _ => false,
+    }
+}
+
+impl crate::runtime::StdHost {
+    /// The running server stopped: forget what this host knew of it, so the next server (in a
+    /// client, the next world's new `IntegratedServer`) starts from none of it, as vanilla's
+    /// does. The HotSpot bridge calls this from its own `end_server`, which lets go of every
+    /// handle [`ends_with_the_server`] names; this is the host's half, the state those handles
+    /// read.
+    ///
+    /// Forgotten, each because the next server builds its own:
+    /// - the saved data the storage holds by type id (a new `SavedDataStorage`);
+    /// - the server levels the firings named (`MinecraftServer#createLevels`);
+    /// - the command tree's root and the runs of the server's commands (a new `Commands`
+    ///   dispatcher, `brigadier::BrigadierState::end_server`);
+    /// - every player's menu state, menu facts, open block use, block hits and taking slots
+    ///   (new `ServerPlayer`s, `StdHost::reset_player_menus`);
+    /// - every player's NeoForge attachment values (`StdHost::reset_attachment_values`);
+    /// - the server levels' seeded `random` and `soundSeedGenerator` copies, which unmarks the
+    ///   unknown server streams (`StdHost::forget_unknown_server_sound_streams`): the next
+    ///   server's levels are new streams, which draw from a live host or count until seeded;
+    /// - the sound facts of the server's entities and players (`game/...` markers).
+    ///
+    /// Kept, because they are the jar's or the process's, not the server's: registrations,
+    /// built-in registries, `SavedDataType`s, attachment types, the brigadier arena (ids are
+    /// never reused), every client object and state (the client's level streams, camera and
+    /// player), the call and counted-call logs, payload registrations and the frames the game
+    /// already exchanged, and the jar's heap. Seeded capabilities are the embedder's adapter
+    /// state, which it seeds and owns.
+    pub fn end_server(&mut self) {
+        self.saved_data.end_server();
+        self.levels.clear();
+        self.brigadier.end_server();
+        self.reset_player_menus();
+        self.block_use.facts.clear();
+        self.block_use.block_hits.clear();
+        self.block_use.active_use = None;
+        self.block_use.taking.clear();
+        self.reset_attachment_values();
+        self.level_sound
+            .level_random_handles
+            .retain(|level, _| !level.starts_with("game/level/"));
+        self.level_sound
+            .level_sound_seeds
+            .retain(|level, _| !level.starts_with("game/level/"));
+        self.forget_unknown_server_sound_streams();
+        self.level_sound
+            .entity_facts
+            .retain(|entity, _| !entity.starts_with("game/"));
     }
 }
 
@@ -825,9 +890,38 @@ mod tests {
             "game/saved-data/storage",
             "game/world-border/minecraft:overworld",
             "game/recipe-manager",
+            "game/damage/1",
+            "game/damage/minecraft:generic",
+            "game/connection/00000000000000000000000000000001",
+            "game/packet-sender/00000000000000000000000000000001",
+            "game/stack/00000000000000000000000000000001/main",
+            "game/block-hit/1,2,3/UP",
+            "game/unknown/hand",
+            "game/entity-hit/0",
         ] {
             assert!(ends(marker), "{marker} outlived its server");
         }
+        // The server's command objects end with it; the client's dispatcher and build
+        // context, and the arena's nodes and permission values, stay.
+        let brigadier = |value: Value| match value {
+            Value::Host(handle) => ends_with_the_server(&handle),
+            other => panic!("{other:?} is no handle"),
+        };
+        assert!(brigadier(crate::runtime::host_brigadier::dispatcher()));
+        assert!(brigadier(crate::runtime::host_brigadier::build_context()));
+        assert!(brigadier(crate::runtime::host_brigadier::context(3)));
+        assert!(brigadier(crate::runtime::host_brigadier::source(3, 0)));
+        assert!(!brigadier(crate::runtime::host_brigadier::client_dispatcher()));
+        assert!(!brigadier(crate::runtime::host_brigadier::client_build_context()));
+        assert!(!brigadier(crate::runtime::host_brigadier::node(
+            0,
+            crate::runtime::host_brigadier::ROOT,
+            ""
+        )));
+        assert!(!brigadier(crate::runtime::host_brigadier::permission(
+            crate::runtime::host_brigadier::REQUIRES,
+            2
+        )));
         for marker in [
             "game/registry/minecraft:item",
             "game/registry/minecraft:block",
@@ -836,13 +930,73 @@ mod tests {
             "game/block/minecraft:stone",
             "game-rule/minecraft:keep_inventory",
             "block-pos/1,2,3",
-            "game/damage/1",
+            "client/stack/main",
             "client/level",
             "client/player",
             "client/minecraft",
         ] {
             assert!(!ends(marker), "{marker} ended with the server");
         }
+    }
+
+    /// A stopped server's state is the host's no longer (`StdHost::end_server`): its levels,
+    /// its players' menu facts, its levels' seeded streams and its entities' sound facts go,
+    /// while the client's level streams and facts stay.
+    #[test]
+    fn the_host_forgets_a_stopped_servers_state() {
+        let mut host = crate::runtime::StdHost::new();
+        host.levels.push(crate::runtime::events::FacadeLevel {
+            id: "minecraft:overworld".into(),
+            ..Default::default()
+        });
+        host.block_use
+            .facts
+            .insert(1, crate::runtime::live_menu::MenuPlayerFacts::default());
+        host.seed_server_level_randoms("minecraft:overworld", 1, 2);
+        host.seed_client_level_randoms(3, 4);
+        host.mark_sound_stream_unknown(crate::runtime::level_sound::ANY_SERVER_LEVEL_SOUND_STREAM);
+        let player = "game/player/00000000000000000000000000000001/1.0";
+        host.set_entity_sound_facts(player, Default::default());
+        host.set_entity_sound_facts("client/player", Default::default());
+
+        host.end_server();
+
+        assert!(host.levels.is_empty(), "the stopped server's levels stayed");
+        assert!(
+            host.block_use.facts.is_empty(),
+            "a stopped player's facts stayed"
+        );
+        let server_level = "game/level/minecraft:overworld";
+        assert!(
+            !host
+                .level_sound
+                .level_random_handles
+                .contains_key(server_level)
+        );
+        assert!(
+            !host
+                .level_sound
+                .level_sound_seeds
+                .contains_key(server_level)
+        );
+        assert!(
+            host.sound_stream_known(server_level),
+            "the next server's level stream stayed unknown"
+        );
+        assert!(!host.level_sound.entity_facts.contains_key(player));
+        // The client's own stay.
+        let client_level = crate::runtime::client_surface::LEVEL;
+        assert!(
+            host.level_sound
+                .level_random_handles
+                .contains_key(client_level)
+        );
+        assert!(
+            host.level_sound
+                .level_sound_seeds
+                .contains_key(client_level)
+        );
+        assert!(host.level_sound.entity_facts.contains_key("client/player"));
     }
 
     /// Every family names its kind; text of no game family names none.

@@ -269,8 +269,13 @@ struct Builder {
 #[derive(Clone, Debug, Default)]
 pub struct BrigadierState {
     nodes: Vec<TreeNode>,
-    /// The dispatcher's root, once something touched it.
+    /// The server dispatcher's root, once something touched it: the tree
+    /// [`StdHost::command_tree`] reads.
     root: Option<usize>,
+    /// The client dispatcher's root (a client command API's, `host_brigadier::client_dispatcher`),
+    /// once something touched it. Its own tree, as in the game: Fabric's `ClientCommandManager`
+    /// dispatcher is not the server's `Commands` dispatcher, so neither sees the other's nodes.
+    client_root: Option<usize>,
     builders: BTreeMap<usize, Builder>,
     next_builder: usize,
     arguments: Vec<ArgumentKind>,
@@ -311,6 +316,23 @@ struct KeptRun {
 /// ([`NativeJar::check_requirement_in`], [`NativeJar::run_command_in`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandDispatch(usize);
+
+impl BrigadierState {
+    /// The server stopped (`StdHost::end_server`): the next server's `Commands` builds a new
+    /// dispatcher, so its tree starts at a new root, and no run of the stopped server is
+    /// running or kept (their contexts and sources were the server's,
+    /// `host_brigadier::is_servers`). The arena, the builders, the argument types, the
+    /// permission and exception objects and the serials stay: a node's id is never reused, so
+    /// a node a mod kept from the stopped server's tree is still that node, never one of the
+    /// next tree's, and the next run's serial is never an old run's.
+    ///
+    /// The client dispatcher's tree is the client connection's, not the server's: it stays.
+    pub(crate) fn end_server(&mut self) {
+        self.root = None;
+        self.exec = None;
+        self.kept.clear();
+    }
+}
 
 impl StdHost {
     /// A new command dispatch on this host.
@@ -664,12 +686,29 @@ impl BrigadierState {
         handles::node(id, kind, name)
     }
 
+    /// The server dispatcher's root.
     fn root(&mut self) -> Result<usize, NativeError> {
         match self.root {
             Some(root) => Ok(root),
             None => {
                 let root = self.push_node(TreeNode::new(NodeKind::Root))?;
                 self.root = Some(root);
+                Ok(root)
+            }
+        }
+    }
+
+    /// The root of `dispatcher`'s own tree: the client's for the client dispatcher, the
+    /// server's for any other.
+    fn dispatcher_root(&mut self, dispatcher: &Value) -> Result<usize, NativeError> {
+        if !handles::is_client_dispatcher(dispatcher) {
+            return self.root();
+        }
+        match self.client_root {
+            Some(root) => Ok(root),
+            None => {
+                let root = self.push_node(TreeNode::new(NodeKind::Root))?;
+                self.client_root = Some(root);
                 Ok(root)
             }
         }
@@ -796,7 +835,7 @@ impl BrigadierState {
             return self.build(id);
         }
         if handles::is(value, HostKind::BrigadierDispatcher) {
-            return self.root();
+            return self.dispatcher_root(value);
         }
         Err(NativeError::UnknownHostCall(r.clone()))
     }
@@ -1602,7 +1641,7 @@ impl StdHost {
             return self.permission_call(r, receiver, args);
         }
         if handles::is(receiver, HostKind::BrigadierDispatcher) {
-            return Some(self.dispatcher_call(r, args));
+            return Some(self.dispatcher_call(r, receiver, args));
         }
         if let Some(id) = handles::builder_id(receiver) {
             return Some(self.builder_call(r, id, receiver, args));
@@ -1743,8 +1782,13 @@ impl StdHost {
         }
     }
 
-    /// `CommandDispatcher` members.
-    fn dispatcher_call(&mut self, r: &MethodRef, args: &[Value]) -> Result<Value, NativeError> {
+    /// `CommandDispatcher` members, on `dispatcher`'s own tree.
+    fn dispatcher_call(
+        &mut self,
+        r: &MethodRef,
+        dispatcher: &Value,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
         match r.name.as_str() {
             "register" => {
                 let built = self.brigadier.node_of(
@@ -1752,12 +1796,12 @@ impl StdHost {
                         .ok_or_else(|| NativeError::UnknownHostCall(r.clone()))?,
                     r,
                 )?;
-                let root = self.brigadier.root()?;
+                let root = self.brigadier.dispatcher_root(dispatcher)?;
                 self.brigadier.add_child(root, built, 0)?;
                 Ok(self.brigadier.node_value(built))
             }
             "getRoot" => {
-                let root = self.brigadier.root()?;
+                let root = self.brigadier.dispatcher_root(dispatcher)?;
                 Ok(self.brigadier.node_value(root))
             }
             _ => Err(NativeError::UnknownHostCall(r.clone())),
@@ -2531,6 +2575,101 @@ mod tests {
         let set = &tree.nodes[home.children[0]];
         assert_eq!(set.kind, NodeKind::Literal("set".into()));
         assert_eq!(set.command, None);
+    }
+
+    /// A stopped server's dispatcher is not the next one's (`StdHost::end_server`): the next
+    /// server's tree starts at a new root, which holds only what the next registration adds,
+    /// while a node kept from the stopped tree is still that node.
+    #[test]
+    fn the_next_servers_dispatcher_starts_a_new_tree() {
+        const DISPATCHER: &str = "com/mojang/brigadier/CommandDispatcher";
+        const GET_ROOT: &str = "()Lcom/mojang/brigadier/tree/RootCommandNode;";
+        let mut h = host();
+        let home = literal(&mut h, "home");
+        let kept = register(&mut h, &home);
+        let dispatcher = handles::dispatcher();
+        let first_root = call(&mut h, DISPATCHER, "getRoot", GET_ROOT, &dispatcher, &[]);
+        assert!(handles::node_id(&first_root).is_some());
+        h.end_server();
+        assert!(
+            h.command_tree().roots().next().is_none(),
+            "the old tree stayed"
+        );
+        let spawn = literal(&mut h, "spawn");
+        register(&mut h, &spawn);
+        let second_root = call(&mut h, DISPATCHER, "getRoot", GET_ROOT, &dispatcher, &[]);
+        assert_ne!(first_root, second_root, "the next server got the old root");
+        let tree = h.command_tree();
+        let names: Vec<_> = tree.roots().map(|(_, node)| node.kind.clone()).collect();
+        assert_eq!(names, [NodeKind::Literal("spawn".into())]);
+        // The kept node is still `home`, never a node of the next tree.
+        let kept_id = handles::node_id(&kept).expect("register answers the node");
+        assert_eq!(
+            h.brigadier.nodes[kept_id].kind,
+            NodeKind::Literal("home".into())
+        );
+        assert_ne!(Some(kept_id), handles::node_id(&second_root));
+    }
+
+    /// The client dispatcher is not the server's: Fabric's `ClientCommandManager` builds its
+    /// own `CommandDispatcher`, apart from the server `Commands`'. Each has its own root, a
+    /// walk of one never meets the other's commands, the server tree the host reports holds
+    /// only the server's, and a server stop leaves the client's tree.
+    #[test]
+    fn the_client_dispatcher_has_its_own_tree() {
+        const DISPATCHER: &str = "com/mojang/brigadier/CommandDispatcher";
+        const GET_ROOT: &str = "()Lcom/mojang/brigadier/tree/RootCommandNode;";
+        const GET_CHILDREN: &str = "()Ljava/util/Collection;";
+        const NODE: &str = "com/mojang/brigadier/tree/CommandNode";
+        let mut h = host();
+        let server = handles::dispatcher();
+        let client = handles::client_dispatcher();
+        let home = literal(&mut h, "home");
+        register(&mut h, &home);
+        let ping = literal(&mut h, "ping");
+        call(
+            &mut h,
+            DISPATCHER,
+            "register",
+            REGISTER,
+            &client,
+            std::slice::from_ref(&ping),
+        );
+        let server_root = call(&mut h, DISPATCHER, "getRoot", GET_ROOT, &server, &[]);
+        let client_root = call(&mut h, DISPATCHER, "getRoot", GET_ROOT, &client, &[]);
+        assert_ne!(server_root, client_root, "the two dispatchers share a root");
+        let names = |h: &mut StdHost, root: &Value| {
+            let id = handles::node_id(root).expect("a root node");
+            h.brigadier.nodes[id]
+                .children
+                .iter()
+                .map(|&child| h.brigadier.nodes[child].kind.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&mut h, &server_root),
+            [NodeKind::Literal("home".into())]
+        );
+        assert_eq!(
+            names(&mut h, &client_root),
+            [NodeKind::Literal("ping".into())]
+        );
+        // `getChildren` answers each root's own children.
+        let before = h.unknown_host_call_count();
+        let children = call(&mut h, NODE, "getChildren", GET_CHILDREN, &server_root, &[]);
+        assert_ne!(children, Value::Ref(None));
+        assert_eq!(h.unknown_host_call_count(), before);
+        let tree = h.command_tree();
+        let reported: Vec<_> = tree.roots().map(|(_, node)| node.kind.clone()).collect();
+        assert_eq!(reported, [NodeKind::Literal("home".into())]);
+        // The server stops; the client's tree is the connection's, and stays.
+        h.end_server();
+        let client_again = call(&mut h, DISPATCHER, "getRoot", GET_ROOT, &client, &[]);
+        assert_eq!(client_again, client_root);
+        assert_eq!(
+            names(&mut h, &client_again),
+            [NodeKind::Literal("ping".into())]
+        );
     }
 
     #[test]

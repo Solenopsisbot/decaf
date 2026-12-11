@@ -43,6 +43,10 @@ mod interner;
 mod jar_bytes;
 mod jar_classes;
 pub use game_object::ends_with_the_server;
+/// The running server's command dispatcher and build context, as the host hands them out
+/// (`Commands#getDispatcher`, the command registration callbacks), for an embedder that checks
+/// what ends with the server.
+pub use host_brigadier::{build_context as server_build_context, dispatcher as server_dispatcher};
 use jar_bytes::JarBytes;
 pub use jar_bytes::{is_jar_source_refusal, jar_source_refusals};
 mod pool_text;

@@ -10,9 +10,9 @@
 # unless DECAF_FABRIC_CP says a build already ran, downloads the pinned Fabric shim release
 # (tools/hotspot_parity.py's SHIM_ARCHIVES, SHA-256 checked) and the pinned Fabric API jar
 # (tools/fabric_api.py) while the network is up, then runs the test without the network
-# (`unshare -rn`). It fails, never skips: an unset or missing RUNES_JAR, an input that does not
-# match its pin, a failed test, and a run whose output says `skipped:` (the test's own message
-# when its inputs are missing) all exit non-zero.
+# (`unshare -rn`). It fails, never skips: an unset or missing RUNES_JAR, a resolver class path
+# jar that is missing, an input that does not match its pin, a failed test, and a run whose
+# output says `skipped:` (the test's own message when its inputs are missing) all exit non-zero.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 fail() { echo "gate_runes: $*" >&2; exit 1; }
@@ -29,6 +29,14 @@ if test -z "${DECAF_FABRIC_CP:-}"; then
 fi
 test -n "${DECAF_FABRIC_RESOLVER_CP:-}" || . crates/decaf-hotspot/scripts/fetch_loader.sh scratch/loader scratch/libs \
   || fail "the pinned Fabric loader did not fetch"
+# Every jar on the resolver's class path must be there before the test starts. fetch_loader.sh
+# names the ASM 9.10.1 jars that build.sh (fetch_mixin.sh) puts in scratch/libs without fetching
+# them, so with DECAF_FABRIC_CP pre-set and no build in this tree they may be absent: fail here,
+# naming the jar, rather than inside the test.
+IFS=: read -ra resolver_cp <<< "$DECAF_FABRIC_RESOLVER_CP"
+for jar in "${resolver_cp[@]}"; do
+  test -f "$jar" || fail "DECAF_FABRIC_RESOLVER_CP names $jar, which is missing (run scripts/build.sh, or unset DECAF_FABRIC_CP to build)"
+done
 # The pinned Fabric shim release, the one the board and the pack benches launch with.
 read -r release sha < <(python3 -c "
 import sys; sys.path.insert(0, 'tools'); import hotspot_parity as h

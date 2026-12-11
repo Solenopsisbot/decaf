@@ -19,7 +19,7 @@
 //!
 //! A real JVM, one per process, so each test runs itself in a child process.
 
-use super::{Facts, State, install, retrying, with};
+use super::{Facts, Fail, State, install, retrying, with};
 use crate::facts::Shim;
 use horizon_native_java::{HostKind, HostRef, StdHost, Value};
 use jni::JNIEnv;
@@ -51,6 +51,8 @@ fn write_java(base: &Path, rel: &str, content: &str) -> PathBuf {
 const PLAYER_LIST: &str = "Lnet/minecraft/server/players/PlayerList;";
 const SERVER_PLAYER: &str = "Lnet/minecraft/server/level/ServerPlayer;";
 const SERVER_LEVEL: &str = "Lnet/minecraft/server/level/ServerLevel;";
+const CONNECTION: &str = "Lnet/minecraft/server/network/ServerGamePacketListenerImpl;";
+const DISPATCHER: &str = "Lcom/mojang/brigadier/CommandDispatcher;";
 const UUID: u128 = 0x1234_5678_9abc_def0_1122_3344_5566_7788;
 
 /// The overworld, as every world's integrated server keys it.
@@ -63,6 +65,15 @@ fn overworld() -> Value {
 
 fn player_list() -> Value {
     Value::Host(HostRef::new(HostKind::GameSingleton, "game/player-list"))
+}
+
+/// The player's connection (`ServerPlayer.connection`), as the façade keys it for every
+/// world's player of this UUID: a transient, its own object each time the game makes one.
+fn connection() -> Value {
+    Value::Host(HostRef::new(
+        HostKind::GameTransient,
+        format!("game/connection/{UUID:032x}"),
+    ))
 }
 
 /// The player's object for one session and life, with the entity id the façade knows.
@@ -83,9 +94,19 @@ struct Crossed {
 }
 
 fn cross(env: &mut JNIEnv, value: &Value, descriptor: &str) -> Crossed {
+    try_cross(env, value, descriptor).unwrap_or_else(|e| panic!("{value:?} did not cross: {e}"))
+}
+
+/// Cross `value` where the bridge may refuse it: the refusal's reason, which the bridge throws
+/// as a counted `decaf.rt.Refused` on a real crossing.
+fn try_cross(env: &mut JNIEnv, value: &Value, descriptor: &str) -> Result<Crossed, String> {
     let before = with(|s| s.backend.host().unknown_host_call_count());
     let encoded = retrying(env, |s, env| s.encode_value(env, value.clone(), descriptor));
-    let object = encoded.unwrap_or_else(|e| panic!("{value:?} did not cross: {e:?}"));
+    let object = match encoded {
+        Ok(object) => object,
+        Err(Fail::Refuse(reason)) => return Err(reason),
+        Err(other) => panic!("{value:?} failed: {other:?}"),
+    };
     let counted = with(|s| s.backend.host().unknown_host_call_count()) - before;
     let class = env.get_object_class(&object).unwrap();
     let name = env
@@ -104,12 +125,28 @@ fn cross(env: &mut JNIEnv, value: &Value, descriptor: &str) -> Crossed {
         .unwrap();
     let held = env.new_global_ref(&object).unwrap();
     env.delete_local_ref(object).unwrap();
-    Crossed {
+    Ok(Crossed {
         object: held,
         class,
         identity,
         counted,
+    })
+}
+
+/// What the bridge decodes `object` to when Java hands it back, or the refusal's reason.
+fn hand_back(env: &mut JNIEnv, object: &GlobalRef) -> Result<Value, String> {
+    let decoded = retrying(env, |s, env| {
+        s.decode_value(env, object.as_obj(), "Ljava/lang/Object;")
+    });
+    match decoded {
+        Ok(value) => Ok(value),
+        Err(Fail::Refuse(reason)) => Err(reason),
+        Err(other) => panic!("handing back failed: {other:?}"),
     }
+}
+
+fn refusals() -> usize {
+    with(|s| s.refusals.len())
 }
 
 fn gc(env: &mut JNIEnv) {
@@ -192,6 +229,14 @@ fn with_vm(tag: &str, body: impl FnOnce(&mut JNIEnv) -> Result<(), String>) {
             "net/minecraft/server/level/ServerPlayer.java",
             "package net.minecraft.server.level;\npublic class ServerPlayer extends net.minecraft.world.entity.player.Player { }\n",
         ),
+        (
+            "net/minecraft/server/network/ServerGamePacketListenerImpl.java",
+            "package net.minecraft.server.network;\npublic class ServerGamePacketListenerImpl { }\n",
+        ),
+        (
+            "com/mojang/brigadier/CommandDispatcher.java",
+            "package com.mojang.brigadier;\npublic class CommandDispatcher<S> { }\n",
+        ),
     ] {
         sources.push(write_java(&src, rel, body));
     }
@@ -266,6 +311,8 @@ fn facts() -> Facts {
         "net/minecraft/world/entity/player/Player",
         "net/minecraft/server/level/ServerPlayer",
         "net/minecraft/server/level/ServerLevel",
+        "net/minecraft/server/network/ServerGamePacketListenerImpl",
+        "com/mojang/brigadier/CommandDispatcher",
     ] {
         facts.insert_class(name, Shim::default());
     }
@@ -321,7 +368,7 @@ fn the_player_list_crosses_as_the_servers_exact_pinned_class() {
             assert_eq!(first.counted, 0, "{class}: counted");
             assert!(session_pinned(&player_list()), "{class}: not pinned");
             let identity = first.identity;
-            // The test lets go of it: the pin keeps it, as the server's final field does.
+            // The test lets go of it: the pin keeps it, as the server's `playerList` field does.
             drop(first);
             gc(env);
             let again = cross(env, &player_list(), PLAYER_LIST);
@@ -523,10 +570,12 @@ fn a_server_player_is_one_object_per_life_as_vanilla_makes_them() {
     });
 }
 
-/// Two single player worlds in one client (ingame-r5 review M1): each world is a new
-/// `IntegratedServer` with its own `IntegratedPlayerList` and its own `ServerPlayer`s, though
-/// the host keys both worlds' alike. `State::end_server` at world 1's `SERVER_STOPPED` must leave
-/// world 2 new objects, hold nothing of world 1's, and refuse world 1's objects handed back.
+/// Two single player worlds in one client (ingame-r5 review M1, r22 review B1 and M2): each
+/// world is a new `IntegratedServer` with its own `IntegratedPlayerList`, `ServerPlayer`s, player
+/// connections and command dispatcher, though the host keys both worlds' alike.
+/// `State::end_server` at world 1's `SERVER_STOPPED` must leave world 2 new objects, hold nothing
+/// of world 1's, refuse world 1's objects handed back, and let nothing of a server's cross until
+/// `State::start_server` starts world 2.
 #[test]
 fn a_second_world_gets_a_new_player_list_and_new_players() {
     if in_child("bridge::player_tests::a_second_world_gets_a_new_player_list_and_new_players") {
@@ -536,95 +585,144 @@ fn a_second_world_gets_a_new_player_list_and_new_players() {
         const LIST: &str = "net.minecraft.client.server.IntegratedPlayerList";
         const CLASS: &str = "net.minecraft.server.level.ServerPlayer";
         let mut state = State::try_new(StdHost::with_counted_history(), facts())?;
-        state.set_player_list_class(false)?;
+        state.start_server(false)?;
         let session = install(state);
 
-        // World 1: its list and its player, held by the bridge, and its overworld (an integrated
-        // server's level: a carrier, which the test holds).
+        // World 1: its list and its player, held by the bridge, its overworld (an integrated
+        // server's level: a carrier, which the test holds), the player's connection
+        // (`player1.connection`) and the server's command dispatcher, which a mod keeps.
         let list1 = cross(env, &player_list(), PLAYER_LIST);
         let player1 = cross(env, &player(1, 0, 42), SERVER_PLAYER);
         let level1 = cross(env, &overworld(), SERVER_LEVEL);
+        let conn1 = cross(env, &connection(), CONNECTION);
+        let dispatcher1 = cross(env, &horizon_native_java::server_dispatcher(), DISPATCHER);
         assert_eq!(
             (list1.class.as_str(), player1.class.as_str()),
             (LIST, CLASS)
         );
         assert!(session_pinned(&player_list()));
         assert!(pinned_life().is_some());
+        // The host's state of world 1: its level streams went unknown.
+        let overworld_stream = "game/level/minecraft:overworld";
+        with(|s| {
+            s.backend.host().mark_sound_stream_unknown(
+                horizon_native_java::level_sound::ANY_SERVER_LEVEL_SOUND_STREAM,
+            );
+        });
+        assert!(!with(|s| s
+            .backend
+            .host()
+            .sound_stream_known(overworld_stream)));
 
-        // World 1 stops: the three handles go, nothing is held, and the list's class is unsaid.
-        assert_eq!(with(|s| s.end_server()), 3, "handles released");
+        // World 1 stops: the five handles go, nothing is held, the list's class is unsaid, and
+        // the host forgets world 1's state (B1: its streams here; its saved data, levels and
+        // command tree in `horizon_native_java`'s own tests).
+        assert_eq!(with(|s| s.end_server()), 5, "handles released");
         assert!(
             !session_pinned(&player_list()),
             "world 1's list still pinned"
         );
         assert_eq!(pinned_life(), None, "world 1's player still held");
+        assert!(
+            with(|s| s.backend.host().sound_stream_known(overworld_stream)),
+            "the host kept world 1's state"
+        );
         assert_eq!(
             with(|s| s.end_server()),
             0,
             "a second stop released something"
         );
 
-        // Between the worlds no server runs: a late crossing of world 1's player is no running
-        // server's `ServerPlayer`, and is not held onto a dead server.
-        let late = cross(env, &player(1, 0, 42), SERVER_PLAYER);
-        assert_ne!(late.class, CLASS, "a player crossed as a stopped server's");
+        // Between the worlds no server runs (M2). A late firing's player, list, connection or
+        // dispatcher is refused at the crossing (counted when thrown), never minted or held.
+        for (value, descriptor, what) in [
+            (player(1, 0, 42), SERVER_PLAYER, "player"),
+            (player_list(), PLAYER_LIST, "list"),
+            (connection(), CONNECTION, "connection"),
+            (
+                horizon_native_java::server_dispatcher(),
+                DISPATCHER,
+                "dispatcher",
+            ),
+        ] {
+            match try_cross(env, &value, descriptor) {
+                Err(reason) => assert!(reason.contains("after its server stopped"), "{reason}"),
+                Ok(late) => panic!("a late {what} crossed as {} between worlds", late.class),
+            }
+        }
         assert_eq!(pinned_life(), None, "a player was held between worlds");
-        // Crossing again takes the existing handle's path, which holds a current life whatever
-        // class it crossed as: still nothing is held.
-        let late_again = cross(env, &player(1, 0, 42), SERVER_PLAYER);
-        assert!(same(env, &late_again.object, &late.object));
+        // A client-side caller naming a server (or a late firing's embedder) starts nothing: it
+        // is refused and counted, and the stop stays.
+        let before = refusals();
+        let named = with(|s| s.set_player_list_class(false)).unwrap_err();
+        assert!(named.contains("start_server"), "{named}");
         assert_eq!(
-            pinned_life(),
-            None,
-            "a player crossing twice was held between worlds"
+            refusals() - before,
+            1,
+            "naming a stopped server was not counted"
         );
-        drop(late_again);
-        let late_list = cross(env, &player_list(), PLAYER_LIST);
-        assert_ne!(
-            late_list.class, LIST,
-            "the list kept a stopped server's class"
+        assert!(
+            try_cross(env, &player_list(), PLAYER_LIST).is_err(),
+            "naming a server re-opened the stopped one"
         );
 
-        // World 2 is named afresh (it could be the other kind; it is not here). Its list and its
-        // player, even under world 1's very keys, are new objects, held for world 2.
-        with(|s| s.set_player_list_class(false))?;
+        // World 2 starts (it could be the other kind; it is not here). Its list, its player and
+        // the player's connection, even under world 1's very keys, are new objects, held for
+        // world 2; its dispatcher crosses as a new object (B1: world 1's no longer stands in
+        // its key's way).
+        with(|s| s.start_server(false))?;
         let list2 = cross(env, &player_list(), PLAYER_LIST);
         let player2 = cross(env, &player(1, 0, 42), SERVER_PLAYER);
         let level2 = cross(env, &overworld(), SERVER_LEVEL);
-        assert!(
-            !same(env, &level2.object, &level1.object),
-            "world 2 got world 1's overworld"
-        );
+        let conn2 = cross(env, &connection(), CONNECTION);
+        let dispatcher2 = cross(env, &horizon_native_java::server_dispatcher(), DISPATCHER);
+        for (new, old, what) in [
+            (&level2, &level1, "overworld"),
+            (&list2, &list1, "list"),
+            (&player2, &player1, "player"),
+            (&conn2, &conn1, "connection"),
+            (&dispatcher2, &dispatcher1, "dispatcher"),
+        ] {
+            assert!(
+                !same(env, &new.object, &old.object),
+                "world 2 got world 1's {what}"
+            );
+        }
         assert_eq!(
             (list2.class.as_str(), player2.class.as_str()),
             (LIST, CLASS)
         );
         assert_eq!((list2.counted, player2.counted), (0, 0));
-        for (old, what) in [(&list1, "list"), (&late_list, "between-worlds list")] {
-            assert!(
-                !same(env, &list2.object, &old.object),
-                "world 2 got world 1's {what}"
-            );
-        }
-        for (old, what) in [(&player1, "player"), (&late, "between-worlds player")] {
-            assert!(
-                !same(env, &player2.object, &old.object),
-                "world 2 got world 1's {what}"
-            );
-        }
         assert!(session_pinned(&player_list()), "world 2's list not pinned");
         assert_eq!(
             pinned_life().as_deref(),
             Some(format!("game/player/{UUID:032x}/1.0/42").as_str())
         );
+        // World 2's connection and dispatcher are known; world 1's, handed back, are refused,
+        // never answered from world 2's server.
+        assert_eq!(hand_back(env, &conn2.object), Ok(connection()));
+        assert_eq!(
+            hand_back(env, &dispatcher2.object),
+            Ok(horizon_native_java::server_dispatcher())
+        );
+        for (old, what) in [(&conn1, "connection"), (&dispatcher1, "dispatcher")] {
+            assert!(
+                hand_back(env, &old.object).is_err(),
+                "world 1's {what} was known in world 2"
+            );
+        }
 
         // The in-game embedder names the kind each time a server listener runs, so the same kind
         // said again mid-server is a no-op: nothing is swept, and the list, the player and the
         // level cross as the very objects that crossed before, still held. The other kind is
-        // refused, and the kind said first stays (ingame-r5's question for r22).
+        // refused (and counted), and the kind said first stays (ingame-r5's question for r22).
+        // Starting the running server again is the same no-op.
         with(|s| s.set_player_list_class(false))?;
+        with(|s| s.start_server(false))?;
+        let before = refusals();
         let refused = with(|s| s.set_player_list_class(true)).unwrap_err();
         assert!(refused.contains("IntegratedPlayerList"), "{refused}");
+        assert_eq!(refusals() - before, 1, "the other kind was not counted");
         let list2_again = cross(env, &player_list(), PLAYER_LIST);
         let player2_again = cross(env, &player(1, 0, 42), SERVER_PLAYER);
         let level2_again = cross(env, &overworld(), SERVER_LEVEL);
@@ -701,7 +799,16 @@ fn a_second_world_gets_a_new_player_list_and_new_players() {
         let (list1_weak, player1_weak, list2_weak) =
             (weak(env, &list1), weak(env, &player1), weak(env, &list2));
         drop((
-            list1, player1, late, late_list, list2, player2, level1, level2,
+            list1,
+            player1,
+            list2,
+            player2,
+            level1,
+            level2,
+            conn1,
+            conn2,
+            dispatcher1,
+            dispatcher2,
         ));
         gc(env);
         assert!(
@@ -713,6 +820,49 @@ fn a_second_world_gets_a_new_player_list_and_new_players() {
             !list2_weak.is_garbage_collected(env).unwrap(),
             "world 2's list was collected: the bridge did not hold it"
         );
+        drop(session);
+        Ok(())
+    });
+}
+
+/// A server's list that crossed before the server was named (r22 review M3) is a carrier of
+/// `PlayerList`, and stays that object: naming the server then is refused and counted, so the
+/// list is never pinned as the exact class it is not, and keeps crossing as the same carrier.
+/// The next server (after `end_server`) names its own list as usual.
+#[test]
+fn a_list_that_crossed_unnamed_stays_a_carrier() {
+    if in_child("bridge::player_tests::a_list_that_crossed_unnamed_stays_a_carrier") {
+        return;
+    }
+    with_vm("unnamed-list", |env| {
+        const LIST: &str = "net.minecraft.client.server.IntegratedPlayerList";
+        let session = install(State::try_new(StdHost::with_counted_history(), facts())?);
+        let carrier = cross(env, &player_list(), PLAYER_LIST);
+        assert_ne!(carrier.class, LIST);
+        let before = refusals();
+        let refused = with(|s| s.start_server(false)).unwrap_err();
+        assert!(refused.contains("carrier"), "{refused}");
+        assert_eq!(refusals() - before, 1, "the refusal was not counted");
+        assert!(
+            !session_pinned(&player_list()),
+            "the carrier was pinned as the server's exact list"
+        );
+        let again = cross(env, &player_list(), PLAYER_LIST);
+        assert!(
+            same(env, &again.object, &carrier.object),
+            "the list became another object"
+        );
+        assert_ne!(again.class, LIST);
+        assert!(!session_pinned(&player_list()));
+        drop((carrier, again));
+
+        // The next server is named before its list crosses: its exact class, pinned.
+        with(|s| s.end_server());
+        with(|s| s.start_server(false))?;
+        let next = cross(env, &player_list(), PLAYER_LIST);
+        assert_eq!(next.class, LIST);
+        assert!(session_pinned(&player_list()));
+        drop(next);
         drop(session);
         Ok(())
     });

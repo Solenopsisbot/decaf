@@ -438,6 +438,7 @@ unshare -rn env -u RUST_MIN_STACK -u RUSTC_WRAPPER cargo test --locked --offline
 The test is `#[ignore]`d because its inputs are external, so neither `cargo test` nor CI runs it. `crates/decaf-hotspot/scripts/gate_runes.sh` is the committed gate that does. Every review gate of a decaf-hotspot change runs it in agentbox from the checkout root, with `RUNES_JAR` naming the Runes 1.3.2 jar. The script builds the tree unless `DECAF_FABRIC_CP` is already set. It downloads the pinned Fabric shim release (`SHIM_ARCHIVES`, SHA-256 checked) and the pinned Fabric API jar, then runs `--test fabric_runes -- --ignored` under `unshare -rn`. It fails rather than skips in each of these cases:
 
 - `RUNES_JAR` is unset;
+- a jar on the resolver's class path (`DECAF_FABRIC_RESOLVER_CP`) is missing, for example the ASM jars when `DECAF_FABRIC_CP` was set without a build in this tree;
 - an input does not match its pin;
 - the test fails;
 - the output says `skipped:`.
