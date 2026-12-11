@@ -1183,6 +1183,18 @@ On the first write or removal of any (c) key during a launch, `SystemProperties`
 | `distanthorizons`, `worldedit`, `sodium` | `System.setProperty("java.awt.headless", "false")`, `System.setProperty("awt.useSystemAAFontSettings", ...)` | (b) Launch-dependent / JDK AWT | **Counted** (refuses at return) |
 | `puzzleslib`, `yacl` (`twelvemonkeys`) | `System.setProperties(...)` | Global table replacement | **Counted** + taints launch overlay |
 
+### Host/runtime overlay query (`fabric.event.dumpInvokers`)
+
+Decaf runtime and host gates (for example, realpack r20 gating Fabric API file-inert entries on `fabric.event.dumpInvokers` being unset in the launch's property state) can inspect the active launch's property state without mutating the overlay, recording a count, or advancing the file epoch:
+
+- **Java:** `SystemProperties.lookup(ClassLoader loader, String key)` / `SystemProperties.lookupActive(String key)` returning `OverlayLookup(OverlayStatus status, String value)` (`isSet()`, `isUnset()`, `isUnknown()`), plus the JNI-friendly `SystemProperties.lookupEncoded(String key)` (`"U"`, `"?"`, or `"S:<value>"`).
+- **Rust:** `crate::sandbox::overlay_property(&mut env, key)` returning `OverlayProperty::{Unset, Set(String), Unknown}`.
+
+Semantics for a queried `key`:
+- **`Unset`:** untainted in the active launch overlay and absent in both the overlay and host `System.props` (e.g. `fabric.event.dumpInvokers` on a normal launch where no mod wrote it).
+- **`Set(value)`:** untainted `(a)` intrinsic snapshot value or `(c)` mod-owned overlay value.
+- **`Unknown`:** tainted by a counted write or whole-table replacement (`System.setProperty("fabric.event.dumpInvokers", ...)`, `System.setProperties(nonNull)`, `Properties.clear()`, etc.), invalid (`null`/empty), or a `(b)` launch-dependent key set on the host JVM (such as `java.class.path`).
+
 ### Remaining property gaps
 
 - `OverlayProperties.load` parses into a temporary `Properties` before merging (so malformed input leaves the overlay unchanged rather than keeping earlier lines), and `putAll` validates non-null entries upfront before mutating.

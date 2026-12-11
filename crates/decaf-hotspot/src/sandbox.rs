@@ -22,6 +22,50 @@ static VFS: OnceLock<NativeJar> = OnceLock::new();
 static EMPTY_JAR: OnceLock<NativeJar> = OnceLock::new();
 const VFS_CLASS: &str = "decaf/rt/sandbox/VfsCalls";
 
+/// Result of a side-effect-free host query against the active launch's `SystemProperties`
+/// overlay (docs/hotspot/sandbox.md, "Host/runtime overlay query").
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OverlayProperty {
+    /// Key is untainted and absent in both the launch overlay and the host JVM.
+    Unset,
+    /// Key has an exact non-null value in this launch's state ((a) intrinsic or (c) mod-owned).
+    Set(String),
+    /// Key is tainted (counted write/replacement), invalid, or a (b) launch-dependent key set on
+    /// the host JVM.
+    Unknown,
+}
+
+/// Query the active launch's `SystemProperties` overlay for `key` without mutating state,
+/// recording a count, or advancing the file epoch. Used by host-side gates such as realpack r20's
+/// `fabric.event.dumpInvokers` check.
+#[allow(dead_code)]
+pub(crate) fn overlay_property(
+    env: &mut JNIEnv<'_>,
+    key: &str,
+) -> Result<OverlayProperty, jni::errors::Error> {
+    let jkey = env.new_string(key)?;
+    let encoded = env
+        .call_static_method(
+            "decaf/rt/sandbox/SystemProperties",
+            "lookupEncoded",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            &[JValue::Object(&jkey)],
+        )?
+        .l()?;
+    if encoded.is_null() {
+        return Ok(OverlayProperty::Unknown);
+    }
+    let text: String = env.get_string((&encoded).into())?.into();
+    if text == "U" {
+        Ok(OverlayProperty::Unset)
+    } else if let Some(val) = text.strip_prefix("S:") {
+        Ok(OverlayProperty::Set(val.to_owned()))
+    } else {
+        Ok(OverlayProperty::Unknown)
+    }
+}
+
 pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
     let class = (|| -> jni::errors::Result<Vec<u8>> {
         let bytes = env
@@ -3456,6 +3500,32 @@ mod tests {
                 );
                 let host_str: String = env.get_string((&host_val).into()).unwrap().into();
                 assert_eq!(host_str, "changed");
+                // calls-r4: side-effect-free overlay query sees mod writes, intrinsic keys,
+                // unset (b) flags like `fabric.event.dumpInvokers`, and reports host-set (b) keys
+                // like `java.class.path` as Unknown without adding counts.
+                let counts_before_query =
+                    bridge::with(|s| s.backend.host().unknown_host_call_count());
+                assert_eq!(
+                    overlay_property(&mut env, "decaf.h6.absent").unwrap(),
+                    OverlayProperty::Set("changed".into())
+                );
+                assert_eq!(
+                    overlay_property(&mut env, "fabric.event.dumpInvokers").unwrap(),
+                    OverlayProperty::Unset
+                );
+                assert_eq!(
+                    overlay_property(&mut env, "java.class.path").unwrap(),
+                    OverlayProperty::Unknown
+                );
+                assert!(matches!(
+                    overlay_property(&mut env, "os.arch").unwrap(),
+                    OverlayProperty::Set(ref arch) if !arch.is_empty()
+                ));
+                assert_eq!(
+                    bridge::with(|s| s.backend.host().unknown_host_call_count()),
+                    counts_before_query,
+                    "overlay_property must be side-effect-free and never record counts"
+                );
                 assert!(matches!(reference, Ok(Value::Ref(Some(ref s))) if s == "null"));
                 assert_eq!(
                     interpreter_counts,
@@ -3879,6 +3949,52 @@ mod tests {
         assert_eq!(shared, "changed");
         assert!(!Path::new("config/decaf-hotspot-sandbox-probe.txt").exists());
         assert!(differences.is_empty(), "{}", differences.join("\n"));
+        // calls-r4: tainting a (b) launch flag (`fabric.event.dumpInvokers`) flips
+        // `overlay_property` from Unset to Unknown until session reset.
+        assert_eq!(
+            overlay_property(&mut env, "fabric.event.dumpInvokers").unwrap(),
+            OverlayProperty::Unset
+        );
+        let active_loader = env
+            .get_static_field("decaf/rt/Driver", "loader", "Ldecaf/rt/ModClassLoader;")
+            .unwrap()
+            .l()
+            .unwrap();
+        let owner_s = env.new_string("java/lang/System").unwrap();
+        let name_s = env.new_string("setProperty").unwrap();
+        let desc_s = env
+            .new_string("(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;")
+            .unwrap();
+        let dump_k = env.new_string("fabric.event.dumpInvokers").unwrap();
+        let dump_v = env.new_string("true").unwrap();
+        let invoke_args = env
+            .new_object_array(2, "java/lang/Object", JObject::null())
+            .unwrap();
+        env.set_object_array_element(&invoke_args, 0, &dump_k)
+            .unwrap();
+        env.set_object_array_element(&invoke_args, 1, &dump_v)
+            .unwrap();
+        let taint_res = env.call_static_method(
+            "decaf/rt/sandbox/SystemProperties",
+            "invoke",
+            "(Ljava/lang/ClassLoader;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;",
+            &[
+                JValue::Object(&active_loader),
+                JValue::Object(&owner_s),
+                JValue::Object(&name_s),
+                JValue::Object(&desc_s),
+                JValue::Object(&invoke_args),
+            ],
+        );
+        assert!(
+            taint_res.is_err(),
+            "writing reserved fabric.event.dumpInvokers must count and refuse"
+        );
+        env.exception_clear().unwrap();
+        assert_eq!(
+            overlay_property(&mut env, "fabric.event.dumpInvokers").unwrap(),
+            OverlayProperty::Unknown
+        );
         drop(installation);
         // hotspot-calls-r3 (B1): dropping the bridge installation runs Bridge.resetHandles() ->
         // SystemProperties.reset(), restoring host System.props cleanly at session end.
@@ -3896,6 +4012,14 @@ mod tests {
         assert!(
             after_drop.is_null(),
             "Installation::drop must restore host System.props at session end"
+        );
+        assert_eq!(
+            overlay_property(&mut env, "decaf.h6.absent").unwrap(),
+            OverlayProperty::Unset
+        );
+        assert_eq!(
+            overlay_property(&mut env, "fabric.event.dumpInvokers").unwrap(),
+            OverlayProperty::Unset
         );
         attachment.detach().unwrap();
         // SAFETY: the test has released bridge state and its only attachment.

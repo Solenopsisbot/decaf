@@ -237,6 +237,118 @@ public final class SystemProperties {
         }
     }
 
+    /** Status of a side-effect-free host/runtime query against a launch's property overlay. */
+    public enum OverlayStatus {
+        /** Key has an exact non-null value in this launch's state ((a) intrinsic or (c) mod-owned). */
+        SET,
+        /** Key is untainted and absent in both this launch's overlay and the host JVM. */
+        UNSET,
+        /** Key is tainted (counted write/replacement), invalid, or a (b) launch-dependent key set on the host JVM. */
+        UNKNOWN
+    }
+
+    /** Result of {@link #lookup(ClassLoader, String)} / {@link #lookupActive(String)}. */
+    public record OverlayLookup(OverlayStatus status, String value) {
+        public boolean isSet() { return status == OverlayStatus.SET; }
+        public boolean isUnset() { return status == OverlayStatus.UNSET; }
+        public boolean isUnknown() { return status == OverlayStatus.UNKNOWN; }
+    }
+
+    /**
+     * Read the current launch property state for {@code key} without mutating the overlay,
+     * recording a count, or advancing the file epoch. Intended for Decaf runtime and host gates
+     * (such as gating Fabric API file-inert entries on {@code fabric.event.dumpInvokers} being
+     * unset in the launch's property state).
+     */
+    public static OverlayLookup lookup(ClassLoader loader, String key) {
+        if (key == null || key.isEmpty()) {
+            return new OverlayLookup(OverlayStatus.UNKNOWN, null);
+        }
+        ClassLoader effective = loader != null ? loader : decaf.rt.Driver.loader;
+        State state = null;
+        if (effective != null) {
+            synchronized (STATES) {
+                state = STATES.get(effective);
+            }
+        }
+        if (state != null) {
+            synchronized (state) {
+                return lookupLocked(state, key);
+            }
+        }
+        String hostVal = java.lang.System.getProperty(key);
+        if (isLaunchOrReserved(key)) {
+            return hostVal == null
+                    ? new OverlayLookup(OverlayStatus.UNSET, null)
+                    : new OverlayLookup(OverlayStatus.UNKNOWN, null);
+        }
+        return hostVal == null
+                ? new OverlayLookup(OverlayStatus.UNSET, null)
+                : new OverlayLookup(OverlayStatus.SET, hostVal);
+    }
+
+    private static OverlayLookup lookupLocked(State state, String key) {
+        if (state.isTainted(key)) {
+            return new OverlayLookup(OverlayStatus.UNKNOWN, null);
+        }
+        if (isIntrinsic(key)) {
+            String val = state.intrinsicSnapshot.get(key);
+            return val == null
+                    ? new OverlayLookup(OverlayStatus.UNSET, null)
+                    : new OverlayLookup(OverlayStatus.SET, val);
+        }
+        if (isLaunchOrReserved(key)) {
+            String hostVal = java.lang.System.getProperty(key);
+            return hostVal == null
+                    ? new OverlayLookup(OverlayStatus.UNSET, null)
+                    : new OverlayLookup(OverlayStatus.UNKNOWN, null);
+        }
+        if (state.properties != null) {
+            Object raw = state.properties.getInternal(key);
+            if (raw instanceof String s) {
+                return new OverlayLookup(OverlayStatus.SET, s);
+            }
+            if (raw != null) {
+                return new OverlayLookup(OverlayStatus.UNKNOWN, null);
+            }
+            return new OverlayLookup(OverlayStatus.UNSET, null);
+        }
+        if (state.modInitialEntries != null) {
+            for (int i = 0; i + 1 < state.modInitialEntries.length; i += 2) {
+                if (key.equals(state.modInitialEntries[i])) {
+                    String v = state.modInitialEntries[i + 1];
+                    return v == null
+                            ? new OverlayLookup(OverlayStatus.UNSET, null)
+                            : new OverlayLookup(OverlayStatus.SET, v);
+                }
+            }
+            return new OverlayLookup(OverlayStatus.UNSET, null);
+        }
+        String hostVal = java.lang.System.getProperty(key);
+        return hostVal == null
+                ? new OverlayLookup(OverlayStatus.UNSET, null)
+                : new OverlayLookup(OverlayStatus.SET, hostVal);
+    }
+
+    /** Convenience wrapper for {@link #lookup(ClassLoader, String)} on the active launch loader. */
+    public static OverlayLookup lookupActive(String key) {
+        return lookup(decaf.rt.Driver.loader, key);
+    }
+
+    /**
+     * JNI-friendly encoding of {@link #lookupActive(String)}: {@code "U"} for
+     * {@link OverlayStatus#UNSET}, {@code "?"} for {@link OverlayStatus#UNKNOWN}, or
+     * {@code "S:" + value} for {@link OverlayStatus#SET}.
+     */
+    public static String lookupEncoded(String key) {
+        OverlayLookup result = lookupActive(key);
+        return switch (result.status()) {
+            case UNSET -> "U";
+            case UNKNOWN -> "?";
+            case SET -> "S:" + result.value();
+        };
+    }
+
     /**
      * Restore every mod-owned (c) key written through to host {@code java.lang.System.props} and
      * discard all per-launch overlay state. Called at session/launch start and end
@@ -506,6 +618,10 @@ public final class SystemProperties {
 
         String getPropertyInternal(String key) {
             return super.getProperty(key);
+        }
+
+        Object getInternal(Object key) {
+            return super.get(key);
         }
 
         Object setPropertyInternal(String key, String value) {
