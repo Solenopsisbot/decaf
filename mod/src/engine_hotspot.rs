@@ -1079,7 +1079,13 @@ mod tests {
         #[cfg(target_os = "linux")]
         let shutdown_signals = [1, 2, 15].map(signal_handler);
 
-        let mut interpreted = State::default();
+        // Runes carries a Mixin (`runes.mixins.json`), so the interpreter's start refuses it
+        // (`content::pack_mixin_refusal`); waived here to keep comparing the two engines'
+        // registrations on a real mod.
+        let mut interpreted = State {
+            mixin_rule_waived: true,
+            ..State::default()
+        };
         crate::engine::Interpreter
             .start_pack(
                 &mut interpreted,

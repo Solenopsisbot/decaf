@@ -841,6 +841,32 @@ fn execution_json(
     })
 }
 
+/// The interpreter's Mixin refusal (`horizon_native_java::pack_mixin_refusal`) of the jar at
+/// `path` and the `links`, each named by its file name; a file that cannot be read is refused
+/// too, since what it holds is unknown.
+fn pack_mixin_refusal_of(path: &str, links: &[String]) -> Option<String> {
+    let mut jars = Vec::new();
+    for file in std::iter::once(path).chain(links.iter().map(String::as_str)) {
+        let name = Path::new(file).file_name().map_or_else(
+            || file.to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        match std::fs::read(file) {
+            Ok(bytes) => jars.push((name, bytes)),
+            Err(error) => {
+                return Some(format!(
+                    "the interpreter cannot apply Mixin, so it runs no pack with any: {name}: cannot be read: {error}"
+                ));
+            }
+        }
+    }
+    horizon_native_java::pack_mixin_refusal(
+        jars.iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
+    )
+    .map(|refusal| refusal.to_string())
+}
+
 fn main() -> ExitCode {
     let Some(cli) = Cli::parse(std::env::args().skip(1)) else {
         eprintln!(
@@ -881,7 +907,7 @@ fn main() -> ExitCode {
             k
         }
     });
-    let jar = match NativeJar::from_path(&PathBuf::from(path)) {
+    let jar = match NativeJar::from_path(&PathBuf::from(&path)) {
         Ok(jar) => jar,
         Err(error) => {
             if json {
@@ -901,6 +927,20 @@ fn main() -> ExitCode {
     if mixin_plans {
         println!("{}", mixin_plans_json(&jar));
         return ExitCode::SUCCESS;
+    }
+    // The interpreter cannot apply Mixin, so it runs no pack that has any (`pack_mixins.rs`): the
+    // jar and its `--link`ed jars are checked from their bytes before anything below runs. The
+    // refusal is a `load` stop, which the census and the parity board read as a refusal.
+    if let Some(reason) = pack_mixin_refusal_of(&path, &links) {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"status": "error", "stage": "load", "error": reason})
+            );
+        } else {
+            eprintln!("refused: {reason}");
+        }
+        return ExitCode::FAILURE;
     }
     // `main,server` names several stages, run in that order the way the
     // loader runs them (Fabric's `Hooks.startServer`: `main`, then `server`).
@@ -1005,8 +1045,20 @@ fn main() -> ExitCode {
             }
         };
     }
-    // The `--link`ed jars, read before anything runs: with the jar they are the pack whose
-    // mixins the interpreter checks (`check_pack_mixins`).
+    let mut host = match jar.try_seed_host(seed) {
+        Ok(host) => host,
+        Err(error) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"status": "error", "stage": "load", "error": error})
+                );
+            } else {
+                eprintln!("error loading jar: {error}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
     let mut linked = Vec::new();
     for link in &links {
         let dependency = match NativeJar::from_path(&PathBuf::from(link)) {
@@ -1023,47 +1075,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        linked.push(dependency);
-    }
-    // The interpreter runs only mixins into Minecraft 26.3 classes (r20fix,
-    // `pack_mixins.rs`): a `required` config's other mixin refuses the launch here, before
-    // any Java runs; any other is counted on the host below.
-    let pack_mixins = {
-        let mixin_side = if side == "CLIENT" {
-            horizon_native_java::MixinSide::Client
-        } else {
-            horizon_native_java::MixinSide::Server
-        };
-        let pack: Vec<&NativeJar> = std::iter::once(&jar).chain(linked.iter()).collect();
-        horizon_native_java::check_pack_mixins(&pack, mixin_side)
-    };
-    if let Some(reason) = pack_mixins.refusal() {
-        if json {
-            println!(
-                "{}",
-                serde_json::json!({"status": "error", "stage": "load", "error": reason})
-            );
-        } else {
-            eprintln!("refused: {reason}");
-        }
-        return ExitCode::FAILURE;
-    }
-    let mut host = match jar.try_seed_host(seed) {
-        Ok(host) => host,
-        Err(error) => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({"status": "error", "stage": "load", "error": error})
-                );
-            } else {
-                eprintln!("error loading jar: {error}");
-            }
-            return ExitCode::FAILURE;
-        }
-    };
-    for (link, dependency) in links.iter().zip(&linked) {
-        if let Err(error) = host.link_jar(link.clone(), dependency) {
+        if let Err(error) = host.link_jar(link.clone(), &dependency) {
             if json {
                 println!(
                     "{}",
@@ -1074,17 +1086,7 @@ fn main() -> ExitCode {
             }
             return ExitCode::FAILURE;
         }
-    }
-    if let Err(error) = pack_mixins.count_on(&mut host) {
-        if json {
-            println!(
-                "{}",
-                serde_json::json!({"status": "error", "stage": "load", "error": error.to_string()})
-            );
-        } else {
-            eprintln!("refused: {error}");
-        }
-        return ExitCode::FAILURE;
+        linked.push(dependency);
     }
     // Each entrypoint runs under the stage that names it. A failing one is
     // recorded and the rest still run, as in the game's loader (`load_jar`

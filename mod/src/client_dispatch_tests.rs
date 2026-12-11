@@ -1283,6 +1283,9 @@ fn run_real_runes_bridge_test(path: &Path) {
     let java = Arc::new(HorizonJava::default());
     java.lock_client()
         .set_fixture_files(vec![(file_name, jar_bytes)]);
+    // Runes carries a Mixin (`runes.mixins.json`), so the client start refuses it
+    // (`content::pack_mixin_refusal`); waived to keep testing the bridge on a real mod.
+    java.lock_client().waive_mixin_rule();
 
     let mods = vec![ModEntry::new(
         "horizon_java",

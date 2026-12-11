@@ -35,6 +35,12 @@ pub(crate) struct State {
     screen_layout: Option<runtime::screen_models::ScreenLayout>,
     #[cfg(test)]
     fixture_files: Option<Vec<(String, Vec<u8>)>>,
+    /// Tests only: load a pack the interpreter's Mixin rule refuses
+    /// (`content::pack_mixin_refusal`), to keep testing client code that real mods reach only
+    /// with Mixin in the pack (Runes's screens, a local-player Mixin's fields). Production builds
+    /// have no such field.
+    #[cfg(test)]
+    mixin_rule_waived: bool,
 }
 
 struct LoadedJar {
@@ -214,6 +220,21 @@ impl State {
         self.fixture_files = Some(files);
     }
 
+    /// Tests only: see [`State::mixin_rule_waived`].
+    #[cfg(test)]
+    pub(crate) fn waive_mixin_rule(&mut self) {
+        self.mixin_rule_waived = true;
+    }
+
+    /// Tests only: each refused jar's file and reason, in the order the start refused them.
+    #[cfg(test)]
+    pub(crate) fn refused_reasons(&self) -> Vec<(String, String)> {
+        self.refused
+            .iter()
+            .map(|row| (row.file.clone(), row.reason.clone().unwrap_or_default()))
+            .collect()
+    }
+
     /// Load the client role once, on the client setup thread, and retain every host for later G1 dispatch.
     pub(crate) fn ensure_loaded_with_version(&mut self, game_version: Option<&str>) {
         if self.loaded {
@@ -235,6 +256,14 @@ impl State {
                 crate::content::read_jar_files()
             }
         };
+        // The interpreter cannot apply Mixin, so it loads no pack that has any, as the server's
+        // start does (`content::pack_mixin_refusal`): checked before anything is parsed or run.
+        let mixin_refusal = crate::content::pack_mixin_refusal(&files);
+        #[cfg(test)]
+        let mixin_refusal = mixin_refusal.filter(|_| !self.mixin_rule_waived);
+        if let Some(reason) = &mixin_refusal {
+            log::warn!("{LOG}: client: {reason}");
+        }
         for (file, bytes) in files {
             match NativeJar::from_bytes(&bytes) {
                 Ok(jar) => parsed.push((file, Arc::new(jar))),
@@ -251,17 +280,6 @@ impl State {
             .collect();
         let plan = runtime::dependencies::plan(&refs);
         let imc = runtime::neoforge_imc::ImcBus::new();
-        // The pack's mixins the interpreter cannot run, on the client side, as the server's
-        // loader checks them (`content::State::start_pack_interpreted`): a `required` config's
-        // refuses every jar, any other is counted on every jar.
-        let pack_mixins = {
-            let jars: Vec<&NativeJar> = (0..parsed.len())
-                .filter(|index| !plan.missing.contains_key(index))
-                .map(|index| parsed[index].1.as_ref())
-                .collect();
-            runtime::check_pack_mixins(&jars, runtime::MixinSide::Client)
-        };
-        let pack_refusal = pack_mixins.refusal();
         let mut prepared = Vec::new();
         for &index in &plan.order {
             let (file, jar) = parsed[index].clone();
@@ -276,6 +294,11 @@ impl State {
                 ));
                 continue;
             }
+            if let Some(reason) = &mixin_refusal {
+                self.refused
+                    .push(Row::refused(&file, jar_id(&jar, &file), reason.clone()));
+                continue;
+            }
             let links: Vec<_> = plan
                 .links_for(index)
                 .iter()
@@ -284,12 +307,7 @@ impl State {
                     (name.clone(), Arc::clone(jar))
                 })
                 .collect();
-            if let Some(reason) = &pack_refusal {
-                self.refused
-                    .push(Row::refused(&file, jar_id(&jar, &file), reason.clone()));
-                continue;
-            }
-            match prepare_jar(file, jar, &links, &imc, game_version, &pack_mixins) {
+            match prepare_jar(file, jar, &links, &imc, game_version) {
                 Ok(jar) => prepared.push(jar),
                 Err(row) => self.refused.push(row),
             }
@@ -1606,7 +1624,6 @@ fn prepare_jar(
     links: &[(String, Arc<NativeJar>)],
     imc: &runtime::neoforge_imc::ImcBus,
     game_version: Option<&str>,
-    pack_mixins: &runtime::PackMixins,
 ) -> Result<PreparedJar, Row> {
     let id = jar_id(&jar, &file);
     let entrypoints = jar.role_entrypoints(true);
@@ -1633,11 +1650,6 @@ fn prepare_jar(
                 format!("linking {link} failed: {error}"),
             ));
         }
-    }
-    // The pack's unapplied mixins (`runtime::check_pack_mixins`), counted before any of this
-    // jar's Java runs: the run is never clean while one of them is left out.
-    if let Err(error) = pack_mixins.count_on(&mut host) {
-        return Err(Row::refused(&file, id, error.to_string()));
     }
     Ok(PreparedJar {
         file,

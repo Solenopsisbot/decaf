@@ -1,51 +1,46 @@
-//! r20fix: the pack-level mixin allow-list (`pack_mixins.rs`), one test per review20 probe.
+//! r20fix2: the interpreter runs no pack that has Mixin in it (`pack_mixins.rs`).
 //!
-//! Each test builds its jars with javac (stubs compiled beside them, never packaged) and asks
-//! [`check_pack_mixins`] what the interpreter's launch does with the pack: which mixins are
-//! unapplied, whether a `required` one refuses the launch, and the counted calls the others leave
-//! on every jar's host. Review20's probes ran the same jars through r20's class-initialization
-//! count and got a `ran-clean` run with the unwoven answer; here each is unapplied, by name.
+//! One test per rule, (a) to (d), each on a jar where only that rule can fire, and a pack with no
+//! Mixin that the rule leaves alone. Then the re-review's probes P1-P7
+//! (`hj-scratch/rv20f/adversarial_r20f.rs`), each of which r20fix's allow-list let run
+//! `ran-clean` with the unwoven answer: each pack is now refused, and refused again with every
+//! Mixin config and declaration taken out, by its classes alone.
+//!
+//! Classes are compiled with javac against stubs that are never packaged, as a real mod is built
+//! against Mixin without shipping it.
 
 use super::*;
 use std::io::Write as _;
 
-/// Compile-time stubs (never packaged). Every source ends in code, not a bare `}` line.
+/// Compile-time stubs (never packaged).
 const STUBS: &[(&str, &str)] = &[
     (
         "net/fabricmc/api/ModInitializer.java",
         "package net.fabricmc.api; public interface ModInitializer { void onInitialize(); }",
     ),
     (
-        "net/fabricmc/loader/api/FabricLoader.java",
-        "package net.fabricmc.loader.api; public interface FabricLoader { static FabricLoader getInstance() { return null; } boolean isModLoaded(String id); }",
+        "net/fabricmc/loader/api/entrypoint/PreLaunchEntrypoint.java",
+        "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { void onPreLaunch(); }",
+    ),
+    (
+        "org/spongepowered/asm/mixin/Mixins.java",
+        "package org.spongepowered.asm.mixin; public final class Mixins { public static void addConfiguration(String configFile) {} }",
     ),
     (
         "org/spongepowered/asm/mixin/Mixin.java",
         "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target(ElementType.TYPE) public @interface Mixin { Class<?>[] value() default {}; String[] targets() default {}; }",
     ),
     (
-        "org/spongepowered/asm/mixin/SoftOverride.java",
-        "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target(ElementType.METHOD) public @interface SoftOverride { }",
-    ),
-    (
-        "org/spongepowered/asm/mixin/gen/Accessor.java",
-        "package org.spongepowered.asm.mixin.gen; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target(ElementType.METHOD) public @interface Accessor { String value() default \"\"; }",
+        "org/spongepowered/asm/mixin/Pseudo.java",
+        "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target(ElementType.TYPE) public @interface Pseudo { }",
     ),
     (
         "org/spongepowered/asm/mixin/injection/At.java",
-        "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target({}) public @interface At { String value() default \"\"; String target() default \"\"; }",
+        "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @Target({}) public @interface At { String value() default \"\"; String target() default \"\"; }",
     ),
     (
         "org/spongepowered/asm/mixin/injection/Redirect.java",
-        "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target(ElementType.METHOD) public @interface Redirect { String[] method(); At at(); }",
-    ),
-    (
-        "org/spongepowered/asm/mixin/injection/Inject.java",
-        "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target(ElementType.METHOD) public @interface Inject { String[] method(); At[] at(); }",
-    ),
-    (
-        "org/spongepowered/asm/mixin/injection/callback/CallbackInfo.java",
-        "package org.spongepowered.asm.mixin.injection.callback; public class CallbackInfo { }",
+        "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD) public @interface Redirect { String[] method(); At at(); }",
     ),
     (
         "org/objectweb/asm/tree/ClassNode.java",
@@ -60,865 +55,1193 @@ const STUBS: &[(&str, &str)] = &[
         "package net.minecraft.server.level; public class ServerPlayer { public void tick() {} }",
     ),
     (
-        "net/minecraft/world/item/Gauges.java",
-        "package net.minecraft.world.item; public final class Gauges { public static boolean flag() { return false; } }",
+        "net/minecraft/world/MenuProvider.java",
+        "package net.minecraft.world; public interface MenuProvider { }",
     ),
 ];
 
-/// A mod's own target class (`<pkg>.Target`).
-fn target(package: &str) -> (String, String) {
-    (
-        format!("{}/Target.java", package.replace('.', "/")),
-        format!(
-            "package {package}; public final class Target {{ static int three00() {{ return 300; }} public static int go() {{ return three00(); }} }}"
-        ),
-    )
-}
+/// The refusal's fixed prefix (`MixinRefusal`'s `Display`).
+const PREFIX: &str = "the interpreter cannot apply Mixin, so it runs no pack with any: ";
 
-/// A `@Redirect` mixin `<pkg>.<name>` on `go()` of the target `annotation` names
-/// (`liba.Target.class` or `targets = "..."`).
-fn redirect(package: &str, name: &str, annotation: &str, owner: &str) -> (String, String) {
-    (
-        format!("{}/{name}.java", package.replace('.', "/")),
-        format!(
-            "package {package}; import org.spongepowered.asm.mixin.Mixin; import org.spongepowered.asm.mixin.injection.*; @Mixin({annotation}) public abstract class {name} {{ @Redirect(method = \"go()I\", at = @At(value = \"INVOKE\", target = \"L{owner};three00()I\")) private static int rd() {{ return 11; }} }}"
-        ),
-    )
-}
+/// A jar's entries: path and bytes.
+type Entries = Vec<(String, Vec<u8>)>;
 
-/// A `@Inject` mixin `<pkg>.<name>` on `ServerPlayer.tick` naming its target with `annotation`.
-fn on_player(package: &str, name: &str, annotation: &str, extends: &str) -> (String, String) {
-    (
-        format!("{}/{name}.java", package.replace('.', "/")),
-        format!(
-            "package {package}; import org.spongepowered.asm.mixin.Mixin; import org.spongepowered.asm.mixin.injection.*; import org.spongepowered.asm.mixin.injection.callback.CallbackInfo; @Mixin({annotation}) public abstract class {name} {extends} {{ @Inject(method = \"tick()V\", at = @At(\"HEAD\")) private void head(CallbackInfo ci) {{ }} }}"
-        ),
-    )
-}
-
-/// A config plugin `<pkg>.<name>` whose `shouldApplyMixin` returns `answer` (Java) and whose
-/// `getMixins()` returns `companions` (Java).
-fn plugin(package: &str, name: &str, answer: &str, companions: &str) -> (String, String) {
-    (
-        format!("{}/{name}.java", package.replace('.', "/")),
-        format!(
-            "package {package}; import java.util.*; public final class {name} {{ public void onLoad(String p) {{}} public String getRefMapperConfig() {{ return null; }} public boolean shouldApplyMixin(String t, String m) {{ return {answer}; }} public void acceptTargets(Set<String> a, Set<String> b) {{}} public List<String> getMixins() {{ return {companions}; }} public void preApply(String t, org.objectweb.asm.tree.ClassNode n, String m, org.spongepowered.asm.mixin.extensibility.IMixinInfo i) {{}} public void postApply(String t, org.objectweb.asm.tree.ClassNode n, String m, org.spongepowered.asm.mixin.extensibility.IMixinInfo i) {{}} }}"
-        ),
-    )
-}
-
-fn javac() -> std::path::PathBuf {
-    std::env::var_os("JAVA_HOME")
-        .map(|home| std::path::PathBuf::from(home).join("bin/javac"))
-        .unwrap_or_else(|| "javac".into())
-}
-
-fn compile(out: &std::path::Path, classpath: &[&std::path::Path], sources: &[std::path::PathBuf]) {
-    let mut command = std::process::Command::new(javac());
-    command.args(["--release", "17", "-nowarn", "-d"]).arg(out);
-    if !classpath.is_empty() {
-        command
-            .arg("-cp")
-            .arg(std::env::join_paths(classpath).unwrap());
+/// The zip of `entries`, in their order, deflated (or `stored`).
+fn zip_of(entries: &[(String, Vec<u8>)], stored: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
+    let method = if stored {
+        zip::CompressionMethod::Stored
+    } else {
+        zip::CompressionMethod::Deflated
+    };
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(method)
+        .large_file(false);
+    for (name, body) in entries {
+        zip.start_file(name.as_str(), options).unwrap();
+        zip.write_all(body).unwrap();
     }
-    let status = command.args(sources).status().expect("javac runs");
-    assert!(status.success(), "javac failed");
+    zip.finish().unwrap();
+    bytes
 }
 
-/// A scratch directory of one test, removed when it drops.
-struct Scratch(std::path::PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Self {
-        let root =
-            std::env::temp_dir().join(format!("hnj-pack-mixins-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        Self(root)
-    }
-
-    /// A jar `tag` of the classes `sources` compile to (against the stubs and `classpath`) and
-    /// the resources `resources`: its bytes and the directory its classes are in.
-    fn jar(
-        &self,
-        tag: &str,
-        sources: &[(String, String)],
-        resources: &[(&str, &[u8])],
-        classpath: &[&std::path::Path],
-    ) -> (Vec<u8>, std::path::PathBuf) {
-        let root = self.0.join(tag);
-        let write = |base: &std::path::Path, relative: &str, source: &str| {
-            let path = base.join(relative);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, source).unwrap();
-            path
-        };
-        let stubs: Vec<_> = STUBS
-            .iter()
-            .map(|(path, source)| write(&root.join("stub-src"), path, source))
-            .collect();
-        compile(&root.join("stubs"), &[], &stubs);
-        let paths: Vec<_> = sources
-            .iter()
-            .map(|(path, source)| write(&root.join("src"), path, source))
-            .collect();
-        let stub_dir = root.join("stubs");
-        let mut full = vec![stub_dir.as_path()];
-        full.extend_from_slice(classpath);
-        let classes = root.join("classes");
-        std::fs::create_dir_all(&classes).unwrap();
-        if !paths.is_empty() {
-            compile(&classes, &full, &paths);
-        }
-        let mut bytes = Vec::new();
-        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
-        let options = zip::write::SimpleFileOptions::default();
-        for (name, body) in resources {
-            zip.start_file(*name, options).unwrap();
-            zip.write_all(body).unwrap();
-        }
-        let mut pending = vec![classes.clone()];
-        let mut files = Vec::new();
-        while let Some(dir) = pending.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    pending.push(path);
-                } else {
-                    files.push(path);
-                }
-            }
-        }
-        files.sort();
-        for file in files {
-            let relative = file.strip_prefix(&classes).unwrap().to_string_lossy();
-            zip.start_file(relative.replace('\\', "/"), options)
-                .unwrap();
-            zip.write_all(&std::fs::read(&file).unwrap()).unwrap();
-        }
-        zip.finish().unwrap();
-        (bytes, classes)
-    }
+/// `zip_of`, deflated.
+fn jar(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    zip_of(entries, false)
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn parse(bytes: &[u8]) -> NativeJar {
-    NativeJar::from_bytes(bytes).unwrap()
-}
-
-/// `fabric.mod.json` of mod `id` with Mixin config `<id>.mixins.json` and `extra` fields.
-fn fabric(id: &str, extra: &str) -> Vec<u8> {
-    format!(
-        r#"{{"schemaVersion":1,"id":"{id}","version":"1.0","mixins":["{id}.mixins.json"]{extra}}}"#
-    )
-    .into_bytes()
-}
-
-/// The unapplied mixins as `(config, mixin, required, why)`.
-fn unapplied(pack: &PackMixins) -> Vec<(String, String, bool, String)> {
-    pack.unapplied
+/// Text entries.
+fn text(entries: &[(&str, &str)]) -> Entries {
+    entries
         .iter()
-        .map(|m| (m.config.clone(), m.mixin.clone(), m.required, m.why.clone()))
+        .map(|(name, body)| ((*name).to_owned(), body.as_bytes().to_vec()))
         .collect()
 }
 
-fn row(config: &str, mixin: &str, required: bool, why: &str) -> (String, String, bool, String) {
+/// The class entries `sources` compile to (against [`STUBS`], which are not among them), sorted
+/// by path. `tag` names the scratch directory.
+fn classes(tag: &str, sources: &[(&str, &str)]) -> Entries {
+    let root = std::env::temp_dir().join(format!("hnj-mixin-rule-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let write = |base: &std::path::Path, relative: &str, source: &str| {
+        let path = base.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, source).unwrap();
+        path
+    };
+    let javac = std::env::var_os("JAVA_HOME")
+        .map(|home| std::path::PathBuf::from(home).join("bin/javac"))
+        .unwrap_or_else(|| "javac".into());
+    let compile = |out: &std::path::Path,
+                   classpath: Option<&std::path::Path>,
+                   sources: &[std::path::PathBuf]| {
+        let mut command = std::process::Command::new(&javac);
+        command.args(["--release", "17", "-nowarn", "-d"]).arg(out);
+        if let Some(classpath) = classpath {
+            command.arg("-cp").arg(classpath);
+        }
+        assert!(
+            command
+                .args(sources)
+                .status()
+                .expect("javac runs")
+                .success(),
+            "javac failed"
+        );
+    };
+    let stubs: Vec<_> = STUBS
+        .iter()
+        .map(|(path, source)| write(&root.join("stub-src"), path, source))
+        .collect();
+    compile(&root.join("stubs"), None, &stubs);
+    let paths: Vec<_> = sources
+        .iter()
+        .map(|(path, source)| write(&root.join("src"), path, source))
+        .collect();
+    let out = root.join("classes");
+    compile(&out, Some(&root.join("stubs")), &paths);
+    let mut found = Vec::new();
+    let mut pending = vec![out.clone()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let name = path
+                    .strip_prefix(&out)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                found.push((name, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    found.sort();
+    let _ = std::fs::remove_dir_all(&root);
+    found
+}
+
+/// The rule over a pack of named jars.
+fn refusal(jars: &[(&str, &[u8])]) -> Option<MixinRefusal> {
+    pack_mixin_refusal(jars.iter().copied())
+}
+
+/// The rule over one jar.
+fn refusal_of(name: &str, bytes: &[u8]) -> Option<MixinRefusal> {
+    refusal(&[(name, bytes)])
+}
+
+/// Asserts that `found` is the refusal `(trigger, jar, detail)`, and that its message is the
+/// prefix, the jar and the detail.
+fn assert_refused(found: Option<MixinRefusal>, trigger: MixinTrigger, jar: &str, detail: &str) {
+    let refusal = found.unwrap_or_else(|| panic!("not refused; expected {jar}: {detail}"));
+    assert_eq!(
+        (
+            refusal.trigger,
+            refusal.jar.as_str(),
+            refusal.detail.as_str()
+        ),
+        (trigger, jar, detail),
+    );
+    assert_eq!(refusal.to_string(), format!("{PREFIX}{jar}: {detail}"));
+}
+
+/// `entries` with every Mixin config and declaration taken out: no `.json` but
+/// `fabric.mod.json`, whose `mixins` field is removed. What is left is the jar's classes (and
+/// nested jars, which this does not touch).
+fn without_configs(entries: &[(String, Vec<u8>)]) -> Entries {
+    entries
+        .iter()
+        .filter(|(name, _)| name == "fabric.mod.json" || !name.ends_with(".json"))
+        .map(|(name, body)| {
+            if name != "fabric.mod.json" {
+                return (name.clone(), body.clone());
+            }
+            let mut metadata: serde_json::Value = serde_json::from_slice(body).unwrap();
+            metadata.as_object_mut().unwrap().remove("mixins");
+            (name.clone(), serde_json::to_vec(&metadata).unwrap())
+        })
+        .collect()
+}
+
+/// A Mixin-free Fabric mod: a main entrypoint against a Fabric API stub and a game class, a
+/// recipe, a lang file, an icon, a manifest, assets.
+fn plain_mod(id: &str) -> Entries {
+    let mut entries = text(&[
+        (
+            "fabric.mod.json",
+            &format!(
+                r#"{{"schemaVersion":1,"id":"{id}","version":"1","entrypoints":{{"main":["{id}.Main"]}},"mixins":[]}}"#
+            ),
+        ),
+        (
+            "META-INF/MANIFEST.MF",
+            "Manifest-Version: 1.0\r\nImplementation-Title: plain\r\n",
+        ),
+        (
+            &format!("data/{id}/recipe/thing.json"),
+            r##"{"type":"minecraft:crafting_shaped","pattern":["#"],"key":{"#":"minecraft:stick"},"result":{"id":"minecraft:stick"}}"##,
+        ),
+        (
+            &format!("assets/{id}/lang/en_us.json"),
+            r#"{"item.plain.thing":"Thing"}"#,
+        ),
+        // A JSON with `package` but no Mixin list, and one with `client` but no `package`.
+        (
+            "plain.package.json",
+            r#"{"package":"not.mixin","name":"x"}"#,
+        ),
+        ("plain.client.json", r#"{"client":["a"],"server":["b"]}"#),
+    ]);
+    entries.push((
+        format!("assets/{id}/icon.png"),
+        vec![0x89, b'P', b'N', b'G'],
+    ));
+    entries.extend(classes(
+        id,
+        &[(
+            &format!("{id}/Main.java"),
+            &format!(
+                "package {id}; public final class Main implements net.fabricmc.api.ModInitializer {{ public void onInitialize() {{ new net.minecraft.server.level.ServerPlayer().tick(); }} }}"
+            ),
+        )],
+    ));
+    entries
+}
+
+/// A pack with no Mixin anywhere, a nested jar and a NeoForge jar included, is not refused, and
+/// it is a pack the interpreter reads (`NativeJar`).
+#[test]
+fn a_pack_without_mixin_is_not_refused() {
+    let nested = jar(&plain_mod("inner"));
+    let mut outer = plain_mod("outer");
+    outer[0] = (
+        "fabric.mod.json".to_owned(),
+        br#"{"schemaVersion":1,"id":"outer","version":"1","entrypoints":{"main":["outer.Main"]},"jars":[{"file":"META-INF/jars/inner.jar"}]}"#.to_vec(),
+    );
+    outer.push(("META-INF/jars/inner.jar".to_owned(), nested));
+    let outer = jar(&outer);
+    let neoforge = jar(&text(&[(
+        "META-INF/neoforge.mods.toml",
+        "modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\nlicense=\"MIT\"\n[[mods]]\nmodId=\"neo\"\nversion=\"1\"\n# [[mixins]] in a comment\n",
+    )]));
+    for bytes in [&outer, &neoforge] {
+        NativeJar::from_bytes(bytes).expect("a jar the interpreter reads");
+    }
+    assert_eq!(
+        refusal(&[("outer.jar", &outer), ("neo.jar", &neoforge)]),
+        None
+    );
+}
+
+/// (a) Loader metadata that declares Mixin configs refuses, though no config or mixin class is
+/// in the jar: Fabric's `mixins` in either form, a `fabric.mod.json` that cannot be parsed, a
+/// NeoForge `[[mixins]]` table or inline array, a manifest's `MixinConfigs`.
+#[test]
+fn rule_a_declared_configs_refuse() {
+    let declared =
+        |metadata: &str| refusal_of("a.jar", &jar(&text(&[("fabric.mod.json", metadata)])));
+    assert_refused(
+        declared(r#"{"schemaVersion":1,"id":"a","version":"1","mixins":["a.mixins.json"]}"#),
+        MixinTrigger::DeclaredConfigs,
+        "a.jar",
+        r#"fabric.mod.json declares Mixin configs ("mixins": ["a.mixins.json"])"#,
+    );
+    assert_refused(
+        declared(
+            r#"{"schemaVersion":1,"id":"a","version":"1","mixins":[{"config":"a.mixins.json","environment":"client"}]}"#,
+        ),
+        MixinTrigger::DeclaredConfigs,
+        "a.jar",
+        r#"fabric.mod.json declares Mixin configs ("mixins": [{"config":"a.mixins.json","environment":"client"}])"#,
+    );
+    assert_refused(
+        declared(r#"{"schemaVersion":1,"id":"a","version":"1","mixins":"a.mixins.json"}"#),
+        MixinTrigger::DeclaredConfigs,
+        "a.jar",
+        r#"fabric.mod.json declares Mixin configs ("mixins": "a.mixins.json")"#,
+    );
+    assert_refused(
+        declared("{\"schemaVersion\":1, // a comment\n\"id\":\"a\",\"version\":\"1\"}"),
+        MixinTrigger::DeclaredConfigs,
+        "a.jar",
+        "fabric.mod.json cannot be parsed as a JSON object, so whether it declares Mixin configs is unknown",
+    );
+    assert_eq!(
+        declared(r#"{"schemaVersion":1,"id":"a","version":"1","mixins":[]}"#),
+        None
+    );
+    // A `[[mixins]]` table, and the same as an inline array.
+    for line in [
+        "[[mixins]]\nconfig=\"n.mixins.json\"\n",
+        "mixins = [ { config = \"n.mixins.json\" } ]\n",
+    ] {
+        let bytes = jar(&text(&[(
+            "META-INF/neoforge.mods.toml",
+            &format!("modLoader=\"javafml\"\n[[mods]]\nmodId=\"n\"\n{line}"),
+        )]));
+        assert_refused(
+            refusal_of("n.jar", &bytes),
+            MixinTrigger::DeclaredConfigs,
+            "n.jar",
+            "META-INF/neoforge.mods.toml declares Mixin configs ([[mixins]])",
+        );
+    }
+    let bytes = jar(&text(&[(
+        "META-INF/MANIFEST.MF",
+        "Manifest-Version: 1.0\r\nmixinconfigs: m.mixins.json\r\n",
+    )]));
+    assert_refused(
+        refusal_of("m.jar", &bytes),
+        MixinTrigger::DeclaredConfigs,
+        "m.jar",
+        "META-INF/MANIFEST.MF declares Mixin configs (MixinConfigs)",
+    );
+}
+
+/// (b) A class that names Mixin's API refuses, with no config or declaration anywhere: a
+/// `@Mixin` class, a caller of `Mixins.addConfiguration`, a `Class.forName` of it by its dotted
+/// name, and a class the interpreter never loads (`module-info`, `package-info`, a
+/// `META-INF/versions/` copy).
+#[test]
+fn rule_b_a_reference_to_mixin_refuses() {
+    let compiled = classes(
+        "rule-b",
+        &[
+            (
+                "demo/mx/AMixin.java",
+                "package demo.mx; @org.spongepowered.asm.mixin.Mixin(net.minecraft.server.level.ServerPlayer.class) public abstract class AMixin { }",
+            ),
+            (
+                "demo/Adder.java",
+                "package demo; public final class Adder { public static void add() { org.spongepowered.asm.mixin.Mixins.addConfiguration(\"late.mixins.json\"); } }",
+            ),
+            (
+                "demo/Reflect.java",
+                "package demo; public final class Reflect { public static Object get() throws Exception { return Class.forName(\"org.spongepowered.asm.mixin.Mixins\"); } }",
+            ),
+        ],
+    );
+    let class = |name: &str| {
+        compiled
+            .iter()
+            .find(|(path, _)| path == name)
+            .unwrap_or_else(|| panic!("{name} compiled"))
+            .1
+            .clone()
+    };
+    let metadata = (
+        "fabric.mod.json".to_owned(),
+        br#"{"schemaVersion":1,"id":"b","version":"1"}"#.to_vec(),
+    );
+    for (entry, bytes, shown) in [
+        (
+            "demo/mx/AMixin.class",
+            class("demo/mx/AMixin.class"),
+            "demo/mx/AMixin",
+        ),
+        ("demo/Adder.class", class("demo/Adder.class"), "demo/Adder"),
+        (
+            "demo/Reflect.class",
+            class("demo/Reflect.class"),
+            "demo/Reflect",
+        ),
+        (
+            "module-info.class",
+            class("demo/Adder.class"),
+            "module-info",
+        ),
+        (
+            "demo/package-info.class",
+            class("demo/Adder.class"),
+            "demo/package-info",
+        ),
+        (
+            "META-INF/versions/21/demo/Adder.class",
+            class("demo/Adder.class"),
+            "META-INF/versions/21/demo/Adder",
+        ),
+    ] {
+        let bytes = jar(&[metadata.clone(), (entry.to_owned(), bytes)]);
+        assert_refused(
+            refusal_of("b.jar", &bytes),
+            MixinTrigger::MixinReference,
+            "b.jar",
+            &format!("class {shown} references Mixin (org/spongepowered/asm/mixin/)"),
+        );
+    }
+}
+
+/// (c) A JSON resource that reads as a Mixin config refuses, though nothing names it: strict
+/// JSON with `"package"` and any of `"mixins"`, `"client"`, `"server"`, and the lenient forms
+/// Mixin's Gson reads (comments, unquoted names, single quotes).
+#[test]
+fn rule_c_a_config_resource_refuses() {
+    for (list, config) in [
+        ("mixins", r#"{"package":"demo.mx","mixins":[]}"#),
+        ("client", r#"{"package":"demo.mx","client":["A"]}"#),
+        (
+            "server",
+            r#"{"required":true,"package":"demo.mx","server":["A"]}"#,
+        ),
+        (
+            "lenient",
+            "// a Gson-lenient config\n{ package: 'demo.mx.', mixins: ['A'], }",
+        ),
+    ] {
+        let bytes = jar(&text(&[
+            (
+                "fabric.mod.json",
+                r#"{"schemaVersion":1,"id":"c","version":"1"}"#,
+            ),
+            ("nobody.names.this.json", config),
+        ]));
+        let found = refusal_of("c.jar", &bytes);
+        assert!(found.is_some(), "{list}: not refused");
+        assert_refused(
+            found,
+            MixinTrigger::ConfigResource,
+            "c.jar",
+            "resource nobody.names.this.json is a Mixin config (\"package\" with \"mixins\", \"client\" or \"server\")",
+        );
+    }
+}
+
+/// A stored jar whose one resource is `size` bytes of zeros, `size` past what fits in a nested
+/// jar, plus `entries`.
+fn padded(size: usize, entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut all = entries.to_vec();
+    all.push(("assets/pad.bin".to_owned(), vec![0; size]));
+    zip_of(&all, true)
+}
+
+/// (d) What the rule cannot read in full refuses, with no Mixin in it anywhere: a top-level file
+/// that is no jar, a corrupt nested jar, a nested jar past the 4 MiB the interpreter keeps of
+/// one, a jar holding nested jars whose resources pass the 32 MiB budget, an entry whose bytes
+/// fail their check, nesting past the walk's depth, and more nested jars than it takes.
+#[test]
+fn rule_d_what_cannot_be_read_refuses() {
+    let metadata = |id: &str| {
+        (
+            "fabric.mod.json".to_owned(),
+            format!(r#"{{"schemaVersion":1,"id":"{id}","version":"1"}}"#).into_bytes(),
+        )
+    };
+    let small = jar(&[metadata("small")]);
+
+    let found = refusal_of("notajar.jar", b"not a zip").expect("refused");
+    assert_eq!(
+        (found.trigger, found.jar.as_str()),
+        (MixinTrigger::Unreadable, "notajar.jar")
+    );
+    assert!(
+        found.detail.starts_with("cannot be read as a jar: "),
+        "{found}"
+    );
+
+    let outer = jar(&[
+        metadata("outer"),
+        (
+            "META-INF/jars/bad.jar".to_owned(),
+            b"PK not really".to_vec(),
+        ),
+    ]);
+    let found = refusal_of("outer.jar", &outer).expect("refused");
+    assert_eq!(
+        (found.trigger, found.jar.as_str()),
+        (MixinTrigger::Unreadable, "outer.jar!META-INF/jars/bad.jar")
+    );
+    assert!(
+        found.detail.starts_with("cannot be read as a jar: "),
+        "{found}"
+    );
+
+    // Past 4 MiB: the interpreter's NativeJar drops the entry, so the jar in it never loads.
+    let big = padded(MAX_RESOURCE_BYTES, &[metadata("big")]);
+    assert!(big.len() > MAX_RESOURCE_BYTES);
+    let outer = jar(&[
+        metadata("outer"),
+        ("META-INF/jars/big.jar".to_owned(), big.clone()),
+    ]);
+    assert_refused(
+        refusal_of("outer.jar", &outer),
+        MixinTrigger::Unreadable,
+        "outer.jar",
+        &format!(
+            "META-INF/jars/big.jar is {} bytes, past the {MAX_RESOURCE_BYTES}-byte limit of what the interpreter reads",
+            big.len()
+        ),
+    );
+
+    // Nine 3.9 MiB resources (each under the per-entry cap) beside a small nested jar: past the
+    // 32 MiB budget NativeJar keeps per jar.
+    let mut entries = vec![
+        metadata("total"),
+        ("META-INF/jars/small.jar".to_owned(), small.clone()),
+    ];
+    for index in 0..9 {
+        entries.push((format!("assets/total/blob{index}.bin"), vec![0; 3_900_000]));
+    }
+    let total: usize = entries.iter().map(|(_, body)| body.len()).sum();
+    assert!(total > MAX_RESOURCE_TOTAL);
+    assert_refused(
+        refusal_of("total.jar", &jar(&entries)),
+        MixinTrigger::Unreadable,
+        "total.jar",
+        &format!(
+            "holds nested jars and {total} bytes of resources, past the {MAX_RESOURCE_TOTAL}-byte budget the interpreter reads, so a nested jar may be left out"
+        ),
+    );
+
+    // A stored class whose bytes no longer match their CRC.
+    let mut stored = zip_of(
+        &[
+            metadata("crc"),
+            (
+                "demo/Broken.class".to_owned(),
+                b"CAFEBABE-marker-0123456789".to_vec(),
+            ),
+        ],
+        true,
+    );
+    let at = stored
+        .windows(6)
+        .position(|window| window == b"marker")
+        .expect("the stored bytes");
+    stored[at] ^= 0x20;
+    let found = refusal_of("crc.jar", &stored).expect("refused");
+    assert_eq!(
+        (found.trigger, found.jar.as_str()),
+        (MixinTrigger::Unreadable, "crc.jar")
+    );
+    assert!(
+        found
+            .detail
+            .starts_with("demo/Broken.class cannot be read: "),
+        "{found}"
+    );
+
+    // Nine levels of nesting below the top jar: the walk (`nested_jars.rs`) reads eight.
+    let mut chain = small.clone();
+    for level in (1..=nested_jars::MAX_NESTING + 1).rev() {
+        chain = jar(&[
+            metadata(&format!("level{level}")),
+            (format!("l{level}.jar"), chain),
+        ]);
+    }
+    let found = refusal_of("deep.jar", &chain).expect("refused");
+    assert_eq!(found.trigger, MixinTrigger::Unreadable);
+    assert!(
+        found.detail.ends_with(&format!(
+            "is nested more than {} jars deep, past what the interpreter reads",
+            nested_jars::MAX_NESTING
+        )),
+        "{found}"
+    );
+    assert_eq!(
+        found.jar.matches('!').count(),
+        nested_jars::MAX_NESTING,
+        "{found}"
+    );
+
+    // More nested jars than the walk takes.
+    let mut many = vec![metadata("many")];
+    for index in 0..=nested_jars::MAX_NESTED_JARS {
+        many.push((format!("META-INF/jars/j{index}.jar"), small.clone()));
+    }
+    assert_refused(
+        refusal_of("many.jar", &jar(&many)),
+        MixinTrigger::Unreadable,
+        "many.jar",
+        &format!(
+            "nested jar META-INF/jars/j{}.jar is past the {} nested jars the interpreter reads",
+            nested_jars::MAX_NESTED_JARS,
+            nested_jars::MAX_NESTED_JARS
+        ),
+    );
+}
+
+/// The first trigger of the pack names it, in pack order: a later jar's Mixin refuses the pack
+/// even when the first jar is clean (the launchers refuse every jar with it).
+#[test]
+fn the_first_trigger_in_pack_order_is_named() {
+    let clean = jar(&text(&[(
+        "fabric.mod.json",
+        r#"{"schemaVersion":1,"id":"clean","version":"1"}"#,
+    )]));
+    let declared = jar(&text(&[(
+        "fabric.mod.json",
+        r#"{"schemaVersion":1,"id":"m","version":"1","mixins":["m.mixins.json"]}"#,
+    )]));
+    let config = jar(&text(&[(
+        "c.mixins.json",
+        r#"{"package":"c","mixins":[]}"#,
+    )]));
+    let found = refusal(&[("a.jar", &clean), ("b.jar", &declared), ("c.jar", &config)]);
+    assert_eq!(found.map(|refusal| refusal.jar), Some("b.jar".to_owned()));
+    let found = refusal(&[("a.jar", &clean), ("c.jar", &config), ("b.jar", &declared)]);
+    assert_eq!(found.map(|refusal| refusal.jar), Some("c.jar".to_owned()));
+}
+
+// ---- The re-review's probes (rv20f/adversarial_r20f.rs), P1-P7. ----
+
+/// A mod `Target` whose `go()` returns 300 unless a mixin redirects it.
+const TARGET: (&str, &str) = (
+    "demo/Target.java",
+    "package demo; public final class Target { static int three00() { return 300; } public static int go() { return three00(); } }",
+);
+
+/// A `@Redirect` mixin `<pkg>.<name>` on `Target.go()`, its target named by `annotation`.
+fn redirect(package: &str, name: &str, annotation: &str) -> (String, String) {
     (
-        config.to_owned(),
-        mixin.to_owned(),
-        required,
-        why.to_owned(),
+        format!("{}/{name}.java", package.replace('.', "/")),
+        format!(
+            "package {package}; import org.spongepowered.asm.mixin.Mixin; import org.spongepowered.asm.mixin.injection.*; @Mixin({annotation}) public abstract class {name} {{ @Redirect(method = \"go()I\", at = @At(value = \"INVOKE\", target = \"Ldemo/Target;three00()I\")) private static int rd() {{ return 11; }} }}"
+        ),
     )
 }
 
-const NOT_GAME: &str = "not a Minecraft 26.3 class";
-
-/// The allow-list itself: Minecraft 26.3's own classes, nested and anonymous ones included; never
-/// a library, Fabric or mod class, or a name the game does not have.
-#[test]
-fn the_allow_list_is_minecraft_26_3s_own_classes() {
-    for class in [
-        "net/minecraft/server/level/ServerPlayer",
-        "net/minecraft/world/entity/player/Player",
-        "net/minecraft/core/AxisCycle$2",
-        "com/mojang/blaze3d/Blaze3D",
-    ] {
-        assert!(pack_mixins::game_class(class), "{class}");
-    }
-    for class in [
-        "net/minecraft/NotAClass",
-        "net/minecraft/server/level/ServerPlayer$Nope",
-        "net/minecraft/core/package-info",
-        "com/mojang/brigadier/CommandDispatcher",
-        "net/fabricmc/fabric/api/event/Event",
-        "demo/Target",
-        "ServerPlayer",
-    ] {
-        assert!(!pack_mixins::game_class(class), "{class}");
-    }
+/// A config plugin `<pkg>.<name>`; `on_load` is its `onLoad` body.
+fn plugin(package: &str, name: &str, on_load: &str, refmap: &str) -> (String, String) {
+    (
+        format!("{}/{name}.java", package.replace('.', "/")),
+        format!(
+            "package {package}; import java.util.*; public final class {name} {{ public void onLoad(String p) {{ {on_load} }} public String getRefMapperConfig() {{ return {refmap}; }} public boolean shouldApplyMixin(String t, String m) {{ return true; }} public void acceptTargets(Set<String> a, Set<String> b) {{}} public List<String> getMixins() {{ return null; }} public void preApply(String t, org.objectweb.asm.tree.ClassNode n, String m, org.spongepowered.asm.mixin.extensibility.IMixinInfo i) {{}} public void postApply(String t, org.objectweb.asm.tree.ClassNode n, String m, org.spongepowered.asm.mixin.extensibility.IMixinInfo i) {{}} }}"
+        ),
+    )
 }
 
-/// Mixins whose every target is a Minecraft class (by class literal, by string, nested) run on the
-/// hook tier: nothing is unapplied. The same mixins become unapplied when a jar of the pack
-/// defines the class itself, or a target names a class the game does not have.
-#[test]
-fn game_targets_are_allowed_and_nothing_else() {
-    let scratch = Scratch::new("game");
-    let (bytes, _) = scratch.jar(
-        "game",
-        &[
-            on_player("demo.mx", "LiteralMixin", "net.minecraft.server.level.ServerPlayer.class", ""),
-            on_player("demo.mx", "StringMixin", "targets = \"net.minecraft.world.entity.player.Player\"", ""),
-            on_player("demo.mx", "InnerMixin", "targets = \"net/minecraft/core/AxisCycle$2\"", ""),
-            on_player("demo.mx", "MissingMixin", "targets = \"net.minecraft.NotAClass\"", ""),
-        ],
-        &[
-            ("fabric.mod.json", &fabric("game", "")),
-            (
-                "game.mixins.json",
-                br#"{"package":"demo.mx","mixins":["LiteralMixin","StringMixin","InnerMixin"],"server":["MissingMixin"]}"#,
-            ),
-        ],
-        &[],
-    );
-    let jar = parse(&bytes);
-    let pack = check_pack_mixins(&[&jar], MixinSide::Server);
-    assert_eq!(
-        unapplied(&pack),
-        [row(
-            "game.mixins.json",
-            "demo/mx/MissingMixin",
-            false,
-            &format!("targets net.minecraft.NotAClass, {NOT_GAME}")
-        )]
-    );
-    // The `server` list is not read on the client.
-    assert_eq!(
-        unapplied(&check_pack_mixins(&[&jar], MixinSide::Client)),
-        []
-    );
+/// `Main`, whose entrypoint reads `Target.go()`.
+const MAIN: (&str, &str) = (
+    "demo/Main.java",
+    "package demo; public final class Main implements net.fabricmc.api.ModInitializer { public static int seen; public void onInitialize() { seen = Target.go(); } }",
+);
 
-    // A jar of the pack that defines a game class's name: the mixin's target is that jar's class.
-    let (shadow, _) = scratch.jar(
-        "shadow",
-        &[(
-            "net/minecraft/server/level/ServerPlayer.java".to_owned(),
-            "package net.minecraft.server.level; public class ServerPlayer { public void tick() {} }"
-                .to_owned(),
-        )],
-        &[("fabric.mod.json", br#"{"schemaVersion":1,"id":"shadow","version":"1"}"#)],
-        &[],
-    );
-    let shadow = parse(&shadow);
-    let pack = check_pack_mixins(&[&jar, &shadow], MixinSide::Client);
+/// A probe jar: `resources` first (as the probe wrote them), then the classes of `sources`.
+fn probe(tag: &str, resources: &[(&str, &str)], sources: &[(String, String)]) -> Entries {
+    let sources: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|(path, body)| (path.as_str(), body.as_str()))
+        .collect();
+    let mut entries = text(resources);
+    if !sources.is_empty() {
+        entries.extend(classes(tag, &sources));
+    }
+    entries
+}
+
+fn owned(source: (&str, &str)) -> (String, String) {
+    (source.0.to_owned(), source.1.to_owned())
+}
+
+/// Each probe pack is refused with `expected` (its first trigger), and refused again by its
+/// classes alone (rule (b), on `mixin_class`) once every config and declaration is out.
+fn assert_probe(
+    name: &str,
+    entries: &[(String, Vec<u8>)],
+    expected: (MixinTrigger, &str),
+    mixin_class: &str,
+) {
+    let found = refusal_of(name, &jar(entries)).unwrap_or_else(|| panic!("{name}: ran"));
     assert_eq!(
-        unapplied(&pack),
-        [row(
-            "game.mixins.json",
-            "demo/mx/LiteralMixin",
-            false,
-            "targets net.minecraft.server.level.ServerPlayer, a class a jar of the pack defines"
-        )]
+        (found.trigger, found.detail.as_str()),
+        expected,
+        "{name}: {found}"
+    );
+    let bare = without_configs(entries);
+    assert_refused(
+        refusal_of(name, &jar(&bare)),
+        MixinTrigger::MixinReference,
+        name,
+        &format!("class {mixin_class} references Mixin (org/spongepowered/asm/mixin/)"),
     );
 }
 
-/// Review20 F1: library jar A, mod B with a `required` mixin into A's class, mod C that links A
-/// and runs the class. Every jar of the pack is refused (the launcher refuses them all with
-/// [`PackMixins::refusal`]); not `required`, every jar's host counts the mixin before its Java runs.
+/// P1: no `"refmap"`, so Mixin reads the default `mixin.refmap.json`, which remaps a game target
+/// to `demo.Target`. The allow-list saw a game target; the rule refuses on the declaration.
 #[test]
-fn f1_a_mod_target_refuses_the_whole_pack() {
-    let scratch = Scratch::new("f1");
-    let (a, a_classes) = scratch.jar(
-        "liba",
-        &[target("liba")],
-        &[(
-            "fabric.mod.json",
-            br#"{"schemaVersion":1,"id":"liba","version":"1.0"}"#,
-        )],
-        &[],
-    );
-    let c_main = (
-        "modc/Main.java".to_owned(),
-        "package modc; public final class Main implements net.fabricmc.api.ModInitializer { public static int v; public void onInitialize() { v = liba.Target.go(); } }".to_owned(),
-    );
-    let (c, _) = scratch.jar(
-        "modc",
-        &[c_main],
-        &[(
-            "fabric.mod.json",
-            br#"{"schemaVersion":1,"id":"modc","version":"1.0","entrypoints":{"main":["modc.Main"]},"depends":{"liba":"*"}}"#,
-        )],
-        &[&a_classes],
-    );
-    for required in [true, false] {
-        let config =
-            format!(r#"{{"required":{required},"package":"modb.mx","mixins":["TMixin"]}}"#);
-        let (b, _) = scratch.jar(
-            &format!("modb-{required}"),
-            &[redirect(
-                "modb.mx",
-                "TMixin",
-                "liba.Target.class",
-                "liba/Target",
-            )],
-            &[
-                (
-                    "fabric.mod.json",
-                    &fabric("modb", r#","depends":{"liba":"*"}"#),
-                ),
-                ("modb.mixins.json", config.as_bytes()),
-            ],
-            &[&a_classes],
-        );
-        let (a, b, c) = (parse(&a), parse(&b), parse(&c));
-        let pack = check_pack_mixins(&[&a, &b, &c], MixinSide::Server);
-        assert_eq!(
-            unapplied(&pack),
-            [row(
-                "modb.mixins.json",
-                "modb/mx/TMixin",
-                required,
-                &format!("targets liba.Target, {NOT_GAME}")
-            )]
-        );
-        if required {
-            let refusal = pack.refusal().unwrap();
-            assert!(
-                refusal.starts_with(
-                    "required Mixin config modb.mixins.json: modb.mx.TMixin targets liba.Target"
-                ),
-                "{refusal}"
-            );
-            assert!(pack.counted_calls().is_empty());
-        } else {
-            assert_eq!(pack.refusal(), None);
-            // C's host, the jar that runs the target, counts it like every other jar's.
-            let mut host = c.try_seed_host(StdHost::with_counted_history()).unwrap();
-            pack.count_on(&mut host).unwrap();
-            assert_eq!(
-                host.unknown_host_calls(),
-                [("modb/mx/TMixin#<mixin modb.mixins.json>()V".to_owned(), 1)]
-            );
-        }
-    }
-}
-
-/// Review20 F2: a compat plugin's `shouldApplyMixin` (`isModLoaded`, or a plain `false`) cannot
-/// take a mixin out of the check: the plugin is never run, and the mixin is unapplied.
-#[test]
-fn f2_a_plugin_veto_is_ignored() {
-    let scratch = Scratch::new("f2");
-    let (a, a_classes) = scratch.jar(
-        "liba",
-        &[target("liba")],
-        &[(
-            "fabric.mod.json",
-            br#"{"schemaVersion":1,"id":"liba","version":"1.0"}"#,
-        )],
-        &[],
-    );
-    let (b, _) = scratch.jar(
-        "modb",
-        &[
-            redirect("modb.mx", "CompatMixin", "targets = \"liba.Target\"", "liba/Target"),
-            plugin("modb.mx", "CompatPlugin", "net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded(\"liba\")", "null"),
-            redirect("modb.mx", "NeverMixin", "targets = \"liba.Target\"", "liba/Target"),
-            plugin("modb.never", "NeverPlugin", "false", "null"),
-        ],
+fn probe_p1_default_refmap_is_refused() {
+    let entries = probe(
+        "p1",
         &[
             (
                 "fabric.mod.json",
-                br#"{"schemaVersion":1,"id":"modb","version":"1.0","mixins":["modb.mixins.json","never.mixins.json"],"suggests":{"liba":"*"}}"#,
+                r#"{"schemaVersion":1,"id":"p1","version":"1.0","entrypoints":{"main":["demo.Main"]},"mixins":["p1.mixins.json"]}"#,
             ),
             (
-                "modb.mixins.json",
-                br#"{"required":true,"package":"modb.mx","plugin":"modb.mx.CompatPlugin","mixins":["CompatMixin"]}"#,
+                "p1.mixins.json",
+                r#"{"required":true,"package":"demo.mx","mixins":["RefMixin"]}"#,
             ),
             (
-                "never.mixins.json",
-                br#"{"package":"modb.mx","plugin":"modb.never.NeverPlugin","mixins":["NeverMixin"]}"#,
+                "mixin.refmap.json",
+                r#"{"mappings":{"demo/mx/RefMixin":{"net.minecraft.server.level.ServerPlayer":"Ldemo/Target;"}}}"#,
             ),
         ],
-        &[&a_classes],
-    );
-    let (a, b) = (parse(&a), parse(&b));
-    let why = format!("targets liba.Target, {NOT_GAME}");
-    let pack = check_pack_mixins(&[&a, &b], MixinSide::Server);
-    // Each plugin config's package holds both mixins, so each config checks both (its possible
-    // `getMixins()` companions, F12).
-    assert_eq!(
-        unapplied(&pack),
-        [
-            row("modb.mixins.json", "modb/mx/CompatMixin", true, &why),
-            row("modb.mixins.json", "modb/mx/NeverMixin", true, &why),
-            row("never.mixins.json", "modb/mx/NeverMixin", false, &why),
-            row("never.mixins.json", "modb/mx/CompatMixin", false, &why),
-        ]
-    );
-    assert!(pack.refusal().is_some());
-}
-
-/// Review20 F3: a linked jar's own `required` mixin whose plugin the interpreter cannot decide
-/// (`shouldApplyMixin` calls a counted game method). A dependent jar running the target is
-/// refused with the rest of the pack.
-#[test]
-fn f3_an_undecidable_plugin_of_a_linked_jar_is_unapplied() {
-    let scratch = Scratch::new("f3");
-    let (a, a_classes) = scratch.jar(
-        "liba",
         &[
-            target("liba"),
-            redirect("liba.mx", "TMixin", "liba.Target.class", "liba/Target"),
-            plugin("liba.mx", "UndecidablePlugin", "net.minecraft.world.item.Gauges.flag()", "null"),
-        ],
-        &[
-            ("fabric.mod.json", &fabric("liba", "")),
-            (
-                "liba.mixins.json",
-                br#"{"required":true,"package":"liba.mx","plugin":"liba.mx.UndecidablePlugin","mixins":["TMixin"]}"#,
-            ),
-        ],
-        &[],
-    );
-    let (b, _) = scratch.jar(
-        "modb",
-        &[(
-            "modb/Main.java".to_owned(),
-            "package modb; public final class Main implements net.fabricmc.api.ModInitializer { public static int v; public void onInitialize() { v = liba.Target.go(); } }".to_owned(),
-        )],
-        &[(
-            "fabric.mod.json",
-            br#"{"schemaVersion":1,"id":"modb","version":"1.0","entrypoints":{"main":["modb.Main"]},"depends":{"liba":"*"}}"#,
-        )],
-        &[&a_classes],
-    );
-    let (a, b) = (parse(&a), parse(&b));
-    let pack = check_pack_mixins(&[&b, &a], MixinSide::Server);
-    assert_eq!(
-        unapplied(&pack),
-        [row(
-            "liba.mixins.json",
-            "liba/mx/TMixin",
-            true,
-            &format!("targets liba.Target, {NOT_GAME}")
-        )]
-    );
-    assert!(pack.refusal().is_some());
-}
-
-/// Review20 F4: nested (JiJ) jars, as the target's home and as the mixin's source. A nested jar
-/// that mixes only into a game class is allowed.
-#[test]
-fn f4_nested_jars_are_part_of_the_pack() {
-    let scratch = Scratch::new("f4");
-    // (a) A's nested library holds `jij.Target`; B mixes into it.
-    let (lib, lib_classes) = scratch.jar(
-        "lib",
-        &[target("jij")],
-        &[(
-            "fabric.mod.json",
-            br#"{"schemaVersion":1,"id":"jijlib","version":"1.0"}"#,
-        )],
-        &[],
-    );
-    let (a, _) = scratch.jar(
-        "moda",
-        &[(
-            "moda/Main.java".to_owned(),
-            "package moda; public final class Main implements net.fabricmc.api.ModInitializer { public static int v; public void onInitialize() { v = jij.Target.go(); } }".to_owned(),
-        )],
-        &[
-            (
-                "fabric.mod.json",
-                br#"{"schemaVersion":1,"id":"moda","version":"1.0","entrypoints":{"main":["moda.Main"]},"jars":[{"file":"META-INF/jars/lib.jar"}]}"#,
-            ),
-            ("META-INF/jars/lib.jar", &lib),
-        ],
-        &[&lib_classes],
-    );
-    let (b, _) = scratch.jar(
-        "modb",
-        &[redirect(
-            "modb.mx",
-            "JijMixin",
-            "targets = \"jij.Target\"",
-            "jij/Target",
-        )],
-        &[
-            ("fabric.mod.json", &fabric("modb", "")),
-            (
-                "modb.mixins.json",
-                br#"{"required":true,"package":"modb.mx","mixins":["JijMixin"]}"#,
-            ),
-        ],
-        &[],
-    );
-    let (a_jar, b_jar) = (parse(&a), parse(&b));
-    assert_eq!(
-        unapplied(&check_pack_mixins(&[&a_jar, &b_jar], MixinSide::Server)),
-        [row(
-            "modb.mixins.json",
-            "modb/mx/JijMixin",
-            true,
-            &format!("targets jij.Target, {NOT_GAME}")
-        )]
-    );
-
-    // (b) C's nested jar brings a config whose mixin targets A's class, and one into a game class.
-    let (inner, _) = scratch.jar(
-        "inner",
-        &[
+            owned(TARGET),
             redirect(
-                "inner.mx",
-                "IntoMod",
-                "targets = \"moda.Main\"",
-                "moda/Main",
+                "demo.mx",
+                "RefMixin",
+                "targets = \"net.minecraft.server.level.ServerPlayer\"",
             ),
-            on_player(
-                "inner.mx",
-                "IntoGame",
-                "net.minecraft.server.level.ServerPlayer.class",
-                "",
-            ),
+            owned(MAIN),
         ],
-        &[
-            ("fabric.mod.json", &fabric("inner", "")),
-            (
-                "inner.mixins.json",
-                br#"{"package":"inner.mx","mixins":["IntoMod","IntoGame"]}"#,
-            ),
-        ],
-        &[],
     );
-    let (c, _) = scratch.jar(
-        "modc",
-        &[],
+    assert_probe(
+        "p1.jar",
+        &entries,
+        (
+            MixinTrigger::DeclaredConfigs,
+            r#"fabric.mod.json declares Mixin configs ("mixins": ["p1.mixins.json"])"#,
+        ),
+        "demo/mx/RefMixin",
+    );
+}
+
+/// P2: a plugin's `getRefMapperConfig()` and a config's `refmapWrapper` remap targets.
+#[test]
+fn probe_p2_plugin_refmap_and_wrapper_are_refused() {
+    let entries = probe(
+        "p2",
         &[
             (
                 "fabric.mod.json",
-                br#"{"schemaVersion":1,"id":"modc","version":"1.0","jars":[{"file":"META-INF/jars/inner.jar"}]}"#,
+                r#"{"schemaVersion":1,"id":"p2","version":"1.0","entrypoints":{"main":["demo.Main"]},"mixins":["p2a.mixins.json","p2b.mixins.json"]}"#,
             ),
-            ("META-INF/jars/inner.jar", &inner),
+            (
+                "p2a.mixins.json",
+                r#"{"required":true,"package":"demo.mx","plugin":"demo.mx.RefPlugin","mixins":["PluginRefMixin"]}"#,
+            ),
+            (
+                "custom.refmap.json",
+                r#"{"mappings":{"demo/mx/PluginRefMixin":{"net.minecraft.server.level.ServerPlayer":"Ldemo/Target;"}}}"#,
+            ),
+            (
+                "p2b.mixins.json",
+                r#"{"required":true,"package":"demo.mx2","refmapWrapper":"MyWrapper","mixins":["WrapMixin"]}"#,
+            ),
         ],
-        &[],
+        &[
+            owned(TARGET),
+            redirect(
+                "demo.mx",
+                "PluginRefMixin",
+                "targets = \"net.minecraft.server.level.ServerPlayer\"",
+            ),
+            plugin("demo.mx", "RefPlugin", "", "\"custom.refmap.json\""),
+            redirect(
+                "demo.mx2",
+                "WrapMixin",
+                "targets = \"net.minecraft.server.level.ServerPlayer\"",
+            ),
+            owned(MAIN),
+        ],
     );
-    let c_jar = parse(&c);
-    assert_eq!(
-        unapplied(&check_pack_mixins(&[&a_jar, &c_jar], MixinSide::Server)),
-        [row(
-            "inner.mixins.json",
-            "inner/mx/IntoMod",
-            false,
-            &format!("targets moda.Main, {NOT_GAME}")
-        )]
+    assert_probe(
+        "p2.jar",
+        &entries,
+        (
+            MixinTrigger::DeclaredConfigs,
+            r#"fabric.mod.json declares Mixin configs ("mixins": ["p2a.mixins.json","p2b.mixins.json"])"#,
+        ),
+        "demo/mx/PluginRefMixin",
     );
 }
 
-/// Review20 F5: a mixin with no injector (a duck interface, an added override, a
-/// `@SoftOverride`) on a mod class is unapplied like any other: the interpreter does not merge
-/// members into a mod class. An accessor-only mixin on a game class is allowed (the hook tier's).
+/// P3: a `"parent"` config nothing declares (P3a), and a child that inherits `required` (P3b).
 #[test]
-fn f5_member_only_mixins_on_mod_classes_are_unapplied() {
-    let scratch = Scratch::new("f5");
-    let (bytes, _) = scratch.jar(
-        "a5",
-        &[
-            ("demo/Duck.java".to_owned(), "package demo; public interface Duck { default int extra() { return 0; } }".to_owned()),
-            ("demo/Base.java".to_owned(), "package demo; public class Base { public int val() { return 1; } }".to_owned()),
-            ("demo/Target.java".to_owned(), "package demo; public class Target extends Base { }".to_owned()),
-            (
-                "demo/mx/MemberMixin.java".to_owned(),
-                "package demo.mx; import org.spongepowered.asm.mixin.Mixin; import org.spongepowered.asm.mixin.SoftOverride; import demo.Duck; @Mixin(demo.Target.class) public abstract class MemberMixin implements Duck { public int extra() { return 42; } @SoftOverride public int val() { return 99; } }".to_owned(),
-            ),
-            (
-                "demo/mx/PlayerAccess.java".to_owned(),
-                "package demo.mx; import org.spongepowered.asm.mixin.Mixin; import org.spongepowered.asm.mixin.gen.Accessor; @Mixin(net.minecraft.server.level.ServerPlayer.class) public interface PlayerAccess { @Accessor(\"lastSentHealth\") float getLastSentHealth(); }".to_owned(),
-            ),
-        ],
-        &[
-            ("fabric.mod.json", &fabric("a5", "")),
-            (
-                "a5.mixins.json",
-                br#"{"required":true,"package":"demo.mx","mixins":["MemberMixin","PlayerAccess"]}"#,
-            ),
-        ],
-        &[],
-    );
-    let jar = parse(&bytes);
-    assert_eq!(
-        unapplied(&check_pack_mixins(&[&jar], MixinSide::Server)),
-        [row(
-            "a5.mixins.json",
-            "demo/mx/MemberMixin",
-            true,
-            &format!("targets demo.Target, {NOT_GAME}")
-        )]
-    );
-}
-
-/// Review20 F6: Mixin applies an inherited injector to the subclass's targets. A mixin into a game
-/// class that extends a pack class that is no mixin, or a mixin into a mod class, is unapplied; a
-/// chain of mixins into game classes is allowed.
-#[test]
-fn f6_a_mixin_superclass_is_checked_up_the_chain() {
-    let scratch = Scratch::new("f6");
-    let (bytes, _) = scratch.jar(
-        "a6",
-        &[
-            target("demo"),
-            (
-                "demo/mx/PlainBase.java".to_owned(),
-                "package demo.mx; import org.spongepowered.asm.mixin.injection.*; public abstract class PlainBase { @Redirect(method = \"go()I\", at = @At(value = \"INVOKE\", target = \"Ldemo/Target;three00()I\")) private static int rd() { return 11; } }".to_owned(),
-            ),
-            on_player("demo.mx", "FromPlain", "net.minecraft.server.level.ServerPlayer.class", "extends PlainBase"),
-            redirect("demo.mx", "ModParent", "demo.Target.class", "demo/Target"),
-            on_player("demo.mx", "FromModParent", "net.minecraft.server.level.ServerPlayer.class", "extends ModParent"),
-            on_player("demo.mx", "GameParent", "net.minecraft.server.level.ServerPlayer.class", ""),
-            on_player("demo.mx", "FromGameParent", "targets = \"net.minecraft.server.level.ServerPlayer\"", "extends GameParent"),
-        ],
-        &[
-            ("fabric.mod.json", &fabric("a6", "")),
-            (
-                "a6.mixins.json",
-                br#"{"package":"demo.mx","mixins":["FromPlain","FromModParent","FromGameParent"]}"#,
-            ),
-        ],
-        &[],
-    );
-    let jar = parse(&bytes);
-    assert_eq!(
-        unapplied(&check_pack_mixins(&[&jar], MixinSide::Server)),
-        [
-            row(
-                "a6.mixins.json",
-                "demo/mx/FromPlain",
-                false,
-                "extends demo.mx.PlainBase, a pack class that is not a mixin"
-            ),
-            row(
-                "a6.mixins.json",
-                "demo/mx/FromModParent",
-                false,
-                &format!("extends mixin demo.mx.ModParent, which targets demo.Target, {NOT_GAME}")
-            ),
-        ]
-    );
-}
-
-/// Review20 F7: a string target the config's refmap remaps (`mappings` or a `data` context) is
-/// not the class it names; neither is one whose refmap no jar holds in readable form. A refmap
-/// that does not map it leaves the name as it is.
-#[test]
-fn f7_refmap_targets_are_unapplied() {
-    let scratch = Scratch::new("f7");
-    let player = "targets = \"net.minecraft.server.level.ServerPlayer\"";
-    let (bytes, _) = scratch.jar(
-        "a7",
-        &[
-            target("demo"),
-            on_player("demo.mx", "Mapped", player, ""),
-            on_player("demo.mx", "InData", player, ""),
-            on_player("demo.mx", "Unmapped", player, ""),
-            on_player("demo.mx2", "Unread", player, ""),
-            on_player("demo.mx2", "Literal", "net.minecraft.server.level.ServerPlayer.class", ""),
-        ],
+fn probe_p3_parent_configs_are_refused() {
+    let p3a = probe(
+        "p3a",
         &[
             (
                 "fabric.mod.json",
-                br#"{"schemaVersion":1,"id":"a7","version":"1.0","mixins":["a7.mixins.json","b7.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"p3a","version":"1.0","entrypoints":{"main":["demo.Main"]},"mixins":["child.mixins.json"]}"#,
             ),
             (
-                "a7.mixins.json",
-                br#"{"package":"demo.mx","refmap":"a7.refmap.json","mixins":["Mapped","InData","Unmapped"]}"#,
+                "child.mixins.json",
+                r#"{"parent":"parent.mixins.json","package":"demo.child","mixins":[]}"#,
             ),
             (
-                "a7.refmap.json",
-                br#"{"mappings":{"demo/mx/Mapped":{"net.minecraft.server.level.ServerPlayer":"Ldemo/Target;"}},"data":{"named:intermediary":{"demo/mx/InData":{"net.minecraft.server.level.ServerPlayer":"Ldemo/Target;"}}}}"#,
-            ),
-            (
-                "b7.mixins.json",
-                br#"{"package":"demo.mx2","refmap":"missing.refmap.json","mixins":["Unread","Literal"]}"#,
+                "parent.mixins.json",
+                r#"{"required":true,"package":"demo.parent","mixins":["ParentMixin"]}"#,
             ),
         ],
-        &[],
-    );
-    let jar = parse(&bytes);
-    let target = "names target \"net.minecraft.server.level.ServerPlayer\"";
-    assert_eq!(
-        unapplied(&check_pack_mixins(&[&jar], MixinSide::Server)),
-        [
-            row(
-                "a7.mixins.json",
-                "demo/mx/Mapped",
-                false,
-                &format!("{target}, which refmap a7.refmap.json remaps")
-            ),
-            row(
-                "a7.mixins.json",
-                "demo/mx/InData",
-                false,
-                &format!("{target}, which refmap a7.refmap.json remaps")
-            ),
-            row(
-                "b7.mixins.json",
-                "demo/mx2/Unread",
-                false,
-                &format!(
-                    "{target}, and its config's refmap missing.refmap.json cannot be read, so the class it names is unknown"
-                )
-            ),
-        ]
-    );
-}
-
-/// Review20 F12: a `required` config's `getMixins()` companion (listed nowhere in the config)
-/// is checked with the config's `required` flag, without running the plugin: every `@Mixin` class
-/// of the config's package is one it may return. A plugin config with no package is unbounded.
-#[test]
-fn f12_plugin_companions_inherit_required() {
-    let scratch = Scratch::new("f12");
-    let (bytes, _) = scratch.jar(
-        "a9",
         &[
-            target("demo"),
-            redirect("demo.mx", "DynMixin", "demo.Target.class", "demo/Target"),
-            on_player("demo.mx.sub", "GameCompanion", "net.minecraft.server.level.ServerPlayer.class", ""),
-            plugin("demo.mx", "DynPlugin", "true", "List.of(\"DynMixin\")"),
-            redirect("demo.other", "Elsewhere", "demo.Target.class", "demo/Target"),
+            owned(TARGET),
+            redirect("demo.parent", "ParentMixin", "demo.Target.class"),
+            owned(MAIN),
         ],
+    );
+    assert_probe(
+        "p3a.jar",
+        &p3a,
+        (
+            MixinTrigger::DeclaredConfigs,
+            r#"fabric.mod.json declares Mixin configs ("mixins": ["child.mixins.json"])"#,
+        ),
+        "demo/parent/ParentMixin",
+    );
+    // The parent alone, named by nothing at all, still refuses (rule c).
+    let only_parent: Entries = without_configs(&p3a)
+        .into_iter()
+        .filter(|(name, _)| !name.ends_with(".class"))
+        .chain(text(&[(
+            "parent.mixins.json",
+            r#"{"required":true,"package":"demo.parent","mixins":["ParentMixin"]}"#,
+        )]))
+        .collect();
+    assert_refused(
+        refusal_of("p3a.jar", &jar(&only_parent)),
+        MixinTrigger::ConfigResource,
+        "p3a.jar",
+        "resource parent.mixins.json is a Mixin config (\"package\" with \"mixins\", \"client\" or \"server\")",
+    );
+    let p3b = probe(
+        "p3b",
         &[
             (
                 "fabric.mod.json",
-                br#"{"schemaVersion":1,"id":"a9","version":"1.0","mixins":["a9.mixins.json","bare.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"p3b","version":"1.0","mixins":["child.mixins.json"]}"#,
             ),
             (
-                "a9.mixins.json",
-                br#"{"required":true,"package":"demo.mx","plugin":"demo.mx.DynPlugin","mixins":[]}"#,
+                "child.mixins.json",
+                r#"{"parent":"parent.mixins.json","package":"demo.child","mixins":["ChildMixin"]}"#,
             ),
             (
-                "bare.mixins.json",
-                br#"{"plugin":"demo.mx.DynPlugin","mixins":[]}"#,
+                "parent.mixins.json",
+                r#"{"required":true,"package":"demo.parent","mixins":[]}"#,
             ),
         ],
-        &[],
+        &[
+            owned(TARGET),
+            redirect("demo.child", "ChildMixin", "demo.Target.class"),
+        ],
     );
-    let jar = parse(&bytes);
-    let pack = check_pack_mixins(&[&jar], MixinSide::Server);
-    assert_eq!(
-        unapplied(&pack),
-        [
-            row(
-                "a9.mixins.json",
-                "demo/mx/DynMixin",
-                true,
-                &format!("targets demo.Target, {NOT_GAME}")
-            ),
-            row(
-                "bare.mixins.json",
-                "bare.mixins.json",
-                false,
-                "declares a config plugin but no package, so the mixins its getMixins() may add are unbounded"
-            ),
-        ]
-    );
-    assert!(
-        pack.refusal().unwrap().starts_with(
-            "required Mixin config a9.mixins.json: demo.mx.DynMixin targets demo.Target"
-        )
+    assert_probe(
+        "p3b.jar",
+        &p3b,
+        (
+            MixinTrigger::DeclaredConfigs,
+            r#"fabric.mod.json declares Mixin configs ("mixins": ["child.mixins.json"])"#,
+        ),
+        "demo/child/ChildMixin",
     );
 }
 
-/// Review20 F14: Mixin trims a declared string target; a padded game class name is that class.
+/// P4: `Mixins.addConfiguration` from a `preLaunch` entrypoint (P4a, no `mixins` declared at
+/// all), from a config plugin's `onLoad` (P4b), and from another jar's plugin (P4c).
 #[test]
-fn f14_string_targets_are_trimmed() {
-    assert_eq!(
-        mixin_target_string_owner("  net.minecraft.server.level.ServerPlayer\t"),
-        Some("net/minecraft/server/level/ServerPlayer".to_owned())
+fn probe_p4_programmatic_configurations_are_refused() {
+    let p4a = probe(
+        "p4a",
+        &[
+            (
+                "fabric.mod.json",
+                r#"{"schemaVersion":1,"id":"p4a","version":"1.0","entrypoints":{"preLaunch":["demo.Pre"],"main":["demo.Main"]}}"#,
+            ),
+            (
+                "late.mixins.json",
+                r#"{"required":true,"package":"demo.late","mixins":["LateMixin"]}"#,
+            ),
+        ],
+        &[
+            owned(TARGET),
+            owned((
+                "demo/Pre.java",
+                "package demo; import net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint; import org.spongepowered.asm.mixin.Mixins; public final class Pre implements PreLaunchEntrypoint { public void onPreLaunch() { Mixins.addConfiguration(\"late.mixins.json\"); } }",
+            )),
+            redirect("demo.late", "LateMixin", "demo.Target.class"),
+            owned(MAIN),
+        ],
     );
-    let scratch = Scratch::new("f14");
-    let (bytes, _) = scratch.jar(
-        "a14",
-        &[on_player(
-            "demo.mx",
-            "Padded",
-            "targets = \" net.minecraft.server.level.ServerPlayer \"",
-            "",
+    assert_probe(
+        "p4a.jar",
+        &p4a,
+        (
+            MixinTrigger::ConfigResource,
+            "resource late.mixins.json is a Mixin config (\"package\" with \"mixins\", \"client\" or \"server\")",
+        ),
+        "demo/Pre",
+    );
+    // With the late mixin's class gone too, `Pre` alone still refuses.
+    let pre_only: Entries = without_configs(&p4a)
+        .into_iter()
+        .filter(|(name, _)| !name.starts_with("demo/late/"))
+        .collect();
+    assert_refused(
+        refusal_of("p4a.jar", &jar(&pre_only)),
+        MixinTrigger::MixinReference,
+        "p4a.jar",
+        "class demo/Pre references Mixin (org/spongepowered/asm/mixin/)",
+    );
+    let adder = plugin(
+        "demo.boot",
+        "AdderPlugin",
+        "org.spongepowered.asm.mixin.Mixins.addConfiguration(\"late.mixins.json\");",
+        "null",
+    );
+    let p4b = probe(
+        "p4b",
+        &[
+            (
+                "fabric.mod.json",
+                r#"{"schemaVersion":1,"id":"p4b","version":"1.0","entrypoints":{"main":["demo.Main"]},"mixins":["boot.mixins.json"]}"#,
+            ),
+            (
+                "boot.mixins.json",
+                r#"{"required":true,"package":"demo.boot","plugin":"demo.boot.AdderPlugin","mixins":[]}"#,
+            ),
+            (
+                "late.mixins.json",
+                r#"{"required":true,"package":"demo.late","mixins":["LateMixin"]}"#,
+            ),
+        ],
+        &[
+            owned(TARGET),
+            adder.clone(),
+            redirect("demo.late", "LateMixin", "demo.Target.class"),
+            owned(MAIN),
+        ],
+    );
+    assert_probe(
+        "p4b.jar",
+        &p4b,
+        (
+            MixinTrigger::DeclaredConfigs,
+            r#"fabric.mod.json declares Mixin configs ("mixins": ["boot.mixins.json"])"#,
+        ),
+        "demo/boot/AdderPlugin",
+    );
+    // P4c: jar A holds the target and runs; jar B's plugin adds a config targeting A. A alone is
+    // clean; the pack of both is refused on B, so A never runs either.
+    let a = jar(&probe(
+        "p4c-a",
+        &[(
+            "fabric.mod.json",
+            r#"{"schemaVersion":1,"id":"p4ca","version":"1.0","entrypoints":{"main":["demo.Main"]}}"#,
         )],
-        &[
-            ("fabric.mod.json", &fabric("a14", "")),
-            (
-                "a14.mixins.json",
-                br#"{"required":true,"package":"demo.mx","mixins":["Padded"]}"#,
-            ),
-        ],
-        &[],
-    );
-    let jar = parse(&bytes);
-    assert_eq!(
-        unapplied(&check_pack_mixins(&[&jar], MixinSide::Server)),
-        []
-    );
-}
-
-/// What the check cannot read is unapplied too: a config it cannot parse (counted: Mixin logs a
-/// config it cannot read and goes on, so its `required` flag never refuses the game), a listed
-/// mixin the pack does not have, and a listed class with no `@Mixin`.
-#[test]
-fn what_the_check_cannot_read_is_counted() {
-    let scratch = Scratch::new("closed");
-    let (bytes, _) = scratch.jar(
-        "closed",
-        &[target("demo")],
+        &[owned(TARGET), owned(MAIN)],
+    ));
+    let b = probe(
+        "p4c-b",
         &[
             (
                 "fabric.mod.json",
-                br#"{"schemaVersion":1,"id":"closed","version":"1.0","mixins":["closed.mixins.json","broken.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"p4cb","version":"1.0","mixins":["boot.mixins.json"]}"#,
             ),
-            ("closed.mixins.json", br#"{"package":"demo","mixins":["Gone","Target"]}"#),
-            ("broken.mixins.json", b"{ not json"),
+            (
+                "boot.mixins.json",
+                r#"{"required":true,"package":"demo.boot","plugin":"demo.boot.AdderPlugin","mixins":[]}"#,
+            ),
+            (
+                "late.mixins.json",
+                r#"{"required":true,"package":"demo.late","mixins":["LateMixin"]}"#,
+            ),
         ],
-        &[],
+        &[
+            adder,
+            // Jar A holds `demo.Target`, so B names it by string, as a cross-jar mixin does.
+            redirect("demo.late", "LateMixin", "targets = \"demo.Target\""),
+        ],
     );
-    let jar = parse(&bytes);
-    let pack = check_pack_mixins(&[&jar], MixinSide::Server);
-    let rows = unapplied(&pack);
-    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(refusal_of("p4c-a.jar", &a), None);
+    let found = refusal(&[("p4c-a.jar", &a), ("p4c-b.jar", &jar(&b))]).expect("refused");
     assert_eq!(
-        (rows[0].0.as_str(), rows[0].2),
-        ("broken.mixins.json", false)
+        (found.trigger, found.jar.as_str()),
+        (MixinTrigger::DeclaredConfigs, "p4c-b.jar")
     );
-    assert!(rows[0].3.starts_with("cannot be read: "), "{rows:?}");
-    assert_eq!(
-        rows[1..],
-        [
-            row(
-                "closed.mixins.json",
-                "demo/Gone",
-                false,
-                "is not a class of the pack"
+    assert_refused(
+        refusal(&[("p4c-a.jar", &a), ("p4c-b.jar", &jar(&without_configs(&b)))]),
+        MixinTrigger::MixinReference,
+        "p4c-b.jar",
+        "class demo/boot/AdderPlugin references Mixin (org/spongepowered/asm/mixin/)",
+    );
+}
+
+/// P5: one config listed twice, `client` and `*`: the allow-list dropped the server side. The
+/// rule has no side.
+#[test]
+fn probe_p5_duplicate_environments_are_refused() {
+    let entries = probe(
+        "p5",
+        &[
+            (
+                "fabric.mod.json",
+                r#"{"schemaVersion":1,"id":"p5","version":"1.0","mixins":[{"config":"p5.mixins.json","environment":"client"},{"config":"p5.mixins.json","environment":"*"}]}"#,
             ),
-            row(
-                "closed.mixins.json",
-                "demo/Target",
-                false,
-                "has no @Mixin annotation"
+            (
+                "p5.mixins.json",
+                r#"{"required":true,"package":"demo.mx","mixins":["TMixin"]}"#,
             ),
-        ]
+        ],
+        &[
+            owned(TARGET),
+            redirect("demo.mx", "TMixin", "demo.Target.class"),
+        ],
     );
-    assert_eq!(pack.refusal(), None);
-    assert_eq!(
-        pack.counted_calls()
-            .iter()
-            .map(|call| format!("{}#{}{}", call.owner, call.name, call.descriptor))
-            .collect::<Vec<_>>(),
-        [
-            "broken.mixins.json#<mixin broken.mixins.json>()V",
-            "demo/Gone#<mixin closed.mixins.json>()V",
-            "demo/Target#<mixin closed.mixins.json>()V",
-        ]
+    assert_probe(
+        "p5.jar",
+        &entries,
+        (
+            MixinTrigger::DeclaredConfigs,
+            r#"fabric.mod.json declares Mixin configs ("mixins": [{"config":"p5.mixins.json","environment":"client"},{"config":"p5.mixins.json","environment":"*"}])"#,
+        ),
+        "demo/mx/TMixin",
+    );
+}
+
+/// P6: configs Mixin's Gson reads that Decaf's parser did not (a trailing-dot package, a
+/// comment), and a config declared in one jar and stored in another.
+#[test]
+fn probe_p6_configs_decafs_parser_misread_are_refused() {
+    let mixin = redirect("demo.mx", "TMixin", "demo.Target.class");
+    for (tag, config) in [
+        (
+            "p6dot",
+            r#"{"required":true,"package":"demo.mx.","mixins":["TMixin"]}"#,
+        ),
+        (
+            "p6cmt",
+            "// comment\n{\"required\":true,\"package\":\"demo.mx\",\"mixins\":[\"TMixin\"]}",
+        ),
+    ] {
+        let metadata = format!(
+            r#"{{"schemaVersion":1,"id":"{tag}","version":"1.0","mixins":["{tag}.mixins.json"]}}"#
+        );
+        let config_name = format!("{tag}.mixins.json");
+        let entries = probe(
+            tag,
+            &[("fabric.mod.json", &metadata), (&config_name, config)],
+            &[owned(TARGET), mixin.clone()],
+        );
+        assert_probe(
+            &format!("{tag}.jar"),
+            &entries,
+            (
+                MixinTrigger::DeclaredConfigs,
+                format!(
+                    r#"fabric.mod.json declares Mixin configs ("mixins": ["{tag}.mixins.json"])"#
+                )
+                .as_str(),
+            ),
+            "demo/mx/TMixin",
+        );
+        // The config alone, undeclared, in either form, refuses too (rule c).
+        let config_only = jar(&text(&[(&config_name, config)]));
+        assert_eq!(
+            refusal_of("c.jar", &config_only).map(|refusal| refusal.trigger),
+            Some(MixinTrigger::ConfigResource),
+            "{tag}"
+        );
+    }
+    let a = jar(&text(&[(
+        "fabric.mod.json",
+        r#"{"schemaVersion":1,"id":"p6a","version":"1.0","mixins":["shared.mixins.json"]}"#,
+    )]));
+    let b = jar(&probe(
+        "p6b",
+        &[
+            (
+                "fabric.mod.json",
+                r#"{"schemaVersion":1,"id":"p6b","version":"1.0"}"#,
+            ),
+            (
+                "shared.mixins.json",
+                r#"{"required":true,"package":"demo.mx","mixins":["TMixin"]}"#,
+            ),
+        ],
+        &[owned(TARGET), mixin],
+    ));
+    assert_refused(
+        refusal(&[("p6a.jar", &a), ("p6b.jar", &b)]),
+        MixinTrigger::DeclaredConfigs,
+        "p6a.jar",
+        r#"fabric.mod.json declares Mixin configs ("mixins": ["shared.mixins.json"])"#,
+    );
+    // B alone, its config named by no jar: refused on the config itself.
+    assert_refused(
+        refusal_of("p6b.jar", &b),
+        MixinTrigger::ConfigResource,
+        "p6b.jar",
+        "resource shared.mixins.json is a Mixin config (\"package\" with \"mixins\", \"client\" or \"server\")",
+    );
+}
+
+/// P7: a mixin two jars deep (P7a), `@Pseudo` (P7b), interface mixins (P7c), and a nested jar
+/// past 4 MiB (P7e). (P7d was the allow-list's own class list, which is gone.)
+#[test]
+fn probe_p7_nested_pseudo_interface_and_big_nested_jars_are_refused() {
+    let leaf = probe(
+        "p7-leaf",
+        &[
+            (
+                "fabric.mod.json",
+                r#"{"schemaVersion":1,"id":"leaf","version":"1.0","mixins":["leaf.mixins.json"]}"#,
+            ),
+            (
+                "leaf.mixins.json",
+                r#"{"required":true,"package":"leaf.mx","mixins":["LeafMixin"]}"#,
+            ),
+        ],
+        &[owned((
+            "leaf/mx/LeafMixin.java",
+            "package leaf.mx; import org.spongepowered.asm.mixin.Mixin; @Mixin(targets = \"outer.Target\") public abstract class LeafMixin {}",
+        ))],
+    );
+    let nest = |leaf: Vec<u8>| {
+        let mid = jar(&[
+            (
+                "fabric.mod.json".to_owned(),
+                br#"{"schemaVersion":1,"id":"mid","version":"1.0","jars":[{"file":"META-INF/jars/leaf.jar"}]}"#.to_vec(),
+            ),
+            ("META-INF/jars/leaf.jar".to_owned(), leaf),
+        ]);
+        jar(&[
+            (
+                "fabric.mod.json".to_owned(),
+                br#"{"schemaVersion":1,"id":"outer","version":"1.0","jars":[{"file":"META-INF/jars/mid.jar"}]}"#.to_vec(),
+            ),
+            ("META-INF/jars/mid.jar".to_owned(), mid),
+        ])
+    };
+    let deep = "outer.jar!META-INF/jars/mid.jar!META-INF/jars/leaf.jar";
+    assert_refused(
+        refusal_of("outer.jar", &nest(jar(&leaf))),
+        MixinTrigger::DeclaredConfigs,
+        deep,
+        r#"fabric.mod.json declares Mixin configs ("mixins": ["leaf.mixins.json"])"#,
+    );
+    assert_refused(
+        refusal_of("outer.jar", &nest(jar(&without_configs(&leaf)))),
+        MixinTrigger::MixinReference,
+        deep,
+        "class leaf/mx/LeafMixin references Mixin (org/spongepowered/asm/mixin/)",
+    );
+
+    let pseudo = probe(
+        "p7-pseudo",
+        &[
+            (
+                "fabric.mod.json",
+                r#"{"schemaVersion":1,"id":"pseudo","version":"1.0","mixins":["pseudo.mixins.json"]}"#,
+            ),
+            (
+                "pseudo.mixins.json",
+                r#"{"required":true,"package":"demo.mx","mixins":["PseudoMixin"]}"#,
+            ),
+        ],
+        &[owned((
+            "demo/mx/PseudoMixin.java",
+            "package demo.mx; import org.spongepowered.asm.mixin.*; @Pseudo @Mixin(targets = \"com.optional.Absent\") public abstract class PseudoMixin {}",
+        ))],
+    );
+    assert_probe(
+        "pseudo.jar",
+        &pseudo,
+        (
+            MixinTrigger::DeclaredConfigs,
+            r#"fabric.mod.json declares Mixin configs ("mixins": ["pseudo.mixins.json"])"#,
+        ),
+        "demo/mx/PseudoMixin",
+    );
+
+    let iface = probe(
+        "p7-iface",
+        &[
+            (
+                "fabric.mod.json",
+                r#"{"schemaVersion":1,"id":"iface","version":"1.0","mixins":["iface.mixins.json"]}"#,
+            ),
+            (
+                "iface.mixins.json",
+                r#"{"required":false,"package":"demo.mx","mixins":["GameIfaceMixin","ModIfaceMixin"]}"#,
+            ),
+        ],
+        &[
+            owned((
+                "demo/ModIface.java",
+                "package demo; public interface ModIface { default int x() { return 1; } }",
+            )),
+            owned((
+                "demo/mx/GameIfaceMixin.java",
+                "package demo.mx; import org.spongepowered.asm.mixin.Mixin; @Mixin(net.minecraft.world.MenuProvider.class) public interface GameIfaceMixin {}",
+            )),
+            owned((
+                "demo/mx/ModIfaceMixin.java",
+                "package demo.mx; import org.spongepowered.asm.mixin.Mixin; @Mixin(demo.ModIface.class) public interface ModIfaceMixin {}",
+            )),
+        ],
+    );
+    assert_probe(
+        "iface.jar",
+        &iface,
+        (
+            MixinTrigger::DeclaredConfigs,
+            r#"fabric.mod.json declares Mixin configs ("mixins": ["iface.mixins.json"])"#,
+        ),
+        "demo/mx/GameIfaceMixin",
+    );
+
+    // P7e: the nested jar holds the mixin, but it is past 4 MiB, which the interpreter's own read
+    // drops. The rule refuses it as unreadable before looking inside.
+    let big = padded(MAX_RESOURCE_BYTES + 4096, &leaf);
+    let outer = jar(&[
+        (
+            "fabric.mod.json".to_owned(),
+            br#"{"schemaVersion":1,"id":"outerbig","version":"1.0","jars":[{"file":"META-INF/jars/big.jar"}]}"#.to_vec(),
+        ),
+        ("META-INF/jars/big.jar".to_owned(), big.clone()),
+    ]);
+    assert_refused(
+        refusal_of("outer_big.jar", &outer),
+        MixinTrigger::Unreadable,
+        "outer_big.jar",
+        &format!(
+            "META-INF/jars/big.jar is {} bytes, past the {MAX_RESOURCE_BYTES}-byte limit of what the interpreter reads",
+            big.len()
+        ),
     );
 }

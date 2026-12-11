@@ -168,6 +168,22 @@ def build(output: Path) -> dict[str, dict[str, str]]:
             "native_fixture.mixins.json": '{"required":true,"package":"demo.fabric.mixin","compatibilityLevel":"JAVA_8","mixins":["FixtureMixin"]}',
             "META-INF/jars/nested.jar": nested.read_bytes(),
         })
+        # The same mod with no Mixin at all: no sponge-mixin stubs, no mixin class, no config.
+        # The interpreter refuses any pack with Mixin (`crates/horizon-native-java/src/
+        # pack_mixins.rs`), so `fabric-fixture.jar` is refused at load; this one is what the
+        # interpreter actually runs.
+        plain_classes = _compile(
+            {name: body for name, body in FABRIC_SOURCES.items() if "mixin" not in name},
+            work / "fabric-plain",
+        )
+        # Its nested jar has an id of its own: the corpus probes a nested jar's bytes once per
+        # run, so a copy of `fabric-fixture.jar`'s would be skipped as a duplicate.
+        plain_nested = work / "plain-nested.jar"
+        _jar(plain_nested, nested_classes, {"fabric.mod.json": '{"schemaVersion":1,"id":"nested_plain_fixture","version":"1.0","entrypoints":{"main":"demo.nested.Nested"}}'})
+        _jar(output / "fabric-plain-fixture.jar", plain_classes, {
+            "fabric.mod.json": '{"schemaVersion":1,"id":"native_fixture_fabric_plain","version":"1.0.0","entrypoints":{"main":"demo.fabric.Mod"},"depends":{"minecraft":">=26.3","fabric-api":">=0.100"},"jars":[{"file":"META-INF/jars/nested.jar"}]}',
+            "META-INF/jars/nested.jar": plain_nested.read_bytes(),
+        })
         neo_classes = _compile(NEO_COMMON, work / "neo")
         _jar(output / "neoforge-fixture.jar", neo_classes, {"META-INF/neoforge.mods.toml": 'modLoader="javafml"\nloaderVersion="[1,)"\nlicense="MIT"\n\n[[mods]]\nmodId="native_fixture_neo"\nversion="1.0.0"\n'} )
         forge_classes = _compile(FORGE_COMMON, work / "forge")

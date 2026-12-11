@@ -1,8 +1,10 @@
 //! Declared Fabric Jar-in-Jar and NeoForge JarJar members.
 use crate::{NativeJar, StdHost};
 use std::cmp::Ordering;
-const MAX_NESTING: usize = 8;
-const MAX_NESTED_JARS: usize = 256;
+/// How deep the walk reads nested jars, and how many it takes per top-level jar. The interpreter's
+/// Mixin rule (`pack_mixins.rs`) refuses a pack that passes either, so nothing is left out unseen.
+pub(crate) const MAX_NESTING: usize = 8;
+pub(crate) const MAX_NESTED_JARS: usize = 256;
 
 /// The key Fabric uses in `ModDiscoverer.jijDedupMap`: the nested entry's
 /// CRC-32 in the high word and uncompressed byte length in the low word.
@@ -142,7 +144,7 @@ fn declared_entries(jar: &NativeJar) -> Vec<(String, bool)> {
 /// property of the metadata, not a reason to skip the candidate on a client;
 /// the old unconditional gate dropped every nested class from client-only
 /// mods while probing the client role.
-pub(crate) fn candidates_for_side(jar: &NativeJar, side: &str) -> Vec<NestedCandidate> {
+fn candidates_for_side(jar: &NativeJar, side: &str) -> Vec<NestedCandidate> {
     discover(jar, side, &mut |_| {})
 }
 

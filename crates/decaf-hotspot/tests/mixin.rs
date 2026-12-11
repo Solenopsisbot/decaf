@@ -562,8 +562,8 @@ fn entrypoints_run_in_mod_id_order() {
 }
 
 /// A mixin in one mod targets a class of another (#714). The interpreter weaves nothing
-/// there (since r20fix its pack-level check counts the mixin, or refuses a `required` config,
-/// `docs/hotspot/mixin.md`); HotSpot weaves it, sibling jar or nested.
+/// there (since r20fix2 its launchers refuse any pack with Mixin, `docs/hotspot/mixin.md`);
+/// HotSpot weaves it, sibling jar or nested.
 #[test]
 fn cross_mod_target_weaves_on_hotspot() {
     let work = work("cross");

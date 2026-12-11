@@ -1,397 +1,398 @@
-//! Which of a pack's mixins the interpreter may run: an allow-list, checked once per pack launch,
-//! before any Java runs (r20fix, review20 F1-F7, F12, F14).
+//! The interpreter runs no pack that has Mixin in it (r20fix2).
 //!
-//! The interpreter applies no mixin to a mod class. Mixins into game classes go to the hook tier
-//! (`game_hooks.rs`, `interface_mixins.rs`), which binds what it models and counts the rest; a
-//! mod class runs its own bytecode, unwoven. Round 20 tried to count the mod-class targets it
-//! could find at their first initialization. That was a deny-list, and review20 found seven ways
-//! past it (a third jar linking the target, a plugin vetoing in single-jar isolation, an
-//! undecidable plugin, nested jars, member-only mixins that are not merged, inherited injectors,
-//! refmap targets), each a run that ended `ran-clean` with the unwoven answer.
+//! **Why.** The interpreter cannot apply Mixin. Its hook tier binds a few game-class
+//! injectors and counts the rest; a mod class runs its own bytecode, unwoven. A pack whose
+//! mixins change what a mod's code answers would therefore run with the unwoven answer, and a
+//! run that ends `ran-clean` with the wrong answer is the one outcome the honesty rule forbids.
+//! Rounds 20 and r20fix tried to find out *which* mixins matter: first a deny-list of mod-class
+//! targets, then an allow-list of Minecraft 26.3 targets. Both kept leaking (default refmaps,
+//! `"parent"` configs, `Mixins.addConfiguration` from a `preLaunch` entrypoint or a config
+//! plugin, duplicate `environment` entries, configs Decaf's parser reads differently from
+//! Mixin's Gson, nested jars past the read caps). Mixin has too many ways in for a frozen
+//! engine to model them one by one, so this module does not try: it refuses the whole pack.
 //!
-//! So the rule is inverted. A pack's interpreter launch runs a mixin only when every target it
-//! names resolves exactly to a Minecraft 26.3 class ([`game_class`], the release shim facts'
-//! class list) that no jar of the pack defines. Anything else is an *unapplied* mixin
-//! ([`UnappliedMixin`]):
+//! **The rule.** [`pack_mixin_refusal`] reads every jar of the pack, and every jar nested in
+//! one at any depth, straight from its zip bytes (not through [`NativeJar`], whose read caps
+//! and skipped entries are part of what leaked). The pack is refused when any of these holds,
+//! and the refusal names the first one found, with its jar and class or resource:
 //!
-//! - a target that is not a Minecraft 26.3 class: a mod class, a library class, a Fabric API
-//!   class, a class of a nested jar, a class the game does not have;
-//! - a string target the interpreter cannot read, or one the config's refmap may remap (a
-//!   declared refmap that maps it, or that no jar of the pack holds in readable form);
-//! - a mixin class the pack does not have, or one with no `@Mixin` or no target;
-//! - a mixin whose superclass is a pack class: allowed only when that superclass is a mixin that
-//!   passes this same check (and so on up its chain), since Mixin applies an inherited injector
-//!   to the subclass's targets.
+//! - **(a) declared configs.** The loader metadata names Mixin configs: `fabric.mod.json` has a
+//!   `mixins` field that is anything but an empty array (or `fabric.mod.json` cannot be parsed,
+//!   so whether it does is unknown); a NeoForge/Forge `mods.toml` has a `[[mixins]]` table; the
+//!   manifest has a `MixinConfigs` attribute.
+//! - **(b) a reference to Mixin.** A class file's constant pool names anything under
+//!   `org/spongepowered/asm/mixin/` (or its dotted form, for `Class.forName`). Every `@Mixin`
+//!   class does (its annotation descriptor), and so does every caller of
+//!   `Mixins.addConfiguration`, every `IMixinConfigPlugin`, and MixinExtras and MixinSquared.
+//!   Every `.class` entry is searched, `module-info`, `package-info` and `META-INF/versions/`
+//!   included. The search is over the raw class bytes: every string a class file holds lives
+//!   in its constant pool, so this is the constant-pool check without a class parser.
+//! - **(c) a config resource.** A `.json` resource reads as a Mixin config: a top-level
+//!   `"package"` with any of `"mixins"`, `"client"` or `"server"`. Whether anything names the
+//!   config does not matter. JSON that strict parsing rejects (Mixin reads configs with a
+//!   lenient Gson: comments, unquoted names) counts when it holds the word `package` and one of
+//!   the other three.
+//! - **(d) a jar it cannot read in full.** A jar (top-level or nested) that is not a readable
+//!   zip, an entry that fails to inflate or check, a nested jar past the size [`NativeJar`]
+//!   keeps (`MAX_RESOURCE_BYTES`), a jar holding nested jars whose resources together pass the
+//!   budget [`NativeJar`] keeps (`MAX_RESOURCE_TOTAL`, so a nested jar may be dropped), nesting
+//!   deeper than the nested-jar walk goes, more nested jars than it takes, or more bytes than
+//!   this check reads. Nothing is ever skipped silently: what the check cannot read might hold
+//!   a mixin.
 //!
-//! Every config of every jar on this side is read, nested (JiJ) jars' included, and every mixin
-//! it lists. A config plugin is never consulted: `shouldApplyMixin` cannot remove a mixin from the
-//! check, and its `getMixins()` companions are bounded instead of run: Mixin prefixes each name
-//! the plugin returns with the config's package, so every `@Mixin` class of that package in the
-//! pack is checked, inheriting the config's `required` flag (F12). A config with a plugin and no
-//! package, or one the interpreter cannot read, is unapplied as a whole (an unreadable one is
-//! counted: Mixin skips a config it cannot read, so it never refuses the game).
+//! The rule is deliberately blunt and stricter than the game: it refuses a nested jar no
+//! loader would select, a config nothing names, a library that only mentions Mixin. Over-
+//! refusing is safe; it costs only packs the interpreter could have run. It does not look at
+//! the side (client or server) or at `required`: any Mixin at all refuses.
 //!
-//! What the launcher does with the answer ([`PackMixins`]): a `required` config's unapplied mixin
-//! refuses the whole pack's interpreter launch (the game never starts without it); any other is
-//! counted on every jar's host (`<mixin config>` on the mixin class), so no jar of the pack ends
-//! `ran-clean`. `mod/src/content.rs` and `mod/src/client.rs` call it for the pack, and the
-//! `--parity-facts` CLI for the jar and its `--link`ed jars. Nothing else does: HotSpot
-//! (`decaf-hotspot`) runs the real Mixin and never calls this.
+//! **Where.** Every launcher that runs a pack's Java on the interpreter calls it before any of
+//! that Java runs: the mod's server and client starts (`mod/src/content.rs`,
+//! `mod/src/client.rs`), the `horizon-native-java` CLI (its census and `--parity-facts` runs,
+//! for the jar and its `--link`ed jars) and the `pack-memory-slope` benchmark. HotSpot
+//! (`decaf-hotspot`) runs the real Mixin and never calls it.
 
 use super::*;
+use std::io::Read as _;
 
-/// Minecraft 26.3's own classes, from the release shim facts (`game_classes_26_3.txt`).
-const GAME_CLASSES: &str = crate::runtime::vendored_game_classes_26_3_txt::VENDORED_DATA;
+/// The prefix of Mixin's API in a class file (internal names and descriptors).
+const MIXIN_INTERNAL: &[u8] = b"org/spongepowered/asm/mixin/";
+/// The same, as a binary name in a string constant (`Class.forName`).
+const MIXIN_DOTTED: &[u8] = b"org.spongepowered.asm.mixin.";
+/// The largest single entry (a class, a JSON resource, a manifest) this check inflates.
+const MAX_SCANNED_ENTRY: u64 = 64 * 1024 * 1024;
+/// The most inflated bytes one pack check reads, nested jars included (a zip bomb stops here).
+const MAX_SCANNED_TOTAL: u64 = 1024 * 1024 * 1024;
 
-/// Superclass links the check follows before it gives up on a mixin (a cycle, or a chain no
-/// real mod has).
-const MAX_SUPER_CHAIN: usize = 64;
-
-/// Whether `class` (internal name) is one of Minecraft 26.3's own classes, nested and
-/// anonymous classes included: the classes the interpreter's hook tier may stand for.
-pub(crate) fn game_class(class: &str) -> bool {
-    static PACKAGES: std::sync::OnceLock<BTreeMap<&'static str, Vec<&'static str>>> =
-        std::sync::OnceLock::new();
-    let packages = PACKAGES.get_or_init(|| {
-        GAME_CLASSES
-            .lines()
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .filter_map(|line| line.split_once('\t'))
-            .map(|(package, classes)| (package, classes.split(',').collect()))
-            .collect()
-    });
-    let Some((package, name)) = class.rsplit_once('/') else {
-        return false;
-    };
-    packages
-        .get(package)
-        .is_some_and(|names| names.binary_search(&name).is_ok())
+/// Which rule refused the pack (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MixinTrigger {
+    /// (a) Loader metadata declares Mixin configs.
+    DeclaredConfigs,
+    /// (b) A class references Mixin's API.
+    MixinReference,
+    /// (c) A resource reads as a Mixin config.
+    ConfigResource,
+    /// (d) A jar the check cannot read in full.
+    Unreadable,
 }
 
-/// One mixin of the pack the interpreter cannot run as the game would.
+/// Why the interpreter refuses a pack: the first [`MixinTrigger`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnappliedMixin {
-    /// The Mixin config that brings it (its resource path in its jar).
-    pub config: String,
-    /// The mixin class, internal name; the config's own path when the config as a whole is
-    /// unapplied (unreadable, or a plugin with no package).
-    pub mixin: String,
-    /// The config's `required` flag: a required config's failure stops the game.
-    pub required: bool,
-    /// Why, for the refusal or the log.
-    pub why: String,
+pub struct MixinRefusal {
+    pub trigger: MixinTrigger,
+    /// The jar it is in: a top-level jar's name, then `!entry` for each nesting level
+    /// (`outer.jar!META-INF/jars/inner.jar`).
+    pub jar: String,
+    /// What was found there, naming the class or resource.
+    pub detail: String,
 }
 
-/// The pack's unapplied mixins ([`check_pack_mixins`]), in jar and config order.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PackMixins {
-    pub unapplied: Vec<UnappliedMixin>,
-}
-
-impl PackMixins {
-    /// The pack's interpreter launch refusal: a `required` config has an unapplied mixin, and
-    /// the game never starts without it.
-    pub fn refusal(&self) -> Option<String> {
-        let first = self.unapplied.iter().find(|mixin| mixin.required)?;
-        let others = self.unapplied.iter().filter(|mixin| mixin.required).count() - 1;
-        let more = if others > 0 {
-            format!(" (and {others} more)")
-        } else {
-            String::new()
-        };
-        Some(format!(
-            "required Mixin config {}: {} {}{more}; the interpreter runs only mixins into Minecraft 26.3 classes, and the game never starts without a required config's mixin",
-            first.config,
-            first.mixin.replace('/', "."),
-            first.why,
-        ))
+impl std::fmt::Display for MixinRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the interpreter cannot apply Mixin, so it runs no pack with any: {}: {}",
+            self.jar, self.detail
+        )
     }
+}
 
-    /// The counted calls each jar's host records for the unapplied mixins of configs that are
-    /// not `required`: `<mixin config>` on the mixin class, once each.
-    pub fn counted_calls(&self) -> Vec<MethodRef> {
-        let mut calls: Vec<MethodRef> = Vec::new();
-        for mixin in self.unapplied.iter().filter(|mixin| !mixin.required) {
-            let call = MethodRef {
-                owner: mixin.mixin.clone(),
-                name: format!("<mixin {}>", mixin.config),
-                descriptor: "()V".to_owned(),
-            };
-            if !calls.contains(&call) {
-                calls.push(call);
-            }
+/// The interpreter's refusal of the pack `jars` (each top-level jar's name and zip bytes), or
+/// `None` when nothing in it has Mixin. See the module docs.
+pub fn pack_mixin_refusal<'a>(
+    jars: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+) -> Option<MixinRefusal> {
+    let mut scan = Scan { scanned: 0 };
+    for (name, bytes) in jars {
+        let mut nested = 0;
+        if let Err(refusal) = scan.jar(name, bytes, 0, &mut nested) {
+            return Some(refusal);
         }
-        calls
     }
+    None
+}
 
-    /// Count the unapplied mixins on one jar's host ([`Self::counted_calls`]), before its Java
-    /// runs. A host that refuses an unknown call refuses here.
-    pub fn count_on(&self, host: &mut StdHost) -> Result<(), NativeError> {
-        for call in self.counted_calls() {
-            host.unknown_operand_call(&call)?;
+/// One pack check: what it has inflated so far.
+struct Scan {
+    scanned: u64,
+}
+
+impl Scan {
+    /// Check the jar `bytes`, `name` its path for a refusal, `depth` how deep it is nested (0 for
+    /// a top-level jar) and `nested` how many nested jars its top-level jar holds so far.
+    fn jar(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        depth: usize,
+        nested: &mut usize,
+    ) -> Result<(), MixinRefusal> {
+        let refuse = |trigger, detail: String| MixinRefusal {
+            trigger,
+            jar: name.to_owned(),
+            detail,
+        };
+        let unreadable = |detail: String| refuse(MixinTrigger::Unreadable, detail);
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+            .map_err(|error| unreadable(format!("cannot be read as a jar: {error}")))?;
+
+        // (d) NativeJar keeps a jar's resources (every entry but its classes) only up to a shared
+        // budget, so past it a nested jar may be dropped without a word. Rather than mirror its
+        // entry-order accounting, a jar that holds a nested jar must fit the budget whole.
+        let mut holds_jar = false;
+        let mut resources: u64 = 0;
+        for index in 0..zip.len() {
+            let entry = zip
+                .by_index_raw(index)
+                .map_err(|error| unreadable(format!("entry {index} cannot be read: {error}")))?;
+            let entry_name = entry_name(&entry, index).map_err(unreadable)?;
+            if entry.is_dir() || entry_name.ends_with(".class") {
+                continue;
+            }
+            holds_jar |= is_jar(&entry_name);
+            resources = resources.saturating_add(entry.size());
+        }
+        if holds_jar && resources > MAX_RESOURCE_TOTAL as u64 {
+            return Err(unreadable(format!(
+                "holds nested jars and {resources} bytes of resources, past the {MAX_RESOURCE_TOTAL}-byte budget the interpreter reads, so a nested jar may be left out"
+            )));
+        }
+
+        for index in 0..zip.len() {
+            let mut entry = zip
+                .by_index(index)
+                .map_err(|error| unreadable(format!("entry {index} cannot be read: {error}")))?;
+            let entry_name = entry_name(&entry, index).map_err(unreadable)?;
+            if entry.is_dir() {
+                continue;
+            }
+            let lower = entry_name.to_ascii_lowercase();
+            let kind = if lower.ends_with(".class") {
+                Kind::Class
+            } else if is_jar(&entry_name) {
+                Kind::Jar
+            } else if lower.ends_with(".json") {
+                Kind::Json
+            } else if matches!(
+                entry_name.as_str(),
+                "META-INF/neoforge.mods.toml" | "META-INF/mods.toml"
+            ) {
+                Kind::ModsToml
+            } else if entry_name.eq_ignore_ascii_case("META-INF/MANIFEST.MF") {
+                Kind::Manifest
+            } else {
+                // Assets, data, lang files: nothing the rule reads.
+                continue;
+            };
+            let limit = if kind == Kind::Jar {
+                MAX_RESOURCE_BYTES as u64
+            } else {
+                MAX_SCANNED_ENTRY
+            };
+            let content = self
+                .read(&mut entry, limit)
+                .map_err(|why| unreadable(format!("{entry_name} {why}")))?;
+            drop(entry);
+            match kind {
+                Kind::Class => {
+                    if contains(&content, MIXIN_INTERNAL) || contains(&content, MIXIN_DOTTED) {
+                        let class = entry_name.strip_suffix(".class").unwrap_or(&entry_name);
+                        return Err(refuse(
+                            MixinTrigger::MixinReference,
+                            format!(
+                                "class {class} references Mixin (org/spongepowered/asm/mixin/)"
+                            ),
+                        ));
+                    }
+                }
+                Kind::Json => {
+                    if entry_name == "fabric.mod.json" {
+                        if let Some(why) = fabric_declares_mixins(&content) {
+                            return Err(refuse(MixinTrigger::DeclaredConfigs, why));
+                        }
+                    } else if looks_like_mixin_config(&content) {
+                        return Err(refuse(
+                            MixinTrigger::ConfigResource,
+                            format!(
+                                "resource {entry_name} is a Mixin config (\"package\" with \"mixins\", \"client\" or \"server\")"
+                            ),
+                        ));
+                    }
+                }
+                Kind::ModsToml => {
+                    if toml_declares_mixins(&content) {
+                        return Err(refuse(
+                            MixinTrigger::DeclaredConfigs,
+                            format!("{entry_name} declares Mixin configs ([[mixins]])"),
+                        ));
+                    }
+                }
+                Kind::Manifest => {
+                    if manifest_declares_mixins(&content) {
+                        return Err(refuse(
+                            MixinTrigger::DeclaredConfigs,
+                            format!("{entry_name} declares Mixin configs (MixinConfigs)"),
+                        ));
+                    }
+                }
+                Kind::Jar => {
+                    // The nested-jar walk (`nested_jars.rs`) reads nested jars `MAX_NESTING`
+                    // levels deep and at most `MAX_NESTED_JARS` of them per top-level jar.
+                    *nested += 1;
+                    if depth + 1 > nested_jars::MAX_NESTING {
+                        return Err(unreadable(format!(
+                            "nested jar {entry_name} is nested more than {} jars deep, past what the interpreter reads",
+                            nested_jars::MAX_NESTING
+                        )));
+                    }
+                    if *nested > nested_jars::MAX_NESTED_JARS {
+                        return Err(unreadable(format!(
+                            "nested jar {entry_name} is past the {} nested jars the interpreter reads",
+                            nested_jars::MAX_NESTED_JARS
+                        )));
+                    }
+                    self.jar(&format!("{name}!{entry_name}"), &content, depth + 1, nested)?;
+                }
+            }
         }
         Ok(())
     }
+
+    /// The whole inflated content of `entry`, at most `limit` bytes, counted against the pack's
+    /// budget; or why it cannot be read in full (the zip reader checks the CRC at its end).
+    fn read(
+        &mut self,
+        entry: &mut zip::read::ZipFile<'_, impl std::io::Read>,
+        limit: u64,
+    ) -> Result<Vec<u8>, String> {
+        let declared = entry.size();
+        if declared > limit {
+            return Err(format!(
+                "is {declared} bytes, past the {limit}-byte limit of what the interpreter reads"
+            ));
+        }
+        let mut content = Vec::with_capacity(declared as usize);
+        entry
+            .take(limit + 1)
+            .read_to_end(&mut content)
+            .map_err(|error| format!("cannot be read: {error}"))?;
+        let read = content.len() as u64;
+        if read > limit {
+            return Err(format!(
+                "inflates past the {limit}-byte limit of what the interpreter reads"
+            ));
+        }
+        self.scanned = self.scanned.saturating_add(read);
+        if self.scanned > MAX_SCANNED_TOTAL {
+            return Err(format!(
+                "is past the {MAX_SCANNED_TOTAL} bytes one pack check reads"
+            ));
+        }
+        Ok(content)
+    }
 }
 
-/// The unapplied mixins of the pack `jars` (each top-level jar of one launch; their nested jars
-/// are read here) on `side`. See the module docs.
-pub fn check_pack_mixins(jars: &[&NativeJar], side: MixinSide) -> PackMixins {
-    let side_name = match side {
-        MixinSide::Client => "CLIENT",
-        MixinSide::Server => "SERVER",
+/// What an entry is to the rule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Class,
+    Jar,
+    Json,
+    ModsToml,
+    Manifest,
+}
+
+/// An entry's name, or why it has none the check can use.
+fn entry_name(
+    entry: &zip::read::ZipFile<'_, impl std::io::Read>,
+    index: usize,
+) -> Result<String, String> {
+    entry
+        .name()
+        .map(std::borrow::Cow::into_owned)
+        .map_err(|error| format!("entry {index} has no readable name: {error}"))
+}
+
+/// Whether an entry is a nested jar by its name (any case: a loader names it by path).
+fn is_jar(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".jar")
+}
+
+/// Whether `needle` occurs in `haystack`.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// (a) Why `fabric.mod.json` counts as declaring Mixin configs: a `mixins` field that is not an
+/// empty array, or a document this check cannot parse (so whether it has one is unknown).
+fn fabric_declares_mixins(content: &[u8]) -> Option<String> {
+    let Ok(serde_json::Value::Object(metadata)) = serde_json::from_slice(content) else {
+        return Some(
+            "fabric.mod.json cannot be parsed as a JSON object, so whether it declares Mixin configs is unknown".to_owned(),
+        );
     };
-    // Every jar the pack loads classes from: the top-level jars and every nested jar each one
-    // declares on this side, at any depth (`nested_jars.rs`), before any version selection: a
-    // copy the selection drops brings the same classes and configs as the one it keeps, or more.
-    let nested: Vec<NativeJar> = jars
-        .iter()
-        .flat_map(|jar| nested_jars::candidates_for_side(jar, side_name))
-        .map(|candidate| candidate.jar)
-        .collect();
-    let pack = Pack {
-        jars: jars.iter().copied().chain(nested.iter()).collect(),
-        mixin_classes: std::cell::OnceCell::new(),
-    };
-    let mut unapplied = Vec::new();
-    for jar in &pack.jars {
-        for (path, why) in &jar.cached_mixin_config_scan().1 {
-            unapplied.push(UnappliedMixin {
-                config: path.clone(),
-                mixin: path.clone(),
-                // Mixin itself logs a config it cannot read and goes on without it
-                // (`Mixins.createConfiguration` catches `Exception`, sponge-mixin 0.17.4), so its
-                // `required` flag never stops the game; but this reader may be stricter than
-                // Mixin's, so whatever the config would apply is unknown: counted.
-                required: false,
-                why: format!("cannot be read: {why}"),
-            });
-        }
-        let sides = jar.cached_mixin_config_sides_arc();
-        for config in jar.cached_mixin_configs_arc().iter() {
-            if sides.get(&config.path).is_some_and(|only| *only != side) {
-                continue;
-            }
-            let unapplied_mixin = |mixin: &str, why: String| UnappliedMixin {
-                config: config.path.clone(),
-                mixin: mixin.to_owned(),
-                required: config.required,
-                why,
-            };
-            let on_side = match side {
-                MixinSide::Client => &config.client,
-                MixinSide::Server => &config.server,
-            };
-            let mut mixins: Vec<String> = config
-                .mixins
-                .iter()
-                .chain(on_side)
-                .map(|name| name.replace('.', "/"))
-                .collect();
-            if config.plugin.is_some() {
-                // `getMixins()` is not run: every `@Mixin` class it could name is checked.
-                match config.package.as_deref().map(|p| p.trim_end_matches('.')) {
-                    Some(package) if !package.is_empty() => {
-                        let prefix = format!("{}/", package.replace('.', "/"));
-                        mixins.extend(
-                            pack.mixin_classes()
-                                .iter()
-                                .filter(|name| name.starts_with(&prefix))
-                                .cloned(),
-                        );
-                    }
-                    _ => unapplied.push(unapplied_mixin(
-                        &config.path,
-                        "declares a config plugin but no package, so the mixins its getMixins() may add are unbounded".to_owned(),
-                    )),
-                }
-            }
-            let mut seen = BTreeSet::new();
-            mixins.retain(|mixin| seen.insert(mixin.clone()));
-            let refmap = config
-                .refmap
-                .as_deref()
-                .map(|name| Refmap::read(jar, &pack, name));
-            for mixin in mixins {
-                if let Some(why) = pack.problem(&mixin, refmap.as_ref(), 0) {
-                    unapplied.push(unapplied_mixin(&mixin, why));
-                }
-            }
-        }
-    }
-    PackMixins { unapplied }
-}
-
-/// The jars of one pack launch, nested ones included.
-struct Pack<'a> {
-    jars: Vec<&'a NativeJar>,
-    /// Every `@Mixin` class of the pack, for a config plugin's possible companions.
-    mixin_classes: std::cell::OnceCell<Vec<String>>,
-}
-
-impl Pack<'_> {
-    /// The class `name` as the pack's class path holds it (the first jar that defines it).
-    fn class(&self, name: &str) -> Option<&ClassFile> {
-        self.jars.iter().find_map(|jar| jar.classes.get(name))
-    }
-
-    fn defines(&self, name: &str) -> bool {
-        self.jars.iter().any(|jar| jar.contains_class(name))
-    }
-
-    fn mixin_classes(&self) -> &[String] {
-        self.mixin_classes.get_or_init(|| {
-            self.jars
-                .iter()
-                .flat_map(|jar| jar.classes.annotated(MIXIN_ANNOTATION_DESCRIPTOR))
-                .map(|class| class.name.clone())
-                .collect()
-        })
-    }
-
-    /// Why mixin class `mixin` is not one the interpreter may run, or `None` when every target
-    /// it names is a Minecraft 26.3 class no pack jar defines, and so is every target of each
-    /// mixin it extends. `depth` is how far up a mixin's superclass chain this is.
-    fn problem(&self, mixin: &str, refmap: Option<&Refmap>, depth: usize) -> Option<String> {
-        if depth > MAX_SUPER_CHAIN {
-            return Some("has a mixin superclass chain longer than the check follows".to_owned());
-        }
-        let Some(class) = self.class(mixin) else {
-            return Some("is not a class of the pack".to_owned());
-        };
-        let Some(annotation) = class
-            .annotations
-            .iter()
-            .find(|annotation| annotation.descriptor == MIXIN_ANNOTATION_DESCRIPTOR)
-        else {
-            return Some("has no @Mixin annotation".to_owned());
-        };
-        let mut targets = Vec::new();
-        if let Some(value) = annotation.values.get("value") {
-            for item in flatten(value) {
-                let AnnotationValue::String(descriptor) = item else {
-                    return Some("names a target the interpreter cannot read".to_owned());
-                };
-                let descriptor = descriptor.to_string();
-                match annotation_class_owner(&descriptor) {
-                    Some(owner) => targets.push(owner),
-                    None => return Some(format!("names target {descriptor}, not a class")),
-                }
-            }
-        }
-        if let Some(value) = annotation.values.get("targets") {
-            for item in flatten(value) {
-                let AnnotationValue::String(raw) = item else {
-                    return Some("names a target the interpreter cannot read".to_owned());
-                };
-                let raw = raw.to_string();
-                if let Some(why) = refmap.and_then(|refmap| refmap.remaps(mixin, &raw)) {
-                    return Some(format!("names target \"{raw}\", {why}"));
-                }
-                match mixin_target_string_owner(&raw) {
-                    Some(owner) => targets.push(owner),
-                    None => return Some(format!("names target \"{raw}\", not a class name")),
-                }
-            }
-        }
-        if targets.is_empty() {
-            return Some("names no target".to_owned());
-        }
-        for target in &targets {
-            if !game_class(target) {
-                return Some(format!(
-                    "targets {}, not a Minecraft 26.3 class",
-                    target.replace('/', ".")
-                ));
-            }
-            if self.defines(target) {
-                return Some(format!(
-                    "targets {}, a class a jar of the pack defines",
-                    target.replace('/', ".")
-                ));
-            }
-        }
-        // An inherited injector applies to this mixin's targets: a pack superclass must be a
-        // mixin that passes the check itself. A superclass the pack does not define is a game or
-        // JDK class (the target's own superclass), where the chain ends.
-        let parent = class.super_name.as_str();
-        if !parent.is_empty() && self.defines(parent) {
-            let is_mixin = self.class(parent).is_some_and(|file| {
-                file.annotations
-                    .iter()
-                    .any(|annotation| annotation.descriptor == MIXIN_ANNOTATION_DESCRIPTOR)
-            });
-            if !is_mixin {
-                return Some(format!(
-                    "extends {}, a pack class that is not a mixin",
-                    parent.replace('/', ".")
-                ));
-            }
-            if let Some(why) = self.problem(parent, refmap, depth + 1) {
-                return Some(format!(
-                    "extends mixin {}, which {why}",
-                    parent.replace('/', ".")
-                ));
-            }
-        }
-        None
+    match metadata.get("mixins") {
+        None => None,
+        Some(serde_json::Value::Array(configs)) if configs.is_empty() => None,
+        Some(configs) => Some(format!(
+            "fabric.mod.json declares Mixin configs (\"mixins\": {configs})"
+        )),
     }
 }
 
-/// An annotation element's items: an array's, or the value itself.
-fn flatten(value: &AnnotationValue) -> Vec<&AnnotationValue> {
-    match value {
-        AnnotationValue::Array(items) => items.iter().flat_map(flatten).collect(),
-        other => vec![other],
+/// (c) Whether a JSON resource reads as a Mixin config: a top-level `"package"` with any of
+/// `"mixins"`, `"client"`, `"server"`. JSON strict parsing rejects is held to its words, since
+/// Mixin's lenient Gson takes comments, unquoted names and single quotes.
+fn looks_like_mixin_config(content: &[u8]) -> bool {
+    const LISTS: [&str; 3] = ["mixins", "client", "server"];
+    // Almost every JSON in a mod (models, recipes, lang) has no `package` at all.
+    if !contains(content, b"package") {
+        return false;
+    }
+    match serde_json::from_slice::<serde_json::Value>(content) {
+        Ok(serde_json::Value::Object(config)) => {
+            config.contains_key("package") && LISTS.iter().any(|list| config.contains_key(*list))
+        }
+        Ok(_) => false,
+        Err(_) => {
+            let text = String::from_utf8_lossy(content);
+            has_word(&text, "package") && LISTS.iter().any(|list| has_word(&text, list))
+        }
     }
 }
 
-/// A config's refmap, as Mixin's `ReferenceMapper` would read it for a `@Mixin` string target.
-enum Refmap {
-    /// The JSON, from the config's jar or else the first pack jar that holds it (Mixin reads it
-    /// through the class loader).
-    Read(String, serde_json::Value),
-    /// No jar of the pack holds it in readable JSON.
-    Unreadable(String),
+/// Whether `word` occurs in `text` with no identifier character on either side.
+fn has_word(text: &str, word: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    text.match_indices(word).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        !before.is_some_and(ident) && !after.is_some_and(ident)
+    })
 }
 
-impl Refmap {
-    fn read(jar: &NativeJar, pack: &Pack<'_>, name: &str) -> Self {
-        let bytes = std::iter::once(jar)
-            .chain(pack.jars.iter().copied())
-            .find_map(|jar| {
-                jar.resource_bytes
-                    .get(name)
-                    .map(|bytes| bytes.transient().into_owned())
-            });
-        match bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok()) {
-            Some(json) => Self::Read(name.to_owned(), json),
-            None => Self::Unreadable(name.to_owned()),
-        }
-    }
+/// (a) Whether a NeoForge/Forge `mods.toml` declares Mixin configs: a `[[mixins]]` table, or a
+/// `mixins = [...]` array of inline tables.
+fn toml_declares_mixins(content: &[u8]) -> bool {
+    String::from_utf8_lossy(content).lines().any(|line| {
+        let line: String = line
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        line.starts_with("[[mixins]]") || line.starts_with("mixins=")
+    })
+}
 
-    /// Why string target `raw` of mixin `mixin` may not be the class it names: the refmap maps
-    /// it (`mappings`, or any `data` context: which one Mixin picks depends on the environment),
-    /// or the refmap cannot be read.
-    fn remaps(&self, mixin: &str, raw: &str) -> Option<String> {
-        match self {
-            Self::Unreadable(name) => Some(format!(
-                "and its config's refmap {name} cannot be read, so the class it names is unknown"
-            )),
-            Self::Read(name, json) => {
-                let maps = |section: &serde_json::Value| {
-                    section
-                        .get(mixin)
-                        .and_then(|entries| entries.get(raw))
-                        .is_some()
-                };
-                let mapped = json.get("mappings").is_some_and(maps)
-                    || json
-                        .get("data")
-                        .and_then(serde_json::Value::as_object)
-                        .is_some_and(|contexts| contexts.values().any(maps));
-                mapped.then(|| format!("which refmap {name} remaps"))
-            }
-        }
-    }
+/// (a) Whether a manifest declares Mixin configs (`MixinConfigs:`, any case: manifest attribute
+/// names are case-insensitive).
+fn manifest_declares_mixins(content: &[u8]) -> bool {
+    String::from_utf8_lossy(content).lines().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("MixinConfigs"))
+    })
 }

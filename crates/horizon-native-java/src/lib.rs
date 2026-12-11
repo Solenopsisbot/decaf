@@ -347,7 +347,7 @@ mod memo_cache_tests;
 mod pack_mixins;
 #[cfg(test)]
 mod pack_mixins_tests;
-pub use pack_mixins::{PackMixins, UnappliedMixin, check_pack_mixins};
+pub use pack_mixins::{MixinRefusal, MixinTrigger, pack_mixin_refusal};
 mod primitive_origin;
 mod priority_queue;
 mod pure_helpers;
@@ -52635,11 +52635,8 @@ fn annotation_class_owner(descriptor: &str) -> Option<String> {
 /// by Mixin refmaps and synthetic fixtures, unwrap to the same internal name.
 /// Non-empty strings that do not match a loaded class stay as target owners
 /// rather than being dropped, so downstream scanners emit the same diagnostic
-/// they emit for an unresolvable `@Mixin(value = ...)` target. Surrounding
-/// whitespace is trimmed.
+/// they emit for an unresolvable `@Mixin(value = ...)` target.
 fn mixin_target_string_owner(raw: &str) -> Option<String> {
-    // Mixin trims a declared target (`@Mixin(targets = " demo.T ")`, review20 F14).
-    let raw = raw.trim();
     if raw.is_empty() || raw.starts_with('[') {
         return None;
     }

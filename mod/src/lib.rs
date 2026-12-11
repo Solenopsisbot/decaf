@@ -404,6 +404,11 @@ struct State {
     /// Whether the jars have been read and run this process. The content hooks run once, before
     /// the server exists; the server hooks reuse what they recorded.
     loaded: bool,
+    /// Tests only: start a pack the interpreter's Mixin rule refuses (`content::pack_mixin_refusal`),
+    /// to keep testing the frozen interpreter's Mixin-tier code (bootstrap callbacks, game-class
+    /// hooks) that no production start reaches any more. Production builds have no such field.
+    #[cfg(test)]
+    mixin_rule_waived: bool,
     /// The online players as the host names them at the last join, leave or dimension change:
     /// UUID, name, level and entity id. A level the host could not name stays `None`, and the
     /// façade refuses that read instead of guessing.
@@ -3832,6 +3837,9 @@ pub(crate) fn jar_id(jar: &NativeJar, file: &str) -> String {
 /// entrypoint), and only then runs each with [`run_prepared`].
 // The `Err` is the refused jar's report row, built once per jar at load: boxing it buys nothing.
 // The game loads every jar at once (`content::State::ensure_loaded`); a one-jar game is the tests'.
+// It is a harness for the run machinery and applies no Mixin rule: the game's start refuses a
+// pack with Mixin before it gets here (`content::pack_mixin_refusal`), which is what the tests of
+// that start pin. Tests of the Mixin tier (game-class hooks) load their jars here on purpose.
 #[cfg(test)]
 #[allow(clippy::result_large_err)]
 fn load_jar(
@@ -3841,25 +3849,7 @@ fn load_jar(
     imc: &runtime::neoforge_imc::ImcBus,
     game_version: Option<&str>,
 ) -> Result<LoadedJar, JarRow> {
-    // The pack is this jar and its links, checked as `content::State::start_pack_interpreted`
-    // checks a whole pack (`runtime::check_pack_mixins`).
-    let pack_mixins = {
-        let jars: Vec<&NativeJar> = std::iter::once(jar.as_ref())
-            .chain(links.iter().map(|(_, link)| link.as_ref()))
-            .collect();
-        runtime::check_pack_mixins(&jars, runtime::MixinSide::Server)
-    };
-    if let Some(reason) = pack_mixins.refusal() {
-        return Err(JarRow::refused(&file, jar_id(&jar, &file), reason));
-    }
-    let mut prepared = [prepare_jar(
-        file,
-        jar,
-        links,
-        imc,
-        game_version,
-        &pack_mixins,
-    )?];
+    let mut prepared = [prepare_jar(file, jar, links, imc, game_version)?];
     let boot = bootstrap_jars(&mut prepared);
     let [prepared] = prepared;
     run_prepared(prepared, boot.as_deref())
@@ -3903,7 +3893,6 @@ pub(crate) fn prepare_jar(
     links: &[(String, Arc<NativeJar>)],
     imc: &runtime::neoforge_imc::ImcBus,
     game_version: Option<&str>,
-    pack_mixins: &runtime::PackMixins,
 ) -> Result<PreparedJar, JarRow> {
     let id = jar_id(&jar, &file);
     let entrypoints = jar.role_entrypoints(false);
@@ -3940,11 +3929,6 @@ pub(crate) fn prepare_jar(
                 format!("linking {link} failed: {error}"),
             ));
         }
-    }
-    // The pack's unapplied mixins (`runtime::check_pack_mixins`), counted before any of this
-    // jar's Java runs: the run is never clean while one of them is left out.
-    if let Err(error) = pack_mixins.count_on(&mut host) {
-        return Err(JarRow::refused(&file, id, error.to_string()));
     }
     Ok(PreparedJar {
         file,
@@ -5195,6 +5179,33 @@ mod tests {
         buf.into_inner()
     }
 
+    /// r20fix2: the client's start refuses a pack with Mixin before any of its Java runs, as the
+    /// server's does (`content::pack_mixin_refusal`): this fixture's `LocalPlayer` Mixin keeps
+    /// every jar of the pack off the interpreter, and the row names the jar.
+    #[test]
+    fn the_client_start_refuses_a_pack_with_mixin() {
+        let _serial = report_test_guard();
+        let java = HorizonJava::default();
+        java.lock_client().set_fixture_files(vec![(
+            "clientmixin.jar".into(),
+            compile_client_mixin_fixture_jar(),
+        )]);
+        java.on_client_setup();
+        assert_eq!(java.lock_client().resident_count(), 0, "nothing loaded");
+        let refused = java.lock_client().refused_reasons();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].0, "clientmixin.jar");
+        assert!(
+            refused[0].1.starts_with(
+                "the interpreter cannot apply Mixin, so it runs no pack with any: clientmixin.jar: "
+            ),
+            "{refused:?}"
+        );
+    }
+
+    /// The client code for a jar's `LocalPlayer` Mixin fields. Real packs with Mixin never reach
+    /// it any more (`the_client_start_refuses_a_pack_with_mixin`); the rule is waived to keep
+    /// testing the frozen interpreter's code.
     #[test]
     fn client_level_unload_logout_and_clone_reset_local_player_mixin_fields() {
         let _serial = report_test_guard();
@@ -5203,6 +5214,7 @@ mod tests {
             "clientmixin.jar".into(),
             compile_client_mixin_fixture_jar(),
         )]);
+        java.lock_client().waive_mixin_rule();
         java.on_client_setup();
         java.on_client_level_load();
 

@@ -340,9 +340,28 @@ impl Hooks for ScreenMod {
 /// A client that ran `jar` (its `main` and `client` entrypoints, as client setup does), with
 /// this mod's factories installed for `menus`.
 fn with_client(jar: Vec<u8>, menus: &'static [&'static str], run: impl FnOnce(&HorizonJava)) {
+    start_client(jar, menus, false, run);
+}
+
+/// [`with_client`] for the real Runes jar. Runes carries a Mixin (`runes.mixins.json`), so the
+/// client start refuses it (`content::pack_mixin_refusal`); these tests waive that rule to keep
+/// testing the screen code on a real mod. `content::tests` pins that the start refuses Runes.
+fn with_runes_client(jar: Vec<u8>, menus: &'static [&'static str], run: impl FnOnce(&HorizonJava)) {
+    start_client(jar, menus, true, run);
+}
+
+fn start_client(
+    jar: Vec<u8>,
+    menus: &'static [&'static str],
+    waive_mixin_rule: bool,
+    run: impl FnOnce(&HorizonJava),
+) {
     let java = Arc::new(HorizonJava::default());
     java.lock_client()
         .set_fixture_files(vec![("screens.jar".into(), jar)]);
+    if waive_mixin_rule {
+        java.lock_client().waive_mixin_rule();
+    }
     java.on_client_setup();
     assert_eq!(java.lock_client().resident_count(), 1, "the jar loaded");
     let mods: mod_api::Mods = vec![ModEntry::new(
@@ -1659,7 +1678,7 @@ fn real_runes_altar_screen_opens_and_draws_through_the_sunrise_hooks() {
     };
     let bytes = fs::read(&path).expect("read RUNES_JAR");
     on_a_big_stack("menu-screen-runes", move || {
-        with_client(bytes, &["runes:crafting"], |java| {
+        with_runes_client(bytes, &["runes:crafting"], |java| {
             let before = counted(java);
             let host = ScreenHost::new([640, 480], 2);
             // `RuneCraftingBlock`'s provider title (offset 77): `gui.runes.rune_crafting`.
@@ -1715,7 +1734,7 @@ fn real_runes_altar_screen_opens_after_many_tooltips_and_tab_builds() {
     };
     let bytes = fs::read(&path).expect("read RUNES_JAR");
     on_a_big_stack("menu-screen-runes-after-tooltips", move || {
-        with_client(bytes, &["runes:crafting"], |java| {
+        with_runes_client(bytes, &["runes:crafting"], |java| {
             let before = counted(java);
             {
                 use crate::runtime::client_surface::{

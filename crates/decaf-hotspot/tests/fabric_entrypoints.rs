@@ -381,26 +381,19 @@ public class TargetMixin {
         .unwrap();
     let native = runner.execute("Cross", Some("run"), "main", &mut native_host);
     assert!(native.is_ok(), "{native:?}");
-    // #714: the interpreter weaves no mixin into a mod class, so a target in another jar
-    // runs unwoven. Its single-jar `execute` counts nothing for that: the interpreter's
-    // launchers check the whole pack before any Java runs instead
-    // (`horizon_native_java::check_pack_mixins`, r20fix), and this mixin's target is no
-    // Minecraft class, so that check counts it (or refuses a `required` config). HotSpot counts
-    // the load below.
+    // #714: the interpreter weaves no mixin into a mod class, so a target in another jar runs
+    // unwoven, and its single-jar `execute` counts nothing for it. The interpreter's launchers
+    // never get that far: since r20fix2 they refuse any pack with Mixin before its Java runs
+    // (`horizon_native_java::pack_mixin_refusal`). HotSpot counts the load below.
     assert!(
         native_host.unknown_host_calls().is_empty(),
         "{:?}",
         native_host.unknown_host_calls()
     );
-    let pack = horizon_native_java::check_pack_mixins(&[&runner], MixinSide::Server);
-    assert_eq!(
-        pack.counted_calls()
-            .iter()
-            .map(|call| format!("{}#{}{}", call.owner, call.name, call.descriptor))
-            .collect::<Vec<_>>(),
-        ["hooks/TargetMixin#<mixin hooks.json>()V"]
-    );
-    assert_eq!(pack.refusal(), None);
+    let bytes = fs::read(&external).unwrap();
+    let refusal = horizon_native_java::pack_mixin_refusal([("external.jar", bytes.as_slice())])
+        .expect("the interpreter refuses a pack with Mixin");
+    assert_eq!(refusal.jar, "external.jar", "{refusal}");
     for roots in [
         &[external.as_path()][..],
         &[external.as_path(), sibling.as_path()][..],
@@ -621,11 +614,17 @@ public class InitPlugin implements IMixinConfigPlugin {
 /// launcher runs the plugin on the interpreter's host (`check_fabric_entrypoint`), and in r20 the
 /// interpreter's unapplied-mixin count fired there: `demo/Target#<mixin e1.mixins.json>()V` on
 /// HotSpot's counted list, or a refusal for a `required` config, though HotSpot runs the real
-/// Mixin. The interpreter's mixin check is a pack-level allow-list since r20fix
-/// (`horizon-native-java/src/pack_mixins.rs`) that only the interpreter's launchers call: a
-/// HotSpot launch's counted list has no trace of it, `required` or not. (No `PluginRunGuard` in
-/// `prepare_config_plugins_for_entrypoint`: with the count gone it closes nothing, and it changed
-/// what HotSpot counts for sodium, whose plugin then skips the interpreter's Mixin-time checks.)
+/// Mixin. Since r20fix2 the interpreter's Mixin rule refuses any pack with Mixin
+/// (`horizon-native-java/src/pack_mixins.rs`), and only the interpreter's launchers call it: a
+/// HotSpot launch's counted list has no trace of it, `required` or not.
+///
+/// `prepare_config_plugins_for_entrypoint` still runs a plugin without `PluginRunGuard`, so the
+/// interpreter's Mixin-package check applies inside `onLoad`. For sodium that counts
+/// `MixinOption#<load>` on HotSpot's host when `SodiumMixinPlugin` loads that class from its own
+/// mixin package. That count is a known over-count, not the accurate answer: real Mixin runs
+/// `onLoad` (`MixinConfig.onSelect`) before the config's package guard applies, so the class
+/// loads cleanly (review20 m2). Adding the guard would remove it, but it would also change
+/// HotSpot's counts, and the interpreter is frozen, so the behaviour is left as it is.
 #[test]
 fn a_config_plugin_initializing_its_target_leaves_hotspot_counts_alone() {
     let work = work("plugin-target");

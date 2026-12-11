@@ -45,6 +45,10 @@ CLASS_RETENTION_SOURCES = {
 }
 
 
+# The interpreter's refusal of a pack with Mixin (`MixinRefusal`'s message), up to the jar.
+MIXIN_REFUSAL = "the interpreter cannot apply Mixin, so it runs no pack with any: "
+
+
 class RealModFixtureTest(unittest.TestCase):
     def setUp(self) -> None:
         if shutil.which("javac") is None:
@@ -67,7 +71,8 @@ class RealModFixtureTest(unittest.TestCase):
         self.neo_root = Path(self.temp.name) / "neo"
         self.fabric_root.mkdir()
         self.neo_root.mkdir()
-        shutil.copy2(self.output / "fabric-fixture.jar", self.fabric_root / "fabric-fixture.jar")
+        for name in ("fabric-fixture.jar", "fabric-plain-fixture.jar"):
+            shutil.copy2(self.output / name, self.fabric_root / name)
         for name in ("neoforge-fixture.jar", "forge-fixture.jar"):
             shutil.copy2(self.output / name, self.neo_root / name)
 
@@ -154,28 +159,52 @@ class RealModFixtureTest(unittest.TestCase):
         self.assertEqual(len(payload["plans"]), 1)
         self.assertEqual(payload["targets"], ["demo/cr/Target#tick"])
         self.assertEqual(payload["plans"][0]["callback"], "demo/cr/mixin/ClassRetentionMixin#head")
-        # The corpus folds the same probe into the fallback reason, so discovery is visible
-        # without a loader: no entrypoint, but one plan instead of "one config, no plans".
+        # The interpreter runs no pack with Mixin (`crates/horizon-native-java/src/
+        # pack_mixins.rs`), so the corpus's main probe stops at load, before it looks for an
+        # entrypoint, and the row says why; the plan above is still discovered.
         shutil.copy2(jar, self.fabric_root / jar.name)
         rows = {row["file"]: row for row in self.corpus("--fabric-jars")["jars"]}
         row = rows[jar.name]
-        self.assertEqual(row["verdict"], "fallback")
-        self.assertEqual(row["reason"], "no entrypoint; 1 mixin plan(s) need the loader")
-        self.assertEqual(row["plans"], 1)
-        self.assertEqual(row["unresolved"], 0)
-        self.assertEqual(row["configs"], 1)
+        self.assertEqual(row["verdict"], "unsupported")
+        # `jar --create` stores `cr.mixins.json` before `fabric.mod.json`, so the config itself
+        # is the first trigger found.
+        self.assertEqual(
+            row["reason"],
+            f"cannot load jar: {MIXIN_REFUSAL}{jar.name}: "
+            'resource cr.mixins.json is a Mixin config ("package" with "mixins", "client" or "server")',
+        )
 
     def test_manifest_is_deterministic_and_fabric_nested_probe_is_folded(self) -> None:
         self.require_probes()
-        self.assertEqual(set(self.manifest), {"fabric-fixture.jar", "forge-fixture.jar", "neoforge-fixture.jar"})
+        self.assertEqual(
+            set(self.manifest),
+            {"fabric-fixture.jar", "fabric-plain-fixture.jar", "forge-fixture.jar", "neoforge-fixture.jar"},
+        )
         report = self.corpus("--fabric-jars")
-        self.assertEqual(report["counts"]["total"], 1)
-        row = next(item for item in report["jars"] if item["file"] == "fabric-fixture.jar")
-        self.assertEqual(row["loader"], "fabric")
-        self.assertEqual(row["verdict"], "ok")
-        self.assertEqual(len(row["nested"]), 1)
-        self.assertEqual(row["nested"][0]["name"], "META-INF/jars/nested.jar")
-        self.assertGreaterEqual(row["entrypoints"], 1)
+        self.assertEqual(report["counts"]["total"], 2)
+        rows = {row["file"]: row for row in report["jars"]}
+        # The Mixin-free twin runs on the interpreter.
+        plain = rows["fabric-plain-fixture.jar"]
+        self.assertEqual(plain["loader"], "fabric")
+        self.assertEqual(plain["verdict"], "ok", plain["reason"])
+        self.assertEqual(len(plain["nested"]), 1)
+        self.assertEqual(plain["nested"][0]["name"], "META-INF/jars/nested.jar")
+        self.assertGreaterEqual(plain["entrypoints"], 1)
+        # The fixture with Mixin is refused whole, naming the first trigger in entry order (its
+        # mixin class sorts before `fabric.mod.json`). Its nested jar (Mixin-free) is still
+        # probed on its own and folded into the reason, but the outer jar declares an
+        # entrypoint, so the row stays refused.
+        mixin = rows["fabric-fixture.jar"]
+        self.assertEqual(mixin["loader"], "fabric")
+        self.assertEqual(mixin["verdict"], "unsupported")
+        self.assertEqual(
+            mixin["reason"],
+            f"cannot load jar: {MIXIN_REFUSAL}fabric-fixture.jar: "
+            "class demo/fabric/mixin/FixtureMixin references Mixin (org/spongepowered/asm/mixin/); "
+            "nested: 1 nested jar(s): 1 ok; 0 skipped",
+        )
+        self.assertEqual(len(mixin["nested"]), 1)
+        self.assertEqual(mixin["nested"][0]["name"], "META-INF/jars/nested.jar")
 
     def test_neoforge_and_legacy_forge_metadata_only_without_server(self) -> None:
         report = self.corpus("--neoforge-jars")
@@ -197,17 +226,15 @@ class RealModFixtureTest(unittest.TestCase):
 
 
     def test_native_probe_json_is_repeatable_for_one_jar(self) -> None:
-        """The same binary and jar produce byte-identical census JSON.
+        """The same binary and jar produce byte-identical census JSON from a real run.
 
-        The fixture's `required` Mixin config targets its own mod class, which the interpreter
-        never weaves, so the probe refuses it at load (exit 1, `"stage": "load"`,
-        `crates/horizon-native-java/src/pack_mixins.rs`); the refusal is the census, and it too
-        must be repeatable.
+        The jar is the Mixin-free fixture, which the interpreter runs (`fabric-fixture.jar` it
+        refuses at load); the run must succeed, so this compares two executions.
         """
         probe = self.bin_dir / "horizon-native-java"
         if not probe.is_file():
             self.skipTest(f"native probe not built in {self.bin_dir.relative_to(ROOT)}")
-        jar = self.output / "fabric-fixture.jar"
+        jar = self.output / "fabric-plain-fixture.jar"
 
 
         def run() -> str:
@@ -215,13 +242,11 @@ class RealModFixtureTest(unittest.TestCase):
                 [str(probe), "--json", "--game-version", "26.3", str(jar), "main"],
                 text=True,
                 capture_output=True,
-                check=False,
+                check=True,
                 timeout=120,
             )
-            self.assertIn(result.returncode, (0, 1), result.stderr)
-
             payload = result.stdout.strip().splitlines()[-1]
-            json.loads(payload)
+            self.assertEqual(json.loads(payload)["status"], "ok", payload)
             return payload
 
         first = run()
