@@ -2337,3 +2337,157 @@ public final class IoProbe {
         );
     }
 }
+
+/// calls-r4: `user.dir` is fixed to `"/horizon/game"` on mod-direct reads (matching a stock
+/// Fabric 0.20.1 dedicated-server launch where `user.dir == getGameDir()`), so
+/// `Path.of(System.getProperty("user.dir"), "config", "x")` and
+/// `FabricLoader.getConfigDir().resolve("x")` resolve to the exact same VFS file through both
+/// reads and writes and agree with `File#getAbsolutePath` / `Path#toAbsolutePath`, while
+/// parent-library reads of `user.dir` and mod writes to `user.dir` remain counted.
+#[test]
+fn user_dir_matches_fabric_game_dir_and_resolves_through_vfs_while_library_reads_stay_counted() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = work("userdir-vfs");
+    let cp = format!("{}:{}", inputs.loader.to_str().unwrap(), inputs.cp);
+    let src = work.0.join("src/userdirprobe/UserDirProbe.java");
+    fs::create_dir_all(src.parent().unwrap()).unwrap();
+    fs::write(
+        &src,
+        r#"package userdirprobe;
+
+import com.google.common.base.StandardSystemProperty;
+import io.netty.util.internal.SystemPropertyUtil;
+import java.io.File;
+import java.io.FileReader;
+import java.io.FileWriter;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import net.fabricmc.loader.api.FabricLoader;
+import org.apache.commons.lang3.SystemProperties;
+import org.apache.commons.lang3.SystemUtils;
+import org.apache.logging.log4j.util.PropertiesUtil;
+
+public final class UserDirProbe {
+    public static Object kept;
+
+    static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+
+    public static void vfsAndAbsoluteConsistency() throws Exception {
+        String userDir = System.getProperty("user.dir");
+        Path gameDir = FabricLoader.getInstance().getGameDir();
+        Path configDir = FabricLoader.getInstance().getConfigDir();
+        check("/horizon/game".equals(userDir), "user.dir must be /horizon/game, got " + userDir);
+        check(gameDir.toString().equals(userDir), "user.dir must equal getGameDir(): " + gameDir);
+
+        // Path and File absolute resolution (SANDBOX_CWD) must agree with user.dir and getConfigDir().
+        Path viaUserDir = Path.of(userDir, "config", "x.txt");
+        Path viaConfigDir = configDir.resolve("x.txt");
+        Path viaRelative = Path.of("config/x.txt").toAbsolutePath();
+        String viaFileAbs = new File("config/x.txt").getAbsolutePath();
+        check(viaUserDir.equals(viaConfigDir), "Path via user.dir != getConfigDir().resolve: " + viaUserDir + " vs " + viaConfigDir);
+        check(viaRelative.equals(viaUserDir), "Path.toAbsolutePath != viaUserDir: " + viaRelative);
+        check(viaFileAbs.equals(viaUserDir.toString()), "File.getAbsolutePath != viaUserDir: " + viaFileAbs);
+
+        // Write via Path.of(user.dir, "config", "x.txt") and read back via getConfigDir().resolve("x.txt").
+        Files.writeString(viaUserDir, "from-user-dir");
+        check(Files.exists(viaConfigDir), "configDir must see file written via user.dir");
+        check("from-user-dir".equals(Files.readString(viaConfigDir)), "read via configDir mismatch");
+
+        // Overwrite via getConfigDir().resolve("x.txt") and read back via Path.of(user.dir, "config", "x.txt").
+        Files.writeString(viaConfigDir, "from-config-dir");
+        check("from-config-dir".equals(Files.readString(viaUserDir)), "read via user.dir mismatch");
+
+        // File API (TCDCommons ModConfig pattern: Path.of(System.getProperty("user.dir"), "config", name).toFile()).
+        File modCfgFile = Path.of(userDir, "config", "modcfg.json").toFile();
+        try (FileWriter fw = new FileWriter(modCfgFile)) {
+            fw.write("{\"ok\":true}");
+        }
+        Path modCfgViaLoader = configDir.resolve("modcfg.json");
+        check(modCfgFile.exists(), "modCfgFile must exist");
+        check("{\"ok\":true}".equals(Files.readString(modCfgViaLoader)), "FileWriter via user.dir not visible via configDir");
+        char[] buf = new char[11];
+        try (FileReader fr = new FileReader(modCfgViaLoader.toFile())) {
+            int n = fr.read(buf);
+            check(n == 11 && "{\"ok\":true}".equals(new String(buf)), "FileReader via configDir mismatch");
+        }
+    }
+
+    public static void nettyUserDirCounted() { kept = SystemPropertyUtil.get("user.dir"); }
+    public static void log4jUserDirCounted() { kept = PropertiesUtil.getProperties().getStringProperty("user.dir"); }
+    public static void guavaUserDirCounted() { kept = StandardSystemProperty.USER_DIR.value(); }
+    public static void lang3UserDirCounted() { kept = SystemProperties.getUserDir(); }
+    public static void lang3SystemUtilsUserDirCounted() { kept = SystemUtils.USER_DIR; }
+    public static void writeUserDirCounted() { kept = System.setProperty("user.dir", "/tmp"); }
+}
+"#,
+    )
+    .unwrap();
+
+    let classes = work.0.join("classes");
+    fs::create_dir_all(&classes).unwrap();
+    javac(&["-cp", &cp], &[src], &classes);
+    let probe_bytes = fs::read(classes.join("userdirprobe/UserDirProbe.class")).unwrap();
+
+    let make_jar = |entry: &str| {
+        let path = work.0.join(format!("userdir-{entry}.jar"));
+        let meta = format!(
+            r#"{{"schemaVersion":1,"id":"userdirprobe","version":"1.0.0","entrypoints":{{"main":["userdirprobe.UserDirProbe::{entry}"]}}}}"#
+        );
+        fs::write(
+            &path,
+            jar(&[
+                ("fabric.mod.json", meta.into_bytes()),
+                ("userdirprobe/UserDirProbe.class", probe_bytes.clone()),
+            ]),
+        )
+        .unwrap();
+        path
+    };
+
+    // 1. Positive: user.dir == /horizon/game == getGameDir(), round-trips identically through VFS.
+    let ok_jar = make_jar("vfsAndAbsoluteConsistency");
+    let rep = launch(&inputs, "main", &[ok_jar]);
+    assert_eq!(rep["verdict"], "ran-clean", "{rep}");
+    assert_eq!(counted(&rep), BTreeMap::new(), "{rep}");
+
+    // 2. Negative: every parent-library read of user.dir and every write to user.dir stays counted.
+    for (entry, expected_key) in [
+        (
+            "nettyUserDirCounted",
+            "io/netty/util/internal/SystemPropertyUtil#get(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "log4jUserDirCounted",
+            "org/apache/logging/log4j/util/PropertiesUtil#getStringProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "guavaUserDirCounted",
+            "com/google/common/base/StandardSystemProperty#value()Ljava/lang/String;",
+        ),
+        (
+            "lang3UserDirCounted",
+            "org/apache/commons/lang3/SystemProperties#getUserDir()Ljava/lang/String;",
+        ),
+        (
+            "lang3SystemUtilsUserDirCounted",
+            "org/apache/commons/lang3/SystemUtils#USER_DIRLjava/lang/String;",
+        ),
+        (
+            "writeUserDirCounted",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        ),
+    ] {
+        let j = make_jar(entry);
+        let r = launch(&inputs, "main", &[j]);
+        assert_eq!(r["verdict"], "refused", "{entry}: {r}");
+        assert!(
+            counted(&r).contains_key(expected_key),
+            "{entry}: expected {expected_key} in {:?}",
+            counted(&r)
+        );
+    }
+}

@@ -2605,6 +2605,9 @@ public class SysProps {
 
     public static void stockDedicatedServerProps() {
         // (b1) Stock Fabric 0.20.1 dedicated-server fixed constants
+        if (!"/horizon/game".equals(System.getProperty("user.dir"))) throw new AssertionError("user.dir");
+        if (!"/horizon/game".equals(System.getProperties().getProperty("user.dir"))) throw new AssertionError("props user.dir");
+        if (!System.getProperties().containsKey("user.dir")) throw new AssertionError("containsKey user.dir");
         if (!"true".equals(System.getProperty("log4j2.formatMsgNoLookups"))) throw new AssertionError("log4j2.formatMsgNoLookups");
         if (!Boolean.getBoolean("log4j2.formatMsgNoLookups")) throw new AssertionError("bool log4j2.formatMsgNoLookups");
         if (!"true".equals(System.getProperties().getProperty("log4j2.formatMsgNoLookups"))) throw new AssertionError("props log4j2");
@@ -2660,14 +2663,13 @@ public class SysProps {
     public static void reservedGetLong() { kept = Long.getLong("sun.misc.reserved", 1L); }
 
     // (b3) Launch-dependent / JVM-cached reads (stay counted)
-    public static void readUserDir() { kept = System.getProperty("user.dir"); }
     public static void readClassPath() { kept = System.getProperty("java.class.path"); }
     public static void readJnaTmpdir() { kept = System.getProperty("jna.tmpdir"); }
     public static void readHeadlessBool() { kept = Boolean.getBoolean("java.awt.headless"); }
     public static void readFabricGameJarPath() { kept = System.getProperty("fabric.gameJarPath"); }
     public static void readLog4jConfigFile() { kept = System.getProperty("log4j.configurationFile"); }
     public static void readNettyMaxOrder() { kept = System.getProperty("io.netty.allocator.maxOrder"); }
-    public static void readPropsUserDir() { kept = System.getProperties().getProperty("user.dir"); }
+    public static void readPropsFabricGameJarPath() { kept = System.getProperties().getProperty("fabric.gameJarPath"); }
     public static void readPropsContainsClassPath() { kept = System.getProperties().containsKey("java.class.path"); }
 
     // Whole-table views on attached System.getProperties() (P1)
@@ -2709,6 +2711,10 @@ public class SysProps {
     public static void propsLoadReservedThenRead() throws Exception {
         System.getProperties().load(new StringReader("java.awt.headless=false\n"));
         kept = System.getProperty("java.awt.headless");
+    }
+    public static void writeStockUnsetThenReadBack() {
+        try { System.setProperty("fabric.development", "true"); } catch (Throwable ignored) {}
+        kept = System.getProperty("fabric.development");
     }
 }"##,
     );
@@ -2871,12 +2877,6 @@ public class SysProps {
             true,
         ),
         (
-            "read-userdir.jar",
-            "p.SysProps::readUserDir",
-            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
-            true,
-        ),
-        (
             "read-classpath.jar",
             "p.SysProps::readClassPath",
             "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
@@ -2913,8 +2913,8 @@ public class SysProps {
             true,
         ),
         (
-            "read-props-userdir.jar",
-            "p.SysProps::readPropsUserDir",
+            "read-props-gamejar.jar",
+            "p.SysProps::readPropsFabricGameJarPath",
             "java/util/Properties#getProperty(Ljava/lang/String;)Ljava/lang/String;",
             true,
         ),
@@ -3044,6 +3044,13 @@ public class SysProps {
             "props-load.jar",
             "p.SysProps::propsLoadReservedThenRead",
             "java/util/Properties#load(Ljava/io/Reader;)V",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "b2-write-readback.jar",
+            "p.SysProps::writeStockUnsetThenReadBack",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
             "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
             true,
         ),

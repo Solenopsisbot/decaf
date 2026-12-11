@@ -125,12 +125,16 @@ public final class SystemProperties {
 
     /**
      * (b1) Stock Fabric 0.20.1 dedicated-server fixed keys: unconditionally set to fixed
-     * constants by {@code fabric-loader-0.20.1.jar} before any Mixin plugin or mod entrypoint
-     * runs on {@code java -jar fabric-server-launch.jar}. Direct reads answer the exact constant
-     * (unless tainted); writes count and taint; parent-library reads stay counted because Decaf's
-     * host JVM does not hold Fabric's values for these keys.
+     * constants by {@code fabric-loader-0.20.1.jar} or Decaf's virtual launch root before any
+     * Mixin plugin or mod entrypoint runs on {@code java -jar fabric-server-launch.jar}. Direct
+     * reads answer the exact constant (unless tainted); writes count and taint; parent-library
+     * reads stay counted because Decaf's host JVM does not hold Fabric's/Decaf's values for these
+     * keys.
      */
     private static final Map<String, String> STOCK_FIXED = Map.of(
+            // Stock dedicated server has no --gameDir, so MinecraftGameProvider#getLaunchDirectory
+            // resolves "." == user.dir == FabricLoader#getGameDir() == host_path::SANDBOX_CWD.
+            "user.dir", "/horizon/game",
             // fabric-loader-0.20.1.jar MinecraftGameProvider#setupLogHandler bc 0-7
             "log4j2.formatMsgNoLookups", "true",
             // fabric-loader-0.20.1.jar FabricMixinBootstrap#init bc 16-26
@@ -155,13 +159,12 @@ public final class SystemProperties {
             "log4j.configurationFile",
             // Decaf Vm::create sets -Djava.awt.headless=true; JDK AWT caches headless once per JVM
             "java.awt.headless",
-            // Launcher JVM invocation / classpath / cwd keys (differ between real server and Decaf)
+            // Launcher JVM invocation / classpath keys (differ between real server and Decaf)
             "java.class.path",
             "java.library.path",
             "jdk.module.path",
             "sun.java.command",
-            "sun.boot.library.path",
-            "user.dir");
+            "sun.boot.library.path");
 
     /**
      * (b3) Launch-/host-dependent and once-per-JVM cached prefixes (for keys not in

@@ -3522,6 +3522,10 @@ mod tests {
                     OverlayProperty::Set("true".into())
                 );
                 assert_eq!(
+                    overlay_property(&mut env, "user.dir").unwrap(),
+                    OverlayProperty::Set("/horizon/game".into())
+                );
+                assert_eq!(
                     overlay_property(&mut env, "java.class.path").unwrap(),
                     OverlayProperty::Unknown
                 );
@@ -3543,25 +3547,6 @@ mod tests {
                         1
                     )]
                 );
-                continue;
-            }
-            if method == "ambientProperties" {
-                // hotspot-calls-r3 (P1): `user.dir` is launch-dependent (b) and counts on read,
-                // refusing at return (String has no placeholder), whereas the frozen interpreter
-                // still answers its fake 8-key seed `/horizon/game|Linux|1`.
-                assert!(
-                    matches!(actual, Err(ref msg) if msg.contains("java/lang/System#getProperty")),
-                    "expected ambientProperties to refuse on launch-dependent user.dir, got {actual:?}"
-                );
-                assert_eq!(
-                    hotspot_counts,
-                    [(
-                        "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;"
-                            .to_owned(),
-                        1
-                    )]
-                );
-                assert!(matches!(reference, Ok(Value::Ref(Some(ref s))) if s == expected));
                 continue;
             }
             if method == "getInteger" {
