@@ -100,26 +100,30 @@ final class FileChannels {
         boolean truncate = set.contains(StandardOpenOption.TRUNCATE_EXISTING);
         // The model's factories answer two opens: `newInputStream` of an existing file and
         // `newOutputStream`'s create-or-truncate. JDK 25 opens the rest as open(2) does, and
-        // these differ from those two only by whether the file exists, which the model answers:
-        // - read, or write without CREATE/CREATE_NEW, of a missing file: ENOENT
-        //   (`NoSuchFileException`), or ENOTDIR when the first existing ancestor is a file;
-        // - CREATE_NEW of an existing file: EEXIST (`FileAlreadyExistsException`), before
-        //   anything else is looked at (O_CREAT|O_EXCL);
-        // - CREATE_NEW of a missing file, or TRUNCATE_EXISTING of an existing one: then the
+        // these differ from those two only in what exists, which the model answers. The path's
+        // ancestors come first (the model counts a stat below a regular file, so the file's own
+        // `exists` is asked only once its parent is a directory):
+        // - an ancestor that is a regular file: ENOTDIR (`FileSystemException`, "Not a
+        //   directory"), whatever the options;
+        // - a missing parent: ENOENT (`NoSuchFileException`), whatever the options;
+        // then the file:
+        // - CREATE_NEW of an existing file: EEXIST (`FileAlreadyExistsException`);
+        // - a read, or a write without CREATE/CREATE_NEW, of a missing file: ENOENT;
+        // - CREATE_NEW of a missing file, or TRUNCATE_EXISTING of an existing one: the
         //   create-or-truncate open, the same file afterwards.
         // Write-only without TRUNCATE_EXISTING (an in-place overwrite of an existing file) is
         // counted, as the model counts it.
         long before = Boundary.countedCalls();
         if (before < 0) return counted("open", OPEN, FileChannel.class, args);
+        int parent = parent(path, before);
+        if (parent == PARENT_UNKNOWN) return counted("open", OPEN, FileChannel.class, args);
+        if (parent == PARENT_FILE) throw new java.nio.file.FileSystemException(path.toString(), null, "Not a directory");
+        if (parent == PARENT_MISSING) throw new java.nio.file.NoSuchFileException(path.toString());
         String text = Models.pathText(path);
         Boolean exists = kind(text, "exists");
         if (exists == null || !clean(before)) return counted("open", OPEN, FileChannel.class, args);
         if (writeOnly && createNew && exists) throw new java.nio.file.FileAlreadyExistsException(path.toString());
-        if (!exists && (readOnly || !create && !createNew)) {
-            IOException missing = missing(path, before);
-            if (missing == null) return counted("open", OPEN, FileChannel.class, args);
-            throw missing;
-        }
+        if (!exists && (readOnly || !create && !createNew)) throw new java.nio.file.NoSuchFileException(path.toString());
         if (writeOnly && exists && !truncate && !createNew) return counted("open", OPEN, FileChannel.class, args);
         Object stream = readOnly
                 ? FileStreams.openChannel("newInputStream", NEW_INPUT, path, new OpenOption[0])
@@ -130,24 +134,29 @@ final class FileChannels {
         return Placeholders.forCall(FileChannel.class, OWNER, "open", OPEN);
     }
 
+    private static final int PARENT_DIRECTORY = 0, PARENT_MISSING = 1, PARENT_FILE = 2, PARENT_UNKNOWN = 3;
+
     /**
-     * open(2)'s error for a missing {@code path}: ENOENT ({@code NoSuchFileException}) unless
-     * the first existing ancestor is not a directory, ENOTDIR ({@code FileSystemException}
-     * "Not a directory"), as {@code UnixException.translateToIOException} words them. Null when
-     * the model counted a step (a stat below a file).
+     * What open(2) finds above {@code path}: its parent a directory ({@code PARENT_DIRECTORY}, also
+     * for a bare name, whose parent is the working directory), missing below a directory
+     * ({@code PARENT_MISSING}: ENOENT), or a regular file at the nearest ancestor that exists
+     * ({@code PARENT_FILE}: ENOTDIR). {@code PARENT_UNKNOWN} when the model counted a step. The
+     * walk goes up from the parent, so no stat is asked below a file.
      */
-    private static IOException missing(Path path, long before) {
-        for (Path up = path.getParent(); up != null; up = up.getParent()) {
+    private static int parent(Path path, long before) {
+        boolean first = true;
+        for (Path up = path.getParent(); up != null; up = up.getParent(), first = false) {
             String text = Models.pathText(up);
             Boolean exists = kind(text, "exists");
-            if (exists == null || !clean(before)) return null;
+            if (exists == null || !clean(before)) return PARENT_UNKNOWN;
             if (!exists) continue;
             Boolean directory = kind(text, "isDirectory");
-            if (directory == null || !clean(before)) return null;
-            return directory ? new java.nio.file.NoSuchFileException(path.toString())
-                    : new java.nio.file.FileSystemException(path.toString(), null, "Not a directory");
+            if (directory == null || !clean(before)) return PARENT_UNKNOWN;
+            if (!directory) return PARENT_FILE;
+            return first ? PARENT_DIRECTORY : PARENT_MISSING;
         }
-        return new java.nio.file.NoSuchFileException(path.toString());
+        // No ancestor exists: a relative path below the working directory, or a bare name.
+        return first ? PARENT_DIRECTORY : PARENT_MISSING;
     }
 
     /** The model's answer for {@code Files.exists}/{@code isDirectory} of {@code text}, or null. */

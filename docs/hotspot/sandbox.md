@@ -512,11 +512,16 @@ write. `FileChannels.open` (Policy's MODEL row) handles:
 - **read-only** (no options, or `READ`);
 - **write-only** (`WRITE` plus any of `CREATE`, `CREATE_NEW`, `TRUNCATE_EXISTING`).
 
-It asks the model's `Files.exists` first, and then:
+It asks the model about the path's ancestors first, walking up from the parent. The model counts a
+stat below a regular file, so the file's own `exists` comes only once its parent is a directory:
+- an ancestor that is a regular file: `FileSystemException` "Not a directory" (ENOTDIR), whatever the
+  options;
+- a missing parent: `NoSuchFileException` (ENOENT), whatever the options.
+
+Then it asks the model's `Files.exists` of the file:
 - `CREATE_NEW` of an existing file throws `FileAlreadyExistsException`;
 - a read, or a write with neither `CREATE` nor `CREATE_NEW`, of a missing file throws
-  `NoSuchFileException`. Below a regular file it throws `FileSystemException` "Not a directory" (ENOTDIR),
-  found by walking up to the first ancestor that exists;
+  `NoSuchFileException`;
 - a write-only open of an existing file without `TRUNCATE_EXISTING` overwrites in place. The model has
   no answer for that, so it is counted;
 - everything else opens through the factory (`FileStreams.openChannel`, with no options) and wraps the
