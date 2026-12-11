@@ -2515,7 +2515,7 @@ mod tests {
             ),
             // Realpack-r19: servercore's file channels, read-only and write-only over the model
             // (the interpreter, frozen, counts `FileChannel`, so its rows are not compared); an
-            // option set they do not model is counted and sets the epoch.
+            // option set they do not model is counted.
             ("r19ChannelRoundTrip", "a: 1|exists|b: 2", &[], None),
             (
                 "r19ChannelEdges",
@@ -2525,23 +2525,17 @@ mod tests {
             ),
             (
                 "r19ChannelMissing",
-                "NoSuchFileException|FileSystemException Not a directory|FileSystemException Not a directory",
+                "NoSuchFileException|FileSystemException|FileSystemException",
                 &[],
                 None,
             ),
             (
                 "r19ChannelAppend",
-                "false",
-                &[
-                    (
-                        "java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;",
-                        1,
-                    ),
-                    (
-                        "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
-                        1,
-                    ),
-                ],
+                "THROWS decaf.rt.Refused: java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;: unknown value from counted host call java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel; was used",
+                &[(
+                    "java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;",
+                    1,
+                )],
                 None,
             ),
             // Realpack-r18: a store into a stand-in stream makes only its file unknown (the

@@ -1093,8 +1093,10 @@ public final class FileProbe {
     /**
      * Realpack-r19: the errors of a channel open the model answers from {@code exists}: a
      * {@code (WRITE, TRUNCATE_EXISTING)} open of a missing file, and a read and a
-     * {@code CREATE_NEW} open below a regular file (ENOTDIR). JDK 25:
-     * "NoSuchFileException|FileSystemException Not a directory|FileSystemException Not a directory".
+     * {@code CREATE_NEW} open below a regular file (ENOTDIR: a plain
+     * {@code FileSystemException}, reason "Not a directory"; {@code getReason} itself is
+     * counted, so only the exact class is compared). JDK 25:
+     * "NoSuchFileException|FileSystemException|FileSystemException".
      */
     public static String r19ChannelMissing() throws Exception {
         Path file = Path.of("config/h6-fs-r19-plain.txt");
@@ -1113,7 +1115,6 @@ public final class FileProbe {
                 out.append("opened");
             } catch (java.nio.file.FileSystemException e) {
                 out.append(e.getClass().getSimpleName());
-                if (e.getReason() != null) out.append(' ').append(e.getReason());
             }
         }
         return out.toString();
@@ -1121,17 +1122,14 @@ public final class FileProbe {
 
     /**
      * Realpack-r19: an option set the channel does not model ({@code APPEND}) is counted, as
-     * all of {@code FileChannel} was, and sets the epoch. JDK 25: "true".
+     * all of {@code FileChannel} was. A {@code FileChannel} has no placeholder, so the counted
+     * answer is refused at its return. JDK 25: "opened".
      */
     public static String r19ChannelAppend() throws Exception {
         Path p = Path.of("config/h6-fs-r19-append.txt");
         Files.writeString(p, "x");
-        try {
-            java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.APPEND);
-        } catch (RuntimeException e) {
-            // The counted open's answer may be refused at its return; the count is what matters.
-        }
-        return "" + Files.exists(p);
+        java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.APPEND).close();
+        return "opened";
     }
 
     /**

@@ -545,8 +545,9 @@ the probe rows are HotSpot-only.
 `FileProbe.r19Channel*` pins these against JDK 25:
 - **RoundTrip**: dazzleconf's three opens and both coders;
 - **Edges**: partial read, position, write to a read channel, closed, missing;
-- **Missing**: `TRUNCATE_EXISTING` of a missing file, ENOTDIR for a read and for `CREATE_NEW`;
-- **Append**: counted, sets the epoch.
+- **Missing**: `TRUNCATE_EXISTING` of a missing file, ENOTDIR for a read and for `CREATE_NEW` (by exact
+  class: `getReason` is counted);
+- **Append**: counted; a `FileChannel` has no placeholder, so the answer is refused at its return.
 
 ### Asynchronous file writes (realpack-r16)
 
