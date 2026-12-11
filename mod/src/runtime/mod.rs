@@ -4774,9 +4774,9 @@ pub struct StdHost {
     /// host's neutral `0`, and a primitive carries no mark of where it came from, so from then
     /// on any numeric builder-setter argument may be (or be derived from) that placeholder: it
     /// is written unknown unless the interpreter proved it is made only of constants and of
-    /// call results that were not counted ([`Self::clean_primitive_args`]). `boolean`s are not
-    /// numeric here: one reaches a number only through a branch (an implicit flow, which this
-    /// does not follow).
+    /// call results that were not counted ([`Self::clean_primitive_args`]). A counted `boolean`
+    /// sets it too (round 19, review18 L1), though one reaches a number only through a branch
+    /// (an implicit flow, which the proof does not follow).
     counted_numeric_answered: bool,
     /// The call the interpreter is about to dispatch and the numeric arguments it proved do not
     /// come from a counted call (bit `i` for argument `i`, `primitive_origin.rs`): the one call
@@ -5922,8 +5922,12 @@ impl StdHost {
             self.last_unknown_reference_call = Some((r.clone(), self.unknown_host_call_count()));
         }
         // Its answer is the neutral `0` (or the caller's stand-in): from here a builder setter
-        // needs a proof for its numbers (review17 F1/F2 rule (a)).
-        if is_numeric_descriptor(result_descriptor(&r.descriptor)) {
+        // needs a proof for its numbers (review17 F1/F2 rule (a)). A counted `boolean` arms it
+        // too (round 19, review18 L1): a number chosen by a branch on it is an implicit flow the
+        // proof does not follow, but a counted number that comes later is then never accepted
+        // unproven.
+        let answered = result_descriptor(&r.descriptor);
+        if is_numeric_descriptor(answered) || answered == "Z" {
             self.counted_numeric_answered = true;
         }
     }
@@ -9191,7 +9195,9 @@ impl StdHost {
     /// call has answered a numeric primitive in this session, each numeric argument the
     /// interpreter did not prove is made only of constants may be that placeholder (or derived
     /// from it), so it is replaced with an opaque value the setter effects read as "not known".
-    /// The setting it writes is then unknown, and its readers are counted.
+    /// The setting it writes is then unknown, and its readers are counted. A box of a number at
+    /// a reference parameter is one too (round 19, review18 M1: javac boxes
+    /// `component(DataComponents.MAX_DAMAGE, n)` through `Integer.valueOf`).
     fn counted_primitive_args<'a>(
         &mut self,
         r: &MethodRef,
@@ -9206,10 +9212,10 @@ impl StdHost {
             .map_or(0, |(_, mask)| mask);
         let mut out: Option<Vec<Value>> = None;
         for (index, parameter) in descriptor_arguments(&r.descriptor).iter().enumerate() {
-            if is_numeric_descriptor(parameter)
-                && (index >= 64 || clean & (1u64 << index) == 0)
-                && index < args.len()
-            {
+            let number = is_numeric_descriptor(parameter)
+                || (parameter.starts_with('L')
+                    && matches!(args.get(index), Some(Value::Boxed(boxed)) if !matches!(boxed, Boxed::Boolean(_))));
+            if number && (index >= 64 || clean & (1u64 << index) == 0) && index < args.len() {
                 out.get_or_insert_with(|| args.to_vec())[index] = unknown_value(r);
             }
         }
@@ -9871,6 +9877,20 @@ impl StdHost {
                     (block_setter_effect(&r.name, &r.descriptor, &args), 0)
                 };
                 self.apply_builder_effect(item, marker, effect, uncarried, r)?;
+                // `useItemDescriptionPrefix()` puts 26.3's default description id back (round 19,
+                // review18 L3): an earlier `overrideDescription` / `useBlockDescriptionPrefix`
+                // no longer stands.
+                let description = builder_settings::uncarried::DESCRIPTION;
+                if item
+                    && r.name == "useItemDescriptionPrefix"
+                    && self
+                        .item_property_builders
+                        .get(marker)
+                        .is_some_and(|row| row.uncarried() & description != 0)
+                    && let Some(row) = builder_row_mut(&mut self.item_property_builders, marker)
+                {
+                    row.clear_uncarried(description);
+                }
                 Ok(Some(receiver.clone()))
             }
             "net/minecraft/world/level/block/CraftingTableBlock"
@@ -20076,9 +20096,10 @@ fn item_setter_uncarried(method: &str, descriptor: &str, args: &[Value]) -> u32 
         ("attributes", _) => u::ATTRIBUTES,
         // `ENTITY_DATA`; the required features it copies are `item_required_features`'.
         ("spawnEgg", _) => u::OTHER,
-        ("overrideDescription" | "useBlockDescriptionPrefix" | "useItemDescriptionPrefix", _) => {
-            u::DESCRIPTION
-        }
+        ("overrideDescription" | "useBlockDescriptionPrefix", _) => u::DESCRIPTION,
+        // 26.3's `useItemDescriptionPrefix()` stores `ITEM_DESCRIPTION_ID`, the default
+        // `Item$Properties.<init>` stores: it sets nothing a declaration cannot carry, and undoes
+        // an earlier override (round 19, review18 L3; the setter arm clears the kind).
         (
             "jukeboxPlayable"
             | "potPattern"
@@ -44196,6 +44217,9 @@ impl<H: Host> Runtime<'_, H> {
         receiver: Option<Value>,
         args: &[Value],
     ) -> Result<Value, NativeError> {
+        // Whether this frame's parameters are its call site's arguments (`primitive_origin.rs`);
+        // taken before a `<clinit>` this runs can start a frame of its own.
+        let direct = primitive_origin::take_direct_next();
         unknown_observation::note(&mut *self.host, receiver.as_ref(), args);
         if !frame_bound::admits_frame(self.depth) {
             return Err(NativeError::CallDepthExceeded {
@@ -44236,9 +44260,15 @@ impl<H: Host> Runtime<'_, H> {
             self.check_shape_probes = true;
         }
         stack_walk::enter(class, method);
+        if direct {
+            primitive_origin::enter_direct(self.runtime_identity(), frame_id);
+        }
         let result = self
             .invoke_frame(class, method, desc, receiver, args, frame_id, None)
             .and_then(|value| self.refuse_exhausted_allocations(class).map(|()| value));
+        if direct {
+            primitive_origin::leave_direct();
+        }
         stack_walk::leave();
         self.check_shape_probes = prev_check_shape_probes;
         self.depth -= 1;
@@ -45331,6 +45361,7 @@ impl<H: Host> Runtime<'_, H> {
         } else {
             Vec::new()
         };
+        primitive_origin::note_args_modified(!modified_args.is_empty());
         if !modified_args.is_empty()
             && r.owner == "java/lang/String"
             && r.name == "valueOf"
@@ -45443,16 +45474,16 @@ impl<H: Host> Runtime<'_, H> {
         // constants and of results of call sites that never counted in this frame
         // (`primitive_origin.rs`); the host takes the proof in its setter arm, and the run loop
         // clears an untaken one when this instruction finishes.
-        if self
-            .host
-            .as_std_host()
-            .is_some_and(|host| host.wants_clean_primitive_args(receiver.as_ref()))
-            && descriptor_arguments(&r.descriptor)
-                .iter()
-                .any(|argument| is_numeric_descriptor(argument))
+        // A `@ModifyArg` handler replaced `modified_args` after the bytecode computed them: the
+        // proof of the original word says nothing of the replacement (round 19, review18 M3).
+        if !args.is_empty()
+            && self
+                .host
+                .as_std_host()
+                .is_some_and(|host| host.wants_clean_primitive_args(receiver.as_ref()))
         {
             let host = self.host.as_std_host();
-            let mask = primitive_origin::clean_arguments(
+            let mut mask = primitive_origin::clean_arguments(
                 file,
                 method,
                 desc,
@@ -45461,6 +45492,11 @@ impl<H: Host> Runtime<'_, H> {
                 at,
                 |pc| host.is_none_or(|host| host.counted_site(frame_id, pc)),
             );
+            for index in &modified_args {
+                if *index < 64 {
+                    mask &= !(1u64 << index);
+                }
+            }
             if let Some(host) = self.host.as_std_host_mut() {
                 host.set_clean_primitive_args(Some((r.clone().into_owned(), mask)));
             }
@@ -46792,6 +46828,51 @@ impl<H: Host> Runtime<'_, H> {
         Ok(value)
     }
 
+    /// This runtime's identity for `primitive_origin`'s direct frames (frame ids restart per
+    /// runtime, and a nested run is another runtime on the same thread).
+    fn runtime_identity(&self) -> usize {
+        std::ptr::from_ref(self).cast::<()>() as usize
+    }
+
+    /// Rule (a) across calls (round 19, review18 M2): once a counted call has answered a number,
+    /// a jar body returning a number (or a box of one) proves its return word in its own frame
+    /// (`primitive_origin::clean_return`). One it cannot prove (a field, a lambda's capture, a
+    /// counted call's result) marks the caller's call site as counted.
+    #[allow(clippy::too_many_arguments)]
+    fn prove_return(
+        &self,
+        file: &ClassFile,
+        method: &str,
+        desc: &str,
+        is_static: bool,
+        code: &[u8],
+        frame_id: u64,
+        at: usize,
+        op: u8,
+        top: Option<&Value>,
+    ) {
+        let Some(host) = self.host.as_std_host() else {
+            return;
+        };
+        if !host.counted_numeric_answered {
+            return;
+        }
+        let number = if op == 0xb0 {
+            matches!(top, Some(Value::Boxed(boxed)) if !matches!(boxed, Boxed::Boolean(_)))
+        } else {
+            is_numeric_descriptor(return_desc(desc))
+        };
+        if !number {
+            return;
+        }
+        let direct = primitive_origin::is_direct(self.runtime_identity(), frame_id);
+        if !primitive_origin::clean_return(file, method, desc, is_static, code, at, direct, |pc| {
+            host.counted_site(frame_id, pc)
+        }) {
+            primitive_origin::note_return_unproven();
+        }
+    }
+
     /// Run a pending call after `invoke_method_instruction` has returned, so the nested jar
     /// frame it may start does not sit on top of the dispatcher's frame.
     ///
@@ -46810,6 +46891,13 @@ impl<H: Host> Runtime<'_, H> {
             PendingInvoke::Jar(pending) => pending,
             PendingInvoke::Callback(pending) => return self.invoke_pending_callback(*pending),
         };
+        // Its parameters are the call site's arguments when it is that method, called with the
+        // arguments the bytecode computed (`primitive_origin.rs`, a direct return).
+        primitive_origin::set_direct_next(
+            !primitive_origin::take_args_modified()
+                && method.name == call_site.name
+                && method.descriptor == call_site.descriptor,
+        );
         let value = match self.invoke(
             &method.owner,
             &method.name,
@@ -48364,6 +48452,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 0xb6..=0xb9 => {
                     let counted_before = self.host.counted_unknown_calls();
+                    primitive_origin::take_return_unproven();
                     let invoked = self.invoke_method_instruction(
                         op,
                         file,
@@ -48394,10 +48483,13 @@ impl<H: Host> Runtime<'_, H> {
                             Some(Some(invoke_or_catch!(at, self.invoke_pending(pending))))
                         }
                     };
+                    primitive_origin::take_args_modified();
                     // A call here that counted anything (itself, or anything it ran) may have
-                    // answered a placeholder: its results are not proven from now on in this
-                    // frame (`primitive_origin.rs`).
-                    if self.host.counted_unknown_calls() != counted_before
+                    // answered a placeholder, and so may a jar body whose return was not proven
+                    // (a getter of a field, a lambda's capture, round 19 review18 M2): its
+                    // results are not proven from now on in this frame (`primitive_origin.rs`).
+                    let unproven = primitive_origin::take_return_unproven();
+                    if (unproven || self.host.counted_unknown_calls() != counted_before)
                         && let Some(host) = self.host.as_std_host_mut()
                     {
                         host.note_counted_site(frame_id, at as u32);
@@ -48550,14 +48642,49 @@ impl<H: Host> Runtime<'_, H> {
                 // `freturn`/`dreturn` round to the declared width so a host
                 // value that arrived as a `double` still answers as a `float`.
                 0xae => {
+                    self.prove_return(
+                        file,
+                        method,
+                        desc,
+                        target.is_static(),
+                        code,
+                        frame_id,
+                        at,
+                        op,
+                        stack.last(),
+                    );
                     let value = pop(&mut stack, class, method, at)?;
                     return Ok(boxed_float(&value).map_or(value, float_value));
                 }
                 0xaf => {
+                    self.prove_return(
+                        file,
+                        method,
+                        desc,
+                        target.is_static(),
+                        code,
+                        frame_id,
+                        at,
+                        op,
+                        stack.last(),
+                    );
                     let value = pop(&mut stack, class, method, at)?;
                     return Ok(boxed_float(&value).map_or(value, double_value));
                 }
-                0xac | 0xad | 0xb0 => return pop(&mut stack, class, method, at),
+                0xac | 0xad | 0xb0 => {
+                    self.prove_return(
+                        file,
+                        method,
+                        desc,
+                        target.is_static(),
+                        code,
+                        frame_id,
+                        at,
+                        op,
+                        stack.last(),
+                    );
+                    return pop(&mut stack, class, method, at);
+                }
                 0xb1 => return Ok(Value::Void),
                 opcode => {
                     return Err(NativeError::UnsupportedOpcode {
@@ -48918,8 +49045,6 @@ pub fn is_jdk_owner(owner: &str) -> bool {
             .any(|prefix| owner.starts_with(prefix))
 }
 
-/// The value type a host call answers: a method descriptor's return or a bare
-/// field descriptor, the same shape [`Value::default_for`] accepts.
 /// Whether a field or result descriptor is a numeric primitive (`I`, `J`, `F`, `D`, `S`, `B`,
 /// `C`): the counted answers that are a neutral `0` with no mark of where they came from
 /// (`StdHost::counted_numeric_answered`). `Z` is not numeric here.
@@ -48927,6 +49052,8 @@ pub(crate) fn is_numeric_descriptor(desc: &str) -> bool {
     matches!(desc, "I" | "J" | "F" | "D" | "S" | "B" | "C")
 }
 
+/// The value type a host call answers: a method descriptor's return or a bare
+/// field descriptor, the same shape [`Value::default_for`] accepts.
 fn result_descriptor(desc: &str) -> &str {
     if desc.contains('(') {
         return_desc(desc)
@@ -70071,7 +70198,8 @@ mandatory = true
     /// Round 18 (review17 F1/F2 rule (a)), the host's half: once a counted call has answered a
     /// number, a setter records a numeric argument only with the interpreter's proof for that
     /// very call (`primitive_origin.rs`); without one the setting is unknown and its readers
-    /// count. A counted `boolean` or reference answer does not start this.
+    /// count. A counted reference answer does not start this (a counted `boolean` does since
+    /// round 19: `r19_counted_boolean_and_boxed_numbers`).
     #[test]
     fn r18_counted_number_makes_unproven_setter_arguments_unknown() {
         let stacks_to = r14_call(
@@ -70086,8 +70214,7 @@ mandatory = true
         );
         let mut host = StdHost::new();
         let chain = [("stacksTo", "I", vec![Value::Int(16)])];
-        // Counted `boolean` and reference answers.
-        Host::invoke(&mut host, &r14_call("demo/Gauges", "ready", "()Z"), &[]).unwrap();
+        // A counted reference answer.
         Host::invoke(
             &mut host,
             &r14_call("demo/Gauges", "name", "()Ljava/lang/String;"),
@@ -70143,6 +70270,65 @@ mandatory = true
         assert_eq!(
             r17_int_component(&host, "worn", "minecraft:max_damage"),
             None
+        );
+    }
+
+    /// Round 19 (review18 L1, M1), the host's half: a counted `boolean` starts rule (a) too, and
+    /// a box of a number at a reference parameter (`component(MAX_DAMAGE, Integer.valueOf(n))`)
+    /// needs the interpreter's proof as a primitive does; a box the proof covers is recorded.
+    #[test]
+    fn r19_counted_boolean_and_boxed_numbers() {
+        const COMPONENT: &str =
+            "Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;";
+        let component = r14_call(
+            R17_ITEM_PROPS,
+            "component",
+            &format!("({COMPONENT}){R17_ITEM_PROPS_DESC}"),
+        );
+        let stack_size = |value: Value| {
+            [(
+                "component",
+                COMPONENT,
+                vec![
+                    game_object::server_value(
+                        "game/data-component-type/minecraft:max_stack_size".into(),
+                    ),
+                    value,
+                ],
+            )]
+        };
+        let sixteen = || Value::Boxed(Boxed::Integer(16));
+        let mut host = StdHost::new();
+        // Before any counted answer: a box is recorded.
+        r17_item(&mut host, 1, "before", &stack_size(sixteen()));
+        assert_eq!(
+            r17_int_component(&host, "before", "minecraft:max_stack_size"),
+            Some(Some(16))
+        );
+        // A counted `boolean` answer starts rule (a).
+        Host::invoke(&mut host, &r14_call("demo/Gauges", "ready", "()Z"), &[]).unwrap();
+        r17_item(
+            &mut host,
+            2,
+            "after_flag",
+            &[("stacksTo", "I", vec![Value::Int(16)])],
+        );
+        assert_eq!(
+            r17_int_component(&host, "after_flag", "minecraft:max_stack_size"),
+            None
+        );
+        // An unproven box: the stack size is not known.
+        r17_item(&mut host, 3, "boxed", &stack_size(sixteen()));
+        assert_eq!(
+            r17_int_component(&host, "boxed", "minecraft:max_stack_size"),
+            None
+        );
+        // Proven (argument 1 of this `component` call): recorded.
+        host.set_clean_primitive_args(Some((component, 0b10)));
+        r17_item(&mut host, 4, "proven", &stack_size(sixteen()));
+        assert_eq!(
+            r17_int_component(&host, "proven", "minecraft:max_stack_size"),
+            Some(Some(16))
         );
     }
 

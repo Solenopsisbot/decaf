@@ -11,6 +11,11 @@
 //! setter, an item built from a builder with no id (R2), a builder past its setting bound (R3),
 //! the declarations that cannot carry what the builder set (F5), and a mod component on an item
 //! 26.3 rejects (F3).
+//!
+//! Round 19 (review18): a boxed component value (M1); numbers read back through a getter, an
+//! instance getter, a lambda's capture or a helper's parameter, against constant helpers (M2);
+//! a `@ModifyArg` replacement (M3, `M3Mixin` on `M.m3`); a static field and a builder only a
+//! saturated reachability walk reaches (L2); and `useItemDescriptionPrefix()` (L3).
 
 use super::*;
 use std::io::Write as _;
@@ -88,7 +93,7 @@ const STUBS: &[(&str, &str)] = &[
     ),
     (
         "net/minecraft/world/item/Item.java",
-        "package net.minecraft.world.item; import net.minecraft.core.component.DataComponentType; import net.minecraft.resources.ResourceKey; import net.minecraft.world.entity.EquipmentSlot; import net.minecraft.world.food.FoodProperties; import net.minecraft.world.item.equipment.ArmorMaterial; import net.minecraft.world.item.equipment.ArmorType; public class Item { public Item(Properties p) {} public static class Properties { public Properties() {} public Properties setId(ResourceKey<Item> id) { return this; } public Properties stacksTo(int n) { return this; } public Properties durability(int n) { return this; } public Properties sword(ToolMaterial m, float a, float b) { return this; } public Properties pickaxe(ToolMaterial m, float a, float b) { return this; } public Properties axe(ToolMaterial m, float a, float b) { return this; } public Properties spear(ToolMaterial m, float a, float b, float c, float d, float e, float f, float g, float h, float i) { return this; } public Properties humanoidArmor(ArmorMaterial m, ArmorType t) { return this; } public Properties horseArmor(ArmorMaterial m) { return this; } public Properties food(FoodProperties f) { return this; } public Properties equippable(EquipmentSlot s) { return this; } public Properties setNoCombineRepair() { return this; } public <T> Properties component(DataComponentType<T> t, T v) { return this; } } }",
+        "package net.minecraft.world.item; import net.minecraft.core.component.DataComponentType; import net.minecraft.resources.ResourceKey; import net.minecraft.world.entity.EquipmentSlot; import net.minecraft.world.food.FoodProperties; import net.minecraft.world.item.equipment.ArmorMaterial; import net.minecraft.world.item.equipment.ArmorType; public class Item { public Item(Properties p) {} public static class Properties { public Properties() {} public Properties setId(ResourceKey<Item> id) { return this; } public Properties stacksTo(int n) { return this; } public Properties durability(int n) { return this; } public Properties sword(ToolMaterial m, float a, float b) { return this; } public Properties pickaxe(ToolMaterial m, float a, float b) { return this; } public Properties axe(ToolMaterial m, float a, float b) { return this; } public Properties spear(ToolMaterial m, float a, float b, float c, float d, float e, float f, float g, float h, float i) { return this; } public Properties humanoidArmor(ArmorMaterial m, ArmorType t) { return this; } public Properties horseArmor(ArmorMaterial m) { return this; } public Properties food(FoodProperties f) { return this; } public Properties equippable(EquipmentSlot s) { return this; } public Properties setNoCombineRepair() { return this; } public <T> Properties component(DataComponentType<T> t, T v) { return this; } public Properties useBlockDescriptionPrefix() { return this; } public Properties useItemDescriptionPrefix() { return this; } } }",
     ),
     (
         "net/minecraft/world/level/block/state/BlockBehaviour.java",
@@ -105,7 +110,24 @@ const STUBS: &[(&str, &str)] = &[
     // Not modelled by the host: each call is counted (`base` answers the neutral `0`).
     (
         "net/minecraft/world/item/Gauges.java",
-        "package net.minecraft.world.item; public final class Gauges { public static int base() { throw new AssertionError(); } public static void tune(Item.Properties p) { throw new AssertionError(); } }",
+        "package net.minecraft.world.item; public final class Gauges { public static int base() { throw new AssertionError(); } public static void tune(Item.Properties p) { throw new AssertionError(); } public static void touch(Object o) { throw new AssertionError(); } }",
+    ),
+    (
+        "net/minecraft/core/component/DataComponents.java",
+        "package net.minecraft.core.component; public final class DataComponents { public static final DataComponentType<Integer> MAX_STACK_SIZE = null; public static final DataComponentType<Integer> MAX_DAMAGE = null; public static final DataComponentType<Integer> DAMAGE = null; }",
+    ),
+    // Mixin's annotations, for `M3Mixin` (round 19, review18 M3).
+    (
+        "org/spongepowered/asm/mixin/Mixin.java",
+        "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.TYPE) public @interface Mixin { Class<?>[] value() default {}; String[] targets() default {}; }",
+    ),
+    (
+        "org/spongepowered/asm/mixin/injection/At.java",
+        "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @Target({}) public @interface At { String value() default \"\"; String target() default \"\"; int ordinal() default -1; }",
+    ),
+    (
+        "org/spongepowered/asm/mixin/injection/ModifyArg.java",
+        "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD) public @interface ModifyArg { String[] method(); At at(); int index() default 0; }",
     ),
 ];
 
@@ -127,6 +149,7 @@ fn mod_source() -> String {
 import net.fabricmc.api.ModInitializer;
 import net.minecraft.core.Registry;
 import net.minecraft.core.component.DataComponentType;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
@@ -150,6 +173,17 @@ public final class M implements ModInitializer {
  static ResourceKey<Block> block(String id) { return ResourceKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath(\"z\", id)); }
  static void regBlock(String id, Block block) { Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"z\", id), block); }
  static DataComponentType<Charge> type(String id) { return Registry.register(BuiltInRegistries.DATA_COMPONENT_TYPE, Identifier.fromNamespaceAndPath(\"z\", id), DataComponentType.<Charge>builder().build()); }
+ // Round 19 (review18 M2, L2): numbers read back through a jar method or a field.
+ static int cached;
+ static int DUR = 300;
+ static void fill() { cached = Gauges.base(); }
+ static int cached() { return cached; }
+ static int twice(int d) { return d * 2; }
+ static int three00() { return 300; }
+ static Item.Properties withDur(Item.Properties p, int d) { return p.durability(d); }
+ static final class H { int x; int getX() { return x; } }
+ // Review18 M3: `M3Mixin` replaces this `durability` argument with a counted product.
+ public static void m3() { reg(\"m3\", new Item(p(\"m3\").durability(300))); }
  public void onInitialize() {
 ",
     );
@@ -222,13 +256,63 @@ public final class M implements ModInitializer {
   reg("after_constant", new Item(p("after_constant").stacksTo(16)));
   reg("after_modelled", new Item(p("after_modelled").durability(ArmorType.BOOTS.getDurability(37))));
   int d = 300;
-  reg("after_local", new Item(p("after_local").durability(d))); } }
+  reg("after_local", new Item(p("after_local").durability(d)));
+  // Round 19 (review18 M1): javac boxes a component value through `Integer.valueOf`; a box of the
+  // counted number is not known, a box of a constant is.
+  reg("m1_boxed", new Item(p("m1_boxed").stacksTo(1).component(DataComponents.MAX_DAMAGE, n)));
+  reg("m1_stack", new Item(p("m1_stack").component(DataComponents.MAX_STACK_SIZE, n + 16)));
+  reg("m1_const", new Item(p("m1_const").component(DataComponents.MAX_STACK_SIZE, 16)));
+  // M2: what a jar method returns: a static or instance field a counted call filled, a lambda's
+  // capture, or a parameter it was given, against a constant and a constant argument.
+  fill();
+  reg("m2_getter", new Item(p("m2_getter").durability(cached())));
+  H h = new H();
+  h.x = Gauges.base();
+  reg("m2_instance", new Item(p("m2_instance").durability(h.getX())));
+  int k = Gauges.base();
+  java.util.function.IntSupplier captured = () -> k;
+  reg("m2_lambda", new Item(p("m2_lambda").durability(captured.getAsInt())));
+  reg("m2_param", new Item(p("m2_param").durability(twice(n))));
+  reg("m2_const", new Item(p("m2_const").durability(three00())));
+  reg("m2_twice", new Item(p("m2_twice").durability(twice(150))));
+  java.util.function.IntSupplier constant = () -> 300;
+  reg("m2_lambda_const", new Item(p("m2_lambda_const").durability(constant.getAsInt())));
+  // A setter in a helper given the counted number, and the number through a box or a string and
+  // back (a call's proven receiver or reference argument is part of its result).
+  reg("helper_counted", new Item(withDur(p("helper_counted"), n)));
+  reg("box_round_trip", new Item(p("box_round_trip").durability(Integer.valueOf(n).intValue())));
+  reg("string_round_trip", new Item(p("string_round_trip").durability(Integer.parseInt(String.valueOf(n)))));
+  reg("box_const", new Item(p("box_const").durability(Integer.valueOf(300).intValue())));
+  // L2: a static field is never proven.
+  reg("l2_static", new Item(p("l2_static").durability(DUR)));
+  // L3: `useItemDescriptionPrefix()` puts the default description id back.
+  reg("desc_block", new Item(p("desc_block").useBlockDescriptionPrefix()));
+  reg("desc_item", new Item(p("desc_item").useBlockDescriptionPrefix().useItemDescriptionPrefix()));
+  // L2: a builder only a saturated walk reaches (an array past the walk's edges), last.
+  Item.Properties sat = p("sat").stacksTo(16);
+  Object[] wide = new Object[5000];
+  wide[4999] = sat;
+  Gauges.touch(wide);
+  reg("sat", new Item(sat)); } }
 "#;
     body
 }
 
 const CHARGE: &str =
     "package demo; public final class Charge { final int n; Charge(int n) { this.n = n; } }";
+
+/// Review18 M3: a mod's `@ModifyArg` on another class's setter argument, answering a counted
+/// product. `M.m3` runs with it after the entrypoint.
+const M3_MIXIN: &str = "package demo;
+import net.minecraft.world.item.Gauges;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.ModifyArg;
+@Mixin(targets = {\"Ldemo/M;\"})
+public abstract class M3Mixin {
+  @ModifyArg(method = \"m3()V\", at = @At(value = \"INVOKE\", target = \"Lnet/minecraft/world/item/Item$Properties;durability(I)Lnet/minecraft/world/item/Item$Properties;\"), index = 0)
+  private static int scaled(int d) { return d * Gauges.base(); } }
+";
 
 fn javac() -> std::path::PathBuf {
     std::env::var_os("JAVA_HOME")
@@ -272,6 +356,7 @@ fn run_fixture() -> StdHost {
     let sources = [
         write(&root.join("src"), "demo/M.java", &mod_source()),
         write(&root.join("src"), "demo/Charge.java", CHARGE),
+        write(&root.join("src"), "demo/M3Mixin.java", M3_MIXIN),
     ];
     compile(&root.join("classes"), Some(&root.join("stubs")), &sources);
     let jar_path = root.join("builder-models.jar");
@@ -282,10 +367,15 @@ fn run_fixture() -> StdHost {
         br#"{"schemaVersion":1,"id":"z","version":"1.0","entrypoints":{"main":"demo.M"}}"#,
     )
     .unwrap();
-    for class in ["M", "Charge"] {
-        zip.start_file(format!("demo/{class}.class"), options)
-            .unwrap();
-        zip.write_all(&std::fs::read(root.join(format!("classes/demo/{class}.class"))).unwrap())
+    // Every class javac made in `demo/` (`M`, its nested `M$H`, `Charge`, `M3Mixin`).
+    let mut classes = std::fs::read_dir(root.join("classes/demo"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    classes.sort();
+    for class in classes {
+        zip.start_file(format!("demo/{class}"), options).unwrap();
+        zip.write_all(&std::fs::read(root.join("classes/demo").join(&class)).unwrap())
             .unwrap();
     }
     zip.finish().unwrap();
@@ -294,6 +384,13 @@ fn run_fixture() -> StdHost {
     let entry = jar.discover_entrypoint("main").unwrap();
     let mut host = jar.seed_host(StdHost::new());
     jar.execute(&entry.class, entry.method.as_deref(), "main", &mut host)
+        .unwrap();
+    let m3 = MethodRef {
+        owner: "demo/M".into(),
+        name: "m3".into(),
+        descriptor: "()V".into(),
+    };
+    jar.execute_discovered_mixins(&m3, None, &[], &mut host)
         .unwrap();
     host
 }
@@ -382,6 +479,33 @@ fn r18_builder_models_through_a_jar_body() {
         ("after_constant", "16/absent/absent"),
         ("after_modelled", "1/481/0"),
         ("after_local", "1/300/0"),
+        // Round 19 (review18 M1): a box is proven as a primitive is.
+        ("m1_boxed", "1/?/absent"),
+        // An unknown stack size leaves 26.3's validity check (durability with a stack size
+        // above 1) open, so no default is answered.
+        ("m1_stack", "?/?/?"),
+        ("m1_const", "16/absent/absent"),
+        // M2: a jar method's return is proven in its own frame; a field, a capture, or a
+        // counted argument is not.
+        ("m2_getter", "1/?/0"),
+        ("m2_instance", "1/?/0"),
+        ("m2_lambda", "1/?/0"),
+        ("m2_param", "1/?/0"),
+        ("m2_const", "1/300/0"),
+        ("m2_twice", "1/300/0"),
+        ("m2_lambda_const", "1/300/0"),
+        ("helper_counted", "1/?/0"),
+        ("box_round_trip", "1/?/0"),
+        ("string_round_trip", "1/?/0"),
+        ("box_const", "1/300/0"),
+        // L2: a static field.
+        ("l2_static", "1/?/0"),
+        ("desc_block", "64/absent/absent"),
+        ("desc_item", "64/absent/absent"),
+        // L2: reached only through the walk's saturation.
+        ("sat", "?/?/?"),
+        // M3: the `@ModifyArg` replacement is not proven.
+        ("m3", "1/?/0"),
     ];
     for (id, row) in cases {
         ids.push(id.to_owned());
@@ -468,6 +592,22 @@ fn r18_builder_models_through_a_jar_body() {
             );
         }
     }
+    // Round 19 (review18 L3): `useBlockDescriptionPrefix()` is counted on `desc_block` only;
+    // `desc_item` put the default description id back.
+    let description = u::KEYS
+        .iter()
+        .find(|(kind, _)| *kind == u::DESCRIPTION)
+        .unwrap()
+        .1;
+    assert_eq!(
+        calls
+            .iter()
+            .find(|(call, _)| call == description)
+            .map(|(_, count)| *count),
+        Some(1),
+        "{calls:?}"
+    );
+    assert!(declaration("desc_item").is_some());
     // The snack is still declared (with its stack size) and its food counted.
     assert_eq!(
         declaration("snack"),
