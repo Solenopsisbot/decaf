@@ -35,10 +35,10 @@ pub fn snapshot(env: &mut JNIEnv) -> Result<Value, String> {
     env.get_long_array_region(&array, 0, &mut v)
         .map_err(|e| e.to_string())?;
     let kinds = PHASES.len();
-    if len != 2 * kinds + 10 {
+    if len != 2 * kinds + 12 {
         return Err(format!(
             "decaf.rt.Scale.report has {len} values, expected {}",
-            2 * kinds + 10
+            2 * kinds + 12
         ));
     }
     let phases: serde_json::Map<String, Value> = PHASES
@@ -56,6 +56,8 @@ pub fn snapshot(env: &mut JNIEnv) -> Result<Value, String> {
         "phases": phases,
         "heap_used_bytes": v[at],
         "heap_committed_bytes": v[at + 1],
+        "heap_peak_used_bytes": v[at + 10],
+        "heap_peak_committed_bytes": v[at + 11],
         "metaspace_used_bytes": v[at + 2],
         "metaspace_committed_bytes": v[at + 3],
         "class_space_used_bytes": v[at + 4],
@@ -80,6 +82,12 @@ pub fn snapshot(env: &mut JNIEnv) -> Result<Value, String> {
     if let Some(bytes) = malloc_in_use() {
         out["malloc_in_use_bytes"] = bytes.into();
     }
+    if std::env::var_os("DECAF_SCALE_SMAPS").is_some() {
+        out["smaps_at_ready"] = memory_breakdown();
+    }
+    if let Some(prof) = bridge_prof::snapshot() {
+        out["bridge_profile"] = prof;
+    }
     if std::env::var_os("DECAF_SCALE_GC").is_some() {
         let heap = env
             .call_static_method("decaf/rt/Scale", "heapAfterGc", "()J", &[])
@@ -87,6 +95,9 @@ pub fn snapshot(env: &mut JNIEnv) -> Result<Value, String> {
             .map_err(|e| format!("{e}: {}", crate::java_error(env)))?;
         out["heap_after_gc_bytes"] = heap.into();
         out["rss_after_gc_kib"] = crate::rss().0.into();
+        if std::env::var_os("DECAF_SCALE_SMAPS").is_some() {
+            out["smaps_after_gc"] = memory_breakdown();
+        }
     }
     Ok(out)
 }
@@ -160,6 +171,16 @@ pub(crate) fn memory_breakdown() -> Value {
                     name.into()
                 } else if name.contains(".so") {
                     "libs".into()
+                } else if name.ends_with(".jar") {
+                    "jars".into()
+                } else if name.ends_with(".factsbin") {
+                    "factsbin".into()
+                } else if name.ends_with(".jarcache") {
+                    "jarcache".into()
+                } else if name.ends_with("/lib/modules") {
+                    "jimage".into()
+                } else if name.ends_with(".jsa") {
+                    "cds".into()
                 } else {
                     "file".into()
                 };
@@ -253,3 +274,109 @@ pub(crate) fn trim_malloc() {
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub(crate) fn trim_malloc() {}
+
+/// Opt-in (`DECAF_PROFILE_BRIDGE=1`) wall-time and call-count counters for bridge upcalls,
+/// direct `StdHost` answers, H4 model calls, and sandbox I/O/model natives. Zero `Instant::now()`
+/// overhead when unset.
+pub(crate) mod bridge_prof {
+    use serde_json::{Value, json};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static UPCALL_COUNT: AtomicU64 = AtomicU64::new(0);
+    static UPCALL_NS: AtomicU64 = AtomicU64::new(0);
+    static HOST_DIRECT_COUNT: AtomicU64 = AtomicU64::new(0);
+    static HOST_DIRECT_NS: AtomicU64 = AtomicU64::new(0);
+    static MODEL_COUNT: AtomicU64 = AtomicU64::new(0);
+    static MODEL_NS: AtomicU64 = AtomicU64::new(0);
+    static SANDBOX_IO_COUNT: AtomicU64 = AtomicU64::new(0);
+    static SANDBOX_IO_NS: AtomicU64 = AtomicU64::new(0);
+    static SANDBOX_MODEL_COUNT: AtomicU64 = AtomicU64::new(0);
+    static SANDBOX_MODEL_NS: AtomicU64 = AtomicU64::new(0);
+    static SANDBOX_COUNT_COUNT: AtomicU64 = AtomicU64::new(0);
+    static SANDBOX_COUNT_NS: AtomicU64 = AtomicU64::new(0);
+
+    #[inline]
+    pub(crate) fn enabled() -> bool {
+        *ENABLED.get_or_init(|| std::env::var_os("DECAF_PROFILE_BRIDGE").is_some())
+    }
+
+    pub(crate) fn reset() {
+        if !enabled() {
+            return;
+        }
+        for c in [
+            &UPCALL_COUNT,
+            &UPCALL_NS,
+            &HOST_DIRECT_COUNT,
+            &HOST_DIRECT_NS,
+            &MODEL_COUNT,
+            &MODEL_NS,
+            &SANDBOX_IO_COUNT,
+            &SANDBOX_IO_NS,
+            &SANDBOX_MODEL_COUNT,
+            &SANDBOX_MODEL_NS,
+            &SANDBOX_COUNT_COUNT,
+            &SANDBOX_COUNT_NS,
+        ] {
+            c.store(0, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_upcall(ns: u64) {
+        UPCALL_COUNT.fetch_add(1, Ordering::Relaxed);
+        UPCALL_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_host_direct(ns: u64) {
+        HOST_DIRECT_COUNT.fetch_add(1, Ordering::Relaxed);
+        HOST_DIRECT_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_model(ns: u64) {
+        MODEL_COUNT.fetch_add(1, Ordering::Relaxed);
+        MODEL_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_sandbox_io(ns: u64) {
+        SANDBOX_IO_COUNT.fetch_add(1, Ordering::Relaxed);
+        SANDBOX_IO_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_sandbox_model(ns: u64) {
+        SANDBOX_MODEL_COUNT.fetch_add(1, Ordering::Relaxed);
+        SANDBOX_MODEL_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_sandbox_count(ns: u64) {
+        SANDBOX_COUNT_COUNT.fetch_add(1, Ordering::Relaxed);
+        SANDBOX_COUNT_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot() -> Option<Value> {
+        if !enabled() {
+            return None;
+        }
+        let pair = |count: &AtomicU64, ns: &AtomicU64| {
+            json!({
+                "count": count.load(Ordering::Relaxed),
+                "ms": ns.load(Ordering::Relaxed) as f64 / 1e6,
+            })
+        };
+        Some(json!({
+            "bridge_upcalls": pair(&UPCALL_COUNT, &UPCALL_NS),
+            "host_direct": pair(&HOST_DIRECT_COUNT, &HOST_DIRECT_NS),
+            "model_calls": pair(&MODEL_COUNT, &MODEL_NS),
+            "sandbox_io": pair(&SANDBOX_IO_COUNT, &SANDBOX_IO_NS),
+            "sandbox_model": pair(&SANDBOX_MODEL_COUNT, &SANDBOX_MODEL_NS),
+            "sandbox_count": pair(&SANDBOX_COUNT_COUNT, &SANDBOX_COUNT_NS),
+        }))
+    }
+}

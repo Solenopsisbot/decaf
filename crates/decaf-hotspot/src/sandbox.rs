@@ -257,7 +257,8 @@ extern "system" fn count<'l>(
     desc: JString<'l>,
     tier: i32,
 ) -> i32 {
-    native::boundary(&mut env, 0, |env| {
+    let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
+    let out = native::boundary(&mut env, 0, |env| {
         let Ok(call) = member(env, owner, name, desc) else {
             return 0;
         };
@@ -295,7 +296,11 @@ extern "system" fn count<'l>(
                 0
             }
         }
-    })
+    });
+    if let Some(t0) = t0 {
+        crate::scale::bridge_prof::record_sandbox_count(t0.elapsed().as_nanos() as u64);
+    }
+    out
 }
 
 extern "system" fn model<'l>(
@@ -306,7 +311,8 @@ extern "system" fn model<'l>(
     desc: JString<'l>,
     args: JObjectArray<'l>,
 ) -> jobject {
-    native::boundary(&mut env, std::ptr::null_mut(), |env| {
+    let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
+    let out = native::boundary(&mut env, std::ptr::null_mut(), |env| {
         let result = (|| -> jni::errors::Result<JObject<'l>> {
             let call = member(env, owner, name, desc)?;
             let mut values = Vec::new();
@@ -367,7 +373,11 @@ extern "system" fn model<'l>(
                 std::ptr::null_mut()
             }
         }
-    })
+    });
+    if let Some(t0) = t0 {
+        crate::scale::bridge_prof::record_sandbox_model(t0.elapsed().as_nanos() as u64);
+    }
+    out
 }
 
 /// `Boundary.model`'s answer for `call`, from the session: a `Files`, `File` or `Path` call
@@ -484,7 +494,8 @@ extern "system" fn io<'l>(
     args: JObjectArray<'l>,
     forget: JObjectArray<'l>,
 ) -> jobject {
-    native::boundary(&mut env, std::ptr::null_mut(), |env| {
+    let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
+    let out = native::boundary(&mut env, std::ptr::null_mut(), |env| {
         let result = (|| -> jni::errors::Result<JObject<'l>> {
             let call = member(env, owner, name, desc)?;
             let receiver: Option<String> = if receiver.is_null() {
@@ -596,7 +607,11 @@ extern "system" fn io<'l>(
                 std::ptr::null_mut()
             }
         }
-    })
+    });
+    if let Some(t0) = t0 {
+        crate::scale::bridge_prof::record_sandbox_io(t0.elapsed().as_nanos() as u64);
+    }
+    out
 }
 
 fn int_of(value: &Value) -> i32 {

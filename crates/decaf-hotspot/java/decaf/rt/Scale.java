@@ -91,10 +91,11 @@ public final class Scale {
      * Everything the harness reads, in one array: {@code [nanos × KINDS, counts × KINDS,}
      * heap used, heap committed, metaspace used, metaspace committed, compressed class space
      * used, code cache used, code cache committed, classes loaded now, classes loaded in
-     * total, classes unloaded{@code ]}. A pool the VM does not have reads -1.
+     * total, classes unloaded, heap peak used, heap peak committed{@code ]}. A pool the VM
+     * does not have reads -1.
      */
     public static long[] report() {
-        long[] out = new long[2 * KINDS + 10];
+        long[] out = new long[2 * KINDS + 12];
         for (int k = 0; k < KINDS; k++) {
             out[k] = NANOS.get(k);
             out[KINDS + k] = COUNTS.get(k);
@@ -104,8 +105,19 @@ public final class Scale {
         out[at] = heap.getUsed();
         out[at + 1] = heap.getCommitted();
         long metaUsed = -1, metaCommitted = -1, classUsed = -1, codeUsed = 0, codeCommitted = 0;
+        long heapPeakUsed = 0, heapPeakCommitted = 0;
         boolean code = false;
+        boolean heapPeak = false;
         for (MemoryPoolMXBean pool : ManagementFactory.getMemoryPoolMXBeans()) {
+            if (pool.getType() == MemoryType.HEAP) {
+                var peak = pool.getPeakUsage();
+                if (peak != null) {
+                    heapPeak = true;
+                    if (peak.getUsed() > 0) heapPeakUsed += peak.getUsed();
+                    if (peak.getCommitted() > 0) heapPeakCommitted += peak.getCommitted();
+                }
+                continue;
+            }
             if (pool.getType() != MemoryType.NON_HEAP) continue;
             var usage = pool.getUsage();
             switch (pool.getName()) {
@@ -133,6 +145,8 @@ public final class Scale {
         out[at + 7] = classes.getLoadedClassCount();
         out[at + 8] = classes.getTotalLoadedClassCount();
         out[at + 9] = classes.getUnloadedClassCount();
+        out[at + 10] = heapPeak ? heapPeakUsed : -1;
+        out[at + 11] = heapPeak ? heapPeakCommitted : -1;
         return out;
     }
 

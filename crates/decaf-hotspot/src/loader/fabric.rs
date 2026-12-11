@@ -102,6 +102,8 @@ pub struct Plan {
     pub steps: crate::scale::Steps,
     /// Linked classes resolve left dormant (`StdHost::make_linked_classes_dormant`).
     pub dormant: usize,
+    /// Time spent initializing game logging (`install_game_logging`) inside [`Plan::open`].
+    pub game_logging_ms: f64,
     _archives: std::sync::Arc<Archives>,
 }
 
@@ -135,6 +137,7 @@ impl Plan {
                 .collect(),
             steps: self.steps.rehome(),
             dormant: self.dormant,
+            game_logging_ms: self.game_logging_ms,
             _archives: self._archives,
         }
     }
@@ -174,7 +177,9 @@ impl Plan {
         } else {
             "SERVER"
         };
+        let t_log = std::time::Instant::now();
         super::install_game_logging(env, logging)?;
+        self.game_logging_ms = crate::ms(t_log);
         let jars = crate::jstrings(env, &self.paths)?;
         let refused = crate::jstrings(env, &self.refused_classes)?;
         let counted = crate::jstrings(env, &self.counted_classes)?;
@@ -1075,6 +1080,7 @@ fn resolve(
             entry_failures,
             steps,
             dormant,
+            game_logging_ms: 0.0,
             _archives: archives,
         },
     ))
