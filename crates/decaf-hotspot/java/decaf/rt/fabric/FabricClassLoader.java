@@ -289,7 +289,20 @@ final class FabricClassLoader extends ModClassLoader {
     private static final ClassDesc ENTRYPOINTS = ClassDesc.of("decaf.rt.fabric.Entrypoints");
     private static final MethodTypeDesc GET_ENTRYPOINTS_DESC =
             MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;");
+    private static final MethodTypeDesc INVOKE_ENTRYPOINTS_DESC =
+            MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;Ljava/util/function/Consumer;)V");
 
+    /** A mod's {@code invokeEntrypoints(String, Class, Consumer)}, answered by {@code Entrypoints}. */
+    private static boolean invokeEntrypointsQuery(InvokeInstruction call) {
+        if (!call.name().equalsString("invokeEntrypoints")
+                || !call.type().equalsString("(Ljava/lang/String;Ljava/lang/Class;Ljava/util/function/Consumer;)V")) {
+            return false;
+        }
+        String owner = call.owner().asInternalName();
+        return call.opcode() == Opcode.INVOKEINTERFACE
+                ? owner.equals("net/fabricmc/loader/api/FabricLoader")
+                : call.opcode() == Opcode.INVOKEVIRTUAL && owner.equals("net/fabricmc/loader/FabricLoader");
+    }
     /**
      * Both spellings a mod can compile: the API interface's ({@code INVOKEINTERFACE}) and the
      * deprecated {@code net.fabricmc.loader.FabricLoader} class's ({@code INVOKEVIRTUAL}, realpack-r6
@@ -342,6 +355,7 @@ final class FabricClassLoader extends ModClassLoader {
         if (!(element instanceof InvokeInstruction call)) return false;
         return entrypointQuery(call, "getEntrypoints")
                 || entrypointQuery(call, "getEntrypointContainers")
+                || invokeEntrypointsQuery(call)
                 || containerCall(call) != null;
     }
 
@@ -355,6 +369,9 @@ final class FabricClassLoader extends ModClassLoader {
                 return;
             } else if (entrypointQuery(call, "getEntrypointContainers")) {
                 code.invokestatic(ENTRYPOINTS, "getEntrypointContainers", GET_ENTRYPOINTS_DESC);
+                return;
+            } else if (invokeEntrypointsQuery(call)) {
+                code.invokestatic(ENTRYPOINTS, "invokeEntrypoints", INVOKE_ENTRYPOINTS_DESC);
                 return;
             } else if ((container = containerCall(call)) != null) {
                 switch (container) {

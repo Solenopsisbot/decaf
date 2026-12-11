@@ -52,6 +52,22 @@ pub const BUILTIN_METADATA_WRAPPER: &str =
     "net/fabricmc/loader/impl/discovery/BuiltinMetadataWrapper";
 /// `ModOriginImpl`.
 pub const MOD_ORIGIN_IMPL: &str = "net/fabricmc/loader/impl/metadata/ModOriginImpl";
+/// `CustomValueImpl$ObjectImpl`.
+pub const CUSTOM_VALUE_OBJECT: &str =
+    "net/fabricmc/loader/impl/metadata/CustomValueImpl$ObjectImpl";
+/// `CustomValueImpl$ArrayImpl`.
+pub const CUSTOM_VALUE_ARRAY: &str = "net/fabricmc/loader/impl/metadata/CustomValueImpl$ArrayImpl";
+/// `CustomValueImpl$StringImpl`.
+pub const CUSTOM_VALUE_STRING: &str =
+    "net/fabricmc/loader/impl/metadata/CustomValueImpl$StringImpl";
+/// `CustomValueImpl$NumberImpl`.
+pub const CUSTOM_VALUE_NUMBER: &str =
+    "net/fabricmc/loader/impl/metadata/CustomValueImpl$NumberImpl";
+/// `CustomValueImpl$BooleanImpl`.
+pub const CUSTOM_VALUE_BOOLEAN: &str =
+    "net/fabricmc/loader/impl/metadata/CustomValueImpl$BooleanImpl";
+/// `CustomValueImpl$NullImpl`.
+pub const CUSTOM_VALUE_NULL: &str = "net/fabricmc/loader/impl/metadata/CustomValueImpl$NullImpl";
 
 /// The loader classes a host handle may cross as, exactly (module docs).
 pub const LOADER_EXACT_SHIMS: &[ExactShim] = &[
@@ -89,6 +105,52 @@ pub const LOADER_EXACT_SHIMS: &[ExactShim] = &[
               the candidate's paths, NESTED over its first parent and local path). Its \
               `toString` is answered by the host; equals and hashCode are Object's.",
     },
+    ExactShim {
+        class: CUSTOM_VALUE_OBJECT,
+        is_final: true,
+        overrides: &[],
+        why: "CustomValueImpl.readCustomValue builds one ObjectImpl per JSON object in a mod's \
+              `custom` tree; inherits Object equals/hashCode/toString, and Iterable#forEach / \
+              spliterator delegate strictly to iterator(), which the bridge materializes as the \
+              exact JDK Collections.unmodifiableMap(LinkedHashMap).entrySet().iterator().",
+    },
+    ExactShim {
+        class: CUSTOM_VALUE_ARRAY,
+        is_final: true,
+        overrides: &[],
+        why: "CustomValueImpl.readCustomValue builds one ArrayImpl per JSON array in a mod's \
+              `custom` tree; inherits Object equals/hashCode/toString, and Iterable#forEach / \
+              spliterator delegate strictly to iterator(), which the bridge materializes as the \
+              exact JDK Collections.unmodifiableList(ArrayList).iterator().",
+    },
+    ExactShim {
+        class: CUSTOM_VALUE_STRING,
+        is_final: true,
+        overrides: &[],
+        why: "CustomValueImpl.readCustomValue builds one StringImpl per JSON string in a mod's \
+              `custom` tree; inherits Object equals/hashCode/toString.",
+    },
+    ExactShim {
+        class: CUSTOM_VALUE_NUMBER,
+        is_final: true,
+        overrides: &[],
+        why: "CustomValueImpl.readCustomValue builds one NumberImpl(Double.valueOf(nextDouble())) \
+              per JSON number in a mod's `custom` tree; inherits Object equals/hashCode/toString.",
+    },
+    ExactShim {
+        class: CUSTOM_VALUE_BOOLEAN,
+        is_final: true,
+        overrides: &[],
+        why: "CustomValueImpl holds two static final BooleanImpl singletons (BOOLEAN_TRUE and \
+              BOOLEAN_FALSE) shared across all mods; inherits Object equals/hashCode/toString.",
+    },
+    ExactShim {
+        class: CUSTOM_VALUE_NULL,
+        is_final: true,
+        overrides: &[],
+        why: "CustomValueImpl holds one static final NullImpl singleton (NULL) shared across all \
+              mods; inherits Object equals/hashCode/toString.",
+    },
 ];
 
 /// Whether `facts` holds every class of [`LOADER_EXACT_SHIMS`] as a concrete shim (not an
@@ -107,7 +169,10 @@ pub fn loader_exact_shims_present(facts: &Facts) -> bool {
 pub fn is_loader_singleton_kind(kind: HostKind) -> bool {
     matches!(
         kind,
-        HostKind::FabricModContainer | HostKind::FabricExactMetadata | HostKind::FabricExactOrigin
+        HostKind::FabricModContainer
+            | HostKind::FabricExactMetadata
+            | HostKind::FabricExactOrigin
+            | HostKind::FabricExactCustomValue
     )
 }
 
@@ -122,7 +187,14 @@ pub fn loader_exact_class(
     let class = match (kind, class) {
         (HostKind::FabricModContainer, _) => CONTAINER_IMPL,
         (HostKind::FabricExactMetadata, Some(c @ (V1_MOD_METADATA | BUILTIN_METADATA_WRAPPER)))
-        | (HostKind::FabricExactOrigin, Some(c @ MOD_ORIGIN_IMPL)) => c,
+        | (HostKind::FabricExactOrigin, Some(c @ MOD_ORIGIN_IMPL))
+        | (
+            HostKind::FabricExactCustomValue,
+            Some(
+                c @ (CUSTOM_VALUE_OBJECT | CUSTOM_VALUE_ARRAY | CUSTOM_VALUE_STRING
+                | CUSTOM_VALUE_NUMBER | CUSTOM_VALUE_BOOLEAN | CUSTOM_VALUE_NULL),
+            ),
+        ) => c,
         _ => return None,
     };
     let listed = LOADER_EXACT_SHIMS.iter().find(|shim| shim.class == class)?;

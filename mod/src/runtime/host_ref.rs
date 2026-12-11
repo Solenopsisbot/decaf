@@ -398,6 +398,15 @@ pub enum HostKind {
     /// for the two lookups, the name asked and a serial. The bridge answers it with real JDK zip
     /// file system paths over that jar.
     FabricExactRoot,
+    /// HotSpot's exact `CustomValueImpl$*` (`fabric_exact.rs`): key is `["bool", "true"|"false"]`
+    /// or `["null"]` for the three global singletons, or `["obj"|"arr"|"str"|"num", id, ptr]` for
+    /// a mod's own JSON node. Crosses as the exact `CustomValueImpl$*` shim class, pinned for the
+    /// session.
+    FabricExactCustomValue,
+    /// HotSpot's exact `CustomValue$CvObject#iterator()` / `CvArray#iterator()` handle
+    /// (`fabric_exact.rs`): key is `["obj"|"arr", id, ptr, serial]`. The bridge materializes it as
+    /// the real JDK unmodifiable iterator over the session-pinned `CustomValueImpl$*` elements.
+    FabricExactCustomIter,
     /// A Fabric metadata `Person`: key the mod id and JSON pointer.
     FabricPerson,
     /// A Fabric `ContactInformation`: key the mod id and JSON pointer, or no
@@ -2114,6 +2123,25 @@ const KINDS: &[KindInfo] = &[
         // HotSpot's bridge builds itself, never a shim.
         class: ClassRule::Unknown {
             declared: crate::runtime::fabric_exact::root_types,
+        },
+        canonical: always_canonical,
+        methods: &crate::runtime::fabric_exact::PROVIDES_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricExactCustomValue,
+        tag: "fxc1",
+        // Exact `CustomValueImpl$*` shim class, picked from the key's kind tag.
+        class: ClassRule::FromKey(crate::runtime::fabric_exact::custom_value_class),
+        canonical: always_canonical,
+        methods: &crate::runtime::fabric_exact::METADATA_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricExactCustomIter,
+        tag: "fxci",
+        // Real JDK `Collections$UnmodifiableCollection$1` / `UnmodifiableEntrySet$1` built by
+        // HotSpot's bridge per call (keyed with a fresh serial).
+        class: ClassRule::Unknown {
+            declared: crate::runtime::fabric_exact::custom_iter_types,
         },
         canonical: always_canonical,
         methods: &crate::runtime::fabric_exact::PROVIDES_METHODS,
