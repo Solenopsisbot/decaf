@@ -110,3 +110,19 @@ Status 2026-12-04: on `hotspot`, the old spike bridge still hands placeholders t
 refuses them, so on the H8 board this is now the single biggest gap: 26 jars where the interpreter refuses and HotSpot
 answers. H2's fix round refuses an `UnknownValue` at the crossing, and the next wave replaces that with the refusing
 placeholder described above.
+
+## The gate environment
+
+The `decaf-hotspot` tests need inputs that are never committed, so CI does not run them. The gates do, in agentbox,
+under `unshare -rn`. A missing input must fail, not skip, so every gate sets:
+
+- `. crates/decaf-hotspot/scripts/build.sh`. Through `fetch_inputs.sh` it fetches every pinned input, and exports
+  `DECAF_FABRIC_CP`, `DECAF_FABRIC_RESOLVER_CP` and `DECAF_NIGHTCONFIG_JAR`. The last is nightconfig 3.6.5 `core` and
+  `toml` from Maven Central, for the asynchronous-file tests in sandbox.md.
+- `DECAF_REQUIRE_MIXIN=1`.
+- `DECAF_REQUIRE_NIGHTCONFIG=1`. `DECAF_REQUIRE_MIXIN` already implies it for the nightconfig tests.
+- The modmeta inputs (`DECAF_MODMETA_SHIMS`, `DECAF_FABRIC_LOADER_JAR`) with `DECAF_REQUIRE_MODMETA=1` (fabric.md).
+- `RUNES_JAR` (Runes 1.3.2, pinned in `realpack.manifest.json`) and `DECAF_FABRIC_API_JAR`
+  (`tools/fabric_api.py fetch`).
+- The format checks, failing on any change: `cargo fmt` (root and `crates/decaf-hotspot`), `rustfmt --edition 2024`
+  on `mod/src/*.rs`, and `tools/vendor.py --check`.

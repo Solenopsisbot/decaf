@@ -497,6 +497,15 @@ the default thread pool and returns. The pool thread writes, then calls
   nothing is written or queued.
 - **`close`** is idempotent and `isOpen` reports it.
 
+**The open file, not the path (review B2).** The JDK's channel holds a descriptor. After its path
+is deleted and recreated, or replaced, `size` is still the length of the file it opened, and a
+`write` goes to that file. The file model knows files by path only. So the channel answers `size`
+and `write` from the path only while no file call at all has been made since its own last step.
+`Boundary.fileCalls()` counts every whole-file model call and every file-stream call, on any
+thread. Once anything has moved it, the channel is stale for good: `size` is counted, and an
+allow-listed `write` is counted and wedges its config. nightconfig's `save` makes its open, `size`
+and `write` with no file call between them, so it is still answered.
+
 **Counted model steps.** After the file epoch (a counted file call that is not file-inert),
 the model's own `exists`, `isDirectory`, `readAllBytes` and `writeString` are counted too. A
 counted model call answers a placeholder, such as `false` for `exists`, not the file. So
@@ -508,28 +517,41 @@ its steps, and treats any step that moved it as unanswered:
 - the allow-listed handler's `write` is counted, and its guard is marked wedged (below).
 
 The stand-in is a `FileStreams.standIn`, so reflection on it is counted. Its `toString` names the
-JDK's class.
+JDK's class. Its `getClass()` (review B1) is counted, as the channel streams' is
+(`FileStreams.jdkClass`): the JDK's `SimpleAsynchronousFileChannelImpl` is not its superclass, so
+mapping it would make `isInstance` and `cast` answer wrongly. Its `hashCode` is identity, as the
+JDK's.
 
 **When the handler runs (`AsyncFiles.drain`).** The handler is deferred, never run inline. It runs
 on the calling thread at the first of these points:
 1. **A mod call site** (`Boundary.Site.invoke`). The thread must hold no monitor and no ownable
    synchronizer (ThreadMXBean `getLockedMonitors`/`getLockedSynchronizers`), and no `<clinit>` may
    be on its stack. After 64 failed checks on a queue, it waits for point 3.
-2. **`Object.wait()` on the handler's own guard** (`channelGuard`), when that guard is the only
-   monitor the thread holds and no other queued handler's guard is held. A real `wait()` releases
-   the guard, the pool's handler takes it, closes the channel and calls `notify()`, and the wait
-   returns. So the queue runs and the wait returns as if notified. Inside a drain, the handler's
-   own `notify()`/`notifyAll()` on that guard is answered as a no-op. That holds when the thread
-   holds the guard and no other thread waits on it (`dumpAllThreads`, by identity hash and class).
-   Otherwise it stays counted.
+2. **`Object.wait()` on the handler's own guard** (`channelGuard`). A real `wait()` releases the
+   guard, the pool's handler takes it, closes the channel and calls `notify()`, and the wait
+   returns. So the queue runs and the wait returns as if notified. The handler takes no lock but
+   its own guard, so monitors and `ReentrantLock`s the thread holds besides do not delay it on the
+   JDK, and do not stop it here (review B3). Two things do:
+   - A queued handler whose guard the thread holds (another config's, entered around this one)
+     would block on the JDK until the block ends. It stays queued, and only the others run.
+   - A `<clinit>` on the stack of a class the handler could touch (nightconfig's, the JDK's or
+     Decaf's) would be seen half-initialised. That wait is refused. A mod's own class initialiser
+     (a config holder's `static {}`) is none of these, and the handler runs.
+
+   Inside a drain, the handler's own `notify()`/`notifyAll()` on that guard is answered as a no-op.
+   That holds when the thread holds the guard and no other thread waits on it (`dumpAllThreads`,
+   by identity hash and class). Otherwise it stays counted.
 3. **The end of the step.** That is after Mixin's config selection (`Entrypoints.open`), after each
    Fabric entrypoint (`Entrypoints.invoke`, before its refusals are read), and after each NeoForge
-   stage (`Boundary.stageGuard`). No mod frame is left there, so no mod monitor is held.
+   stage (`Boundary.stageGuard`). No mod frame is left there, so no mod monitor is held. The drain
+   still skips any handler whose guard the thread holds (review F3), so the argument does not
+   rest on its callers.
 
 **Why that is a schedule real Java can produce.** Each point is an instruction boundary at which
 the pool thread could have run the handler from start to end while the caller was preempted.
 - It never blocks there:
-  - the caller holds no monitor (point 2: none but the guard, which a real `wait` releases);
+  - the caller holds no monitor the handler takes (point 2: its guard, which a real `wait`
+    releases; handlers whose guard is held stay queued);
   - no other thread runs mod code that could hold one;
   - no class it may initialise is half-initialised by this thread.
 - The handler sees every write the caller made before that point, which is a sequentially
@@ -581,6 +603,14 @@ A `wait()` on a wedged guard the thread holds is refused ("a channelGuard whose 
 counted"), so the step fails with a reason instead of hanging. The JDK's handler would have run
 and the wait returned, so this is never an answer.
 
+**No handler coming (review F1).** A save whose open fails (a missing parent: nightconfig's
+`failed` throws `WritingException`) leaves the config `currentlyWriting` with nothing queued. Its
+`close()` then waits for ever, on the JDK too. A `wait` made by the allow-listed
+`WriteAsyncFileConfig#close` (the mod frame below the call, by class, loader and digest) on a
+guard no thread has a handler queued for is refused ("no write of the config is pending"). As a
+rule, no `wait` that only a deferred handler can end is ever counted: a counted `wait` returns at
+once, and nightconfig's `while (currentlyWriting) wait()` would spin.
+
 **Format probes.** nightconfig's `FormatDetector.<clinit>` calls `Class.forName` on HOCON,
 JSON and YAML. Iceberg ships only TOML, so each is a load no path supplies, counted as before
 r16 (`record_missing_loads`). That is not this model's to answer.
@@ -598,7 +628,19 @@ Tests (`tests/fabric_entrypoints.rs`, with `DECAF_NIGHTCONFIG_JAR` set to Iceber
   - the counted save-again, and the refused `close()` on its wedged guard;
   - an open after the file epoch, counted rather than answered from placeholder `exists`;
   - counted `Future` writes, mod handlers, `force` and other option sets.
+  - review B1-B3 and F1-F3: `getClass` counted; a file deleted and recreated under an open
+    channel (the JDK's `size` is 5, the old file's) counted; `save` and `close` under a mod
+    monitor, a `ReentrantLock` and in a mod's `static {}`, as the JDK answers them; another
+    config's `close()` inside a held guard, whose own handler stays queued (the JDK's
+    `outerOpen=true`); `close()` after a failed open refused.
 - `a_handler_named_as_nightconfigs_but_not_its_bytes_is_counted`.
+
+`DECAF_NIGHTCONFIG_JAR` is a path list. `scripts/fetch_nightconfig.sh` (sourced by
+`fetch_inputs.sh`, so by `build.sh`) sets nightconfig 3.6.5's `core` and `toml` from Maven
+Central, pinned by SHA-256; their classes are byte-identical to Iceberg 1.4.3.1's copy. With
+`DECAF_REQUIRE_MIXIN=1` or `DECAF_REQUIRE_NIGHTCONFIG=1`, an unset jar fails the test instead of
+skipping it. CI has no decaf-hotspot test job (its inputs live in agentbox storage), so these run
+in the gates, as `RUNES_JAR` and the modmeta tests do.
 
 ## File streams
 

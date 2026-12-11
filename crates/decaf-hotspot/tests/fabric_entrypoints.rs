@@ -1424,22 +1424,33 @@ public class Main {{
     );
 }
 
-/// The nightconfig classes of `DECAF_NIGHTCONFIG_JAR` (Iceberg 1.4.3.1, which ships
-/// nightconfig 3.6.5 unshaded), byte for byte, or None when it is unset.
+/// The nightconfig classes of `DECAF_NIGHTCONFIG_JAR`, byte for byte, or None when it is unset.
+/// It is a path list: `scripts/fetch_nightconfig.sh` sets nightconfig 3.6.5's `core` and `toml`
+/// jars from Maven Central (their classes are byte-identical to the copy the pack's Iceberg
+/// 1.4.3.1 ships); a single jar such as Iceberg's works too.
 fn nightconfig_classes() -> Option<Vec<(String, Vec<u8>)>> {
-    let Some(path) = std::env::var_os("DECAF_NIGHTCONFIG_JAR") else {
+    let Some(paths) = std::env::var_os("DECAF_NIGHTCONFIG_JAR") else {
+        // Review F2: `scripts/build.sh` sets it (`fetch_nightconfig.sh`), so under the
+        // REQUIRE flags a missing jar is a failure, not a skip.
+        assert!(
+            std::env::var_os("DECAF_REQUIRE_MIXIN").is_none()
+                && std::env::var_os("DECAF_REQUIRE_NIGHTCONFIG").is_none(),
+            "DECAF_NIGHTCONFIG_JAR is unset; source scripts/build.sh"
+        );
         eprintln!("skipped: DECAF_NIGHTCONFIG_JAR is unset");
         return None;
     };
-    let mut archive = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
     let mut classes = Vec::new();
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).unwrap();
-        let name = entry.name().unwrap().into_owned();
-        if name.starts_with("com/electronwill/nightconfig/") && name.ends_with(".class") {
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
-            classes.push((name, bytes));
+    for path in std::env::split_paths(&paths) {
+        let mut archive = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            if name.starts_with("com/electronwill/nightconfig/") && name.ends_with(".class") {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+                classes.push((name, bytes));
+            }
         }
     }
     assert!(
@@ -1598,7 +1609,108 @@ public class Async {
         if (first != null) first.close();
         return line;
     }
-    public static void main(String[] args) throws Exception { System.out.print(answers()); }
+    /** Review B2: the channel holds the file it opened; a file recreated at its path is another. */
+    public static String moved() throws Exception {
+        Path p = Path.of("asyncfiles/moved.txt");
+        Files.createDirectories(p.getParent());
+        Files.writeString(p, "12345");
+        AsynchronousFileChannel ch = AsynchronousFileChannel.open(p, WRITE, CREATE);
+        Files.delete(p);
+        Files.writeString(p, "abc");
+        long size = ch.size();
+        ch.close();
+        return "moved size=" + size + "\n";
+    }
+    /** Review B1: `getClass()` on an answered channel. */
+    public static Object channelClass() throws Exception {
+        Path p = Path.of("asyncfiles/class.bin");
+        Files.createDirectories(p.getParent());
+        AsynchronousFileChannel ch = AsynchronousFileChannel.open(p, WRITE, CREATE);
+        Object type = ch.getClass();
+        ch.close();
+        return type;
+    }
+    static final Object M = new Object();
+    static final java.util.concurrent.locks.ReentrantLock L = new java.util.concurrent.locks.ReentrantLock();
+    /** Review B3: `save` then `close` under a mod monitor, a `ReentrantLock`, and in a `<clinit>`. */
+    public static String locked() throws Exception {
+        StringBuilder out = new StringBuilder();
+        Path dir = Path.of("asyncfiles");
+        Files.createDirectories(dir);
+        Path a = dir.resolve("monitor.toml");
+        CommentedFileConfig c = config(a, WritingMode.REPLACE);
+        synchronized (M) {
+            c.set("k", 1);
+            c.save();
+            c.close();
+        }
+        out.append("monitor: ").append(Files.readString(a).trim()).append('\n');
+        Path b = dir.resolve("lock.toml");
+        CommentedFileConfig d = config(b, WritingMode.REPLACE);
+        L.lock();
+        try {
+            d.set("k", 2);
+            d.save();
+            d.close();
+        } finally {
+            L.unlock();
+        }
+        out.append("lock: ").append(Files.readString(b).trim()).append('\n');
+        out.append("clinit: ").append(Holder.TEXT).append('\n');
+        // Inside one config's `channelGuard`, another's `close()`: only that one's handler may
+        // run (the first's would block on the held guard), so the first's channel is still open.
+        CommentedFileConfig e = config(dir.resolve("outer.toml"), WritingMode.REPLACE);
+        CommentedFileConfig f = config(dir.resolve("inner.toml"), WritingMode.REPLACE);
+        Object outer = inner(e);
+        String held;
+        synchronized (field(outer, "channelGuard").get(outer)) {
+            e.set("k", 4);
+            e.save();
+            f.set("k", 5);
+            f.save();
+            f.close();
+            held = "held: outerOpen=" + (field(outer, "channel").get(outer) != null) + "\n";
+        }
+        e.close();
+        out.append(held);
+        return out.toString();
+    }
+    static final class Holder {
+        static final String TEXT;
+        static {
+            try {
+                Path p = Path.of("asyncfiles/clinit.toml");
+                CommentedFileConfig c = config(p, WritingMode.REPLACE);
+                c.set("k", 3);
+                c.save();
+                c.close();
+                TEXT = Files.readString(p).trim();
+            } catch (Exception e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+    }
+    /**
+     * Review F1: a save whose open fails (missing parent) leaves the config writing, with no
+     * handler coming; `close()` then waits for ever (on the JDK too, so not in the oracle).
+     */
+    public static void failedOpen() throws Exception {
+        CommentedFileConfig c = config(Path.of("asyncfiles/missing/f.toml"), WritingMode.REPLACE);
+        c.set("k", 1);
+        try {
+            c.save();
+        } catch (RuntimeException expected) {
+            // nightconfig's WritingException, from its handler's `failed`.
+        }
+        c.close();
+    }
+    public static void main(String[] args) throws Exception {
+        if (args.length > 0) {
+            System.out.print(moved() + "class=" + ((Class<?>) channelClass()).getName() + "\n" + locked());
+        } else {
+            System.out.print(answers());
+        }
+    }
 }"#,
     );
     let cp = format!("{}:{}", lib.display(), rt.fixture.display());
@@ -1618,6 +1730,44 @@ public class Async {
         String::from_utf8_lossy(&oracle.stderr)
     );
     let expected = String::from_utf8(oracle.stdout).unwrap();
+    // Review B1-B3: the channel's class, a file recreated under an open channel, and `close()`
+    // under other locks and in a class initialiser, on the JDK.
+    let probed = Command::new("timeout")
+        .current_dir(&cwd)
+        .arg("120")
+        .arg("java")
+        .arg("-cp")
+        .arg(&cp)
+        .arg("n.Async")
+        .arg("probes")
+        .output()
+        .unwrap();
+    assert!(
+        probed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probed.stderr)
+    );
+    let probed = String::from_utf8(probed.stdout).unwrap();
+    for line in [
+        "moved size=5\n",
+        "class=sun.nio.ch.SimpleAsynchronousFileChannelImpl\n",
+        "monitor: k = 1\n",
+        "lock: k = 2\n",
+        "clinit: k = 3\n",
+        "held: outerOpen=true\n",
+    ] {
+        assert!(probed.contains(line), "{line:?} not in {probed}");
+    }
+    let locked: String = probed
+        .lines()
+        .filter(|line| {
+            line.starts_with("monitor: ")
+                || line.starts_with("lock: ")
+                || line.starts_with("clinit: ")
+                || line.starts_with("held: ")
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
     // The JDK's own answers, not this test's guesses.
     for line in [
         "created size=0 open=true exists=true text=[]\n",
@@ -1657,6 +1807,19 @@ public class Main {{
             throw new AssertionError("after:\n" + Async.partial + "threw " + t, t);
         }}
         if (!answers.equals({expected:?})) throw new AssertionError(answers);
+    }}
+    public static void locked() throws Exception {{
+        String got = Async.locked();
+        if (!got.equals({locked:?})) throw new AssertionError(got);
+    }}
+    public static void moved() throws Exception {{
+        Async.moved();
+    }}
+    public static void klass() throws Exception {{
+        Async.channelClass();
+    }}
+    public static void failedOpen() throws Exception {{
+        Async.failedOpen();
     }}
     /**
      * A second save while the first is in flight: the handler would save again from the pool.
@@ -1724,10 +1887,15 @@ public class Main {{
     );
     javac(&["--release", "25", "-cp", &cp], &[main], &rt.fixture);
     let mod_jar = |file: &str, entrypoints: &[&str]| {
-        let mut files: Vec<(&str, Vec<u8>)> = ["n/Main.class", "n/Main$1.class", "n/Async.class"]
-            .into_iter()
-            .map(|name| (name, class(&rt.fixture, name)))
-            .collect();
+        let mut files: Vec<(&str, Vec<u8>)> = [
+            "n/Main.class",
+            "n/Main$1.class",
+            "n/Async.class",
+            "n/Async$Holder.class",
+        ]
+        .into_iter()
+        .map(|name| (name, class(&rt.fixture, name)))
+        .collect();
         files.extend(
             nightconfig
                 .iter()
@@ -1821,6 +1989,49 @@ public class Main {{
         failures[0].as_str().unwrap().contains(
             "unknown value from counted host call java/nio/channels/AsynchronousFileChannel#open("
         ),
+        "{census}"
+    );
+
+    // Review B3: `close()` under a mod monitor, a `ReentrantLock` and in a mod's `<clinit>`
+    // completes, as on the JDK, with nothing counted.
+    let locked = mod_jar("locked.jar", &["n.Main::locked"]);
+    let census = launch(&rt, &[&locked], "main", true);
+    ran(&census);
+    assert_eq!(census["counted_calls"], probes(json!({})), "{census}");
+
+    // Review B2: after the file is deleted and recreated at its path, the open channel's `size`
+    // is the old file's (the JDK's 5): counted, not the new file's 3.
+    let moved = mod_jar("moved.jar", &["n.Main::moved"]);
+    let census = launch(&rt, &[&moved], "main", true);
+    assert_eq!(
+        census["counted_calls"],
+        json!({"java/nio/channels/AsynchronousFileChannel#size()J": 1}),
+        "{census}"
+    );
+
+    // Review B1: `getClass()` on the stand-in is counted, not Decaf's class (`Class` is final,
+    // so the count may refuse where its answer is used, as for the channel streams).
+    let klass = mod_jar("klass.jar", &["n.Main::klass"]);
+    let census = launch(&rt, &[&klass], "main", true);
+    assert_eq!(
+        census["counted_calls"],
+        json!({"java/lang/Object#getClass()Ljava/lang/Class;": 1}),
+        "{census}"
+    );
+
+    // Review F1: no handler is coming after a failed open, so `close()`'s wait is refused.
+    let failed = mod_jar("failed.jar", &["n.Main::failedOpen"]);
+    let census = launch(&rt, &[&failed], "main", true);
+    assert_eq!(census["verdict"], "refused", "{census}");
+    let failures = phase(&census, "entrypoints")["failures"]
+        .as_array()
+        .unwrap();
+    assert_eq!(failures.len(), 1, "{census}");
+    assert!(
+        failures[0]
+            .as_str()
+            .unwrap()
+            .contains("no write of the config is pending"),
         "{census}"
     );
 

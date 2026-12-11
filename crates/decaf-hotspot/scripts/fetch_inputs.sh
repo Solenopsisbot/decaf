@@ -15,3 +15,6 @@ curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_U
 . crates/decaf-hotspot/scripts/fetch_loader.sh scratch/loader scratch/libs
 # The game's slf4j binding: log4j-core and log4j-slf4j2-impl 2.26.0, pinned (fetch_logging.sh).
 . crates/decaf-hotspot/scripts/fetch_logging.sh scratch/libs
+# Realpack-r16: nightconfig 3.6.5 for the AsynchronousFileChannel tests, pinned; exports
+# DECAF_NIGHTCONFIG_JAR (fetch_nightconfig.sh).
+. crates/decaf-hotspot/scripts/fetch_nightconfig.sh scratch/nightconfig

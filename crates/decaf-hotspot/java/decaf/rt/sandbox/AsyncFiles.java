@@ -43,8 +43,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <li>a mod call site that reaches {@code Boundary.Site.invoke} while the thread holds no
  * monitor, no ownable synchronizer (a {@code ReentrantLock} and the like) and runs no
  * {@code <clinit>} ({@link #drainIfFree});</li>
- * <li>{@code Object.wait()} on the handler's own guard (its {@code channelGuard}), when that
- * guard is the only monitor the thread holds ({@link #waitOn});</li>
+ * <li>{@code Object.wait()} on the handler's own guard (its {@code channelGuard}): the wait
+ * releases it, and the handler takes no other lock, so other monitors and locks the thread
+ * holds do not matter; handlers whose guard the thread still holds stay queued, and a class
+ * initialiser of a class the handler uses refuses the wait ({@link #waitOn});</li>
  * <li>the end of the step: Mixin's config selection, a Fabric entrypoint, a NeoForge stage
  * ({@link #drainAtStepEnd}).</li>
  * </ul>
@@ -239,16 +241,40 @@ public final class AsyncFiles {
     static final class Channel extends AsynchronousFileChannel {
         final String path;
         private volatile boolean open = true;
+        /**
+         * Review B2: {@link Boundary#fileCalls} after this channel's own last step. The JDK's
+         * channel holds a descriptor: after the path is deleted and recreated, or replaced, its
+         * {@code size} and {@code write} still act on the file it opened. The model knows files
+         * by path only, so the channel answers from the path only while no file call at all has
+         * been made since its own last step (nightconfig's open, size and write follow one
+         * another with none between). After one, the channel is {@link #stale} for good.
+         */
+        private long seen;
+        private boolean stale;
 
         Channel(String path) {
             this.path = path;
+            this.seen = Boundary.fileCalls();
+        }
+
+        /** Whether a file call since this channel's last step may have changed what it holds. */
+        private boolean moved() {
+            if (Boundary.fileCalls() != seen) stale = true;
+            return stale;
+        }
+
+        /** After an answered step: the calls it made itself are this channel's own. */
+        private void settle() {
+            seen = Boundary.fileCalls();
         }
 
         /** {@code size()}: the model file's length. A file the model does not know is counted. */
         Object guardedSize(Object[] args) throws ClosedChannelException {
             if (!open) throw new ClosedChannelException();
+            if (moved()) return counted("size", "()J", long.class, args);
             byte[] bytes = contents(path);
             if (bytes == null) return counted("size", "()J", long.class, args);
+            settle();
             return (long) bytes.length;
         }
 
@@ -269,6 +295,7 @@ public final class AsyncFiles {
             // it, so its config stays `currentlyWriting` for good ({@link #wedge}).
             ByteBuffer src = (ByteBuffer) args[1];
             long position = (Long) args[2];
+            if (moved()) return wedged(pending, args);
             byte[] now = contents(path);
             if (now == null || position != now.length) return wedged(pending, args);
             byte[] bytes = new byte[src.remaining()];
@@ -296,6 +323,7 @@ public final class AsyncFiles {
                 wedge(pending.guard);
                 return null;
             }
+            settle();
             src.position(src.limit());
             enqueue(new Pending(pending.handler, pending.guard, Integer.valueOf(bytes.length)));
             return null;
@@ -421,9 +449,25 @@ public final class AsyncFiles {
         if (guard != null) WEDGED.add(guard);
     }
 
+    /**
+     * Review F1: how many handlers are queued for each guard, on any thread. A guard absent here
+     * has no handler coming, so nightconfig's {@code close()} waiting on it would never end.
+     */
+    private static final Map<Object, int[]> PENDING = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
     private static void enqueue(Pending pending) {
         QUEUE.get().add(pending);
         QUEUED.incrementAndGet();
+        PENDING.computeIfAbsent(pending.guard, guard -> new int[1])[0]++;
+    }
+
+    /** {@code pending} left the queue (it is about to run, or was dropped). */
+    private static void dequeued(Pending pending) {
+        QUEUED.decrementAndGet();
+        synchronized (PENDING) {
+            int[] count = PENDING.get(pending.guard);
+            if (count != null && --count[0] <= 0) PENDING.remove(pending.guard);
+        }
     }
 
     /** Whether any thread has a handler queued. One volatile read: {@code Site.invoke}'s cost. */
@@ -439,11 +483,11 @@ public final class AsyncFiles {
         if (RUNNING.get() != null || QUEUE.get().isEmpty()) return;
         int[] misses = MISSES.get();
         if (misses[0] >= MAX_MISSES) return;
-        if (!holdsNothing(null)) {
+        if (!holdsNothing()) {
             misses[0]++;
             return;
         }
-        drain();
+        drain(null);
     }
 
     /**
@@ -455,29 +499,82 @@ public final class AsyncFiles {
     public static void drainAtStepEnd() {
         if (RUNNING.get() != null || QUEUE.get().isEmpty()) return;
         if (insideClinit()) return;
-        drain();
+        // Review F3: the callers are host-driven, with no mod frame below, but the argument is
+        // made here: a handler whose guard this thread still holds stays queued ({@link #drain}).
+        drain(null);
     }
 
     /**
-     * {@code Object.wait()} on {@code target}: when {@code target} is the guard of a handler
-     * queued on this thread and the only monitor the thread holds, the real wait releases it and
-     * the pool thread's handler takes it, closes the channel and {@code notify}s: so the queued
-     * handlers run now and the wait returns, as notified. False when this does not apply (the
-     * call stays counted).
+     * {@code Object.wait()} on {@code target}, held by this thread. True when the wait is
+     * answered (it returns, as notified); false when it stays counted (a counted {@code wait}
+     * returns at once); a {@code Refused} when neither is right.
+     *
+     * <p>When {@code target} is the guard of a handler queued on this thread, the real wait
+     * releases it, and the pool thread's handler takes it, closes the channel and
+     * {@code notify}s. The handler takes no other lock (review B3): other monitors and
+     * {@code ReentrantLock}s this thread holds do not delay it on the JDK, so they do not stop
+     * it here. Handlers whose own guard this thread holds stay queued, as on the JDK they would
+     * block ({@link #drain}). What does stop it is a class initialiser on this thread's stack of
+     * a class the handler could touch ({@link #initialisingHandlerClass}): run here it would see
+     * that class half-initialised. That wait is refused: it could not end the JDK's way either.
+     *
+     * <p>A wait that only a handler can end, with none coming, is refused (review F1), not
+     * counted: nightconfig's {@code close()} loops on {@code while (currentlyWriting) wait()},
+     * and a counted wait would spin it for ever.
      */
     static boolean waitOn(Object target) {
-        if (target == null) return false;
-        if (WEDGED.contains(target) && Thread.holdsLock(target)) {
+        if (target == null || !Thread.holdsLock(target)) return false;
+        if (WEDGED.contains(target)) {
             throw Bridge.refuse("Object#wait()V on a nightconfig channelGuard whose deferred write was counted"
                     + " and will never complete");
         }
         if (RUNNING.get() != null) return false;
-        var queue = QUEUE.get();
         boolean ours = false;
-        for (var pending : queue) ours |= pending.guard == target;
-        if (!ours || !Thread.holdsLock(target) || !holdsNothing(target)) return false;
-        drain();
+        for (var pending : QUEUE.get()) ours |= pending.guard == target;
+        if (!ours) {
+            // nightconfig's guard is a plain `new Object()`: the class check keeps the stack
+            // walk off every other mod's waits.
+            if (target.getClass() == Object.class && !PENDING.containsKey(target) && nightconfigClose()) {
+                throw Bridge.refuse("Object#wait()V in nightconfig's WriteAsyncFileConfig#close: no write of the"
+                        + " config is pending, so the wait would never end");
+            }
+            return false;
+        }
+        if (initialisingHandlerClass()) {
+            throw Bridge.refuse("Object#wait()V on a nightconfig channelGuard inside the static initialiser of a"
+                    + " class its deferred write handler uses");
+        }
+        drain(target);
         return true;
+    }
+
+    /**
+     * Whether the mod frame making this call is nightconfig 3.6's own allow-listed
+     * {@code WriteAsyncFileConfig#close} (the only {@code wait} in nightconfig 3.6).
+     */
+    private static boolean nightconfigClose() {
+        return StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).walk(frames -> frames
+                .filter(f -> !f.getClassName().startsWith("decaf.rt.") && !f.getClassName().startsWith("java.lang.invoke."))
+                .findFirst()
+                .filter(f -> f.getClassName().equals(OUTER) && f.getMethodName().equals("close")
+                        && f.getDeclaringClass().getClassLoader() instanceof ModClassLoader loader && allowed(loader))
+                .isPresent());
+    }
+
+    /**
+     * Whether a class initialiser on this thread's stack belongs to a class the handler could
+     * touch: nightconfig's, the JDK's ({@code AtomicBoolean}, {@code AsynchronousFileChannel})
+     * or Decaf's (the channel). A mod's own holder class is none of these.
+     */
+    private static boolean initialisingHandlerClass() {
+        return StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).walk(frames -> frames
+                .filter(f -> f.getMethodName().equals("<clinit>"))
+                .anyMatch(f -> {
+                    Class<?> type = f.getDeclaringClass();
+                    return type.getName().startsWith("com.electronwill.nightconfig.")
+                            || type.getName().startsWith("decaf.")
+                            || !(type.getClassLoader() instanceof ModClassLoader);
+                }));
     }
 
     /**
@@ -500,24 +597,14 @@ public final class AsyncFiles {
     }
 
     /**
-     * Whether this thread holds no monitor (but {@code allowed}, when given) and no ownable
-     * synchronizer, and is inside no {@code <clinit>}. {@code allowed} is matched by identity
-     * hash and class, and every other queued guard must not be held ({@code holdsLock}).
+     * Whether this thread holds no monitor and no ownable synchronizer, and is inside no
+     * {@code <clinit>}: a mod call site where any handler can run ({@link #drainIfFree}).
      */
-    private static boolean holdsNothing(Object allowed) {
+    private static boolean holdsNothing() {
         if (!THREADS.isObjectMonitorUsageSupported() || !THREADS.isSynchronizerUsageSupported()) return false;
         ThreadInfo[] infos = THREADS.getThreadInfo(new long[] {Thread.currentThread().threadId()}, true, true);
         if (infos.length != 1 || infos[0] == null) return false;
-        if (infos[0].getLockedSynchronizers().length != 0) return false;
-        for (var monitor : infos[0].getLockedMonitors()) {
-            if (allowed == null || monitor.getIdentityHashCode() != System.identityHashCode(allowed)
-                    || !monitor.getClassName().equals(allowed.getClass().getName())) return false;
-        }
-        if (allowed != null) {
-            for (var pending : QUEUE.get()) {
-                if (pending.guard != allowed && Thread.holdsLock(pending.guard)) return false;
-            }
-        }
+        if (infos[0].getLockedSynchronizers().length != 0 || infos[0].getLockedMonitors().length != 0) return false;
         return !insideClinit();
     }
 
@@ -532,12 +619,19 @@ public final class AsyncFiles {
      * handler about to save again: that runs the config's own writer on the pool thread, code
      * outside the bytecode allow-listed here.
      */
-    private static void drain() {
+    private static void drain(Object held) {
         var queue = QUEUE.get();
         MISSES.get()[0] = 0;
+        // Handlers whose guard this thread holds (but {@code held}, the guard a wait releases):
+        // on the JDK their `synchronized (channelGuard)` would block until it is released.
+        var blocked = new ArrayDeque<Pending>();
         Pending pending;
         while ((pending = queue.poll()) != null) {
-            QUEUED.decrementAndGet();
+            if (pending.guard != held && Thread.holdsLock(pending.guard)) {
+                blocked.add(pending);
+                continue;
+            }
+            dequeued(pending);
             if (savesAgain(pending)) {
                 // Counted and not run: the save it starts is the config's writer on a pool
                 // thread, outside what is allow-listed; once counted, the epoch is set and
@@ -556,12 +650,9 @@ public final class AsyncFiles {
             } finally {
                 RUNNING.remove();
             }
-            if (stillWriting(pending)) {
-                boolean queued = false;
-                for (var next : queue) queued |= next.guard == pending.guard;
-                if (!queued) wedge(pending.guard);
-            }
+            if (stillWriting(pending) && !PENDING.containsKey(pending.guard)) wedge(pending.guard);
         }
+        queue.addAll(blocked);
     }
 
     /** Whether the handler will take its {@code mustWriteAgain} branch. */

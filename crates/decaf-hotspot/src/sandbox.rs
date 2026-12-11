@@ -12,8 +12,16 @@ use jni::sys::jobject;
 use jni::{JNIEnv, NativeMethod};
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static VFS: OnceLock<NativeJar> = OnceLock::new();
+
+/// Realpack-r16 review B2: every whole-file model call (`Boundary.model` on `Files`, `File` or
+/// `Path`) and every file-stream call (`Boundary.io`) so far, on any thread. `AsyncFiles`'s
+/// channel answers `size` and `write` from the file at its path only while this has not moved
+/// since its own last step: any file call in between may have unlinked or replaced the file the
+/// channel holds open, which the model's paths cannot tell apart.
+static FILE_CALLS: AtomicU64 = AtomicU64::new(0);
 const VFS_CLASS: &str = "decaf/rt/sandbox/VfsCalls";
 
 pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
@@ -40,6 +48,12 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 name: "countedCalls".into(),
                 sig: "()J".into(),
                 fn_ptr: counted_calls as *mut c_void,
+            },
+            // Realpack-r16 review B2: [`FILE_CALLS`].
+            NativeMethod {
+                name: "fileCalls".into(),
+                sig: "()J".into(),
+                fn_ptr: file_calls as *mut c_void,
             },
             NativeMethod {
                 name: "logRefusal".into(),
@@ -230,6 +244,11 @@ extern "system" fn counted_calls(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
     })
 }
 
+/// `Boundary.fileCalls`: [`FILE_CALLS`].
+extern "system" fn file_calls(_: JNIEnv<'_>, _: JClass<'_>) -> i64 {
+    FILE_CALLS.load(Ordering::SeqCst) as i64
+}
+
 extern "system" fn refusal_at(mut env: JNIEnv<'_>, _: JClass<'_>, index: i32) -> jni::sys::jstring {
     native::boundary(&mut env, std::ptr::null_mut(), |env| {
         let text = with_state(env, |s| s.raised.get(index as usize).cloned()).flatten();
@@ -341,6 +360,9 @@ extern "system" fn model<'l>(
                 call.owner.as_str(),
                 "java/nio/file/Files" | "java/io/File" | "java/nio/file/Path"
             );
+            if files {
+                FILE_CALLS.fetch_add(1, Ordering::SeqCst);
+            }
             let filtered = matches!(values.get(1), Some(Value::Ref(Some(_))));
             let Some(answer) = with_model(env, |s| {
                 let counted_before = s.host().unknown_host_call_count();
@@ -499,6 +521,7 @@ extern "system" fn io<'l>(
     args: JObjectArray<'l>,
     forget: JObjectArray<'l>,
 ) -> jobject {
+    FILE_CALLS.fetch_add(1, Ordering::SeqCst);
     native::boundary(&mut env, std::ptr::null_mut(), |env| {
         let result = (|| -> jni::errors::Result<JObject<'l>> {
             let call = member(env, owner, name, desc)?;

@@ -125,6 +125,12 @@ public final class FileStreams {
      * see the JDK type. The channel streams' JDK classes are internal to {@code java.base}.
      */
     public static Class<?> jdkClass(Class<?> type) {
+        // Realpack-r16 review B1: the asynchronous channel's stand-in. The JDK's class
+        // (`sun.nio.ch.SimpleAsynchronousFileChannelImpl`) is not its superclass, so, as for
+        // the channel streams below, counted rather than mapped.
+        if (type == AsyncFiles.Channel.class) {
+            return (Class<?>) Boundary.counted("java/lang/Object", "getClass", "()Ljava/lang/Class;", Class.class);
+        }
         if (type == null || type.getEnclosingClass() != FileStreams.class) return type;
         if (type == Output.class) return FileOutputStream.class;
         if (type == Input.class) return FileInputStream.class;

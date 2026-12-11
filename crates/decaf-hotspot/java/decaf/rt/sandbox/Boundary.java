@@ -243,6 +243,11 @@ public final class Boundary {
     public static native int refusalCount();
     /** Realpack-r16: the session's counted host calls so far; -1 when there is no session. */
     static native long countedCalls();
+    /**
+     * Realpack-r16 review B2: whole-file model calls and file-stream calls so far, on any thread
+     * ({@code FILE_CALLS} in {@code sandbox.rs}).
+     */
+    static native long fileCalls();
     public static native String refusalAt(int index);
     public static native void logRefusal(String message);
     /** H2: a refusal of a use the host already counted, seen by {@link #stageGuard} only. */
