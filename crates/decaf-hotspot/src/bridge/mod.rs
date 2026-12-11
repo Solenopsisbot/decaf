@@ -37,8 +37,8 @@ use routes::{Keeps, Route, Routes};
 pub use routes::{RouteKind, RouteSpec};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 
 /// Why a call could not be answered.
 #[derive(Debug)]
@@ -409,6 +409,109 @@ fn util_make_route(routes: &Routes, descriptor: &str) -> i32 {
         .filter(|&id| routes.get(id).is_some_and(|r| r.kind == RouteKind::Static))
         .unwrap_or(-1)
 }
+
+/// The `ListTag` routes the `call` native answers on the shim's own Java list ([`list_tag`]):
+/// the declared rows [`install`] finds, and each alias [`alias`] links to one of them. Empty
+/// when no session is installed.
+static LIST_TAG_ROUTES: RwLock<Vec<(i32, ListOp)>> = RwLock::new(Vec::new());
+const LIST_TAG: &str = "net/minecraft/nbt/ListTag";
+
+/// One `ListTag` member whose 26.3 body is a single call on its `private final List list`
+/// field (`javap -c -p net.minecraft.nbt.ListTag`, server jar), so running that call on the
+/// shim's own list is the game's code. [`list_tag`] has each body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListOp {
+    /// `ListTag(List)`: `super(); this.list = list;`. The shim's prologue already ran
+    /// `AbstractList()` (`ListTag()` is `this(new ArrayList())`).
+    Init,
+    Size,
+    IsEmpty,
+    /// `get(int)`, and its bridge `get(int)Object`: `(Tag) list.get(i)`.
+    Get,
+    /// `set(int, Tag)`: `(Tag) list.set(i, t)`. `checked`: the bridge `set(int, Object)`,
+    /// which casts its argument to `Tag` first.
+    Set {
+        checked: bool,
+    },
+    /// `add(int, Tag)`: `list.add(i, t)`. `checked`: the bridge `add(int, Object)`, which
+    /// `AbstractList.add(E)` calls.
+    Add {
+        checked: bool,
+    },
+    /// `addTag(int, Tag)`: `list.add(i, t); return true;`.
+    AddTag,
+    /// `setTag(int, Tag)`: `list.set(i, t); return true;` (no cast on the old element).
+    SetTag,
+    /// `remove(int)`, and its bridge: `(Tag) list.remove(i)`.
+    Remove,
+    Clear,
+    /// `hashCode()`: `list.hashCode()`.
+    HashCode,
+    /// `equals(Object)`: `this == o || o instanceof ListTag t && Objects.equals(list, t.list)`.
+    Equals,
+    /// `toString()`: `StringTagVisitor.visitList(this)`, which for a list of `size() == 0`
+    /// builds `"[]"`. A non-empty list's text needs each element's own visitor, so it goes
+    /// to the host as before.
+    ToString,
+}
+
+const LIST_TAG_OPS: &[(&str, &str, ListOp)] = &[
+    ("<init>", "(Ljava/util/List;)V", ListOp::Init),
+    ("size", "()I", ListOp::Size),
+    ("isEmpty", "()Z", ListOp::IsEmpty),
+    ("get", "(I)Lnet/minecraft/nbt/Tag;", ListOp::Get),
+    ("get", "(I)Ljava/lang/Object;", ListOp::Get),
+    (
+        "set",
+        "(ILnet/minecraft/nbt/Tag;)Lnet/minecraft/nbt/Tag;",
+        ListOp::Set { checked: false },
+    ),
+    (
+        "set",
+        "(ILjava/lang/Object;)Ljava/lang/Object;",
+        ListOp::Set { checked: true },
+    ),
+    (
+        "add",
+        "(ILnet/minecraft/nbt/Tag;)V",
+        ListOp::Add { checked: false },
+    ),
+    (
+        "add",
+        "(ILjava/lang/Object;)V",
+        ListOp::Add { checked: true },
+    ),
+    ("addTag", "(ILnet/minecraft/nbt/Tag;)Z", ListOp::AddTag),
+    ("setTag", "(ILnet/minecraft/nbt/Tag;)Z", ListOp::SetTag),
+    ("remove", "(I)Lnet/minecraft/nbt/Tag;", ListOp::Remove),
+    ("remove", "(I)Ljava/lang/Object;", ListOp::Remove),
+    ("clear", "()V", ListOp::Clear),
+    ("hashCode", "()I", ListOp::HashCode),
+    ("equals", "(Ljava/lang/Object;)Z", ListOp::Equals),
+    ("toString", "()Ljava/lang/String;", ListOp::ToString),
+];
+
+/// The declared `ListTag` rows of [`LIST_TAG_OPS`] in `routes`.
+fn list_tag_routes(routes: &Routes) -> Vec<(i32, ListOp)> {
+    LIST_TAG_OPS
+        .iter()
+        .filter_map(|&(name, descriptor, op)| {
+            routes
+                .declared(LIST_TAG, name, descriptor)
+                .map(|id| (id, op))
+        })
+        .collect()
+}
+
+fn list_tag_op(id: i32) -> Option<ListOp> {
+    LIST_TAG_ROUTES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|&&(route, _)| route == id)
+        .map(|&(_, op)| op)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ThreadContext {
     Outside,
@@ -475,6 +578,7 @@ pub fn install(state: State) -> Installation {
         util_make_route(&state.routes, MAKE_CONSUMER),
         Ordering::Release,
     );
+    *LIST_TAG_ROUTES.write().unwrap_or_else(|e| e.into_inner()) = list_tag_routes(&state.routes);
     *STATE.lock().as_mut() = Some(state);
     REENTRANT_REFUSALS.store(0, Ordering::Relaxed);
     OUTSIDE_CONTEXT.store(0, Ordering::Relaxed);
@@ -492,6 +596,10 @@ impl Drop for Installation {
         LIFECYCLE.store(STARTING_OR_CLOSING, Ordering::Release);
         UTIL_MAKE_SUPPLIER.store(-1, Ordering::Release);
         UTIL_MAKE_CONSUMER.store(-1, Ordering::Release);
+        LIST_TAG_ROUTES
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         FACTS_EPOCH.fetch_add(1, Ordering::AcqRel);
         if let Some(mut state) = STATE.lock().as_mut().take() {
@@ -4770,6 +4878,13 @@ extern "system" fn call<'l>(
         if id == UTIL_MAKE_CONSUMER.load(Ordering::Acquire) {
             return util_make(&mut env, &args, true);
         }
+        // A `ListTag` member whose body is one call on its list runs that call on the
+        // shim's own list, unless it hands the call back to the route.
+        if let Some(op) = list_tag_op(id)
+            && let ListTagAnswer::Answered(answer) = list_tag(&mut env, op, &recv, &args)
+        {
+            return answer;
+        }
     }
     native_object(
         &mut env,
@@ -4852,6 +4967,313 @@ fn util_make<'l>(env: &mut JNIEnv<'l>, args: &JObjectArray<'l>, consumer: bool) 
             }
         }
     })
+}
+
+/// What [`list_tag`] did with a call.
+#[derive(Clone, Copy)]
+enum ListTagAnswer {
+    /// The member ran here: its answer (null for `void`), or null with the body's own
+    /// exception pending.
+    Answered(jobject),
+    /// Nothing changed and no exception is pending: the call takes its route, as before.
+    Route,
+}
+
+/// A `ListTag` member ([`ListOp`]) run on the shim's own list, as 26.3 runs it.
+///
+/// The shim keeps the real class's `private final List list` field, but its constructor
+/// used to hand the list to the host, which cannot read a Java list. So `new ListTag()`
+/// counted, and every `size()`, `isEmpty()` or `toString()` after it counted again (30 mods
+/// in the settled set construct one). Here the constructor does what the real one does after
+/// `AbstractList()`, `this.list = list` (JNI writes a final field as the JVM's own
+/// constructor does), and each other member makes the real body's one call on that list. The
+/// list is the Java object the caller passed, with its identity: an element added is the
+/// mod's own `Tag` object, and `get` hands that object back.
+///
+/// A member goes to its route instead, unchanged, when this cannot be the game's answer:
+///
+/// * the shim's list was never set (a `ListTag` the host made, or a constructor that
+///   refused);
+/// * an element is not a `Tag` where the real method casts it, so the real method would
+///   throw a `ClassCastException` (`set` and `remove` look at the old element before changing
+///   anything);
+/// * `equals` meets a `ListTag` whose own list was never set;
+/// * `toString` of a non-empty list, whose text needs each element's own visitor.
+///
+/// Before the list changes, a JNI failure also takes the route (with no exception left
+/// pending). Once the real body's own call runs, its exception, an `IndexOutOfBoundsException`
+/// say, propagates unchanged. `hashCode` and `equals` call each element's own method, so a
+/// shim element's call re-enters the bridge: no bridge state is borrowed here.
+///
+/// Only the boxed ABI's `Bridge.call` comes here. A lane-ABI release (`Bridge.objectN`)
+/// would still take these calls to the host.
+fn list_tag<'l>(
+    env: &mut JNIEnv<'l>,
+    op: ListOp,
+    recv: &JObject<'l>,
+    args: &JObjectArray<'l>,
+) -> ListTagAnswer {
+    decaf_hotspot::native::boundary(env, ListTagAnswer::Answered(std::ptr::null_mut()), |env| {
+        match list_tag_body(env, op, recv, args) {
+            Ok(answer) => ListTagAnswer::Answered(answer),
+            Err(answer) => answer,
+        }
+    })
+}
+
+fn list_tag_body<'l>(
+    env: &mut JNIEnv<'l>,
+    op: ListOp,
+    recv: &JObject<'l>,
+    args: &JObjectArray<'l>,
+) -> Result<jobject, ListTagAnswer> {
+    const LIST: &str = "Ljava/util/List;";
+    const GET: &str = "(I)Ljava/lang/Object;";
+    // A step before the list changes: on failure the call takes its route.
+    macro_rules! pre {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    return Err(ListTagAnswer::Route);
+                }
+            }
+        };
+    }
+    // The real body's own call: its exception is the member's.
+    macro_rules! act {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) => return Err(list_tag_thrown(env, e)),
+            }
+        };
+    }
+    let route = Err(ListTagAnswer::Route);
+    if op == ListOp::Init {
+        let list = pre!(env.get_object_array_element(args, 0));
+        pre!(env.set_field(recv, "list", LIST, JValue::Object(&list)));
+        return Ok(std::ptr::null_mut());
+    }
+    let list = pre!(env.get_field(recv, "list", LIST).and_then(|v| v.l()));
+    if list.is_null() {
+        return route;
+    }
+    let answer = match op {
+        ListOp::Init => unreachable!("handled above"),
+        ListOp::Size => {
+            let n = act!(
+                env.call_method(&list, "size", "()I", &[])
+                    .and_then(|v| v.i())
+            );
+            act!(boxed_int(env, n))
+        }
+        ListOp::IsEmpty => {
+            let empty = act!(
+                env.call_method(&list, "isEmpty", "()Z", &[])
+                    .and_then(|v| v.z())
+            );
+            act!(boxed_bool(env, empty))
+        }
+        ListOp::Get => {
+            let i = pre!(list_tag_index(env, args));
+            let tag = pre!(nbt_tag_class(env, recv));
+            let element = act!(
+                env.call_method(&list, "get", GET, &[JValue::Int(i)])
+                    .and_then(|v| v.l())
+            );
+            // `get` changed nothing: a cast the real method fails on is the route's.
+            if !pre!(env.is_instance_of(&element, &tag)) {
+                return route;
+            }
+            element
+        }
+        ListOp::Set { checked } => {
+            let i = pre!(list_tag_index(env, args));
+            let element = pre!(env.get_object_array_element(args, 1));
+            let tag = pre!(nbt_tag_class(env, recv));
+            if checked && !pre!(env.is_instance_of(&element, &tag)) {
+                return route;
+            }
+            // The real method casts the old element after the set: look at it first.
+            let old = pre!(
+                env.call_method(&list, "get", GET, &[JValue::Int(i)])
+                    .and_then(|v| v.l())
+            );
+            if !pre!(env.is_instance_of(&old, &tag)) {
+                return route;
+            }
+            act!(
+                env.call_method(
+                    &list,
+                    "set",
+                    "(ILjava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Int(i), JValue::Object(&element)],
+                )
+                .and_then(|v| v.l())
+            )
+        }
+        ListOp::Add { .. } | ListOp::AddTag => {
+            let checked = op == ListOp::Add { checked: true };
+            let i = pre!(list_tag_index(env, args));
+            let element = pre!(env.get_object_array_element(args, 1));
+            if checked {
+                let tag = pre!(nbt_tag_class(env, recv));
+                if !pre!(env.is_instance_of(&element, &tag)) {
+                    return route;
+                }
+            }
+            act!(env.call_method(
+                &list,
+                "add",
+                "(ILjava/lang/Object;)V",
+                &[JValue::Int(i), JValue::Object(&element)],
+            ));
+            if op == ListOp::AddTag {
+                act!(boxed_bool(env, true))
+            } else {
+                JObject::null()
+            }
+        }
+        ListOp::SetTag => {
+            let i = pre!(list_tag_index(env, args));
+            let element = pre!(env.get_object_array_element(args, 1));
+            act!(env.call_method(
+                &list,
+                "set",
+                "(ILjava/lang/Object;)Ljava/lang/Object;",
+                &[JValue::Int(i), JValue::Object(&element)],
+            ));
+            act!(boxed_bool(env, true))
+        }
+        ListOp::Remove => {
+            let i = pre!(list_tag_index(env, args));
+            let tag = pre!(nbt_tag_class(env, recv));
+            // As `set`: the real method casts the removed element, so look at it first.
+            let old = pre!(
+                env.call_method(&list, "get", GET, &[JValue::Int(i)])
+                    .and_then(|v| v.l())
+            );
+            if !pre!(env.is_instance_of(&old, &tag)) {
+                return route;
+            }
+            act!(
+                env.call_method(&list, "remove", GET, &[JValue::Int(i)])
+                    .and_then(|v| v.l())
+            )
+        }
+        ListOp::Clear => {
+            act!(env.call_method(&list, "clear", "()V", &[]));
+            JObject::null()
+        }
+        ListOp::HashCode => {
+            let hash = act!(
+                env.call_method(&list, "hashCode", "()I", &[])
+                    .and_then(|v| v.i())
+            );
+            act!(boxed_int(env, hash))
+        }
+        ListOp::Equals => {
+            let other = pre!(env.get_object_array_element(args, 0));
+            if pre!(env.is_same_object(recv, &other)) {
+                return Ok(act!(boxed_bool(env, true)).into_raw());
+            }
+            // `ListTag` is final: `instanceof ListTag` is this shim's own class.
+            let class = pre!(env.get_object_class(recv));
+            if other.is_null() || !pre!(env.is_instance_of(&other, &class)) {
+                return Ok(act!(boxed_bool(env, false)).into_raw());
+            }
+            let theirs = pre!(env.get_field(&other, "list", LIST).and_then(|v| v.l()));
+            if theirs.is_null() {
+                return route;
+            }
+            // `Objects.equals(list, other.list)`, with `list` not null.
+            let same = pre!(env.is_same_object(&list, &theirs))
+                || act!(
+                    env.call_method(
+                        &list,
+                        "equals",
+                        "(Ljava/lang/Object;)Z",
+                        &[JValue::Object(&theirs)],
+                    )
+                    .and_then(|v| v.z())
+                );
+            act!(boxed_bool(env, same))
+        }
+        ListOp::ToString => {
+            // `StringTagVisitor.visitList` appends `[`, each of `size()` elements, `]`.
+            let n = pre!(
+                env.call_method(&list, "size", "()I", &[])
+                    .and_then(|v| v.i())
+            );
+            if n != 0 {
+                return route;
+            }
+            act!(env.new_string("[]")).into()
+        }
+    };
+    Ok(answer.into_raw())
+}
+
+/// The `int` index a `ListTag` stub boxes as its first argument.
+fn list_tag_index<'l>(env: &mut JNIEnv<'l>, args: &JObjectArray<'l>) -> jni::errors::Result<i32> {
+    let boxed = env.get_object_array_element(args, 0)?;
+    env.call_method(&boxed, "intValue", "()I", &[])?.i()
+}
+
+/// `net.minecraft.nbt.Tag`, from the loader of the `ListTag` shim `recv`.
+fn nbt_tag_class<'l>(env: &mut JNIEnv<'l>, recv: &JObject<'l>) -> jni::errors::Result<JClass<'l>> {
+    let class = env.get_object_class(recv)?;
+    let loader = env
+        .call_method(&class, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+        .l()?;
+    let name = env.new_string("net.minecraft.nbt.Tag")?;
+    let tag = env
+        .call_static_method(
+            "java/lang/Class",
+            "forName",
+            "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+            &[
+                JValue::Object(&name),
+                JValue::Bool(0),
+                JValue::Object(&loader),
+            ],
+        )?
+        .l()?;
+    Ok(JClass::from(tag))
+}
+
+fn boxed_int<'l>(env: &mut JNIEnv<'l>, n: i32) -> jni::errors::Result<JObject<'l>> {
+    env.call_static_method(
+        "java/lang/Integer",
+        "valueOf",
+        "(I)Ljava/lang/Integer;",
+        &[JValue::Int(n)],
+    )?
+    .l()
+}
+
+fn boxed_bool<'l>(env: &mut JNIEnv<'l>, b: bool) -> jni::errors::Result<JObject<'l>> {
+    env.call_static_method(
+        "java/lang/Boolean",
+        "valueOf",
+        "(Z)Ljava/lang/Boolean;",
+        &[JValue::Bool(u8::from(b))],
+    )?
+    .l()
+}
+
+/// The list's own exception is pending: the member throws it. Any other JNI failure throws
+/// the bridge's usual `IllegalStateException`.
+fn list_tag_thrown(env: &mut JNIEnv, e: jni::errors::Error) -> ListTagAnswer {
+    if !matches!(e, jni::errors::Error::JavaException) && !env.exception_check().unwrap_or(true) {
+        let _ = env.throw_new(
+            "java/lang/IllegalStateException",
+            "bridge JNI operation failed",
+        );
+    }
+    ListTagAnswer::Answered(std::ptr::null_mut())
 }
 
 extern "system" fn link_virtual<'l>(
@@ -5087,7 +5509,15 @@ extern "system" fn alias(
                     ..route.member.clone()
                 },
             };
-            s.routes.link(spec).map_err(Fail::Refuse)
+            let id = s.routes.link(spec).map_err(Fail::Refuse)?;
+            // An alias of a `ListTag` row is answered as its declaration is.
+            if let Some(op) = list_tag_op(declaration) {
+                let mut routes = LIST_TAG_ROUTES.write().unwrap_or_else(|e| e.into_inner());
+                if !routes.iter().any(|&(route, _)| route == id) {
+                    routes.push((id, op));
+                }
+            }
+            Ok(id)
         },
     )
 }
@@ -5991,6 +6421,8 @@ mod door_host_epoch_tests {
 mod game_rule_tests;
 #[cfg(test)]
 mod level_hash_tests;
+#[cfg(test)]
+mod list_tag_tests;
 #[cfg(test)]
 mod registry_tests;
 #[cfg(test)]
