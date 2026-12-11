@@ -2,14 +2,17 @@ package decaf.rt.sandbox;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.PrintStream;
 import java.io.PrintWriter;
 import java.io.Reader;
+import java.nio.charset.Charset;
 import java.util.AbstractCollection;
 import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Enumeration;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
@@ -18,6 +21,7 @@ import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
+import java.util.Spliterator;
 import java.util.WeakHashMap;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
@@ -27,53 +31,259 @@ import java.util.function.Predicate;
 /**
  * Per-launch system property overlay ({@code docs/hotspot/sandbox.md}, "System properties").
  *
- * <p>Each launch's {@code ModClassLoader} gets its own {@link State}, initialized lazily from the
- * host's {@code StdHost.properties} snapshot. Real {@code java.lang.System.props} is never written,
- * so Decaf's own runtime reads are unaffected and sequential launches in one JVM stay isolated.
+ * <p>Every property key falls into one of three disjoint classes:
+ * <ol>
+ * <li><b>(a) JVM- and machine-intrinsic ({@link #INTRINSIC_EXACT}):</b> reads answer exactly
+ *     from a launch-start snapshot of the embedded HotSpot JVM's real {@code System} properties
+ *     (unless tainted); writes stay counted and taint the key.
+ * <li><b>(b) Launch-dependent and reserved ({@link #LAUNCH_EXACT}, {@link #RESERVED_PREFIXES}):</b>
+ *     both reads and writes stay counted (and writes taint the key), because a real MC 26.3 /
+ *     Fabric Loader 0.20.1 launch sets launcher-specific values that differ from Decaf's host JVM.
+ * <li><b>(c) Mod-owned (everything else):</b> reads and writes execute against the per-launch
+ *     overlay and write through to {@code java.lang.System.props} so parent-loaded libraries
+ *     (Log4j {@code PropertiesUtil}, commons-lang3 {@code SystemProperties}, etc.) observe mod
+ *     writes identically to a real JVM. Every host write is recorded in {@link #HOST_ORIGINALS}
+ *     and restored on {@link #reset()} at session/launch boundaries and on untainted
+ *     {@code System.setProperties(null)}. Decaf's own runtime reads only (a)/(b) keys, so
+ *     mod writes can never affect Decaf itself.
+ * </ol>
  *
- * <p>Writes to reserved JDK, OS, parent-library, Fabric, Minecraft, or Decaf-runtime keys stay
- * counted (never mutating the overlay) and taint the affected key(s) so later reads count too.
+ * <p>Whole-table views of an attached {@code System.getProperties()} ({@code size}, iteration,
+ * {@code stringPropertyNames}, {@code toString}, {@code equals}/{@code hashCode}, {@code list},
+ * {@code store}, {@code storeToXML}, {@code clone}, etc.) are always counted because the real
+ * JVM's table includes (b) launch-dependent keys.
  */
-final class SystemProperties {
+public final class SystemProperties {
     private static final Map<ClassLoader, State> STATES = new WeakHashMap<>();
+    /** Sentinel stored in {@link #HOST_ORIGINALS} when a key was absent before the launch wrote it. */
+    private static final Object ABSENT = new Object();
+    /**
+     * Original host {@code java.lang.System.getProperties()} values for every mod-owned (c) key
+     * mutated during the active launch, restored by {@link #reset()} (even if the launch's
+     * {@code ModClassLoader} was already GC'd) and by untainted {@code System.setProperties(null)}.
+     */
+    private static final Map<Object, Object> HOST_ORIGINALS = new HashMap<>();
+    private static volatile boolean dirty;
 
-    private static final Set<String> RESERVED_EXACT = Set.of(
-            "native.encoding",
-            "stdout.encoding",
-            "stderr.encoding",
-            "stdin.encoding",
-            "line.separator",
-            "path.separator",
-            "file.separator",
-            "file.encoding",
-            "max.bg.threads");
+    /**
+     * (a) JVM- and machine-intrinsic keys. Mods run inside Decaf's embedded HotSpot JVM on this
+     * machine, so reads answer exactly from a launch-start snapshot of real {@code System.props};
+     * writes stay counted and taint the key.
+     */
+    private static final Set<String> INTRINSIC_EXACT = Set.of(
+            // OS / hardware / CPU / endianness (machine-intrinsic)
+            "os.name",                              // Host OS name (e.g. Linux, Mac OS X, Windows 11)
+            "os.arch",                              // Host CPU architecture (e.g. amd64, aarch64)
+            "os.version",                           // Host OS kernel/version string
+            "sun.arch.data.model",                  // Embedded JVM address width ("64")
+            "sun.cpu.endian",                       // Host CPU byte order ("little" / "big")
+            "sun.io.unicode.encoding",              // Platform UTF-16 endianness
+            "sun.jnu.encoding",                     // Platform path/filename encoding
+            "sun.management.compiler",              // HotSpot JIT compiler description
+            // Embedded HotSpot JVM identity, specification, and home
+            "java.version",                         // Embedded HotSpot feature/update version (e.g. 25.0.5)
+            "java.version.date",                    // Release date of embedded HotSpot
+            "java.runtime.name",                    // JRE product name
+            "java.runtime.version",                 // JRE full build version (e.g. 25.0.5+8-LTS)
+            "java.vendor",                          // JVM vendor name
+            "java.vendor.url",                      // JVM vendor URL
+            "java.vendor.url.bug",                  // JVM vendor bug tracker URL
+            "java.vendor.version",                  // JVM vendor build string
+            "java.specification.name",              // Java Platform API Specification name
+            "java.specification.vendor",            // Java SE specification vendor
+            "java.specification.version",           // Java SE specification version ("25", matches java builtin mod)
+            "java.specification.maintenance.version", // Optional Java SE maintenance version
+            "java.vm.name",                         // HotSpot VM name (e.g. OpenJDK 64-Bit Server VM)
+            "java.vm.vendor",                       // HotSpot VM vendor
+            "java.vm.version",                      // HotSpot VM version
+            "java.vm.info",                         // HotSpot VM mode string (e.g. mixed mode, sharing)
+            "java.vm.compressedOopsMode",           // HotSpot compressed oops mode
+            "java.vm.specification.name",           // JVMS name
+            "java.vm.specification.vendor",         // JVMS vendor
+            "java.vm.specification.version",        // JVMS version ("25")
+            "java.class.version",                   // Supported class file format version ("69.0")
+            "java.home",                            // Embedded JDK installation directory
+            // Default encodings, temp dir, and platform separators
+            "file.encoding",                        // Default charset name ("UTF-8" per JEP 400)
+            "native.encoding",                      // Host OS native charset name
+            "stdout.encoding",                      // Standard output charset name
+            "stderr.encoding",                      // Standard error charset name
+            "stdin.encoding",                       // Standard input charset name
+            "file.separator",                       // Platform path component separator ("/" or "\\")
+            "path.separator",                       // Platform classpath entry separator (":" or ";")
+            "line.separator",                       // Platform line terminator ("\n" or "\r\n")
+            "java.io.tmpdir",                       // OS default temporary directory
+            // Host user account and default locale
+            "user.name",                            // Host OS user account name
+            "user.home",                            // Host OS user home directory
+            "user.language",                        // Host default locale language
+            "user.country",                         // Host default locale country
+            "user.region",                          // Optional host default locale region
+            "user.variant",                         // Optional host default locale variant
+            "user.script",                          // Optional host default locale script
+            "user.timezone");                       // Optional host default timezone
 
+    /**
+     * (b) Launch-dependent exact keys not already matched by {@link #RESERVED_PREFIXES}. Both
+     * reads and writes are counted.
+     */
+    private static final Set<String> LAUNCH_EXACT = Set.of(
+            // MC 26.3 net.minecraft.util.Util background worker thread pool cap
+            "max.bg.threads",
+            // Fabric Loader 0.20.1 BundlerProcessor (fabric-loader-0.20.1.jar)
+            "bundlerMainClass",
+            // MC 26.3 26.3.json arguments.jvm: -Djna.tmpdir=${natives_directory} (also covered by "jna.")
+            "jna.tmpdir",
+            // MC 26.3 26.3.json arguments.jvm: -Dorg.lwjgl.system.SharedLibraryExtractPath=${natives_directory}
+            "org.lwjgl.system.SharedLibraryExtractPath",
+            // MC 26.3 26.3.json arguments.jvm: -Dio.netty.native.workdir=${natives_directory}
+            "io.netty.native.workdir",
+            // MC 26.3 26.3.json arguments.jvm: -Dminecraft.launcher.brand=${launcher_name}
+            "minecraft.launcher.brand",
+            // MC 26.3 26.3.json arguments.jvm: -Dminecraft.launcher.version=${launcher_version}
+            "minecraft.launcher.version",
+            // MC 26.3 26.3.json logging.client.argument: -Dlog4j.configurationFile=${path}
+            "log4j.configurationFile",
+            // MC 26.3 net.minecraft.client.main.Main.main bytecode 0: System.setProperty("java.awt.headless", "true")
+            "java.awt.headless",
+            // Fabric Loader 0.20.1 MinecraftGameProvider.setupLogHandler bytecode 0
+            "log4j2.formatMsgNoLookups",
+            // Fabric Loader 0.20.1 FabricMixinBootstrap + Sponge Mixin 0.17.5
+            "mixin.bootstrapService",
+            "mixin.service",
+            "mixin.env.remapRefMap",
+            "mixin.hotSwap",
+            // Launcher JVM invocation / classpath / cwd keys (differ between real game and Decaf)
+            "java.class.path",
+            "java.library.path",
+            "jdk.module.path",
+            "sun.java.command",
+            "sun.boot.library.path",
+            "user.dir");
+
+    /**
+     * (b) Reserved key prefixes (for any key not in {@link #INTRINSIC_EXACT}). Both reads and
+     * writes are counted. Covers JDK/JVM/OS/net/XML/security namespaces, MC 26.3 / Fabric Loader
+     * 0.20.1 / Sponge Mixin 0.17.5 launch flags, every 26.3 parent-loaded library family, and
+     * Decaf's own runtime properties (leaving {@code decaf.h6.*} mod-owned for sandbox tests).
+     */
     private static final String[] RESERVED_PREFIXES = {
-            // JDK / JVM / OS / IO / net / AWT / XML / security
+            // JDK / JVM / OS / IO / net / AWT / XML / security / JDBC (non-intrinsic keys)
             "java.", "jdk.", "sun.", "os.", "user.", "file.", "path.", "line.",
             "awt.", "swing.", "javax.", "com.sun.", "org.xml.", "org.w3c.",
-            "org.ietf.", "org.jcp.", "http.", "https.", "ftp.", "socks",
-            "networkaddress.", "apple.", "prism.", "glass.", "quantum.",
-            // Parent-loaded libraries, Fabric Loader/API, Mixin, Minecraft, Decaf runtime
+            "org.ietf.", "org.jcp.", "org.openjdk.", "jdbc.",
+            "http.", "https.", "ftp.", "socks", "networkaddress.",
+            "apple.", "prism.", "glass.", "quantum.",
+            // Fabric Loader 0.20.1 (SystemProperties, FabricServerLauncher, FabricMixinBootstrap)
             "fabric.", "fabric-api.", "fabricloader.",
+            // Sponge Mixin 0.17.5
             "mixin.", "org.spongepowered.",
-            "io.netty.",
-            "log4j.", "log4j2.", "org.apache.logging.", "slf4j.", "org.slf4j.",
+            // Minecraft 26.3 (26.3.json arguments.jvm, Main, Util, AppletFrame)
             "com.mojang.", "net.minecraft.", "minecraft.",
+            // Parent-loaded 26.3 libraries (all families on the real 26.3 classpath)
+            "io.netty.",
+            "log4j.", "log4j2.", "Log4j", "LOG4J_", "org.apache.logging.", "slf4j.", "org.slf4j.",
             "com.google.", "guava.",
             "org.lwjgl.", "org.objectweb.",
+            "jna.", "jnidispatch.",
+            "oshi.",
+            "joml.",
+            "com.ibm.icu.",
+            "org.apache.commons.",
+            "it.unimi.dsi.",
+            "joptsimple.",
+            // Decaf's own runtime properties (RewriteCache, ModClassLoader, JarIndex, Rewrite, Mixin Log)
             "decaf.rewrite.", "decaf.loader.", "decaf.spike.", "decaf.mixin.", "decaf.placeholders."
     };
 
     private SystemProperties() {}
 
-    static boolean isReserved(String key) {
-        if (key == null) return false;
-        if (RESERVED_EXACT.contains(key)) return true;
+    /** (a) True iff {@code key} is a JVM- or machine-intrinsic property. */
+    static boolean isIntrinsic(String key) {
+        return key != null && INTRINSIC_EXACT.contains(key);
+    }
+
+    /** (b) True iff {@code key} is launch-dependent or reserved (reads and writes both count). */
+    static boolean isLaunchOrReserved(String key) {
+        if (key == null || INTRINSIC_EXACT.contains(key)) return false;
+        if (LAUNCH_EXACT.contains(key)) return true;
         for (String prefix : RESERVED_PREFIXES) {
             if (key.startsWith(prefix)) return true;
         }
         return false;
+    }
+
+    /** True iff writes to {@code key} must be counted (both (a) intrinsic and (b) launch/reserved). */
+    static boolean isWriteProtected(String key) {
+        return isIntrinsic(key) || isLaunchOrReserved(key);
+    }
+
+    /**
+     * Whether a parent-loaded library reading {@code key} on the mod's behalf (Guava
+     * {@code StandardSystemProperty}, commons-lang3 {@code SystemUtils}/{@code SystemProperties},
+     * Log4j {@code PropertiesUtil}) may read real {@code System.props} uncounted: allowed for
+     * untainted (a) intrinsic and (c) mod-owned keys, counted for (b) launch/reserved or tainted.
+     */
+    static boolean canLibraryRead(ClassLoader loader, String key) {
+        if (key == null) return true;
+        if (isLaunchOrReserved(key)) return false;
+        State state;
+        synchronized (STATES) {
+            state = STATES.get(loader);
+        }
+        if (state == null) return true;
+        synchronized (state) {
+            return !state.isTainted(key);
+        }
+    }
+
+    /**
+     * Restore every mod-owned (c) key written through to host {@code java.lang.System.props} and
+     * discard all per-launch overlay state. Called at session/launch start and end
+     * ({@code Entrypoints.resetLaunchState}, {@code Driver.open}, {@code Bridge.resetHandles},
+     * {@code Bridge.shutdown}).
+     */
+    public static void reset() {
+        if (!dirty && STATES.isEmpty()) return;
+        synchronized (STATES) {
+            restoreHostLocked();
+            STATES.clear();
+            dirty = false;
+        }
+    }
+
+    private static void restoreHostLocked() {
+        if (HOST_ORIGINALS.isEmpty()) return;
+        Properties host = java.lang.System.getProperties();
+        for (Map.Entry<Object, Object> entry : HOST_ORIGINALS.entrySet()) {
+            if (entry.getValue() == ABSENT) host.remove(entry.getKey());
+            else host.put(entry.getKey(), entry.getValue());
+        }
+        HOST_ORIGINALS.clear();
+    }
+
+    private static void writeThroughPut(Object key, Object value) {
+        synchronized (STATES) {
+            Properties host = java.lang.System.getProperties();
+            if (!HOST_ORIGINALS.containsKey(key)) {
+                Object prev = host.get(key);
+                HOST_ORIGINALS.put(key, prev == null ? ABSENT : prev);
+            }
+            host.put(key, value);
+            dirty = true;
+        }
+    }
+
+    private static void writeThroughRemove(Object key) {
+        synchronized (STATES) {
+            Properties host = java.lang.System.getProperties();
+            if (!HOST_ORIGINALS.containsKey(key)) {
+                Object prev = host.get(key);
+                HOST_ORIGINALS.put(key, prev == null ? ABSENT : prev);
+            }
+            host.remove(key);
+            dirty = true;
+        }
     }
 
     private static void checkKey(String key) {
@@ -82,10 +292,20 @@ final class SystemProperties {
     }
 
     static final class State {
-        String[] initialEntries;
+        /** (a) Snapshot of embedded JVM intrinsic properties taken at launch start. */
+        final Map<String, String> intrinsicSnapshot = new HashMap<>();
+        /** (c) Mod-owned initial seeds from the host model (e.g. sandbox.rs test seeds). */
+        String[] modInitialEntries;
         OverlayProperties properties;
         boolean allTainted;
         final Set<String> taintedKeys = new HashSet<>();
+
+        State() {
+            for (String key : INTRINSIC_EXACT) {
+                String val = java.lang.System.getProperty(key);
+                if (val != null) intrinsicSnapshot.put(key, val);
+            }
+        }
 
         boolean isTainted(Object key) {
             return allTainted || (key instanceof String s && taintedKeys.contains(s));
@@ -118,6 +338,12 @@ final class SystemProperties {
     private static Object dispatch(State state, String owner, String name, String desc, Object[] args) {
         return switch (owner) {
             case "java/lang/System" -> switch (name) {
+                case "lineSeparator" -> {
+                    if (state.isTainted("line.separator")) {
+                        yield Boundary.counted(owner, name, desc, String.class);
+                    }
+                    yield state.intrinsicSnapshot.getOrDefault("line.separator", java.lang.System.lineSeparator());
+                }
                 case "getProperties" -> {
                     if (state.hasAnyTaint()) {
                         yield Boundary.counted(owner, name, desc, Properties.class);
@@ -126,8 +352,11 @@ final class SystemProperties {
                 }
                 case "setProperties" -> {
                     if (args[0] == null && !state.hasAnyTaint()) {
-                        ensureInitialEntries(state);
-                        state.properties = new OverlayProperties(state, state.initialEntries);
+                        ensureModInitialEntries(state);
+                        synchronized (STATES) {
+                            restoreHostLocked();
+                        }
+                        state.properties = buildOverlay(state);
                         yield null;
                     }
                     state.taintAll();
@@ -139,54 +368,51 @@ final class SystemProperties {
                     String value = (String) args[1];
                     checkKey(key);
                     if (value == null) throw new NullPointerException();
-                    if (state.isTainted(key) || isReserved(key)) {
+                    if (state.isTainted(key) || isWriteProtected(key)) {
                         state.taintKey(key);
                         yield Boundary.counted(owner, name, desc, String.class);
                     }
                     OverlayProperties props = ensureProperties(state);
-                    yield (String) props.setPropertyInternal(key, value);
+                    Object prev = props.setPropertyInternal(key, value);
+                    writeThroughPut(key, value);
+                    yield (String) prev;
                 }
                 case "clearProperty" -> {
                     String key = (String) args[0];
                     checkKey(key);
-                    if (state.isTainted(key) || isReserved(key)) {
+                    if (state.isTainted(key) || isWriteProtected(key)) {
                         state.taintKey(key);
                         yield Boundary.counted(owner, name, desc, String.class);
                     }
                     OverlayProperties props = ensureProperties(state);
-                    yield (String) props.removeInternal(key);
+                    Object prev = props.removeInternal(key);
+                    writeThroughRemove(key);
+                    yield (String) prev;
                 }
                 case "getProperty" -> {
                     String key = (String) args[0];
                     checkKey(key);
-                    if (state.isTainted(key)) {
+                    if (state.isTainted(key) || isLaunchOrReserved(key)) {
                         yield Boundary.counted(owner, name, desc, String.class);
                     }
-                    if (state.properties != null) {
-                        String value = state.properties.getPropertyInternal(key);
-                        yield value == null && args.length > 1 ? (String) args[1] : value;
-                    }
-                    yield Boundary.model(owner, name, desc,
-                            java.util.Arrays.copyOf(args, args.length, String[].class));
+                    String value = readUntainted(state, key);
+                    yield value == null && args.length > 1 ? (String) args[1] : value;
                 }
                 default -> throw new AssertionError(owner + "#" + name + desc);
             };
             case "java/lang/Boolean" -> {
                 String key = (String) args[0];
                 if (key == null || key.isEmpty()) yield Boolean.FALSE;
-                if (state.isTainted(key)) {
+                if (state.isTainted(key) || isLaunchOrReserved(key)) {
                     yield Boundary.counted(owner, name, desc, boolean.class);
                 }
-                if (state.properties != null) {
-                    yield "true".equalsIgnoreCase(state.properties.getPropertyInternal(key));
-                }
-                yield Boundary.model(owner, name, desc, new String[] {key});
+                yield "true".equalsIgnoreCase(readUntainted(state, key));
             }
             case "java/lang/Integer" -> {
                 String nm = (String) args[0];
                 Integer fallback = args.length == 1 ? null : (Integer) args[1];
                 if (nm == null || nm.isEmpty()) yield fallback;
-                if (state.isTainted(nm) || isReserved(nm)) {
+                if (state.isTainted(nm) || isLaunchOrReserved(nm)) {
                     yield Boundary.counted(owner, name, desc, Integer.class);
                 }
                 String v = readUntainted(state, nm);
@@ -202,7 +428,7 @@ final class SystemProperties {
                 String nm = (String) args[0];
                 Long fallback = args.length == 1 ? null : (Long) args[1];
                 if (nm == null || nm.isEmpty()) yield fallback;
-                if (state.isTainted(nm) || isReserved(nm)) {
+                if (state.isTainted(nm) || isLaunchOrReserved(nm)) {
                     yield Boundary.counted(owner, name, desc, Long.class);
                 }
                 String v = readUntainted(state, nm);
@@ -219,22 +445,40 @@ final class SystemProperties {
     }
 
     private static String readUntainted(State state, String key) {
-        if (state.properties != null) return state.properties.getPropertyInternal(key);
-        return (String) Boundary.model("java/lang/System", "getProperty",
-                "(Ljava/lang/String;)Ljava/lang/String;", new String[] {key});
+        if (isIntrinsic(key)) {
+            return state.intrinsicSnapshot.get(key);
+        }
+        return ensureProperties(state).getPropertyInternal(key);
     }
 
-    private static void ensureInitialEntries(State state) {
-        if (state.initialEntries == null) {
-            state.initialEntries = (String[]) Boundary.model("java/lang/System", "getProperties",
-                    "()Ljava/util/Properties;", new String[0]);
+    private static void ensureModInitialEntries(State state) {
+        if (state.modInitialEntries != null) return;
+        String[] raw = (String[]) Boundary.model("java/lang/System", "getProperties",
+                "()Ljava/util/Properties;", new String[0]);
+        List<String> modOnly = new ArrayList<>();
+        if (raw != null) {
+            for (int i = 0; i + 1 < raw.length; i += 2) {
+                if (!isWriteProtected(raw[i])) {
+                    modOnly.add(raw[i]);
+                    modOnly.add(raw[i + 1]);
+                }
+            }
         }
+        state.modInitialEntries = modOnly.toArray(String[]::new);
+    }
+
+    private static OverlayProperties buildOverlay(State state) {
+        OverlayProperties props = new OverlayProperties(state, state.intrinsicSnapshot, state.modInitialEntries);
+        for (int i = 0; i + 1 < state.modInitialEntries.length; i += 2) {
+            writeThroughPut(state.modInitialEntries[i], state.modInitialEntries[i + 1]);
+        }
+        return props;
     }
 
     private static OverlayProperties ensureProperties(State state) {
         if (state.properties == null) {
-            ensureInitialEntries(state);
-            state.properties = new OverlayProperties(state, state.initialEntries);
+            ensureModInitialEntries(state);
+            state.properties = buildOverlay(state);
         }
         return state.properties;
     }
@@ -242,17 +486,21 @@ final class SystemProperties {
     /**
      * Live {@link Properties} returned by {@code System.getProperties()} for one launch.
      *
-     * <p>{@link FileStreams#jdkClass} maps this class to {@code java.util.Properties.class}.
+     * <p>{@link FileStreams#jdkClass} maps this class to {@code java.util.Properties.class} and
+     * counts {@code Object#getClass()} on all guarded view/entry/iterator inner classes.
      * Locking order is always {@code state} then {@code super}'s monitor, matching {@link #invoke}.
      */
     @SuppressWarnings("unchecked")
     static final class OverlayProperties extends Properties {
         private final State state;
 
-        OverlayProperties(State state, String[] entries) {
+        OverlayProperties(State state, Map<String, String> intrinsic, String[] modEntries) {
             this.state = state;
-            for (int i = 0; i < entries.length; i += 2) {
-                super.put(entries[i], entries[i + 1]);
+            for (Map.Entry<String, String> entry : intrinsic.entrySet()) {
+                super.put(entry.getKey(), entry.getValue());
+            }
+            for (int i = 0; i + 1 < modEntries.length; i += 2) {
+                super.put(modEntries[i], modEntries[i + 1]);
             }
         }
 
@@ -274,15 +522,20 @@ final class SystemProperties {
 
         private boolean blockedWrite(Object key) {
             if (isDetached()) return false;
-            if (state.isTainted(key) || (key instanceof String s && isReserved(s))) {
+            if (state.isTainted(key) || (key instanceof String s && isWriteProtected(s))) {
                 state.taintKey(key);
                 return true;
             }
             return false;
         }
 
-        private boolean readTainted(Object key) {
-            return !isDetached() && state.isTainted(key);
+        private boolean readBlocked(Object key) {
+            if (isDetached()) return false;
+            return state.isTainted(key) || (key instanceof String s && isLaunchOrReserved(s));
+        }
+
+        private boolean wholeTableCounted() {
+            return !isDetached();
         }
 
         private boolean anyTainted() {
@@ -296,7 +549,9 @@ final class SystemProperties {
                     return Boundary.counted("java/util/Properties", "setProperty",
                             "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;", Object.class);
                 }
-                return super.put(key, value);
+                Object prev = super.put(key, value);
+                if (!isDetached()) writeThroughPut(key, value);
+                return prev;
             }
         }
 
@@ -307,7 +562,9 @@ final class SystemProperties {
                     return Boundary.counted("java/util/Properties", "put",
                             "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", Object.class);
                 }
-                return super.put(key, value);
+                Object prev = super.put(key, value);
+                if (!isDetached()) writeThroughPut(key, value);
+                return prev;
             }
         }
 
@@ -318,7 +575,9 @@ final class SystemProperties {
                     return Boundary.counted("java/util/Properties", "putIfAbsent",
                             "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", Object.class);
                 }
-                return super.putIfAbsent(key, value);
+                Object prev = super.putIfAbsent(key, value);
+                if (prev == null && !isDetached()) writeThroughPut(key, value);
+                return prev;
             }
         }
 
@@ -339,7 +598,7 @@ final class SystemProperties {
                 if (!blocked) {
                     for (Map.Entry<?, ?> entry : snapshot) {
                         Object k = entry.getKey();
-                        if (state.isTainted(k) || (k instanceof String s && isReserved(s))) {
+                        if (state.isTainted(k) || (k instanceof String s && isWriteProtected(s))) {
                             blocked = true;
                             break;
                         }
@@ -352,6 +611,7 @@ final class SystemProperties {
                 }
                 for (Map.Entry<?, ?> entry : snapshot) {
                     super.put(entry.getKey(), entry.getValue());
+                    writeThroughPut(entry.getKey(), entry.getValue());
                 }
             }
         }
@@ -363,7 +623,9 @@ final class SystemProperties {
                     return Boundary.counted("java/util/Properties", "remove",
                             "(Ljava/lang/Object;)Ljava/lang/Object;", Object.class);
                 }
-                return super.remove(key);
+                Object prev = super.remove(key);
+                if (!isDetached()) writeThroughRemove(key);
+                return prev;
             }
         }
 
@@ -375,7 +637,9 @@ final class SystemProperties {
                     return (boolean) Boundary.counted("java/util/Properties", "remove",
                             "(Ljava/lang/Object;Ljava/lang/Object;)Z", boolean.class);
                 }
-                return super.remove(key, value);
+                boolean removed = super.remove(key, value);
+                if (removed && !isDetached()) writeThroughRemove(key);
+                return removed;
             }
         }
 
@@ -386,7 +650,9 @@ final class SystemProperties {
                     return Boundary.counted("java/util/Properties", "replace",
                             "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", Object.class);
                 }
-                return super.replace(key, value);
+                Object prev = super.replace(key, value);
+                if (prev != null && !isDetached()) writeThroughPut(key, value);
+                return prev;
             }
         }
 
@@ -397,7 +663,9 @@ final class SystemProperties {
                     return (boolean) Boundary.counted("java/util/Properties", "replace",
                             "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z", boolean.class);
                 }
-                return super.replace(key, oldValue, newValue);
+                boolean replaced = super.replace(key, oldValue, newValue);
+                if (replaced && !isDetached()) writeThroughPut(key, newValue);
+                return replaced;
             }
         }
 
@@ -409,7 +677,9 @@ final class SystemProperties {
                     return Boundary.counted("java/util/Properties", "computeIfAbsent",
                             "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;", Object.class);
                 }
-                return super.computeIfAbsent(key, mappingFunction);
+                Object value = super.computeIfAbsent(key, mappingFunction);
+                if (value != null && !isDetached()) writeThroughPut(key, value);
+                return value;
             }
         }
 
@@ -421,7 +691,12 @@ final class SystemProperties {
                     return Boundary.counted("java/util/Properties", "computeIfPresent",
                             "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;", Object.class);
                 }
-                return super.computeIfPresent(key, remappingFunction);
+                Object value = super.computeIfPresent(key, remappingFunction);
+                if (!isDetached()) {
+                    if (value == null) writeThroughRemove(key);
+                    else writeThroughPut(key, value);
+                }
+                return value;
             }
         }
 
@@ -433,7 +708,12 @@ final class SystemProperties {
                     return Boundary.counted("java/util/Properties", "compute",
                             "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;", Object.class);
                 }
-                return super.compute(key, remappingFunction);
+                Object value = super.compute(key, remappingFunction);
+                if (!isDetached()) {
+                    if (value == null) writeThroughRemove(key);
+                    else writeThroughPut(key, value);
+                }
+                return value;
             }
         }
 
@@ -446,7 +726,12 @@ final class SystemProperties {
                             "(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;",
                             Object.class);
                 }
-                return super.merge(key, value, remappingFunction);
+                Object merged = super.merge(key, value, remappingFunction);
+                if (!isDetached()) {
+                    if (merged == null) writeThroughRemove(key);
+                    else writeThroughPut(key, merged);
+                }
+                return merged;
             }
         }
 
@@ -497,7 +782,7 @@ final class SystemProperties {
                 boolean blocked = state.allTainted;
                 if (!blocked) {
                     for (String name : tmp.stringPropertyNames()) {
-                        if (state.isTainted(name) || isReserved(name)) {
+                        if (state.isTainted(name) || isWriteProtected(name)) {
                             blocked = true;
                             break;
                         }
@@ -509,7 +794,9 @@ final class SystemProperties {
                     return;
                 }
                 for (String name : tmp.stringPropertyNames()) {
-                    super.put(name, tmp.getProperty(name));
+                    String val = tmp.getProperty(name);
+                    super.put(name, val);
+                    writeThroughPut(name, val);
                 }
             }
         }
@@ -517,7 +804,7 @@ final class SystemProperties {
         @Override public String getProperty(String key) {
             if (key == null) throw new NullPointerException();
             synchronized (state) {
-                if (readTainted(key)) {
+                if (readBlocked(key)) {
                     return (String) Boundary.counted("java/util/Properties", "getProperty",
                             "(Ljava/lang/String;)Ljava/lang/String;", String.class);
                 }
@@ -528,7 +815,7 @@ final class SystemProperties {
         @Override public String getProperty(String key, String defaultValue) {
             if (key == null) throw new NullPointerException();
             synchronized (state) {
-                if (readTainted(key)) {
+                if (readBlocked(key)) {
                     return (String) Boundary.counted("java/util/Properties", "getProperty",
                             "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", String.class);
                 }
@@ -539,7 +826,7 @@ final class SystemProperties {
         @Override public Object get(Object key) {
             if (key == null) throw new NullPointerException();
             synchronized (state) {
-                if (readTainted(key)) {
+                if (readBlocked(key)) {
                     return Boundary.counted("java/util/Properties", "get",
                             "(Ljava/lang/Object;)Ljava/lang/Object;", Object.class);
                 }
@@ -550,7 +837,7 @@ final class SystemProperties {
         @Override public Object getOrDefault(Object key, Object defaultValue) {
             if (key == null) throw new NullPointerException();
             synchronized (state) {
-                if (readTainted(key)) {
+                if (readBlocked(key)) {
                     return Boundary.counted("java/util/Properties", "getOrDefault",
                             "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", Object.class);
                 }
@@ -561,7 +848,7 @@ final class SystemProperties {
         @Override public boolean containsKey(Object key) {
             if (key == null) throw new NullPointerException();
             synchronized (state) {
-                if (readTainted(key)) {
+                if (readBlocked(key)) {
                     return (boolean) Boundary.counted("java/util/Properties", "containsKey",
                             "(Ljava/lang/Object;)Z", boolean.class);
                 }
@@ -572,7 +859,7 @@ final class SystemProperties {
         @Override public boolean contains(Object value) {
             if (value == null) throw new NullPointerException();
             synchronized (state) {
-                if (anyTainted()) {
+                if (wholeTableCounted()) {
                     return (boolean) Boundary.counted("java/util/Properties", "contains",
                             "(Ljava/lang/Object;)Z", boolean.class);
                 }
@@ -583,7 +870,7 @@ final class SystemProperties {
         @Override public boolean containsValue(Object value) {
             if (value == null) throw new NullPointerException();
             synchronized (state) {
-                if (anyTainted()) {
+                if (wholeTableCounted()) {
                     return (boolean) Boundary.counted("java/util/Properties", "containsValue",
                             "(Ljava/lang/Object;)Z", boolean.class);
                 }
@@ -593,7 +880,7 @@ final class SystemProperties {
 
         @Override public int size() {
             synchronized (state) {
-                if (anyTainted()) {
+                if (wholeTableCounted()) {
                     return (int) Boundary.counted("java/util/Properties", "size", "()I", int.class);
                 }
                 return super.size();
@@ -602,7 +889,7 @@ final class SystemProperties {
 
         @Override public boolean isEmpty() {
             synchronized (state) {
-                if (anyTainted()) {
+                if (wholeTableCounted()) {
                     return (boolean) Boundary.counted("java/util/Properties", "isEmpty", "()Z", boolean.class);
                 }
                 return super.isEmpty();
@@ -611,7 +898,7 @@ final class SystemProperties {
 
         @Override public Enumeration<Object> keys() {
             synchronized (state) {
-                if (anyTainted()) {
+                if (wholeTableCounted()) {
                     return (Enumeration<Object>) Boundary.counted("java/util/Properties", "keys",
                             "()Ljava/util/Enumeration;", Enumeration.class);
                 }
@@ -621,7 +908,7 @@ final class SystemProperties {
 
         @Override public Enumeration<Object> elements() {
             synchronized (state) {
-                if (anyTainted()) {
+                if (wholeTableCounted()) {
                     return (Enumeration<Object>) Boundary.counted("java/util/Properties", "elements",
                             "()Ljava/util/Enumeration;", Enumeration.class);
                 }
@@ -631,7 +918,7 @@ final class SystemProperties {
 
         @Override public Enumeration<?> propertyNames() {
             synchronized (state) {
-                if (anyTainted()) {
+                if (wholeTableCounted()) {
                     return (Enumeration<?>) Boundary.counted("java/util/Properties", "propertyNames",
                             "()Ljava/util/Enumeration;", Enumeration.class);
                 }
@@ -641,7 +928,7 @@ final class SystemProperties {
 
         @Override public Set<String> stringPropertyNames() {
             synchronized (state) {
-                if (anyTainted()) {
+                if (wholeTableCounted()) {
                     return (Set<String>) Boundary.counted("java/util/Properties", "stringPropertyNames",
                             "()Ljava/util/Set;", Set.class);
                 }
@@ -651,7 +938,7 @@ final class SystemProperties {
 
         @Override public String toString() {
             synchronized (state) {
-                if (anyTainted()) {
+                if (wholeTableCounted()) {
                     return (String) Boundary.counted("java/util/Properties", "toString",
                             "()Ljava/lang/String;", String.class);
                 }
@@ -661,8 +948,9 @@ final class SystemProperties {
 
         @Override public boolean equals(Object o) {
             if (o == this) return true;
+            if (!(o instanceof Map)) return false;
             synchronized (state) {
-                if (anyTainted()) {
+                if (wholeTableCounted()) {
                     return (boolean) Boundary.counted("java/util/Properties", "equals",
                             "(Ljava/lang/Object;)Z", boolean.class);
                 }
@@ -672,7 +960,7 @@ final class SystemProperties {
 
         @Override public int hashCode() {
             synchronized (state) {
-                if (anyTainted()) {
+                if (wholeTableCounted()) {
                     return (int) Boundary.counted("java/util/Properties", "hashCode", "()I", int.class);
                 }
                 return super.hashCode();
@@ -682,7 +970,7 @@ final class SystemProperties {
         @Override public void forEach(BiConsumer<? super Object, ? super Object> action) {
             Objects.requireNonNull(action);
             synchronized (state) {
-                if (anyTainted()) {
+                if (wholeTableCounted()) {
                     Boundary.count("java/util/Properties", "forEach",
                             "(Ljava/util/function/BiConsumer;)V");
                     return;
@@ -693,7 +981,7 @@ final class SystemProperties {
 
         @Override public void list(PrintStream out) {
             synchronized (state) {
-                if (anyTainted()) {
+                if (wholeTableCounted()) {
                     Boundary.count("java/util/Properties", "list", "(Ljava/io/PrintStream;)V");
                     return;
                 }
@@ -703,7 +991,7 @@ final class SystemProperties {
 
         @Override public void list(PrintWriter out) {
             synchronized (state) {
-                if (anyTainted()) {
+                if (wholeTableCounted()) {
                     Boundary.count("java/util/Properties", "list", "(Ljava/io/PrintWriter;)V");
                     return;
                 }
@@ -711,9 +999,42 @@ final class SystemProperties {
             }
         }
 
+        @Override public void storeToXML(OutputStream os, String comment) throws IOException {
+            synchronized (state) {
+                if (wholeTableCounted()) {
+                    Boundary.count("java/util/Properties", "storeToXML",
+                            "(Ljava/io/OutputStream;Ljava/lang/String;)V");
+                    return;
+                }
+                super.storeToXML(os, comment);
+            }
+        }
+
+        @Override public void storeToXML(OutputStream os, String comment, String encoding) throws IOException {
+            synchronized (state) {
+                if (wholeTableCounted()) {
+                    Boundary.count("java/util/Properties", "storeToXML",
+                            "(Ljava/io/OutputStream;Ljava/lang/String;Ljava/lang/String;)V");
+                    return;
+                }
+                super.storeToXML(os, comment, encoding);
+            }
+        }
+
+        @Override public void storeToXML(OutputStream os, String comment, Charset charset) throws IOException {
+            synchronized (state) {
+                if (wholeTableCounted()) {
+                    Boundary.count("java/util/Properties", "storeToXML",
+                            "(Ljava/io/OutputStream;Ljava/lang/String;Ljava/nio/charset/Charset;)V");
+                    return;
+                }
+                super.storeToXML(os, comment, charset);
+            }
+        }
+
         @Override public Object clone() {
             synchronized (state) {
-                if (anyTainted()) {
+                if (wholeTableCounted()) {
                     return Boundary.counted("java/util/Properties", "clone",
                             "()Ljava/lang/Object;", Object.class);
                 }
@@ -760,6 +1081,7 @@ final class SystemProperties {
 
         private final class GuardedKeySet extends AbstractSet<Object> {
             @Override public int size() { return OverlayProperties.this.size(); }
+            @Override public boolean isEmpty() { return OverlayProperties.this.isEmpty(); }
             @Override public boolean contains(Object o) { return OverlayProperties.this.containsKey(o); }
 
             @Override public boolean remove(Object o) {
@@ -769,7 +1091,9 @@ final class SystemProperties {
                         return (boolean) Boundary.counted("java/util/Set", "remove",
                                 "(Ljava/lang/Object;)Z", boolean.class);
                     }
-                    return rawKeySet().remove(o);
+                    boolean removed = rawKeySet().remove(o);
+                    if (removed && !isDetached()) writeThroughRemove(o);
+                    return removed;
                 }
             }
 
@@ -784,34 +1108,47 @@ final class SystemProperties {
                 }
             }
 
+            @Override public boolean removeAll(Collection<?> c) {
+                Objects.requireNonNull(c);
+                if (isDetached()) return super.removeAll(c);
+                boolean modified = false;
+                for (Object e : c) modified |= remove(e);
+                return modified;
+            }
+
+            @Override public boolean retainAll(Collection<?> c) {
+                Objects.requireNonNull(c);
+                synchronized (state) {
+                    if (isDetached()) return super.retainAll(c);
+                    state.taintAll();
+                    return (boolean) Boundary.counted("java/util/Collection", "retainAll",
+                            "(Ljava/util/Collection;)Z", boolean.class);
+                }
+            }
+
             @Override public boolean removeIf(Predicate<? super Object> filter) {
                 Objects.requireNonNull(filter);
                 synchronized (state) {
                     if (isDetached()) return rawKeySet().removeIf(filter);
-                    if (anyTainted()) {
-                        return (boolean) Boundary.counted("java/util/Collection", "removeIf",
-                                "(Ljava/util/function/Predicate;)Z", boolean.class);
-                    }
-                    List<Object> toRemove = new ArrayList<>();
-                    for (Object k : rawKeySet()) {
-                        if (filter.test(k)) toRemove.add(k);
-                    }
-                    for (Object k : toRemove) {
-                        if (k instanceof String s && isReserved(s)) {
-                            for (Object r : toRemove) state.taintKey(r);
-                            return (boolean) Boundary.counted("java/util/Collection", "removeIf",
-                                    "(Ljava/util/function/Predicate;)Z", boolean.class);
-                        }
-                    }
-                    boolean modified = false;
-                    for (Object k : toRemove) modified |= rawKeySet().remove(k);
-                    return modified;
+                    state.taintAll();
+                    return (boolean) Boundary.counted("java/util/Collection", "removeIf",
+                            "(Ljava/util/function/Predicate;)Z", boolean.class);
                 }
+            }
+
+            @Override public Spliterator<Object> spliterator() {
+                synchronized (state) {
+                    if (wholeTableCounted()) {
+                        return (Spliterator<Object>) Boundary.counted("java/util/Set", "spliterator",
+                                "()Ljava/util/Spliterator;", Spliterator.class);
+                    }
+                }
+                return super.spliterator();
             }
 
             @Override public Iterator<Object> iterator() {
                 synchronized (state) {
-                    if (anyTainted()) {
+                    if (wholeTableCounted()) {
                         return (Iterator<Object>) Boundary.counted("java/util/Set", "iterator",
                                 "()Ljava/util/Iterator;", Iterator.class);
                     }
@@ -838,6 +1175,7 @@ final class SystemProperties {
                                 return;
                             }
                             delegate.remove();
+                            if (!isDetached()) writeThroughRemove(lastKey);
                             hasLast = false;
                         }
                     }
@@ -847,6 +1185,7 @@ final class SystemProperties {
 
         private final class GuardedEntrySet extends AbstractSet<Map.Entry<Object, Object>> {
             @Override public int size() { return OverlayProperties.this.size(); }
+            @Override public boolean isEmpty() { return OverlayProperties.this.isEmpty(); }
 
             @Override public boolean contains(Object o) {
                 if (!(o instanceof Map.Entry<?, ?> entry)) return false;
@@ -854,7 +1193,7 @@ final class SystemProperties {
                 Object v = entry.getValue();
                 if (k == null || v == null) return false;
                 synchronized (state) {
-                    if (readTainted(k)) {
+                    if (readBlocked(k)) {
                         return (boolean) Boundary.counted("java/util/Set", "contains",
                                 "(Ljava/lang/Object;)Z", boolean.class);
                     }
@@ -871,7 +1210,9 @@ final class SystemProperties {
                         return (boolean) Boundary.counted("java/util/Set", "remove",
                                 "(Ljava/lang/Object;)Z", boolean.class);
                     }
-                    return rawEntrySet().remove(o);
+                    boolean removed = rawEntrySet().remove(o);
+                    if (removed && !isDetached()) writeThroughRemove(k);
+                    return removed;
                 }
             }
 
@@ -886,9 +1227,47 @@ final class SystemProperties {
                 }
             }
 
+            @Override public boolean removeAll(Collection<?> c) {
+                Objects.requireNonNull(c);
+                if (isDetached()) return super.removeAll(c);
+                boolean modified = false;
+                for (Object e : c) modified |= remove(e);
+                return modified;
+            }
+
+            @Override public boolean retainAll(Collection<?> c) {
+                Objects.requireNonNull(c);
+                synchronized (state) {
+                    if (isDetached()) return super.retainAll(c);
+                    state.taintAll();
+                    return (boolean) Boundary.counted("java/util/Collection", "retainAll",
+                            "(Ljava/util/Collection;)Z", boolean.class);
+                }
+            }
+
+            @Override public boolean removeIf(Predicate<? super Map.Entry<Object, Object>> filter) {
+                Objects.requireNonNull(filter);
+                synchronized (state) {
+                    if (isDetached()) return rawEntrySet().removeIf(filter);
+                    state.taintAll();
+                    return (boolean) Boundary.counted("java/util/Collection", "removeIf",
+                            "(Ljava/util/function/Predicate;)Z", boolean.class);
+                }
+            }
+
+            @Override public Spliterator<Map.Entry<Object, Object>> spliterator() {
+                synchronized (state) {
+                    if (wholeTableCounted()) {
+                        return (Spliterator<Map.Entry<Object, Object>>) Boundary.counted("java/util/Set",
+                                "spliterator", "()Ljava/util/Spliterator;", Spliterator.class);
+                    }
+                }
+                return super.spliterator();
+            }
+
             @Override public Iterator<Map.Entry<Object, Object>> iterator() {
                 synchronized (state) {
-                    if (anyTainted()) {
+                    if (wholeTableCounted()) {
                         return (Iterator<Map.Entry<Object, Object>>) Boundary.counted("java/util/Set", "iterator",
                                 "()Ljava/util/Iterator;", Iterator.class);
                     }
@@ -916,6 +1295,7 @@ final class SystemProperties {
                                 return;
                             }
                             delegate.remove();
+                            if (!isDetached()) writeThroughRemove(lastKey);
                             hasLast = false;
                         }
                     }
@@ -941,7 +1321,9 @@ final class SystemProperties {
                         return Boundary.counted("java/util/Map$Entry", "setValue",
                                 "(Ljava/lang/Object;)Ljava/lang/Object;", Object.class);
                     }
-                    return raw.setValue(value);
+                    Object prev = raw.setValue(value);
+                    if (!isDetached()) writeThroughPut(key, value);
+                    return prev;
                 }
             }
 
@@ -952,6 +1334,7 @@ final class SystemProperties {
 
         private final class GuardedValues extends AbstractCollection<Object> {
             @Override public int size() { return OverlayProperties.this.size(); }
+            @Override public boolean isEmpty() { return OverlayProperties.this.isEmpty(); }
             @Override public boolean contains(Object o) { return OverlayProperties.this.containsValue(o); }
 
             @Override public void clear() {
@@ -968,29 +1351,63 @@ final class SystemProperties {
             @Override public boolean remove(Object o) {
                 if (o == null) return false;
                 synchronized (state) {
-                    if (anyTainted()) {
+                    if (wholeTableCounted()) {
+                        state.taintAll();
                         return (boolean) Boundary.counted("java/util/Collection", "remove",
                                 "(Ljava/lang/Object;)Z", boolean.class);
                     }
                     Object removableKey = null;
                     for (Map.Entry<Object, Object> entry : rawEntrySet()) {
                         if (Objects.equals(entry.getValue(), o)) {
-                            Object k = entry.getKey();
-                            if (!isDetached() && k instanceof String s && isReserved(s)) {
-                                state.taintKey(k);
-                                return (boolean) Boundary.counted("java/util/Collection", "remove",
-                                        "(Ljava/lang/Object;)Z", boolean.class);
-                            }
-                            if (removableKey == null) removableKey = k;
+                            removableKey = entry.getKey();
+                            break;
                         }
                     }
                     return removableKey != null && rawKeySet().remove(removableKey);
                 }
             }
 
+            @Override public boolean removeAll(Collection<?> c) {
+                Objects.requireNonNull(c);
+                if (isDetached()) return super.removeAll(c);
+                boolean modified = false;
+                for (Object e : c) modified |= remove(e);
+                return modified;
+            }
+
+            @Override public boolean retainAll(Collection<?> c) {
+                Objects.requireNonNull(c);
+                synchronized (state) {
+                    if (isDetached()) return super.retainAll(c);
+                    state.taintAll();
+                    return (boolean) Boundary.counted("java/util/Collection", "retainAll",
+                            "(Ljava/util/Collection;)Z", boolean.class);
+                }
+            }
+
+            @Override public boolean removeIf(Predicate<? super Object> filter) {
+                Objects.requireNonNull(filter);
+                synchronized (state) {
+                    if (isDetached()) return super.removeIf(filter);
+                    state.taintAll();
+                    return (boolean) Boundary.counted("java/util/Collection", "removeIf",
+                            "(Ljava/util/function/Predicate;)Z", boolean.class);
+                }
+            }
+
+            @Override public Spliterator<Object> spliterator() {
+                synchronized (state) {
+                    if (wholeTableCounted()) {
+                        return (Spliterator<Object>) Boundary.counted("java/util/Collection", "spliterator",
+                                "()Ljava/util/Spliterator;", Spliterator.class);
+                    }
+                }
+                return super.spliterator();
+            }
+
             @Override public Iterator<Object> iterator() {
                 synchronized (state) {
-                    if (anyTainted()) {
+                    if (wholeTableCounted()) {
                         return (Iterator<Object>) Boundary.counted("java/util/Collection", "iterator",
                                 "()Ljava/util/Iterator;", Iterator.class);
                     }
@@ -1019,6 +1436,7 @@ final class SystemProperties {
                                 return;
                             }
                             delegate.remove();
+                            if (!isDetached()) writeThroughRemove(lastKey);
                             hasLast = false;
                         }
                     }

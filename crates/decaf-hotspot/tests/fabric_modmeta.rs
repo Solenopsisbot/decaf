@@ -1848,3 +1848,187 @@ public final class LoaderProbe implements ModInitializer {
         "{args_rep}"
     );
 }
+
+/// calls-r3 review (B1 + P1): parent-loaded library property readers (Log4j `PropertiesUtil`,
+/// Guava `StandardSystemProperty`, commons-lang3 `SystemUtils`/`SystemProperties`, Netty
+/// `SystemPropertyUtil`) must observe mod-owned (c) writes via write-through, match direct
+/// `System.getProperty` on (a) intrinsic keys, count (b) launch-dependent keys (never leaking
+/// Decaf's classpath, cwd, or `decaf.rewrite.cache`), and never leak (c) writes across launches.
+#[test]
+fn parent_library_property_readers_follow_overlay_and_launch_key_policy() {
+    let Some(inputs) = inputs() else { return };
+    let work = work("lib-sysprops");
+    let cp = format!("{}:{}", inputs.loader.to_str().unwrap(), inputs.cp);
+    let src = work.0.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("LibPropsProbe.java"),
+        r#"package libprops;
+
+import com.google.common.base.StandardSystemProperty;
+import io.netty.util.internal.SystemPropertyUtil;
+import java.util.Objects;
+import org.apache.commons.lang3.SystemProperties;
+import org.apache.commons.lang3.SystemUtils;
+import org.apache.logging.log4j.util.PropertiesUtil;
+
+public final class LibPropsProbe {
+    public static Object kept;
+
+    static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+
+    public static void writeThroughAndIntrinsicMatch() {
+        // (a) Intrinsic keys agree across direct System.getProperty, Guava, commons-lang3, and Log4j.
+        String osArch = System.getProperty("os.arch");
+        String javaVer = System.getProperty("java.version");
+        check(osArch != null && !osArch.isEmpty(), "os.arch missing");
+        check(javaVer != null && !javaVer.isEmpty(), "java.version missing");
+        check(Objects.equals(osArch, StandardSystemProperty.OS_ARCH.value()), "guava os.arch");
+        check(Objects.equals(javaVer, StandardSystemProperty.JAVA_VERSION.value()), "guava java.version");
+        check(Objects.equals(osArch, SystemUtils.OS_ARCH), "lang3 SystemUtils.OS_ARCH");
+        check(Objects.equals(javaVer, SystemUtils.JAVA_VERSION), "lang3 SystemUtils.JAVA_VERSION");
+        check(Objects.equals(osArch, SystemProperties.getOsArch()), "lang3 SystemProperties.getOsArch");
+        check(Objects.equals(osArch, PropertiesUtil.getProperties().getStringProperty("os.arch")), "log4j os.arch");
+
+        // (c) Mod-owned write-through: visible immediately to Log4j PropertiesUtil and commons-lang3 SystemProperties.
+        System.setProperty("mymod.k", "v");
+        check("v".equals(PropertiesUtil.getProperties().getStringProperty("mymod.k")), "log4j saw mymod.k");
+        check(PropertiesUtil.getProperties().hasProperty("mymod.k"), "log4j hasProperty mymod.k");
+        check("v".equals(SystemProperties.getProperty("mymod.k")), "lang3 saw mymod.k");
+
+        // Clearing removes from both overlay and host System.props; then set a sentinel to verify
+        // cross-launch reset() cleans up host System.props at launch end.
+        check("v".equals(System.clearProperty("mymod.k")), "clear mymod.k");
+        check(PropertiesUtil.getProperties().getStringProperty("mymod.k") == null, "log4j cleared");
+        System.setProperty("mymod.leaked_across_launch", "must-not-survive");
+    }
+
+    public static void verifyCrossLaunchClean() {
+        check(System.getProperty("mymod.leaked_across_launch") == null, "direct saw leaked key");
+        check(
+                PropertiesUtil.getProperties().getStringProperty("mymod.leaked_across_launch") == null,
+                "log4j saw leaked key");
+    }
+
+    public static void guavaClassPathCounted() { kept = StandardSystemProperty.JAVA_CLASS_PATH.value(); }
+    public static void guavaUserDirCounted() { kept = StandardSystemProperty.USER_DIR.value(); }
+    public static void lang3UserDirFieldCounted() { kept = SystemUtils.USER_DIR; }
+    public static void lang3ClassPathFieldCounted() { kept = SystemUtils.JAVA_CLASS_PATH; }
+    public static void lang3UserDirReflectCounted() throws Exception {
+        kept = SystemUtils.class.getField("USER_DIR").get(null).toString();
+    }
+    public static void lang3GetUserDirCounted() { kept = SystemUtils.getUserDir(); }
+    public static void lang3PropsGetUserDirCounted() { kept = SystemProperties.getUserDir(); }
+    public static void lang3PropsGetClassPathCounted() { kept = SystemProperties.getProperty("java.class.path"); }
+    public static void log4jDecafCacheCounted() {
+        kept = PropertiesUtil.getProperties().getStringProperty("decaf.rewrite.cache");
+    }
+    public static void log4jFormatMsgCounted() {
+        kept = PropertiesUtil.getProperties().getStringProperty("log4j2.formatMsgNoLookups");
+    }
+    public static void log4jUpperPrefixCounted() {
+        kept = PropertiesUtil.getProperties().getStringProperty("Log4jDefaultStatusLevel");
+    }
+    public static void nettyUtilCounted() {
+        System.setProperty("mymod.k", "v");
+        kept = SystemPropertyUtil.get("mymod.k");
+    }
+}
+"#,
+    )
+    .unwrap();
+    let classes = work.0.join("classes");
+    javac(&["-cp", &cp], &[src.join("LibPropsProbe.java")], &classes);
+    let bytes = fs::read(classes.join("libprops/LibPropsProbe.class")).unwrap();
+
+    let make_jar = |name: &str| {
+        let path = work.0.join(format!("libprops-{name}.jar"));
+        let meta = format!(
+            r#"{{"schemaVersion":1,"id":"libprops","version":"1.0.0","entrypoints":{{"main":["libprops.LibPropsProbe::{name}"]}}}}"#
+        );
+        fs::write(
+            &path,
+            jar(&[
+                ("fabric.mod.json", meta.into_bytes()),
+                ("libprops/LibPropsProbe.class", bytes.clone()),
+            ]),
+        )
+        .unwrap();
+        path
+    };
+
+    // 1. Positive (B1 + P1): intrinsic agreement + write-through visibility across Log4j & lang3.
+    let ok_jar = make_jar("writeThroughAndIntrinsicMatch");
+    let rep = launch(&inputs, "main", &[ok_jar]);
+    assert_eq!(rep["verdict"], "ran-clean", "{rep}");
+    assert_eq!(counted(&rep), BTreeMap::new(), "{rep}");
+
+    // 2. Positive (B1 isolation): a second launch sees none of the first launch's write-through keys.
+    let clean_jar = make_jar("verifyCrossLaunchClean");
+    let rep2 = launch(&inputs, "main", &[clean_jar]);
+    assert_eq!(rep2["verdict"], "ran-clean", "{rep2}");
+    assert_eq!(counted(&rep2), BTreeMap::new(), "{rep2}");
+
+    // 3. Negative (P1 + B1): every launch-dependent library read and Netty SystemPropertyUtil counts.
+    for (entry, expected_key) in [
+        (
+            "guavaClassPathCounted",
+            "com/google/common/base/StandardSystemProperty#value()Ljava/lang/String;",
+        ),
+        (
+            "guavaUserDirCounted",
+            "com/google/common/base/StandardSystemProperty#value()Ljava/lang/String;",
+        ),
+        (
+            "lang3UserDirFieldCounted",
+            "org/apache/commons/lang3/SystemUtils#USER_DIRLjava/lang/String;",
+        ),
+        (
+            "lang3ClassPathFieldCounted",
+            "org/apache/commons/lang3/SystemUtils#JAVA_CLASS_PATHLjava/lang/String;",
+        ),
+        (
+            "lang3UserDirReflectCounted",
+            "java/lang/reflect/Field#get(Ljava/lang/Object;)Ljava/lang/Object;",
+        ),
+        (
+            "lang3GetUserDirCounted",
+            "org/apache/commons/lang3/SystemUtils#getUserDir()Ljava/io/File;",
+        ),
+        (
+            "lang3PropsGetUserDirCounted",
+            "org/apache/commons/lang3/SystemProperties#getUserDir()Ljava/lang/String;",
+        ),
+        (
+            "lang3PropsGetClassPathCounted",
+            "org/apache/commons/lang3/SystemProperties#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "log4jDecafCacheCounted",
+            "org/apache/logging/log4j/util/PropertiesUtil#getStringProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "log4jFormatMsgCounted",
+            "org/apache/logging/log4j/util/PropertiesUtil#getStringProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "log4jUpperPrefixCounted",
+            "org/apache/logging/log4j/util/PropertiesUtil#getStringProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "nettyUtilCounted",
+            "io/netty/util/internal/SystemPropertyUtil#get(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+    ] {
+        let j = make_jar(entry);
+        let rep = launch(&inputs, "main", &[j]);
+        assert_eq!(rep["verdict"], "refused", "{entry}: {rep}");
+        assert!(
+            counted(&rep).contains_key(expected_key),
+            "{entry}: expected {expected_key} in {:?}",
+            counted(&rep)
+        );
+    }
+}

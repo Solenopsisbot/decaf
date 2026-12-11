@@ -3431,10 +3431,11 @@ mod tests {
                 )
             });
             if method == "propertySetter" {
-                // hotspot-calls-r2: mod-owned keys run against the per-launch SystemProperties
-                // overlay (exact JDK 25 answer, 0 counts), while the frozen interpreter still
-                // counts `System#setProperty` and answers `"null"`. Decaf's own JVM `System.props`
-                // must stay completely untouched.
+                // hotspot-calls-r3 (B1): mod-owned keys run against the per-launch
+                // SystemProperties overlay AND write through to host System.props so
+                // parent-loaded libraries see mod writes during the session; reset() restores
+                // host System.props cleanly at session end. The frozen interpreter still counts
+                // `System#setProperty` and answers `"null"`.
                 assert_eq!(actual, Ok(Some("changed".into())));
                 assert!(hotspot_counts.is_empty(), "{hotspot_counts:?}");
                 assert!(refusals.is_empty(), "{refusals:?}");
@@ -3450,9 +3451,11 @@ mod tests {
                     .l()
                     .unwrap();
                 assert!(
-                    host_val.is_null(),
-                    "mod System.setProperty leaked into host JVM System.props"
+                    !host_val.is_null(),
+                    "mod System.setProperty must write through to host System.props during session"
                 );
+                let host_str: String = env.get_string((&host_val).into()).unwrap().into();
+                assert_eq!(host_str, "changed");
                 assert!(matches!(reference, Ok(Value::Ref(Some(ref s))) if s == "null"));
                 assert_eq!(
                     interpreter_counts,
@@ -3462,6 +3465,25 @@ mod tests {
                         1
                     )]
                 );
+                continue;
+            }
+            if method == "ambientProperties" {
+                // hotspot-calls-r3 (P1): `user.dir` is launch-dependent (b) and counts on read,
+                // refusing at return (String has no placeholder), whereas the frozen interpreter
+                // still answers its fake 8-key seed `/horizon/game|Linux|1`.
+                assert!(
+                    matches!(actual, Err(ref msg) if msg.contains("java/lang/System#getProperty")),
+                    "expected ambientProperties to refuse on launch-dependent user.dir, got {actual:?}"
+                );
+                assert_eq!(
+                    hotspot_counts,
+                    [(
+                        "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;"
+                            .to_owned(),
+                        1
+                    )]
+                );
+                assert!(matches!(reference, Ok(Value::Ref(Some(ref s))) if s == expected));
                 continue;
             }
             if method == "getInteger" {
@@ -3858,6 +3880,23 @@ mod tests {
         assert!(!Path::new("config/decaf-hotspot-sandbox-probe.txt").exists());
         assert!(differences.is_empty(), "{}", differences.join("\n"));
         drop(installation);
+        // hotspot-calls-r3 (B1): dropping the bridge installation runs Bridge.resetHandles() ->
+        // SystemProperties.reset(), restoring host System.props cleanly at session end.
+        let host_key = env.new_string("decaf.h6.absent").unwrap();
+        let after_drop = env
+            .call_static_method(
+                "java/lang/System",
+                "getProperty",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&host_key)],
+            )
+            .unwrap()
+            .l()
+            .unwrap();
+        assert!(
+            after_drop.is_null(),
+            "Installation::drop must restore host System.props at session end"
+        );
         attachment.detach().unwrap();
         // SAFETY: the test has released bridge state and its only attachment.
         unsafe { owner.take().unwrap().destroy() }.unwrap();

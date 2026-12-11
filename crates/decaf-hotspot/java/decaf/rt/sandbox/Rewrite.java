@@ -114,7 +114,7 @@ public final class Rewrite {
     public boolean fastNeeds(CodeElement element) {
         if (placeholderUse(element)) return true;
         return switch (element) {
-            case FieldInstruction f -> consoleField(f) || deniedField(f);
+            case FieldInstruction f -> consoleField(f) || deniedField(f) || countedLibraryField(f);
             case TypeCheckInstruction t -> executorCast(t);
             case LoadConstantInstruction c -> unsafeConstant(c.constantValue());
             // H6: a construction of a modelled JDK stream class is swapped for its stand-in
@@ -317,6 +317,15 @@ public final class Rewrite {
             case FieldInstruction f when deniedField(f) -> {
                 refuse(code, f.owner().asInternalName() + "#" + f.name().stringValue()
                         + ":" + f.type().stringValue());
+                return true;
+            }
+            case FieldInstruction f when countedLibraryField(f) -> {
+                code.ldc(f.owner().asInternalName());
+                code.ldc(f.name().stringValue());
+                code.ldc(f.type().stringValue());
+                code.invokestatic(BOUNDARY, "countedField",
+                        MethodTypeDesc.of(CD_Object, CD_String, CD_String, CD_String));
+                code.checkcast(f.typeSymbol());
                 return true;
             }
             case LoadConstantInstruction c when unsafeConstant(c.constantValue()) -> {
@@ -886,6 +895,13 @@ public final class Rewrite {
                 owner.startsWith("decaf/rt/") ||
                 owner.equals("java/lang/System") && Policy.direct(owner, f.name().stringValue(),
                         f.type().stringValue()) == Action.REFUSE;
+    }
+
+    private static boolean countedLibraryField(FieldInstruction f) {
+        return f.opcode() == Opcode.GETSTATIC
+                && f.owner().asInternalName().equals("org/apache/commons/lang3/SystemUtils")
+                && LibraryPolicy.library("org/apache/commons/lang3/SystemUtils")
+                && LibraryPolicy.isCountedSystemUtilsField(f.name().stringValue());
     }
 
     private static boolean unsafeConstant(ConstantDesc value) {

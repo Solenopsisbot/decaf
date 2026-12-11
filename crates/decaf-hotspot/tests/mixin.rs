@@ -1860,7 +1860,8 @@ fn plugin_decision_from_a_placeholder_refuses_the_selection() {
             "demo/Plug.java",
             &plugin(
                 "",
-                r#"return Integer.getInteger("java.specification.version") != null;"#,
+                // Launch-dependent `(b)` property (`max.bg.threads`): counted on both runtimes.
+                r#"return Integer.getInteger("max.bg.threads") != null;"#,
             ),
         ),
         ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),

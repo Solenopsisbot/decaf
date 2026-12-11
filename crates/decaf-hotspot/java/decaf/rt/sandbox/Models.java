@@ -134,7 +134,7 @@ final class Models {
         if (owner.equals("java/lang/System")) {
             if (name.equals("getProperty") || name.equals("getProperties")
                     || name.equals("setProperty") || name.equals("clearProperty")
-                    || name.equals("setProperties")) {
+                    || name.equals("setProperties") || name.equals("lineSeparator")) {
                 return SystemProperties.invoke(loader, owner, name, desc, args);
             }
             return system(loader, owner, name, desc, args);

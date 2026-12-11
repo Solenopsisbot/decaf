@@ -52,6 +52,7 @@ public final class Entrypoints {
         containerClass = null;
         realLoader = null;
         decaf.rt.sandbox.JarRoots.reset();
+        decaf.rt.sandbox.SystemProperties.reset();
     }
 
     public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,

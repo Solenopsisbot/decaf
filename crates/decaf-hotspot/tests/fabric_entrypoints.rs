@@ -2479,12 +2479,27 @@ public class SysPropsOracle {
         System.setProperty("rx3.io-keep-alive-time", "bad");
         sb.append("lBad=").append(Long.getLong("rx3.io-keep-alive-time", Long.valueOf(12L))).append('\n');
 
-        // 4. Live System.getProperties() identity, getClass, iteration, views, load, clone
+        // 4. Live System.getProperties() identity, getClass, per-key views, load, intrinsic reads
         Properties props = System.getProperties();
         sb.append("same=").append(props == System.getProperties()).append('\n');
         sb.append("cls=").append(props.getClass().getName()).append('\n');
         Function<Object, Class<?>> classFn = Object::getClass;
         sb.append("fnCls=").append(classFn.apply(props).getName()).append('\n');
+
+        // (a) JVM- and machine-intrinsic keys match the embedded JDK 25 verbatim.
+        sb.append("osArch=").append(System.getProperty("os.arch")).append('\n');
+        sb.append("osName=").append(System.getProperty("os.name")).append('\n');
+        sb.append("javaVer=").append(System.getProperty("java.version")).append('\n');
+        sb.append("javaSpec=").append(System.getProperty("java.specification.version")).append('\n');
+        sb.append("javaSpecInt=").append(Integer.getInteger("java.specification.version")).append('\n');
+        sb.append("javaVm=").append(System.getProperty("java.vm.name")).append('\n');
+        sb.append("javaHome=").append(System.getProperty("java.home")).append('\n');
+        sb.append("fileEnc=").append(System.getProperty("file.encoding")).append('\n');
+        sb.append("pathSep=").append(System.getProperty("path.separator")).append('\n');
+        sb.append("lineSepLen=").append(System.lineSeparator().length()).append('\n');
+        sb.append("propsOsArch=").append(props.getProperty("os.arch")).append('\n');
+        sb.append("propsHasOsArch=").append(props.containsKey("os.arch")).append('\n');
+        sb.append("propsKeySetHasOsArch=").append(props.keySet().contains("os.arch")).append('\n');
 
         props.setProperty("fancymenu.afma.temp_dir", "/horizon/game/config/afma");
         sb.append("pToSys=").append(System.getProperty("fancymenu.afma.temp_dir")).append('\n');
@@ -2493,29 +2508,11 @@ public class SysPropsOracle {
 
         props.load(new StringReader("mymod.loaded=42\nmymod.iter=hello\n"));
         sb.append("loaded=").append(Integer.getInteger("mymod.loaded", 0)).append('\n');
-        TreeMap<String, String> modEntries = new TreeMap<>();
-        for (Map.Entry<Object, Object> e : props.entrySet()) {
-            if (e.getKey() instanceof String k && k.startsWith("mymod.")) {
-                modEntries.put(k, String.valueOf(e.getValue()));
-            }
-        }
-        sb.append("iter=").append(modEntries).append('\n');
         sb.append("ksRm=").append(props.keySet().remove("mymod.loaded")).append('\n');
         sb.append("afterKsRm=").append(System.getProperty("mymod.loaded")).append('\n');
-
-        props.setProperty("mymod.view", "v1");
-        for (Map.Entry<Object, Object> e : props.entrySet()) {
-            if ("mymod.view".equals(e.getKey())) e.setValue("v2");
-        }
-        sb.append("entrySet=").append(System.getProperty("mymod.view")).append('\n');
-        sb.append("valRm=").append(props.values().remove("v2")).append('\n');
-        sb.append("afterValRm=").append(System.getProperty("mymod.view")).append('\n');
-
-        Properties copy = (Properties) props.clone();
-        sb.append("cloneDiff=").append(copy != props).append('\n');
-        sb.append("cloneCls=").append(copy.getClass().getName()).append('\n');
-        copy.setProperty("mymod.onlyClone", "yes");
-        sb.append("cloneIsolated=").append(System.getProperty("mymod.onlyClone")).append('\n');
+        sb.append("esHas=").append(props.entrySet().contains(Map.entry("mymod.iter", "hello"))).append('\n');
+        sb.append("esRm=").append(props.entrySet().remove(Map.entry("mymod.iter", "hello"))).append('\n');
+        sb.append("afterEsRm=").append(System.getProperty("mymod.iter")).append('\n');
 
         // 5. Exact checkKey / null-value / non-String ClassCastException behavior
         try { System.setProperty(null, "a"); sb.append("setNull=no\n"); }
@@ -2550,6 +2547,11 @@ public class SysPropsOracle {
         sb.append("resetOldKept=").append(beforeNull.getProperty("mymod.beforeReset")).append('\n');
         beforeNull.setProperty("mymod.onDetached", "detached");
         sb.append("detachedNoLeak=").append(System.getProperty("mymod.onDetached")).append('\n');
+        // Detached Properties supports whole-table ops (clone, clear) without affecting live System props.
+        Properties copy = (Properties) beforeNull.clone();
+        sb.append("cloneDiff=").append(copy != beforeNull).append('\n');
+        sb.append("cloneCls=").append(copy.getClass().getName()).append('\n');
+        sb.append("cloneVal=").append(copy.getProperty("mymod.onDetached")).append('\n');
         beforeNull.clear();
         afterNull.setProperty("mymod.afterReset", "fresh");
         sb.append("afterResetLive=").append(System.getProperty("mymod.afterReset")).append('\n');
@@ -2565,6 +2567,8 @@ public class SysPropsOracle {
     let src = write(
         &work.0.join("p/SysProps.java"),
         r##"package p;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.io.StringReader;
 import java.util.Properties;
 public class SysProps {
@@ -2578,9 +2582,6 @@ public class SysProps {
         if (!actual.equals(expected)) {
             throw new AssertionError("mismatch vs real JDK 25:\n--- ACTUAL ---\n" + actual + "\n--- EXPECTED ---\n" + expected);
         }
-        // Also verify initial seeded launch properties survive setProperties(null)
-        if (!"/horizon/game".equals(System.getProperty("user.dir"))) throw new AssertionError("user.dir");
-        if (!"Linux".equals(System.getProperty("os.name"))) throw new AssertionError("os.name");
     }
 
     public static void writerMod() {
@@ -2603,6 +2604,7 @@ public class SysProps {
         if (System.getProperty("mod.shared.live") != null) throw new AssertionError("reset");
     }
 
+    // (b) Launch-dependent / reserved writes
     public static void reservedNetty() { System.setProperty("io.netty.allocator.maxOrder", "9"); }
     public static void reservedHeadless() { System.setProperty("java.awt.headless", "false"); }
     public static void reservedAwt() { System.setProperty("awt.useSystemAAFontSettings", "lcd"); }
@@ -2611,9 +2613,34 @@ public class SysProps {
     public static void reservedFabricApiClear() { System.clearProperty("fabric-api.datagen"); }
     public static void reservedUserDir() { System.setProperty("user.dir", "/tmp"); }
     public static void reservedDecaf() { System.setProperty("decaf.rewrite.cache", "off"); }
-    public static void reservedGetInteger() { kept = Integer.getInteger("java.specification.version"); }
+    public static void reservedJnaSet() { System.setProperty("jna.tmpdir", "/tmp/jna"); }
+    public static void reservedJnaClear() { System.clearProperty("jna.tmpdir"); }
+    public static void reservedIntrinsicWrite() { System.setProperty("os.arch", "fake"); }
     public static void reservedGetIntegerNetty() { kept = Integer.getInteger("io.netty.allocator.maxOrder", 9); }
     public static void reservedGetLong() { kept = Long.getLong("sun.misc.reserved", 1L); }
+
+    // (b) Launch-dependent reads (P1 + B2)
+    public static void readUserDir() { kept = System.getProperty("user.dir"); }
+    public static void readClassPath() { kept = System.getProperty("java.class.path"); }
+    public static void readJnaTmpdir() { kept = System.getProperty("jna.tmpdir"); }
+    public static void readHeadlessBool() { kept = Boolean.getBoolean("java.awt.headless"); }
+    public static void readLog4jNoLookups() { kept = System.getProperty("log4j2.formatMsgNoLookups"); }
+    public static void readMixinService() { kept = System.getProperty("mixin.service"); }
+    public static void readPropsUserDir() { kept = System.getProperties().getProperty("user.dir"); }
+    public static void readPropsContainsClassPath() { kept = System.getProperties().containsKey("java.class.path"); }
+
+    // Whole-table views on attached System.getProperties() (P1)
+    public static void wholeSize() { kept = System.getProperties().size(); }
+    public static void wholeStringPropNames() { kept = System.getProperties().stringPropertyNames().size(); }
+    public static void wholeKeySetIter() { kept = System.getProperties().keySet().iterator().hasNext(); }
+    public static void wholeEntrySetIter() { kept = System.getProperties().entrySet().iterator().hasNext(); }
+    public static void wholeValuesIter() { kept = System.getProperties().values().iterator().hasNext(); }
+    public static void wholeToString() { kept = System.getProperties().toString(); }
+    public static void wholeEquals() { kept = System.getProperties().equals(new Properties()); }
+    public static void wholeHashCode() { kept = System.getProperties().hashCode(); }
+    public static void wholeClone() { kept = System.getProperties().clone().toString(); }
+    public static void wholeList() { System.getProperties().list(new PrintStream(new ByteArrayOutputStream())); }
+    public static void wholeStoreToXml() throws Exception { System.getProperties().storeToXML(new ByteArrayOutputStream(), "c"); }
 
     public static void propsSetReservedThenRead() {
         System.getProperties().setProperty("io.netty.allocator.maxOrder", "9");
@@ -2684,8 +2711,8 @@ public class SysProps {
         path
     };
 
-    // 1. Positive (real-JVM oracle): every mod-owned overlay operation + setProperties(null) matches
-    //    real JDK 25 verbatim with 0 counts.
+    // 1. Positive (real-JVM oracle): every (a) intrinsic read + (c) mod-owned overlay operation +
+    //    setProperties(null) matches real JDK 25 verbatim with 0 counts.
     let ok = mod_jar("ok.jar", "sysprops", "p.SysProps::oracleMatch");
     let census = launch(&rt, &[&ok], "main", true);
     assert_eq!(census["verdict"], "ran-clean", "{census}");
@@ -2698,67 +2725,207 @@ public class SysProps {
     assert_eq!(cross["verdict"], "ran-clean", "{cross}");
     assert_eq!(cross["counted_calls"], json!({}), "{cross}");
 
-    // 3. Negative: reserved setProperty / clearProperty / getInteger / getLong count and refuse at return.
-    for (file, entry, expected_count) in [
+    // 3. Negative: (b) launch/reserved writes (including B2 jna.tmpdir) & (a) intrinsic writes &
+    //    (b) launch-dependent reads (P1) count cleanly.
+    for (file, entry, expected_count, expect_refused) in [
         (
             "netty.jar",
             "p.SysProps::reservedNetty",
             "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
         ),
         (
             "headless.jar",
             "p.SysProps::reservedHeadless",
             "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
         ),
         (
             "awt.jar",
             "p.SysProps::reservedAwt",
             "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
         ),
         (
             "bg.jar",
             "p.SysProps::reservedBgThreads",
             "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
         ),
         (
             "fabric.jar",
             "p.SysProps::reservedFabric",
             "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
         ),
         (
             "fabricapi-clear.jar",
             "p.SysProps::reservedFabricApiClear",
             "java/lang/System#clearProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
         ),
         (
             "userdir.jar",
             "p.SysProps::reservedUserDir",
             "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
         ),
         (
             "decaf.jar",
             "p.SysProps::reservedDecaf",
             "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
         ),
         (
-            "int-java.jar",
-            "p.SysProps::reservedGetInteger",
-            "java/lang/Integer#getInteger(Ljava/lang/String;)Ljava/lang/Integer;",
+            "jna-set.jar",
+            "p.SysProps::reservedJnaSet",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "jna-clear.jar",
+            "p.SysProps::reservedJnaClear",
+            "java/lang/System#clearProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "intrinsic-write.jar",
+            "p.SysProps::reservedIntrinsicWrite",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
         ),
         (
             "int-netty.jar",
             "p.SysProps::reservedGetIntegerNetty",
             "java/lang/Integer#getInteger(Ljava/lang/String;I)Ljava/lang/Integer;",
+            true,
         ),
         (
             "long-sun.jar",
             "p.SysProps::reservedGetLong",
             "java/lang/Long#getLong(Ljava/lang/String;J)Ljava/lang/Long;",
+            true,
+        ),
+        (
+            "read-userdir.jar",
+            "p.SysProps::readUserDir",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-classpath.jar",
+            "p.SysProps::readClassPath",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-jnatmp.jar",
+            "p.SysProps::readJnaTmpdir",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-headless.jar",
+            "p.SysProps::readHeadlessBool",
+            "java/lang/Boolean#getBoolean(Ljava/lang/String;)Z",
+            false,
+        ),
+        (
+            "read-log4j.jar",
+            "p.SysProps::readLog4jNoLookups",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-mixin.jar",
+            "p.SysProps::readMixinService",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-props-userdir.jar",
+            "p.SysProps::readPropsUserDir",
+            "java/util/Properties#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-props-cp.jar",
+            "p.SysProps::readPropsContainsClassPath",
+            "java/util/Properties#containsKey(Ljava/lang/Object;)Z",
+            false,
+        ),
+        // Whole-table views on attached System.getProperties() (P1)
+        (
+            "whole-size.jar",
+            "p.SysProps::wholeSize",
+            "java/util/Properties#size()I",
+            false,
+        ),
+        (
+            "whole-spn.jar",
+            "p.SysProps::wholeStringPropNames",
+            "java/util/Properties#stringPropertyNames()Ljava/util/Set;",
+            true,
+        ),
+        (
+            "whole-ks-iter.jar",
+            "p.SysProps::wholeKeySetIter",
+            "java/util/Set#iterator()Ljava/util/Iterator;",
+            true,
+        ),
+        (
+            "whole-es-iter.jar",
+            "p.SysProps::wholeEntrySetIter",
+            "java/util/Set#iterator()Ljava/util/Iterator;",
+            true,
+        ),
+        (
+            "whole-vs-iter.jar",
+            "p.SysProps::wholeValuesIter",
+            "java/util/Collection#iterator()Ljava/util/Iterator;",
+            true,
+        ),
+        (
+            "whole-tostring.jar",
+            "p.SysProps::wholeToString",
+            "java/util/Properties#toString()Ljava/lang/String;",
+            true,
+        ),
+        (
+            "whole-equals.jar",
+            "p.SysProps::wholeEquals",
+            "java/util/Properties#equals(Ljava/lang/Object;)Z",
+            false,
+        ),
+        (
+            "whole-hashcode.jar",
+            "p.SysProps::wholeHashCode",
+            "java/util/Properties#hashCode()I",
+            false,
+        ),
+        (
+            "whole-clone.jar",
+            "p.SysProps::wholeClone",
+            "java/util/Properties#clone()Ljava/lang/Object;",
+            true,
+        ),
+        (
+            "whole-list.jar",
+            "p.SysProps::wholeList",
+            "java/util/Properties#list(Ljava/io/PrintStream;)V",
+            false,
+        ),
+        (
+            "whole-xml.jar",
+            "p.SysProps::wholeStoreToXml",
+            "java/util/Properties#storeToXML(Ljava/io/OutputStream;Ljava/lang/String;)V",
+            false,
         ),
     ] {
         let j = mod_jar(file, "sysprops", entry);
         let census = launch(&rt, &[&j], "main", true);
-        assert_eq!(census["verdict"], "refused", "{file}: {census}");
+        let expected_verdict = if expect_refused { "refused" } else { "hollow" };
+        assert_eq!(census["verdict"], expected_verdict, "{file}: {census}");
         assert!(
             census["counted_calls"].get(expected_count).is_some(),
             "{file}: expected count {expected_count} in {census}"

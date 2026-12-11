@@ -139,6 +139,8 @@ final class LibraryPolicy {
                 if (gameLoggingState(owner, name)) yield counted(name);
                 // A marker lookup by name counts for the names the game links (GameMarkers).
                 if (GameMarkers.lookup(owner, name)) yield Action.MODEL;
+                Action propAction = libraryPropertyAction(owner, name, type);
+                if (propAction != null) yield propAction;
                 int slash = owner.lastIndexOf('/');
                 if (!LibraryMembers.analysed(owner.substring(0, Math.max(slash, 0)))) yield counted(name);
                 yield LibraryMembers.action(owner, name, type);
@@ -247,6 +249,117 @@ final class LibraryPolicy {
      */
     static boolean guarded(String owner) {
         return GAME_LOGGING_HANDLES.contains(owner) || owner.startsWith("org/apache/logging/log4j/core/");
+    }
+
+    /**
+     * calls-r3 review (B1 + P1): parent-loaded library property readers must enforce the exact
+     * same (a) intrinsic-exact / (b) launch-counted / (c) mod-owned write-through rule as direct
+     * {@code System.getProperty} calls. Returns {@code null} when {@code owner#name} is not one
+     * of the library property-reading surfaces.
+     */
+    static Action libraryPropertyAction(String owner, String name, String type) {
+        return switch (owner) {
+            case "com/google/common/base/StandardSystemProperty" ->
+                    (name.equals("value") || name.equals("toString")) && type.equals("()Ljava/lang/String;")
+                            ? Action.GUARD : null;
+            case "org/apache/commons/lang3/SystemUtils" -> switch (name) {
+                case "getUserDir", "getUserDirPath", "isJavaAwtHeadless",
+                        "getEnvironmentVariable", "getHostName" -> Action.COUNT;
+                case "getJavaHome", "getJavaHomePath", "getJavaIoTmpDir", "getJavaIoTmpDirPath",
+                        "getUserHome", "getUserHomePath", "getUserName" -> Action.GUARD;
+                default -> null;
+            };
+            case "org/apache/commons/lang3/SystemProperties" -> {
+                if (name.equals("<init>")) yield null;
+                if (name.equals("getProperty") || name.equals("getBoolean") || name.equals("getInt")
+                        || name.equals("getLong") || name.equals("getPath") || name.equals("isPropertySet")) {
+                    yield Action.GUARD;
+                }
+                if (lang3IntrinsicPropertyKey(name) != null) yield Action.GUARD;
+                if (name.startsWith("get")) yield Action.COUNT;
+                yield null;
+            }
+            case "org/apache/logging/log4j/util/PropertiesUtil" -> switch (name) {
+                case "getSystemProperties" -> Action.COUNT;
+                case "hasProperty", "getBooleanProperty", "getCharsetProperty", "getDoubleProperty",
+                        "getIntegerProperty", "getLongProperty", "getDurationProperty",
+                        "getStringProperty", "isOsWindows" -> Action.GUARD;
+                default -> null;
+            };
+            case "org/apache/logging/log4j/util/SystemPropertiesPropertySource" -> switch (name) {
+                case "getSystemProperty", "getProperty", "containsProperty" -> Action.GUARD;
+                case "forEach", "getPropertyNames", "provider" -> Action.COUNT;
+                default -> null;
+            };
+            case "org/apache/logging/log4j/util/EnvironmentPropertySource" ->
+                    name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+            default -> null;
+        };
+    }
+
+    /**
+     * Launch-dependent (b) static fields of {@code org.apache.commons.lang3.SystemUtils}.
+     * {@code Rewrite} rewrites {@code GETSTATIC} on these fields to {@code Boundary.countedField},
+     * and {@code Boundary.memberAction} counts reflective {@code Field#get} on them.
+     */
+    static boolean isCountedSystemUtilsField(String fieldName) {
+        return switch (fieldName) {
+            case "USER_DIR", "JAVA_CLASS_PATH", "JAVA_LIBRARY_PATH", "JAVA_AWT_HEADLESS",
+                    "JAVA_AWT_FONTS", "JAVA_AWT_GRAPHICSENV", "JAVA_AWT_PRINTERJOB",
+                    "AWT_TOOLKIT", "JAVA_COMPILER", "JAVA_ENDORSED_DIRS", "JAVA_EXT_DIRS",
+                    "JAVA_UTIL_PREFS_PREFERENCES_FACTORY" -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Maps {@code org.apache.commons.lang3.SystemProperties} named zero-arg/default getters for
+     * (a) intrinsic keys to their system property name; returns {@code null} for all launch-dependent
+     * or non-intrinsic getters (which stay {@link Action#COUNT}).
+     */
+    static String lang3IntrinsicPropertyKey(String methodName) {
+        return switch (methodName) {
+            case "getFileEncoding" -> "file.encoding";
+            case "getFileSeparator" -> "file.separator";
+            case "getJavaClassVersion" -> "java.class.version";
+            case "getJavaHome" -> "java.home";
+            case "getJavaIoTmpdir" -> "java.io.tmpdir";
+            case "getJavaRuntimeName" -> "java.runtime.name";
+            case "getJavaRuntimeVersion" -> "java.runtime.version";
+            case "getJavaSpecificationMaintenanceVersion" -> "java.specification.maintenance.version";
+            case "getJavaSpecificationName" -> "java.specification.name";
+            case "getJavaSpecificationVendor" -> "java.specification.vendor";
+            case "getJavaSpecificationVersion" -> "java.specification.version";
+            case "getJavaVendor" -> "java.vendor";
+            case "getJavaVendorUrl" -> "java.vendor.url";
+            case "getJavaVendorVersion" -> "java.vendor.version";
+            case "getJavaVersion" -> "java.version";
+            case "getJavaVersionDate" -> "java.version.date";
+            case "getJavaVmInfo" -> "java.vm.info";
+            case "getJavaVmName" -> "java.vm.name";
+            case "getJavaVmSpecificationName" -> "java.vm.specification.name";
+            case "getJavaVmSpecificationVendor" -> "java.vm.specification.vendor";
+            case "getJavaVmSpecificationVersion" -> "java.vm.specification.version";
+            case "getJavaVmVendor" -> "java.vm.vendor";
+            case "getJavaVmVersion" -> "java.vm.version";
+            case "getLineSeparator" -> "line.separator";
+            case "getNativeEncoding" -> "native.encoding";
+            case "getOsArch" -> "os.arch";
+            case "getOsName" -> "os.name";
+            case "getOsVersion" -> "os.version";
+            case "getPathSeparator" -> "path.separator";
+            case "getStdErrEncoding" -> "stderr.encoding";
+            case "getStdOutEncoding" -> "stdout.encoding";
+            case "getUserCountry" -> "user.country";
+            case "getUserHome" -> "user.home";
+            case "getUserLanguage" -> "user.language";
+            case "getUserName" -> "user.name";
+            case "getUserRegion" -> "user.region";
+            case "getUserScript" -> "user.script";
+            case "getUserTimezone" -> "user.timezone";
+            case "getUserVariant" -> "user.variant";
+            default -> null;
+        };
     }
 
     /** A counted member; a constructor has no value to count, so it refuses. */
