@@ -142,7 +142,7 @@ fn declared_entries(jar: &NativeJar) -> Vec<(String, bool)> {
 /// property of the metadata, not a reason to skip the candidate on a client;
 /// the old unconditional gate dropped every nested class from client-only
 /// mods while probing the client role.
-fn candidates_for_side(jar: &NativeJar, side: &str) -> Vec<NestedCandidate> {
+pub(crate) fn candidates_for_side(jar: &NativeJar, side: &str) -> Vec<NestedCandidate> {
     discover(jar, side, &mut |_| {})
 }
 

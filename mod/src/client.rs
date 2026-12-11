@@ -251,24 +251,17 @@ impl State {
             .collect();
         let plan = runtime::dependencies::plan(&refs);
         let imc = runtime::neoforge_imc::ImcBus::new();
-        // Every jar's mixins into another jar's classes, as the server's loader hands them over
-        // (`content::State::start_pack_interpreted`), on the client side.
-        let mut pack_targets: BTreeMap<usize, _> = {
-            let running: Vec<usize> = (0..parsed.len())
+        // The pack's mixins the interpreter cannot run, on the client side, as the server's
+        // loader checks them (`content::State::start_pack_interpreted`): a `required` config's
+        // refuses every jar, any other is counted on every jar.
+        let pack_mixins = {
+            let jars: Vec<&NativeJar> = (0..parsed.len())
                 .filter(|index| !plan.missing.contains_key(index))
+                .map(|index| parsed[index].1.as_ref())
                 .collect();
-            let jars: Vec<&NativeJar> = running
-                .iter()
-                .map(|&index| parsed[index].1.as_ref())
-                .collect();
-            running
-                .into_iter()
-                .zip(runtime::pack_mixin_targets(
-                    &jars,
-                    runtime::MixinSide::Client,
-                ))
-                .collect()
+            runtime::check_pack_mixins(&jars, runtime::MixinSide::Client)
         };
+        let pack_refusal = pack_mixins.refusal();
         let mut prepared = Vec::new();
         for &index in &plan.order {
             let (file, jar) = parsed[index].clone();
@@ -291,8 +284,12 @@ impl State {
                     (name.clone(), Arc::clone(jar))
                 })
                 .collect();
-            let targets = pack_targets.remove(&index).unwrap_or_default();
-            match prepare_jar(file, jar, &links, &imc, game_version, targets) {
+            if let Some(reason) = &pack_refusal {
+                self.refused
+                    .push(Row::refused(&file, jar_id(&jar, &file), reason.clone()));
+                continue;
+            }
+            match prepare_jar(file, jar, &links, &imc, game_version, &pack_mixins) {
                 Ok(jar) => prepared.push(jar),
                 Err(row) => self.refused.push(row),
             }
@@ -1609,7 +1606,7 @@ fn prepare_jar(
     links: &[(String, Arc<NativeJar>)],
     imc: &runtime::neoforge_imc::ImcBus,
     game_version: Option<&str>,
-    pack_targets: BTreeMap<String, Vec<(String, bool)>>,
+    pack_mixins: &runtime::PackMixins,
 ) -> Result<PreparedJar, Row> {
     let id = jar_id(&jar, &file);
     let entrypoints = jar.role_entrypoints(true);
@@ -1619,8 +1616,7 @@ fn prepare_jar(
     let is_neoforge = entrypoints.iter().any(|(kind, _)| *kind == "neoforge");
     let mut seed = StdHost::with_counted_history()
         .with_environment_type("CLIENT")
-        .with_neoforge_game_classes(is_neoforge)
-        .with_pack_mixin_targets(pack_targets);
+        .with_neoforge_game_classes(is_neoforge);
     if let Some(version) = game_version {
         seed = seed.with_game_version(version);
     }
@@ -1637,6 +1633,11 @@ fn prepare_jar(
                 format!("linking {link} failed: {error}"),
             ));
         }
+    }
+    // The pack's unapplied mixins (`runtime::check_pack_mixins`), counted before any of this
+    // jar's Java runs: the run is never clean while one of them is left out.
+    if let Err(error) = pack_mixins.count_on(&mut host) {
+        return Err(Row::refused(&file, id, error.to_string()));
     }
     Ok(PreparedJar {
         file,

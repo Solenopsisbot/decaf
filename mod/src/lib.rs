@@ -3841,13 +3841,24 @@ fn load_jar(
     imc: &runtime::neoforge_imc::ImcBus,
     game_version: Option<&str>,
 ) -> Result<LoadedJar, JarRow> {
+    // The pack is this jar and its links, checked as `content::State::start_pack_interpreted`
+    // checks a whole pack (`runtime::check_pack_mixins`).
+    let pack_mixins = {
+        let jars: Vec<&NativeJar> = std::iter::once(jar.as_ref())
+            .chain(links.iter().map(|(_, link)| link.as_ref()))
+            .collect();
+        runtime::check_pack_mixins(&jars, runtime::MixinSide::Server)
+    };
+    if let Some(reason) = pack_mixins.refusal() {
+        return Err(JarRow::refused(&file, jar_id(&jar, &file), reason));
+    }
     let mut prepared = [prepare_jar(
         file,
         jar,
         links,
         imc,
         game_version,
-        BTreeMap::new(),
+        &pack_mixins,
     )?];
     let boot = bootstrap_jars(&mut prepared);
     let [prepared] = prepared;
@@ -3892,7 +3903,7 @@ pub(crate) fn prepare_jar(
     links: &[(String, Arc<NativeJar>)],
     imc: &runtime::neoforge_imc::ImcBus,
     game_version: Option<&str>,
-    pack_targets: BTreeMap<String, Vec<(String, bool)>>,
+    pack_mixins: &runtime::PackMixins,
 ) -> Result<PreparedJar, JarRow> {
     let id = jar_id(&jar, &file);
     let entrypoints = jar.role_entrypoints(false);
@@ -3909,8 +3920,7 @@ pub(crate) fn prepare_jar(
     // `DetectedVersion` (`State::ensure_loaded`).
     let mut seed = StdHost::with_counted_history()
         .with_environment_type("SERVER")
-        .with_neoforge_game_classes(is_neoforge)
-        .with_pack_mixin_targets(pack_targets);
+        .with_neoforge_game_classes(is_neoforge);
     if let Some(version) = game_version {
         seed = seed.with_game_version(version);
     }
@@ -3930,6 +3940,11 @@ pub(crate) fn prepare_jar(
                 format!("linking {link} failed: {error}"),
             ));
         }
+    }
+    // The pack's unapplied mixins (`runtime::check_pack_mixins`), counted before any of this
+    // jar's Java runs: the run is never clean while one of them is left out.
+    if let Err(error) = pack_mixins.count_on(&mut host) {
+        return Err(JarRow::refused(&file, id, error.to_string()));
     }
     Ok(PreparedJar {
         file,

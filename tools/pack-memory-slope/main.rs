@@ -1,7 +1,7 @@
 //! Linux release benchmark. Each input line is a path to one physical pack slot.
 use horizon_native_java::{
-    BootstrapUnit, ExecutionBudget, NativeJar, StdHost, dependencies, neoforge_imc::ImcBus,
-    run_bootstrap_injectors,
+    BootstrapUnit, ExecutionBudget, MixinSide, NativeJar, PackMixins, StdHost, check_pack_mixins,
+    dependencies, neoforge_imc::ImcBus, run_bootstrap_injectors,
 };
 use std::{
     error::Error,
@@ -85,6 +85,20 @@ fn bootstrap(units: &mut [BootstrapUnit<'_>]) -> bool {
     }
 }
 
+/// The interpreter runs only mixins into Minecraft classes (`check_pack_mixins`, as the mod's
+/// launchers check a pack): `Some(pack)` to count on each host, or `None` when a `required`
+/// config's unapplied mixin refuses the pack (the game never starts), reported on stderr.
+fn pack_mixins(jars: &[&NativeJar]) -> Option<PackMixins> {
+    let pack = check_pack_mixins(jars, MixinSide::Server);
+    match pack.refusal() {
+        Some(reason) => {
+            eprintln!("mixins\trefused\t{reason}");
+            None
+        }
+        None => Some(pack),
+    }
+}
+
 fn server() -> StdHost {
     StdHost::new()
         .with_environment_type("SERVER")
@@ -126,19 +140,29 @@ fn shared(
         sample("load", i + 1, started)?;
     }
     sample("loaded", paths.len(), started)?;
-    let booted = if let Some((first, _)) = jars.first() {
-        bootstrap(&mut [BootstrapUnit {
-            runner: first,
-            host: &mut host,
-            sources: jars
-                .iter()
-                .filter(|(_, ok)| *ok)
-                .map(|(jar, _)| jar)
-                .collect(),
-        }])
-    } else {
-        true
+    let accepted: Vec<&NativeJar> = jars
+        .iter()
+        .filter(|(_, ok)| *ok)
+        .map(|(jar, _)| jar)
+        .collect();
+    let mixins_ok = match pack_mixins(&accepted) {
+        Some(pack) => pack.count_on(&mut host).is_ok(),
+        None => false,
     };
+    let booted = mixins_ok
+        && if let Some((first, _)) = jars.first() {
+            bootstrap(&mut [BootstrapUnit {
+                runner: first,
+                host: &mut host,
+                sources: jars
+                    .iter()
+                    .filter(|(_, ok)| *ok)
+                    .map(|(jar, _)| jar)
+                    .collect(),
+            }])
+        } else {
+            true
+        };
     let mut outcomes = Outcomes::default();
     for (i, (jar, accepted)) in jars.iter().enumerate() {
         if *accepted && (booted || continue_on_boot_failure) {
@@ -183,6 +207,11 @@ fn sunrise(paths: &[PathBuf], started: Instant) -> Result<()> {
             bus.add_mods(&jars[i]);
         }
     }
+    let running: Vec<&NativeJar> = (0..jars.len())
+        .filter(|i| !plan.missing.contains_key(i))
+        .map(|i| &jars[i])
+        .collect();
+    let pack = pack_mixins(&running);
     let mut prepared = Vec::new();
     for (pos, &i) in plan.order.iter().enumerate() {
         let jar = &jars[i];
@@ -192,6 +221,10 @@ fn sunrise(paths: &[PathBuf], started: Instant) -> Result<()> {
                 for &dep in plan.links_for(i) {
                     host.link_jar(refs[dep].0, &jars[dep])
                         .map_err(|e| e.to_string())?;
+                }
+                match &pack {
+                    Some(pack) => pack.count_on(&mut host).map_err(|e| e.to_string())?,
+                    None => return Err("refused by a required Mixin config".to_owned()),
                 }
                 Ok(host)
             });

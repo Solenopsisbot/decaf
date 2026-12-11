@@ -109,7 +109,12 @@ HotSpot (next wave, H2):
   host answers, a Kotlin facade's cached value) is not proven; a local a `@ModifyVariable` handler replaced voids
   its frame's proofs; and a frame is entered directly (its numeric parameters are its caller's words) only from a
   jar call site whose arguments no `@ModifyArg` replaced, never from a host callback. A field or array read is
-  never proven, and neither is a jar method's return of one, nor a host call's answer on one. The interpreter is
+  never proven, and neither is a jar method's return of one, nor a host call's answer on one.
+  `hotspot-gamemodels-r20fix` (review20) adds: a callback's answer (a lambda or a host method reference such as
+  `Integer::intValue` run behind a functional interface) is never proven, nor is any reflective call's
+  (`Field#getInt`, `Array.get`); a jar method's or `@Accessor`'s `boolean` return is proven like a number's; and
+  the pack's mixins are checked against an allow-list of Minecraft 26.3 classes before any Java runs
+  (`mixin.md`, "Parity per kind of mixin"). The interpreter is
   frozen after r20 (HotSpot is the main line), so these limitations stay: the proof cannot see a number that goes
   into a host object and comes back out (`builder.add(n)` on a builder a proven call made, then read back), a
   method parameter at a

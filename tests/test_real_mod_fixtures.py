@@ -197,7 +197,13 @@ class RealModFixtureTest(unittest.TestCase):
 
 
     def test_native_probe_json_is_repeatable_for_one_jar(self) -> None:
-        """The same binary and jar produce byte-identical census JSON."""
+        """The same binary and jar produce byte-identical census JSON.
+
+        The fixture's `required` Mixin config targets its own mod class, which the interpreter
+        never weaves, so the probe refuses it at load (exit 1, `"stage": "load"`,
+        `crates/horizon-native-java/src/pack_mixins.rs`); the refusal is the census, and it too
+        must be repeatable.
+        """
         probe = self.bin_dir / "horizon-native-java"
         if not probe.is_file():
             self.skipTest(f"native probe not built in {self.bin_dir.relative_to(ROOT)}")
@@ -209,9 +215,10 @@ class RealModFixtureTest(unittest.TestCase):
                 [str(probe), "--json", "--game-version", "26.3", str(jar), "main"],
                 text=True,
                 capture_output=True,
-                check=True,
+                check=False,
                 timeout=120,
             )
+            self.assertIn(result.returncode, (0, 1), result.stderr)
 
             payload = result.stdout.strip().splitlines()[-1]
             json.loads(payload)

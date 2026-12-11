@@ -25,6 +25,11 @@
 //! is given an unproven object (a lambda, a `new` object, a field), so N1 already makes the
 //! host call's answer unproven. The direct-entry rule is pinned by `m2_lambda` (a lambda's
 //! capture is a parameter of the frame the host enters) and in `primitive_origin.rs`.
+//!
+//! r20fix (review20): a callback's answer, host method references included (F9, `f9_*`); a
+//! `boolean` return of a jar method and of an `@Accessor` (F10); reflection on a field and an
+//! array (F11); and a `@ModifyArg` handler returning a constant, which only the direct-entry
+//! rule's `args_modified` keeps unproven (F13, `f13_n5_const`, `N20Mixin.constArg`).
 
 use super::*;
 use std::io::Write as _;
@@ -119,7 +124,7 @@ const STUBS: &[(&str, &str)] = &[
     // Not modelled by the host: each call is counted (`base` answers the neutral `0`).
     (
         "net/minecraft/world/item/Gauges.java",
-        "package net.minecraft.world.item; public final class Gauges { public static int base() { throw new AssertionError(); } public static void tune(Item.Properties p) { throw new AssertionError(); } public static void touch(Object o) { throw new AssertionError(); } }",
+        "package net.minecraft.world.item; public final class Gauges { public static int base() { throw new AssertionError(); } public static boolean flag() { throw new AssertionError(); } public static void tune(Item.Properties p) { throw new AssertionError(); } public static void touch(Object o) { throw new AssertionError(); } }",
     ),
     (
         "net/minecraft/core/component/DataComponents.java",
@@ -217,6 +222,15 @@ public final class M implements ModInitializer {
  // N5: `N20Mixin` replaces `ident`'s argument with the counted field.
  static int ident(int d) { return d; }
  public static void ma() { reg(\"ma_direct\", new Item(p(\"ma_direct\").durability(ident(300)))); }
+ // r20fix (review20 F13): `N20Mixin.constArg` replaces `ident`'s argument with a constant, so
+ // only the direct-entry rule's `@ModifyArg` half keeps `ident`'s parameter unproven.
+ public static void n5Const() { reg(\"f13_n5_const\", new Item(p(\"f13_n5_const\").durability(ident(300)))); }
+ // r20fix (review20 F9-F11): values a counted call filled, read back through a callback, a
+ // `boolean` return and reflection.
+ static final class Box { Integer boxed; String str; }
+ static boolean FLAG;
+ static boolean getFlag() { return FLAG; }
+ static int RDUR = 300;
  public void onInitialize() {
 ",
     );
@@ -328,6 +342,34 @@ public final class M implements ModInitializer {
   reg("n1_returned", new Item(p("n1_returned").durability(at().get())));
   // N3: an `@Accessor` getter answers a field without a return instruction.
   reg("n3_accessor", new Item(p("n3_accessor").durability(HAcc.getSx())));
+  // r20fix (review20 F9): a callback's answer is never proven, a host method reference's
+  // (`Integer::intValue`, bound `str::length`) included.
+  Box box = new Box();
+  box.boxed = n;
+  box.str = String.valueOf(n);
+  java.util.function.ToIntFunction<Integer> unboxRef = Integer::intValue;
+  reg("f9_unbox_mref", new Item(p("f9_unbox_mref").durability(unboxRef.applyAsInt(box.boxed) + 1)));
+  java.util.function.ToIntFunction<String> parseRef = Integer::parseInt;
+  reg("f9_parse_mref", new Item(p("f9_parse_mref").durability(parseRef.applyAsInt(box.str) + 1)));
+  java.util.function.Function<String, Integer> valueOfRef = Integer::valueOf;
+  reg("f9_fn_mref", new Item(p("f9_fn_mref").durability(valueOfRef.apply(box.str).intValue() + 1)));
+  java.util.function.IntSupplier lengthRef = box.str::length;
+  reg("f9_bound_mref", new Item(p("f9_bound_mref").durability(lengthRef.getAsInt() + 1)));
+  // F10: a counted `boolean` read back through a jar method's and an `@Accessor`'s `Z` return.
+  boolean fl = Gauges.flag();
+  FLAG = fl;
+  Holder.bflag = fl;
+  reg("f10_bool_method", new Item(p("f10_bool_method").durability(String.valueOf(getFlag()).length() * 100)));
+  reg("f10_bool_acc", new Item(p("f10_bool_acc").durability(String.valueOf(HAcc.getBflag()).length() * 100)));
+  // F11: reflection reads a field or an array its constant arguments only name.
+  RDUR = n;
+  try {
+   java.lang.reflect.Field f = M.class.getDeclaredField("RDUR");
+   reg("f11_reflect_field", new Item(p("f11_reflect_field").durability(f.getInt(null) + 1)));
+  } catch (ReflectiveOperationException e) { throw new RuntimeException(e); }
+  Object arr = java.lang.reflect.Array.newInstance(Integer.class, 1);
+  java.lang.reflect.Array.set(arr, 0, Integer.valueOf(n));
+  reg("f11_reflect_array", new Item(p("f11_reflect_array").durability(((Integer) java.lang.reflect.Array.get(arr, 0)).intValue() + 1)));
   // L3: `useItemDescriptionPrefix()` puts the default description id back.
   reg("desc_block", new Item(p("desc_block").useBlockDescriptionPrefix()));
   reg("desc_item", new Item(p("desc_item").useBlockDescriptionPrefix().useItemDescriptionPrefix()));
@@ -358,13 +400,15 @@ public abstract class M3Mixin {
 ";
 
 /// Round 20: an `@Accessor` on a jar class's static field (review19 N3).
-const HOLDER: &str = "package demo; public final class Holder { static int sx = 300; }";
+const HOLDER: &str =
+    "package demo; public final class Holder { static int sx = 300; static boolean bflag; }";
 const HACC: &str = "package demo;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Accessor;
 @Mixin(Holder.class)
 public interface HAcc {
-  @Accessor(\"sx\") static int getSx() { throw new AssertionError(); } }
+  @Accessor(\"sx\") static int getSx() { throw new AssertionError(); }
+  @Accessor(\"bflag\") static boolean getBflag() { throw new AssertionError(); } }
 ";
 
 /// Round 20: a `@ModifyVariable` on `M.mv`'s local (review19 N4), a `@ModifyArg` on `ident`'s
@@ -389,7 +433,9 @@ public abstract class N20Mixin {
   @ModifyArg(method = \"n2()V\", at = @At(value = \"INVOKE\", target = \"Ljava/lang/Math;min(II)I\"), index = 0)
   private static int min0(int d) { return Math.abs(-3); }
   @ModifyArg(method = \"n2()V\", at = @At(value = \"INVOKE\", target = \"Ljava/lang/Math;min(II)I\"), index = 1)
-  private static int min1(int d) { return M.cached; } }
+  private static int min1(int d) { return M.cached; }
+  @ModifyArg(method = \"n5Const()V\", at = @At(value = \"INVOKE\", target = \"Ldemo/M;ident(I)I\"), index = 0)
+  private static int constArg(int d) { return 42; } }
 ";
 
 fn javac() -> std::path::PathBuf {
@@ -466,7 +512,9 @@ fn run_fixture() -> StdHost {
     let mut host = jar.seed_host(StdHost::new());
     jar.execute(&entry.class, entry.method.as_deref(), "main", &mut host)
         .unwrap();
-    for name in ["m3", "mv", "ma", "n2"] {
+    // `n5Const` first: the runs before it leave its row unproven by themselves, which would hide
+    // what review20 F13 pins (the `@ModifyArg` half of the direct-entry rule).
+    for name in ["n5Const", "m3", "mv", "ma", "n2"] {
         let method = MethodRef {
             owner: "demo/M".into(),
             name: name.into(),
@@ -576,7 +624,9 @@ fn r18_builder_models_through_a_jar_body() {
         ("m2_param", "1/?/0"),
         ("m2_const", "1/300/0"),
         ("m2_twice", "1/300/0"),
-        ("m2_lambda_const", "1/300/0"),
+        // r20fix (review20 F9): a callback's answer is never proven, even a lambda returning a
+        // constant (exact before r20fix; now unknown, never wrong).
+        ("m2_lambda_const", "1/?/0"),
         ("helper_counted", "1/?/0"),
         ("box_round_trip", "1/?/0"),
         ("string_round_trip", "1/?/0"),
@@ -607,6 +657,20 @@ fn r18_builder_models_through_a_jar_body() {
         // second's call (`Math.abs`), in either order.
         ("n2_max", "1/?/0"),
         ("n2_min", "1/?/0"),
+        // r20fix (review20 F9): what a host method reference answers. Before: 1/1/0, 1/1/0,
+        // 1/1/0, 1/2/0 (the counted placeholder `0` laundered).
+        ("f9_unbox_mref", "1/?/0"),
+        ("f9_parse_mref", "1/?/0"),
+        ("f9_fn_mref", "1/?/0"),
+        ("f9_bound_mref", "1/?/0"),
+        // F10: a `boolean` return (before: 1/500/0, `"false".length() * 100`).
+        ("f10_bool_method", "1/?/0"),
+        ("f10_bool_acc", "1/?/0"),
+        // F11: reflection (before: 1/1/0).
+        ("f11_reflect_field", "1/?/0"),
+        ("f11_reflect_array", "1/?/0"),
+        // F13: the `@ModifyArg` half of the direct-entry rule (before it, 1/42/0).
+        ("f13_n5_const", "1/?/0"),
     ];
     for (id, row) in cases {
         ids.push(id.to_owned());

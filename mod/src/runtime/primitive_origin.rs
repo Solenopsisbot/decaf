@@ -44,15 +44,22 @@
 //! without a return instruction (`@Accessor`, a static shadow body, a host-answered jar call) is
 //! unproven; a `@ModifyVariable` replacement voids its frame ([`FrameProof::void`]).
 //!
+//! r20fix (review20): a callback's answer (a lambda or method reference run behind a functional
+//! interface, `Integer::intValue` included) is never proven, nor is a reflective call's
+//! ([`reflective_call`]: `Field#getInt`, `Array.get`, `Array.newInstance`), and a jar method's or
+//! `@Accessor`'s `boolean` return is proven like a number's.
+//!
 //! Limitations (the interpreter is frozen since round 20: HotSpot is the main line, and these are
 //! not going to be closed here). A number put into a host object through a call whose receiver is
 //! proven (`builder.add(n)`, `list.add(n)` on a list a proven call made) and read back out of it
 //! reads as that call's result. Control flow is not followed into the proof: a constant chosen by
 //! a branch on a counted value (an implicit flow) still reads as a constant. A numeric parameter at
 //! a setter in its own frame is never proven (exact values are lost there, not leaked). The
-//! `@ModifyArg` half of the direct-entry rule is not observable on its own: a replaced argument is
-//! a handler's return, proven in the handler's frame. `jsr`/`ret`, a method too large for the
-//! budget or a class it cannot decode proves nothing.
+//! `@ModifyArg` half of the direct-entry rule (`PendingJarInvoke::args_modified`) is observable:
+//! a handler that returns a constant (`constArg(int d) { return 42; }`) proves its own return, so
+//! only that rule keeps the callee's parameter unproven (review20 F13, the `d1_n5_const` row of
+//! `builder_models_jar_tests.rs`). `jsr`/`ret`, a method too large for the budget or a class it
+//! cannot decode proves nothing.
 
 use super::*;
 use std::{cell::Cell, collections::BTreeMap, rc::Rc};
@@ -127,6 +134,22 @@ pub(crate) fn static_field(source: u32) -> Option<u16> {
     source
         .checked_sub(STATIC)
         .and_then(|index| u16::try_from(index).ok())
+}
+
+/// Whether the call instruction at `at` (`invoke*`) is reflective: a method of
+/// `java.lang.reflect` (`Field#getInt`, `Array.get`, `Array.newInstance`, `Method#invoke`) or of
+/// `java.lang.invoke` (`MethodHandle#invoke`, `VarHandle#get`). Its answer is what a field, an
+/// array or another method holds, which its constant arguments (`M.class`, `"DUR"`, `null`) only
+/// name, so it is never proven (r20fix, review20 F11). An unreadable instruction counts as one.
+pub(crate) fn reflective_call(file: &ClassFile, code: &[u8], at: usize) -> bool {
+    let (Some(&high), Some(&low)) = (code.get(at + 1), code.get(at + 2)) else {
+        return true;
+    };
+    file.method_site(u16::from_be_bytes([high, low]))
+        .map_or(true, |site| {
+            site.method.owner.starts_with("java/lang/reflect/")
+                || site.method.owner.starts_with("java/lang/invoke/")
+        })
 }
 
 /// One frame's proof state in the run loop: the method's proofs, read once

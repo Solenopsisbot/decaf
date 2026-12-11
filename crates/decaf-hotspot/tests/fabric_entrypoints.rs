@@ -382,13 +382,25 @@ public class TargetMixin {
     let native = runner.execute("Cross", Some("run"), "main", &mut native_host);
     assert!(native.is_ok(), "{native:?}");
     // #714: the interpreter weaves no mixin into a mod class, so a target in another jar
-    // runs unwoven. Since `hotspot-gamemodels-r20` it counts that once, at the target's
-    // first initialization, naming the config (`docs/hotspot/mixin.md`); HotSpot counts the
-    // load below.
-    assert_eq!(
-        native_host.unknown_host_calls(),
-        [("demo/Target#<mixin hooks.json>()V".to_owned(), 1)]
+    // runs unwoven. Its single-jar `execute` counts nothing for that: the interpreter's
+    // launchers check the whole pack before any Java runs instead
+    // (`horizon_native_java::check_pack_mixins`, r20fix), and this mixin's target is no
+    // Minecraft class, so that check counts it (or refuses a `required` config). HotSpot counts
+    // the load below.
+    assert!(
+        native_host.unknown_host_calls().is_empty(),
+        "{:?}",
+        native_host.unknown_host_calls()
     );
+    let pack = horizon_native_java::check_pack_mixins(&[&runner], MixinSide::Server);
+    assert_eq!(
+        pack.counted_calls()
+            .iter()
+            .map(|call| format!("{}#{}{}", call.owner, call.name, call.descriptor))
+            .collect::<Vec<_>>(),
+        ["hooks/TargetMixin#<mixin hooks.json>()V"]
+    );
+    assert_eq!(pack.refusal(), None);
     for roots in [
         &[external.as_path()][..],
         &[external.as_path(), sibling.as_path()][..],
@@ -603,6 +615,147 @@ public class InitPlugin implements IMixinConfigPlugin {
         json!({"demo/Main#<load>()V": 1}),
         "{census}"
     );
+}
+
+/// Review20 F8: a config plugin whose `onLoad` initializes a class its own config targets. The
+/// launcher runs the plugin on the interpreter's host (`check_fabric_entrypoint`), and in r20 the
+/// interpreter's unapplied-mixin count fired there: `demo/Target#<mixin e1.mixins.json>()V` on
+/// HotSpot's counted list, or a refusal for a `required` config, though HotSpot runs the real
+/// Mixin. The interpreter's mixin check is a pack-level allow-list since r20fix
+/// (`horizon-native-java/src/pack_mixins.rs`) that only the interpreter's launchers call: a
+/// HotSpot launch's counted list has no trace of it, `required` or not. (No `PluginRunGuard` in
+/// `prepare_config_plugins_for_entrypoint`: with the count gone it closes nothing, and it changed
+/// what HotSpot counts for sodium, whose plugin then skips the interpreter's Mixin-time checks.)
+#[test]
+fn a_config_plugin_initializing_its_target_leaves_hotspot_counts_alone() {
+    let work = work("plugin-target");
+    let rt = runtime(&work);
+    let stubs = work.0.join("stubs");
+    fs::create_dir(&stubs).unwrap();
+    let api = [
+        write(
+            &work.0.join("org/objectweb/asm/tree/ClassNode.java"),
+            "package org.objectweb.asm.tree; public class ClassNode {}",
+        ),
+        write(
+            &work
+                .0
+                .join("org/spongepowered/asm/mixin/extensibility/IMixinInfo.java"),
+            "package org.spongepowered.asm.mixin.extensibility; public interface IMixinInfo {}",
+        ),
+        write(
+            &work
+                .0
+                .join("org/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin.java"),
+            r#"package org.spongepowered.asm.mixin.extensibility;
+import java.util.List;
+import java.util.Set;
+import org.objectweb.asm.tree.ClassNode;
+public interface IMixinConfigPlugin {
+    void onLoad(String mixinPackage);
+    String getRefMapperConfig();
+    boolean shouldApplyMixin(String targetClassName, String mixinClassName);
+    void acceptTargets(Set<String> myTargets, Set<String> otherTargets);
+    List<String> getMixins();
+    void preApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo);
+    void postApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo); }"#,
+        ),
+    ];
+    javac(&[], &api, &stubs);
+    let annotations = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../horizon-native-java/tests/fixtures/host_values/p7/stubs");
+    let demo = [
+        write(
+            &work.0.join("demo/Target.java"),
+            "package demo; public final class Target { public static int X = 7; public static int go() { return 300; } }",
+        ),
+        write(
+            &work.0.join("demo/Main.java"),
+            "package demo; public final class Main { public static int seen; public static void run() { seen = Target.go(); } }",
+        ),
+        write(
+            &work.0.join("demo/InitPlugin.java"),
+            r#"package demo;
+import java.util.List;
+import java.util.Set;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.*;
+public class InitPlugin implements IMixinConfigPlugin {
+    public static int SEEN;
+    public void onLoad(String mixinPackage) { SEEN = Target.X; }
+    public String getRefMapperConfig() { return null; }
+    public boolean shouldApplyMixin(String target, String mixin) { return true; }
+    public void acceptTargets(Set<String> mine, Set<String> others) {}
+    public List<String> getMixins() { return null; }
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {} }"#,
+        ),
+        write(
+            &work.0.join("hooks3/TMixin.java"),
+            r#"package hooks3;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(demo.Target.class)
+public class TMixin {
+    @Inject(method = "go()I", at = @At("HEAD"))
+    private static void head(CallbackInfoReturnable<Integer> cir) {} }"#,
+        ),
+    ];
+    let classpath = format!(
+        "{}{}{}",
+        stubs.to_str().unwrap(),
+        if cfg!(windows) { ";" } else { ":" },
+        annotations.to_str().unwrap()
+    );
+    javac(&["-cp", &classpath], &demo, &rt.fixture);
+    for required in [false, true] {
+        let path = work.0.join(format!("plugin-target-{required}.jar"));
+        let config = format!(
+            r#"{{"required":{required},"package":"hooks3","plugin":"demo.InitPlugin","mixins":["TMixin"]}}"#
+        );
+        fs::write(
+            &path,
+            jar(
+                json!({"schemaVersion":1,"id":"plugtarget","version":"1","mixins":["e1.mixins.json"],
+                    "entrypoints":{"main":["demo.Main::run"]}}),
+                vec![
+                    ("demo/Target.class", class(&rt.fixture, "demo/Target.class")),
+                    ("demo/Main.class", class(&rt.fixture, "demo/Main.class")),
+                    (
+                        "demo/InitPlugin.class",
+                        class(&rt.fixture, "demo/InitPlugin.class"),
+                    ),
+                    ("hooks3/TMixin.class", class(&rt.fixture, "hooks3/TMixin.class")),
+                    ("e1.mixins.json", config.into_bytes()),
+                ],
+            ),
+        )
+        .unwrap();
+        // The check `loader/fabric.rs` runs for each entrypoint, on the interpreter's host: the
+        // plugin's `onLoad` initializes `demo.Target`, and nothing is counted for it.
+        let provider = NativeJar::from_path(&path).unwrap();
+        let mut host = provider
+            .try_seed_host(StdHost::with_counted_history())
+            .unwrap();
+        let checked = provider.check_fabric_entrypoint("main", "demo.Main", &mut host);
+        assert!(checked.is_ok(), "required={required}: {checked:?}");
+        assert!(
+            host.unknown_host_calls().is_empty(),
+            "required={required}: the interpreter's mixin check ran on HotSpot's host: {:?}",
+            host.unknown_host_calls()
+        );
+        // HotSpot's own census: the load of the class the mixin targets is counted (the H7
+        // weave answer for a mod-class target), and nothing of the interpreter's check. r20
+        // added `demo/Target#<mixin e1.mixins.json>()V` here, or refused the `required` variant.
+        let census = launch(&rt, &[&path], "main", true);
+        assert_eq!(census["verdict"], "hollow", "required={required}: {census}");
+        assert_eq!(
+            census["counted_calls"],
+            json!({"demo/Target#<load>()V": 1}),
+            "required={required}: {census}"
+        );
+    }
 }
 
 /// A mixin the bounded weaver cannot weave targets a class of its own jar. Real Mixin

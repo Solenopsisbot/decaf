@@ -7,9 +7,9 @@
 //!
 //! No production path does this: the interpreter does not apply mod-target mixin
 //! injectors. Its launch (`prepare_jar` / `run_prepared`, `--parity-facts`) runs a
-//! mod class unwoven, and since round 20 counts the first initialization of a class
-//! a selected injecting mixin targets, or refuses it when the config is `required`
-//! (`src/mixin_unapplied_tests.rs`, `docs/hotspot/mixin.md`). The interpreter is
+//! mod class unwoven, and since r20fix counts every mixin of the pack that names a
+//! target other than a Minecraft class on every jar, or refuses the pack when the
+//! config is `required` (`src/pack_mixins.rs`, `docs/hotspot/mixin.md`). The interpreter is
 //! frozen, so this weave stays a test harness and is not wired in; a jar made with
 //! `with_woven_classes` is not counted.
 //!
@@ -322,8 +322,8 @@ public abstract class TargetMixin {
         )],
     );
 
-    // The jar alone never runs the mixin. That is still the production path (round 20), which
-    // also counts the target's first initialization (`src/mixin_unapplied_tests.rs`).
+    // The jar alone never runs the mixin. That is still the production path, whose launcher
+    // also counts the unapplied mixin before any Java runs (`src/pack_mixins.rs`).
     let plain = fixture.load();
     assert_eq!(
         run_main(&plain),

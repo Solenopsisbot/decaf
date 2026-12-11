@@ -194,10 +194,6 @@ impl<H: Host> Runtime<'_, H> {
         if self.initialized_classes.contains(class) {
             return Ok(());
         }
-        // A mod class a selected mixin targets: the interpreter runs its original bytecode,
-        // which real Mixin would have changed (`mixin_class_loading.rs`). Counted at its first
-        // initialization, or refused for a `required` config.
-        self.count_unapplied_mixins(class)?;
         std::sync::Arc::make_mut(&mut self.initialized_classes).insert(class.to_owned());
         // Step 6: the `ConstantValue` statics, before anything else runs.
         self.assign_constant_values(class)?;

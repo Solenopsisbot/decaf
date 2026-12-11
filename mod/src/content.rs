@@ -244,26 +244,21 @@ impl State {
                 imc.add_mods(&parsed[index].1);
             }
         }
-        // Every jar's mixins into another jar's classes: the interpreter applies none of them,
-        // so each jar's run counts (or, for a `required` config, refuses) the load of a class
-        // another jar mixes into (`runtime::pack_mixin_targets`). A jar refused for a missing
-        // dependency never runs, and neither do its mixins.
-        let mut pack_targets: BTreeMap<usize, _> = {
-            let running: Vec<usize> = (0..parsed.len())
+        // The interpreter runs only mixins into Minecraft classes (`runtime::check_pack_mixins`):
+        // every other mixin of the pack, nested jars' included, is unapplied. A `required`
+        // config's refuses the whole launch before any Java runs; any other is counted on every
+        // jar. A jar refused for a missing dependency never runs, and neither do its mixins.
+        let pack_mixins = {
+            let jars: Vec<&runtime::NativeJar> = (0..parsed.len())
                 .filter(|index| !plan.missing.contains_key(index))
+                .map(|index| parsed[index].1.as_ref())
                 .collect();
-            let jars: Vec<&runtime::NativeJar> = running
-                .iter()
-                .map(|&index| parsed[index].1.as_ref())
-                .collect();
-            running
-                .into_iter()
-                .zip(runtime::pack_mixin_targets(
-                    &jars,
-                    runtime::MixinSide::Server,
-                ))
-                .collect()
+            runtime::check_pack_mixins(&jars, runtime::MixinSide::Server)
         };
+        let pack_refusal = pack_mixins.refusal();
+        if let Some(reason) = &pack_refusal {
+            log::warn!("{LOG}: the interpreter refuses the pack: {reason}");
+        }
         let mut prepared = Vec::new();
         for &index in &plan.order {
             let (file, jar) = parsed[index].clone();
@@ -285,8 +280,13 @@ impl State {
                     (file.clone(), Arc::clone(jar))
                 })
                 .collect();
-            let targets = pack_targets.remove(&index).unwrap_or_default();
-            match prepare_jar(file, jar, &links, &imc, game_version, targets) {
+            if let Some(reason) = &pack_refusal {
+                let row = JarRow::refused(&file, jar_id(&jar, &file), reason.clone());
+                log::info!("{LOG}: {row}");
+                self.refused.push(row);
+                continue;
+            }
+            match prepare_jar(file, jar, &links, &imc, game_version, &pack_mixins) {
                 Ok(jar) => prepared.push(jar),
                 Err(row) => {
                     log::info!("{LOG}: {row}");
@@ -1192,6 +1192,100 @@ mod tests {
                 ),
                 "{file}: {reason}"
             );
+        }
+    }
+
+    /// r20fix (review20 F1): the pack's interpreter launch checks every jar's mixins together
+    /// (`runtime::check_pack_mixins`) before any Java runs. Jar B mixes into a class of jar A, a
+    /// mod class the interpreter never weaves: with B's config `required` every jar of the pack is
+    /// refused, A (which runs the target) included; without, both run and each jar's host counts
+    /// B's mixin, so neither ends `ran-clean` with A's unwoven answer.
+    #[test]
+    fn a_mixin_into_another_jars_class_refuses_or_counts_the_whole_pack() {
+        let mixin_stub = (
+            "org/spongepowered/asm/mixin/Mixin.java",
+            "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target(ElementType.TYPE) public @interface Mixin { Class<?>[] value() default {}; }",
+        );
+        let target = (
+            "demo/lib/Target.java",
+            "package demo.lib; public final class Target { public static int go() { return 300; } }",
+        );
+        let first = javac_jar_bytes(
+            "pack-mixins-a",
+            &[
+                target,
+                (
+                    "demo/Main.java",
+                    "package demo; public final class Main { public static int v; public void onInitialize() { v = demo.lib.Target.go(); } }",
+                ),
+            ],
+            r#"{"schemaVersion":1,"id":"liba","version":"1","entrypoints":{"main":["demo.Main"]}}"#,
+            &[],
+        );
+        for required in [true, false] {
+            let second = javac_jar_bytes(
+                &format!("pack-mixins-b-{required}"),
+                &[
+                    mixin_stub,
+                    target,
+                    (
+                        "demo/mx/TMixin.java",
+                        "package demo.mx; @org.spongepowered.asm.mixin.Mixin(demo.lib.Target.class) public abstract class TMixin { }",
+                    ),
+                ],
+                r#"{"schemaVersion":1,"id":"modb","version":"1","mixins":["b.mixins.json"]}"#,
+                &[(
+                    "b.mixins.json",
+                    &format!(
+                        r#"{{"required":{required},"package":"demo.mx","mixins":["TMixin"]}}"#
+                    ),
+                )],
+            );
+            // B packs its own copy of `demo/lib/Target` (every `demo/` class is packed); the
+            // target is a mod class either way.
+            let mut state = State::default();
+            state.ensure_loaded_with(
+                || {
+                    vec![
+                        ("a-lib.jar".to_owned(), first.clone()),
+                        ("b-mixin.jar".to_owned(), second),
+                    ]
+                },
+                &[],
+                None,
+            );
+            if required {
+                assert!(state.jars.is_empty(), "no jar runs");
+                let reasons: Vec<(&str, &str)> = state
+                    .refused
+                    .iter()
+                    .map(|row| (row.file.as_str(), row.reason.as_deref().unwrap_or("")))
+                    .collect();
+                assert_eq!(reasons.len(), 2, "{reasons:?}");
+                for (file, reason) in &reasons {
+                    assert!(
+                        reason.starts_with(
+                            "required Mixin config b.mixins.json: demo.mx.TMixin targets demo.lib.Target, not a Minecraft 26.3 class"
+                        ),
+                        "{file}: {reason}"
+                    );
+                }
+            } else {
+                let refused: Vec<_> = state.refused.iter().map(|row| &row.reason).collect();
+                assert!(refused.is_empty(), "{refused:?}");
+                assert_eq!(state.jars.len(), 2);
+                for jar in &state.jars {
+                    assert!(
+                        jar.host
+                            .unknown_host_calls()
+                            .contains(&("demo/mx/TMixin#<mixin b.mixins.json>()V".to_owned(), 1)),
+                        "{}: {:?}",
+                        jar.row.file,
+                        jar.host.unknown_host_calls()
+                    );
+                    assert_ne!(jar.row.verdict, "ran-clean", "{}", jar.row.file);
+                }
+            }
         }
     }
 

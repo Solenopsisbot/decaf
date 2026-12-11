@@ -283,7 +283,6 @@ pub use live_menu::{
 };
 mod method_handles;
 mod mixin_class_loading;
-pub use mixin_class_loading::pack_mixin_targets;
 mod mixin_extras;
 mod mixin_plugins;
 mod mod_config_register;
@@ -345,8 +344,10 @@ mod host_minted_keys_tests;
 #[cfg(test)]
 #[path = "memo_cache_tests.rs"]
 mod memo_cache_tests;
+mod pack_mixins;
 #[cfg(test)]
-mod mixin_unapplied_tests;
+mod pack_mixins_tests;
+pub use pack_mixins::{PackMixins, UnappliedMixin, check_pack_mixins};
 mod primitive_origin;
 mod priority_queue;
 mod pure_helpers;
@@ -4791,11 +4792,6 @@ pub struct StdHost {
     /// [`MAX_COUNTED_SITES`]; past it every call site reads as counted.
     counted_sites: std::collections::HashSet<(u64, u32)>,
     counted_sites_overflowed: bool,
-    /// Jar classes another jar of the pack mixes into, with the configs (path, `required`)
-    /// whose mixins target each (round 20, `mixin_class_loading::unapplied_mixin_configs`):
-    /// the pack's loader hands them over ([`Self::with_pack_mixin_targets`]), since this jar's
-    /// own run never links a jar that depends on it.
-    pack_mixin_targets: std::sync::Arc<BTreeMap<String, Vec<(String, bool)>>>,
     /// Properties captured from each mod block's virtual state-definition hook.
     block_state_properties: BTreeMap<String, BTreeMap<String, StatePropertyInfo>>,
     state_definition_builders: BTreeMap<String, String>,
@@ -5313,7 +5309,6 @@ impl StdHost {
             clean_primitive_args: None,
             counted_sites: std::collections::HashSet::new(),
             counted_sites_overflowed: false,
-            pack_mixin_targets: Default::default(),
             block_state_properties: BTreeMap::new(),
             state_definition_builders: BTreeMap::new(),
             block_states: BTreeMap::new(),
@@ -9172,25 +9167,6 @@ impl StdHost {
     /// The interpreter's proof for the call it dispatches next (`None` clears it).
     pub(crate) fn set_clean_primitive_args(&mut self, call: Option<(MethodRef, u64)>) {
         self.clean_primitive_args = call;
-    }
-
-    /// The pack's other jars' mixins into this jar's classes: target class → (config path,
-    /// `required`) of each config whose selected mixins target it
-    /// ([`pack_mixin_targets`], `mixin_class_loading.rs`). The interpreter applies none of them:
-    /// a load of such a class is counted, and a `required` config's refuses.
-    pub fn with_pack_mixin_targets(
-        mut self,
-        targets: BTreeMap<String, Vec<(String, bool)>>,
-    ) -> Self {
-        self.pack_mixin_targets = std::sync::Arc::new(targets);
-        self
-    }
-
-    /// The configs [`Self::with_pack_mixin_targets`] named for jar class `class`.
-    pub(crate) fn pack_mixin_configs(&self, class: &str) -> &[(String, bool)] {
-        self.pack_mixin_targets
-            .get(class)
-            .map_or(&[], Vec::as_slice)
     }
 
     /// Note that the interpreter's call at `pc` in frame `frame_id` counted something: a result
@@ -25465,7 +25441,6 @@ pub fn rehome_after_resolve_with(
         server_failed_required_targets: Arc::new(std::sync::OnceLock::new()),
         client_failed_required_targets: Arc::new(std::sync::OnceLock::new()),
         meta_cache: Arc::new(interface_mixins::JarMetaCache::default()),
-        mixins_woven: root.mixins_woven,
     };
 
     // 3. Deep-clone `host` onto this thread's arena, rehoming every `Arc` payload
@@ -25756,10 +25731,6 @@ pub struct NativeJar {
     /// Cached immutable jar metadata and per-`(side, linked, precedence)` runtime
     /// lookup tables (mixin configs, mixin index, unloadable pools, supertype queries).
     meta_cache: Arc<interface_mixins::JarMetaCache>,
-    /// Set by [`Self::with_woven_classes`] (a test harness with no production caller): the
-    /// load-time weave applied this jar's mixins, so the interpreter's count of unapplied mixins
-    /// (`Runtime::count_unapplied_mixins`, round 20) does not run for it.
-    mixins_woven: bool,
 }
 
 /// Entry `index`'s stored data when the jar deflated it, for [`JarBytes`] to
@@ -27924,7 +27895,6 @@ impl NativeJar {
         self.server_failed_required_targets = Arc::new(std::sync::OnceLock::new());
         self.client_failed_required_targets = Arc::new(std::sync::OnceLock::new());
         self.meta_cache = Arc::new(interface_mixins::JarMetaCache::default());
-        self.mixins_woven = true;
         Ok(self)
     }
 
@@ -30058,8 +30028,6 @@ impl NativeJar {
         args: &[Value],
         host: &mut H,
     ) -> Result<MixinExecutionReport, NativeError> {
-        // A test harness that applies the mixin itself (`count_unapplied_mixins`).
-        let _applying = mixin_class_loading::HarnessAppliesMixins::enter();
         let mut gate = ExecutionConfigGate::new(self, None);
         if gate.skips(plan) {
             return self.execute_target_without_mixin(
@@ -30418,8 +30386,6 @@ impl NativeJar {
         args: &[Value],
         host: &mut H,
     ) -> Result<MixinExecutionReport, NativeError> {
-        // A test harness that applies the mixin itself (`count_unapplied_mixins`).
-        let _applying = mixin_class_loading::HarnessAppliesMixins::enter();
         let Some(first) = plans.first() else {
             return Err(NativeError::Metadata("native Mixin chain is empty".into()));
         };
@@ -30681,8 +30647,6 @@ impl NativeJar {
         args: &[Value],
         host: &mut H,
     ) -> Result<MixinExecutionReport, NativeError> {
-        // A test harness that applies the mixin itself (`count_unapplied_mixins`).
-        let _applying = mixin_class_loading::HarnessAppliesMixins::enter();
         let mut gate = ExecutionConfigGate::new(self, None);
         if gate.skips(plan) {
             return self.execute_target_without_mixin(
@@ -30868,8 +30832,6 @@ impl NativeJar {
         args: &[Value],
         host: &mut H,
     ) -> Result<MixinExecutionReport, NativeError> {
-        // A test harness that applies the mixin itself (`count_unapplied_mixins`).
-        let _applying = mixin_class_loading::HarnessAppliesMixins::enter();
         let Some(first) = plans.first() else {
             return Err(NativeError::Metadata(
                 "native Mixin @At(INVOKE) chain is empty".into(),
@@ -31104,8 +31066,6 @@ impl NativeJar {
         host: &mut H,
         side: Option<MixinSide>,
     ) -> Result<MixinExecutionReport, NativeError> {
-        // This harness applies the target's mixins itself: no "unapplied" count while it runs.
-        let _applying = mixin_class_loading::HarnessAppliesMixins::enter();
         let mut gate = ExecutionConfigGate::new(self, side);
         let overwrites = self
             .mixin_overwrite_plans()
@@ -31822,8 +31782,6 @@ impl NativeJar {
         args: &[Value],
         host: &mut H,
     ) -> Result<MixinExecutionReport, NativeError> {
-        // A test harness that applies the mixin itself (`count_unapplied_mixins`).
-        let _applying = mixin_class_loading::HarnessAppliesMixins::enter();
         let mut gate = ExecutionConfigGate::new(self, None);
         if gate.skips(plan) {
             return self.execute_target_without_mixin(
@@ -46956,7 +46914,10 @@ impl<H: Host> Runtime<'_, H> {
         // A reference too (round 20, review19 N1): a host call on what this frame returns
         // (`at().get()` of an `AtomicInteger` field) answers from it, and the caller's word for
         // the result is only its call site.
-        if op != 0xb0 && !is_numeric_descriptor(return_desc(desc)) {
+        // A `boolean` too (r20fix, review20 F10): a counted `boolean` arms the flag, and
+        // `String.valueOf(getFlag()).length()` turns one into a number.
+        let returned = return_desc(desc);
+        if op != 0xb0 && !is_numeric_descriptor(returned) && returned != "Z" {
             return;
         }
         let direct = primitive_origin::is_direct(self.runtime_identity(), frame_id);
@@ -46988,8 +46949,22 @@ impl<H: Host> Runtime<'_, H> {
             return;
         }
         let answered = return_desc(desc);
-        if is_numeric_descriptor(answered) || answered.starts_with(['L', '[']) {
+        // A `boolean` as a number (r20fix, review20 F10: an `@Accessor` getter of a `boolean`).
+        if is_numeric_descriptor(answered) || answered == "Z" || answered.starts_with(['L', '[']) {
             primitive_origin::note_return_unproven();
+        }
+    }
+
+    /// Rule (a) for a call whose answer is never proven, whatever its inputs (r20fix, review20 F9
+    /// and F11): a callback, a reflective read. Once a counted call has answered a number, its
+    /// site is marked unproven in the frame.
+    fn note_unproven_answer(&self, frame_proof: &mut primitive_origin::FrameProof, at: usize) {
+        if self
+            .host
+            .as_std_host()
+            .is_some_and(|host| host.counted_numeric_answered)
+        {
+            frame_proof.note_unproven(at as u32);
         }
     }
 
@@ -48650,9 +48625,19 @@ impl<H: Host> Runtime<'_, H> {
                     pc = next_pc;
                     frame_modified_identity = next_frame_modified_identity;
                     // A jar body's answer is proven in its own frame (`prove_return`); the host's
-                    // from this frame's words for the call's inputs (round 20, review19 N1).
-                    if !matches!(step, InvokeFrameStep::Invoke(_)) {
-                        self.prove_host_inputs(
+                    // from this frame's words for the call's inputs (round 20, review19 N1). A
+                    // callback (a lambda or method reference behind a functional interface) runs
+                    // outside this frame's proof: a host method reference (`Integer::intValue`)
+                    // answers from what it was handed with no `Runtime::invoke` to prove it, so
+                    // its answer is never proven (r20fix, review20 F9). Neither is a reflective
+                    // call's (`Field#getInt`, `Array.get`, `Array.newInstance`): its constant
+                    // arguments name a field or an array, not the number in it (review20 F11).
+                    match &step {
+                        InvokeFrameStep::Invoke(PendingInvoke::Jar(_)) => {}
+                        InvokeFrameStep::Invoke(PendingInvoke::Callback(_)) => {
+                            self.note_unproven_answer(&mut frame_proof, at);
+                        }
+                        _ => self.prove_host_inputs(
                             file,
                             method,
                             desc,
@@ -48661,7 +48646,10 @@ impl<H: Host> Runtime<'_, H> {
                             frame_id,
                             &mut frame_proof,
                             at,
-                        );
+                        ),
+                    }
+                    if primitive_origin::reflective_call(file, code, at) {
+                        self.note_unproven_answer(&mut frame_proof, at);
                     }
                     let value = match step {
                         InvokeFrameStep::Continue => None,
@@ -52598,8 +52586,11 @@ fn annotation_class_owner(descriptor: &str) -> Option<String> {
 /// by Mixin refmaps and synthetic fixtures, unwrap to the same internal name.
 /// Non-empty strings that do not match a loaded class stay as target owners
 /// rather than being dropped, so downstream scanners emit the same diagnostic
-/// they emit for an unresolvable `@Mixin(value = ...)` target.
+/// they emit for an unresolvable `@Mixin(value = ...)` target. Surrounding
+/// whitespace is trimmed.
 fn mixin_target_string_owner(raw: &str) -> Option<String> {
+    // Mixin trims a declared target (`@Mixin(targets = " demo.T ")`, review20 F14).
+    let raw = raw.trim();
     if raw.is_empty() || raw.starts_with('[') {
         return None;
     }

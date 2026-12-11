@@ -3746,8 +3746,6 @@ mod tests {
             "clean_primitive_args",
             "counted_sites",
             "counted_sites_overflowed",
-            // Round 20: class names and Mixin config paths, no objects.
-            "pack_mixin_targets",
         ];
         let debug = format!("{:#?}", StdHost::new());
         let fields: BTreeSet<&str> = debug
