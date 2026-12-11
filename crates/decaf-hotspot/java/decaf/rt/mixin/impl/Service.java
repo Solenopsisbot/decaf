@@ -7,8 +7,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URL;
 import java.net.URLClassLoader;
-import java.util.Collection;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -17,27 +15,17 @@ import org.objectweb.asm.tree.ClassNode;
 import org.spongepowered.asm.launch.platform.container.ContainerHandleVirtual;
 import org.spongepowered.asm.launch.platform.container.IContainerHandle;
 import org.spongepowered.asm.logging.ILogger;
-import org.spongepowered.asm.mixin.MixinEnvironment.CompatibilityLevel;
-import org.spongepowered.asm.mixin.MixinEnvironment.Phase;
 import org.spongepowered.asm.mixin.transformer.IMixinTransformer;
-import org.spongepowered.asm.mixin.transformer.IMixinTransformerFactory;
 import org.spongepowered.asm.service.IAdviceProvider;
-import org.spongepowered.asm.service.IClassBytecodeProvider;
-import org.spongepowered.asm.service.IClassProvider;
-import org.spongepowered.asm.service.IClassTracker;
-import org.spongepowered.asm.service.IFeatureValidator;
-import org.spongepowered.asm.service.IMixinAuditTrail;
-import org.spongepowered.asm.service.IMixinInternal;
-import org.spongepowered.asm.service.IMixinService;
-import org.spongepowered.asm.service.ITransformer;
-import org.spongepowered.asm.service.ITransformerProvider;
-import org.spongepowered.asm.util.ReEntranceLock;
 
 /**
- * Decaf's Mixin host service, modelled on Fabric Loader 0.20.1's {@code MixinServiceKnot}
- * (the same bytecode as 0.19.3's) so Mixin sees the environment it sees on real Fabric: initial phase PREINIT, Java 8 to
- * Java 25 compatibility, the default platform agent, one re-entrance level, no other class
- * transformers and no audit trail.
+ * The state and the work of Decaf's Mixin host service. The service Mixin instantiates
+ * ({@code mixin.service}) and mods reach through {@code MixinService.getService()} is
+ * {@link net.fabricmc.loader.impl.launch.knot.MixinServiceKnot}, under the name and shape of
+ * Fabric Loader 0.20.1's (realpack-r20); it delegates here, so that class declares exactly the
+ * real one's members. Modelled on Knot's service so Mixin sees the environment it sees on real
+ * Fabric: initial phase PREINIT, Java 8 to Java 25 compatibility, the default platform agent,
+ * one re-entrance level, no other class transformers and no audit trail.
  *
  * <p>Differences, all deliberate:
  * <ul>
@@ -50,68 +38,38 @@ import org.spongepowered.asm.util.ReEntranceLock;
  *   <li>The primary container is virtual: Decaf has no loader jar on disk to scan.</li>
  * </ul>
  *
- * <p>Mixin instantiates this class reflectively ({@code mixin.service}); all state is static
- * and set by {@link MixinWeaver#open} before {@code MixinBootstrap.init()} runs.
+ * <p>All state is static and set by {@link MixinWeaver#open} before {@code MixinBootstrap.init()} runs.
  */
-public final class Service implements IMixinService, IClassProvider, IClassBytecodeProvider, IClassTracker,
-        ITransformerProvider {
+public final class Service {
     static volatile URLClassLoader loader;
     static volatile Weaving.Owners owners;
-    static volatile String side;
+    /** The {@code EnvType}'s name, which Knot's {@code getSideName} answers. */
+    public static volatile String side;
     /** Filtered config documents by resource path. */
     static final Map<String, byte[]> configs = new ConcurrentHashMap<>();
-    static volatile IMixinTransformer transformer;
+    /** The transformer Mixin offered the service ({@code MixinServiceKnot#offer}). */
+    public static volatile IMixinTransformer transformer;
 
-    private final ReEntranceLock lock = new ReEntranceLock(1);
-
-    public Service() {}
-
-    // --- IMixinService ---
-
-    // Review r19 B2: what a mod can read of the service matches Fabric Loader 0.20.1's
-    // `MixinServiceKnot`, which `MixinService.getService()` answers on Knot: `getName` is
-    // `launcher instanceof Knot ? "Knot/Fabric" : "Launchwrapper/Fabric"` (Decaf stands in for
-    // Knot), `isValid` is `true`, `getSideName` is the `EnvType`'s name ("SERVER"/"CLIENT"),
-    // `getBytecodeProvider` is the service itself, and `toString` is Object's. `getClass` is
-    // counted (`FileStreams.jdkClass`).
-    @Override public String getName() { return "Knot/Fabric"; }
-    @Override public String toString() {
-        return "net.fabricmc.loader.impl.launch.knot.MixinServiceKnot@" + Integer.toHexString(hashCode());
-    }
-    @Override public boolean isValid() { return loader != null; }
-    @Override public void prepare() {}
-    @Override public Phase getInitialPhase() { return Phase.PREINIT; }
-
-    @Override
-    public void offer(IMixinInternal internal) {
-        if (internal instanceof IMixinTransformerFactory factory) transformer = factory.createTransformer();
-    }
-
-    @Override public void init() {}
-    @Override public void beginPhase() {}
-    @Override public void checkEnv(Object bootSource) {}
-    @Override public ReEntranceLock getReEntranceLock() { return lock; }
-    @Override public IClassProvider getClassProvider() { return this; }
-    @Override public IClassBytecodeProvider getBytecodeProvider() { return this; }
-    @Override public ITransformerProvider getTransformerProvider() { return this; }
-    @Override public IClassTracker getClassTracker() { return this; }
-    @Override public IMixinAuditTrail getAuditTrail() { return null; }
-    @Override public IFeatureValidator getFeatureValidator() { return IFeatureValidator.ALLOW_ALL; }
+    private Service() {}
 
     /** Knot names the loader version a mod needs; Decaf names the compatibility level. */
-    @Override
-    public IAdviceProvider getAdviceProvider() {
+    public static IAdviceProvider adviceProvider() {
         return (level, feature) -> "The mod's fabricloader dependency selects Mixin compatibility "
                 + level + " or lower (docs/hotspot/mixin.md)";
     }
 
-    @Override
-    public Collection<String> getPlatformAgents() {
-        return List.of("org.spongepowered.asm.launch.platform.MixinPlatformAgentDefault");
+    public static IContainerHandle primaryContainer() {
+        return new ContainerHandleVirtual("decaf");
     }
 
-    @Override public IContainerHandle getPrimaryContainer() { return new ContainerHandleVirtual("decaf"); }
-    @Override public Collection<IContainerHandle> getMixinContainers() { return List.of(); }
+    /** Review r19 B2: Decaf's model of Fabric's {@code MixinLogger}. */
+    public static ILogger logger(String name) {
+        return Log.get(name);
+    }
+
+    public static boolean isClassLoaded(String name) {
+        return owners.isLoaded(name);
+    }
 
     /**
      * H7 adversarial round (docs/hotspot/mixin.md, "The parent class path"): a config document,
@@ -120,8 +78,7 @@ public final class Service implements IMixinService, IClassProvider, IClassBytec
      * assets and data. Never the parent class path, which holds Decaf's runtime; a class file
      * is read as {@link #classBytes} reads it, and Decaf's own names are refused.
      */
-    @Override
-    public InputStream getResourceAsStream(String name) {
+    public static InputStream getResourceAsStream(String name) {
         String path = name.startsWith("/") ? name.substring(1) : name;
         refuseDecaf(path, "getResourceAsStream");
         byte[] filtered = configs.get(path);
@@ -142,59 +99,22 @@ public final class Service implements IMixinService, IClassProvider, IClassBytec
      * reaching it through Mixin's service (a resource read, a class load) is refused, as H6
      * refuses a mod's direct use of {@code decaf.rt}.
      *
-     * <p>Round 2: the check reads the name the way a class path does, so
-     * {@code getClassNode("java/../decaf/rt/Bridge")}, {@code "./decaf/..."}, {@code "/decaf/..."}
-     * and backslashes no longer slip past it. A directory entry on the class path resolves
-     * {@code ..} through the file system.
+     * <p>The check is {@link decaf.rt.sandbox.DecafNames#isDecafName} (round 2: read as a class
+     * path reads it).
      */
     static boolean isDecafName(String name) {
-        // Fast path for normal class/resource names without path traversal or backslashes.
-        if (!name.isEmpty() && name.charAt(0) != '/' && name.charAt(0) != '.'
-                && name.indexOf('\\') < 0 && !name.contains("..") && !name.contains("/./")
-                && !name.contains("//")) {
-            return name.equals("decaf") || name.startsWith("decaf/") || name.startsWith("decaf.");
-        }
-        String path = normalized(name).replace('.', '/');
-        return path.equals("decaf") || path.startsWith("decaf/");
+        return decaf.rt.sandbox.DecafNames.isDecafName(name);
     }
 
-    static void refuseDecaf(String name, String what) {
+    public static void refuseDecaf(String name, String what) {
         if (isDecafName(name)) {
             throw decaf.rt.Bridge.refuse("Mixin service " + what + " " + name);
         }
     }
 
-    /** {@code name} with backslashes as slashes and its empty, {@code .} and {@code ..} segments resolved. */
+    /** {@link decaf.rt.sandbox.DecafNames#normalized}. */
     static String normalized(String name) {
-        java.util.ArrayDeque<String> segments = new java.util.ArrayDeque<>();
-        for (String segment : name.replace('\\', '/').split("/")) {
-            if (segment.isEmpty() || segment.equals(".")) continue;
-            if (segment.equals("..")) segments.pollLast();
-            else segments.addLast(segment);
-        }
-        return String.join("/", segments) + (name.endsWith("/") ? "/" : "");
-    }
-
-    @Override public String getSideName() { return side; }
-    @Override public CompatibilityLevel getMinCompatibilityLevel() { return CompatibilityLevel.JAVA_8; }
-    @Override public CompatibilityLevel getMaxCompatibilityLevel() { return CompatibilityLevel.JAVA_25; }
-
-    @Override
-    public ILogger getLogger(String name) {
-        return Log.get(name);
-    }
-
-    // --- IClassProvider ---
-
-    @Override
-    @Deprecated
-    public URL[] getClassPath() {
-        return new URL[0];
-    }
-
-    @Override
-    public Class<?> findClass(String name) throws ClassNotFoundException {
-        return findClass(name, false);
+        return decaf.rt.sandbox.DecafNames.normalized(name);
     }
 
     /**
@@ -207,8 +127,7 @@ public final class Service implements IMixinService, IClassProvider, IClassBytec
      * {@code java.util.logging.FileHandler} plugin opens a log file in the host's home
      * directory). Every other name is refused.
      */
-    @Override
-    public Class<?> findClass(String name, boolean initialize) throws ClassNotFoundException {
+    public static Class<?> findClass(String name, boolean initialize) throws ClassNotFoundException {
         refuseDecaf(name, "findClass");
         String binary = name.replace('/', '.');
         // The weaver's own classes are trusted to construct: Fabric's builtin MixinExtras config
@@ -223,34 +142,20 @@ public final class Service implements IMixinService, IClassProvider, IClassBytec
     }
 
     /** Mixin's own platform agents and profiler; Decaf's classes are refused (H7 adversarial round). */
-    @Override
-    public Class<?> findAgentClass(String name, boolean initialize) throws ClassNotFoundException {
+    public static Class<?> findAgentClass(String name, boolean initialize) throws ClassNotFoundException {
         refuseDecaf(name, "findAgentClass");
         return Class.forName(name, initialize, Service.class.getClassLoader());
     }
 
-    // --- IClassBytecodeProvider ---
-
-    @Override
-    public ClassNode getClassNode(String name) throws ClassNotFoundException, IOException {
-        return getClassNode(name, true);
-    }
-
-    @Override
-    public ClassNode getClassNode(String name, boolean runTransformers) throws ClassNotFoundException, IOException {
-        return getClassNode(name, runTransformers, 0);
-    }
-
-    @Override
-    public ClassNode getClassNode(String name, boolean runTransformers, int readerFlags)
-            throws ClassNotFoundException, IOException {
+    /** The class node of {@link #classBytes}, read with {@code readerFlags}. */
+    public static ClassNode classNode(String name, int readerFlags) throws ClassNotFoundException, IOException {
         var node = new ClassNode();
         new ClassReader(classBytes(name)).accept(node, readerFlags);
         return node;
     }
 
     /** The bytes the mod loader would define for {@code name} (dotted or internal), before weaving. */
-    static byte[] classBytes(String name) throws ClassNotFoundException, IOException {
+    public static byte[] classBytes(String name) throws ClassNotFoundException, IOException {
         // H7 adversarial round: Mixin never reads Decaf's runtime classes for a mod.
         refuseDecaf(name, "class bytes");
         URL url = loader.getResource(name.replace('.', '/') + ".class");
@@ -266,16 +171,4 @@ public final class Service implements IMixinService, IClassProvider, IClassBytec
         connection.setUseCaches(false);
         return connection.getInputStream();
     }
-
-    // --- IClassTracker ---
-
-    @Override public void registerInvalidClass(String name) {}
-    @Override public boolean isClassLoaded(String name) { return owners.isLoaded(name); }
-    @Override public String getClassRestrictions(String name) { return ""; }
-
-    // --- ITransformerProvider ---
-
-    @Override public Collection<ITransformer> getTransformers() { return List.of(); }
-    @Override public Collection<ITransformer> getDelegatedTransformers() { return List.of(); }
-    @Override public void addTransformerExclusion(String name) {}
 }

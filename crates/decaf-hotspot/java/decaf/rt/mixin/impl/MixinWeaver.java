@@ -30,7 +30,9 @@ import org.spongepowered.asm.service.MixinService;
  * ({@code FabricMixinBootstrap.init}, then {@code FabricLauncherBase.finishMixinBootstrapping}):
  *
  * <ol>
- *   <li>{@code mixin.service} and {@code mixin.bootstrapService} name Decaf's {@link Service};</li>
+ *   <li>{@code mixin.service} and {@code mixin.bootstrapService} name Decaf's service,
+ *       {@code net.fabricmc.loader.impl.launch.knot.MixinServiceKnot} (realpack-r20: Fabric's
+ *       name and shape), whose work {@link Service} does;</li>
  *   <li>{@code MixinBootstrap.init()};</li>
  *   <li>{@code Mixins.addConfiguration} for every selected config in mod-id order, the host's
  *       MixinExtras config at its own mod id's place ({@link Configs});</li>
@@ -127,7 +129,7 @@ public final class MixinWeaver implements Weaving {
         var configs = new Configs(loader, urls, owners, side);
         configs.read(rows);
 
-        System.setProperty("mixin.service", Service.class.getName());
+        System.setProperty("mixin.service", net.fabricmc.loader.impl.launch.knot.MixinServiceKnot.class.getName());
         System.setProperty("mixin.bootstrapService", ServiceBootstrap.class.getName());
         installPropertyService();
         // H7 adversarial round: before anything can load Mixin's exporter (docs/hotspot/mixin.md).
