@@ -41,7 +41,8 @@ fn collections_reverse_and_stream_iterator_match_java25() {
             &mut counted_host,
         )
         .unwrap();
-    assert_eq!(result, horizon_native_java::Value::Ref(None));
+    assert!(matches!(result, horizon_native_java::Value::Host(handle)
+        if handle.kind() == horizon_native_java::HostKind::UnknownValue));
     assert_eq!(
         counted_host.unknown_host_calls(),
         vec![

@@ -94,7 +94,7 @@ pub(crate) struct JarDataLayer {
     /// so its namespace set is unknown and `ModNioPackResources.readNamespaces` must be counted.
     pub(crate) data_namespaces_unknown: bool,
     /// All `data/` file entries belonging to this jar.
-    pub(crate) resources: BTreeMap<String, Vec<u8>>,
+    pub(crate) resources: BTreeMap<String, crate::runtime::ResourceBytes>,
 }
 
 /// An unsupported or malformed `fabric:resource_load_order` constraint or data-namespace layout
@@ -170,7 +170,7 @@ pub(crate) struct OrderedDataPacks<'a> {
     /// Effective `data/` layers from lowest to highest priority (above vanilla):
     /// mod packs in MC 26.3 `PackRepository` + `refreshAutoEnabledPacks` order, followed by
     /// non-Fabric layers (if any) and explicit world/external datapack layers.
-    pub(crate) layers: Vec<(&'a str, &'a BTreeMap<String, Vec<u8>>)>,
+    pub(crate) layers: Vec<(&'a str, &'a BTreeMap<String, crate::runtime::ResourceBytes>)>,
     /// Stage 1 `ModPackResourcesSorter` order (prior to `PackRepository.discoverAvailable`'s
     /// `TreeMap`), retained for diagnostics and direct parity tests.
     #[allow(dead_code)]
@@ -387,7 +387,7 @@ impl DataNamespaceScanner {
 /// Check whether a jar exposes at least one valid `data/<ns>/` namespace directory matching
 /// `ModNioPackResources.readNamespaces` (`0..338`) and `ModNioPackResources.create` (`314..334`).
 pub(crate) fn has_valid_data_namespace(
-    resources: &BTreeMap<String, Vec<u8>>,
+    resources: &BTreeMap<String, crate::runtime::ResourceBytes>,
     namespaces: &BTreeSet<String>,
 ) -> bool {
     namespaces.iter().any(|ns| is_valid_namespace(ns))
@@ -721,16 +721,19 @@ pub(crate) fn resolve_data_pack_order<'a>(
     linked_layers: &'a [JarDataLayer],
     primary_mod_id: Option<&'a str>,
     primary_load_order: Option<&'a serde_json::Value>,
-    primary_data_layer: &'a BTreeMap<String, Vec<u8>>,
+    primary_data_layer: &'a BTreeMap<String, crate::runtime::ResourceBytes>,
     primary_data_namespaces: &BTreeSet<String>,
     primary_data_namespaces_unknown: bool,
     all_loaded_mod_ids: &BTreeSet<String>,
-    explicit_datapacks: &'a [(String, BTreeMap<String, Vec<u8>>)],
+    explicit_datapacks: &'a [(String, BTreeMap<String, crate::runtime::ResourceBytes>)],
 ) -> OrderedDataPacks<'a> {
     let mut fabric_inputs: Vec<ModPackInput<'a>> = Vec::new();
-    let mut fabric_layers_by_id: BTreeMap<JavaStringKey, (&'a str, &'a BTreeMap<String, Vec<u8>>)> =
-        BTreeMap::new();
-    let mut non_fabric_layers: Vec<(&'a str, &'a BTreeMap<String, Vec<u8>>)> = Vec::new();
+    let mut fabric_layers_by_id: BTreeMap<
+        JavaStringKey,
+        (&'a str, &'a BTreeMap<String, crate::runtime::ResourceBytes>),
+    > = BTreeMap::new();
+    let mut non_fabric_layers: Vec<(&'a str, &'a BTreeMap<String, crate::runtime::ResourceBytes>)> =
+        Vec::new();
     let mut malformed_namespaces: Vec<UnsupportedLoadOrder> = Vec::new();
 
     for entry in linked_layers {
@@ -793,8 +796,10 @@ pub(crate) fn resolve_data_pack_order<'a>(
     // (`fabric-resource-loader-v1-3.1.0:31..42, 121..201`), which places all hidden mod packs
     // immediately after `"vanilla"` in `available.values()` (`TreeMap`, UTF-16 `modId` ascending)
     // order, before world/external datapacks.
-    let mut tree_available: BTreeMap<JavaStringKey, (&'a str, &'a BTreeMap<String, Vec<u8>>)> =
-        BTreeMap::new();
+    let mut tree_available: BTreeMap<
+        JavaStringKey,
+        (&'a str, &'a BTreeMap<String, crate::runtime::ResourceBytes>),
+    > = BTreeMap::new();
     for mod_id in &sorter.sorted_mod_ids {
         let key = JavaStringKey(mod_id.clone());
         if let Some(&layer) = fabric_layers_by_id.get(&key) {
@@ -826,9 +831,9 @@ pub(crate) fn resolve_data_pack_order<'a>(
 mod tests {
     use super::*;
 
-    fn map_with_recipe(ns: &str) -> BTreeMap<String, Vec<u8>> {
+    fn map_with_recipe(ns: &str) -> BTreeMap<String, crate::runtime::ResourceBytes> {
         let mut m = BTreeMap::new();
-        m.insert(format!("data/{ns}/recipe/r.json"), b"{}".to_vec());
+        m.insert(format!("data/{ns}/recipe/r.json"), b"{}".to_vec().into());
         m
     }
 
@@ -985,7 +990,7 @@ mod tests {
                 data_namespaces_unknown: false,
                 resources: BTreeMap::from([(
                     "data/plain_file.txt".to_owned(),
-                    b"not a directory".to_vec(),
+                    b"not a directory".to_vec().into(),
                 )]),
             },
         ];

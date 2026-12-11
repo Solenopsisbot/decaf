@@ -327,7 +327,9 @@ impl<H: Host> Runtime<'_, H> {
         {
             return self.guava_immutable_map_copy(r, args);
         }
-        if let Some(receiver) = receiver {
+        if self.heap_flags & crate::runtime::heap::HEAP_FLAG_GUAVA_BIMAP != 0
+            && let Some(receiver) = receiver
+        {
             if self.bimap_entry_source(receiver).is_some() {
                 return self.invoke_bimap_entry(r, receiver, args);
             }
@@ -341,17 +343,22 @@ impl<H: Host> Runtime<'_, H> {
         if let Some(value) = self.invoke_guava_table(r, receiver, args)? {
             return Ok(Some(value));
         }
-        if let Some(result) = sized_factory_class(r, args) {
-            let class = result?;
-            return Ok(self.host.empty_mutable_collection(class));
-        }
-        if let Some(class) = empty_factory_class(r) {
-            return Ok(self.host.empty_mutable_collection(class));
+        let is_guava_owner = r.owner.starts_with("com/google/common/");
+        if is_guava_owner {
+            if let Some(result) = sized_factory_class(r, args) {
+                let class = result?;
+                return Ok(self.host.empty_mutable_collection(class));
+            }
+            if let Some(class) = empty_factory_class(r) {
+                return Ok(self.host.empty_mutable_collection(class));
+            }
         }
         if let Some(value) = crate::runtime::guava_multimap::invoke(self, r, receiver, args)? {
             return Ok(Some(value));
         }
-        if let Some((class, values, map)) = self.collection_factory_values(r, args)? {
+        if is_guava_owner
+            && let Some((class, values, map)) = self.collection_factory_values(r, args)?
+        {
             let collection = self.host.empty_mutable_collection(class).ok_or_else(|| {
                 NativeError::Metadata("Guava collection factory has no host collection".into())
             })?;
@@ -394,18 +401,20 @@ impl<H: Host> Runtime<'_, H> {
         if let Some(value) = self.invoke_memoized_supplier(r, receiver, args)? {
             return Ok(Some(value));
         }
-        if !r.owner.starts_with("com/google/common/")
+        if !is_guava_owner
             && !receiver.is_some_and(|token| crate::runtime::host_type_token::token_type(token).is_some())
         {
             // A jar `TypeToken` subclass object answers through its type even
             // when the call site names the subclass.
             // The receiver's own class decides: a member the subclass does
             // not declare is `TypeToken`'s (`toString` through `Object`).
-            if let Some(marker) = receiver.and_then(crate::runtime::jar_object::object_key)
+            if self.heap_flags & crate::runtime::heap::HEAP_FLAG_GUAVA_TYPE_TOKEN != 0
+                && let Some(marker) = receiver.and_then(crate::runtime::jar_object::instance_key)
+                && let Some(class) = crate::runtime::jar_object::key_class(marker)
+                && self.class_is_instance(class, TYPE_TOKEN)
                 && self
                     .fields
                     .contains_key(&format!("{marker}|{TYPE_TOKEN}{RUNTIME_TYPE}"))
-                && let Some(class) = crate::runtime::jar_object::key_class(marker)
                 && self
                     .member_owner(class, &r.name, &r.descriptor)
                     .is_some_and(|(owner, jar_owned)| !jar_owned && owner == TYPE_TOKEN)
@@ -820,6 +829,7 @@ impl<H: Host> Runtime<'_, H> {
                     format!("{inverse_marker}{BIMAP_INVERSE_FIELD}"),
                     map.clone(),
                 );
+                self.heap_flags |= crate::runtime::heap::HEAP_FLAG_GUAVA_BIMAP;
                 self.fields.insert(
                     format!("{map_marker}{BIMAP_KIND_FIELD}"),
                     Value::Int(BimapKind::Root.tag()),
@@ -1092,6 +1102,14 @@ impl<H: Host> Runtime<'_, H> {
             .cloned()
     }
 
+    pub(crate) fn bimap_view_source_of(&self, marker: &str) -> Option<Value> {
+        self.bimap_view_source(marker)
+    }
+
+    pub(crate) fn bimap_inverse_of(&self, marker: &str) -> Option<Value> {
+        self.bimap_inverse(marker)
+    }
+
     fn bimap_entry_source(&self, value: &Value) -> Option<Value> {
         let Value::Host(handle) = value else {
             return None;
@@ -1118,6 +1136,7 @@ impl<H: Host> Runtime<'_, H> {
                 .mint_map_entries(source, &pairs, crate::runtime::host_map_entry::EntryMade::Node);
         for entry in &entries {
             if let Value::Host(handle) = entry {
+                self.heap_flags |= crate::runtime::heap::HEAP_FLAG_GUAVA_BIMAP;
                 self.fields.insert(
                     format!("{}{}", handle.key(), BIMAP_ENTRY_FIELD),
                     source.clone(),
@@ -1385,11 +1404,17 @@ impl<H: Host> Runtime<'_, H> {
             }
             _ => {}
         }
+        if r.name == "removeIf"
+            && r.descriptor == "(Ljava/util/function/Predicate;)Z"
+            && args.first() == Some(&Value::Ref(None))
+        {
+            return Err(thrown("java/lang/NullPointerException", None));
+        }
         if matches!(
             r.name.as_str(),
             "add" | "addAll" | "removeAll" | "retainAll" | "removeIf"
         ) {
-            return self.host.unknown_operand_call(r).map(Some);
+            return self.count_and_taint_collection(r, source).map(Some);
         }
         self.bimap_sync_view(receiver, source, kind)?;
         Ok(None)
@@ -1397,7 +1422,7 @@ impl<H: Host> Runtime<'_, H> {
 
     fn bimap_iterator_source(&self, value: &Value) -> Option<(String, u64, bool)> {
         let marker = crate::runtime::host_iterator::marker(value)?;
-        let source = self.host.host_iterator(marker)?.2?;
+        let source = self.host.host_iterator_source(marker)?;
         let rest = source.strip_prefix(BIMAP_ITERATOR_PREFIX)?;
         let removed = rest.ends_with("|removed");
         let rest = rest.strip_suffix("|removed").unwrap_or(rest);
@@ -1689,17 +1714,24 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 let key_index = self.bimap_find(&pairs, usize::from(inverse), &key)?;
                 let value_index = self.bimap_find(&pairs, usize::from(!inverse), &value)?;
+                // Guava `put`/`putInverse` short-circuit when the exact pair
+                // is already present, preserving insertion order.
+                if key_index.is_some() && key_index == value_index {
+                    return Ok(Some(value));
+                }
                 let (root_key, root_value) = reverse(&key, &value);
                 if let Some(value_index) = value_index
                     && Some(value_index) != key_index
                     && r.name == "put"
                 {
+                    let label = if inverse {
+                        "key already present"
+                    } else {
+                        "value already present"
+                    };
                     return Err(thrown(
                         "java/lang/IllegalArgumentException",
-                        Some(format!(
-                            "value already present: {}",
-                            crate::runtime::value_text(&value)
-                        )),
+                        Some(format!("{label}: {}", crate::runtime::value_text(&value))),
                     ));
                 }
                 let old = key_index.map(|index| {
@@ -1709,26 +1741,42 @@ impl<H: Host> Runtime<'_, H> {
                         pairs[index * 2 + 1].clone()
                     }
                 });
-                if inverse && let Some(index) = key_index {
-                    let existing_key = pairs[index * 2].clone();
-                    self.bimap_host_replace_key(&root, &existing_key, root_key.clone())?;
-                } else if let Some(index) = key_index {
-                    let existing_value = pairs[index * 2 + 1].clone();
-                    self.bimap_host_replace_key(&partner, &existing_value, value.clone())?;
+                if inverse {
+                    // Guava `HashBiMap.putInverse(v, k, force)` deletes the old
+                    // entry for `v` (if any) and inserts `(k, v)` at the end of
+                    // key insertion order (or at `oldEntryForKey`'s slot on
+                    // `forcePut` when `k` was already present).
+                    if let Some(index) = key_index {
+                        let old_key = pairs[index * 2].clone();
+                        let old_value = pairs[index * 2 + 1].clone();
+                        self.bimap_host_remove(&root, &old_key)?;
+                        self.bimap_host_remove(&partner, &old_value)?;
+                    }
+                    if r.name == "forcePut"
+                        && let Some(index) = value_index
+                    {
+                        let existing_val = pairs[index * 2 + 1].clone();
+                        self.bimap_host_replace_key(&partner, &existing_val, key.clone())?;
+                    }
+                    self.bimap_host_put(&root, root_key, root_value)?;
+                    self.bimap_host_put(&partner, key, value)?;
+                } else {
+                    if let Some(index) = key_index {
+                        let existing_value = pairs[index * 2 + 1].clone();
+                        self.bimap_host_replace_key(&partner, &existing_value, value.clone())?;
+                    }
+                    if r.name == "forcePut"
+                        && let Some(index) = value_index
+                        && Some(index) != key_index
+                    {
+                        let old_key = pairs[index * 2].clone();
+                        let old_value = pairs[index * 2 + 1].clone();
+                        self.bimap_host_remove(&root, &old_key)?;
+                        self.bimap_host_remove(&partner, &old_value)?;
+                    }
+                    self.bimap_host_put(&root, root_key, root_value)?;
+                    self.bimap_host_put(&partner, value, key)?;
                 }
-                if r.name == "forcePut"
-                    && let Some(index) = value_index
-                    && Some(index) != key_index
-                {
-                    let old_key = pairs[index * 2].clone();
-                    let old_value = pairs[index * 2 + 1].clone();
-                    self.bimap_host_remove(&root, &old_key)?;
-                    self.bimap_host_remove(&partner, &old_value)?;
-                }
-                self.bimap_host_put(&root, root_key, root_value)?;
-                let (partner_key, partner_value) =
-                    if inverse { (key, value) } else { (value, key) };
-                self.bimap_host_put(&partner, partner_key, partner_value)?;
                 Ok(Some(old.unwrap_or(Value::Ref(None))))
             }
             ("get", "(Ljava/lang/Object;)Ljava/lang/Object;")
@@ -1792,8 +1840,133 @@ impl<H: Host> Runtime<'_, H> {
             ("entrySet", "()Ljava/util/Set;") => self
                 .bimap_view(receiver, receiver, BimapKind::Entries)
                 .map(Some),
+            (
+                "compute" | "computeIfAbsent" | "computeIfPresent",
+                "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;"
+                | "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;",
+            )
+            | (
+                "merge",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;",
+            ) => self.bimap_compute(r, receiver, &root, &partner, inverse, args),
+            ("replaceAll", "(Ljava/util/function/BiFunction;)V") => {
+                self.bimap_replace_all(r, receiver, &root, args)
+            }
             _ => Ok(None),
         }
+    }
+
+    #[inline(never)]
+    fn bimap_replace_all(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        root: &Value,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        let function = args.first().cloned().unwrap_or(Value::Ref(None));
+        if function == Value::Ref(None) {
+            return Err(thrown("java/lang/NullPointerException", None));
+        }
+        if self.bimap_pairs(root)?.is_empty() {
+            return Ok(Some(Value::Void));
+        }
+        self.count_and_taint_collection(r, receiver).map(Some)
+    }
+
+    /// `Map` default `compute`, `computeIfAbsent`, `computeIfPresent`, and
+    /// `merge` on a Guava `HashBiMap` / `HashBiMap$Inverse`, keeping both
+    /// forward and inverse tables in sync.
+    #[inline(never)]
+    fn bimap_compute(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        root: &Value,
+        partner: &Value,
+        inverse: bool,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        let name = r.name.as_str();
+        let (key, function, incoming) = match (name, args) {
+            ("merge", [key, value, function]) => (key, function, Some(value)),
+            ("compute" | "computeIfAbsent" | "computeIfPresent", [key, function]) => {
+                (key, function, None)
+            }
+            _ => return Ok(None),
+        };
+        let null = Value::Ref(None);
+        if *function == null || incoming == Some(&null) {
+            return Err(thrown("java/lang/NullPointerException", None));
+        }
+        let pairs = self.bimap_pairs(root)?;
+        let found = self.bimap_find(&pairs, usize::from(inverse), key)?;
+        let old = found.map_or(null.clone(), |idx| {
+            if inverse {
+                pairs[idx * 2].clone()
+            } else {
+                pairs[idx * 2 + 1].clone()
+            }
+        });
+        let new_val = match name {
+            "computeIfAbsent" if old != null => return Ok(Some(old)),
+            "computeIfAbsent" => match self.run_checked_callback(
+                "java/util/function/Function",
+                "apply",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+                function,
+                std::slice::from_ref(key),
+            )? {
+                crate::runtime::map_compute::CallbackOutcome::Exact(v) => v,
+                crate::runtime::map_compute::CallbackOutcome::Counted => {
+                    return self.count_and_taint_collection(r, receiver).map(Some);
+                }
+            },
+            "computeIfPresent" if old == null => return Ok(Some(null)),
+            "computeIfPresent" | "compute" => match self.run_checked_callback(
+                "java/util/function/BiFunction",
+                "apply",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                function,
+                &[key.clone(), old.clone()],
+            )? {
+                crate::runtime::map_compute::CallbackOutcome::Exact(v) => v,
+                crate::runtime::map_compute::CallbackOutcome::Counted => {
+                    return self.count_and_taint_collection(r, receiver).map(Some);
+                }
+            },
+            _ if old == null => incoming.cloned().unwrap_or(null.clone()),
+            _ => match self.run_checked_callback(
+                "java/util/function/BiFunction",
+                "apply",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                function,
+                &[old.clone(), incoming.cloned().unwrap_or(null.clone())],
+            )? {
+                crate::runtime::map_compute::CallbackOutcome::Exact(v) => v,
+                crate::runtime::map_compute::CallbackOutcome::Counted => {
+                    return self.count_and_taint_collection(r, receiver).map(Some);
+                }
+            },
+        };
+        if new_val == null {
+            if name != "computeIfAbsent" {
+                let pairs = self.bimap_pairs(root)?;
+                if let Some(index) = self.bimap_find(&pairs, usize::from(inverse), key)? {
+                    let old_key = pairs[index * 2].clone();
+                    let old_value = pairs[index * 2 + 1].clone();
+                    self.bimap_host_remove(root, &old_key)?;
+                    self.bimap_host_remove(partner, &old_value)?;
+                }
+            }
+            return Ok(Some(null));
+        }
+        let put_ref = bimap_method(
+            "put",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+        self.invoke_bimap(&put_ref, Some(receiver), &[key.clone(), new_val.clone()])?;
+        Ok(Some(new_val))
     }
 
     /// Materialize the array and map-copy overloads whose elements are owned
@@ -2149,6 +2322,7 @@ impl<H: Host> Runtime<'_, H> {
                     ));
                 };
                 // The `Type` itself, as Guava's `runtimeType` field holds it.
+                self.heap_flags |= crate::runtime::heap::HEAP_FLAG_GUAVA_TYPE_TOKEN;
                 self.fields.insert(
                     format!("{marker}|{TYPE_TOKEN}{RUNTIME_TYPE}"),
                     generic_type_value(&captured),

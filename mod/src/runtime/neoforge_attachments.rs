@@ -147,6 +147,17 @@ pub enum StoreWriteKind {
     Set,
 }
 
+/// One bridged type as the game declares it ([`StdHost::attachment_store_types`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentStoreType {
+    /// The registered id (`ns:path`).
+    pub id: String,
+    /// `serialize(...)` was called: values have a saved form.
+    pub serializable: bool,
+    /// `copyOnDeath()` was called.
+    pub copy_on_death: bool,
+}
+
 /// What the bridge did, for the jar's report row.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AttachmentStats {
@@ -385,6 +396,21 @@ impl StdHost {
             .collect()
     }
 
+    /// The types [`Self::attachment_store_ids`] lists, with what the game must know to declare
+    /// each one: whether NeoForge saves it (`AttachmentType.Builder.serialize`) and copies it
+    /// on death (`copyOnDeath`). The mod declares one game attachment type per id from these
+    /// before any batch runs.
+    pub fn attachment_store_types(&self) -> Vec<AttachmentStoreType> {
+        self.neoforge_attachments
+            .bridged()
+            .map(|(_, id, spec)| AttachmentStoreType {
+                id: id.clone(),
+                serializable: spec.serializable(),
+                copy_on_death: spec.copy_on_death,
+            })
+            .collect()
+    }
+
     /// Opens a batch: `view` is each online player's store entries for
     /// [`Self::attachment_store_ids`], or why that player's store could not be read.
     pub fn open_attachment_batch(
@@ -468,10 +494,7 @@ impl StdHost {
     }
 
     fn count_sync_not_sent(&mut self) {
-        *self
-            .unknown_host_calls
-            .entry(SYNC_NOT_SENT.to_owned())
-            .or_default() += 1;
+        self.unknown_host_calls.count(SYNC_NOT_SENT);
         self.neoforge_attachments.stats.sync_not_sent += 1;
         self.neoforge_attachments.sync_in_batch += 1;
     }
@@ -547,19 +570,17 @@ impl<H: Host> Runtime<'_, H> {
     pub(crate) fn attachment_unknown_total(&mut self) -> usize {
         self.host
             .neoforge_attachments()
-            .map_or(0, |(_, unknown)| unknown.values().sum())
+            .map_or(0, |(_, unknown)| unknown.total())
     }
 
     /// Counts a holder call refused by name and answers what an unmodelled call answers.
     fn attachment_refusal(&mut self, r: &MethodRef, subject: &str, why: &str) -> Value {
         if let Some((state, unknown)) = self.host.neoforge_attachments() {
             state.stats.refusals += 1;
-            *unknown
-                .entry(format!(
-                    "{}#{}{} (attachment {subject}: {why})",
-                    r.owner, r.name, r.descriptor
-                ))
-                .or_default() += 1;
+            unknown.count(format!(
+                "{}#{}{} (attachment {subject}: {why})",
+                r.owner, r.name, r.descriptor
+            ));
         }
         Value::default_for(&r.descriptor)
     }
@@ -569,7 +590,7 @@ impl<H: Host> Runtime<'_, H> {
             return;
         }
         if let Some((state, unknown)) = self.host.neoforge_attachments() {
-            *unknown.entry(SYNC_NOT_SENT.to_owned()).or_default() += 1;
+            unknown.count(SYNC_NOT_SENT);
             state.stats.sync_not_sent += 1;
             state.sync_in_batch += 1;
         }
@@ -1321,11 +1342,16 @@ impl NativeJar {
         budget: &ExecutionBudget,
         body: impl FnOnce(&mut Runtime<'_, StdHost>) -> R,
     ) -> Result<R, NativeError> {
-        let (static_fields, initialized_classes) = host.persistent_class_state();
+        let (static_fields, initialized_classes) = host.persistent_class_state_shared();
         let mut callback_infos = crate::runtime::CallbackInfos::new();
+        let unknown_value_markers = {
+            let previous = host.emit_unknown_value_markers;
+            host.emit_unknown_value_markers = true;
+            previous
+        };
         let mut runtime = Runtime {
             classes: &self.classes,
-            mixin_index: std::cell::OnceCell::new(),
+            mixin_index: crate::runtime::interface_mixins::RuntimeMixinState::from_jar(self, host),
             linked: host.linked_class_table().cloned().unwrap_or_default(),
             host,
             calls: 0,
@@ -1378,7 +1404,9 @@ impl NativeJar {
             next_frame_id: 0,
             shape_extraction: None,
             check_shape_probes: false,
+            heap_flags: 0,
             budget,
+            unknown_value_markers: Some(unknown_value_markers),
         };
         let resident = runtime.adopt_resident_heap();
         let result = body(&mut runtime);
@@ -1701,9 +1729,7 @@ impl<H: Host> Runtime<'_, H> {
     fn attachment_refusal_note(&mut self, id: &str, why: &str) {
         if let Some((state, unknown)) = self.host.neoforge_attachments() {
             state.stats.refusals += 1;
-            *unknown
-                .entry(format!("neoforge attachment {id}: {why}"))
-                .or_default() += 1;
+            unknown.count(format!("neoforge attachment {id}: {why}"));
         }
     }
 }

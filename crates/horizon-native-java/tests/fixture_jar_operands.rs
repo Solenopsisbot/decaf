@@ -149,15 +149,14 @@ fn to_array_on_a_skeleton_subclass_runs_as_the_jdk_does() {
     assert_eq!(unknown, Vec::new());
 }
 
-/// JDK 25: `3`. The copy constructor reads its argument's elements.
+/// JDK 25: `3`. The opaque copy constructor can fill the receiver, so
+/// reading its size afterward must count instead of trusting an empty row.
 #[test]
 fn a_jar_collection_argument_is_counted() {
-    let (text, unknown) = run("copiedByAModel");
-    assert_eq!(text, "0");
-    assert_eq!(
-        unknown,
-        counted("java/util/ArrayList#<init>(Ljava/util/Collection;)V", 1)
-    );
+    let (_, unknown) = run("copiedByAModel");
+    let mut expected = counted("java/util/ArrayList#<init>(Ljava/util/Collection;)V", 1);
+    expected.push(("java/util/List#size()I".into(), 1));
+    assert_eq!(unknown, expected);
 }
 
 /// JDK 25: `[a, b, c]`, now printed as the JDK prints it.

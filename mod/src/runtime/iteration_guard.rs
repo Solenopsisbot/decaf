@@ -39,10 +39,14 @@
 //!   the iterator as it goes, so a predicate that throws leaves the earlier
 //!   removals done.
 //!
-//! An iterator's own `remove()` is not modelled by the host (counted).
+//! An `ArrayDeque` iterator's own `remove()` is JDK 25's `delete(lastRet)`
+//! (`array_deque.rs`); `descendingIterator()` is `DescendingIterator`, which
+//! walks the same live array backwards. Any other iterator's own `remove()`
+//! is not modelled by the host (counted).
 
 use super::*;
 use mod_count::{ModStamp, ModVerdict};
+use std::sync::Arc;
 
 /// A guarded iterator: what it walks, whose `modCount` it checks, and that
 /// count when the iterator was made.
@@ -55,12 +59,40 @@ pub struct IteratorGuard {
     /// iterators' `cursor < size` (`Some(false)`), or a node iterator.
     cursor: Option<bool>,
     expected: ModStamp,
-    structure: Vec<String>,
+    /// The host collection generation observed alongside `expected`. A
+    /// generation lets a tracked host skip the O(n) structure backstop on
+    /// every `next()`. The backstop still runs after a generation change so
+    /// non-structural writes (`Map.Entry.setValue`) keep their JDK semantics.
+    collection_generation: Option<u64>,
+    /// The key snapshot, shared by every step of the iterator (and traced by
+    /// the collector through `root_texts`). `Arc`, not `Rc`: the guard lives
+    /// in `StdHost`, which the mod crate needs to be `Send`.
+    structure: Arc<[String]>,
     /// `ArrayDeque`: no `modCount`.
     deque: bool,
-    /// An `ArrayDeque` iterator whose layout is known: its `cursor` slot and
-    /// `remaining` count (`array_deque.rs`).
-    deque_cursor: Option<(usize, usize)>,
+    /// An `ArrayDeque` iterator whose layout is known: its `cursor` slot,
+    /// `remaining` count and `lastRet` slot (`array_deque.rs`).
+    deque_cursor: Option<DequeCursor>,
+}
+
+impl IteratorGuard {
+    pub(crate) fn root_texts<'a>(&'a self, out: &mut Vec<&'a str>) {
+        out.push(self.source.as_str());
+        out.push(self.root.as_str());
+        for entry in self.structure.iter() {
+            out.push(entry.as_str());
+        }
+    }
+}
+
+/// `ArrayDeque.DeqIterator`'s fields: `cursor`, `remaining` and `lastRet`
+/// (`None` for `-1`), and whether it is the `DescendingIterator`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DequeCursor {
+    cursor: usize,
+    remaining: usize,
+    last_ret: Option<usize>,
+    descending: bool,
 }
 
 /// How a fail-fast collection iterates.
@@ -121,6 +153,13 @@ impl<H: Host> Runtime<'_, H> {
                     .map(|source| crate::runtime::jar_object::stored_value(&source))
             })
             .unwrap_or_else(|| value.clone());
+        // `CopyOnWriteArrayList` and `COWSubList` iterate snapshots rather than
+        // failing fast during iteration (`host_list_iterator.rs` handles their
+        // `iterator()`/`listIterator()`, and `removeIf` is handled explicitly
+        // below so its post-predicate `es != getArray()` check still throws CME).
+        if self.is_copy_on_write_list(&source) {
+            return None;
+        }
         let class = self.host_collection_class(&source)?;
         Some((source, fail_fast(&class)?))
     }
@@ -143,6 +182,18 @@ impl<H: Host> Runtime<'_, H> {
         })
     }
 
+    /// Read a cursor's live list in place when it has a direct row. Host-made
+    /// views and compressed lists keep their ordinary materialisation rules.
+    fn cursor_elements(&self, source: &Value) -> Result<Cow<'_, [Value]>, NativeError> {
+        if let Value::Host(handle) = source
+            && handle.kind() == HostKind::JarObject
+            && let Some(values) = self.host.collection_slice(handle.key())
+        {
+            return Ok(Cow::Borrowed(values));
+        }
+        runtime_collection_values(self.host, source).map(Cow::Owned)
+    }
+
     /// Whether the size or the key set moved since `before`: a change
     /// only a structural modification makes.
     fn resized(
@@ -151,17 +202,16 @@ impl<H: Host> Runtime<'_, H> {
         how: FailFast,
         before: &[String],
     ) -> Result<bool, NativeError> {
-        let now = self.structure_of(source, how)?;
         Ok(match how {
             FailFast::MapKeys => {
-                let mut now = now;
+                let mut now = self.structure_of(source, how)?;
                 let mut before = before.to_vec();
                 now.sort();
                 before.sort();
                 now != before
             }
-            FailFast::SetElements => now != before,
-            _ => now.len() != before.len(),
+            FailFast::SetElements => self.structure_of(source, how)? != before,
+            _ => self.cursor_elements(source)?.len() != before.len(),
         })
     }
 
@@ -210,12 +260,18 @@ impl<H: Host> Runtime<'_, H> {
                 let root = self.mod_count_root(&source_marker);
                 let structure = self.structure_of(&source, how)?;
                 let expected = self.capture_mod_count(&source);
+                let collection_generation = self.host.collection_generation(&source_marker);
                 let deque = !self.has_mod_count(&source);
                 // `DeqIterator`: `cursor = head`, `remaining = size()`.
                 let deque_cursor = (how == FailFast::Deque)
                     .then(|| self.host.deque_layout(&source_marker))
                     .flatten()
-                    .map(|layout| (layout.head(), structure.len()));
+                    .map(|layout| DequeCursor {
+                        cursor: layout.head(),
+                        remaining: structure.len(),
+                        last_ret: None,
+                        descending: false,
+                    });
                 let iterator = self.host.invoke_instance(r, receiver, args)?;
                 if let Some(iterator) = crate::runtime::host_iterator::marker(&iterator) {
                     self.host.store_iterator_guard(
@@ -229,7 +285,8 @@ impl<H: Host> Runtime<'_, H> {
                                 _ => None,
                             },
                             expected,
-                            structure,
+                            collection_generation,
+                            structure: structure.into(),
                             deque,
                             deque_cursor,
                         },
@@ -241,8 +298,8 @@ impl<H: Host> Runtime<'_, H> {
                 let Some(guard) = self.host.iterator_guard(&marker) else {
                     return Ok(None);
                 };
-                if let Some((_, remaining)) = guard.deque_cursor {
-                    return Ok(Some(Value::Int(i32::from(remaining > 0))));
+                if let Some(deque) = guard.deque_cursor {
+                    return Ok(Some(Value::Int(i32::from(deque.remaining > 0))));
                 }
                 let Some(not_equal) = guard.cursor else {
                     return Ok(None);
@@ -251,7 +308,7 @@ impl<H: Host> Runtime<'_, H> {
                     return Ok(None);
                 };
                 let source = crate::runtime::jar_object::stored_value(&guard.source);
-                let size = runtime_collection_values(self.host, &source)?.len();
+                let size = self.cursor_elements(&source)?.len();
                 let more = if not_equal {
                     cursor != size
                 } else {
@@ -259,8 +316,40 @@ impl<H: Host> Runtime<'_, H> {
                 };
                 Ok(Some(Value::Int(i32::from(more))))
             }
+            ("descendingIterator", "()Ljava/util/Iterator;") => {
+                self.deque_descending_iterator(receiver)
+            }
+            ("remove", "()V") => {
+                let Some(mut guard) = self.host.iterator_guard(&marker) else {
+                    return Ok(None);
+                };
+                if guard.deque_cursor.is_some() {
+                    return self.deque_remove(r, &marker, guard).map(Some);
+                }
+                let Some(can_remove) = self.host.host_iterator_can_remove(&marker) else {
+                    return Ok(None);
+                };
+                if !can_remove {
+                    return Ok(None);
+                }
+                match self.mod_stamp(&guard.root).verdict(guard.expected) {
+                    ModVerdict::Same => {}
+                    ModVerdict::Changed => return Err(concurrent_modification()),
+                    ModVerdict::Unknown => return self.host.unknown_operand_call(r).map(Some),
+                }
+                let answer = self.host.invoke_instance(r, receiver, args)?;
+                let source = crate::runtime::jar_object::stored_value(&guard.source);
+                let how = self
+                    .fail_fast_source(&source)
+                    .map_or(FailFast::MapKeys, |(_, how)| how);
+                guard.expected = self.capture_mod_count(&source);
+                guard.collection_generation = self.host.collection_generation(&guard.source);
+                guard.structure = self.structure_of(&source, how)?.into();
+                self.host.store_iterator_guard(&marker, guard);
+                Ok(Some(answer))
+            }
             ("next", "()Ljava/lang/Object;") => {
-                let Some(guard) = self.host.iterator_guard(&marker) else {
+                let Some(mut guard) = self.host.iterator_guard(&marker) else {
                     return Ok(None);
                 };
                 if guard.deque_cursor.is_some() {
@@ -274,18 +363,28 @@ impl<H: Host> Runtime<'_, H> {
                         .fail_fast_source(&source)
                         .map_or(FailFast::MapKeys, |(_, how)| how),
                 };
-                match self.mod_verdict(
-                    &guard.root,
-                    guard.expected,
-                    &source,
-                    how,
-                    &guard.structure,
-                )? {
+                let mod_verdict = self.mod_stamp(&guard.root).verdict(guard.expected);
+                let generation = self.host.collection_generation(&guard.source);
+                let generation_unchanged =
+                    generation.is_some() && generation == guard.collection_generation;
+                let verdict = if mod_verdict == ModVerdict::Same && !generation_unchanged {
+                    let resized = self.resized(&source, how, &guard.structure)?;
+                    guard.collection_generation = generation;
+                    self.host.store_iterator_guard(&marker, guard.clone());
+                    if resized {
+                        ModVerdict::Changed
+                    } else {
+                        ModVerdict::Same
+                    }
+                } else {
+                    mod_verdict
+                };
+                match verdict {
                     // A cursor iterator reads the live array (`elementData[
                     // cursor]`): a `set` since the snapshot shows.
                     ModVerdict::Same if guard.cursor.is_some() => {
                         let cursor = self.host.iterator_cursor(&marker);
-                        let live = self.collection_elements(&source)?;
+                        let live = self.cursor_elements(&source)?;
                         // `Collections.CopiesList` inherits `AbstractList.Itr.next`.
                         // Its `get` uses `Objects.checkIndex`, so an empty list's
                         // exhausted iterator wraps that IOOBE as the cause of its
@@ -305,12 +404,9 @@ impl<H: Host> Runtime<'_, H> {
                                 frame: None,
                             });
                         }
+                        let element = cursor.and_then(|cursor| live.get(cursor).cloned());
                         let stepped = self.host.invoke_instance(r, receiver, args)?;
-                        Ok(Some(
-                            cursor
-                                .and_then(|cursor| live.get(cursor).cloned())
-                                .unwrap_or(stepped),
-                        ))
+                        Ok(Some(element.unwrap_or(stepped)))
                     }
                     ModVerdict::Same => Ok(None),
                     ModVerdict::Changed if !guard.deque => Err(concurrent_modification()),
@@ -322,6 +418,18 @@ impl<H: Host> Runtime<'_, H> {
                 self.deque_for_each(r, receiver, &action)
             }
             ("forEach", "(Ljava/util/function/Consumer;)V") => {
+                if self.is_copy_on_write_list(receiver) {
+                    let callback = args.first().cloned().unwrap_or(Value::Ref(None));
+                    if callback == Value::Ref(None) {
+                        return Err(NativeError::UncaughtException {
+                            class: "java/lang/NullPointerException".into(),
+                            message: None,
+                            frame: None,
+                        });
+                    }
+                    // Snapshot traversal is handled by `collection_callback.rs`.
+                    return Ok(None);
+                }
                 let Some((source, how)) = self.fail_fast_source(receiver) else {
                     return Ok(None);
                 };
@@ -335,12 +443,38 @@ impl<H: Host> Runtime<'_, H> {
                 self.list_for_each(&source, how, &callback).map(Some)
             }
             ("removeIf", "(Ljava/util/function/Predicate;)Z") => {
+                if self.is_copy_on_write_list(receiver) {
+                    let callback = args.first().cloned().unwrap_or(Value::Ref(None));
+                    return self
+                        .array_list_remove_if(receiver, &callback, true)
+                        .map(Some);
+                }
                 let Some((source, how)) = self.fail_fast_source(receiver) else {
                     return Ok(None);
                 };
                 let callback = args.first().cloned().unwrap_or(Value::Ref(None));
+                // `LinkedList`, `Vector`, and `Stack` sub-lists use
+                // `AbstractList$SubList` / `RandomAccessSubList`, which inherit
+                // `Collection.removeIf` (one-pass iterator removal) rather than
+                // `ArrayList$SubList.removeIf` (two-pass live `elementData`
+                // compaction).
+                let abstract_sub_list = expect_ref(&source).is_some_and(|marker| {
+                    self.host.sub_list_link(marker).is_some()
+                        && matches!(
+                            self.host_collection_class(&crate::runtime::jar_object::stored_value(
+                                &self.mod_count_root(marker),
+                            ))
+                            .as_deref(),
+                            Some("java/util/LinkedList" | "java/util/Vector" | "java/util/Stack")
+                        )
+                });
+                if abstract_sub_list {
+                    return self.iterator_remove_if(&source, &callback).map(Some);
+                }
                 match how {
-                    FailFast::ArrayList => self.array_list_remove_if(&source, &callback).map(Some),
+                    FailFast::ArrayList => self
+                        .array_list_remove_if(&source, &callback, false)
+                        .map(Some),
                     FailFast::Cursor
                         if self.host_collection_class(&source).as_deref()
                             == Some("java/util/LinkedList") =>
@@ -424,12 +558,17 @@ impl<H: Host> Runtime<'_, H> {
         self.host.unknown_operand_call(&counted).map(|_| ())
     }
 
-    /// `ArrayList.removeIf` (and `Vector`'s `bulkRemove`), as JDK 25 runs
-    /// them.
+    /// `ArrayList.removeIf` / `ArrayList$SubList.removeIf` / `Vector.bulkRemove`
+    /// (`snapshot = false`: reads and compacts live `elementData`, so a
+    /// non-structural `set` made inside the predicate is seen by later steps
+    /// and survives compaction), and `CopyOnWriteArrayList.bulkRemove` /
+    /// `COWSubList.removeIf` (`snapshot = true`: tests against the initial
+    /// array snapshot and throws CME if `getArray()` moved).
     fn array_list_remove_if(
         &mut self,
         source: &Value,
         predicate: &Value,
+        snapshot: bool,
     ) -> Result<Value, NativeError> {
         if *predicate == Value::Ref(None) {
             return Err(NativeError::UncaughtException {
@@ -442,20 +581,38 @@ impl<H: Host> Runtime<'_, H> {
         let root = self.mod_count_root(&marker);
         let expected = self.mod_stamp(&root);
         let structure = self.structure_of(source, FailFast::ArrayList)?;
-        // `es = elementData` and `end = size` are read once.
-        let es = self.collection_elements(source)?;
-        let end = es.len();
+        // `end = size` is read once; for live array lists, `es[i]` reads the
+        // live backing array so non-structural `set` writes during the
+        // predicate are visible and preserved.
+        let initial = self.collection_elements(source)?;
+        let end = initial.len();
         let mut doomed = vec![false; end];
         let mut first = end;
-        for (index, element) in es.iter().enumerate() {
-            if self.predicate_holds(predicate, element)? {
+        for index in 0..end {
+            let element = if snapshot || self.mod_stamp(&root) != expected {
+                initial[index].clone()
+            } else {
+                self.collection_elements(source)?
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| initial[index].clone())
+            };
+            if self.predicate_holds(predicate, &element)? {
                 doomed[index] = true;
                 first = index;
                 break;
             }
         }
         for index in first.saturating_add(1)..end {
-            if self.predicate_holds(predicate, &es[index])? {
+            let element = if snapshot || self.mod_stamp(&root) != expected {
+                initial[index].clone()
+            } else {
+                self.collection_elements(source)?
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| initial[index].clone())
+            };
+            if self.predicate_holds(predicate, &element)? {
                 doomed[index] = true;
             }
         }
@@ -474,7 +631,14 @@ impl<H: Host> Runtime<'_, H> {
         if first >= end {
             return Ok(Value::Int(0));
         }
-        let kept: Vec<Value> = es
+        // Re-read live elements for non-snapshot lists so any non-structural
+        // `set` made by the predicate survives compaction.
+        let final_elements = if snapshot {
+            initial
+        } else {
+            self.collection_elements(source)?
+        };
+        let kept: Vec<Value> = final_elements
             .into_iter()
             .zip(doomed)
             .filter(|(_, doomed)| !doomed)
@@ -546,17 +710,18 @@ impl<H: Host> Runtime<'_, H> {
 
     /// `DeqIterator.next()`: the live array's slot at `cursor`, a
     /// `ConcurrentModificationException` if a removal emptied it, then the
-    /// next slot (of the array as it is now).
+    /// next slot (of the array as it is now); the `DescendingIterator`'s
+    /// goes the other way. `lastRet` is the slot it read.
     fn deque_next(
         &mut self,
         r: &MethodRef,
         marker: &str,
         mut guard: IteratorGuard,
     ) -> Result<Value, NativeError> {
-        let Some((cursor, remaining)) = guard.deque_cursor else {
+        let Some(mut deque) = guard.deque_cursor else {
             return Ok(Value::Ref(None));
         };
-        if remaining == 0 {
+        if deque.remaining == 0 {
             return Err(NativeError::UncaughtException {
                 class: "java/util/NoSuchElementException".into(),
                 message: None,
@@ -572,13 +737,217 @@ impl<H: Host> Runtime<'_, H> {
                 .invoke_instance(r, &crate::runtime::jar_object::stored_value(marker), &[]);
         };
         let live = self.collection_elements(&source)?;
-        let element = layout.slot(cursor, &live);
+        let element = layout.slot(deque.cursor, &live);
         if element == Value::Ref(None) {
             return Err(concurrent_modification());
         }
-        guard.deque_cursor = Some((layout.next_slot(cursor), remaining - 1));
+        deque.last_ret = Some(deque.cursor);
+        deque.cursor = if deque.descending {
+            layout.prev_slot(deque.cursor)
+        } else {
+            layout.next_slot(deque.cursor)
+        };
+        deque.remaining -= 1;
+        guard.deque_cursor = Some(deque);
         self.host.store_iterator_guard(marker, guard);
         Ok(element)
+    }
+
+    /// `DeqIterator.remove()`: `delete(lastRet)`, then `postDelete`. The
+    /// element removed is the one in the slot `lastRet`, shifted as
+    /// `array_deque.rs` follows; the cursor steps back over a shift of the
+    /// elements after it (forward), or forward over one that did not shift
+    /// them (descending), so it still names the next element to return. A
+    /// slot outside the live range, or a deque whose layout is not known, is
+    /// counted and the deque left as the host holds it.
+    fn deque_remove(
+        &mut self,
+        r: &MethodRef,
+        marker: &str,
+        mut guard: IteratorGuard,
+    ) -> Result<Value, NativeError> {
+        let Some(mut deque) = guard.deque_cursor else {
+            return Ok(Value::Void);
+        };
+        let Some(last) = deque.last_ret else {
+            return Err(NativeError::UncaughtException {
+                class: "java/lang/IllegalStateException".into(),
+                message: None,
+                frame: None,
+            });
+        };
+        let source = crate::runtime::jar_object::stored_value(&guard.source);
+        let live = self.collection_elements(&source)?;
+        let deleted = self
+            .host
+            .deque_layout(&guard.source)
+            .and_then(|layout| layout.delete(last, live.len()).map(|done| (layout, done)));
+        let Some((layout, (index, after, left_shifted))) = deleted else {
+            // `delete` outside the live range moves slots the model does
+            // not hold: the layout is lost.
+            self.host.store_deque_layout(&guard.source, None);
+            return self.host.unknown_operand_call(r).map(|_| Value::Void);
+        };
+        let mut kept = live;
+        kept.remove(index);
+        self.host.replace_mutable_collection(&source, kept);
+        self.host.store_deque_layout(&guard.source, Some(after));
+        // `postDelete`.
+        if deque.descending {
+            if !left_shifted {
+                deque.cursor = layout.next_slot(deque.cursor);
+            }
+        } else if left_shifted {
+            deque.cursor = layout.prev_slot(deque.cursor);
+        }
+        deque.last_ret = None;
+        guard.deque_cursor = Some(deque);
+        self.host.store_iterator_guard(marker, guard);
+        Ok(Value::Void)
+    }
+
+    /// `ArrayDeque.descendingIterator()`: `DescendingIterator`, whose
+    /// `cursor` starts at the slot before `tail`. Counted when the layout is
+    /// unknown.
+    fn deque_descending_iterator(
+        &mut self,
+        receiver: &Value,
+    ) -> Result<Option<Value>, NativeError> {
+        let Some((source, FailFast::Deque)) = self.fail_fast_source(receiver) else {
+            return Ok(None);
+        };
+        let source_marker = expect_ref(&source).cloned().unwrap_or_default();
+        let Some(layout) = self.host.deque_layout(&source_marker) else {
+            return Ok(None);
+        };
+        let root = self.mod_count_root(&source_marker);
+        let structure = self.structure_of(&source, FailFast::Deque)?;
+        let expected = self.capture_mod_count(&source);
+        let collection_generation = self.host.collection_generation(&source_marker);
+        let deque = !self.has_mod_count(&source);
+        let mut values = runtime_collection_values(self.host, &source)?;
+        let size = values.len();
+        values.reverse();
+        // The snapshot is only the host's fallback; the guard reads the array.
+        let Some(iterator) = self.host.new_host_iterator(values, None) else {
+            return Ok(None);
+        };
+        if let Some(marker) = crate::runtime::host_iterator::marker(&iterator).cloned() {
+            self.host
+                .set_host_iterator_origin(&marker, receiver.clone());
+            self.host.store_iterator_guard(
+                &marker,
+                IteratorGuard {
+                    source: source_marker,
+                    root,
+                    cursor: None,
+                    expected,
+                    collection_generation,
+                    structure: structure.into(),
+                    deque,
+                    deque_cursor: Some(DequeCursor {
+                        cursor: layout.prev_slot(layout.tail(size)),
+                        remaining: size,
+                        last_ret: None,
+                        descending: true,
+                    }),
+                },
+            );
+        }
+        Ok(Some(iterator))
+    }
+
+    /// `DeqIterator.forEachRemaining`: `remaining = 0` first, then the live
+    /// array from `cursor` to the `tail` read at the start (a
+    /// `ConcurrentModificationException` if that slot is empty or `tail`
+    /// moved); `lastRet` is the last slot it handed over. The
+    /// `DescendingIterator`'s walk is answered only while the action leaves
+    /// the deque alone and the slots from `cursor` down to `head` are the
+    /// ones remaining; any other case is counted.
+    fn deque_for_each_remaining(
+        &mut self,
+        r: &MethodRef,
+        marker: &str,
+        mut guard: IteratorGuard,
+        deque: DequeCursor,
+        action: &Value,
+    ) -> Result<Option<Value>, NativeError> {
+        const ACCEPT: (&str, &str, &str) = (
+            "java/util/function/Consumer",
+            "accept",
+            "(Ljava/lang/Object;)V",
+        );
+        let source = crate::runtime::jar_object::stored_value(&guard.source);
+        if deque.remaining == 0 {
+            return Ok(Some(Value::Void));
+        }
+        let remaining = deque.remaining;
+        guard.deque_cursor = Some(DequeCursor {
+            remaining: 0,
+            ..deque
+        });
+        self.host.store_iterator_guard(marker, guard.clone());
+        let Some(layout) = self.host.deque_layout(&guard.source) else {
+            return self.host.unknown_operand_call(r).map(|_| None);
+        };
+        let live = self.collection_elements(&source)?;
+        let end = layout.tail(live.len());
+        let cursor = deque.cursor;
+        if deque.descending {
+            // The slots `cursor`, `cursor - 1`, ... down to `head`, all full.
+            let from_head = layout.distance_from_head(cursor);
+            if from_head >= live.len()
+                || from_head + 1 != remaining
+                || layout.slot(cursor, &live) == Value::Ref(None)
+            {
+                return self.host.unknown_operand_call(r).map(|_| None);
+            }
+        } else {
+            let span = (end + layout.capacity_of() - cursor) % layout.capacity_of();
+            if layout.slot(cursor, &live) == Value::Ref(None) || span != remaining {
+                return Err(concurrent_modification());
+            }
+        }
+        let mut slot = cursor;
+        let mut last = cursor;
+        for _ in 0..remaining {
+            let live = self.collection_elements(&source)?;
+            let Some(now) = self
+                .host
+                .deque_layout(&guard.source)
+                .filter(|now| now.capacity_of() == layout.capacity_of())
+            else {
+                return self.host.unknown_operand_call(r).map(|_| None);
+            };
+            if deque.descending && (now != layout || live.len() != layout_size(layout, end)) {
+                // The action changed the deque under a walk this model
+                // only follows while it holds still.
+                return self.host.unknown_operand_call(r).map(|_| None);
+            }
+            self.run_functional(ACCEPT, action, &[now.slot(slot, &live)])?;
+            last = slot;
+            slot = if deque.descending {
+                layout.prev_slot(slot)
+            } else {
+                layout.next_slot(slot)
+            };
+        }
+        let live = self.collection_elements(&source)?.len();
+        let now = self.host.deque_layout(&guard.source);
+        if deque.descending && (now != Some(layout) || live != layout_size(layout, end)) {
+            return self.host.unknown_operand_call(r).map(|_| None);
+        }
+        if now.is_some_and(|now| now.tail(live) != end) {
+            return Err(concurrent_modification());
+        }
+        // `lastRet` is set once the walk is over.
+        guard.deque_cursor = Some(DequeCursor {
+            remaining: 0,
+            last_ret: Some(last),
+            ..deque
+        });
+        self.host.store_iterator_guard(marker, guard);
+        Ok(Some(Value::Void))
     }
 
     /// `forEachRemaining(action)` on a guarded iterator, with JDK 25's
@@ -597,7 +966,7 @@ impl<H: Host> Runtime<'_, H> {
         let Some(marker) = crate::runtime::host_iterator::marker(iterator).cloned() else {
             return Ok(None);
         };
-        let Some(mut guard) = self.host.iterator_guard(&marker) else {
+        let Some(guard) = self.host.iterator_guard(&marker) else {
             return Ok(None);
         };
         let source = crate::runtime::jar_object::stored_value(&guard.source);
@@ -614,40 +983,8 @@ impl<H: Host> Runtime<'_, H> {
                 ModVerdict::Unknown => this.host.unknown_operand_call(r).map(|_| ()),
             }
         };
-        if let Some((cursor, remaining)) = guard.deque_cursor {
-            // `DeqIterator.forEachRemaining`: `remaining = 0` first.
-            if remaining == 0 {
-                return Ok(Some(Value::Void));
-            }
-            guard.deque_cursor = Some((cursor, 0));
-            self.host.store_iterator_guard(&marker, guard.clone());
-            let Some(layout) = self.host.deque_layout(&guard.source) else {
-                return self.host.unknown_operand_call(r).map(|_| None);
-            };
-            let live = self.collection_elements(&source)?;
-            let end = layout.tail(live.len());
-            let span = (end + layout.capacity_of() - cursor) % layout.capacity_of();
-            if layout.slot(cursor, &live) == Value::Ref(None) || span != remaining {
-                return Err(concurrent_modification());
-            }
-            let mut slot = cursor;
-            for _ in 0..remaining {
-                let live = self.collection_elements(&source)?;
-                let Some(now) = self
-                    .host
-                    .deque_layout(&guard.source)
-                    .filter(|now| now.capacity_of() == layout.capacity_of())
-                else {
-                    return self.host.unknown_operand_call(r).map(|_| None);
-                };
-                self.run_functional(ACCEPT, action, &[now.slot(slot, &live)])?;
-                slot = layout.next_slot(slot);
-            }
-            let live = self.collection_elements(&source)?.len();
-            return match self.host.deque_layout(&guard.source) {
-                Some(now) if now.tail(live) != end => Err(concurrent_modification()),
-                _ => Ok(Some(Value::Void)),
-            };
+        if let Some(deque) = guard.deque_cursor {
+            return self.deque_for_each_remaining(r, &marker, guard, deque, action);
         }
         let Some(start) = self.host.iterator_cursor(&marker) else {
             return Ok(None);
@@ -721,4 +1058,9 @@ impl<H: Host> Runtime<'_, H> {
         }
         Ok(Some(Value::Void))
     }
+}
+
+/// How many elements a deque of `layout` holds when its `tail` is `end`.
+fn layout_size(layout: array_deque::DequeLayout, end: usize) -> usize {
+    (end + layout.capacity_of() - layout.head()) % layout.capacity_of()
 }

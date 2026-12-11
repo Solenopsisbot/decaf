@@ -27,10 +27,13 @@ public final class Probe {
   }
 
   /** The constants themselves: Java's answers here, counted calls in Decaf. */
+  public static String countedValues() { return row(() -> Rarity.values().length); }
+  public static String countedValueOf() { return row(() -> Rarity.valueOf("COMMON").name()); }
+  public static String countedConstants() { return row(() -> Rarity.class.getEnumConstants().length); }
   public static String counted() {
-    return "values=" + row(() -> Rarity.values().length) + "\n"
-        + "valueOf=" + row(() -> Rarity.valueOf("COMMON").name()) + "\n"
-        + "constants=" + row(() -> Rarity.class.getEnumConstants().length) + "\n";
+    return "values=" + countedValues() + "\n"
+        + "valueOf=" + countedValueOf() + "\n"
+        + "constants=" + countedConstants() + "\n";
   }
 
   public static void main(String[] args) {

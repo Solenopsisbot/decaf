@@ -979,6 +979,21 @@ fn select_fabric_candidates_with_roots(
         if let Some(reason) = constraint_blocks_forced_newest(&id, &newest, &all_candidates) {
             return Err(reason);
         }
+        // An older copy that nests jars of its own is not forced out: Fabric Loader's
+        // `ModSolver` prefers the set that loads more mods, so it takes the older copy and
+        // its children over the newer one (`libx` 1.0 nesting `inner` beats `libx` 2.0, checked
+        // against the real 0.19.5 and 0.20.1 resolvers). Decaf does not model that choice; it
+        // refuses rather than drop the children silently.
+        if let Some(older) = ordered
+            .iter()
+            .skip(1)
+            .find(|candidate| !fabric_entries(&candidate.jar).is_empty())
+        {
+            return Err(format!(
+                "Fabric's mod resolver would decide between copies of {id}: an older copy ({}!{}) nests jars of its own; Decaf cannot prove its choice",
+                older.parent, older.entry
+            ));
+        }
         let keep = identity(&newest.jar);
         fabric.retain(|candidate| {
             candidate_id(&candidate.jar) != id || identity(&candidate.jar) == keep
@@ -1374,7 +1389,10 @@ fn fabric_predicate_matches(range: &str, version: Option<&str>) -> Option<bool> 
     }))
 }
 
-fn fabric_range_matches_value(value: &serde_json::Value, version: Option<&str>) -> Option<bool> {
+pub(crate) fn fabric_range_matches_value(
+    value: &serde_json::Value,
+    version: Option<&str>,
+) -> Option<bool> {
     match value {
         serde_json::Value::String(range) => fabric_predicate_matches(range, version),
         serde_json::Value::Array(ranges) => {
@@ -1394,6 +1412,34 @@ fn fabric_range_matches_value(value: &serde_json::Value, version: Option<&str>) 
     }
 }
 
+/// Whether a `depends`/`breaks` range value constrains nothing (`*`, an empty
+/// string, or an array holding one), so it holds for a mod whose version is
+/// unknown. `false` for a range the parser cannot evaluate.
+pub(crate) fn fabric_range_is_unconstrained(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(range) => {
+            fabric_predicate_terms(range).is_some_and(|terms| terms.is_empty())
+        }
+        serde_json::Value::Array(ranges) => ranges.iter().any(fabric_range_is_unconstrained),
+        _ => false,
+    }
+}
+
+/// The version of the mod that answers `id` among the jars `jar` bundles
+/// (Jar-in-Jar), when the nested selection resolves: `Some(None)` is a nested
+/// provider with no version, `None` no nested provider.
+pub(crate) fn nested_provider_version(jar: &NativeJar, id: &str) -> Option<Option<String>> {
+    select_checked(jar)
+        .ok()?
+        .into_iter()
+        .find(|candidate| {
+            candidate_keys_for_jar(&candidate.jar)
+                .iter()
+                .any(|key| key.eq_ignore_ascii_case(id))
+        })
+        .map(|candidate| candidate_version(&candidate.jar))
+}
+
 fn candidate_keys(candidate: &NestedCandidate) -> Vec<String> {
     std::iter::once(candidate_id(&candidate.jar))
         .chain(candidate.jar.fabric_provides.iter().cloned())
@@ -1407,7 +1453,10 @@ pub fn select_checked(jar: &NativeJar) -> Result<Vec<NestedCandidate>, String> {
     select_checked_for_side(jar, "SERVER")
 }
 
-fn select_checked_for_side(jar: &NativeJar, side: &str) -> Result<Vec<NestedCandidate>, String> {
+pub(crate) fn select_checked_for_side(
+    jar: &NativeJar,
+    side: &str,
+) -> Result<Vec<NestedCandidate>, String> {
     let all = candidates_for_side(jar, side);
     let mut neoforge_groups: std::collections::BTreeMap<String, Vec<NestedCandidate>> =
         Default::default();
@@ -2289,7 +2338,7 @@ mod tests {
                         fabric_id: Some(id.clone()),
                         fabric_version: Some(version.clone()),
                         fabric_provides: provides.clone(),
-                        resource_bytes: BTreeMap::from([(String::from("fabric.mod.json"), metadata.into_bytes())]),
+                        resource_bytes: BTreeMap::from([(String::from("fabric.mod.json"), metadata.into_bytes().into())]),
                         ..NativeJar::default()
                     };
                     let depth = depths[label];
@@ -2417,6 +2466,93 @@ mod tests {
                 .filter_map(|candidate| candidate.jar.fabric_id.as_deref())
                 .collect::<Vec<_>>(),
             vec!["aa", "carrier"]
+        );
+    }
+
+    /// Fabric's solver prefers the set that loads more mods: an older copy of `libx` that nests
+    /// `inner` beats a newer copy that nests nothing (real resolver, 0.19.5 and 0.20.1). Decaf
+    /// refuses instead of keeping 2.0 and dropping `inner`. A newer copy with children is still
+    /// the forced choice.
+    #[test]
+    fn an_older_copy_that_nests_jars_refuses_instead_of_losing_its_children() {
+        let leaf = |metadata: &str| zip_bytes(&jar(&[("fabric.mod.json", metadata.as_bytes())]));
+        let inner = leaf(r#"{"schemaVersion":1,"id":"inner","version":"1.0.0"}"#);
+        let with_inner = |version: &str| {
+            zip_bytes(&jar(&[
+                (
+                    "fabric.mod.json",
+                    format!(
+                        r#"{{"schemaVersion":1,"id":"libx","version":"{version}","jars":[{{"file":"META-INF/jars/inner.jar"}}]}}"#
+                    )
+                    .as_bytes(),
+                ),
+                ("META-INF/jars/inner.jar", &inner),
+            ]))
+        };
+        let carrier = |id: &str, lib: &[u8]| {
+            zip_bytes(&jar(&[
+                (
+                    "fabric.mod.json",
+                    format!(
+                        r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","jars":[{{"file":"META-INF/jars/libx.jar"}}]}}"#
+                    )
+                    .as_bytes(),
+                ),
+                ("META-INF/jars/libx.jar", lib),
+            ]))
+        };
+        let plain = |version: &str| {
+            leaf(&format!(
+                r#"{{"schemaVersion":1,"id":"libx","version":"{version}"}}"#
+            ))
+        };
+        // One mod that bundles both carriers, so both copies of `libx` meet in one selection.
+        let outer = |a: Vec<u8>, b: Vec<u8>| {
+            jar(&[
+                (
+                    "fabric.mod.json",
+                    br#"{"schemaVersion":1,"id":"outer","version":"1.0.0","jars":[{"file":"META-INF/jars/a.jar"},{"file":"META-INF/jars/b.jar"}]}"#,
+                ),
+                ("META-INF/jars/a.jar", &a),
+                ("META-INF/jars/b.jar", &b),
+            ])
+        };
+
+        let error = select_checked(&outer(
+            carrier("mod_a", &plain("2.0.0")),
+            carrier("mod_b", &with_inner("1.0.0")),
+        ))
+        .unwrap_err();
+        assert!(
+            error.starts_with(
+                "Fabric's mod resolver would decide between copies of libx: an older copy ("
+            ) && error.ends_with("nests jars of its own; Decaf cannot prove its choice"),
+            "{error}"
+        );
+
+        let selected = select_checked(&outer(
+            carrier("mod_a", &with_inner("2.0.0")),
+            carrier("mod_b", &plain("1.0.0")),
+        ))
+        .unwrap();
+        let mut picked: Vec<(String, String)> = selected
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.jar.fabric_id.clone().unwrap_or_default(),
+                    candidate.jar.fabric_version.clone().unwrap_or_default(),
+                )
+            })
+            .collect();
+        picked.sort();
+        assert_eq!(
+            picked,
+            [
+                ("inner".to_owned(), "1.0.0".to_owned()),
+                ("libx".to_owned(), "2.0.0".to_owned()),
+                ("mod_a".to_owned(), "1.0.0".to_owned()),
+                ("mod_b".to_owned(), "1.0.0".to_owned())
+            ]
         );
     }
 

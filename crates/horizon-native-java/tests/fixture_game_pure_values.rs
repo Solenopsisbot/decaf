@@ -128,8 +128,20 @@ fn sound_events_are_pure_record_values() {
 fn codec_constants_are_canonical_but_network_io_stays_counted() {
     let fixture = fixture();
     let mut host = StdHost::new();
-    let answer = fixture.text_on(&mut host, "codecs");
-    assert_eq!(answer, "true|false|true|false|true|true");
+    let error = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "codecs",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        horizon_native_java::NativeError::UnknownValueUsed { .. }
+    ));
     let unknown = host.unknown_host_calls();
     assert!(
         unknown

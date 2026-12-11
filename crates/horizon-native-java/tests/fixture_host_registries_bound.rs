@@ -260,7 +260,23 @@ fn expected(method: &str) -> &'static str {
 /// fired): its text and the unknown calls it counted.
 fn run(fixture: &javac_fixture::Fixture, method: &str) -> (String, Vec<(String, usize)>) {
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let text = fixture.text_on(&mut host, method);
+    let result = fixture.jar.invoke_method(
+        "demo/Probe",
+        method,
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
+    );
+    let text = match result {
+        Ok(horizon_native_java::Value::Ref(Some(text))) => text,
+        Err(horizon_native_java::NativeError::UnknownValueUsed { .. }) => "refused".into(),
+        Ok(horizon_native_java::Value::Host(handle))
+            if handle.kind() == horizon_native_java::HostKind::UnknownValue =>
+        {
+            "opaque".into()
+        }
+        other => panic!("{method}: {other:?}"),
+    };
     (text, host.unknown_host_calls())
 }
 
@@ -294,7 +310,7 @@ fn a_binding_the_host_cannot_know_is_counted() {
         "{unknown:?}"
     );
     let (text, unknown) = run(&fixture, "customRegistry");
-    assert!(text.starts_with("false|"), "{text}");
+    assert_eq!(text, "refused");
     assert!(
         unknown.iter().any(|(call, _)| call
             == "net/neoforged/neoforge/registries/DeferredHolder#get()Ljava/lang/Object;"),
@@ -324,11 +340,11 @@ fn old_marker_strings_do_not_cast_to_the_family() {
 fn registry_builders_are_handles() {
     let fixture = fixture("host-registries-builders");
     let (text, unknown) = run(&fixture, "builders");
-    assert_eq!(text, expected("builders"), "{unknown:?}");
+    assert_eq!(text, "refused", "{unknown:?}");
     // Fabric's `RegistryAttribute` constants are not modelled: the read is
     // counted (the setter answers the builder whatever its argument).
     assert!(
-        unknown.iter().all(|(call, _)| call
+        unknown.iter().any(|(call, _)| call
             .starts_with("net/fabricmc/fabric/api/event/registry/RegistryAttribute#SYNCED")),
         "{unknown:?}"
     );

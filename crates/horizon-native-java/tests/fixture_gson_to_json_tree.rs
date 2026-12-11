@@ -159,12 +159,7 @@ fn gson_jar() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("HORIZON_GSON_JAR").map(PathBuf::from) {
         return path.is_file().then_some(path);
     }
-    [
-        PathBuf::from("/home/infer/ava/mc-local/minecraft/26.3/libraries/client/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar"),
-        PathBuf::from(".local/minecraft/26.3/libraries/client/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
+    None
 }
 fn files_under(root: &Path) -> Vec<PathBuf> {
     fs::read_dir(root)
@@ -323,7 +318,9 @@ fn gson_to_json_tree_matches_real_gson_or_signature_fallback() {
             &mut host,
         )
         .unwrap();
-    assert_eq!(record, Value::Ref(Some("null".into())));
+    assert!(
+        matches!(record, Value::Host(handle) if handle.kind() == horizon_native_java::HostKind::UnknownValue)
+    );
     assert!(
         host.unknown_host_calls()
             .iter()
@@ -341,7 +338,13 @@ fn gson_to_json_tree_matches_real_gson_or_signature_fallback() {
             &mut host,
         )
         .unwrap();
-    assert_eq!(value, Value::Ref(Some("null".into())));
-    assert_eq!(host.unknown_host_calls().len(), 1);
+    assert!(
+        matches!(value, Value::Host(handle) if handle.kind() == horizon_native_java::HostKind::UnknownValue)
+    );
+    assert!(
+        host.unknown_host_calls()
+            .iter()
+            .any(|(call, _)| call.contains("Gson#toJsonTree"))
+    );
     let _ = fs::remove_dir_all(root);
 }

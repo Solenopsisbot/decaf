@@ -108,6 +108,8 @@ public final class Probe {
         Object o = (SerRun) () -> {};
         return t(() -> java.io.Serializable.class.isInstance(o) + "," + Runnable.class.isInstance(o) + "," + Comparable.class.isInstance(o));
     }
+    public static String unmodelledAssignable() { return Boolean.toString(AutoCloseable.class.isAssignableFrom(java.util.concurrent.SubmissionPublisher.class)); }
+
     public static String getClassAssignable() {
         Object r = (Runnable) () -> {};
         return t(() -> Runnable.class.isAssignableFrom(r.getClass()) + "," + Comparable.class.isAssignableFrom(r.getClass()));

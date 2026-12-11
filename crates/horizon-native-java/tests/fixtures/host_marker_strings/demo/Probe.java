@@ -23,8 +23,8 @@ public final class Probe {
     return new StringBuilder().append(head).append(tail).toString();
   }
 
-  public static String strings() {
-    String[] texts = {
+  private static String[] texts() {
+    return new String[] {
       built("abc/", "hcb:x"),
       built("a/b,", "hcb:c"),
       built("foo/hopt:", "hcb:@indy:x"),
@@ -32,6 +32,26 @@ public final class Probe {
       built("h", "cb:"),
       "abc/hcb:literal",
     };
+  }
+
+  public static String stringRow(int index, String kind) {
+    String x = texts()[index];
+    Object o = x;
+    return switch (kind) {
+      case "valueOf" -> row(() -> String.valueOf(o));
+      case "concat" -> row(() -> "<" + x + ">");
+      case "append" -> row(() -> new StringBuilder().append(o).toString());
+      case "list" -> row(() -> List.of(x).toString());
+      case "arrayList" -> row(() -> new ArrayList<>(List.of(x)).toString());
+      case "map" -> row(() -> Map.of(x, x).toString());
+      case "optional" -> row(() -> Optional.of(x).toString());
+      case "methods" -> row(() -> x.length() + "|" + x.toUpperCase() + "|" + x.substring(0, 3));
+      default -> throw new IllegalArgumentException(kind);
+    };
+  }
+
+  public static String strings() {
+    String[] texts = texts();
     StringBuilder out = new StringBuilder();
     for (int i = 0; i < texts.length; i++) {
       String x = texts[i];
@@ -52,6 +72,12 @@ public final class Probe {
   }
 
   /** Java prints each lambda's identity here, which differs every run: the test counts these. */
+  public static String collection(int index) {
+    Runnable r = () -> {};
+    Object[] holders = {List.of(r), new ArrayList<>(List.of(r)), Map.of("k", r), Optional.of(r)};
+    return String.valueOf(holders[index]);
+  }
+
   public static String collections() {
     Runnable r = () -> {};
     Object[] holders = {List.of(r), new ArrayList<>(List.of(r)), Map.of("k", r), Optional.of(r)};

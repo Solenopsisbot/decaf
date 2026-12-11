@@ -69,7 +69,21 @@ fn fixture() -> javac_fixture::Fixture {
 /// The method's text and the names of the calls it counted.
 fn run(fixture: &javac_fixture::Fixture, method: &str) -> (String, Vec<String>) {
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let text = fixture.text_on(&mut host, method);
+    let result = fixture.jar.invoke_method(
+        "demo/Probe",
+        method,
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
+    );
+    let text = match result {
+        Ok(horizon_native_java::Value::Ref(Some(text))) => text,
+        Err(horizon_native_java::NativeError::UnknownValueUsed { .. }) => {
+            assert!(host.unknown_host_call_count() > 0, "{method}");
+            "refused".into()
+        }
+        other => panic!("{method}: {other:?}"),
+    };
     let unknown = host
         .unknown_host_calls()
         .into_iter()
@@ -213,7 +227,12 @@ fn entry_comparators_count_an_entry_they_cannot_read() {
             .map(|(call, _)| call)
             .collect();
         assert!(
-            matches!(&result, Ok(_) | Err(NativeError::UncaughtException { .. })),
+            matches!(
+                &result,
+                Ok(_)
+                    | Err(NativeError::UncaughtException { .. }
+                        | NativeError::UnknownValueUsed { .. })
+            ),
             "{method}: an internal error {result:?}"
         );
         let exact = matches!(&result, Ok(Value::Ref(Some(text))) if text == expected(method));

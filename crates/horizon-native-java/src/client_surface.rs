@@ -73,8 +73,13 @@ pub(super) mod text;
 // library dispatch.
 #[path = "client_registrations.rs"]
 mod client_registrations;
+pub(crate) use client_registrations::range_select_properties;
 #[path = "client_config.rs"]
 mod config;
+// `Font.width` / `Font.split`: the glyph model and the embedder's answers.
+#[path = "client_font.rs"]
+mod font;
+pub use font::{FontAnswers, FontQuestion, WidthOrder};
 
 /// `Minecraft.getInstance()`, and every client listener's `Minecraft`.
 pub const MINECRAFT: &str = "client/minecraft";
@@ -466,6 +471,48 @@ const INPUT_KEY_PREFIX: &str = "client/input-key/";
 const MINECRAFT_CLASS: &str = "net/minecraft/client/Minecraft";
 const OPTIONS_CLASS: &str = "net/minecraft/client/Options";
 const FONT_CLASS: &str = "net/minecraft/client/gui/Font";
+/// The leading arguments of the `GuiGraphicsExtractor` overloads that draw a
+/// `FormattedCharSequence`.
+const FONT_CHAR_SEQUENCE_ARGS: &str =
+    "(Lnet/minecraft/client/gui/Font;Lnet/minecraft/util/FormattedCharSequence;";
+const WORD_WRAP: &str =
+    "(Lnet/minecraft/client/gui/Font;Lnet/minecraft/network/chat/FormattedText;IIII)I";
+const WORD_WRAP_SHADOW: &str =
+    "(Lnet/minecraft/client/gui/Font;Lnet/minecraft/network/chat/FormattedText;IIIIZ)I";
+/// 26.3 `blitSprite(RenderPipeline, Identifier, x, y, w, h…)`'s leading arguments.
+const BLIT_SPRITE_ARGS: &str =
+    "(Lcom/mojang/renderpearl/api/pipeline/RenderPipeline;Lnet/minecraft/resources/Identifier;";
+
+/// How a 26.3 whole-sprite `blitSprite` overload tints.
+#[derive(Clone, Copy)]
+enum SpriteTint {
+    /// `(…IIII)V`: `-1`.
+    White,
+    /// `(…IIIII)V`: the colour argument.
+    Colour,
+    /// `(…IIIIF)V`: `ARGB.white(alpha)`.
+    Alpha,
+}
+
+fn blit_sprite_overload(descriptor: &str) -> Option<SpriteTint> {
+    Some(match descriptor.strip_prefix(BLIT_SPRITE_ARGS)? {
+        "IIII)V" => SpriteTint::White,
+        "IIIII)V" => SpriteTint::Colour,
+        "IIIIF)V" => SpriteTint::Alpha,
+        _ => return None,
+    })
+}
+
+/// 26.3 `ARGB.white(float alpha)`: `as8BitChannel(alpha) << 24 | 0xFFFFFF`, where
+/// `as8BitChannel` is `Mth.floor(alpha * 255.0f)` and `Mth.floor(float)` is
+/// `(int) Math.floor((double) f)` (offsets 0-6): the float product widened, floored as a double,
+/// then Java's saturating `d2i` (Rust's `as`; NaN is 0). An alpha outside `[0, 1]` shifts its
+/// channel's low byte into the alpha as Java's `ishl` does: `-1e10f`, `-inf` and `-9e6f` floor to
+/// `Integer.MIN_VALUE`, whose shifted byte is 0, so their colour is `0x00FFFFFF`.
+fn argb_white(alpha: f32) -> u32 {
+    let channel = f64::from(alpha * 255.0).floor() as i32;
+    (channel.wrapping_shl(24) | 0x00ff_ffff) as u32
+}
 const RENDER_PIPELINES: &str = "net/minecraft/client/renderer/RenderPipelines";
 const RENDER_PIPELINE_DESC: &str = "Lcom/mojang/renderpearl/api/pipeline/RenderPipeline;";
 pub(crate) const GUI_TEXTURED_PIPELINE: &str = "client/render-pipeline/gui_textured";
@@ -613,77 +660,21 @@ pub struct ClientLevel {
     pub height: i32,
 }
 
-/// What `Font.width` needs: the game font's advances and the translations a
-/// translatable component resolves to. Built once by the game and shared.
+/// What `Font.width` and `Font.split` need: the game font's advances and the translations a
+/// translatable component resolves to, and the game's own answers for exact texts
+/// (`client_font.rs`). Built by the game and shared. Every answer is exact or counted: a glyph past
+/// the table, a translation the table lacks, a style the model doesn't read, each counts and is
+/// asked ([`ClientFrameOutput::font_questions`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextMetrics {
-    /// Advance of each char below `advances.len()`, in GUI pixels.
+    /// Advance of each char below `advances.len()`, in GUI pixels (`GlyphInfo.getAdvance(false)`
+    /// in the default font).
     pub advances: Vec<f32>,
-    /// The advance of a char past the table.
-    pub fallback: f32,
     /// Translation key → text, for translatable components.
     pub translations: BTreeMap<String, String>,
-}
-
-impl TextMetrics {
-    /// `Font.width` of plain text: the advances' sum, rounded up; a `§`
-    /// formatting code and the char after it take no width.
-    pub fn width(&self, text: &str) -> i32 {
-        let mut total = 0.0f32;
-        let mut chars = text.chars();
-        while let Some(c) = chars.next() {
-            if c == '§' {
-                chars.next();
-                continue;
-            }
-            total += self
-                .advances
-                .get(c as usize)
-                .copied()
-                .unwrap_or(self.fallback);
-        }
-        total.ceil() as i32
-    }
-
-    /// The text a [`ClientText`] reads as: a translatable one's translation,
-    /// else its key (vanilla shows the key of a missing translation).
-    pub fn resolve<'a>(&'a self, text: &'a ClientText) -> std::borrow::Cow<'a, str> {
-        match text {
-            ClientText::Literal(text) => text.as_str().into(),
-            ClientText::Translatable(key) => self
-                .translations
-                .get(key)
-                .map_or(key.as_str(), String::as_str)
-                .into(),
-            ClientText::Json(json) => {
-                let mut out = String::new();
-                if let Ok(json) = serde_json::from_str(json) {
-                    self.flatten(&json, &mut out);
-                }
-                out.into()
-            }
-        }
-    }
-
-    /// A component JSON's text in order, translations resolved (their
-    /// arguments are not substituted for the width).
-    fn flatten(&self, json: &serde_json::Value, out: &mut String) {
-        use serde_json::Value as Json;
-        match json {
-            Json::String(text) => out.push_str(text),
-            Json::Object(object) => {
-                if let Some(Json::String(text)) = object.get("text") {
-                    out.push_str(text);
-                } else if let Some(Json::String(key)) = object.get("translate") {
-                    out.push_str(self.translations.get(key).map_or(key, String::as_str));
-                }
-                if let Some(Json::Array(extra)) = object.get("extra") {
-                    extra.iter().for_each(|part| self.flatten(part, out));
-                }
-            }
-            _ => {}
-        }
-    }
+    /// The game's `Font.width` / `Font.split` of exact texts, which an embedder fills from its
+    /// own font after a frame asked for them ([`ClientFrameOutput::font_questions`]).
+    pub answers: FontAnswers,
 }
 
 /// The client state one firing sees, snapshotted by the game.
@@ -746,6 +737,14 @@ pub struct ClientSnapshot {
     pub options: crate::client_frame::ClientOptions,
     /// The crosshair target (`Minecraft.hitResult`) filled by the game.
     pub hit_result: Option<crate::client_frame::ClientHitResult>,
+    /// A container screen's frame (`AbstractContainerScreen` on a Sunrise mod menu screen,
+    /// `screen_models.rs`). The embedder fills only `gui_size` and the presence of `player`
+    /// and `level`; every other field keeps its default and is no fact. So, in this scope, an
+    /// allow-list answers: the `GuiGraphicsExtractor` and its pose (minus anything measured with
+    /// the font, whose metrics are not filled), and the `Minecraft` fields that are bare handles.
+    /// Every other client-object member, the player's inventory and fields, `Minecraft.screen`
+    /// and the options are refused and counted (`StdHost::screen_scope_call`).
+    pub screen_scope: bool,
 }
 
 /// One registered mapping's input state, in [`StdHost::client_key_mappings`]
@@ -759,7 +758,7 @@ pub struct KeyPress {
 }
 
 /// Text a mod drew or sent.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ClientText {
     /// A string (its `§` codes are formatting) or a literal component.
     Literal(String),
@@ -804,12 +803,31 @@ pub enum DrawOp {
         /// stack's own count (`itemDecorations(font, stack, x, y)`).
         decorations: Option<Option<String>>,
     },
-    /// `blitSprite` of a GUI sprite (`hud/heart/full`, a mod's
-    /// `examplemod:gui/meter`) stretched into `rect`, tinted `argb`.
+    /// `blitSprite` of a whole GUI sprite (`hud/heart/full`, a mod's `examplemod:gui/meter`)
+    /// into `rect`, tinted `argb`: drawn as the sprite's `gui.scaling` metadata says (stretched,
+    /// tiled or nine-sliced, `GuiGraphicsExtractor.blitSprite`'s switch), which the embedder's
+    /// sprite atlas knows. A nine-slice's borders keep their size in GUI pixels, so the 26.3 arm
+    /// records one only under a pose that does not scale.
     Sprite {
         sprite: String,
         rect: [f32; 4],
         argb: u32,
+    },
+    /// `item`/`fakeItem` (`model`) or `itemDecorations` (`decorations`, as on
+    /// [`DrawOp::Item`]) of a runtime `ItemStack` rather than a frame stack: one jar code built,
+    /// or a jar component's contents decoded. `stack` is what the embedder rebuilds the game's
+    /// stack from (its item, count and component patch, with no opaque or unsupported entry);
+    /// its top left at `at`, 16 GUI pixels square times `scale`. `seed` is the model draw's
+    /// (`item(stack, x, y, seed)`; `0` for the overloads without one, and for decorations). Like
+    /// [`DrawOp::Item`], the draw names no holder: `item` passes the local player and
+    /// `fakeItem` none, which only an item model property that reads its holder tells apart.
+    Stack {
+        stack: crate::StackComponents,
+        at: [f32; 2],
+        scale: [f32; 2],
+        model: bool,
+        seed: i32,
+        decorations: Option<Option<String>>,
     },
     /// A texture blit: `src` is `[u, v, region_w, region_h]` in texture pixels
     /// (preserving Java's `float` u/v), `dst` is `[x, y, w, h]` in GUI pixels
@@ -850,6 +868,16 @@ pub struct ClientFrameOutput {
     pub tooltip: Option<Vec<ClientText>>,
     /// Client-side level/local-player sounds recorded during this frame, in call order.
     pub sounds: Vec<crate::level_sound::LevelSoundEffect>,
+    /// The `Font.width` / `Font.split` questions the frame could not answer exactly (each call
+    /// counted), in the order first asked: what an embedder answers ([`FontAnswers`]) before it
+    /// runs the call again.
+    pub font_questions: Vec<FontQuestion>,
+    /// The counted calls those questions refused, by the key `StdHost::unknown_host_calls`
+    /// counts them under (`net/minecraft/client/gui/Font#width…`, a `GuiGraphicsExtractor`
+    /// draw that measured or wrapped). An embedder that runs a call again with its answers may
+    /// drop exactly these from a discarded run, and nothing else that run counted
+    /// ([`crate::StdHost::unknown_calls_since`]).
+    pub font_refusals: BTreeMap<String, usize>,
 }
 
 /// How a `KeyMapping` was constructed.
@@ -888,6 +916,10 @@ pub(crate) struct ClientState {
     /// HUD registrations as recorded: (id, element value, source).
     layers: Vec<(String, Value, &'static str)>,
     pub(crate) frame: Option<Arc<ClientSnapshot>>,
+    /// Identity `(uuid, entity_id)` of the `LocalPlayer` in the previous client
+    /// frame, used to forget stale `client/player` Mixin fields on disconnect or
+    /// rejoin even when `begin_client_frame` is driven directly outside `mod/`.
+    last_player: Option<(u128, i32)>,
     presses: Vec<KeyPress>,
     draws: Vec<DrawOp>,
     messages: Vec<ClientMessage>,
@@ -902,6 +934,25 @@ pub(crate) struct ClientState {
     /// `draw_client_screen_bg`, and closed via virtual `removed()` before opening
     /// a different screen so slot listeners never leak).
     active_screen: Option<ActiveScreen>,
+    /// The data values the bridge last wrote into the active client menu (`setData`), by
+    /// data-slot index.
+    pub(crate) screen_menu_data: Vec<Option<i32>>,
+    /// `Screen.extractBackground` (the in-game backdrop Sunrise draws itself) ran in this
+    /// frame's `extractBackground` chain.
+    pub(crate) screen_backdrop: bool,
+    /// The frame's unanswered font questions (`client_font.rs`).
+    font_questions: Vec<FontQuestion>,
+    /// A font question was just asked, so the refusal the surface makes next is the font's:
+    /// set by `ask_font`, taken by `refuse_client_call`, and cleared as each client call starts,
+    /// so it never outlives the call that asked.
+    font_refusal_pending: bool,
+    /// The counted keys of the font's refusals this frame, with how many.
+    font_refusals: BTreeMap<String, usize>,
+    /// `Font.split` line handles (`client/char-sequence/<n>`) → their text, for this frame: a
+    /// line kept into a later frame is no longer read (its use counts).
+    char_sequences: BTreeMap<String, ClientText>,
+    /// The next line handle's number; never reused.
+    next_char_sequence: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -911,6 +962,43 @@ struct ActiveScreen {
     title: Value,
     gui_size: [i32; 2],
     screen: Value,
+}
+
+impl ClientState {
+    pub(crate) fn root_texts<'a>(&'a self, out: &mut Vec<&'a str>) {
+        for (marker, init) in &self.key_inits {
+            out.push(marker.as_str());
+            if let Some(category) = &init.category_value {
+                crate::heap::visit_value_texts(category, |t| out.push(t));
+            }
+        }
+        self.registrations.root_texts(out);
+        for (marker, id) in &self.categories {
+            out.push(marker.as_str());
+            out.push(id.as_str());
+        }
+        for mapping in &self.keys {
+            out.push(mapping.marker.as_str());
+        }
+        for (_, value, _) in &self.layers {
+            crate::heap::visit_value_texts(value, |t| out.push(t));
+        }
+        for marker in self.made_aliases.keys() {
+            out.push(marker.as_str());
+        }
+        for task in &self.tasks {
+            crate::heap::visit_value_texts(task, |t| out.push(t));
+        }
+        if let Some(active) = &self.active_screen {
+            crate::heap::visit_value_texts(&active.menu_type, |t| out.push(t));
+            crate::heap::visit_value_texts(&active.menu, |t| out.push(t));
+            crate::heap::visit_value_texts(&active.title, |t| out.push(t));
+            crate::heap::visit_value_texts(&active.screen, |t| out.push(t));
+        }
+        for marker in self.char_sequences.keys() {
+            out.push(marker.as_str());
+        }
+    }
 }
 
 /// A client object or value: a game handle (#156 P16d) for a `client/…` or
@@ -1303,6 +1391,38 @@ impl StdHost {
         client_registrations::summary(&self.client.registrations)
     }
 
+    /// Whether a `MenuScreens.register` this host's jar made covers `menu_type`
+    /// (`MenuScreens.getConstructor` is not null).
+    pub fn client_menu_screen_registered(&self, menu_type: &Value) -> bool {
+        self.client_menu_constructor(menu_type).is_some()
+    }
+
+    /// The current frame is a container screen's ([`ClientSnapshot::screen_scope`]).
+    pub(crate) fn client_screen_scope(&self) -> bool {
+        self.client
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.screen_scope)
+    }
+
+    /// Whether `Screen.extractBackground`'s own body (the backdrop Sunrise draws itself) ran
+    /// since the last [`StdHost::client_screen_backdrop_reset`].
+    pub fn client_screen_backdrop_ran(&self) -> bool {
+        self.client.screen_backdrop
+    }
+
+    pub(crate) fn client_screen_backdrop_reset(&mut self) {
+        self.client.screen_backdrop = false;
+    }
+
+    /// The GUI size the active screen was laid out for (its last `init` or `resize`).
+    pub fn client_active_gui_size(&self) -> Option<[i32; 2]> {
+        self.client
+            .active_screen
+            .as_ref()
+            .map(|active| active.gui_size)
+    }
+
     pub(crate) fn client_menu_constructor(&self, menu: &Value) -> Option<Value> {
         client_registrations::menu_constructor(&self.client.registrations, menu)
     }
@@ -1330,7 +1450,12 @@ impl StdHost {
     }
 
     pub(crate) fn client_inventory_stack(&self, container_slot: i32) -> Option<ClientStack> {
-        let player = self.client.frame.as_ref()?.player.as_ref()?;
+        let frame = self.client.frame.as_ref()?;
+        // A container screen's frame fills no inventory: the read is no fact (counted).
+        if frame.screen_scope {
+            return None;
+        }
+        let player = frame.player.as_ref()?;
         match container_slot {
             0..=35 => Some(
                 player
@@ -1364,6 +1489,29 @@ impl StdHost {
             && active.title == *title
             && active.gui_size == gui_size)
             .then(|| active.screen.clone())
+    }
+
+    /// The active screen: its menu type, menu, title, the GUI size it was laid out for, and
+    /// the screen.
+    pub(crate) fn client_active_screen(&self) -> Option<(Value, Value, Value, [i32; 2], Value)> {
+        let active = self.client.active_screen.as_ref()?;
+        Some((
+            active.menu_type.clone(),
+            active.menu.clone(),
+            active.title.clone(),
+            active.gui_size,
+            active.screen.clone(),
+        ))
+    }
+
+    /// Forget the active screen (`Gui.setScreen(null)` switching it out), returning it.
+    pub(crate) fn take_client_active_screen(&mut self) -> Option<Value> {
+        self.client.active_screen.take().map(|active| active.screen)
+    }
+
+    /// Forget the data values written into the active client menu (its screen is gone).
+    pub(crate) fn clear_client_screen_menus(&mut self) {
+        self.client.screen_menu_data.clear();
     }
 
     pub(crate) fn client_active_screen_value(&self) -> Option<Value> {
@@ -1400,7 +1548,10 @@ impl StdHost {
 
     fn refuse_client_call(&mut self, r: &MethodRef) -> NativeError {
         let key = format!("{}#{}{}", r.owner, r.name, r.descriptor);
-        *self.unknown_host_calls.entry(key).or_default() += 1;
+        if std::mem::take(&mut self.client.font_refusal_pending) {
+            *self.client.font_refusals.entry(key.clone()).or_default() += 1;
+        }
+        self.unknown_host_calls.count(key);
         NativeError::UnknownHostCall(r.clone())
     }
 
@@ -1453,7 +1604,20 @@ impl StdHost {
     /// Start a client firing: the markers answer from `snapshot`, and the
     /// jar's mappings (in [`Self::client_key_mappings`] order) have `keys`.
     pub fn begin_client_frame(&mut self, snapshot: Arc<ClientSnapshot>, keys: &[KeyPress]) {
+        let next_player = snapshot.player.as_ref().map(|p| (p.uuid, p.entity_id));
+        let prev_had_level = self
+            .client
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.level.is_some());
+        let prev_player = self.client.last_player;
+        if prev_had_level && snapshot.level.is_none() {
+            self.forget_all_game_objects();
+        } else if prev_player.is_some() && prev_player != next_player {
+            self.forget_game_object(PLAYER);
+        }
         let state = &mut self.client;
+        state.last_player = next_player;
         state.frame = Some(snapshot);
         state.presses = keys.to_vec();
         state.presses.resize(state.keys.len(), KeyPress::default());
@@ -1464,6 +1628,10 @@ impl StdHost {
         state.made_aliases.clear();
         state.tasks.clear();
         state.sounds.clear();
+        state.font_questions.clear();
+        state.font_refusal_pending = false;
+        state.font_refusals.clear();
+        state.char_sequences.clear();
         let lines = state.frame.as_ref().and_then(|f| {
             f.tooltip_stack.as_ref()?;
             Some(
@@ -1510,6 +1678,7 @@ impl StdHost {
         }
         let state = &mut self.client;
         state.frame = None;
+        state.char_sequences.clear();
         state.poses.clear();
         state.made.clear();
         state.made_aliases.clear();
@@ -1526,6 +1695,8 @@ impl StdHost {
                     .collect()
             }),
             sounds: std::mem::take(&mut self.client.sounds),
+            font_questions: std::mem::take(&mut self.client.font_questions),
+            font_refusals: std::mem::take(&mut self.client.font_refusals),
         }
     }
 
@@ -1589,8 +1760,11 @@ impl StdHost {
                 "level" => frame
                     .and_then(|f| f.level.as_ref())
                     .map_or(Value::Ref(None), |_| marker(LEVEL)),
-                // No screen: null. An open one has no stand-in, and refuses.
-                "screen" if frame.is_some_and(|f| f.screen_open) => return refuse(),
+                // No screen: null. An open one has no stand-in, and refuses. In a container
+                // screen's own frame the screen is open: refuse.
+                "screen" if frame.is_some_and(|f| f.screen_open || f.screen_scope) => {
+                    return refuse();
+                }
                 "screen" => Value::Ref(None),
                 "options" => marker(OPTIONS),
                 "gui" => marker(GUI),
@@ -1612,6 +1786,7 @@ impl StdHost {
                     return Some(Ok(marker(format!("{VANILLA_KEY}{mapping}"))));
                 }
                 match (name, frame) {
+                    ("hideGui", Some(frame)) if frame.screen_scope => refuse(),
                     ("hideGui", Some(frame)) => Some(Ok(flag(frame.hide_gui))),
                     ("keyDebugModifier", _) => {
                         Some(Ok(marker(format!("{VANILLA_KEY}key.debug.modifier"))))
@@ -1679,6 +1854,10 @@ impl StdHost {
                 | "net/minecraft/client/player/AbstractClientPlayer",
                 name,
             ) if frame.is_some() => {
+                // A container screen's frame fills no player facts.
+                if frame.is_some_and(|frame| frame.screen_scope) {
+                    return refuse();
+                }
                 match frame.and_then(|frame| Self::client_player_field(frame, name)) {
                     Some(value) => Some(Ok(value)),
                     None => refuse(),
@@ -1791,6 +1970,8 @@ impl StdHost {
         receiver: &Value,
         args: &[Value],
     ) -> Option<Result<Value, NativeError>> {
+        // A font question belongs to the call that asked it (`ClientState::font_refusal_pending`).
+        self.client.font_refusal_pending = false;
         // Style and TextColor are value handles used by server-side mods too;
         // ChatFormatting constants are text markers produced by this surface.
         if let Some(text) = crate::game_object::text(receiver)
@@ -1810,6 +1991,9 @@ impl StdHost {
         }
         if !self.client_environment() {
             return None;
+        }
+        if let Some(answer) = self.screen_scope_call(r, receiver, args) {
+            return Some(answer);
         }
         if let Some(value) =
             client_registrations::instance(&mut self.client.registrations, r, receiver, args)
@@ -1889,28 +2073,24 @@ impl StdHost {
                 _ => return None,
             });
         }
-        let text = crate::game_object::text(receiver)?.clone();
-        if (text == format!("enum/{INPUT_TYPE}/KEYBOARD")
-            || text == format!("enum/{INPUT_TYPE}/MOUSE"))
-            && matches!(r.name.as_str(), "name" | "toString")
-            && r.descriptor == "()Ljava/lang/String;"
-        {
-            return Some(Ok(Value::Ref(Some(
-                if text.ends_with("/MOUSE") {
-                    "MOUSE"
-                } else {
-                    "KEYBOARD"
-                }
-                .into(),
-            ))));
-        }
-        if (text == format!("enum/{INPUT_TYPE}/KEYBOARD")
-            || text == format!("enum/{INPUT_TYPE}/MOUSE"))
-            && r.name == "getOrCreate"
-            && r.descriptor == "(I)Lcom/mojang/blaze3d/platform/InputConstants$Key;"
-        {
-            let code = int_arg(args, 0)?;
-            return Some(Ok(marker(input_key_marker(text.ends_with("/MOUSE"), code))));
+        let text = crate::game_object::text(receiver)?;
+        let enum_parts = text
+            .strip_prefix("enum/")
+            .and_then(|key| key.rsplit_once('/'));
+        if let Some((INPUT_TYPE, input @ ("KEYBOARD" | "MOUSE"))) = enum_parts {
+            if matches!(r.name.as_str(), "name" | "toString")
+                && r.descriptor == "()Ljava/lang/String;"
+            {
+                return Some(Ok(Value::Ref(Some(input.to_owned()))));
+            }
+            if r.name == "getOrCreate"
+                && r.descriptor == "(I)Lcom/mojang/blaze3d/platform/InputConstants$Key;"
+            {
+                return Some(Ok(marker(input_key_marker(
+                    input == "MOUSE",
+                    int_arg(args, 0)?,
+                ))));
+            }
         }
         // Every `client/…` and `key-category/…` object is a handle now (#156 P16d), so a `String`
         // spelling one is just that `String`: its own members answer, never the object's (#232's
@@ -1921,17 +2101,17 @@ impl StdHost {
             return None;
         }
         let refuse = || Err(NativeError::UnknownHostCall(r.clone()));
-        if let Some(value) = crate::client_frame::block_pos_call(&text, r) {
+        if let Some(value) = crate::client_frame::block_pos_call(text, r) {
             return Some(Ok(value));
         }
-        if let Some(value) = crate::client_frame::hit_call(&text, r) {
+        if let Some(value) = crate::client_frame::hit_call(text, r) {
             return Some(Ok(value));
         }
         // Constructors record their arguments against the new object.
         if r.name == "<init>" {
             if r.owner == KEY_MAPPING {
                 if let Some(init) = key_init(&r.descriptor, args, &self.client.categories) {
-                    self.client.key_inits.insert(text, init);
+                    self.client.key_inits.insert(text.clone(), init);
                 }
                 return Some(Ok(Value::Void));
             }
@@ -1939,7 +2119,7 @@ impl StdHost {
                 let (namespace, path) = identifier_parts(args.first()?);
                 self.client
                     .categories
-                    .insert(text, format!("{namespace}:{path}"));
+                    .insert(text.clone(), format!("{namespace}:{path}"));
                 return Some(Ok(Value::Void));
             }
             // `new ItemStack(Items.CHEST)` in a firing: a stack of the frame.
@@ -1947,7 +2127,7 @@ impl StdHost {
                 && let Some(frame) = self.client.frame.clone()
             {
                 return Some(
-                    self.client_make_stack(&frame, &text, args)
+                    self.client_make_stack(&frame, text, args)
                         .map(|()| Value::Void)
                         .ok_or_else(|| NativeError::UnknownHostCall(r.clone())),
                 );
@@ -1971,8 +2151,8 @@ impl StdHost {
         }
         // A stack the frame built answers as its slot marker does.
         if !text.starts_with("client/")
+            && let Some(slot) = self.client.made_aliases.get(text)
             && let Some(frame) = self.client.frame.clone()
-            && let Some(slot) = self.client.made_aliases.get(&text).cloned()
         {
             let object = match slot {
                 StackSlot::Made(n) => format!("{}made/{n}", items::STACK),
@@ -1982,7 +2162,11 @@ impl StdHost {
             return Some(answer.map_or_else(refuse, Ok));
         }
         // `GameType` predicates on the enum constant `getPlayerMode` hands out.
-        if let Some(mode) = text.strip_prefix(&format!("enum/{GAME_TYPE}/")) {
+        if let Some(mode) = text
+            .strip_prefix("enum/")
+            .and_then(|key| key.strip_prefix(GAME_TYPE))
+            .and_then(|key| key.strip_prefix('/'))
+        {
             let answer = match (r.name.as_str(), r.descriptor.as_str()) {
                 ("isSurvival", "()Z") => matches!(mode, "SURVIVAL" | "ADVENTURE"),
                 ("isCreative", "()Z") => mode == "CREATIVE",
@@ -1991,12 +2175,12 @@ impl StdHost {
             };
             return Some(Ok(flag(answer)));
         }
-        if self.client.key_inits.contains_key(&text)
+        if self.client.key_inits.contains_key(text)
             && crate::jar_object::object_class(receiver) == Some(KEY_MAPPING)
         {
-            return self.key_mapping_call(&text, r, args);
+            return self.key_mapping_call(text, r, args);
         }
-        if self.client.categories.contains_key(&text)
+        if self.client.categories.contains_key(text)
             && matches!(r.name.as_str(), "equals" | "hashCode")
         {
             return Some(self.unknown_host_call(r));
@@ -2040,13 +2224,77 @@ impl StdHost {
                 None => Err(self.refuse_client_call(r)),
             });
         }
-        if let Some(answer) = crate::level_sound::client_frame_call(self, &text, &frame, r, args) {
+        if let Some(answer) = crate::level_sound::client_frame_call(self, text, &frame, r, args) {
             return Some(answer);
         }
-        let answer = self.client_answer(&text, &frame, r, args);
+        let answer = self.client_answer(text, &frame, r, args);
         Some(match answer {
             Some(value) => Ok(value),
             None => Err(self.refuse_client_call(r)),
+        })
+    }
+
+    /// In a container screen's frame ([`ClientSnapshot::screen_scope`]), the one choke point
+    /// for a client object's members: the `GuiGraphicsExtractor` (minus font measurement) and its
+    /// pose answer; every other client handle's member is refused and counted, because the frame
+    /// fills none of the facts it would answer from (key states, the player, options, level,
+    /// sounds, stacks). `None` outside that scope, or for a receiver that is not a client
+    /// handle (jar objects, components, identifiers keep the host's own answers).
+    fn screen_scope_call(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Option<Result<Value, NativeError>> {
+        let frame = self.client.frame.clone()?;
+        if !frame.screen_scope {
+            return None;
+        }
+        let key = crate::game_object::text(receiver)?.clone();
+        // A registered `KeyMapping` (a jar object) answers from the frame's key presses, which
+        // this frame does not fill.
+        let key_mapping = self.client.key_inits.contains_key(&key)
+            && crate::jar_object::object_class(receiver) == Some(KEY_MAPPING);
+        let client_handle = matches!(receiver, Value::Host(_))
+            && (key.starts_with("client/")
+                || key.starts_with(CATEGORY)
+                || input_key_parts(&key).is_some());
+        if !client_handle && !key_mapping {
+            return None;
+        }
+        Some(match key.as_str() {
+            GRAPHICS => match self.graphics_call(&frame, r, args) {
+                Some(answer) => answer,
+                None => Err(self.refuse_client_call(r)),
+            },
+            POSE => match self.pose_call(r, args) {
+                Some(value) => Ok(value),
+                None => Err(self.refuse_client_call(r)),
+            },
+            // `Font.width` / `Font.split`, answered exactly or counted (`client_font.rs`).
+            FONT => match self.font_call(&frame, r, args) {
+                Some(value) => Ok(value),
+                None => Err(self.refuse_client_call(r)),
+            },
+            // `Entity.level()`: the player's level is the client's one level, a handle (the
+            // frame says it is present); anything asked of it is refused here in turn.
+            PLAYER
+                if r.name == "level"
+                    && r.descriptor == "()Lnet/minecraft/world/level/Level;"
+                    && frame.level.is_some() =>
+            {
+                Ok(marker(LEVEL))
+            }
+            // 26.3 `Inventory.getName` (offsets 0-3) is `DEFAULT_NAME`, and
+            // `Nameable.getDisplayName` (offsets 0-6) `getName()`: a constant, no frame fact
+            // (`AbstractContainerScreen.<init>` reads it for `playerInventoryTitle`).
+            items::INVENTORY
+                if matches!(r.name.as_str(), "getDisplayName" | "getName")
+                    && r.descriptor == "()Lnet/minecraft/network/chat/Component;" =>
+            {
+                Ok(crate::host_component::inventory_default_name())
+            }
+            _ => Err(self.refuse_client_call(r)),
         })
     }
 
@@ -2501,13 +2749,7 @@ impl StdHost {
                 ("showDebugScreen" | "isOverlayVisible", "Z") => Some(flag(frame.debug_screen)),
                 _ => None,
             },
-            FONT => match (name, returns) {
-                ("width", "I") => {
-                    let text = text_arg(args.first()?, &self.component_states)?;
-                    int(frame.metrics.width(&frame.metrics.resolve(&text)))
-                }
-                _ => None,
-            },
+            FONT => self.font_call(frame, r, args),
             DELTA => match (name, returns) {
                 ("getGameTimeDeltaPartialTick", "F") => float(frame.partial_tick),
                 ("getGameTimeDeltaTicks" | "getRealtimeDeltaTicks", "F") => float(1.0),
@@ -2593,6 +2835,45 @@ impl StdHost {
                     .and_then(|()| self.client.fill([x, y + 1, x + 1, y + h - 1], c))
                     .and_then(|()| self.client.fill([x + w - 1, y + 1, x + w, y + h - 1], c))
             }
+            // `text(font, line, x, y, colour[, shadow])` and `centeredText(font, line, x, y,
+            // colour)` of a `Font.split` line (`client_font.rs`): its text, drawn as the
+            // component overloads draw theirs. 26.3's `centeredText` is `text(font, line,
+            // x - font.width(line) / 2, y, colour)`, Java's integer division.
+            ("text" | "centeredText", descriptor)
+                if descriptor.starts_with(FONT_CHAR_SEQUENCE_ARGS) =>
+            {
+                let text = self.char_sequence_text(args.get(1)?)?;
+                let v = ints(2, 3)?;
+                let shadow = int_arg(args, 5).is_none_or(|v| v != 0);
+                let x = if r.name == "centeredText" {
+                    v[0] - self.frame_width(frame, text.clone(), font::WidthOrder::Visual)? / 2
+                } else {
+                    v[0]
+                };
+                self.client.text(text, x, v[1], v[2] as u32, shadow)
+            }
+            // 26.3 `textWithWordWrap(font, text, x, y, width, colour[, shadow])` (offsets 0-67):
+            // each line of `font.split(text, width)` drawn with `text(font, line, x, y, colour,
+            // shadow)` at `y` steps of `font.lineHeight` (9); answers the `y` after the last.
+            // The six-argument overload draws with a shadow. Only the surface's own font
+            // splits here.
+            ("textWithWordWrap", descriptor)
+                if descriptor == WORD_WRAP || descriptor == WORD_WRAP_SHADOW =>
+            {
+                if crate::game_object::handle_key(args.first()?) != Some(FONT) {
+                    return None;
+                }
+                let text = self.component_text(args.get(1)?)?;
+                let v = ints(2, 4)?;
+                let shadow = int_arg(args, 6).is_none_or(|v| v != 0);
+                let lines = self.frame_split(frame, text, v[2])?;
+                let mut y = v[1];
+                for line in lines {
+                    self.client.text(line, v[0], y, v[3] as u32, shadow).ok()?;
+                    y = y.wrapping_add(9);
+                }
+                return Some(Ok(Value::Int(y)));
+            }
             ("text", descriptor) if descriptor.starts_with("(Lnet/minecraft/client/gui/Font;") => {
                 let arg = args.get(1)?;
                 let text = match self.graphics_text_arg(arg, descriptor, "str") {
@@ -2616,7 +2897,12 @@ impl StdHost {
                 let (y0, y1) = (v[1].min(v[2]), v[1].max(v[2]));
                 self.client.fill([v[0], y0 + 1, v[0] + 1, y1], v[3] as u32)
             }
-            // A fill through an explicit pipeline (`RenderPipelines.GUI`).
+            // A fill through an explicit pipeline (`RenderPipelines.GUI`). This descriptor is
+            // the pre-26.3 `com.mojang.blaze3d.pipeline` one; 26.3's `RenderPipeline` is
+            // `com.mojang.renderpearl.api.pipeline.RenderPipeline`, so a 26.3 jar's call never
+            // matches and stays counted (the arm's `_ => None`). Moving it to the 26.3 package
+            // needs the pipeline argument checked (only `GUI` fills like this) and a fixture;
+            // until then it stays counted rather than half-ported.
             ("fill", "(Lcom/mojang/blaze3d/pipeline/RenderPipeline;IIIII)V") => {
                 let v = ints(1, 5)?;
                 self.client.fill([v[0], v[1], v[2], v[3]], v[4] as u32)
@@ -2624,43 +2910,87 @@ impl StdHost {
             ("item" | "fakeItem", descriptor)
                 if descriptor.starts_with("(Lnet/minecraft/world/item/ItemStack;II") =>
             {
-                let slot = self.client_stack_slot(args.first()?)?;
                 let v = ints(1, 2)?;
+                let seed = int_arg(args, 3).unwrap_or(0);
                 return self
-                    .client_item_draw(frame, slot, [v[0], v[1]], true, None)
+                    .any_item_draw(frame, args.first()?, [v[0], v[1]], Some(seed), None)
                     .map(|()| Ok(Value::Void));
             }
             // `item(owner, stack, x, y, seed)`: the owner only seeds animation.
             ("item", "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/ItemStack;III)V") => {
-                let slot = self.client_stack_slot(args.get(1)?)?;
-                let v = ints(2, 2)?;
+                let v = ints(2, 3)?;
                 return self
-                    .client_item_draw(frame, slot, [v[0], v[1]], true, None)
+                    .any_item_draw(frame, args.get(1)?, [v[0], v[1]], Some(v[2]), None)
                     .map(|()| Ok(Value::Void));
             }
             ("itemDecorations", descriptor)
                 if descriptor.starts_with("(Lnet/minecraft/client/gui/Font;Lnet/minecraft/world/item/ItemStack;II") =>
             {
-                let slot = self.client_stack_slot(args.get(1)?)?;
+                let stack = args.get(1)?;
                 let v = ints(2, 2)?;
+                // The count text is a `String` (`(Font, ItemStack, II, String)`): the jar's string
+                // itself, uncut (`font::string_text` refuses one past the surface's bound, whose
+                // drawn text would be a cut one), and `null` for the stack's own count.
                 let count = match args.get(4) {
-                    Some(arg) => match text_arg(arg, &self.component_states) {
-                        Some(t) => Some(Some(match t {
-                            ClientText::Literal(s) | ClientText::Translatable(s) => s,
-                            ClientText::Json(json) => serde_json::from_str(&json)
-                                .map(|json| crate::facade_text::plain(&json))
-                                .unwrap_or_default(),
-                        })),
-                        None if *arg == Value::Ref(None) => Some(None),
-                        None => return None,
+                    Some(Value::Ref(None)) => Some(None),
+                    Some(arg) => match font::string_text(arg)? {
+                        ClientText::Literal(text) => Some(Some(text)),
+                        _ => return None,
                     },
                     None => None,
                 };
                 return self
-                    .client_item_draw(frame, slot, [v[0], v[1]], false, Some(count.flatten()))
+                    .any_item_draw(frame, stack, [v[0], v[1]], None, Some(count.flatten()))
                     .map(|()| Ok(Value::Void));
             }
-            // `blitSprite(pipeline, sprite, x, y, w, h[, colour | alpha])`.
+            // 26.3 `blitSprite(pipeline, sprite, x, y, w, h[, colour | alpha])` (offsets 0-166):
+            // the six-int overload is the colour one with `-1`, the alpha one with
+            // `ARGB.white(alpha)`; that looks the sprite up in the GUI atlas and draws it as its
+            // `gui.scaling` says, which `DrawOp::Sprite` asks the embedder to do. Only on
+            // `RenderPipelines.GUI_TEXTURED` (Sunrise's `Blend::Textured`); another pipeline
+            // counts. A zero width or height draws nothing in every scaling (`Stretch` returns at
+            // offsets 0-10 of the `TextureAtlasSprite` overload, `Tile` at 0-10 of
+            // `blitTiledSprite`, and a `NineSlice`'s pieces are all empty), so none is recorded; a
+            // negative one draws differently per scaling, which the surface doesn't know: counted.
+            // A scaled pose would scale a nine-slice's borders, which a posed `rect` doesn't:
+            // counted. The 10- and 11-int partial overloads (a sub-region) are not modelled.
+            ("blitSprite", descriptor) if blit_sprite_overload(descriptor).is_some() => {
+                if crate::game_object::handle_key(args.first()?) != Some(GUI_TEXTURED_PIPELINE) {
+                    return None;
+                }
+                let id = crate::host_ids::identifier_key(args.get(1)?)?;
+                let (namespace, path) = id.split_once(':')?;
+                let v = ints(2, 4)?;
+                let argb = match blit_sprite_overload(descriptor)? {
+                    SpriteTint::White => u32::MAX,
+                    SpriteTint::Colour => int_arg(args, 6)? as u32,
+                    SpriteTint::Alpha => argb_white(float_arg(args, 6)?),
+                };
+                let (w, h) = (v[2], v[3]);
+                if w == 0 || h == 0 {
+                    return Some(Ok(Value::Void));
+                }
+                let [sx, sy, _, _] = self.client.pose();
+                if w < 0 || h < 0 || sx != 1.0 || sy != 1.0 {
+                    return None;
+                }
+                // A GUI sprite is named by its path under `textures/gui/sprites`; a mod's keeps
+                // its namespace.
+                let sprite = if namespace == "minecraft" {
+                    path.to_owned()
+                } else {
+                    id.to_owned()
+                };
+                let rect = self.client.posed_rect([
+                    v[0],
+                    v[1],
+                    v[0].wrapping_add(w),
+                    v[1].wrapping_add(h),
+                ]);
+                self.client.draw(DrawOp::Sprite { sprite, rect, argb })
+            }
+            // `blitSprite(pipeline, sprite, x, y, w, h[, colour | alpha])` in the pre-26.3
+            // package, as the pipeline `fill` above (a jar built against an older game).
             ("blitSprite", descriptor)
                 if descriptor.starts_with(
                     "(Lcom/mojang/blaze3d/pipeline/RenderPipeline;Lnet/minecraft/resources/Identifier;IIII",
@@ -2729,13 +3059,63 @@ impl StdHost {
                     Err(None) => return None,
                 };
                 let v = ints(2, 3)?;
-                // `x - font.width(text) / 2`, Java's integer division.
-                let width = frame.metrics.width(&frame.metrics.resolve(&text));
+                // `x - font.width(text) / 2`, Java's integer division, the width exact
+                // (`client_font.rs`): `width(String)` sums the string in its own order; the
+                // component overload measures `getVisualOrderText()`.
+                let (measured, order) = if descriptor
+                    .starts_with("(Lnet/minecraft/client/gui/Font;Ljava/lang/String;")
+                {
+                    (font::string_text(arg)?, font::WidthOrder::Logical)
+                } else {
+                    (self.component_text(arg)?, font::WidthOrder::Visual)
+                };
+                let width = self.frame_width(frame, measured, order)?;
                 self.client.text(text, v[0] - width / 2, v[1], v[2] as u32, true)
             }
             _ => return None,
         };
         drawn.ok().map(|()| Ok(Value::Void))
+    }
+
+    /// An item draw of a frame stack ([`Self::client_item_draw`]) or of a runtime `ItemStack`
+    /// ([`DrawOp::Stack`]); `model` is the model draw's seed, `None` for decorations. `None`
+    /// (counted) for any other value, a runtime stack whose components can't all cross the
+    /// boundary, or a draw past [`MAX_DRAWS_PER_CALL`].
+    fn any_item_draw(
+        &mut self,
+        frame: &ClientSnapshot,
+        stack: &Value,
+        [x, y]: [i32; 2],
+        model: Option<i32>,
+        decorations: Option<Option<String>>,
+    ) -> Option<()> {
+        if let Some(slot) = self.client_stack_slot(stack) {
+            return self.client_item_draw(frame, slot, [x, y], model.is_some(), decorations);
+        }
+        let parts = self.item_stack_components(stack)?;
+        // `item` and `itemDecorations` draw nothing for an empty stack (`ItemStack.isEmpty`: air
+        // or a count of 0 or less).
+        if parts.count <= 0 || parts.item_id == "minecraft:air" {
+            return Some(());
+        }
+        let unsupported = parts
+            .patch
+            .iter()
+            .any(|(_, value)| matches!(value, Some(crate::RuntimeComponentValue::Unsupported)));
+        if parts.opaque_components || unsupported {
+            return None;
+        }
+        let [sx, sy, tx, ty] = self.client.pose();
+        self.client
+            .draw(DrawOp::Stack {
+                stack: parts,
+                at: [x as f32 * sx + tx, y as f32 * sy + ty],
+                scale: [sx, sy],
+                model: model.is_some(),
+                seed: model.unwrap_or(0),
+                decorations,
+            })
+            .ok()
     }
 
     /// Records one item draw; `None` past [`MAX_DRAWS_PER_CALL`].
@@ -3122,11 +3502,11 @@ impl NativeJar {
         host: &mut StdHost,
         budget: &ExecutionBudget,
     ) -> Result<(), NativeError> {
-        let marks = host.call_log_marks();
+        let marks = host.call_log_mark();
         host.client.poses.clear();
         let args = vec![marker(GRAPHICS), marker(DELTA)];
         let result = self.invoke_listener_callback(&layer.callback, args, host, budget);
-        host.truncate_call_log(marks);
+        host.rewind_call_log(marks);
         result.map(|_| ())
     }
 
@@ -3159,9 +3539,9 @@ impl NativeJar {
                 "Minecraft.execute: the task is not a jar callback".into(),
             ));
         };
-        let marks = host.call_log_marks();
+        let marks = host.call_log_mark();
         let result = self.invoke_listener_callback(&callback, Vec::new(), host, budget);
-        host.truncate_call_log(marks);
+        host.rewind_call_log(marks);
         result.map(|_| ())
     }
 }
@@ -3183,8 +3563,8 @@ mod tests {
             gui_size: [320, 240],
             metrics: Arc::new(TextMetrics {
                 advances: vec![6.0; 128],
-                fallback: 6.0,
                 translations: BTreeMap::from([("hud.example.title".into(), "Title".into())]),
+                answers: Default::default(),
             }),
             ..ClientSnapshot::default()
         })
@@ -3246,16 +3626,23 @@ mod tests {
         assert_eq!(input_key_name(true, 4), "key.mouse.4");
     }
 
+    /// `ARGB.white(float)` against Java 25.0.5 on the 26.3 jar (the `white` rows of
+    /// `tests/fixtures/client_font/edge25.txt`): in range, the saturating `Mth.floor` far below it, a
+    /// channel past 255 shifting its low byte, and NaN.
     #[test]
-    fn font_width_skips_formatting_codes_and_rounds_up() {
-        let metrics = TextMetrics {
-            advances: vec![5.5; 128],
-            fallback: 8.0,
-            translations: BTreeMap::new(),
-        };
-        assert_eq!(metrics.width("ab"), 11);
-        assert_eq!(metrics.width("§cab"), 11);
-        assert_eq!(metrics.width("a\u{4e2d}"), 14);
+    fn argb_white_floors_as_a_double_and_saturates() {
+        for (alpha, java) in [
+            (0.5, 0x7fff_ffff),
+            (1.0, 0xffff_ffff),
+            (0.0, 0x00ff_ffff),
+            (-1e10, 0x00ff_ffff),
+            (f32::NEG_INFINITY, 0x00ff_ffff),
+            (-9e6, 0x00ff_ffff),
+            (2.0, 0xfeff_ffff),
+            (f32::NAN, 0x00ff_ffff),
+        ] {
+            assert_eq!(argb_white(alpha), java, "{alpha}");
+        }
     }
 
     /// The façade's draw calls land as ops in GUI pixels: the pose moves and
@@ -3710,6 +4097,163 @@ mod tests {
             host.client_call(&rotate, &marker(POSE), &[Value::Float(1.0)]),
             Some(Err(NativeError::UnknownHostCall(_)))
         ));
+    }
+
+    /// A container screen's frame (`screen_scope`) fills only the GUI size and the presence of
+    /// the player and level: the graphics surface, its pose, `Entity.level()` and the inventory's
+    /// constant name answer; the player's facts, its inventory, `Minecraft.screen`, the options
+    /// and font measurement are refused and counted, even when the snapshot happens to hold
+    /// values for them.
+    #[test]
+    fn a_screen_frame_answers_only_its_allow_list() {
+        let mut host = StdHost::new();
+        host.begin_client_frame(
+            Arc::new(ClientSnapshot {
+                player: Some(ClientPlayer {
+                    health: 20.0,
+                    xp_level: 7,
+                    inventory: vec![ClientStack::empty(); 36],
+                    ..ClientPlayer::default()
+                }),
+                level: Some(ClientLevel::default()),
+                gui_size: [320, 240],
+                screen_scope: true,
+                ..ClientSnapshot::default()
+            }),
+            &[],
+        );
+        let graphics = "net/minecraft/client/gui/GuiGraphicsExtractor";
+        assert!(matches!(
+            host.client_call(&method(graphics, "guiWidth", "()I"), &marker(GRAPHICS), &[]),
+            Some(Ok(Value::Int(320)))
+        ));
+        let translate = method(
+            "org/joml/Matrix3x2fStack",
+            "translate",
+            "(FF)Lorg/joml/Matrix3x2f;",
+        );
+        assert!(matches!(
+            host.client_call(
+                &translate,
+                &marker(POSE),
+                &[Value::Float(2.0), Value::Float(3.0)]
+            ),
+            Some(Ok(_))
+        ));
+        let fill = method(graphics, "fill", "(IIIII)V");
+        let corners = [1, 2, 5, 6, 0xFF00_00FFu32 as i32].map(Value::Int);
+        assert!(matches!(
+            host.client_call(&fill, &marker(GRAPHICS), &corners),
+            Some(Ok(Value::Void))
+        ));
+        assert_eq!(
+            host.client_draws(),
+            &[DrawOp::Fill {
+                rect: [3.0, 5.0, 4.0, 4.0],
+                argb: 0xFF00_00FF,
+            }]
+        );
+        let level = method(
+            "net/minecraft/world/entity/Entity",
+            "level",
+            "()Lnet/minecraft/world/level/Level;",
+        );
+        assert!(matches!(
+            host.client_call(&level, &marker(PLAYER), &[]),
+            Some(Ok(value)) if value == marker(LEVEL)
+        ));
+        let name = method(
+            "net/minecraft/world/entity/player/Inventory",
+            "getDisplayName",
+            "()Lnet/minecraft/network/chat/Component;",
+        );
+        assert!(matches!(
+            host.client_call(&name, &marker(items::INVENTORY), &[]),
+            Some(Ok(value)) if value == crate::host_component::inventory_default_name()
+        ));
+        let before = host.unknown_host_call_count();
+        let refused = [
+            (
+                method(
+                    "net/minecraft/world/entity/LivingEntity",
+                    "getHealth",
+                    "()F",
+                ),
+                PLAYER,
+            ),
+            (
+                method("net/minecraft/world/level/Level", "isClientSide", "()Z"),
+                LEVEL,
+            ),
+            (
+                method(
+                    "net/minecraft/world/entity/player/Inventory",
+                    "getItem",
+                    "(I)Lnet/minecraft/world/item/ItemStack;",
+                ),
+                items::INVENTORY,
+            ),
+            (
+                method(
+                    "net/minecraft/client/DeltaTracker",
+                    "getGameTimeDeltaPartialTick",
+                    "(Z)F",
+                ),
+                DELTA,
+            ),
+        ];
+        for (r, receiver) in &refused {
+            // `getItem(0)` and `getGameTimeDeltaPartialTick(false)` take one int argument.
+            let args = if r.descriptor.starts_with("(I)") || r.descriptor.starts_with("(Z)") {
+                vec![Value::Int(0)]
+            } else {
+                Vec::new()
+            };
+            assert!(
+                matches!(
+                    host.client_call(r, &marker(*receiver), &args),
+                    Some(Err(NativeError::UnknownHostCall(_)))
+                ),
+                "{r:?}"
+            );
+        }
+        assert_eq!(host.unknown_host_call_count(), before + refused.len());
+        let centered = method(
+            graphics,
+            "centeredText",
+            "(Lnet/minecraft/client/gui/Font;Ljava/lang/String;III)V",
+        );
+        let centered_args = [
+            marker(FONT),
+            Value::Ref(Some("Title".into())),
+            Value::Int(10),
+            Value::Int(10),
+            Value::Int(-1),
+        ];
+        assert!(matches!(
+            host.client_call(&centered, &marker(GRAPHICS), &centered_args),
+            Some(Err(NativeError::UnknownHostCall(_)))
+        ));
+        assert!(host.client_inventory_stack(0).is_none());
+        for (field, descriptor) in [
+            ("screen", "Lnet/minecraft/client/gui/screens/Screen;"),
+            ("player", "Lnet/minecraft/client/player/LocalPlayer;"),
+        ] {
+            let r = method(MINECRAFT_CLASS, field, descriptor);
+            let answer = host.client_static(&r);
+            match field {
+                "screen" => assert!(matches!(answer, Some(Err(_)))),
+                _ => assert!(matches!(answer, Some(Ok(value)) if value == marker(PLAYER))),
+            }
+        }
+        let xp = method(
+            "net/minecraft/world/entity/player/Player",
+            "experienceLevel",
+            "I",
+        );
+        assert!(matches!(host.client_static(&xp), Some(Err(_))));
+        let hide = method(OPTIONS_CLASS, "hideGui", "Z");
+        assert!(matches!(host.client_static(&hide), Some(Err(_))));
     }
 
     #[test]

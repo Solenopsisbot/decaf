@@ -727,14 +727,9 @@ fn boxing_and_printing_use_the_java_spelling() {
     // Java 25 resolves this overload through Locale.getDefault(Locale.Category.FORMAT).
     // The bounded host has no player FORMAT locale, so the locale-sensitive %f result
     // is counted as unknown instead of guessed.
-    assert_eq!(
-        call(
-            &jar,
-            "formatted",
-            "(D)Ljava/lang/String;",
-            &[Value::Float(1.5)]
-        ),
-        Value::Ref(None)
+    assert!(
+        matches!(call(&jar, "formatted", "(D)Ljava/lang/String;", &[Value::Float(1.5)]),
+        Value::Host(handle) if handle.kind() == horizon_native_java::HostKind::UnknownValue)
     );
     assert_eq!(
         call(

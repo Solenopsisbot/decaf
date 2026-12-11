@@ -7,6 +7,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,11 +16,10 @@ use mod_api::__private::game::BackendRefOf;
 use mod_api::text::{TextContent, TextStyle};
 use mod_api::{
     Backend, BackendRef, BuildCreativeModeTabContentsEvent, ClientHost, ClientReloadHost,
-    ClientSetupContext, ClientSetupEvent, CreativeTabChange, CreativeTabEdit, CreativeTabEditError,
-    CreativeTabList, CreativeTabPermissions, CreativeTabPlacement, CreativeTabVisibility, Dist,
-    HookId, Hooks, Host, HostSide, Identifier, ItemKey, ItemStack, ItemStackView, ItemTooltipEvent,
-    Listener, ModEntry, ReloadContext, Tag, Text, TextFormError, TooltipDisplay, TooltipLines,
-    TooltipLinesAccess,
+    ClientSetupContext, ClientSetupEvent, CreativeTabEditError, CreativeTabList,
+    CreativeTabPermissions, CreativeTabPlacement, CreativeTabVisibility, Dist, HookId, Hooks, Host,
+    HostSide, Identifier, ItemKey, ItemStack, ItemStackView, ItemTooltipEvent, Listener, ModEntry,
+    ReloadContext, Tag, Text, TextFormError, TooltipDisplay, TooltipLines, TooltipLinesAccess,
 };
 use zip::write::SimpleFileOptions;
 
@@ -135,7 +135,7 @@ impl Hooks for SharedHorizonJava {
 
 #[derive(Default)]
 struct CreativeTabEditorState {
-    active: Option<CreativeTabEdit>,
+    active: Option<TabEdit>,
     parent: Vec<ItemStack>,
     search: Vec<ItemStack>,
 }
@@ -147,7 +147,7 @@ struct TestClientHost {
     fake: mod_api::testing::FakeHost,
     /// While set, `KeysBackend::item_key_id` names no item, as a host with no name for a slot.
     hide_item_names: std::cell::Cell<bool>,
-    editor: RefCell<CreativeTabEditorState>,
+    editor: Rc<RefCell<CreativeTabEditorState>>,
     /// Every `ClientHost::play_local_sound` the bridge made, with its `after` ticks.
     local_sounds: RefCell<Vec<(mod_api::SoundPlay, u32)>>,
 }
@@ -165,7 +165,7 @@ impl TestClientHost {
         Self {
             fake,
             hide_item_names: std::cell::Cell::new(false),
-            editor: RefCell::new(CreativeTabEditorState::default()),
+            editor: Rc::default(),
             local_sounds: RefCell::default(),
         }
     }
@@ -176,8 +176,8 @@ impl TestClientHost {
         ItemStack::of(key)
     }
 
-    fn begin_tab(&self, id: u64, parent: &[&str], search: &[&str]) -> CreativeTabEdit {
-        let edit = mod_api::__private::creative_tab_edit(id);
+    fn begin_tab(&self, id: u64, parent: &[&str], search: &[&str]) -> TabEdit {
+        let edit = TabEdit(id);
         let mut editor = self.editor.borrow_mut();
         editor.active = Some(edit);
         editor.parent = parent.iter().map(|s| self.stack(s)).collect();
@@ -236,6 +236,10 @@ impl ReloadContext for TestClientHost {
 }
 impl ClientReloadHost for TestClientHost {}
 impl ClientSetupContext for TestClientHost {
+    /// The setup's `config/` folder: the mod reads nothing from it at client setup.
+    fn config_dir(&self) -> &std::path::Path {
+        std::path::Path::new("client-dispatch-test-config")
+    }
     fn play_local_sound(
         &self,
         sound: &mod_api::SoundPlay,
@@ -312,7 +316,7 @@ impl TooltipLinesAccess for VecLines<'_> {
 }
 
 impl Backend for TestClientHost {}
-mod_api::impl_backend_areas!(TestClientHost, except(items, keys));
+mod_api::impl_backend_areas!(TestClientHost, except(keys));
 
 impl mod_api::prelude::ConfigHost for TestClientHost {
     fn dist(&self) -> Dist {
@@ -341,37 +345,41 @@ impl mod_api::prelude::KeysBackend for TestClientHost {
     }
 }
 
-impl mod_api::prelude::ItemsBackend for TestClientHost {
-    fn creative_tab_entries(
+/// A tab build's numbering in these tests (the editor's token went with sdk-814d486: the game
+/// lends the build's output to the hook instead).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TabEdit(u64);
+
+/// The tab output a build lends (`CreativeTabOutput`), over the test host's editor lists, with
+/// the game editor's checks.
+struct TestTabOutput(Rc<RefCell<CreativeTabEditorState>>);
+
+impl mod_api::CreativeTabOutput for TestTabOutput {
+    fn entries(
         &self,
-        edit: CreativeTabEdit,
         list: CreativeTabList,
-    ) -> Result<Vec<ItemStack>, CreativeTabEditError> {
-        let editor = self.editor.borrow();
-        if editor.active != Some(edit) {
-            return Err(CreativeTabEditError::Stale);
+        visit: &mut dyn FnMut(ItemStackView<'_>),
+    ) -> Result<(), CreativeTabEditError> {
+        let editor = self.0.borrow();
+        let entries = match list {
+            CreativeTabList::Parent => &editor.parent,
+            CreativeTabList::Search => &editor.search,
+        };
+        for stack in entries {
+            visit(ItemStackView::from_stack(stack));
         }
-        Ok(match list {
-            CreativeTabList::Parent => editor.parent.clone(),
-            CreativeTabList::Search => editor.search.clone(),
-        })
+        Ok(())
     }
 
-    fn creative_tab_change(
-        &self,
-        edit: CreativeTabEdit,
-        change: CreativeTabChange,
+    fn insert(
+        &mut self,
+        placement: CreativeTabPlacement,
+        stack: ItemStack,
+        visibility: CreativeTabVisibility,
     ) -> Result<(), CreativeTabEditError> {
-        let mut editor = self.editor.borrow_mut();
-        if editor.active != Some(edit) {
-            return Err(CreativeTabEditError::Stale);
-        }
-        match change {
-            CreativeTabChange::Insert {
-                placement,
-                stack,
-                visibility,
-            } => {
+        let mut editor = self.0.borrow_mut();
+        {
+            {
                 if stack.count() != 1 {
                     return Err(CreativeTabEditError::Count);
                 }
@@ -419,14 +427,24 @@ impl mod_api::prelude::ItemsBackend for TestClientHost {
                 }
                 Ok(())
             }
-            CreativeTabChange::Remove { stack, visibility } => {
+        }
+    }
+
+    fn remove(
+        &mut self,
+        stack: &ItemStack,
+        visibility: CreativeTabVisibility,
+    ) -> Result<(), CreativeTabEditError> {
+        let mut editor = self.0.borrow_mut();
+        {
+            {
                 if matches!(
                     visibility,
                     CreativeTabVisibility::Parent | CreativeTabVisibility::Both
                 ) {
                     editor
                         .parent
-                        .retain(|existing| !existing.is_stackable_with(&stack));
+                        .retain(|existing| !existing.is_stackable_with(stack));
                 }
                 if matches!(
                     visibility,
@@ -434,12 +452,53 @@ impl mod_api::prelude::ItemsBackend for TestClientHost {
                 ) {
                     editor
                         .search
-                        .retain(|existing| !existing.is_stackable_with(&stack));
+                        .retain(|existing| !existing.is_stackable_with(stack));
                 }
                 Ok(())
             }
         }
     }
+
+    fn remove_if(
+        &mut self,
+        visibility: CreativeTabVisibility,
+        predicate: &mut dyn FnMut(ItemStackView<'_>) -> bool,
+    ) -> Result<(), CreativeTabEditError> {
+        let mut editor = self.0.borrow_mut();
+        let state = &mut *editor;
+        for (list, entries) in [
+            (CreativeTabVisibility::Parent, &mut state.parent),
+            (CreativeTabVisibility::Search, &mut state.search),
+        ] {
+            if visibility == list || visibility == CreativeTabVisibility::Both {
+                entries.retain(|stack| !predicate(ItemStackView::from_stack(stack)));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Run a tab build over the host's editor, as the game lends its output.
+fn build_tab(
+    host: &mut TestClientHost,
+    tab: &str,
+    features: Vec<String>,
+    permissions: CreativeTabPermissions,
+    edit: TabEdit,
+) {
+    assert_eq!(
+        host.editor.borrow().active,
+        Some(edit),
+        "the build runs on the tab the test began"
+    );
+    let mut output = TestTabOutput(Rc::clone(&host.editor));
+    mod_api::dispatch_build_creative_mode_tab_contents(
+        HostSide::Client(host),
+        tab,
+        &features,
+        permissions,
+        &mut output,
+    );
 }
 
 impl mod_api::prelude::TextHost for TestClientHost {
@@ -927,8 +986,8 @@ fn javac_fixture_creative_tab_anchors_visibility_flags_and_tooltip_bridge() {
                 &["minecraft:stone", "minecraft:dirt"],
                 &["minecraft:stone", "minecraft:dirt"],
             );
-            mod_api::dispatch_build_creative_mode_tab_contents(
-                HostSide::Client(&mut host),
+            build_tab(
+                &mut host,
                 "minecraft:functional_blocks",
                 vec!["minecraft:vanilla".to_owned()],
                 CreativeTabPermissions::Normal,
@@ -970,8 +1029,8 @@ fn javac_fixture_creative_tab_anchors_visibility_flags_and_tooltip_bridge() {
                 &["minecraft:stone", "minecraft:dirt"],
                 &["minecraft:stone", "minecraft:dirt"],
             );
-            mod_api::dispatch_build_creative_mode_tab_contents(
-                HostSide::Client(&mut host),
+            build_tab(
+                &mut host,
                 "minecraft:functional_blocks",
                 vec![
                     "minecraft:vanilla".to_owned(),
@@ -1009,8 +1068,8 @@ fn javac_fixture_creative_tab_anchors_visibility_flags_and_tooltip_bridge() {
             // 3) Combat tab: parent-only vs search-only vs both visibility, and clears the
             //    remaining unfired creative-tab registration.
             let edit = host.begin_tab(3, &["minecraft:iron_sword"], &["minecraft:iron_sword"]);
-            mod_api::dispatch_build_creative_mode_tab_contents(
-                HostSide::Client(&mut host),
+            build_tab(
+                &mut host,
                 "minecraft:combat",
                 vec!["minecraft:vanilla".to_owned()],
                 CreativeTabPermissions::Normal,
@@ -1038,8 +1097,8 @@ fn javac_fixture_creative_tab_anchors_visibility_flags_and_tooltip_bridge() {
 
             // 4) Unknown feature flag is refused and counted, leaving the tab untouched.
             let edit = host.begin_tab(4, &["minecraft:stone"], &["minecraft:stone"]);
-            mod_api::dispatch_build_creative_mode_tab_contents(
-                HostSide::Client(&mut host),
+            build_tab(
+                &mut host,
                 "minecraft:functional_blocks",
                 vec!["example:unknown".to_owned()],
                 CreativeTabPermissions::Normal,
@@ -1257,8 +1316,8 @@ fn run_real_runes_bridge_test(path: &Path) {
                 &["minecraft:crafting_table"],
                 &["minecraft:crafting_table"],
             );
-            mod_api::dispatch_build_creative_mode_tab_contents(
-                HostSide::Client(&mut host),
+            build_tab(
+                &mut host,
                 "minecraft:functional_blocks",
                 vec!["minecraft:vanilla".to_owned()],
                 CreativeTabPermissions::Normal,
@@ -1278,8 +1337,8 @@ fn run_real_runes_bridge_test(path: &Path) {
                 &["minecraft:diamond_sword"],
                 &["minecraft:diamond_sword"],
             );
-            mod_api::dispatch_build_creative_mode_tab_contents(
-                HostSide::Client(&mut host),
+            build_tab(
+                &mut host,
                 "minecraft:combat",
                 vec!["minecraft:vanilla".to_owned()],
                 CreativeTabPermissions::Normal,
@@ -1472,15 +1531,15 @@ public class FabricCreativeModeTabOutput implements CreativeModeTab.Output {
             let mut damaged_stone = host.stack("minecraft:stone");
             damaged_stone.set_damage(3);
             let dirt = host.stack("minecraft:dirt");
-            let edit = mod_api::__private::creative_tab_edit(20);
+            let edit = TabEdit(20);
             {
                 let mut editor = host.editor.borrow_mut();
                 editor.active = Some(edit);
                 editor.parent = vec![damaged_stone.clone(), dirt.clone()];
                 editor.search = vec![damaged_stone.clone(), dirt.clone()];
             }
-            mod_api::dispatch_build_creative_mode_tab_contents(
-                HostSide::Client(&mut host),
+            build_tab(
+                &mut host,
                 "minecraft:functional_blocks",
                 vec!["minecraft:vanilla".to_owned()],
                 CreativeTabPermissions::Normal,
@@ -1513,8 +1572,8 @@ public class FabricCreativeModeTabOutput implements CreativeModeTab.Output {
                 &["minecraft:stone", "minecraft:dirt"],
                 &["minecraft:stone", "minecraft:dirt"],
             );
-            mod_api::dispatch_build_creative_mode_tab_contents(
-                HostSide::Client(&mut host),
+            build_tab(
+                &mut host,
                 "minecraft:functional_blocks",
                 vec!["minecraft:vanilla".to_owned()],
                 CreativeTabPermissions::Normal,
@@ -1534,15 +1593,15 @@ public class FabricCreativeModeTabOutput implements CreativeModeTab.Output {
 
             // `ItemStack` anchor against damaged stone (modelled `minecraft:damage` component)
             // proves inequality cleanly with zero new unknown calls, appending after `dirt`.
-            let edit = mod_api::__private::creative_tab_edit(22);
+            let edit = TabEdit(22);
             {
                 let mut editor = host.editor.borrow_mut();
                 editor.active = Some(edit);
                 editor.parent = vec![damaged_stone.clone(), dirt.clone()];
                 editor.search = vec![damaged_stone, dirt];
             }
-            mod_api::dispatch_build_creative_mode_tab_contents(
-                HostSide::Client(&mut host),
+            build_tab(
+                &mut host,
                 "minecraft:combat",
                 vec!["minecraft:vanilla".to_owned()],
                 CreativeTabPermissions::Normal,
@@ -1578,15 +1637,15 @@ public class FabricCreativeModeTabOutput implements CreativeModeTab.Output {
                     .into(),
                 )
                 .unwrap();
-            let edit = mod_api::__private::creative_tab_edit(23);
+            let edit = TabEdit(23);
             {
                 let mut editor = host.editor.borrow_mut();
                 editor.active = Some(edit);
                 editor.parent = vec![opaque_stone.clone()];
                 editor.search = vec![opaque_stone];
             }
-            mod_api::dispatch_build_creative_mode_tab_contents(
-                HostSide::Client(&mut host),
+            build_tab(
+                &mut host,
                 "minecraft:combat",
                 vec!["minecraft:vanilla".to_owned()],
                 CreativeTabPermissions::Normal,
@@ -1717,8 +1776,8 @@ fn creative_tab_preserves_custom_components_and_skips_unrepresentable_stacks() {
             assert_eq!(report_row(&java)["unknown_host_call_count"], 0);
 
             let edit = host.begin_tab(30, &["minecraft:stone"], &["minecraft:stone"]);
-            mod_api::dispatch_build_creative_mode_tab_contents(
-                HostSide::Client(&mut host),
+            build_tab(
+                &mut host,
                 "minecraft:combat",
                 vec!["minecraft:vanilla".to_owned()],
                 CreativeTabPermissions::Normal,
@@ -1787,15 +1846,15 @@ fn creative_tab_preserves_custom_components_and_skips_unrepresentable_stacks() {
             let mut damaged = host.stack("minecraft:diamond_sword");
             damaged.set_damage(12);
             let plain = host.stack("minecraft:diamond_sword");
-            let edit = mod_api::__private::creative_tab_edit(31);
+            let edit = TabEdit(31);
             {
                 let mut editor = host.editor.borrow_mut();
                 editor.active = Some(edit);
                 editor.parent = vec![damaged.clone(), plain.clone()];
                 editor.search = vec![damaged, plain];
             }
-            mod_api::dispatch_build_creative_mode_tab_contents(
-                HostSide::Client(&mut host),
+            build_tab(
+                &mut host,
                 "minecraft:ingredients",
                 vec!["minecraft:vanilla".to_owned()],
                 CreativeTabPermissions::Normal,
@@ -2132,6 +2191,228 @@ fn item_tooltip_passes_real_stack_components_and_tooltip_display() {
     });
 }
 
+/// A tooltip shows every frame, so Sunrise asks `appendHoverText` every frame. Each call's stack,
+/// `TooltipDisplay` and whatever the Java code makes must be garbage once its lines are Sunrise
+/// `Text`: none may stay a root of the client's heap (#609 round 6 bug G). Before the call ran
+/// in a transient scope, every frame left its stack and display rows behind as roots for good.
+/// In game that is 2 rows per hovered frame, every one walked by every later collection: after
+/// round 6's 15-minute soak the pause was ~110 ms, with one every ~5 s.
+///
+/// The bound is on work, not time: after warm-up, every collection over 2,000 tooltip frames
+/// keeps no more entries and starts from no more root texts than the first one did (plus a
+/// little slack for counters), and no recipe row outside a closed scope is added. Each frame's
+/// line equals case A of `item_tooltip_passes_real_stack_components_and_tooltip_display`, and
+/// nothing counts.
+#[test]
+fn item_tooltip_every_frame_roots_nothing_and_collections_stay_bounded() {
+    /// Entries or root texts a collection may exceed the first one by: counters and freed
+    /// ranges settle, they don't climb. On main each frame rooted 2 rows (a stack and a
+    /// display), so 2,000 frames rooted ~4,000.
+    const SLACK: usize = 32;
+    const FRAMES: usize = 2_000;
+
+    let mut sources = CLIENT_DISPATCH_STUBS.to_vec();
+    sources.push(("demo/TooltipRealStateMod.java", TOOLTIP_REAL_STATE_MOD));
+    let jar_bytes = build_javac_jar(
+        "client-tooltip-every-frame",
+        r#"{"schemaVersion":1,"id":"demo","version":"1.0","entrypoints":{"main":["demo.TooltipRealStateMod"]}}"#,
+        &sources,
+    );
+    let java = Arc::new(HorizonJava::default());
+    java.lock_client()
+        .set_fixture_files(vec![("demo-tooltip-frames.jar".to_owned(), jar_bytes)]);
+    let mods = vec![ModEntry::new(
+        "horizon_java",
+        Box::new(SharedHorizonJava(Arc::clone(&java))),
+    )];
+    // What one collection walked and kept, and the recipe rows that are roots, right now.
+    let measure = |java: &HorizonJava| {
+        java.lock_client().with_first_jar_mut(|_, host| {
+            let (rows, collectable) = host.recipe_row_counts();
+            (
+                host.collection_count(),
+                host.last_collection().cloned(),
+                rows - collectable,
+            )
+        })
+    };
+    mod_api::testing::with_mods(mods.into(), || {
+        mod_api::testing::rebuild_parts(|| {
+            let mut host = TestClientHost::new(&["demo:probe_item", "demo:opaque_probe_item"]);
+            mod_api::dispatch_client_setup(&mut host);
+            let mut rich = host.stack("demo:probe_item");
+            rich.set_damage(7);
+            rich.set_components(
+                [
+                    (
+                        "minecraft:unbreakable".into(),
+                        Tag::Compound(mod_api::Compound::new()),
+                    ),
+                    (
+                        "minecraft:custom_data".into(),
+                        Tag::compound(vec![("tier", Tag::Int(4))]),
+                    ),
+                    (
+                        "minecraft:tooltip_display".into(),
+                        Tag::compound(vec![(
+                            "hidden_components",
+                            Tag::List(vec![Tag::String("minecraft:lore".into())]),
+                        )]),
+                    ),
+                ]
+                .into(),
+            )
+            .unwrap();
+            let display = TooltipDisplay::for_stack(&rich);
+            let frame = || {
+                let mut lines = vec![(Text::literal("Probe"), 0xFFFF_FFFF)];
+                mod_api::dispatch_item_tooltip(
+                    &host,
+                    mod_api::__private::ItemTooltipCall {
+                        player: 0,
+                        player_entity_id: 1,
+                        stack: ItemStackView::from_stack(&rich),
+                        display: &display,
+                        advanced: false,
+                        creative: false,
+                        lines: TooltipLines::new(&mut VecLines(&mut lines)),
+                    },
+                );
+                assert_eq!(
+                    lines,
+                    vec![
+                        (Text::literal("Probe"), 0xFFFF_FFFF),
+                        (
+                            Text::literal(
+                                "dmg=7|unb=true|tier=4|hide=false|lore=false|dmgShow=true|banner=true"
+                            ),
+                            u32::MAX
+                        ),
+                    ]
+                );
+            };
+            // Warm up to the first collection: classes initialise and caches settle.
+            let start = measure(&java).0;
+            let mut warm = 0;
+            while measure(&java).0 == start {
+                frame();
+                warm += 1;
+                assert!(warm < FRAMES, "no collection in {FRAMES} tooltip frames");
+            }
+            let (mut seen, first, rooted) = measure(&java);
+            let first = first.expect("a collection ran");
+            let mut collections = Vec::new();
+            for _ in 0..FRAMES {
+                frame();
+                let (count, last, _) = measure(&java);
+                if count != seen {
+                    seen = count;
+                    collections.push(last.expect("a collection ran"));
+                }
+            }
+            let (_, _, rooted_after) = measure(&java);
+            assert!(
+                collections.len() >= 3,
+                "only {} collections in {FRAMES} frames",
+                collections.len()
+            );
+            for (i, stats) in collections.iter().enumerate() {
+                assert!(
+                    stats.entries_after <= first.entries_after + SLACK
+                        && stats.roots <= first.roots + SLACK,
+                    "collection {i} of {}: kept {} entries from {} root texts; the first kept {} \
+                     from {}",
+                    collections.len(),
+                    stats.entries_after,
+                    stats.roots,
+                    first.entries_after,
+                    first.roots
+                );
+            }
+            assert_eq!(
+                rooted_after, rooted,
+                "recipe rows outside a closed scope after {FRAMES} tooltip frames"
+            );
+            assert_eq!(report_row(&java)["unknown_host_call_count"], 0);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    });
+}
+
+/// A creative tab's build seeds a runtime stack for every entry Sunrise already has, and the jar's
+/// listeners make more. All of them are garbage once the contents are Sunrise stacks: a build
+/// may root no recipe row. Before the build ran in a transient scope, every seeded and made
+/// stack stayed a root for good. Opening the creative inventory once in game rooted ~8,400
+/// stacks, and every later collection walked them (#609 round 6). The same build 100 times
+/// gives the first build's lists each time and leaves the rooted rows where the first build did.
+#[test]
+fn creative_tab_builds_root_no_recipe_rows() {
+    let mut sources = CLIENT_DISPATCH_STUBS.to_vec();
+    sources.push(("demo/CreativeComponentsMod.java", CREATIVE_COMPONENTS_MOD));
+    let jar_bytes = build_javac_jar(
+        "client-creative-rows",
+        r#"{"schemaVersion":1,"id":"demo","version":"1.0","entrypoints":{"main":["demo.CreativeComponentsMod"]}}"#,
+        &sources,
+    );
+    let java = Arc::new(HorizonJava::default());
+    java.lock_client()
+        .set_fixture_files(vec![("demo-creative-rows.jar".to_owned(), jar_bytes)]);
+    let mods = vec![ModEntry::new(
+        "horizon_java",
+        Box::new(SharedHorizonJava(Arc::clone(&java))),
+    )];
+    let rooted_rows = |java: &HorizonJava| {
+        java.lock_client().with_first_jar_mut(|_, host| {
+            let (rows, collectable) = host.recipe_row_counts();
+            rows - collectable
+        })
+    };
+    mod_api::testing::with_mods(mods.into(), || {
+        mod_api::testing::rebuild_parts(|| {
+            let mut host = TestClientHost::new(&[
+                "minecraft:stone",
+                "minecraft:diamond_sword",
+                "minecraft:apple",
+            ]);
+            mod_api::dispatch_client_setup(&mut host);
+            let rooted_at_setup = rooted_rows(&java);
+            let mut first: Option<(String, String)> = None;
+            for build in 0..100u64 {
+                let edit = host.begin_tab(100 + build, &["minecraft:stone"], &["minecraft:stone"]);
+                build_tab(
+                    &mut host,
+                    "minecraft:combat",
+                    vec!["minecraft:vanilla".to_owned()],
+                    CreativeTabPermissions::Normal,
+                    edit,
+                );
+                // The seven entries of `creative_tab_preserves_custom_components_and_skips_
+                // unrepresentable_stacks` in each list, the same every build.
+                let lists = {
+                    let editor = host.editor.borrow();
+                    assert_eq!((editor.parent.len(), editor.search.len()), (7, 7));
+                    (
+                        format!("{:?}", editor.parent),
+                        format!("{:?}", editor.search),
+                    )
+                };
+                match &first {
+                    None => first = Some(lists),
+                    Some(first) => assert_eq!(&lists, first, "build {build}"),
+                }
+                assert_eq!(
+                    rooted_rows(&java),
+                    rooted_at_setup,
+                    "recipe rows rooted after build {build}"
+                );
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    });
+}
+
 const DUPLICATE_REORDER_MOD: &str = r#"package demo;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.creativetab.v1.CreativeModeTabEvents;
@@ -2260,8 +2541,8 @@ fn creative_tab_duplicate_reordering_matches_java25_fabric_oracle() {
                     &["minecraft:stone", "minecraft:dirt"],
                     &["minecraft:stone", "minecraft:dirt"],
                 );
-                mod_api::dispatch_build_creative_mode_tab_contents(
-                    HostSide::Client(&mut host),
+                build_tab(
+                    &mut host,
                     tab,
                     vec!["minecraft:vanilla".to_owned()],
                     CreativeTabPermissions::Normal,
@@ -2385,8 +2666,8 @@ fn creative_tab_dedupes_tooltip_display_hidden_components_as_set_matching_jdk25(
             //    order (`[lore, damage]` vs `[damage, lore]`) dedupe to ONE entry keeping the
             //    first occurrence's insertion order (JDK 25 ItemStackLinkedSet oracle).
             let edit = host.begin_tab(50, &["minecraft:stone"], &["minecraft:stone"]);
-            mod_api::dispatch_build_creative_mode_tab_contents(
-                HostSide::Client(&mut host),
+            build_tab(
+                &mut host,
                 "minecraft:combat",
                 vec!["minecraft:vanilla".to_owned()],
                 CreativeTabPermissions::Normal,
@@ -2439,15 +2720,15 @@ fn creative_tab_dedupes_tooltip_display_hidden_components_as_set_matching_jdk25(
                 )
                 .unwrap();
             let stone = host.stack("minecraft:stone");
-            let edit = mod_api::__private::creative_tab_edit(51);
+            let edit = TabEdit(51);
             {
                 let mut editor = host.editor.borrow_mut();
                 editor.active = Some(edit);
                 editor.parent = vec![seeded_dup.clone(), stone.clone()];
                 editor.search = vec![seeded_dup, stone];
             }
-            mod_api::dispatch_build_creative_mode_tab_contents(
-                HostSide::Client(&mut host),
+            build_tab(
+                &mut host,
                 "minecraft:ingredients",
                 vec!["minecraft:vanilla".to_owned()],
                 CreativeTabPermissions::Normal,

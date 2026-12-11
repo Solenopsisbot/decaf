@@ -1,0 +1,25 @@
+enclosingListToString=[{a=99}]
+enclosingListConcat=x[{a=99}]
+enclosingTreeMapValueToString={m={a=99}}
+enclosingListHashCode=33
+enclosingHashSetAddTainted=false|1
+enclosingHashMapValueBeforeTaint={m={a=99}}
+enclosingNestedListToString=[[{a=99}]]
+enclosingListCopyOf=[{a=99}]
+enclosingListEquals=false
+singleEntryHashtableRemoveIfMutateFalse=CME|2
+singleEntryWeakHashMapRemoveIfMutateFalse=CME|2
+singleEntryIdentityHashMapRemoveIfMutateFalse=false|2
+singleEntryWeakHashMapRemoveIfNoMutate=false|true|0
+plainWeakHashMapSubclassExact=2,3,8,7|16,7|true,0
+plainHashtableSubclassExact=2,7|7|1
+plainConcurrentHashMapSubclassExact=2,7|7|1
+plainEnumMapSubclassExact=3,6,9|{RED=30, GREEN=90, BLUE=60}
+weakPutOverrideMergeAbsent=11
+weakPutOverrideMergePresentNullOld=2|11
+weakGetOverrideCompute=1002|1
+weakRemoveOverrideCompute=1
+enumPutOverrideMergeAbsent=11
+identityPutOverrideComputeAndMerge=11|21|31
+lruRemoveEldestCompute=2|{b=2, c=3}
+hashMapPutOverrideComputeExact=0|4|2,3,4

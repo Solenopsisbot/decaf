@@ -16,6 +16,7 @@ enum Outcome {
     Exact(&'static str),
     CountedAs(&'static str),
     Counted,
+    Refused,
 }
 use Outcome::*;
 
@@ -123,18 +124,15 @@ fn components_answer_as_java_25_or_count() {
             ),
         ),
         // `getString` of a translation is the server language's text (Java prints the key here,
-        // `demo.key` having no entry): counted, with that answer.
-        (
-            "text",
-            CountedAs("literal{hi}|translation{key='demo.key', args=[]}|hi|demo.key|literal{hi}"),
-        ),
+        // `demo.key` having no entry): counted; observing its placeholder refuses.
+        ("text", Refused),
         ("copy", Exact("falsetruetrue2literal{hi}")),
         // `append`/`withStyle`/`withColor` change the receiver in place and return it; a sibling
         // changed after it was appended shows in its parent, and `copy` shares its siblings.
         ("appended", Exact("truehi!?1")),
         ("styled", Exact("truetruetruehi")),
-        // (its last part reads a translation: counted, Java's answer).
-        ("appendInPlace", CountedAs("truehi!s?~x1|hi!s?~false|k")),
+        // Its last part observes counted translation text and refuses.
+        ("appendInPlace", Refused),
         // Equality reads the state now: a changed component no longer equals what it was made
         // as, and a copy equals its source.
         ("changedEquals", Exact("truefalsetruefalse")),
@@ -202,6 +200,10 @@ fn components_answer_as_java_25_or_count() {
                 answer.as_ref() == Ok(&Value::Ref(Some((*expected).into()))) && !unknown.is_empty()
             }
             Counted => !unknown.is_empty(),
+            Refused => {
+                !unknown.is_empty()
+                    && matches!(&answer, Err(why) if why.starts_with("unknown value from counted host call "))
+            }
         };
         if !ok {
             failures.push(format!(
@@ -261,7 +263,7 @@ fn changed_components_are_collected_with_the_heap() {
         state.siblings.push(literal("u"))
     })
     .unwrap();
-    host.persistent_static_fields
+    std::sync::Arc::make_mut(&mut host.persistent_static_fields)
         .insert("demo/Main.TITLE".into(), kept.clone());
     let mut heap = crate::runtime::heap::JavaHeap::default();
     crate::runtime::heap::collect(&mut heap, &mut host, &[]);

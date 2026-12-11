@@ -476,6 +476,31 @@ fn unbound_value(registry: &str, location: &str) -> NativeError {
     }
 }
 
+/// What a `DeferredRegister` row says about one id being in its registry now.
+///
+/// The register records its entries as holder rows while the mod is
+/// constructed; NeoForge adds them to the registry only through the listener
+/// its `register(IEventBus)` installs, at the `RegisterEvent`, which this
+/// runtime runs as a whole step ([`Binding`]). So a row's membership is exact
+/// only when the register joined a bus the host modelled (then its entries
+/// are in after that step), or when it is a NeoForge register the host saw
+/// never join one (then they never are). Anything else is counted (#721
+/// review; the host is one jar's, so the other mods' registrations stay
+/// invisible).
+#[derive(Clone, Debug)]
+pub(crate) enum DeferredState {
+    /// The registry step ran and the register joined its mod bus: the
+    /// registry holds the entry, with this value.
+    Registered(Value),
+    /// The entry is not in the registry: mod construction (no `RegisterEvent`
+    /// has fired) or a register the host saw never join a bus.
+    Unregistered,
+    /// Whether the entry joins the registry is not modelled (an opaque bus,
+    /// the registry step in progress, or a Forge register, whose bus call is
+    /// not modelled).
+    Unknown,
+}
+
 /// What a holder call asks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ask {
@@ -747,6 +772,63 @@ impl crate::runtime::StdHost {
             // model.
             Binding::Registering => self.unknown_host_call(r),
         }
+    }
+
+    /// What a `DeferredRegister` row says about one id being in its registry
+    /// now: [`DeferredState`].
+    pub(crate) fn deferred_register_state(
+        &self,
+        registry: &str,
+        id: &str,
+    ) -> Option<DeferredState> {
+        let (serial, register) = self
+            .holder_rows
+            .iter()
+            .enumerate()
+            .rfind(|(_, row)| {
+                row.id.as_ref().is_some_and(|(key, row_id)| {
+                    row_id == id && crate::runtime::host_ids::registry_name(key).as_deref() == Some(registry)
+                })
+            })
+            .map(|(serial, row)| (serial, row.register.as_str()))?;
+        let on_bus = self.deferred_bus_registered.contains(register);
+        // A register the host saw handed to an opaque callee may have joined a
+        // bus outside its view (`reachable_taint.rs`), so no state of it is
+        // exact — not even the construction-time `Unregistered` (#721 review).
+        if self.deferred_bus_unknown.contains(register) {
+            return Some(DeferredState::Unknown);
+        }
+        Some(match self.holder_binding {
+            // Built-in registries are frozen until the `RegisterEvent`; no
+            // register's entries are in yet.
+            Binding::Construct => DeferredState::Unregistered,
+            Binding::Registering => DeferredState::Unknown,
+            // A Forge register's `register(IEventBus)` is not modelled: whether
+            // its entries joined is unknown.
+            Binding::Bound
+                if !on_bus
+                    && crate::runtime::host_deferred_register::register_class(register)
+                        == crate::runtime::host_deferred_register::FORGE =>
+            {
+                DeferredState::Unknown
+            }
+            Binding::Bound if on_bus => DeferredState::Registered(
+                self.holders
+                    .get(&serial)
+                    .cloned()
+                    .unwrap_or_else(|| registered(serial)),
+            ),
+            // A NeoForge register the host saw never handed to a bus: its
+            // listener never runs, so the entry never joins the registry.
+            Binding::Bound => DeferredState::Unregistered,
+        })
+    }
+
+    /// A `DeferredRegister` an opaque callee can reach: it may have been
+    /// handed to `register(IEventBus)` outside the host's view, so nothing
+    /// about its entries' membership is exact (#721 review).
+    pub(crate) fn note_deferred_register_escape(&mut self, key: &str) {
+        self.deferred_bus_unknown.insert(key.to_owned());
     }
 
     /// `holder.get()`/`value()` once registration is done: the value the

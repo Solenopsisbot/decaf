@@ -1,0 +1,12 @@
+getDeclaredFields java.lang.NoClassDefFoundError demo/Type
+getFields java.lang.NoClassDefFoundError demo/Type
+getDeclaredField java.lang.NoClassDefFoundError demo/Type
+getField java.lang.NoClassDefFoundError demo/Type
+getDeclaredMethods java.lang.NoClassDefFoundError demo/MissingException
+getMethods java.lang.NoClassDefFoundError demo/MissingException
+getDeclaredMethod java.lang.NoClassDefFoundError demo/MissingException
+getMethod java.lang.NoClassDefFoundError demo/MissingException
+getDeclaredConstructors java.lang.NoClassDefFoundError demo/MissingException
+getConstructors java.lang.NoClassDefFoundError demo/MissingException
+getDeclaredConstructor java.lang.NoClassDefFoundError demo/MissingException
+getConstructor java.lang.NoClassDefFoundError demo/MissingException

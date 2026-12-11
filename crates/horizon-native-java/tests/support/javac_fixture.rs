@@ -33,6 +33,27 @@ pub struct Fixture {
     pub lib: Option<NativeJar>,
 }
 
+/// Resolve a corpus jar from the environment and fail loudly when it is not
+/// available. Real-library tests use this instead of machine-specific paths.
+pub fn required_real_jar(variables: &[&str]) -> PathBuf {
+    let (variable, value) = variables
+        .iter()
+        .find_map(|variable| std::env::var_os(variable).map(|value| (*variable, value)))
+        .unwrap_or_else(|| {
+            panic!(
+                "set one of {} to the real library jar",
+                variables.join(", ")
+            )
+        });
+    let path = PathBuf::from(value);
+    assert!(
+        path.is_file(),
+        "{variable} does not point to a readable jar: {}",
+        path.display()
+    );
+    path
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
@@ -57,8 +78,8 @@ fn files_under(root: &Path) -> Vec<PathBuf> {
 
 impl Fixture {
     /// Compile `sources` (`(path, text)`, e.g. `("demo/Probe.java", ..)`) with
-    /// `javac --release 21` and pack the `demo/` classes as a Fabric jar with
-    /// `demo.Probe` as its `main` entrypoint.
+    /// `javac --release 21` and pack the `demo/` (and `demoprobe/`) classes as a
+    /// Fabric jar with `demo.Probe` as its `main` entrypoint.
     pub fn build(test: &str, sources: &[(&str, &str)]) -> Self {
         Self::build_jars(test, sources, &[], false)
     }
@@ -236,7 +257,15 @@ impl Fixture {
                 .as_bytes(),
         )
         .unwrap();
-        for class in files_under(&classes.join(packed)) {
+        // A Mixin fixture keeps only its mixins in the config's `demo` package (real
+        // Fabric refuses to load any other class there) and its probes in `demoprobe`:
+        // both ship.
+        let packed_roots = if packed.is_empty() {
+            vec![classes.clone()]
+        } else {
+            vec![classes.join(packed), classes.join(format!("{packed}probe"))]
+        };
+        for class in packed_roots.iter().flat_map(|root| files_under(root)) {
             let entry = class
                 .strip_prefix(&classes)
                 .unwrap()

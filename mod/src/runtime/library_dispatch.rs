@@ -19,154 +19,21 @@ impl<H: Host> Runtime<'_, H> {
         class: &str,
         method: &str,
     ) -> Result<Option<Value>, NativeError> {
+        // `Class.forName` / `ClassLoader.loadClass` of a class real Fabric refuses to load,
+        // from a method reference or handle as from a direct call (`mixin_class_loading.rs`).
+        if let Some(counted) = self.count_refused_reflective_load(r, receiver, args)? {
+            return Ok(Some(counted));
+        }
+        if let Some(counted) = self.count_refused_reflective_member_load(r, receiver, args)? {
+            return Ok(Some(counted));
+        }
         if let Some(receiver) = receiver
             && let Some(result) = crate::runtime::commons_fraction::instance_call(r, receiver, args)
         {
             return result.map(Some);
         }
-        // `EnumSet.allOf` is implemented by the JDK from the enum class's
-        // declared constants.  Jar enums are available in the class table;
-        // retain their declaration order in the mutable collection row so
-        // the ordinary collection/iterator/toString paths expose ordinal
-        // order just as `RegularEnumSet` does.
-        if r.owner == "java/util/EnumSet"
-            && r.name == "allOf"
-            && r.descriptor == "(Ljava/lang/Class;)Ljava/util/EnumSet;"
-        {
-            let Some(argument) = args.first() else {
-                return Err(NativeError::UncaughtException {
-                    class: "java/lang/NullPointerException".into(),
-                    message: None,
-                    frame: None,
-                });
-            };
-            if matches!(argument, Value::Ref(None)) {
-                return Err(NativeError::UncaughtException {
-                    class: "java/lang/NullPointerException".into(),
-                    message: None,
-                    frame: None,
-                });
-            }
-            let Some(enum_class) = host_class::class_name(argument) else {
-                return self.host.unknown_operand_call(r).map(Some);
-            };
-            let Some(file) = self.class(enum_class).cloned() else {
-                // The runtime has no JDK class files.  Only a skeleton chain
-                // that reaches Object/Record proves this is not an enum;
-                // every other platform class stays at the counted boundary.
-                if crate::runtime::jvm_dispatch::jdk_skeleton_proves_not_enum(enum_class) {
-                    return Err(NativeError::UncaughtException {
-                        class: "java/lang/ClassCastException".into(),
-                        message: Some(format!(
-                            "class {} not an enum",
-                            enum_class.replace('/', ".")
-                        )),
-                        frame: None,
-                    });
-                }
-                return self.host.unknown_operand_call(r).map(Some);
-            };
-            if file.super_name != "java/lang/Enum" {
-                return Err(NativeError::UncaughtException {
-                    class: "java/lang/ClassCastException".into(),
-                    message: Some(format!(
-                        "class {} not an enum",
-                        enum_class.replace('/', ".")
-                    )),
-                    frame: None,
-                });
-            }
-            let values = self
-                .invoke(
-                    enum_class,
-                    "values",
-                    &format!("()[L{enum_class};"),
-                    None,
-                    &[],
-                )
-                .ok()
-                .and_then(|array| self.array(&array).ok().map(|values| values.into_owned()))
-                .filter(|values| !values.is_empty())
-                .unwrap_or_else(|| {
-                    file.fields
-                        .iter()
-                        .filter(|field| {
-                            field.is_static() && field.descriptor == format!("L{enum_class};")
-                        })
-                        .enumerate()
-                        .map(|(ordinal, field)| {
-                            self.static_fields
-                                .get(&format!("{enum_class}#{}{}", field.name, field.descriptor))
-                                .cloned()
-                                .unwrap_or_else(|| {
-                                    crate::runtime::jar_object::handle(format!("{enum_class}#{ordinal}"))
-                                })
-                        })
-                        .collect()
-                });
-            let set = self.host.make_collection("java/util/EnumSet", values);
-            if let Some(set) = &set
-                && let Some(marker) = crate::runtime::jar_object::object_key(set)
-            {
-                self.fields.insert(
-                    format!("{marker}|enum-set-type"),
-                    Value::Ref(Some(enum_class.to_owned())),
-                );
-            }
-            return Ok(set);
-        }
-        // RegularEnumSet/JumboEnumSet.typeCheck is part of the public
-        // Collection contract: null is NPE and a constant from another enum
-        // is CCE. The host's generic collection row cannot enforce that
-        // element type, so enforce it at the model boundary before add.
-        if let Some(receiver) = receiver
-            && let Some(marker) = crate::runtime::jar_object::object_key(receiver)
-            && let Some(Value::Ref(Some(enum_class))) =
-                self.fields.get(&format!("{marker}|enum-set-type"))
-        {
-            // The bulk mutators need the exact Regular/Jumbo bit-vector
-            // paths to enforce their element type. Keep them COUNTED until
-            // those paths are modelled; never let the generic host list
-            // silently accept a foreign enum.
-            if matches!(
-                r.name.as_str(),
-                "addAll" | "retainAll" | "removeAll" | "removeIf"
-            ) {
-                return self.host.unknown_operand_call(r).map(Some);
-            }
-            if r.name == "add" && r.descriptor == "(Ljava/lang/Object;)Z" {
-                let element = args.first().unwrap_or(&Value::Ref(None));
-                if matches!(element, Value::Ref(None)) {
-                    return Err(NativeError::UncaughtException {
-                        class: "java/lang/NullPointerException".into(),
-                        message: None,
-                        frame: None,
-                    });
-                }
-                let Some(element_class) = crate::runtime::jar_object::object_class(element) else {
-                    return Err(NativeError::UncaughtException {
-                        class: "java/lang/ClassCastException".into(),
-                        message: Some(format!("class java.lang.Object != class {enum_class}")),
-                        frame: None,
-                    });
-                };
-                let valid = element_class == enum_class
-                    || self
-                        .class(element_class)
-                        .is_some_and(|file| file.super_name == *enum_class);
-                if !valid {
-                    return Err(NativeError::UncaughtException {
-                        class: "java/lang/ClassCastException".into(),
-                        message: Some(format!(
-                            "class {} != class {}",
-                            element_class.replace('/', "."),
-                            enum_class.replace('/', ".")
-                        )),
-                        frame: None,
-                    });
-                }
-                return Ok(Some(self.host.invoke_instance(r, receiver, args)?));
-            }
+        if let Some(result) = self.invoke_enum_collections(r, receiver, args)? {
+            return Ok(Some(result));
         }
         if let Some(receiver) = receiver
             && let Some(value) = crate::runtime::kotlin_stdlib::instance(self, r, receiver, args)
@@ -1042,13 +909,10 @@ impl<H: Host> Runtime<'_, H> {
             };
             return Ok(Some(answer));
         }
-        let Some(marker) = receiver
-            .and_then(crate::runtime::jar_object::instance_key)
-            .map(str::to_owned)
-        else {
+        let Some(marker) = receiver.and_then(crate::runtime::jar_object::instance_key) else {
             return Ok(None);
         };
-        let Some(class) = crate::runtime::jar_object::marker_class(&marker) else {
+        let Some(class) = crate::runtime::jar_object::marker_class(marker) else {
             return Ok(None);
         };
         if class != SIMPLE && class != IMMUTABLE {
@@ -1733,6 +1597,24 @@ impl<H: Host> Runtime<'_, H> {
     ) -> Result<Option<Value>, NativeError> {
         const FILTER: &str = "java/io/FilterInputStream";
         const IN_FIELD: &str = "#inLjava/io/InputStream;";
+        let is_init = r.name == "<init>"
+            && matches!(
+                r.descriptor.as_str(),
+                "(Ljava/io/InputStream;)V" | "(Ljava/io/InputStream;I)V"
+            );
+        let forwarded = !is_init
+            && matches!(
+                (r.name.as_str(), r.descriptor.as_str()),
+                ("read", "()I" | "([B)I" | "([BII)I")
+                    | ("skip", "(J)J")
+                    | ("available", "()I")
+                    | ("close" | "mark" | "reset", "()V" | "(I)V")
+                    | ("markSupported", "()Z")
+                    | ("readAllBytes" | "readNBytes", "()[B")
+            );
+        if !is_init && !forwarded {
+            return Ok(None);
+        }
         let Some(marker) = receiver
             .and_then(crate::runtime::jar_object::instance_key)
             .map(str::to_owned)
@@ -1751,13 +1633,7 @@ impl<H: Host> Runtime<'_, H> {
                 | "java/io/DataInputStream"
                 | "java/io/PushbackInputStream"
         );
-        if (r.owner == FILTER || jdk_filter)
-            && r.name == "<init>"
-            && matches!(
-                r.descriptor.as_str(),
-                "(Ljava/io/InputStream;)V" | "(Ljava/io/InputStream;I)V"
-            )
-        {
+        if is_init && (r.owner == FILTER || jdk_filter) {
             // `new BufferedInputStream(in)` builds the JDK class itself; a
             // `FilterInputStream` super call comes from a jar subclass.
             if !(jdk_filter && receiver_class == r.owner) && !self.has_class(&receiver_class) {
@@ -1773,15 +1649,6 @@ impl<H: Host> Runtime<'_, H> {
                 .insert(format!("{marker}|{receiver_class}{IN_FIELD}"), wrapped);
             return Ok(Some(Value::Void));
         }
-        let forwarded = matches!(
-            (r.name.as_str(), r.descriptor.as_str()),
-            ("read", "()I" | "([B)I" | "([BII)I")
-                | ("skip", "(J)J")
-                | ("available", "()I")
-                | ("close" | "mark" | "reset", "()V" | "(I)V")
-                | ("markSupported", "()Z")
-                | ("readAllBytes" | "readNBytes", "()[B")
-        );
         if !forwarded {
             return Ok(None);
         }
@@ -2035,7 +1902,7 @@ impl<H: Host> Runtime<'_, H> {
                         Value::Int(-1)
                     } else {
                         let read = bytes.len();
-                        if let Some(array) = self.arrays.get_mut(&target) {
+                        if let Some(array) = self.array_data_mut(&target) {
                             for (index, byte) in bytes.into_iter().enumerate() {
                                 array.store(offset + index, Value::Int(i32::from(byte as i8)));
                             }
@@ -2210,7 +2077,7 @@ impl<H: Host> Runtime<'_, H> {
             };
             if let Some(target) = &target
                 && let Some(slots) = host_array::array_key(target)
-                    .and_then(|key| self.arrays.get_mut(key))
+                    .and_then(|key| self.array_data_mut(key))
                     .and_then(crate::runtime::array_data::ArrayData::refs_mut)
                 && slots.len() >= values.len()
             {
@@ -2229,7 +2096,7 @@ impl<H: Host> Runtime<'_, H> {
         // otherwise it answers a new array of `a`'s class.
         if let Some(target) = target
             && let Some(slots) = host_array::array_key(&target)
-                .and_then(|key| self.arrays.get_mut(key))
+                .and_then(|key| self.array_data_mut(key))
                 .and_then(crate::runtime::array_data::ArrayData::refs_mut)
             && slots.len() >= values.len()
         {

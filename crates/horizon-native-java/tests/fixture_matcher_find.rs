@@ -50,22 +50,40 @@ fn matcher_find_rows_match_java25() {
 fn a_find_after_a_failed_quantified_attempt_stays_counted() {
     let (_, counted, ..) = parts();
     let fixture = fixture("matcher-find-counted");
-    let mut host = fixture.jar.seed_host(StdHost::new());
-    let _ = fixture.text_on(&mut host, "counted");
     let rows = counted.lines().count();
     assert!(rows > 0);
-    let mut calls = host.unknown_host_calls();
-    calls.sort();
-    assert_eq!(
-        calls,
-        vec![
-            ("java/util/regex/Matcher#find()Z".to_string(), rows),
-            (
-                "java/util/regex/Matcher#group()Ljava/lang/String;".to_string(),
-                rows
+    for index in 0..rows {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let error = fixture
+            .jar
+            .invoke_method_with_args(
+                "demo/Probe",
+                "countedRow",
+                "(I)Ljava/lang/String;",
+                None,
+                &[horizon_native_java::Value::Int(index as i32)],
+                &mut host,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                horizon_native_java::NativeError::UnknownValueUsed { .. }
             ),
-        ]
-    );
+            "row {index}: {error:?}"
+        );
+        assert_eq!(
+            host.unknown_host_calls(),
+            vec![
+                ("java/util/regex/Matcher#find()Z".into(), 1),
+                (
+                    "java/util/regex/Matcher#group()Ljava/lang/String;".into(),
+                    1
+                ),
+            ],
+            "row {index}"
+        );
+    }
 }
 
 /// `matches()` over a matcher a call changed (`region`, `usePattern`,

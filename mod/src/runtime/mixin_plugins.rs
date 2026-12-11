@@ -119,6 +119,23 @@ impl ConfigPlugins {
         }
     }
 
+    /// What the plugin of `config` answered `shouldApplyMixin` for `mixin` at `target`
+    /// (internal names): `Some(true)` / `Some(false)` when its session ran and the
+    /// question answered, `None` when that is not known (no session, a refused session,
+    /// a failed question). Mixin asks before it maps the class to the target
+    /// (`MixinInfo.readDeclaredTargets` drops every target the plugin declines), so a
+    /// declined pair is never applied nor validated there.
+    pub(crate) fn verdict(&self, config: &str, mixin: &str, target: &str) -> Option<bool> {
+        let session = self.sessions.get(config)?;
+        if session.report.refused.is_some() {
+            return None;
+        }
+        match session.answers.get(&(mixin.to_owned(), target.to_owned())) {
+            Some(Ok(answer)) => Some(*answer),
+            _ => None,
+        }
+    }
+
     /// Whether a plugin's `getMixins()` added `mixin` (an internal name).
     pub(crate) fn is_companion(&self, mixin: &str) -> bool {
         self.companions.contains(mixin)
@@ -148,7 +165,77 @@ fn binary_name(internal: &str) -> String {
     internal.replace('/', ".")
 }
 
+thread_local! {
+    static RUNNING_CONFIG_PLUGINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static EMPTY_CONFIG_PLUGINS: std::sync::OnceLock<ConfigPlugins> = std::sync::OnceLock::new();
+
+struct PluginRunGuard(bool);
+
+impl PluginRunGuard {
+    fn enter() -> Self {
+        let prev = RUNNING_CONFIG_PLUGINS.with(|flag| flag.replace(true));
+        Self(prev)
+    }
+}
+
+impl Drop for PluginRunGuard {
+    fn drop(&mut self) {
+        RUNNING_CONFIG_PLUGINS.with(|flag| flag.set(self.0));
+    }
+}
+
+pub(crate) fn running_config_plugins() -> bool {
+    RUNNING_CONFIG_PLUGINS.with(std::cell::Cell::get)
+}
+
 impl NativeJar {
+    /// Cached [`ConfigPlugins`] session results for `side`, computed once per jar
+    /// and shared across runtime indexing and game-hook dispatch.
+    ///
+    /// Returns an empty set while a config plugin is itself executing so plugin
+    /// bytecode cannot recursively re-enter plugin evaluation.
+    pub(crate) fn cached_config_plugins(&self, side: MixinSide) -> &ConfigPlugins {
+        if running_config_plugins() {
+            return EMPTY_CONFIG_PLUGINS.get_or_init(ConfigPlugins::default);
+        }
+        let slot = match side {
+            MixinSide::Server => &self.server_config_plugins,
+            MixinSide::Client => &self.client_config_plugins,
+        };
+        slot.get_or_init(|| {
+            let configs = self.cached_mixin_configs_arc();
+            if configs.iter().all(|c| c.plugin.is_none()) {
+                return std::sync::Arc::new(ConfigPlugins::default());
+            }
+            let config_sides = self.cached_mixin_config_sides_arc();
+            std::sync::Arc::new(self.run_config_plugins(&configs, &config_sides, side))
+        })
+        .as_ref()
+    }
+
+    pub(crate) fn cached_config_plugins_arc(
+        &self,
+        side: MixinSide,
+    ) -> std::sync::Arc<ConfigPlugins> {
+        if running_config_plugins() {
+            return std::sync::Arc::new(ConfigPlugins::default());
+        }
+        let slot = match side {
+            MixinSide::Server => &self.server_config_plugins,
+            MixinSide::Client => &self.client_config_plugins,
+        };
+        std::sync::Arc::clone(slot.get_or_init(|| {
+            let configs = self.cached_mixin_configs_arc();
+            if configs.iter().all(|c| c.plugin.is_none()) {
+                return std::sync::Arc::new(ConfigPlugins::default());
+            }
+            let config_sides = self.cached_mixin_config_sides_arc();
+            std::sync::Arc::new(self.run_config_plugins(&configs, &config_sides, side))
+        }))
+    }
+
     /// Run every config plugin that loads on `side`, in config order, the way
     /// Mixin does (see the module documentation).
     ///
@@ -161,6 +248,7 @@ impl NativeJar {
         config_sides: &BTreeMap<String, MixinSide>,
         side: MixinSide,
     ) -> ConfigPlugins {
+        let _guard = PluginRunGuard::enter();
         let mut plugins = ConfigPlugins::default();
         let mut host: Option<StdHost> = None;
         for (index, config) in configs.iter().enumerate() {

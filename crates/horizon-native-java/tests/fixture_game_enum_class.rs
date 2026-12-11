@@ -65,22 +65,38 @@ fn is_enum_matches_java25() {
 #[test]
 fn unlisted_constants_are_counted() {
     let fixture = fixture("game-enum-constants");
-    let mut host = fixture.jar.seed_host(StdHost::new());
-    let rows = fixture.text_on(&mut host, "counted");
-    let counted: Vec<String> = host
-        .unknown_host_calls()
-        .into_iter()
-        .map(|(call, _)| call)
-        .collect();
-    for call in [
-        "net/minecraft/world/item/Rarity#values()[Lnet/minecraft/world/item/Rarity;",
-        "net/minecraft/world/item/Rarity#valueOf(Ljava/lang/String;)Lnet/minecraft/world/item/Rarity;",
-        "java/lang/Class#getEnumConstants()[Ljava/lang/Object;",
+    for (method, call) in [
+        (
+            "countedValues",
+            "net/minecraft/world/item/Rarity#values()[Lnet/minecraft/world/item/Rarity;",
+        ),
+        (
+            "countedValueOf",
+            "net/minecraft/world/item/Rarity#valueOf(Ljava/lang/String;)Lnet/minecraft/world/item/Rarity;",
+        ),
+        (
+            "countedConstants",
+            "java/lang/Class#getEnumConstants()[Ljava/lang/Object;",
+        ),
     ] {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let error = fixture
+            .jar
+            .invoke_method(
+                "demo/Probe",
+                method,
+                "()Ljava/lang/String;",
+                None,
+                &mut host,
+            )
+            .unwrap_err();
         assert!(
-            counted.iter().any(|name| name == call),
-            "{call} not in {counted:?}"
+            matches!(
+                error,
+                horizon_native_java::NativeError::UnknownValueUsed { .. }
+            ),
+            "{error:?}"
         );
+        assert_eq!(host.unknown_host_calls(), vec![(call.into(), 1)]);
     }
-    assert!(!rows.contains("No enum constant"), "{rows:?}");
 }

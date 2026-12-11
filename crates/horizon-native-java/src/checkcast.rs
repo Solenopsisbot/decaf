@@ -172,22 +172,17 @@ pub(crate) fn class_cast_exception(runtime_class: &str, target: &str) -> NativeE
     }
 }
 
-/// The class file's own access flags, read back from its bytes (the parsed
-/// model keeps none). `None` for a class built in memory without bytes.
+/// The class file's own access flags, parsed once with the class file.
+/// `None` for a class built in memory without bytes.
 pub(super) fn class_access(file: &ClassFile) -> Option<u16> {
-    if file.raw.is_empty() {
-        return None;
-    }
-    let mut reader = Reader::new(&file.raw);
-    reader.skip(8).ok()?;
-    read_pool(&mut reader).ok()?;
-    reader.u2().ok()
+    file.access_flags()
 }
 
 impl<H: Host> Runtime<'_, H> {
     /// Run `checkcast target` on `value`: `Ok` when the cast passes (or was
     /// counted), the `ClassCastException` when it cannot.
     pub(super) fn checkcast(&mut self, value: &Value, target: &str) -> Result<(), NativeError> {
+        crate::refuse_unknown_value(value)?;
         if *value == Value::Ref(None) {
             return Ok(());
         }
@@ -691,7 +686,11 @@ impl<H: Host> Runtime<'_, H> {
     /// The concrete class of a host collection is intentionally omitted for a
     /// sub-list whose parent class is unknown. Its list interfaces remain
     /// exact, while `RandomAccess` still depends on that omitted class.
-    fn collection_instance_of(&self, value: &Value, target: &str) -> Option<Option<bool>> {
+    pub(super) fn collection_instance_of(
+        &self,
+        value: &Value,
+        target: &str,
+    ) -> Option<Option<bool>> {
         let Value::Host(handle) = value else {
             return None;
         };
@@ -989,7 +988,7 @@ impl<H: Host> Runtime<'_, H> {
                 continue;
             }
             match self.class(&current) {
-                Some(file) => queue.extend(file.interface_names()),
+                Some(file) => queue.extend(file.interfaces().iter().cloned()),
                 // A JDK interface never extends a type outside the JDK, and
                 // Java 25's table decides a JDK target (#242).
                 None if current.starts_with("java/")
@@ -1018,10 +1017,10 @@ impl<H: Host> Runtime<'_, H> {
     pub(crate) fn mixin_adds_interface(&self, class: &str, target: &str) -> bool {
         self.mixins_targeting(class)
             .iter()
-            .filter_map(|name| self.classes.get(name))
+            .filter_map(|name| self.class(name))
             .any(|mixin| {
                 mixin.name == target
-                    || mixin.interface_names().iter().any(|interface| {
+                    || mixin.interfaces().iter().any(|interface| {
                         interface == target || self.interface_extends(interface, target)
                     })
             })
@@ -1036,7 +1035,7 @@ impl<H: Host> Runtime<'_, H> {
         for mixin in self
             .mixins_targeting(class)
             .iter()
-            .filter_map(|name| self.classes.get(name))
+            .filter_map(|name| self.class(name))
         {
             let accessor = class_access(mixin).is_some_and(|access| access & ACC_INTERFACE != 0);
             let interfaces = if accessor {
@@ -1051,32 +1050,6 @@ impl<H: Host> Runtime<'_, H> {
             }
         }
         added
-    }
-
-    /// The jar's `@Mixin` classes that name `class` among their targets, from
-    /// the index built once per runtime (`Runtime::mixin_index`).
-    fn mixins_targeting(&self, class: &str) -> &[String] {
-        self.mixin_index
-            .get_or_init(|| {
-                let mut index: BTreeMap<String, Vec<String>> = BTreeMap::new();
-                for mixin in self.classes.values() {
-                    for annotation in mixin
-                        .annotations
-                        .iter()
-                        .filter(|annotation| annotation.descriptor == MIXIN_ANNOTATION_DESCRIPTOR)
-                    {
-                        for owner in mixin_target_owners(annotation) {
-                            let mixins = index.entry(owner).or_default();
-                            if !mixins.contains(&mixin.name) {
-                                mixins.push(mixin.name.clone());
-                            }
-                        }
-                    }
-                }
-                index
-            })
-            .get(class)
-            .map_or(&[], Vec::as_slice)
     }
 }
 

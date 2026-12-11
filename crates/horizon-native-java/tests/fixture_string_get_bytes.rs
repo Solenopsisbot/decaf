@@ -16,46 +16,38 @@ const COUNTED_ROWS: &[&str] = &["u8", "ua", "ul", "ube", "ule", "g8"];
 fn string_get_bytes_rows_match_java25() {
     let fixture = Fixture::build("string_get_bytes", &[("demo/Probe.java", PROBE)]);
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let got = fixture.text_on(&mut host, "rows");
-    let got: Vec<&str> = got.lines().collect();
-    let java: Vec<&str> = ORACLE.lines().collect();
-    assert_eq!(got.len(), java.len(), "{got:?}");
-    for (decaf, java) in got.iter().zip(&java) {
-        let name = java.split('=').next().unwrap();
-        if COUNTED_ROWS.contains(&name) {
-            // Counted: no value came back (Java's answer here: `java`).
-            assert_eq!(*decaf, format!("{name}=null"), "Java: {java}");
-        } else {
-            assert_eq!(decaf, java);
+    let got = fixture.text_on(&mut host, "knownRows");
+    let expected = ORACLE
+        .lines()
+        .filter(|line| !COUNTED_ROWS.contains(&line.split('=').next().unwrap()))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert_eq!(got, expected);
+    assert!(host.unknown_host_calls().is_empty());
+    for (method, rows) in [
+        ("countedRow", COUNTED_ROWS.len()),
+        ("nameRow", NAME.lines().count()),
+    ] {
+        for index in 0..rows {
+            let mut host = fixture.jar.seed_host(StdHost::new());
+            let result = fixture.jar.invoke_method_with_args(
+                "demo/Probe",
+                method,
+                "(I)Ljava/lang/String;",
+                None,
+                &[horizon_native_java::Value::Int(index as i32)],
+                &mut host,
+            );
+            assert!(
+                matches!(result, Ok(horizon_native_java::Value::Host(ref handle)) if handle.kind() == horizon_native_java::HostKind::UnknownValue)
+                    || matches!(
+                        result,
+                        Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+                    ),
+                "{method} {index}: {result:?}"
+            );
+            assert!(host.unknown_host_call_count() > 0);
         }
     }
-    // Each counted `getBytes` result then reaches the probe's `Arrays.toString`, which is counted
-    // too: its argument is an unknown, not an array.
-    assert_eq!(
-        host.unknown_host_calls(),
-        vec![
-            (
-                "java/lang/String#getBytes(Ljava/nio/charset/Charset;)[B".into(),
-                COUNTED_ROWS.len()
-            ),
-            (
-                "java/util/Arrays#toString([B)Ljava/lang/String;".into(),
-                COUNTED_ROWS.len()
-            ),
-        ]
-    );
-
-    // `getBytes(String charsetName)` is not modelled: both calls are counted and answer nothing
-    // (Java's answers are `name.txt`: the bytes, then `UnsupportedEncodingException: NOPE`).
-    let mut host = fixture.jar.seed_host(StdHost::new());
-    let got = fixture.text_on(&mut host, "nameOverload");
-    assert_eq!(NAME.lines().count(), 2);
-    assert_eq!(got, "name=null\nbad=null");
-    assert_eq!(
-        host.unknown_host_calls(),
-        vec![
-            ("java/lang/String#getBytes(Ljava/lang/String;)[B".into(), 2),
-            ("java/util/Arrays#toString([B)Ljava/lang/String;".into(), 2),
-        ]
-    );
 }

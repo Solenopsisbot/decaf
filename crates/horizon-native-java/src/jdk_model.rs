@@ -356,6 +356,12 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Result<Value,
         // `PatternSyntaxException` compiles here. For valid text this matches
         // the JVM: the caller stores the pattern and only a matcher needs it.
         ("java/util/regex/Pattern", "compile", "(Ljava/lang/String;)Ljava/util/regex/Pattern;") => {
+            // A null text is a `NullPointerException` on the JVM; reading it as
+            // the empty pattern would answer a `Pattern` for a call that throws.
+            // Counted (the caller's handler for the NPE cannot be reached).
+            if matches!(args.first()?, Value::Ref(None)) {
+                return None;
+            }
             let pattern = expect_string(args.first()?);
             Some(Ok(crate::host_jdk_constant::pattern(pattern)))
         }
@@ -725,14 +731,32 @@ impl crate::StdHost {
         ))
     }
 
+    /// Whether `marker` is a `CopyOnWriteArrayList$COWSubList` view (direct or
+    /// wrapped by `Collections.synchronizedList`), whose parent link points to
+    /// the root `CopyOnWriteArrayList`.
+    pub(crate) fn is_cow_sub_list_marker(&self, marker: &str) -> bool {
+        self.sub_lists.get(marker).is_some_and(|link| {
+            crate::jar_object::collection_class(link.parent())
+                == "java/util/concurrent/CopyOnWriteArrayList"
+        })
+    }
+
     /// `List.subList(from, to)` on a list the host holds.
     ///
-    /// The JDK answers a view; the bounded host answers a copy of the range
-    /// as a new mutable list. Reads (what config path code does: NightConfig
-    /// walks `path.subList(0, n - 1)` to find a parent table) see the same
-    /// elements; a write through the sub-list does not reach the parent. The
-    /// range checks raise the JDK's `IndexOutOfBoundsException` /
-    /// `IllegalArgumentException` with its messages.
+    /// The host allocates a range copy and records its concrete JDK 25 view
+    /// class in `sub_list_class_names` whenever it differs from the backing
+    /// storage class (`java/util/ArrayList` for tracked mutable views so
+    /// `mod_count.rs`, `host_list_iterator.rs`, and `list_equality.rs` operate
+    /// on them while `getClass()` / `instanceof` still report the exact JDK 25
+    /// view class). For tracked mutable parents (`ArrayList`, `LinkedList`,
+    /// `Vector`, `Stack`, `CopyOnWriteArrayList`, and synchronized views over
+    /// them), `mod_count.rs` links the copy to its parent via `SubListLink` so
+    /// writes through the sub-list reach the parent, parent writes are re-read
+    /// or raise `ConcurrentModificationException`, and nested sub-lists follow
+    /// the parent's rules. The range checks raise the JDK's
+    /// `IndexOutOfBoundsException` / `IllegalArgumentException` with its
+    /// messages (and a message-less `IndexOutOfBoundsException` for
+    /// `CopyOnWriteArrayList` / `COWSubList`).
     pub(crate) fn sub_list(
         &mut self,
         r: &MethodRef,
@@ -741,38 +765,64 @@ impl crate::StdHost {
     ) -> Result<Value, NativeError> {
         let from = super::expect_int(r, Self::argument(r, args, 0)?)?;
         let to = super::expect_int(r, Self::argument(r, args, 1)?)?;
-        let repeated = self.repeated_collections.get(marker).cloned();
+        let target_marker = self.synchronized_target(marker).to_owned();
+        let repeated = self.repeated_collections.get(&target_marker).cloned();
         let values = self
             .mutable_collections
-            .get(marker)
+            .get(&target_marker)
             .cloned()
-            .or_else(|| self.reversed_view_values(marker))
+            .or_else(|| self.reversed_view_values(&target_marker))
             .unwrap_or_default();
+        let mapped_parent = self.sub_list_class_names.get(marker);
+        let parent_unknown = mapped_parent.is_some_and(String::is_empty);
+        let storage_parent_class = crate::jar_object::collection_class(&target_marker).to_owned();
+        let parent_class = mapped_parent
+            .filter(|class| !class.is_empty())
+            .cloned()
+            .unwrap_or_else(|| crate::jar_object::collection_class(marker).to_owned());
+        let is_cow = matches!(
+            parent_class.as_str(),
+            "java/util/concurrent/CopyOnWriteArrayList"
+                | "java/util/concurrent/CopyOnWriteArrayList$COWSubList"
+        ) || self.is_cow_sub_list_marker(marker);
         let logical_len = repeated.as_ref().map_or(values.len(), |(count, _)| *count);
-        let failure = if from < 0 {
-            Some((
-                "java/lang/IndexOutOfBoundsException",
-                format!("fromIndex = {from}"),
-            ))
-        } else if to as i64 > logical_len as i64 {
-            Some((
-                "java/lang/IndexOutOfBoundsException",
-                format!("toIndex = {to}"),
-            ))
-        } else if from > to {
-            Some((
-                "java/lang/IllegalArgumentException",
-                format!("fromIndex({from}) > toIndex({to})"),
-            ))
+        if is_cow {
+            // `CopyOnWriteArrayList.subList` and `COWSubList.subList` throw a
+            // message-less `IndexOutOfBoundsException` for all invalid ranges,
+            // including `from > to`.
+            if from < 0 || to as i64 > logical_len as i64 || from > to {
+                return Err(NativeError::UncaughtException {
+                    class: "java/lang/IndexOutOfBoundsException".into(),
+                    message: None,
+                    frame: None,
+                });
+            }
         } else {
-            None
-        };
-        if let Some((class, message)) = failure {
-            return Err(NativeError::UncaughtException {
-                class: class.into(),
-                message: Some(message),
-                frame: None,
-            });
+            let failure = if from < 0 {
+                Some((
+                    "java/lang/IndexOutOfBoundsException",
+                    format!("fromIndex = {from}"),
+                ))
+            } else if to as i64 > logical_len as i64 {
+                Some((
+                    "java/lang/IndexOutOfBoundsException",
+                    format!("toIndex = {to}"),
+                ))
+            } else if from > to {
+                Some((
+                    "java/lang/IllegalArgumentException",
+                    format!("fromIndex({from}) > toIndex({to})"),
+                ))
+            } else {
+                None
+            };
+            if let Some((class, message)) = failure {
+                return Err(NativeError::UncaughtException {
+                    class: class.into(),
+                    message: Some(message),
+                    frame: None,
+                });
+            }
         }
         // Large `Collections.nCopies` rows stay compressed.  CopiesList's
         // override returns another compressed CopiesList, so never expand a
@@ -790,10 +840,9 @@ impl crate::StdHost {
             return Ok(crate::jar_object::collection(marker));
         }
         let range = values[from as usize..to as usize].to_vec();
-        let parent_class = crate::jar_object::collection_class(marker).to_owned();
-        let immutable_jdk = self.jdk_list_of.contains(marker);
+        let immutable_jdk = self.jdk_list_of.contains(&target_marker);
         let immutable_owned = matches!(
-            parent_class.as_str(),
+            storage_parent_class.as_str(),
             "java/util/Collections$EmptyList"
                 | "java/util/Collections$SingletonList"
                 | "java/util/Collections$CopiesList"
@@ -802,13 +851,15 @@ impl crate::StdHost {
                 | "com/google/common/collect/SingletonImmutableList"
                 | "com/google/common/collect/ImmutableList$SubList"
         );
+        let immutable_parent = immutable_jdk || immutable_owned;
+        let view_parent = matches!(
+            self.unmodifiable_collections.get(&target_marker),
+            Some(Some(_))
+        );
         let mut unknown_class = false;
-        let made_class = if immutable_jdk {
-            "java/util/ImmutableCollections$SubList"
-        } else if parent_class == "java/util/Collections$CopiesList" {
-            // CopiesList overrides subList and returns another CopiesList,
-            // preserving its own range and immutable checks.
-            "java/util/Collections$CopiesList"
+        let made_class = if parent_unknown {
+            unknown_class = true;
+            super::stand_in_class("list")
         } else if matches!(
             parent_class.as_str(),
             "java/util/Collections$SynchronizedList"
@@ -816,13 +867,20 @@ impl crate::StdHost {
         ) {
             // SynchronizedList delegates to the wrapped list and wraps the
             // result with the same synchronized class.  The view class is
-            // recorded on the host marker, so getClass().getName() remains
-            // the JDK 25 class even though the runtime is single-threaded.
+            // recorded in `sub_list_class_names` while mutable views store as
+            // `ArrayList`, so `getClass().getName()` and `instanceof` keep the
+            // JDK 25 class and `mod_count.rs` tracks reads and writes through.
             if parent_class.ends_with("RandomAccessList") {
                 "java/util/Collections$SynchronizedRandomAccessList"
             } else {
                 "java/util/Collections$SynchronizedList"
             }
+        } else if immutable_jdk {
+            "java/util/ImmutableCollections$SubList"
+        } else if parent_class == "java/util/Collections$CopiesList" {
+            // CopiesList overrides subList and returns another CopiesList,
+            // preserving its own range and immutable checks.
+            "java/util/Collections$CopiesList"
         } else if parent_class == "java/util/ArrayList"
             || parent_class == "java/util/ArrayList$SubList"
         {
@@ -834,7 +892,11 @@ impl crate::StdHost {
             // Vector overrides AbstractList.subList and synchronizes the
             // resulting RandomAccess view.
             "java/util/Collections$SynchronizedRandomAccessList"
-        } else if parent_class == "java/util/concurrent/CopyOnWriteArrayList" {
+        } else if matches!(
+            parent_class.as_str(),
+            "java/util/concurrent/CopyOnWriteArrayList"
+                | "java/util/concurrent/CopyOnWriteArrayList$COWSubList"
+        ) {
             "java/util/concurrent/CopyOnWriteArrayList$COWSubList"
         } else if parent_class == "java/util/Arrays$ArrayList" {
             "java/util/AbstractList$RandomAccessSubList"
@@ -864,13 +926,30 @@ impl crate::StdHost {
             unknown_class = true;
             super::stand_in_class("list")
         };
-        let storage_class = if matches!(
-            made_class,
-            "java/util/ArrayList$SubList"
-                | "java/util/AbstractList$SubList"
-                | "java/util/concurrent/CopyOnWriteArrayList$COWSubList"
-        ) {
+        // Mutable tracked sub-lists (including `Vector`/`Stack` synchronized
+        // views and `CopyOnWriteArrayList$COWSubList`) use `ArrayList` as
+        // their backing storage class so `mod_count.rs`, `host_list_iterator.rs`,
+        // and `list_equality.rs` dispatch through them while `sub_list_class_names`
+        // preserves their exact JDK 25 runtime class.
+        let storage_class = if !immutable_parent
+            && !view_parent
+            && matches!(
+                made_class,
+                "java/util/ArrayList$SubList"
+                    | "java/util/AbstractList$SubList"
+                    | "java/util/Collections$SynchronizedList"
+                    | "java/util/Collections$SynchronizedRandomAccessList"
+                    | "java/util/concurrent/CopyOnWriteArrayList$COWSubList"
+            ) {
             "java/util/ArrayList"
+        } else if (immutable_parent || view_parent)
+            && matches!(
+                made_class,
+                "java/util/Collections$SynchronizedList"
+                    | "java/util/Collections$SynchronizedRandomAccessList"
+            )
+        {
+            storage_parent_class.as_str()
         } else {
             made_class
         };
@@ -897,8 +976,6 @@ impl crate::StdHost {
         // range, and the immutable one rejects null searches as its parent
         // does (#558 review). `emptyList`/`singletonList`/`nCopies` sub-lists
         // use AbstractList's range-sensitive mutator behavior.
-        let immutable_parent = immutable_jdk || immutable_owned;
-        let view_parent = matches!(self.unmodifiable_collections.get(marker), Some(Some(_)));
         if immutable_parent || view_parent {
             let key = match &made {
                 Value::Host(handle) => Some(handle.key().to_owned()),
@@ -1064,16 +1141,9 @@ pub(crate) fn adapt_to_primitive(value: &Value, descriptor: &str) -> Option<Valu
     })
 }
 
-/// A parsed class's `access_flags`, read back from its bytes (the parser
-/// keeps the raw class file and skips the field for every other use).
+/// A parsed class's `access_flags`, parsed once with the class file.
 pub(crate) fn class_access_flags(file: &crate::ClassFile) -> Option<u16> {
-    let mut reader = crate::Reader::new(&file.raw);
-    if reader.u4().ok()? != 0xCAFE_BABE {
-        return None;
-    }
-    reader.skip(4).ok()?;
-    crate::read_pool(&mut reader).ok()?;
-    reader.u2().ok()
+    file.access_flags()
 }
 
 impl<H: crate::Host> crate::Runtime<'_, H> {
@@ -1094,6 +1164,41 @@ impl<H: crate::Host> crate::Runtime<'_, H> {
         let Some(separator) = args.first() else {
             return Ok(None);
         };
+        // Null arguments throw before any element is read (JDK 25 bytecode).
+        // The `Iterable` form starts with `Objects.requireNonNull(delimiter)`
+        // and then `requireNonNull(elements)`: a message-less NPE either way.
+        // The varargs form calls `delimiter.toString()` and then reads
+        // `elements.length`, so it throws the helpful NPE for whichever comes
+        // first. A null separator must never be joined as the text "null".
+        let null_pointer = |message: Option<&str>| NativeError::UncaughtException {
+            class: "java/lang/NullPointerException".into(),
+            message: message.map(str::to_owned),
+            frame: None,
+        };
+        let elements_arg = args.get(1);
+        match r.descriptor.as_str() {
+            "(Ljava/lang/CharSequence;Ljava/lang/Iterable;)Ljava/lang/String;"
+                if matches!(separator, Value::Ref(None))
+                    || matches!(elements_arg, Some(Value::Ref(None))) =>
+            {
+                return Err(null_pointer(None));
+            }
+            "(Ljava/lang/CharSequence;[Ljava/lang/CharSequence;)Ljava/lang/String;"
+                if matches!(separator, Value::Ref(None)) =>
+            {
+                return Err(null_pointer(Some(
+                    "Cannot invoke \"java.lang.CharSequence.toString()\" because \"delimiter\" is null",
+                )));
+            }
+            "(Ljava/lang/CharSequence;[Ljava/lang/CharSequence;)Ljava/lang/String;"
+                if matches!(elements_arg, Some(Value::Ref(None))) =>
+            {
+                return Err(null_pointer(Some(
+                    "Cannot read the array length because \"elements\" is null",
+                )));
+            }
+            _ => {}
+        }
         let elements: Vec<Value> = match r.descriptor.as_str() {
             "(Ljava/lang/CharSequence;[Ljava/lang/CharSequence;)Ljava/lang/String;" => {
                 let Some(values) = args.get(1).and_then(|array| self.owned_array(array)) else {

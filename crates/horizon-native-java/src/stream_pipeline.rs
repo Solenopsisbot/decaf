@@ -308,6 +308,10 @@ struct Drive {
 struct Origin {
     collection: Value,
     class: String,
+    /// For a linked sub-list, the root's `modCount` captured when `stream()`
+    /// called `spliterator()`, so a parent mutation before the terminal runs is
+    /// caught just as `ArrayList$SubList.spliterator()` catches it.
+    sub_list_expected: Option<crate::mod_count::ModStamp>,
 }
 
 /// A stream over a map view's copy: what the map was when it was made.
@@ -824,13 +828,24 @@ impl<H: crate::Host> crate::Runtime<'_, H> {
             self.pipelines.view_origins.insert(marker.clone(), origin);
             return;
         }
+        // `CopyOnWriteArrayList` and `COWSubList` spliterators capture an eager
+        // array snapshot when `stream()` / `spliterator()` is called, so they
+        // must not bind late or fail fast during traversal.
+        if self.is_copy_on_write_list(collection) {
+            return;
+        }
         let class = crate::jar_object::marker_class(source).unwrap_or("");
         if FAIL_FAST.contains(&class) && self.host.holds_collection(collection) {
+            let sub_list_expected = self
+                .host
+                .sub_list_link(source)
+                .map(|_| self.capture_mod_count(collection));
             self.pipelines.origins.insert(
                 marker.clone(),
                 Origin {
                     collection: collection.clone(),
                     class: class.to_owned(),
+                    sub_list_expected,
                 },
             );
         }
@@ -1078,14 +1093,22 @@ impl<H: crate::Host> crate::Runtime<'_, H> {
         args: &[Value],
     ) -> Result<Value, NativeError> {
         match sam(interface) {
-            Some((name, descriptor)) => self.call_virtual(
-                crate::jdk_call::Site::Interface,
-                interface,
-                name,
-                descriptor,
-                callback,
-                args,
-            ),
+            Some((name, descriptor)) => {
+                let counted = self.host.counted_unknown_calls();
+                let answer = self.call_virtual(
+                    crate::jdk_call::Site::Interface,
+                    interface,
+                    name,
+                    descriptor,
+                    callback,
+                    args,
+                )?;
+                // A `filter`/`anyMatch`/`allMatch`/`noneMatch` whose
+                // `Pattern.asPredicate()` test was counted stops there: the
+                // stream does not answer from the host's neutral `false`.
+                self.stop_at_counted_pattern_test(callback, counted)?;
+                Ok(answer)
+            }
             None => self.apply_callback(callback, args),
         }
     }
@@ -1466,6 +1489,23 @@ impl<H: crate::Host> crate::Runtime<'_, H> {
         self.bind_sources(&marker)?;
         if let Some(values) = self.streams.get(&marker).map(|entry| entry.values.clone()) {
             self.check_view_origin(&marker)?;
+            if let Some(origin) = self.pipelines.origins.get(&marker).cloned()
+                && let Some(expected) = origin.sub_list_expected
+            {
+                match self.capture_mod_count(&origin.collection).verdict(expected) {
+                    crate::mod_count::ModVerdict::Same => {}
+                    crate::mod_count::ModVerdict::Changed => {
+                        return Err(concurrent_modification());
+                    }
+                    crate::mod_count::ModVerdict::Unknown => {
+                        self.host.unknown_operand_call(&MethodRef {
+                            owner: origin.class,
+                            name: "spliterator".into(),
+                            descriptor: "()Ljava/util/Spliterator;".into(),
+                        })?;
+                    }
+                }
+            }
             return Ok(values);
         }
         self.count_parallel(&marker)?;
@@ -1717,7 +1757,9 @@ impl<H: crate::Host> crate::Runtime<'_, H> {
     ) -> Result<(), NativeError> {
         use crate::mod_count::ModVerdict;
         let bound = self.origin_items(origin)?;
-        let expected = self.capture_mod_count(&origin.collection);
+        let expected = origin
+            .sub_list_expected
+            .unwrap_or_else(|| self.capture_mod_count(&origin.collection));
         let short = self
             .pipelines
             .drives
@@ -1728,6 +1770,15 @@ impl<H: crate::Host> crate::Runtime<'_, H> {
             name: "spliterator".into(),
             descriptor: "()Ljava/util/Spliterator;".into(),
         };
+        if origin.sub_list_expected.is_some() {
+            match self.capture_mod_count(&origin.collection).verdict(expected) {
+                ModVerdict::Same => {}
+                ModVerdict::Changed => return Err(concurrent_modification()),
+                ModVerdict::Unknown => {
+                    self.host.unknown_operand_call(&counted)?;
+                }
+            }
+        }
         let list = APPEND_SAFE.contains(&origin.class.as_str());
         // `ArrayDeque` has no `modCount`: its spliterator checks the slots at
         // its ends, which depends on the array's layout. Any change is
@@ -2247,8 +2298,7 @@ impl<H: crate::Host> crate::Runtime<'_, H> {
         self.check_array_store(array, &value)?;
         let key = crate::host_array::array_key(array).ok_or_else(npe)?;
         let stored = self
-            .arrays
-            .get_mut(key)
+            .array_data_mut(key)
             .is_some_and(|data| data.store(index, value));
         if !stored {
             return Err(illegal_state(Some(

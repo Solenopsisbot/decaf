@@ -13,6 +13,12 @@ use runtime::{ExecutionBudget, NativeJar, StdHost, Value};
 
 use crate::runtime;
 
+#[path = "menu_screen.rs"]
+pub(crate) mod menu_screen;
+
+#[path = "client_item_parts.rs"]
+pub(crate) mod item_models;
+
 #[derive(Default)]
 pub(crate) struct State {
     loaded: bool,
@@ -20,6 +26,13 @@ pub(crate) struct State {
     jars: Vec<LoadedJar>,
     refused: Vec<Row>,
     retired: Vec<Row>,
+    /// The Java screen open on a Sunrise mod menu window (`menu_screen.rs`), if one is.
+    screen: Option<menu_screen::Opening>,
+    /// The last opening's serial: a reused window id is still a new opening.
+    screen_serial: u64,
+    /// The layout the open screen's Java side had when Sunrise took it (`MenuScreenLayout` is
+    /// fixed at open): a later `init` that moves a label is counted.
+    screen_layout: Option<runtime::screen_models::ScreenLayout>,
     #[cfg(test)]
     fixture_files: Option<Vec<(String, Vec<u8>)>>,
 }
@@ -30,6 +43,17 @@ struct LoadedJar {
     host: StdHost,
     listeners: Vec<GameListener>,
     orderings: Vec<PhaseOrdering>,
+}
+
+impl LoadedJar {
+    /// The jar's row with its counted calls as its host has them now: the one counter every
+    /// counted call of this jar lands in, whichever bridge counted it.
+    fn synced_row(&self) -> Row {
+        let mut row = self.row.clone();
+        row.unknown_host_calls = self.host.unknown_host_call_count();
+        row.counted = self.host.unknown_host_calls().into_iter().collect();
+        row
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -56,6 +80,17 @@ struct Row {
     listeners: usize,
     unsupported: BTreeMap<String, usize>,
     refused_registrations: Vec<String>,
+    /// Every call the jar's host counted, by name (`unknown_host_calls` is their total): the
+    /// client entrypoints' and every bridge's since (the menu screen's
+    /// `sunrise#menu_screen:...` tags among them). Read from the host when the report is
+    /// written ([`LoadedJar::synced_row`]), so no call site can leave it behind.
+    counted: BTreeMap<String, usize>,
+    /// The menu screen's Java calls that failed (`menu_screen.rs`): an open's `MenuType.create`,
+    /// constructor, `init` or slot read, a frame's data sync or draw, a close's `removed()`.
+    menu_screen_failed: usize,
+    /// What those failures said, each with the calls the failed call counted (distinct ones, as
+    /// the server row's `block_use.failures`).
+    menu_screen_failures: Vec<crate::block_use::FailedCall>,
 }
 
 impl Row {
@@ -69,13 +104,56 @@ impl Row {
         }
     }
 
+    /// Count one failed menu-screen call (`failure` names the call and says what it threw or
+    /// why the runtime refused it) with the calls it counted. Answers whether the failure is new
+    /// to the row, so a draw failing every frame is logged once.
+    pub(crate) fn note_menu_screen_failure(
+        &mut self,
+        failure: String,
+        counted: &BTreeMap<String, usize>,
+    ) -> bool {
+        self.menu_screen_failed += 1;
+        crate::block_use::note_failed_call(&mut self.menu_screen_failures, failure, counted)
+    }
+
+    /// The verdict, qualified by the failures and counted calls since (as the server row's
+    /// summary is, `JarRow::summary`): a jar whose screens failed, or that leaned on a call it
+    /// couldn't know (a client prediction among them), never reads as an unqualified clean run.
+    fn summary(&self) -> String {
+        let plural = |count: usize, one: &str, many: &str| {
+            format!("{count} {}", if count == 1 { one } else { many })
+        };
+        let mut summary = self.verdict.to_owned();
+        if self.menu_screen_failed > 0 {
+            summary.push_str(", ");
+            summary.push_str(&plural(
+                self.menu_screen_failed,
+                "menu-screen failure",
+                "menu-screen failures",
+            ));
+        }
+        // `counted` holds every call the client host counted since the jar loaded.
+        let counted: usize = self.counted.values().sum();
+        if counted > 0 {
+            summary.push_str(", ");
+            summary.push_str(&plural(
+                counted,
+                "counted call since start",
+                "counted calls since start",
+            ));
+        }
+        summary
+    }
+
     fn json(&self) -> serde_json::Value {
         serde_json::json!({
             "file": self.file,
             "id": self.id,
             "verdict": self.verdict,
+            "summary": self.summary(),
             "host_calls": self.host_calls,
             "unknown_host_call_count": self.unknown_host_calls,
+            "counted": self.counted,
             "reason": self.reason,
             "client": {
                 "entrypoints_ran": self.entrypoints_ran,
@@ -91,8 +169,42 @@ impl Row {
                 "client_listeners": self.listeners,
                 "unfired_registrations": self.unsupported.iter().map(|(source, count)| serde_json::json!({"source": source, "count": count})).collect::<Vec<_>>(),
                 "refused": self.refused_registrations,
+                "menu_screen": {
+                    "failed": self.menu_screen_failed,
+                    "failures": crate::block_use::failed_calls_json(&self.menu_screen_failures),
+                },
             }
         })
+    }
+}
+
+/// The row's log line at client stop: the summary, then each counted call by name and each
+/// failure's text, so the log never shows a jar whose screens failed as a clean run.
+impl std::fmt::Display for Row {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "client {} ({}) {} ({} host calls, {} unknown host calls",
+            self.file,
+            self.id,
+            self.summary(),
+            self.host_calls,
+            self.unknown_host_calls
+        )?;
+        if let Some(reason) = &self.reason {
+            write!(f, ", reason: {reason}")?;
+        }
+        if !self.counted.is_empty() {
+            f.write_str("; counted:")?;
+            for (index, (name, count)) in self.counted.iter().enumerate() {
+                let separator = if index == 0 { " " } else { ", " };
+                write!(f, "{separator}{name} x{count}")?;
+            }
+        }
+        for failure in &self.menu_screen_failures {
+            write!(f, "; failed x{}: {}", failure.times, failure.failure)?;
+        }
+        f.write_str(")")
     }
 }
 
@@ -139,6 +251,7 @@ impl State {
             .collect();
         let plan = runtime::dependencies::plan(&refs);
         let imc = runtime::neoforge_imc::ImcBus::new();
+        let mut prepared = Vec::new();
         for &index in &plan.order {
             let (file, jar) = parsed[index].clone();
             if let Some(missing) = plan.missing.get(&index) {
@@ -160,7 +273,33 @@ impl State {
                     (name.clone(), Arc::clone(jar))
                 })
                 .collect();
-            match load_jar(file, jar, &links, &imc, game_version) {
+            match prepare_jar(file, jar, &links, &imc, game_version) {
+                Ok(jar) => prepared.push(jar),
+                Err(row) => self.refused.push(row),
+            }
+        }
+        // The client bootstraps once before any mod's entrypoint: every jar's Mixin callbacks
+        // into game classes' static initializers run in one pass (`runtime::bootstrap_mixins`),
+        // each on its jar's client host. One that throws means the game does not start: every
+        // jar is refused with it.
+        let boot = {
+            let mut units: Vec<runtime::BootstrapUnit<'_>> = prepared
+                .iter_mut()
+                .map(|jar| runtime::BootstrapUnit {
+                    runner: jar.jar.as_ref(),
+                    host: &mut jar.host,
+                    sources: vec![jar.jar.as_ref()],
+                })
+                .collect();
+            match caught("client bootstrap Mixin callbacks", || {
+                runtime::run_bootstrap_injectors(&mut units, &ExecutionBudget::within(JAR_BUDGET))
+            }) {
+                Ok(failures) => failures.into_iter().next(),
+                Err(panic) => Some(format!("bootstrap Mixin callbacks panicked: {panic}")),
+            }
+        };
+        for jar in prepared {
+            match run_prepared(jar, &imc, boot.as_deref()) {
                 Ok(jar) => self.jars.push(jar),
                 Err(row) => self.refused.push(row),
             }
@@ -199,6 +338,18 @@ impl State {
         self.world_loaded
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_first_jar_mut<T>(
+        &mut self,
+        f: impl FnOnce(&NativeJar, &mut StdHost) -> T,
+    ) -> T {
+        let first = self
+            .jars
+            .first_mut()
+            .expect("at least one client jar loaded");
+        f(&first.jar, &mut first.host)
+    }
+
     /// A resident jar and its host, for tests that set up state a client callback then reads.
     #[cfg(test)]
     pub(crate) fn resident(&mut self, index: usize) -> (&NativeJar, &mut StdHost) {
@@ -206,11 +357,22 @@ impl State {
         (&*loaded.jar, &mut loaded.host)
     }
 
+    /// Each row's log line ([`Row`]'s `Display`), as the report has it now.
+    pub(crate) fn row_lines(&self) -> Vec<String> {
+        self.retired
+            .iter()
+            .cloned()
+            .chain(self.jars.iter().map(LoadedJar::synced_row))
+            .chain(self.refused.iter().cloned())
+            .map(|row| row.to_string())
+            .collect()
+    }
+
     pub(crate) fn report_rows(&self) -> impl Iterator<Item = serde_json::Value> + '_ {
         self.retired
             .iter()
             .map(Row::json)
-            .chain(self.jars.iter().map(|jar| jar.row.json()))
+            .chain(self.jars.iter().map(|jar| jar.synced_row().json()))
             .chain(self.refused.iter().map(Row::json))
     }
 
@@ -221,7 +383,25 @@ impl State {
 
     pub(crate) fn level_unloaded(&mut self) {
         self.world_loaded = false;
+        self.forget_menu_screen();
+        for jar in &mut self.jars {
+            jar.host.forget_all_game_objects();
+        }
         self.forget_client_sound_streams();
+    }
+
+    pub(crate) fn player_logged_out(&mut self) {
+        self.forget_menu_screen();
+        for jar in &mut self.jars {
+            jar.host.forget_all_game_objects();
+        }
+    }
+
+    pub(crate) fn player_cloned(&mut self) {
+        for jar in &mut self.jars {
+            jar.host
+                .forget_game_object_prefix(runtime::client_surface::PLAYER);
+        }
     }
 
     /// A client level comes with a fresh `random` and `soundSeedGenerator`: no stream position
@@ -245,7 +425,7 @@ impl State {
         let mut streams =
             crate::sound::sync_unknown_sound_streams(&mut self.jars, |jar| &mut jar.host);
         for loaded in &mut self.jars {
-            let sounds = loaded.host.take_played_sounds();
+            let sounds = loaded.host.take_sound_records();
             if sounds.is_empty() {
                 continue;
             }
@@ -264,7 +444,7 @@ impl State {
     /// collector is seeded with the tab's current Sunrise parent/search stacks so `insertBefore`,
     /// `insertAfter`, and `prepend` see real vanilla and earlier-mod anchors; the interpreter owns
     /// Fabric's phase order, visibility and feature checks, and this adapter reconciles the
-    /// resulting lists back onto `event.edit`.
+    /// resulting lists back onto `event.output`.
     pub(crate) fn build_creative_tab(
         &mut self,
         host: &mut dyn mod_api::ClientHost,
@@ -275,7 +455,7 @@ impl State {
         }
         let tab = event.tab.to_owned();
         let permissions = event.permissions == mod_api::CreativeTabPermissions::Operator;
-        let Some(enabled_features) = runtime::creative_feature_mask(&event.features) else {
+        let Some(enabled_features) = runtime::creative_feature_mask(event.features) else {
             for loaded in &mut self.jars {
                 loaded
                     .host
@@ -285,55 +465,72 @@ impl State {
             return;
         };
         for loaded in &mut self.jars {
-            let (Ok(parent_entries), Ok(search_entries)) = (
-                event.edit.entries(host, mod_api::CreativeTabList::Parent),
-                event.edit.entries(host, mod_api::CreativeTabList::Search),
+            let (Some(parent_entries), Some(search_entries)) = (
+                creative_entries(&*event.output, mod_api::CreativeTabList::Parent),
+                creative_entries(&*event.output, mod_api::CreativeTabList::Search),
             ) else {
                 loaded.host.note_unknown_game_hook("creative tab entries");
                 loaded.row.unknown_host_calls = loaded.host.unknown_host_call_count();
                 continue;
             };
-            // A stack whose item the host cannot name has no Java form: the tab's contents
-            // would be incomplete, so the jar's build is counted like unreadable entries.
-            let (Some(seeded_parent), Some(seeded_search)) = (
-                seed_creative_stacks(host, &mut loaded.host, &parent_entries),
-                seed_creative_stacks(host, &mut loaded.host, &search_entries),
-            ) else {
-                loaded.host.note_unknown_game_hook("creative tab entries");
-                loaded.row.unknown_host_calls = loaded.host.unknown_host_call_count();
-                continue;
-            };
-            let context = runtime::CreativeTabBuildContext {
-                enabled_features,
-                has_permissions: permissions,
-                initial_display_stacks: seeded_parent.iter().map(|(v, _)| v.clone()).collect(),
-                initial_search_tab_stacks: seeded_search.iter().map(|(v, _)| v.clone()).collect(),
-                ..Default::default()
-            };
-            let contents =
-                match loaded
-                    .jar
-                    .creative_tab_contents_with(&mut loaded.host, &tab, context)
-                {
-                    Ok(contents) => contents,
-                    Err(error) => {
-                        loaded.row.unknown_host_calls = loaded.host.unknown_host_call_count();
-                        log::warn!(
-                            "{LOG}: client {} creative tab {} failed: {error}",
-                            loaded.row.id,
-                            tab
-                        );
-                        continue;
-                    }
-                };
-            apply_creative_contents(
-                host,
-                event,
-                &mut loaded.host,
-                &contents,
-                &seeded_parent,
-                &seeded_search,
-            );
+            // A tab's build runs whenever Sunrise builds its contents (the creative screen opening,
+            // a feature or permission change). One transient scope covers it: the seeded stacks
+            // and every stack the jar's listeners make are garbage once the contents are Sunrise
+            // stacks, which `apply_creative_contents` makes them before the scope closes. Outside
+            // a scope every one stayed a root for the host's life: opening the creative inventory
+            // once rooted ~8,400 stacks, and every later collection walked them (#609 round 6).
+            let jar = &loaded.jar;
+            let built: Result<bool, runtime::NativeError> =
+                loaded.host.with_transient_rows(|jar_host| {
+                    // A stack whose item the host cannot name has no Java form: the tab's contents
+                    // would be incomplete, so the jar's build is counted like unreadable entries.
+                    let (Some(seeded_parent), Some(seeded_search)) = (
+                        seed_creative_stacks(host, jar_host, &parent_entries),
+                        seed_creative_stacks(host, jar_host, &search_entries),
+                    ) else {
+                        jar_host.note_unknown_game_hook("creative tab entries");
+                        return Ok(false);
+                    };
+                    let context = runtime::CreativeTabBuildContext {
+                        enabled_features,
+                        has_permissions: permissions,
+                        initial_display_stacks: seeded_parent
+                            .iter()
+                            .map(|(v, _)| v.clone())
+                            .collect(),
+                        initial_search_tab_stacks: seeded_search
+                            .iter()
+                            .map(|(v, _)| v.clone())
+                            .collect(),
+                        ..Default::default()
+                    };
+                    let contents = jar.creative_tab_contents_with(jar_host, &tab, context)?;
+                    apply_creative_contents(
+                        host,
+                        event,
+                        jar_host,
+                        &contents,
+                        &seeded_parent,
+                        &seeded_search,
+                    );
+                    Ok(true)
+                });
+            match built {
+                Ok(true) => {}
+                Ok(false) => {
+                    loaded.row.unknown_host_calls = loaded.host.unknown_host_call_count();
+                    continue;
+                }
+                Err(error) => {
+                    loaded.row.unknown_host_calls = loaded.host.unknown_host_call_count();
+                    log::warn!(
+                        "{LOG}: client {} creative tab {} failed: {error}",
+                        loaded.row.id,
+                        tab
+                    );
+                    continue;
+                }
+            }
             // Creative registrations are initially reported as unfired. Re-read the inventory
             // after this tab's hook so the JSON row reflects the actual registration state.
             let registered = loaded.host.game_listeners(&loaded.jar, false);
@@ -395,53 +592,61 @@ impl State {
                 loaded.row.unknown_host_calls = loaded.host.unknown_host_call_count();
                 continue;
             };
-            let Some(stack) =
-                runtime_stack_from_api(host, &mut loaded.host, Some(item.clone()), api_stack)
-            else {
-                loaded
-                    .host
-                    .note_unknown_game_hook("tooltip stack item has no registry id");
-                loaded.row.unknown_host_calls = loaded.host.unknown_host_call_count();
-                continue;
-            };
-            let (display, malformed_display) =
-                build_tooltip_display(&mut loaded.host, event, api_stack);
-            if malformed_display {
-                loaded
-                    .host
-                    .note_unknown_game_hook("tooltip display component");
-            }
-            let lines = match loaded.jar.run_item_tooltip(
-                &item,
-                stack,
-                runtime::client_surface::tooltip_context(),
-                display,
-                runtime::client_surface::tooltip_flag(event.advanced, event.creative),
-                &mut loaded.host,
-                &ExecutionBudget::within(JAR_BUDGET),
-            ) {
-                Ok(lines) => lines,
-                Err(error) => {
+            // Asked on every frame the tooltip shows. One transient scope covers the whole call:
+            // the stack, its `TooltipDisplay` and everything `appendHoverText` makes are garbage
+            // once its lines are Sunrise `Text`, which they all are before the scope closes.
+            // Outside a scope every row those calls mint (the stack, the display, whatever the
+            // Java code makes) is a root for the host's life: each hovered frame left 2 rows
+            // behind, and every collection walked them all, so the pause grew with hover time
+            // (to ~110 ms after a 15-minute soak, its period with it; #609 round 6 bug G).
+            let jar = &loaded.jar;
+            let ran = loaded.host.with_transient_rows(|jar_host| {
+                let Some(stack) =
+                    runtime_stack_from_api(host, jar_host, Some(item.clone()), api_stack)
+                else {
+                    jar_host.note_unknown_game_hook("tooltip stack item has no registry id");
+                    return None;
+                };
+                let (display, malformed_display) =
+                    build_tooltip_display(jar_host, event, api_stack);
+                if malformed_display {
+                    jar_host.note_unknown_game_hook("tooltip display component");
+                }
+                let lines = jar.run_item_tooltip(
+                    &item,
+                    stack,
+                    runtime::client_surface::tooltip_context(),
+                    display,
+                    runtime::client_surface::tooltip_flag(event.advanced, event.creative),
+                    jar_host,
+                    &ExecutionBudget::within(JAR_BUDGET),
+                );
+                Some(lines.map(|lines| {
+                    let mut texts = Vec::new();
+                    for line in lines {
+                        let (converted, refused) = convert_tooltip_component(host, jar_host, &line);
+                        if refused {
+                            jar_host.note_unknown_game_hook("tooltip component conversion");
+                        } else if let Some(text) = converted {
+                            texts.push(text);
+                        }
+                    }
+                    texts
+                }))
+            });
+            loaded.row.unknown_host_calls = loaded.host.unknown_host_call_count();
+            match ran {
+                None => continue,
+                Some(Err(error)) => {
                     log::warn!(
                         "{LOG}: client {} item tooltip {} failed: {error}",
                         loaded.row.id,
                         id
                     );
-                    loaded.row.unknown_host_calls = loaded.host.unknown_host_call_count();
                     continue;
                 }
-            };
-            for line in lines {
-                let (converted, refused) = convert_tooltip_component(host, &loaded.host, &line);
-                if refused {
-                    loaded
-                        .host
-                        .note_unknown_game_hook("tooltip component conversion");
-                } else if let Some(text) = converted {
-                    additions.push((index, text));
-                }
+                Some(Ok(texts)) => additions.extend(texts.into_iter().map(|text| (index, text))),
             }
-            loaded.row.unknown_host_calls = loaded.host.unknown_host_call_count();
         }
         // The first line is the item's name. Java appendHoverText runs immediately after it.
         // `TooltipLines` validates each line on its own: one Sunrise refuses is left out and
@@ -462,13 +667,204 @@ impl State {
         self.drain_client_sounds(host);
     }
 
+    /// `isBarVisible` / `getBarWidth` / `getBarColor` of the jar item `item_id` on `stack`, run
+    /// on the client's resident jar (`item_parts.rs`): `bar` arrives holding vanilla's bar and
+    /// takes the item's own answers for the methods it overrides. A call that counted leaves
+    /// vanilla's bar.
+    pub(crate) fn java_item_bar(
+        &mut self,
+        host: &dyn mod_api::ClientHost,
+        item_id: &str,
+        stack: &mod_api::ItemStack,
+        bar: &mut Option<(i32, u32)>,
+    ) {
+        for loaded in &mut self.jars {
+            let Some(entry) = loaded
+                .host
+                .observed_registry_entry("minecraft:item", item_id)
+            else {
+                continue;
+            };
+            let item = entry.value.clone();
+            let overrides = loaded.jar.item_overrides(&item, &loaded.host);
+            let jar_types = crate::item_parts::persistent_jar_types(&loaded.host);
+            let jar = &loaded.jar;
+            // Drawn every frame the stack shows: the stack it builds, and everything else the
+            // calls make, is garbage once the bar is known.
+            let outcome = loaded.host.with_transient_rows(|jar_host| {
+                let value = crate::item_parts::java_stack(
+                    host,
+                    jar,
+                    jar_host,
+                    Some(item.clone()),
+                    stack,
+                    &jar_types,
+                )?;
+                Some(jar.item_bar(
+                    jar_host,
+                    &item,
+                    &overrides,
+                    &value,
+                    bar.is_some(),
+                    &ExecutionBudget::within(JAR_BUDGET),
+                ))
+            });
+            let Some(outcome) = outcome else {
+                loaded
+                    .host
+                    .note_unknown_game_hook("item_bar:stack unreadable");
+                return;
+            };
+            let Ok(outcome) = outcome else {
+                loaded.host.note_unknown_game_hook("item_bar:failed");
+                return;
+            };
+            if !outcome.report.exact() {
+                return;
+            }
+            // `GuiGraphicsExtractor.itemDecorations` draws `ARGB.opaque(getBarColor())`: the rgb.
+            let visible = outcome.visible.unwrap_or(bar.is_some());
+            if !visible {
+                *bar = None;
+                return;
+            }
+            let (width, color) = bar.unwrap_or((0, 0));
+            let width = outcome.width.unwrap_or(width);
+            let color = outcome
+                .color
+                .map_or(color, |argb| (argb as u32) & 0x00FF_FFFF);
+            *bar = Some((width, color));
+            return;
+        }
+    }
+
+    /// Count a client-side item-part ask the bridge leaves to vanilla (a click prediction), on
+    /// the resident jar that registered `item_id`.
+    pub(crate) fn note_item_part_unanswered(&mut self, item_id: &str, what: &str) {
+        if let Some(loaded) = self.jars.iter_mut().find(|loaded| {
+            loaded
+                .host
+                .observed_registry_entry("minecraft:item", item_id)
+                .is_some()
+        }) {
+            loaded.host.note_unknown_game_hook(what);
+            loaded.row.unknown_host_calls = loaded.host.unknown_host_call_count();
+        }
+    }
+
+    /// The resident client jar that registered `item_id`, its `Item` object, and the class
+    /// declaring `hook`'s override (`None` when no resident client jar registered the item or
+    /// its class chain does not override `hook`).
+    pub(crate) fn jar_item_override(
+        &self,
+        item_id: &str,
+        hook: runtime::ItemHook,
+    ) -> Option<(usize, Value, String)> {
+        self.jars.iter().enumerate().find_map(|(index, loaded)| {
+            let item = loaded
+                .host
+                .observed_registry_entry("minecraft:item", item_id)?
+                .value
+                .clone();
+            let owner = loaded
+                .jar
+                .item_overrides(&item, &loaded.host)
+                .owners
+                .get(&hook)?
+                .clone();
+            Some((index, item, owner))
+        })
+    }
+
+    /// Borrow one resident client jar by index for an item-part call (`id`, `jar`, `host`).
+    pub(crate) fn jar_for_item_part_mut(
+        &mut self,
+        index: usize,
+    ) -> Option<(String, Arc<NativeJar>, &mut StdHost)> {
+        let loaded = self.jars.get_mut(index)?;
+        Some((
+            loaded.row.id.clone(),
+            Arc::clone(&loaded.jar),
+            &mut loaded.host,
+        ))
+    }
+
+    /// Sync one resident client jar's cached unknown-host-call count from its `StdHost`.
+    pub(crate) fn sync_jar_counts(&mut self, index: usize) {
+        if let Some(loaded) = self.jars.get_mut(index) {
+            loaded.row.unknown_host_calls = loaded.host.unknown_host_call_count();
+        }
+    }
+
+    /// Record any sound-bridge refusals and share unknown client sound streams back onto all
+    /// resident client jars after a client item-part call finishes delivering sounds.
+    pub(crate) fn finish_item_part_sounds(
+        &mut self,
+        index: usize,
+        jar_id: &str,
+        sound_counted: &[String],
+        streams: &std::collections::BTreeSet<String>,
+    ) {
+        if let Some(loaded) = self
+            .jars
+            .get_mut(index)
+            .filter(|loaded| loaded.row.id == jar_id)
+        {
+            for reason in sound_counted {
+                loaded.host.note_unknown_game_hook(reason);
+            }
+            loaded.row.unknown_host_calls = loaded.host.unknown_host_call_count();
+        }
+        crate::sound::share_unknown_sound_streams(
+            self.jars.iter_mut().map(|jar| &mut jar.host),
+            streams,
+        );
+    }
+
+    /// Install a booted jar into the client resident list, for unit tests driving client-side
+    /// `ItemPart` hooks directly without a filesystem `java-mods` directory.
+    #[cfg(test)]
+    pub(crate) fn push_test_jar(
+        &mut self,
+        file: &str,
+        id: &str,
+        jar: Arc<NativeJar>,
+        host: StdHost,
+    ) {
+        let mut row = Row {
+            file: file.to_owned(),
+            id: id.to_owned(),
+            verdict: "ran-clean",
+            ..Row::default()
+        };
+        row.unknown_host_calls = host.unknown_host_call_count();
+        self.loaded = true;
+        self.jars.push(LoadedJar {
+            row,
+            jar,
+            host,
+            listeners: Vec::new(),
+            orderings: Vec::new(),
+        });
+    }
+
+    /// Every counted call on the first resident client jar, sorted, for tests.
+    #[cfg(test)]
+    pub(crate) fn first_jar_counted(&self) -> Vec<(String, usize)> {
+        self.jars
+            .first()
+            .map(|loaded| loaded.host.unknown_host_calls().into_iter().collect())
+            .unwrap_or_default()
+    }
+
     /// Drop resident hosts, listeners, and jar heaps at client shutdown. Rows stay available
     /// until the next client setup so the final report can be rewritten after teardown.
     pub(crate) fn teardown(&mut self) -> usize {
         let mut rows = std::mem::take(&mut self.refused);
-        rows.extend(self.jars.drain(..).map(|jar| jar.row));
+        rows.extend(self.jars.drain(..).map(|jar| jar.synced_row()));
         let count = rows.len();
         self.retired.extend(rows);
+        self.forget_menu_screen();
         self.loaded = false;
         self.world_loaded = false;
         count
@@ -692,6 +1088,35 @@ pub(crate) fn runtime_stack_from_api(
     item_override: Option<Value>,
     stack: &mod_api::ItemStack,
 ) -> Option<Value> {
+    let parts = stack_parts(host, stack, &[])?;
+    Some(runtime_host.make_host_item_stack_with_components(
+        item_override,
+        &parts.id,
+        parts.count,
+        parts.patch,
+        parts.opaque_components,
+        parts.opaque_keys,
+    ))
+}
+
+/// A mod API stack as the runtime's stack model takes it.
+pub(crate) struct StackParts {
+    pub(crate) id: String,
+    pub(crate) count: i32,
+    pub(crate) patch: Vec<(String, Option<runtime::RuntimeComponentValue>)>,
+    pub(crate) opaque_components: bool,
+    pub(crate) opaque_keys: Vec<String>,
+}
+
+/// `stack`'s item id, count and component patch, each patch entry as the runtime models it;
+/// a jar data component type in `jar_types` crosses as its NBT
+/// ([`runtime::RuntimeComponentValue::Nbt`], decoded by `NativeJar::make_item_stack`), and any
+/// other value the boundary can't carry is opaque (a Java read of it counts).
+pub(crate) fn stack_parts(
+    host: &dyn mod_api::Host,
+    stack: &mod_api::ItemStack,
+    jar_types: &[String],
+) -> Option<StackParts> {
     // `None` when the host has no name for the item's slot: no Java stack can stand for it, so
     // the caller counts the call instead of handing Java a made-up item.
     let id = stack.item().id(host)?.to_owned();
@@ -724,6 +1149,16 @@ pub(crate) fn runtime_stack_from_api(
                 } else {
                     opaque_components = true;
                     opaque_keys.push(removed.to_owned());
+                }
+                continue;
+            }
+            if jar_types.contains(&key) {
+                match crate::attachments::tag_to_runtime(tag, 0) {
+                    Ok(nbt) => patch.push((key, Some(runtime::RuntimeComponentValue::Nbt(nbt)))),
+                    Err(_) => {
+                        opaque_components = true;
+                        opaque_keys.push(key);
+                    }
                 }
                 continue;
             }
@@ -787,14 +1222,13 @@ pub(crate) fn runtime_stack_from_api(
         }
     }
 
-    Some(runtime_host.make_host_item_stack_with_components(
-        item_override,
-        &id,
+    Some(StackParts {
+        id,
         count,
         patch,
         opaque_components,
         opaque_keys,
-    ))
+    })
 }
 
 pub(crate) fn api_stack(
@@ -802,7 +1236,14 @@ pub(crate) fn api_stack(
     runtime_host: &StdHost,
     value: &Value,
 ) -> Option<mod_api::ItemStack> {
-    let extracted = runtime_host.item_stack_components(value)?;
+    api_stack_from_components(host, runtime_host.item_stack_components(value)?)
+}
+
+/// [`api_stack`] of a runtime stack's extracted parts: `None` for one the mod API can't carry.
+pub(crate) fn api_stack_from_components(
+    host: &dyn mod_api::Host,
+    extracted: runtime::StackComponents,
+) -> Option<mod_api::ItemStack> {
     if extracted.opaque_components {
         return None;
     }
@@ -879,6 +1320,13 @@ pub(crate) fn api_stack(
                     );
                 }
                 nbt.insert(comp_id.as_str().into(), mod_api::Tag::Compound(fields));
+            }
+            // A jar component type's value, as its own codec encodes it (`item_parts.rs`).
+            Some(runtime::RuntimeComponentValue::Nbt(tag)) => {
+                nbt.insert(
+                    comp_id.as_str().into(),
+                    crate::attachments::tag_to_game(&tag),
+                );
             }
             _ => return None,
         }
@@ -985,7 +1433,7 @@ fn apply_creative_list(
     }
     for (idx, (_, orig)) in seeded.iter().enumerate() {
         if !kept_seed[idx]
-            && let Err(error) = event.edit.remove(host, orig, visibility)
+            && let Err(error) = event.output.remove(orig, visibility)
         {
             runtime_host.note_unknown_game_hook("creative tab edit");
             log::warn!(
@@ -1008,8 +1456,8 @@ fn apply_creative_list(
             None => mod_api::CreativeTabPlacement::First,
         };
         match event
-            .edit
-            .insert(host, placement.clone(), stack.clone(), visibility)
+            .output
+            .insert(placement.clone(), stack.clone(), visibility)
         {
             Ok(()) => prev = Some(stack),
             Err(mod_api::CreativeTabEditError::Duplicate(list)) => {
@@ -1018,7 +1466,7 @@ fn apply_creative_list(
                 // If that existing equivalent entry sits AFTER `prev`, move it here to preserve
                 // Fabric's first-occurrence order; if it sits BEFORE `prev`, keep the earlier
                 // occurrence in place.
-                if let Ok(current) = event.edit.entries(host, list) {
+                if let Some(current) = creative_entries(&*event.output, list) {
                     let prev_pos = prev.as_ref().and_then(|anchor| {
                         current
                             .iter()
@@ -1034,10 +1482,10 @@ fn apply_creative_list(
                     };
                     if sits_after_prev
                         && let Some(existing) = dup_pos.map(|d| current[d].clone())
-                        && event.edit.remove(host, &existing, visibility).is_ok()
+                        && event.output.remove(&existing, visibility).is_ok()
                         && event
-                            .edit
-                            .insert(host, placement, stack.clone(), visibility)
+                            .output
+                            .insert(placement, stack.clone(), visibility)
                             .is_ok()
                     {
                         prev = Some(stack);
@@ -1053,6 +1501,24 @@ fn apply_creative_list(
             }
         }
     }
+}
+
+/// One list of the tab's current contents as owned stacks (`CreativeTabOutput::entries` lends
+/// them one by one since sdk-814d486). `None` when an entry cannot be lent or has no owned form,
+/// so the caller counts the tab instead of building on a partial list.
+fn creative_entries(
+    output: &dyn mod_api::CreativeTabOutput,
+    list: mod_api::CreativeTabList,
+) -> Option<Vec<mod_api::ItemStack>> {
+    let mut stacks = Vec::new();
+    let mut complete = true;
+    output
+        .entries(list, &mut |entry| match entry.project() {
+            Some(stack) if complete => stacks.push(stack),
+            _ => complete = false,
+        })
+        .ok()?;
+    complete.then_some(stacks)
 }
 
 pub(crate) fn apply_creative_contents(
@@ -1108,20 +1574,29 @@ fn log_registration(row: &Row) {
     );
 }
 
+/// A client jar whose host is seeded and linked, before the bootstrap and its entrypoints.
+struct PreparedJar {
+    file: String,
+    id: String,
+    jar: Arc<NativeJar>,
+    host: StdHost,
+}
+
+/// Seeds one client jar's host and links its dependencies; refused without a client entrypoint.
 #[allow(clippy::result_large_err)]
-fn load_jar(
+fn prepare_jar(
     file: String,
     jar: Arc<NativeJar>,
     links: &[(String, Arc<NativeJar>)],
     imc: &runtime::neoforge_imc::ImcBus,
     game_version: Option<&str>,
-) -> Result<LoadedJar, Row> {
+) -> Result<PreparedJar, Row> {
     let id = jar_id(&jar, &file);
     let entrypoints = jar.role_entrypoints(true);
     if entrypoints.is_empty() {
         return Err(Row::refused(&file, id, "no client entrypoint"));
     }
-    let mut seed = StdHost::new().with_environment_type("CLIENT");
+    let mut seed = StdHost::with_counted_history().with_environment_type("CLIENT");
     if let Some(version) = game_version {
         seed = seed.with_game_version(version);
     }
@@ -1139,6 +1614,36 @@ fn load_jar(
             ));
         }
     }
+    Ok(PreparedJar {
+        file,
+        id,
+        jar,
+        host,
+    })
+}
+
+/// Runs a prepared client jar's entrypoints once the bootstrap ran. `boot` is the bootstrap's
+/// failure: the game did not start, so the jar runs nothing and is refused with that reason.
+#[allow(clippy::result_large_err)]
+fn run_prepared(
+    prepared: PreparedJar,
+    imc: &runtime::neoforge_imc::ImcBus,
+    boot: Option<&str>,
+) -> Result<LoadedJar, Row> {
+    let PreparedJar {
+        file,
+        id,
+        jar,
+        mut host,
+    } = prepared;
+    if let Some(failure) = boot {
+        return Err(Row::refused(
+            &file,
+            id,
+            format!("the game did not start: {failure}"),
+        ));
+    }
+    let entrypoints = jar.role_entrypoints(true);
     let mut row = Row {
         file,
         id: id.clone(),
@@ -1216,7 +1721,7 @@ fn load_jar(
     let mut loaded = LoadedJar {
         row,
         jar,
-        host: StdHost::new().with_environment_type("CLIENT"),
+        host: StdHost::with_counted_history().with_environment_type("CLIENT"),
         listeners: Vec::new(),
         orderings: Vec::new(),
     };
@@ -1227,7 +1732,7 @@ fn load_jar(
         let stage_name = stage.name().to_owned();
         let counts = loaded.row.stages.entry(stage_name.clone()).or_default();
         counts.attempted += 1;
-        let before_calls = loaded.host.calls().len();
+        let before_calls = loaded.host.recorded_call_count();
         let budget = ExecutionBudget::within(JAR_BUDGET);
         let (jar, host) = (&loaded.jar, &mut loaded.host);
         let stage_failures = caught(&format!("{} {}", loaded.row.id, stage.name()), || {
@@ -1240,7 +1745,10 @@ fn load_jar(
         )
         .unwrap_or_else(|panic| vec![format!("{} deferred work panicked: {panic}", stage.name())]);
         let stage_failed = !stage_failures.is_empty() || !deferred_failures.is_empty();
-        let calls = loaded.host.calls().len().saturating_sub(before_calls);
+        let calls = loaded
+            .host
+            .recorded_call_count()
+            .saturating_sub(before_calls);
         let counts = loaded.row.stages.get_mut(&stage_name).expect("stage count");
         counts.calls += calls;
         if stage_failed {
@@ -1258,7 +1766,7 @@ fn load_jar(
     }
     loaded.host = imc
         .reclaim(&loaded.row.file)
-        .unwrap_or_else(|| StdHost::new().with_environment_type("CLIENT"));
+        .unwrap_or_else(|| StdHost::with_counted_history().with_environment_type("CLIENT"));
     let registered = loaded.host.game_listeners(&loaded.jar, false);
     loaded.listeners = registered.listeners;
     loaded.orderings = registered.phase_orderings;

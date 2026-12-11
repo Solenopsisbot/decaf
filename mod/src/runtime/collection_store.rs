@@ -16,10 +16,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 
 use crate::runtime::Value;
+use std::cell::RefCell;
 
 #[derive(Clone, Debug, Default)]
 pub struct CollectionStore {
     map: BTreeMap<String, Vec<Value>>,
+    unknown_contents: RefCell<HashMap<String, bool>>,
     /// Backing capacity for the plain ArrayList/Vector rows this host owns:
     /// `(capacity, vector)`. Hash tables keep their own lazy table state.
     capacities: BTreeMap<String, (usize, bool)>,
@@ -47,7 +49,12 @@ impl std::ops::Deref for CollectionStore {
 }
 
 impl CollectionStore {
+    pub(crate) fn mutation_epoch(&self) -> u64 {
+        self.next
+    }
+
     fn bump(&mut self, marker: &str) -> u64 {
+        self.unknown_contents.get_mut().remove(marker);
         self.next += 1;
         let next = self.next;
         if !self.watched.is_empty() && self.watched.contains(marker) {
@@ -60,6 +67,22 @@ impl CollectionStore {
             }
         }
         next
+    }
+
+    /// Classification of this row, not of the host as a whole. Mutable
+    /// borrows invalidate it before exposing the vector, so the next read
+    /// sees every inserted placeholder. A nested mutable container is always
+    /// conservative: a later write to that child cannot invalidate a clean parent.
+    pub(crate) fn may_contain_unknown(&self, marker: &str) -> Option<bool> {
+        let values = self.map.get(marker)?;
+        if let Some(unknown) = self.unknown_contents.borrow().get(marker) {
+            return Some(*unknown);
+        }
+        let unknown = values.iter().any(crate::runtime::unknown_observation::may_need_walk);
+        self.unknown_contents
+            .borrow_mut()
+            .insert(marker.to_owned(), unknown);
+        Some(unknown)
     }
 
     /// The generation of `marker`'s list: it changes whenever the list may
@@ -154,6 +177,9 @@ impl CollectionStore {
     /// collection is written.
     pub(crate) fn retain_markers(&mut self, mut keep: impl FnMut(&str) -> bool) {
         self.map.retain(|marker, _| keep(marker));
+        self.unknown_contents
+            .get_mut()
+            .retain(|marker, _| self.map.contains_key(marker));
         self.watched.retain(|marker| self.map.contains_key(marker));
         self.generations
             .retain(|marker, _| self.map.contains_key(marker));

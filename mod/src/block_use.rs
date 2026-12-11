@@ -8,7 +8,7 @@
 //!
 //! The jar's host holds at most one Java menu per player, the one vanilla would have as the
 //! `ServerPlayer`'s `containerMenu`, and only while Sunrise shows it under the same window id:
-//! a refused open drops it at once, a close (`menu_closed`) runs its `removed` and drops it, and
+//! a refused open drops it at once, a close (`menu_removed`) runs its `removed` and drops it, and
 //! logout and a new server drop it ([`crate::runtime::StdHost::player_open_menu`]). Sunrise's
 //! window ids are the real `containerCounter`, so every open Sunrise reports
 //! (`player_container_open`) keeps each jar's counter in step.
@@ -17,11 +17,12 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use mod_api::{
-    BlockClick, BlockPart, Hand, InteractionResult, LogicalSide, MenuReplace, ModMenuOpen,
-    OpenMenuError, PlayerRef, ServerHost, UseItemOnEvent, UseWithoutItemEvent,
+    BlockClick, BlockPart, Hand, HostSide, InteractionResult, LogicalSide, MenuReplace,
+    ModMenuOpen, OpenMenuError, PlayerRef, ServerHost, UseItemOnEvent, UseWithoutItemEvent,
 };
 use serde_json::json;
 
+use crate::level_random::run_with_level_random;
 use crate::runtime::{
     BlockHitData, BlockUseContext, BlockUseOutcome, BlockUsePlayerData, BlockUseSide,
     ExecutionBudget, InteractionResultValue, MenuEffect, OpenMenuEffect, PlayerContainer,
@@ -38,9 +39,82 @@ pub(crate) struct Tally {
     pub(crate) menus_opened: usize,
     pub(crate) menus_refused: usize,
     pub(crate) refusals: BTreeMap<String, usize>,
+    /// Live-menu calls (clicks, ticks, validity checks, closes) run on a held Java menu.
+    pub(crate) menu_calls: usize,
+    /// What the failed calls `uses_failed` counts said, distinct ones only (at most
+    /// [`MAX_FAILURE_ROWS`], as `refusals` keeps its reasons).
+    pub(crate) failures: Vec<FailedCall>,
+}
+
+/// The most distinct failures a [`Tally`] keeps; further ones are still in `uses_failed`.
+const MAX_FAILURE_ROWS: usize = 32;
+
+/// A block-use or live-menu call that failed: its failure line, and the unmodelled host calls
+/// the same call made before it failed (by name). A failure after a counted call may be that
+/// call's placeholder answer at work: Runes' `onTake` throws a `NullPointerException` on the
+/// `null` the counted `Level#getRandom()` answers, which vanilla's real `RandomSource` never
+/// does. So a failure is reported with them, never on its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FailedCall {
+    pub(crate) failure: String,
+    pub(crate) counted: BTreeMap<String, usize>,
+    /// How many calls failed this way.
+    pub(crate) times: usize,
+}
+
+/// Keep one failed call in `rows`: the same failure after the same counted calls is one row
+/// (`times` counts them), and at most [`MAX_FAILURE_ROWS`] distinct ones are kept. Answers
+/// whether it made a new row, so a caller that runs every frame logs each distinct failure once.
+pub(crate) fn note_failed_call(
+    rows: &mut Vec<FailedCall>,
+    failure: String,
+    counted: &BTreeMap<String, usize>,
+) -> bool {
+    if let Some(row) = rows
+        .iter_mut()
+        .find(|row| row.failure == failure && row.counted == *counted)
+    {
+        row.times += 1;
+        false
+    } else if rows.len() < MAX_FAILURE_ROWS {
+        rows.push(FailedCall {
+            failure,
+            counted: counted.clone(),
+            times: 1,
+        });
+        true
+    } else {
+        false
+    }
+}
+
+/// [`FailedCall`]s as the report shows them.
+pub(crate) fn failed_calls_json(rows: &[FailedCall]) -> serde_json::Value {
+    serde_json::Value::Array(
+        rows.iter()
+            .map(|row| {
+                json!({
+                    "failure": row.failure,
+                    "counted": row.counted,
+                    "times": row.times,
+                })
+            })
+            .collect(),
+    )
 }
 
 impl Tally {
+    /// Count one failed call (`uses_failed`) and keep what it said with the counted calls it
+    /// made: the same failure after the same counted calls is one row.
+    pub(crate) fn note_failure(
+        &mut self,
+        failure: impl Into<String>,
+        counted: &BTreeMap<String, usize>,
+    ) {
+        self.uses_failed += 1;
+        note_failed_call(&mut self.failures, failure.into(), counted);
+    }
+
     pub(crate) fn note_refusal(&mut self, reason: impl Into<String>) {
         self.menus_refused += 1;
         let reason = reason.into();
@@ -57,6 +131,8 @@ impl Tally {
             "menus_opened": self.menus_opened,
             "menus_refused": self.menus_refused,
             "refusals": self.refusals,
+            "menu_calls": self.menu_calls,
+            "failures": failed_calls_json(&self.failures),
         })
     }
 }
@@ -72,7 +148,7 @@ impl JavaBlockUsePart {
         Self { state, block_id }
     }
 
-    fn dispatch(
+    pub(crate) fn dispatch(
         &self,
         host: &mut dyn ServerHost,
         state_val: mod_api::BlockState,
@@ -80,7 +156,7 @@ impl JavaBlockUsePart {
         with_item: bool,
     ) -> Option<InteractionResult> {
         // The Java run holds the state lock; Sunrise's menu calls run without it, since
-        // opening and closing a window fires `player_container_open` and `menu_closed`, which
+        // opening and closing a window fires `player_container_open` and `menu_removed`, which
         // this mod listens to and which take the lock themselves.
         let (jar_index, jar_id, outcome) =
             self.run_java(&mut *host, state_val, click, with_item)?;
@@ -89,10 +165,36 @@ impl JavaBlockUsePart {
         } else {
             "useWithoutItem"
         };
-        let applied = match &outcome {
-            Ok(outcome) => apply_menu_effects(host, click.player, &outcome.menu_effects),
+        let openings: Vec<Opening> = match &outcome {
+            Ok(outcome) => {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard
+                    .jars
+                    .get(jar_index)
+                    .is_some_and(|jar| jar.row.id == jar_id)
+                    .then(|| {
+                        crate::live_menu::opening_check(
+                            &mut guard,
+                            jar_index,
+                            click.player,
+                            &outcome.live_effects,
+                        )
+                    })
+                    .flatten()
+                    .into_iter()
+                    .collect()
+            }
             Err(_) => Vec::new(),
         };
+        let applied = match &outcome {
+            Ok(outcome) => apply_menu_effects(host, click.player, &outcome.menu_effects, &openings),
+            Err(_) => Vec::new(),
+        };
+        let opening_counted =
+            self.show_opened_menu(host, jar_index, &jar_id, click.player, &applied);
 
         let mut guard = self
             .state
@@ -105,24 +207,24 @@ impl JavaBlockUsePart {
         match outcome {
             Ok(outcome) => {
                 jar.row.block_use.uses_ran += 1;
-                jar.row.block_use.unknown_host_calls += outcome.unknown_host_call_count;
-                if outcome.unknown_host_call_count > 0 {
-                    log::warn!(
-                        "{LOG}: {}: {} {} leaned on {} unmodelled host call(s): {:?}",
-                        jar.row.id,
-                        self.block_id,
-                        hook_name,
-                        outcome.unknown_host_call_count,
-                        outcome.unknown_host_calls
-                    );
-                }
+                crate::level_random::note_call_counts(
+                    &mut jar.row,
+                    &format!("{} {}", self.block_id, hook_name),
+                    &outcome.unknown_host_calls,
+                );
                 for applied in applied {
                     record_menu_outcome(jar, click.player, applied);
+                }
+                for tag in opening_counted {
+                    jar.host.note_unknown_game_hook(tag);
                 }
                 if let Some(failure) = &outcome.failure {
                     // The hook threw (vanilla's use would fail too); what it did to menus before
                     // that went out above.
-                    jar.row.block_use.uses_failed += 1;
+                    jar.row.block_use.note_failure(
+                        format!("{hook_name}: {failure}"),
+                        &outcome.unknown_host_calls,
+                    );
                     log::warn!(
                         "{LOG}: {}: {} {} failed: {failure}",
                         jar.row.id,
@@ -164,7 +266,9 @@ impl JavaBlockUsePart {
                             "{}: {} returned null or unmodelled InteractionResult",
                             self.block_id, hook_name
                         );
-                        jar.row.block_use.uses_failed += 1;
+                        jar.row
+                            .block_use
+                            .note_failure(reason.clone(), &outcome.unknown_host_calls);
                         jar.host
                             .note_unknown_game_hook("block-use:unmodelled-interaction-result");
                         log::warn!("{LOG}: {}: {reason}", jar.row.id);
@@ -173,7 +277,9 @@ impl JavaBlockUsePart {
                 }
             }
             Err(error) => {
-                jar.row.block_use.uses_failed += 1;
+                jar.row
+                    .block_use
+                    .note_failure(format!("{hook_name}: {error}"), &BTreeMap::new());
                 log::warn!(
                     "{LOG}: {}: {} {} {error}",
                     jar.row.id,
@@ -183,6 +289,32 @@ impl JavaBlockUsePart {
                 None
             }
         }
+    }
+
+    /// A window Sunrise shows, after a use's effects, for the Java menu the jar now holds: its
+    /// layout checked and what the Java menu holds shown
+    /// (`live_menu::opened_window_contents`, `live_menu::show_contents`). The hook tags to
+    /// count.
+    fn show_opened_menu(
+        &self,
+        host: &mut dyn ServerHost,
+        jar_index: usize,
+        jar_id: &str,
+        uuid: u128,
+        applied: &[MenuApplied],
+    ) -> Vec<&'static str> {
+        let contents = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            crate::live_menu::opened_window_contents(
+                &mut guard, &*host, jar_index, jar_id, uuid, applied,
+            )
+        };
+        contents
+            .map(|contents| crate::live_menu::show_contents(host, jar_id, uuid, contents))
+            .unwrap_or_default()
     }
 
     /// Run the jar's `useItemOn`/`useWithoutItem` for this click under the state lock: the
@@ -239,6 +371,28 @@ impl JavaBlockUsePart {
             .position(|jar| jar.host.registered_block(&self.block_id).is_some())?;
 
         let jar = &mut guard.jars[jar_index];
+
+        // `ServerPlayer.containerCounter` is Sunrise's (`PlayerRef::container_counter`), so the
+        // id Java hands `createMenu` is the one Sunrise's open takes next: the two can't drift.
+        if let Some(counter) = player_ref.and_then(|player| player.container_counter(&*host)) {
+            jar.host
+                .server_player_container_opened(click.player, Some(counter));
+        }
+        // The player as Sunrise has them, so a menu this use opens runs `initMenu` exactly
+        // (its listener and synchronizer read the player's inventory slots).
+        let facts = player_ref.map(|player| {
+            crate::live_menu::read_player(
+                &*host,
+                &mut jar.host,
+                incarnation,
+                player,
+                None,
+                container,
+                None,
+            )
+            .facts
+        });
+        jar.host.set_player_menu_facts(click.player, facts);
 
         // A held stack whose item the host cannot name has no Java form: the use fails and is
         // counted rather than run with an empty hand Java would not see.
@@ -308,15 +462,21 @@ impl JavaBlockUsePart {
         };
         let budget = ExecutionBudget::within(JAR_BUDGET);
         let label = format!("{} block {} {}", jar.row.id, self.block_id, hook_name);
-        let outcome = caught(&label, || {
-            if with_item {
-                jar.jar
-                    .block_use_item_on_with_budget(&mut jar.host, &context, &budget)
-            } else {
-                jar.jar
-                    .block_use_without_item_with_budget(&mut jar.host, &context, &budget)
-            }
-        });
+        // The use runs with the clicked level's live random stream lent (`level_random.rs`): the
+        // player's level, which `run_with_level_random` lends only when it is the clicked one. A
+        // client's use has none to lend, so its `getRandom()` stays counted.
+        let level = player_ref.and_then(|player| player.entity().level(&*host));
+        let native = &jar.jar;
+        let outcome =
+            run_with_level_random(host, level, &context.dimension, &mut jar.host, |jar_host| {
+                caught(&label, || {
+                    if with_item {
+                        native.block_use_item_on_with_budget(jar_host, &context, &budget)
+                    } else {
+                        native.block_use_without_item_with_budget(jar_host, &context, &budget)
+                    }
+                })
+            });
 
         let stdout = jar.host.take_stdout();
         for line in stdout.lines() {
@@ -333,7 +493,10 @@ impl JavaBlockUsePart {
 
 /// The player's open container as Sunrise reports it: the inventory menu is container 0. A
 /// menu Sunrise has no handle for (crafting tables, merchants, workstations) is unknown.
-fn player_container(host: &dyn ServerHost, player: Option<PlayerRef>) -> PlayerContainer {
+pub(crate) fn player_container(
+    host: &dyn ServerHost,
+    player: Option<PlayerRef>,
+) -> PlayerContainer {
     match player
         .and_then(|player| player.container_menu(host))
         .and_then(|menu| menu.container_id(host))
@@ -346,19 +509,29 @@ fn player_container(host: &dyn ServerHost, player: Option<PlayerRef>) -> PlayerC
 
 #[mod_api::sunrise_part]
 impl BlockPart for JavaBlockUsePart {
+    /// `use_item_on` v2 is also asked on the client (prediction). The Java block's `useItemOn`
+    /// runs only on the server here, as it did when the hook was server-only: the client
+    /// defers to the template (`None`), which is what it did when it was not asked.
     fn use_item_on(
         &self,
-        host: &mut dyn ServerHost,
+        host: HostSide<'_>,
         event: &mut UseItemOnEvent<'_>,
     ) -> Option<InteractionResult> {
+        let HostSide::Server(host) = host else {
+            return None;
+        };
         self.dispatch(host, event.state, event.click, true)
     }
 
+    /// `use_without_item` v2: server only, as [`Self::use_item_on`].
     fn use_without_item(
         &self,
-        host: &mut dyn ServerHost,
+        host: HostSide<'_>,
         event: &mut UseWithoutItemEvent<'_>,
     ) -> Option<InteractionResult> {
+        let HostSide::Server(host) = host else {
+            return None;
+        };
         self.dispatch(host, event.state, event.click, false)
     }
 }
@@ -432,13 +605,31 @@ pub(crate) enum MenuApplied {
     Orphaned { container_id: i32 },
     /// After all of a call's effects: the window Sunrise shows the player.
     Shown(PlayerContainer),
+    /// Java advanced `containerCounter` to `container_id` for a `createMenu` that answered
+    /// `null`; Sunrise advanced its own to `sunrise` (`PlayerRef::next_container_counter`).
+    CounterAdvanced {
+        container_id: i32,
+        sunrise: Option<i32>,
+    },
 }
 
-/// Carry a use's menu effects out on Sunrise, in order, without the state lock.
+/// A Java menu a call left held, checked before its window opens (`live_menu::opening_check`):
+/// the data slot values it opens with, or why it must not open (its live layout is not its
+/// type's declared one, its initial data isn't known).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Opening {
+    pub(crate) container_id: i32,
+    pub(crate) data: Result<Vec<i32>, String>,
+}
+
+/// Carry a use's menu effects out on Sunrise, in order, without the state lock. An open only
+/// goes out for a menu `openings` checked; any other is refused, never a window whose layout
+/// nothing compared with its type's.
 pub(crate) fn apply_menu_effects(
     host: &mut dyn ServerHost,
     player_uuid: u128,
     effects: &[MenuEffect],
+    openings: &[Opening],
 ) -> Vec<MenuApplied> {
     deliver_menu_effects(
         &mut SunriseMenus {
@@ -446,18 +637,22 @@ pub(crate) fn apply_menu_effects(
             player: player_uuid,
         },
         effects,
+        openings,
     )
 }
 
 /// Where a call's menu effects go: Sunrise ([`SunriseMenus`]), or a test's recorder.
 pub(crate) trait MenuSink {
-    /// Open Java's menu as a Sunrise mod menu, replacing the open one
-    /// ([`MenuReplace::CloseFirst`]: its close, then the open, as vanilla's packets go).
-    fn open(&mut self, effect: &OpenMenuEffect) -> SunriseMenuAttempt;
+    /// Open Java's menu as a Sunrise mod menu with its initial data slot values, replacing the
+    /// open one ([`MenuReplace::CloseFirst`]: its close, then the open, as vanilla's packets go).
+    fn open(&mut self, effect: &OpenMenuEffect, data: Vec<i32>) -> SunriseMenuAttempt;
     /// Close window `container_id`, if it is the one shown.
     fn close(&mut self, container_id: i32) -> bool;
     /// The window shown now.
     fn shown(&mut self) -> PlayerContainer;
+    /// Advance the player's container counter with no window, as `ServerPlayer.openMenu` does
+    /// before a `createMenu` that answers `null`: the new counter.
+    fn advance_counter(&mut self) -> Option<i32>;
 }
 
 /// The player's menus on Sunrise.
@@ -467,8 +662,8 @@ struct SunriseMenus<'a> {
 }
 
 impl MenuSink for SunriseMenus<'_> {
-    fn open(&mut self, effect: &OpenMenuEffect) -> SunriseMenuAttempt {
-        try_open_sunrise_menu(self.host, self.player, effect)
+    fn open(&mut self, effect: &OpenMenuEffect, data: Vec<i32>) -> SunriseMenuAttempt {
+        try_open_sunrise_menu(self.host, self.player, effect, data)
     }
 
     fn close(&mut self, container_id: i32) -> bool {
@@ -486,6 +681,11 @@ impl MenuSink for SunriseMenus<'_> {
         let player = self.host.player(self.player);
         player_container(&*self.host, player)
     }
+
+    fn advance_counter(&mut self) -> Option<i32> {
+        let player = self.host.player(self.player)?;
+        player.next_container_counter(self.host)
+    }
 }
 
 /// The delivery order. Java's `closeContainer` sends its close packet before anything of the
@@ -497,12 +697,29 @@ impl MenuSink for SunriseMenus<'_> {
 /// - followed by an open Sunrise refuses or a mod cancels (which leaves Sunrise's old window
 ///   as it was), it is closed right after that attempt, which itself changed nothing;
 /// - followed by no open, it is closed then.
-fn deliver_menu_effects(sink: &mut dyn MenuSink, effects: &[MenuEffect]) -> Vec<MenuApplied> {
+fn deliver_menu_effects(
+    sink: &mut dyn MenuSink,
+    effects: &[MenuEffect],
+    openings: &[Opening],
+) -> Vec<MenuApplied> {
     let mut applied = Vec::new();
     for (index, effect) in effects.iter().enumerate() {
         match effect {
             MenuEffect::Opened(open) => {
-                let attempt = sink.open(open);
+                let checked = openings
+                    .iter()
+                    .find(|opening| opening.container_id == open.container_id)
+                    .map(|opening| opening.data.clone())
+                    .unwrap_or_else(|| {
+                        Err("the menu's layout was not compared with its type's".to_owned())
+                    });
+                let attempt = match checked {
+                    Ok(data) => sink.open(open, data),
+                    Err(reason) => SunriseMenuAttempt::Refused {
+                        hook_tag: "sunrise#openModMenu:layout_unverified",
+                        reason: format!("openMenu: not opened: {reason}"),
+                    },
+                };
                 let replaced = matches!(attempt, SunriseMenuAttempt::Opened(_));
                 applied.push(MenuApplied::Opened {
                     container_id: open.container_id,
@@ -521,6 +738,12 @@ fn deliver_menu_effects(sink: &mut dyn MenuSink, effects: &[MenuEffect]) -> Vec<
             MenuEffect::Orphaned { container_id } => applied.push(MenuApplied::Orphaned {
                 container_id: *container_id,
             }),
+            MenuEffect::CounterAdvanced { container_id } => {
+                applied.push(MenuApplied::CounterAdvanced {
+                    container_id: *container_id,
+                    sunrise: sink.advance_counter(),
+                })
+            }
             MenuEffect::Closed { container_id } => {
                 // Carried out by (or after) the open that follows.
                 if matches!(effects.get(index + 1), Some(MenuEffect::Opened(_))) {
@@ -598,6 +821,22 @@ pub(crate) fn record_menu_outcome(jar: &mut LoadedJar, player_uuid: u128, applie
                 jar.row.id
             );
         }
+        MenuApplied::CounterAdvanced {
+            container_id,
+            sunrise,
+        } => {
+            if sunrise != Some(container_id) {
+                jar.host
+                    .note_unknown_game_hook("sunrise#nextContainerCounter:mismatch");
+                log::warn!(
+                    "{LOG}: {}: Java advanced the container counter to {container_id}, Sunrise to {sunrise:?}",
+                    jar.row.id
+                );
+            }
+            // Sunrise's counter is the `ServerPlayer`'s now.
+            jar.host
+                .server_player_container_opened(player_uuid, sunrise);
+        }
         MenuApplied::Shown(shown) => {
             // The jar holds a menu vanilla still has installed (its `removed` threw after the
             // close packet went out) while Sunrise shows no window for it.
@@ -618,38 +857,61 @@ pub(crate) fn record_menu_outcome(jar: &mut LoadedJar, player_uuid: u128, applie
     }
 }
 
-/// `menu_closed`: a window a mod opened closed (the player closed it, something replaced it, or
-/// the player left). A jar that holds its Java menu runs the menu's close
+/// `MenuPart::menu_removed` (`AbstractContainerMenu.removed`, which replaced the pinned SDK's
+/// `menu_removed` hook): a window a mod opened closed (the player closed it, something replaced
+/// it, or the player left). A jar that holds its Java menu runs the menu's close
 /// (`ServerPlayer.doCloseContainer`: its `removed(player)`) under the state lock; whatever that
 /// `removed` opened or closed then goes out on Sunrise without the lock (which those calls'
 /// own hooks take), and is recorded under it again.
 pub(crate) fn menu_closed(
-    java: &crate::HorizonJava,
+    java: &dyn crate::game_dispatch::LockState,
     host: &mut dyn ServerHost,
     player_uuid: u128,
     window: i32,
 ) {
-    let closes = {
-        let mut state = java.lock();
-        run_menu_closes(&mut state, &*host, player_uuid, window)
-    };
-    let delivered: Vec<(usize, String, Vec<MenuApplied>)> = closes
-        .into_iter()
-        .map(|(index, id, effects)| {
-            let applied = apply_menu_effects(host, player_uuid, &effects);
-            (index, id, applied)
-        })
-        .collect();
-    if delivered.iter().all(|(_, _, applied)| applied.is_empty()) {
+    // A player Sunrise can still read: the live close, with their facts.
+    if crate::live_menu::close_held(java, host, player_uuid, window) {
         return;
     }
-    let mut state = java.lock();
-    for (index, id, applied) in delivered {
+    let closes = {
+        let mut state = java.lock_state();
+        run_menu_closes(&mut state, host, player_uuid, window)
+    };
+    let delivered: Vec<(usize, String, Vec<MenuApplied>, Vec<&'static str>)> = closes
+        .into_iter()
+        .map(|(index, id, effects, openings)| {
+            let applied = apply_menu_effects(host, player_uuid, &effects, &openings);
+            // A menu the `removed` opened shows what Java put in it, as a block use's does.
+            let contents = crate::live_menu::opened_window_contents(
+                &mut java.lock_state(),
+                &*host,
+                index,
+                &id,
+                player_uuid,
+                &applied,
+            );
+            let counted = contents
+                .map(|contents| crate::live_menu::show_contents(host, &id, player_uuid, contents))
+                .unwrap_or_default();
+            (index, id, applied, counted)
+        })
+        .collect();
+    if delivered
+        .iter()
+        .all(|(_, _, applied, counted)| applied.is_empty() && counted.is_empty())
+    {
+        return;
+    }
+    let mut state = java.lock_state();
+    for (index, id, applied, counted) in delivered {
         let Some(jar) = state.jars.get_mut(index).filter(|jar| jar.row.id == id) else {
             continue;
         };
         for applied in applied {
             record_menu_outcome(jar, player_uuid, applied);
+        }
+        for tag in counted {
+            jar.host.note_unknown_game_hook(tag);
         }
     }
 }
@@ -658,10 +920,10 @@ pub(crate) fn menu_closed(
 /// id and the menu effects its `removed` made.
 fn run_menu_closes(
     state: &mut crate::State,
-    host: &dyn ServerHost,
+    host: &mut dyn ServerHost,
     player_uuid: u128,
     window: i32,
-) -> Vec<(usize, String, Vec<MenuEffect>)> {
+) -> Vec<(usize, String, Vec<MenuEffect>, Vec<Opening>)> {
     let holders: Vec<usize> = state
         .jars
         .iter()
@@ -678,14 +940,15 @@ fn run_menu_closes(
     }
     let player_ref = host.player(player_uuid);
     let facade = state.players.iter().find(|p| p.uuid == player_uuid);
+    let host_ref: &dyn ServerHost = &*host;
     let dimension = player_ref
-        .and_then(|player| player.entity().level(host))
+        .and_then(|player| player.entity().level(host_ref))
         .map(|level| level.dimension_id().to_owned())
         .or_else(|| facade.and_then(|p| p.level.clone()));
     let player = BlockUsePlayerData {
         uuid: player_uuid,
         name: player_ref
-            .and_then(|p| p.name(host).map(str::to_owned))
+            .and_then(|p| p.name(host_ref).map(str::to_owned))
             .or_else(|| facade.map(|p| p.name.clone()))
             .unwrap_or_else(|| "Player".to_owned()),
         entity_id: player_ref
@@ -694,14 +957,16 @@ fn run_menu_closes(
         incarnation: state.lives.get(&player_uuid).copied(),
         container: PlayerContainer::Inventory,
         sneaking: player_ref
-            .and_then(|p| p.entity().is_shift_key_down(host))
+            .and_then(|p| p.entity().is_shift_key_down(host_ref))
             .unwrap_or(false),
         spectator: player_ref
-            .and_then(|p| p.is_spectator(host))
+            .and_then(|p| p.is_spectator(host_ref))
             .unwrap_or(false),
         main_hand: None,
         off_hand: None,
     };
+    // The player's level, lent only when it is the one `removed` is handed (`dimension`).
+    let level = player_ref.and_then(|player| player.entity().level(&*host));
     let mut effects = Vec::new();
     for index in holders {
         let jar = &mut state.jars[index];
@@ -715,42 +980,53 @@ fn run_menu_closes(
         };
         let budget = ExecutionBudget::within(JAR_BUDGET);
         let label = format!("{} menu {window} close", jar.row.id);
-        let closed = caught(&label, || {
-            jar.jar
-                .close_player_menu(&mut jar.host, &player, dimension, window, &budget)
+        // `removed` runs with the player's level's live random stream lent (`level_random.rs`).
+        let native = &jar.jar;
+        let closed = run_with_level_random(host, level, dimension, &mut jar.host, |jar_host| {
+            caught(&label, || {
+                native.close_player_menu(jar_host, &player, dimension, window, &budget)
+            })
         });
         match closed {
             Ok(Ok(Some(outcome))) => {
-                jar.row.block_use.unknown_host_calls += outcome.unknown_host_call_count;
-                if outcome.unknown_host_call_count > 0 {
-                    log::warn!(
-                        "{LOG}: {}: closing menu {window} leaned on {} unmodelled host call(s): {:?}",
-                        jar.row.id,
-                        outcome.unknown_host_call_count,
-                        outcome.unknown_host_calls
-                    );
-                }
+                crate::level_random::note_call_counts(
+                    &mut jar.row,
+                    &format!("closing menu {window}"),
+                    &outcome.unknown_host_calls,
+                );
                 if let Some(failure) = &outcome.failure {
                     // Vanilla's `handleContainerClose` would throw too; the menu stays
                     // installed, and the player's next `openMenu` closes it again.
-                    jar.row.block_use.uses_failed += 1;
+                    jar.row.block_use.note_failure(
+                        format!("menu close: {failure}"),
+                        &outcome.unknown_host_calls,
+                    );
                     log::warn!(
                         "{LOG}: {}: closing menu {window} threw: {failure}",
                         jar.row.id
                     );
                 }
-                effects.push((index, jar.row.id.clone(), outcome.menu_effects));
+                effects.push((
+                    index,
+                    jar.row.id.clone(),
+                    outcome.menu_effects,
+                    outcome.live_effects,
+                ));
             }
             Ok(Ok(None)) => {}
             Ok(Err(error)) => {
-                jar.row.block_use.uses_failed += 1;
+                jar.row
+                    .block_use
+                    .note_failure(format!("menu close: {error}"), &BTreeMap::new());
                 log::warn!(
                     "{LOG}: {}: closing menu {window} failed: {error}",
                     jar.row.id
                 );
             }
             Err(panic) => {
-                jar.row.block_use.uses_failed += 1;
+                jar.row
+                    .block_use
+                    .note_failure(format!("menu close: panicked: {panic}"), &BTreeMap::new());
                 log::warn!(
                     "{LOG}: {}: closing menu {window} panicked: {panic}",
                     jar.row.id
@@ -758,7 +1034,24 @@ fn run_menu_closes(
             }
         }
     }
+    // A `removed` that opened another menu: checked against its type before its window opens,
+    // with the initial data its `initMenu` sent.
     effects
+        .into_iter()
+        .map(|(index, id, effects, live_effects)| {
+            let opens = effects
+                .iter()
+                .any(|effect| matches!(effect, MenuEffect::Opened(_)));
+            let openings = if opens {
+                crate::live_menu::opening_check(state, index, player_uuid, &live_effects)
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (index, id, effects, openings)
+        })
+        .collect()
 }
 
 /// `player_container_open`: a menu opened for the player (any opener). Its container id is the
@@ -788,6 +1081,7 @@ fn try_open_sunrise_menu(
     host: &mut dyn ServerHost,
     player_uuid: u128,
     effect: &OpenMenuEffect,
+    data: Vec<i32>,
 ) -> SunriseMenuAttempt {
     let Some(menu_id) = effect.menu_type_id.as_deref() else {
         return SunriseMenuAttempt::Refused {
@@ -804,7 +1098,7 @@ fn try_open_sunrise_menu(
             hook_tag: "sunrise#openModMenu:unregistered_menu_type",
             reason: format!(
                 "openMenu: menu type `{menu_id}` is not registered with Sunrise \
-                 (blockless/processing mod menus require upstream #4007/#4008)"
+                 (the bake declares a jar's menu types it can lay out exactly)"
             ),
         };
     };
@@ -837,30 +1131,45 @@ fn try_open_sunrise_menu(
         };
     };
 
-    // No opening bytes, no live data values (Decaf's menus declare none), no opening hand (a
-    // block opened it), and the old window closed first: `ModMenuOpen::new`'s defaults.
+    // No opening bytes and no opening hand (a block opened it), the Java menu's initial data
+    // slot values, and the old window closed first.
     let mut request = ModMenuOpen::new(menu_key, title_text);
+    request.data = data;
     request.pos = effect.access_pos;
     request.replace = MenuReplace::CloseFirst;
-    let result = player_ref.open_mod_menu(host, request);
+    // Since sdk-814d486 the open answers the menu's handle; its window id is the live menu's
+    // container id, which a staged open (in a transaction, or asked during a menu's removal)
+    // does not have yet.
+    let result = player_ref
+        .open_mod_menu(host, request)
+        .map(|menu| menu.map(|menu| menu.container_id(&*host)));
     classify_open_mod_menu_result(menu_id, result)
 }
 
+/// What Sunrise did with an open: the opened menu's window id (`None` inside when the open is
+/// staged), `None` when a mod cancelled it, or the refusal.
 fn classify_open_mod_menu_result(
     menu_id: &str,
-    result: Result<Option<i32>, OpenMenuError>,
+    result: Result<Option<Option<i32>>, OpenMenuError>,
 ) -> SunriseMenuAttempt {
     match result {
-        Ok(Some(window_id)) => SunriseMenuAttempt::Opened(window_id),
+        Ok(Some(Some(window_id))) => SunriseMenuAttempt::Opened(window_id),
+        // The menu installs later, under a window id nobody knows yet: the Java menu cannot be
+        // bridged to it, so the jar does not hold it (its clicks are counted, never run).
+        Ok(Some(None)) => SunriseMenuAttempt::Refused {
+            hook_tag: "sunrise#openModMenu:staged",
+            reason: format!(
+                "openMenu: Sunrise staged opening `{menu_id}` (a transaction or a menu removal); \
+                 its window id is not known until it installs"
+            ),
+        },
         Ok(None) => SunriseMenuAttempt::Refused {
             hook_tag: "sunrise#openModMenu:cancelled",
             reason: format!("openMenu: Sunrise cancelled opening `{menu_id}`"),
         },
         Err(OpenMenuError::NotModMenu) => SunriseMenuAttempt::Refused {
             hook_tag: "sunrise#openModMenu:not_mod_menu",
-            reason: format!(
-                "openMenu: `{menu_id}` is not a Sunrise content mod menu (NotModMenu; #4007/#4008)"
-            ),
+            reason: format!("openMenu: `{menu_id}` is not a Sunrise content mod menu (NotModMenu)"),
         },
         Err(OpenMenuError::PlayerUnavailable) => SunriseMenuAttempt::Refused {
             hook_tag: "sunrise#openModMenu:player_unavailable",
@@ -869,6 +1178,10 @@ fn classify_open_mod_menu_result(
         Err(OpenMenuError::TooLarge) => SunriseMenuAttempt::Refused {
             hook_tag: "sunrise#openModMenu:extra_too_large",
             reason: format!("openMenu: extra menu payload too large for `{menu_id}`"),
+        },
+        Err(OpenMenuError::DataCountMismatch) => SunriseMenuAttempt::Refused {
+            hook_tag: "sunrise#openModMenu:data_count_mismatch",
+            reason: format!("openMenu: `{menu_id}` declares another number of data slots"),
         },
         Err(OpenMenuError::Title(error)) => SunriseMenuAttempt::Refused {
             hook_tag: "sunrise#openModMenu:title_error",
@@ -938,7 +1251,10 @@ mod tests {
             Ok(Some(Text::literal(json)))
         }
     }
-    mod_api::impl_host_areas!(BlockUseTestHost, except(block_states, keys, players, text));
+    mod_api::impl_host_areas!(
+        BlockUseTestHost,
+        except(block_states, keys, living, players, text)
+    );
 
     impl ServerHost for BlockUseTestHost {
         fn backend_mut(&mut self) -> Option<mod_api::BackendMutRef<'_>> {
@@ -963,12 +1279,63 @@ mod tests {
         fn player_is_spectator(&self, _player: PlayerRef) -> Option<bool> {
             Some(false)
         }
+        fn player_has_infinite_materials(&self, _player: PlayerRef) -> Option<bool> {
+            Some(false)
+        }
     }
-    /// The player has only their inventory menu open (container 0).
+    /// The player has only their inventory menu open (container 0), and opened five windows
+    /// before.
     impl mod_api::prelude::PlayerMenusBackend for BlockUseTestHost {
         fn player_container_menu(&self, player: PlayerRef) -> Option<mod_api::MenuRef> {
             (player.uuid() == self.player_uuid)
                 .then(|| mod_api::__private::game::menu_ref(player, 0, 1))
+        }
+        fn player_container_counter(&self, player: PlayerRef) -> Option<i32> {
+            (player.uuid() == self.player_uuid).then_some(5)
+        }
+    }
+    /// An empty inventory, the first hotbar slot selected.
+    impl mod_api::prelude::PlayerInventoryBackend for BlockUseTestHost {
+        fn player_selected_slot(&self, _player: PlayerRef) -> Option<usize> {
+            Some(0)
+        }
+        fn player_inventory_slots(
+            &self,
+            _player: PlayerRef,
+            read: &mut dyn for<'a> FnMut(mod_api::InventoryView<'a>),
+        ) -> Option<()> {
+            let metadata = |_slot: u32| None;
+            let project =
+                |_slot: u32, _: (mod_api::ItemKey, std::num::NonZeroU32, Option<u32>)| None;
+            read(mod_api::InventoryView::new(0..43, &metadata, &project));
+            Some(())
+        }
+    }
+    /// What the live-menu facts read of the player's body: no level, no living handle, so
+    /// only the inventory is known.
+    impl mod_api::prelude::EntitySightBackend for BlockUseTestHost {
+        fn entity_eye_position(&self, _entity: EntityRef) -> Option<[f64; 3]> {
+            None
+        }
+    }
+    impl mod_api::prelude::EntityLifetimeBackend for BlockUseTestHost {
+        fn entity_tick_count(&self, _entity: EntityRef) -> Option<i32> {
+            None
+        }
+    }
+    impl mod_api::prelude::EntityIdentityBackend for BlockUseTestHost {
+        fn entity_level(&self, _entity: EntityRef) -> Option<mod_api::LevelRef> {
+            None
+        }
+    }
+    impl mod_api::prelude::EntityPositionBackend for BlockUseTestHost {
+        fn entity_position(&self, _entity: EntityRef) -> Option<[f64; 3]> {
+            None
+        }
+    }
+    impl mod_api::prelude::LivingHost for BlockUseTestHost {
+        fn living(&self, _entity: EntityRef) -> Option<mod_api::LivingRef> {
+            None
         }
     }
     impl mod_api::prelude::MenusBackend for BlockUseTestHost {
@@ -981,7 +1348,12 @@ mod tests {
         BlockUseTestHost,
         except(
             player_session,
+            entity_identity,
+            entity_lifetime,
+            entity_position,
+            entity_sight,
             entity_stance,
+            player_inventory,
             player_modes,
             player_menus,
             menus
@@ -1086,9 +1458,16 @@ mod tests {
     #[test]
     fn open_mod_menu_outcome_classification_counts_every_refusal_by_name() {
         assert_eq!(
-            classify_open_mod_menu_result("demo:bench", Ok(Some(4))),
+            classify_open_mod_menu_result("demo:bench", Ok(Some(Some(4)))),
             SunriseMenuAttempt::Opened(4)
         );
+        assert!(matches!(
+            classify_open_mod_menu_result("demo:bench", Ok(Some(None))),
+            SunriseMenuAttempt::Refused {
+                hook_tag: "sunrise#openModMenu:staged",
+                ..
+            }
+        ));
         assert!(matches!(
             classify_open_mod_menu_result("demo:bench", Ok(None)),
             SunriseMenuAttempt::Refused {
@@ -1135,6 +1514,7 @@ mod tests {
                 MenuEffect::Closed { container_id: 1 },
                 MenuEffect::Orphaned { container_id: 2 },
             ],
+            &[],
         );
         assert_eq!(
             applied,
@@ -1151,7 +1531,7 @@ mod tests {
                 MenuApplied::Shown(PlayerContainer::Inventory),
             ]
         );
-        assert!(apply_menu_effects(&mut host, uuid, &[]).is_empty());
+        assert!(apply_menu_effects(&mut host, uuid, &[], &[]).is_empty());
     }
 
     /// A Sunrise stand-in that records each call and opens or refuses as told.
@@ -1162,8 +1542,9 @@ mod tests {
     }
 
     impl MenuSink for RecordingSink {
-        fn open(&mut self, effect: &OpenMenuEffect) -> SunriseMenuAttempt {
-            self.calls.push(format!("open {}", effect.container_id));
+        fn open(&mut self, effect: &OpenMenuEffect, data: Vec<i32>) -> SunriseMenuAttempt {
+            self.calls
+                .push(format!("open {} data {data:?}", effect.container_id));
             if self.accept {
                 // `CloseFirst`: the shown window closes, then this one opens.
                 self.shown = PlayerContainer::Open(effect.container_id);
@@ -1187,6 +1568,11 @@ mod tests {
 
         fn shown(&mut self) -> PlayerContainer {
             self.shown
+        }
+
+        fn advance_counter(&mut self) -> Option<i32> {
+            self.calls.push("advance".to_owned());
+            None
         }
     }
 
@@ -1218,8 +1604,9 @@ mod tests {
         let applied = deliver_menu_effects(
             &mut sink,
             &[MenuEffect::Closed { container_id: 1 }, opened_effect(2)],
+            &[checked(2)],
         );
-        assert_eq!(sink.calls, ["open 2", "close 1"]);
+        assert_eq!(sink.calls, ["open 2 data [3]", "close 1"]);
         assert_eq!(
             applied,
             vec![
@@ -1251,8 +1638,9 @@ mod tests {
         let applied = deliver_menu_effects(
             &mut sink,
             &[MenuEffect::Closed { container_id: 1 }, opened_effect(2)],
+            &[checked(2)],
         );
-        assert_eq!(sink.calls, ["open 2"]);
+        assert_eq!(sink.calls, ["open 2 data [3]"]);
         assert_eq!(
             applied,
             vec![
@@ -1269,9 +1657,52 @@ mod tests {
             accept: true,
             shown: PlayerContainer::Open(2),
         };
-        deliver_menu_effects(&mut sink, &[MenuEffect::Closed { container_id: 2 }]);
+        deliver_menu_effects(&mut sink, &[MenuEffect::Closed { container_id: 2 }], &[]);
         assert_eq!(sink.calls, ["close 2"]);
         assert_eq!(sink.shown, PlayerContainer::Inventory);
+    }
+
+    /// A checked opening: the window opens with the menu's initial data slot values.
+    fn checked(container_id: i32) -> Opening {
+        Opening {
+            container_id,
+            data: Ok(vec![3]),
+        }
+    }
+
+    /// An open nothing checked (or whose check failed: a layout not its type's, data unknown) is
+    /// refused before Sunrise is asked, and the window it would have replaced still closes.
+    #[test]
+    fn an_unchecked_or_mismatched_open_is_refused_without_a_window() {
+        for openings in [
+            Vec::new(),
+            vec![Opening {
+                container_id: 2,
+                data: Err("the open menu's layout is not its type's declared one".to_owned()),
+            }],
+        ] {
+            let mut sink = RecordingSink {
+                calls: Vec::new(),
+                accept: true,
+                shown: PlayerContainer::Open(1),
+            };
+            let applied = deliver_menu_effects(
+                &mut sink,
+                &[MenuEffect::Closed { container_id: 1 }, opened_effect(2)],
+                &openings,
+            );
+            assert_eq!(sink.calls, ["close 1"]);
+            assert!(matches!(
+                &applied[0],
+                MenuApplied::Opened {
+                    container_id: 2,
+                    attempt: SunriseMenuAttempt::Refused {
+                        hook_tag: "sunrise#openModMenu:layout_unverified",
+                        ..
+                    },
+                }
+            ));
+        }
     }
 
     #[test]
@@ -1335,9 +1766,10 @@ mod tests {
         let item_answer = part.dispatch(&mut server_host, block_state, &click, true);
         assert_eq!(item_answer, Some(InteractionResult::TryWithEmptyHand));
 
-        // 2. use_without_item -> Consume. Java opened `runes:crafting` (only `initMenu` is
-        //    counted); Sunrise has no such content menu yet, so the named refusal is counted and
-        //    the jar stops holding the menu at once.
+        // 2. use_without_item -> Consume. Java opened `runes:crafting`, and its `initMenu` ran
+        //    exactly on the player Sunrise describes (an empty inventory); this host declares no
+        //    such content menu, so the named refusal is counted and the jar stops holding the
+        //    menu at once.
         let empty_answer = part.dispatch(&mut server_host, block_state, &click, false);
         assert_eq!(empty_answer, Some(InteractionResult::Consume));
         {
@@ -1345,10 +1777,7 @@ mod tests {
             let loaded = &guard.jars[0];
             assert_eq!(loaded.row.block_use.uses_ran, 2);
             assert_eq!(loaded.row.block_use.uses_failed, 0);
-            assert_eq!(
-                loaded.row.block_use.unknown_host_calls, 1,
-                "ServerPlayer.initMenu"
-            );
+            assert_eq!(loaded.row.block_use.unknown_host_calls, 0);
             assert_eq!(loaded.row.block_use.menus_opened, 0);
             assert_eq!(loaded.row.block_use.menus_refused, 1);
             let (reason, count) = loaded
@@ -1360,7 +1789,7 @@ mod tests {
                 .expect("one refusal");
             assert_eq!(*count, 1);
             assert!(
-                reason.contains("runes:crafting") && reason.contains("#4007/#4008"),
+                reason.contains("runes:crafting") && reason.contains("not registered with Sunrise"),
                 "unexpected refusal: {reason}"
             );
             assert!(loaded.host.player_open_menu(player_uuid).is_none());
@@ -1368,8 +1797,9 @@ mod tests {
         }
 
         // 3. N more right-clicks: every one refused, and still no menu held and no retain hold
-        //    left behind (#629 review P1 1). The counter is unknown after a refusal (Java
-        //    advanced it, Sunrise didn't), so each later open counts it.
+        //    left behind (#629 review P1 1). Java advanced its counter at each refusal while
+        //    Sunrise's didn't move, but each use starts from Sunrise's (`container_counter`), so
+        //    the counter is never unknown and `nextContainerCounter` never counts (#629's gap).
         for _ in 0..8 {
             let answer = part.dispatch(&mut server_host, block_state, &click, false);
             assert_eq!(answer, Some(InteractionResult::Consume));
@@ -1379,16 +1809,14 @@ mod tests {
         assert_eq!(loaded.row.block_use.menus_refused, 9);
         assert!(loaded.host.player_open_menu(player_uuid).is_none());
         assert_eq!(loaded.host.retained_count(), baseline);
+        assert_eq!(loaded.row.block_use.unknown_host_calls, 0);
         assert_eq!(
             loaded
                 .host
                 .unknown_host_calls()
                 .into_iter()
                 .find(|(key, _)| key.ends_with("#nextContainerCounter()V")),
-            Some((
-                "net/minecraft/server/level/ServerPlayer#nextContainerCounter()V".to_owned(),
-                8
-            ))
+            None
         );
     }
 }
