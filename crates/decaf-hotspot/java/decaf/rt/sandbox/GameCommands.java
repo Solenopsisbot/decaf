@@ -54,11 +54,12 @@ import decaf.rt.sandbox.Policy.Action;
  *     is a call site like any other.
  * <li>A Mixin into Brigadier ({@code @Accessor("root")}): a library target is never woven and
  *     counts (docs/hotspot/mixin.md, "Uncertain classes", {@code unwoven_library_targets}).
+ * <li>Gson, whose reflection reads private fields for the library ({@code LibraryGen}'s one
+ *     {@code setAccessible} allowance): {@code gson.toJson(dispatcher)} wrote the empty tree,
+ *     and a mod's {@code JsonSerializer<RootCommandNode>} was handed the live root (r5b
+ *     re-review B3'). Gson now refuses reflection into Brigadier for a mod, counted
+ *     ({@link GameGson}).
  * </ul>
- * One residual, documented in docs/hotspot/mod-integration.md: Gson's reflective adapter reads
- * private fields for the library ({@code LibraryGen}'s one {@code setAccessible} allowance), so
- * {@code gson.toJson(dispatcher)} serializes the empty tree. It hands out a JSON copy, never the
- * root, and the game's tree (with {@code execute}'s redirect back to the root) has no JSON form.
  *
  * <p>The root gates ({@link #NODE}, {@link #ROOT}) stay: they are what a root that reached a mod
  * some other way would meet.

@@ -3564,6 +3564,95 @@ fn gated_members_cover_the_running_jdk() {
     );
 }
 
+/// r5b re-review m1': `GameCommands.fileInert`'s `StringReader` check (r5 re-review m2), which
+/// no mod can reach end to end once the game's root is out of reach, pinned by a direct Java
+/// check (`FILE_INERT_CHECK`): Brigadier's own `StringReader` is file-inert, a mod's subclass is
+/// not.
+#[test]
+fn file_inert_takes_only_brigadiers_own_string_reader() {
+    let work = work("file-inert");
+    let Some(libs) = mixin_libs() else {
+        return;
+    };
+    let rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt");
+    let sources: Vec<PathBuf> = ["", "sandbox", "logging"]
+        .into_iter()
+        .flat_map(|dir| fs::read_dir(rt.join(dir)).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "java"))
+        .chain([write_source(
+            &work.0,
+            "decaf/rt/sandbox/FileInertCheck.java",
+            FILE_INERT_CHECK,
+        )])
+        .collect();
+    let out = work.0.join("classes-file-inert");
+    fs::create_dir_all(&out).unwrap();
+    // Brigadier is one of the parent's library jars, not a Mixin input.
+    let jars = parent_library_jars(&libs);
+    let entries: Vec<&Path> = jars.iter().map(PathBuf::as_path).collect();
+    let cp = class_path(&entries);
+    javac(&["-cp", &cp], &sources, &out);
+    let run = Command::new("java")
+        .arg("-cp")
+        .arg(format!("{}:{cp}", out.display()))
+        .arg("decaf.rt.sandbox.FileInertCheck")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && stdout.contains("FILE_INERT_OK"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+/// `file_inert_takes_only_brigadiers_own_string_reader`'s check, in package `decaf.rt.sandbox` for
+/// `GameCommands.fileInert`. Here, not under `java/decaf/rt`: it needs Brigadier, and the runtime's
+/// sources (fixtures too, in `bridge::bench`) compile with no library on the class path.
+const FILE_INERT_CHECK: &str = r#"package decaf.rt.sandbox;
+
+import com.mojang.brigadier.StringReader;
+
+/**
+ * r5b re-review m1': {@link GameCommands#fileInert} by its own answers. With the game's root
+ * out of every mod's reach (r5 re-review B2), {@code getRelevantNodes} on the game's tree is
+ * unreachable end to end, so its argument check is pinned here directly: Brigadier's own
+ * {@code StringReader} (or none) is file-inert, a mod's subclass is not (its overrides can touch
+ * files). Prints {@code FILE_INERT_OK}, or throws naming the first wrong answer.
+ */
+public final class FileInertCheck {
+    private FileInertCheck() {}
+
+    private static final String NODE = "com/mojang/brigadier/tree/CommandNode";
+    private static final String DISPATCHER = "com/mojang/brigadier/CommandDispatcher";
+
+    public static void main(String[] args) {
+        check("getRelevantNodes(null)", GameCommands.fileInert(NODE, "getRelevantNodes", new Object[] {null, null}), true);
+        check("getRelevantNodes(StringReader)",
+                GameCommands.fileInert(NODE, "getRelevantNodes", new Object[] {null, new StringReader("tp")}), true);
+        check("getRelevantNodes(a subclass)",
+                GameCommands.fileInert(NODE, "getRelevantNodes", new Object[] {null, new StringReader("tp") {}}), false);
+        check("getChild", GameCommands.fileInert(NODE, "getChild", new Object[] {null, "tp"}), true);
+        check("getRoot", GameCommands.fileInert(DISPATCHER, "getRoot", new Object[] {null}), true);
+        check("parse", GameCommands.fileInert(DISPATCHER, "parse", new Object[] {null, "tp", null}), false);
+        System.out.println("FILE_INERT_OK");
+    }
+
+    private static void check(String what, boolean answer, boolean expected) {
+        if (answer != expected) throw new AssertionError(what + ": fileInert answered " + answer);
+    }
+}
+"#;
+
+/// Writes `text` to `rel` under `dir`, its directories made, and answers the path.
+fn write_source(dir: &Path, rel: &str, text: &str) -> PathBuf {
+    let path = dir.join("src").join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, text).unwrap();
+    path
+}
+
 /// `GatedGen --check` is two-sided, as `LibraryGen --check` is: a committed `GatedMembers`
 /// holding pairs that the JDK and jars no longer produce is stale and fails too. Leaving Guava
 /// out of the jars stands in for a library removed after the last regeneration: its service

@@ -581,6 +581,8 @@ public final class Boundary {
                 // the same call on a mod's own dispatcher or node runs as written.
                 case MODEL -> GameCommands.member(owner, name)
                         ? GameCommands.invoke(owner, name, desc, result, args, this::asWritten)
+                        : GameGson.model(owner, name, desc)
+                        ? GameGson.invoke(owner, args, this::asWritten)
                         : GameMarkers.lookup(owner, name)
                         ? GameMarkers.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args)
                         : MojangLogging.modeled(owner, name, desc)

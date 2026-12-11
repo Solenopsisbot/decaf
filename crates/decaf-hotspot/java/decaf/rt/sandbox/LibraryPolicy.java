@@ -138,6 +138,11 @@ final class LibraryPolicy {
                 // H10 in-game round 4: a read of the game command dispatcher's tree is counted,
                 // per receiver (GameCommands).
                 if (GameCommands.member(owner, name)) yield Action.MODEL;
+                // r5b re-review B3': Gson's reflection never reaches Brigadier or the game's
+                // command classes for a mod (GameGson): its ways to hand Gson a `Gson` run on a
+                // filtered twin, and its ways to build the reflection without one refuse.
+                if (GameGson.refused(owner, name)) yield Action.REFUSE;
+                if (GameGson.model(owner, name, type)) yield Action.MODEL;
                 // A marker lookup by name counts for the names the game links (GameMarkers).
                 if (GameMarkers.lookup(owner, name)) yield Action.MODEL;
                 int slash = owner.lastIndexOf('/');

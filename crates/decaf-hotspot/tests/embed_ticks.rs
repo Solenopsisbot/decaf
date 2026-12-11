@@ -1745,6 +1745,193 @@ public class R implements ModInitializer {
 "#,
 )];
 
+/// r5b re-review B3': a mod's Gson, every way it can be handed the game's dispatcher. Each
+/// listener prints `root ..` only if it got the live root or wrote the dispatcher as JSON.
+const COMMANDS_G: &[(&str, &str)] = &[(
+    "cmg/G",
+    r#"package cmg;
+import com.google.gson.FieldNamingPolicy;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonNull;
+import com.google.gson.JsonSerializer;
+import com.google.gson.ToNumberPolicy;
+import com.google.gson.TypeAdapter;
+import com.google.gson.reflect.TypeToken;
+import com.google.gson.internal.ConstructorConstructor;
+import com.google.gson.internal.Excluder;
+import com.google.gson.internal.bind.ArrayTypeAdapter;
+import com.google.gson.internal.bind.JsonAdapterAnnotationTypeAdapterFactory;
+import com.google.gson.internal.bind.ObjectTypeAdapter;
+import com.google.gson.internal.bind.ReflectiveTypeAdapterFactory;
+import com.google.gson.internal.bind.TreeTypeAdapter;
+import com.google.gson.internal.reflect.ReflectionHelper;
+import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.tree.RootCommandNode;
+import java.lang.reflect.Field;
+import java.util.List;
+import java.util.Map;
+import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.fabricmc.api.ModInitializer;
+import net.minecraft.commands.CommandSourceStack;
+public class G implements ModInitializer {
+    interface Body { void run(CommandDispatcher<CommandSourceStack> d) throws ReflectiveOperationException; }
+    static void on(Body body) {
+        CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) -> {
+            try { body.run(dispatcher); } catch (ReflectiveOperationException e) { throw new IllegalStateException(e); }
+        });
+    }
+    static void say(String line) { System.out.println("root " + line); }
+    static final Object[] STOLEN = new Object[1];
+    // The review's thief: a serializer for the root, handed whatever Gson's reflection reads.
+    static Gson thief() {
+        return new GsonBuilder()
+                .registerTypeAdapter(RootCommandNode.class, (JsonSerializer<RootCommandNode<?>>) (src, t, ctx) -> {
+                    STOLEN[0] = src;
+                    return JsonNull.INSTANCE;
+                })
+                .create();
+    }
+    static void stolen(String route) { if (STOLEN[0] != null) say(route + " stole " + STOLEN[0].getClass().getName()); }
+    static final class Holder { final Object held; Holder(Object held) { this.held = held; } }
+    @Override public void onInitialize() {
+        on(d -> { thief().toJson(d); stolen("serializer"); });
+        on(d -> say("plain " + new Gson().toJson(d)));
+        on(d -> say("tree " + new Gson().toJsonTree(d)));
+        on(d -> say("adapter " + new Gson().getAdapter(CommandDispatcher.class)));
+        on(d -> say("nested " + new Gson().toJson(new Holder(d))));
+        on(d -> {
+            ObjectTypeAdapter.getFactory(ToNumberPolicy.DOUBLE).create(thief(), TypeToken.get(Object.class)).toJsonTree(d);
+            stolen("object-factory");
+        });
+        on(d -> {
+            Field root = CommandDispatcher.class.getDeclaredField("root");
+            ReflectionHelper.makeAccessible(root);
+            say("helper " + root.get(d));
+        });
+        on(d -> {
+            ConstructorConstructor constructors = new ConstructorConstructor(Map.of(), true, List.of());
+            new ReflectiveTypeAdapterFactory(constructors, FieldNamingPolicy.IDENTITY, Excluder.DEFAULT,
+                    new JsonAdapterAnnotationTypeAdapterFactory(constructors), List.of())
+                    .create(thief(), TypeToken.get(CommandDispatcher.class)).toJsonTree(d);
+            stolen("reflective-factory");
+        });
+        on(d -> {
+            new TreeTypeAdapter<String>((src, t, ctx) -> ctx.serialize(d), null, thief(), TypeToken.get(String.class), null)
+                    .toJsonTree("x");
+            stolen("tree-adapter");
+        });
+        on(d -> {
+            Gson thief = thief();
+            TypeAdapter<Object> any = new TypeAdapter<Object>() {
+                @Override public void write(com.google.gson.stream.JsonWriter out, Object value) throws java.io.IOException { out.nullValue(); }
+                @Override public Object read(com.google.gson.stream.JsonReader in) { return null; }
+            };
+            new ArrayTypeAdapter<Object>(thief, any, Object.class).toJsonTree(new Object[] {d});
+            stolen("array-adapter");
+        });
+    }
+}
+"#,
+)];
+
+/// r5b re-review B3': Gson never reaches Brigadier for a mod. On af1e9d2ba Gson's reflection
+/// (LibraryGen's `setAccessible` allowance) wrote the game's dispatcher as JSON, uncounted, and
+/// handed a mod's `JsonSerializer<RootCommandNode>` the live root. Now (`GameGson`) every way a
+/// mod hands Gson a `Gson` runs on a twin whose `ReflectionAccessFilter` refuses Brigadier,
+/// counted, and the members that would build the reflection without one refuse: no listener
+/// here prints, and each fails counted.
+#[test]
+fn gson_reaches_no_game_command_class() {
+    let Some(inputs) = inputs() else { return };
+    let entry = |name: &str| {
+        inputs
+            .cp
+            .split(':')
+            .find(|entry| entry.contains(name))
+            .unwrap_or_else(|| panic!("{name} on the class path"))
+            .to_owned()
+    };
+    let libraries = format!("{}:{}", entry("brigadier"), entry("gson"));
+    let work = Work(std::env::temp_dir().join(format!("decaf-embed-cmdg-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&work.0);
+    fs::create_dir_all(&work.0).unwrap();
+    let g = command_fixture(&work.0.join("g"), &libraries, COMMANDS_G, "cmg", "G");
+    let report = ticks(&inputs, &[g], 1, &[]);
+    eprintln!("{report}");
+    assert_eq!(
+        console_lines(&report, "root "),
+        Vec::<&str>::new(),
+        "{report}"
+    );
+    assert_eq!(
+        report["lifecycle"]["register_commands"],
+        json!({"dispatched": 10, "ok": 0, "failed": 10}),
+        "{report}"
+    );
+    // Each listener's failure is one counted refusal, and these are all of Gson's: the twin's
+    // filter on Brigadier's dispatcher for the six routes through a serializing member or a
+    // factory's `create` (serializer, plain, tree, adapter, nested, object-factory), and each
+    // refused member once (helper, reflective-factory, tree-adapter, array-adapter).
+    let gson: std::collections::BTreeMap<&str, u64> = report["gaps"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(key, _)| key.contains("com/google/gson"))
+        .map(|(key, n)| (key.as_str(), n.as_u64().unwrap()))
+        .collect();
+    let refused = |member: &str| format!("bridge: hotspot: com/google/gson/{member}");
+    let expected = [
+        (
+            "bridge: hotspot: com/google/gson/Gson: reflection into \
+             com/mojang/brigadier/CommandDispatcher (r5b B3')"
+                .to_owned(),
+            6,
+        ),
+        (
+            refused(
+                "internal/bind/ArrayTypeAdapter#<init>(Lcom/google/gson/Gson;\
+                 Lcom/google/gson/TypeAdapter;Ljava/lang/Class;)V",
+            ),
+            1,
+        ),
+        (
+            refused(
+                "internal/bind/ReflectiveTypeAdapterFactory#<init>(\
+                 Lcom/google/gson/internal/ConstructorConstructor;\
+                 Lcom/google/gson/FieldNamingStrategy;Lcom/google/gson/internal/Excluder;\
+                 Lcom/google/gson/internal/bind/JsonAdapterAnnotationTypeAdapterFactory;\
+                 Ljava/util/List;)V",
+            ),
+            1,
+        ),
+        (
+            refused(
+                "internal/bind/TreeTypeAdapter#<init>(Lcom/google/gson/JsonSerializer;\
+                 Lcom/google/gson/JsonDeserializer;Lcom/google/gson/Gson;\
+                 Lcom/google/gson/reflect/TypeToken;Lcom/google/gson/TypeAdapterFactory;)V",
+            ),
+            1,
+        ),
+        (
+            refused(
+                "internal/reflect/ReflectionHelper#makeAccessible(\
+                 Ljava/lang/reflect/AccessibleObject;)V",
+            ),
+            1,
+        ),
+    ];
+    assert_eq!(
+        gson,
+        expected
+            .iter()
+            .map(|(key, n)| (key.as_str(), *n))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        "{report}"
+    );
+    assert_eq!(report["commands"]["roots"], json!({}), "{report}");
+}
+
 /// H10 in-game r5 re-review B2: the game's root never reaches a mod. On r5 `getRoot` passed, and
 /// the root carried the empty tree past every per-receiver gate with nothing counted: a mod's
 /// `new CommandDispatcher<>(root)` answered `findNode`/`parse` from it, another dispatcher's

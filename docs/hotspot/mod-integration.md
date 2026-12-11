@@ -1572,9 +1572,10 @@ blocked on four findings. They're fixed on top of 79fd8eef0, which stays as it w
   - **Mixin.** A Mixin targeting `CommandDispatcher` is a library target: counted, not woven
     (`unwoven_library_targets`, `mixin.md`);
   - **other objects.** No other game object the sandbox hands a mod holds the root.
-  - **Residual.** LibraryGen's one `setAccessible` allowance is Gson's. `gson.toJson(dispatcher)`
-    serializes the empty tree's fields as JSON. It hands out no node, so nothing can be read or
-    changed through it, but the text is the empty tree's, uncounted.
+  - **Gson.** *Corrected by the r5b re-review (B3′).* This said Gson, LibraryGen's one
+    `setAccessible` allowance, only wrote the empty tree as JSON and handed out no node. That was
+    wrong. Gson's reflection handed a mod's `JsonSerializer<RootCommandNode>` the live root,
+    uncounted. It's closed in "The r5b re-review's fixes" below.
 
   The per-receiver gates stay (`getChild`, `getChildren`, `getRelevantNodes`, the dispatcher's
   reads): they're what a node of the game's tree reached some way not listed above would hit.
@@ -1618,6 +1619,7 @@ blocked on four findings. They're fixed on top of 79fd8eef0, which stays as it w
   - m1: an empty argument name is accepted. Sunrise's parser at the pin takes `<:word>`.
   - m2: `getRelevantNodes` is file-inert only with Brigadier's own `StringReader`. A mod's subclass
     can override its reads. With B2 no mod reaches a game node, so this has no end-to-end test.
+    It has a unit test since r5b (m1′, below).
   - m3: a cycle is counted once, as `a cycle back to a node on its own path`, not unrolled to the
     depth limit.
   - m4: a node with a null name is counted and left out, not read as `""`.
@@ -1661,7 +1663,87 @@ test, the engine's tests, both clippies and fmt, and all of them pass.
 | m4: a null name reads as `""` | `the_empty_dispatcher_counts_what_vanilla_would_answer`, on its `commands.gaps` assertion |
 
 There's no revert proof for m1 (the empty name is accepted, which the usages test pins as
-`emptyarg <:word>`) or m2 (unreachable end to end, see above).
+`emptyarg <:word>`). m2 got its revert proof in r5b (m1′, below).
+
+### The r5b re-review's fixes
+
+The Neon re-review of af1e9d2ba (`hj-scratch/ingame-r5b-rereview-2026-12-11.md`) blocked on
+B1′, B2′ and B3′. The fixes sit on top of af1e9d2ba, which stays as it was.
+
+- **B1′ and B2′ belong to gamemodels r22.** The review saw World 1's `ServerLevel` (in
+  `START_LEVEL_TICK`) and World 1's `minecraft:enchantment` registry (through
+  `registryAccess().lookupOrThrow`) handed to World 2, with nothing counted. Both end with the
+  server. Releasing them is one rule shared with r22: r22's `horizon_native_java::ends_with_the_server`
+  in `game_object.rs`, which `bridge::ends_with_the_server` delegates to once r22 is under this
+  branch. That rule names levels and the per-world registries. The fix lands with r22, not as a
+  second copy here.
+- **B3′: Gson never reaches Brigadier for a mod.** Gson is a library. It runs untouched, and
+  LibraryGen lets it `setAccessible`, so a mod can serialize its own classes. The review's
+  serializer showed what that allowance reached:
+  `new GsonBuilder().registerTypeAdapter(RootCommandNode.class, s).create().toJson(dispatcher)`.
+  Gson read the game's dispatcher reflectively and handed `s` the live root, uncounted. Now
+  (`GameGson`):
+  - **The twin.** Some mod calls get the mod's `Gson` swapped for a twin before they run: a
+    serializing `Gson` member (`toJson`, `toJsonTree`, `getAdapter`, `getDelegateAdapter`), and
+    any factory's `create(Gson, TypeToken)`, which is how a factory reaches Gson's reflective
+    adapters. The twin is `newBuilder().addReflectionAccessFilter(..)`. It keeps the same
+    configuration, including the mod's own adapters and filters, plus one filter evaluated
+    first. That filter refuses reflection into `com.mojang.brigadier` and
+    `net.minecraft.commands`, counted. Gson asks the filter before it reads a class's fields or
+    calls its constructor, so a dispatcher anywhere in the object graph (inside a mod's own
+    object too) is refused before any adapter sees what it holds. Each `Gson` gets one twin. The
+    runtime compiles without Gson on its class path, so `GameGson` names no Gson type. It
+    builds the twin reflectively, from the mod's own `Gson`'s class loader, and the filter is a
+    `Proxy` of Gson's `ReflectionAccessFilter`.
+  - **Refused members.** Some Gson members build reflection with no `Gson` to swap, or with one
+    the twin would have to reach inside. These are refused, counted:
+    `ReflectionHelper#makeAccessible`/`tryMakeAccessible` and the constructors of
+    `ReflectiveTypeAdapterFactory`, `TreeTypeAdapter` and `ArrayTypeAdapter`.
+  - **Why not drop the allowance?** Every mod that serializes its own config classes with Gson
+    would break.
+  - **Residual (stricter than the game).** A mod can't serialize its own `CommandDispatcher`, or
+    any other Brigadier object, reflectively either. A mod's `TypeAdapterFactory` is handed the
+    twin, not the mod's `Gson`: same configuration, different identity.
+  - **The test.** `gson_reaches_no_game_command_class` (`embed_ticks`) runs ten listeners. Each
+    prints `root ..` only if it got the root or its JSON. The ten routes:
+    - the review's serializer;
+    - `toJson`, `toJsonTree` and `getAdapter` on a plain `Gson`;
+    - the dispatcher nested in the mod's own object;
+    - `ObjectTypeAdapter`'s factory `create`d with the serializer's `Gson`;
+    - `ReflectionHelper#makeAccessible` on the dispatcher's field;
+    - a `ReflectiveTypeAdapterFactory`, a `TreeTypeAdapter` and an `ArrayTypeAdapter` built by
+      the mod.
+
+    None prints, and all ten fail, counted. The gaps are pinned exactly: the filter 6 times, and
+    each refused member once.
+- **m1′: m2 has a unit test.** `file_inert_takes_only_brigadiers_own_string_reader` (`mixin.rs`)
+  runs a Java check (`FILE_INERT_CHECK`, in the test: it needs Brigadier, and the runtime's
+  sources compile with no library on the class path) against `GameCommands.fileInert`:
+  - `getRelevantNodes` with no reader, or with Brigadier's own `StringReader`, is file-inert. With
+    a mod's subclass it isn't;
+  - `getChild` and `getRoot` are file-inert. `parse` isn't.
+
+Each mutation below fails the named test on an assertion. The unmutated tests passed in the same
+box (`h10r2/rev10.sh`).
+
+| Mutation | Fails |
+|---|---|
+| B3′: no twin (`GameGson.model` answers false) | `gson_reaches_no_game_command_class`: six listeners print the root or its JSON (serializer, plain, tree, adapter, nested, object-factory) |
+| B3′: the twin's filter decides nothing | the same test, the same six |
+| B3′: nothing refused (`GameGson.refused` answers false) | the same test: three print the root (helper, tree-adapter, array-adapter). The reflective factory still fails, but only by accident. Building its adapter asks the twin for the adapter of the dispatcher's `consumer` field, and the filter refuses that field's type, Brigadier's `ResultConsumer` |
+| m1′: m2 takes any `StringReader` subclass | `file_inert_takes_only_brigadiers_own_string_reader`: `FileInertCheck` ends without `FILE_INERT_OK` |
+
+Gates on the final tree: the `decaf-hotspot` suite, 25 binaries, 260 passed, 0 failed, 3
+ignored, plus the crate's clippy and fmt (`h10r2/hs.sh`). `GatedGen --check` passes, and
+`GatedMembers` is unchanged. The mod with `decaf_hotspot` (`h10r2/mhs.sh`) passes too: the
+vendor check, py tests, `vendor_hotspot` self-test/gen/check, clippy and the engine's tests. That
+box ran before m1′'s check moved from `java/decaf/rt/sandbox/fixtures/` into `tests/mixin.rs`,
+which no mod gate reads.
+
+A first run failed 57 tests. The runtime's Java must compile with no library on its class path
+(`sandbox.rs`, `fabric_entrypoints.rs` and `bridge::bench` build it that way, fixtures included).
+`GameGson` imported Gson and the m1′ fixture imported Brigadier. Hence the reflective twin, and
+the check living in the test.
 
 ## Packaging
 
