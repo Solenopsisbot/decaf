@@ -73,6 +73,11 @@ public class ModClassLoader extends URLClassLoader {
     private final ShimFields fullFields;
     private final ClassInputs inputs = new ClassInputs(this::getResource, this::openResource);
     private final Rewrite sandbox = new Rewrite(inputs);
+    /**
+     * Realpack-r22: sites the pack's class tweakers make run on Fabric but that would throw on
+     * the vanilla-flagged shim surface (docs/hotspot/fabric.md, "Class tweakers").
+     */
+    private final decaf.rt.sandbox.TweakSites tweaks = new decaf.rt.sandbox.TweakSites(inputs, this::isShim);
     private final RewriteCache rewriteCache;
     private final ClassFile plainClassFile = ClassFile.of();
     private final java.util.concurrent.ConcurrentHashMap<ClassDesc, ClassHierarchyResolver.ClassHierarchyInfo> hierarchyCache =
@@ -371,6 +376,7 @@ public class ModClassLoader extends URLClassLoader {
             byte[] rawGen = generateClass(name);
             if (rawGen == null) throw new ClassNotFoundException(name);
             byte[] generated = timedTransform(rawGen);
+            refuseUntweakedDefinition(generated);
             return timedDefine(name, generated, generated != rawGen);
         }
         byte[] bytes;
@@ -407,7 +413,18 @@ public class ModClassLoader extends URLClassLoader {
             Scale.end(Scale.REWRITE);
         }
         transformNanos += System.nanoTime() - t0;
+        refuseUntweakedDefinition(bytes);
         return timedDefine(name, bytes, bytes != woven);
+    }
+
+    /**
+     * Realpack-r22: a mod class Java would refuse to define here (it extends a final game class,
+     * say) but Fabric defines, because a class tweaker opens the game class. Refused by name
+     * instead of an uncounted IncompatibleClassChangeError.
+     */
+    private void refuseUntweakedDefinition(byte[] bytes) {
+        String why = tweaks.refusedDefinition(bytes);
+        if (why != null) throw Bridge.refuse(why);
     }
 
     /** H9: {@link #transform(byte[])} as the REWRITE phase. */
@@ -517,6 +534,7 @@ public class ModClassLoader extends URLClassLoader {
     public void releaseStartupCaches() {
         rewriteCache.releaseMemory();
         sandbox.clearTransientCaches();
+        tweaks.clearTransientCaches();
         inputs.clearTransientCaches();
         if (fullFields != null) fullFields.clearTransientCaches();
         hierarchyCache.clear();
@@ -715,6 +733,7 @@ public class ModClassLoader extends URLClassLoader {
      */
     protected Set<String> rewrittenMethods(ClassModel cm) {
         Set<String> methods = null;
+        String caller = cm.thisClass().asInternalName();
         for (MethodModel mm : cm.methods()) {
             var opt = mm.code();
             if (opt.isEmpty()) continue;
@@ -725,7 +744,8 @@ public class ModClassLoader extends URLClassLoader {
                         || e instanceof InvokeDynamicInstruction idi && (isLambda(idi) || sandbox.needsInvokeDynamic(idi))
                         || e instanceof InvokeInstruction call
                             && (fullFields != null && fullFields.routedOwner(call) != null || sandbox.needsInvoke(call))
-                        || e instanceof FieldInstruction fi && rewritesField(fi)) {
+                        || e instanceof FieldInstruction fi && rewritesField(fi)
+                        || tweakPlan(caller, e) != null) {
                     found = true;
                     break;
                 }
@@ -773,6 +793,15 @@ public class ModClassLoader extends URLClassLoader {
         return shims.containsKey(owner) && !enumConstants.contains(owner + "." + fi.name().stringValue());
     }
 
+    /**
+     * Realpack-r22: {@link decaf.rt.sandbox.TweakSites#plan}. A field access the shim routes
+     * through its generated accessor ({@link ShimFields#resolve}) is planned the same way: the
+     * accessor has the field's own access flags, so it fails where the field would.
+     */
+    private decaf.rt.sandbox.TweakSites.Plan tweakPlan(String caller, CodeElement e) {
+        return tweaks.mayPlan(e) ? tweaks.plan(caller, e) : null;
+    }
+
     static boolean isLambda(InvokeDynamicInstruction idi) {
         DirectMethodHandleDesc bsm = idi.bootstrapMethod();
         return bsm.owner().descriptorString().equals("Ljava/lang/invoke/LambdaMetafactory;")
@@ -804,6 +833,13 @@ public class ModClassLoader extends URLClassLoader {
         // A refused constructor can make a local slot unreachable. Keep line numbers.
         if (coe instanceof java.lang.classfile.instruction.LocalVariable ||
                 coe instanceof java.lang.classfile.instruction.LocalVariableType) return;
+        // Realpack-r22: a site a class tweaker makes run on Fabric is counted or refused here,
+        // before any other rewrite of it.
+        var tweak = tweakPlan(source.substring(0, source.lastIndexOf('#')), coe);
+        if (tweak != null) {
+            decaf.rt.sandbox.TweakSites.emit(cob, coe, tweak);
+            return;
+        }
         if (sandbox.rewrite(cob, coe)) return;
         if (coe instanceof InvokeInstruction call && fullFields != null) {
             String symbolic = fullFields.routedOwner(call);

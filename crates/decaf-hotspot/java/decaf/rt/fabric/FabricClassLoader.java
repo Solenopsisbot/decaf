@@ -146,6 +146,17 @@ final class FabricClassLoader extends ModClassLoader {
     final Weaving weaving;
 
     /**
+     * Realpack-r22: the rewrite cache's context with the pack's class-tweaker table
+     * ({@link decaf.rt.sandbox.Tweaks#read}), which decides which sites are counted. An empty
+     * table leaves the context as it was.
+     */
+    private static String tweakContext(String weave, String tweaks) {
+        if (tweaks.isEmpty()) return weave;
+        return decaf.rt.sandbox.ClassInputs.digest(("tweaks\n" + weave + "\n" + tweaks)
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    /**
      * @param weaveRefused classes H5a refuses because a selected weave changes them (H7)
      * @param weaveCounted classes H5a counts for the same reason
      * @param pluginCounted classes whose static state only an interpreted config plugin set
@@ -159,7 +170,8 @@ final class FabricClassLoader extends ModClassLoader {
     FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted, String[] weaveRefused,
             String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows) throws IOException {
         // H7: the weave context names the rewrite cache file (docs/hotspot/mixin.md, "Load path").
-        super(jars, facts, FabricClassLoader.class.getClassLoader(), Weaving.context(side, mixinRows));
+        super(jars, facts, FabricClassLoader.class.getClassLoader(),
+                tweakContext(Weaving.context(side, mixinRows), decaf.rt.sandbox.Tweaks.read(jars)));
         String[][] lists = {refused, counted, weaveRefused, weaveCounted, pluginCounted};
         int total = 0;
         for (String[] list : lists) total += list.length;

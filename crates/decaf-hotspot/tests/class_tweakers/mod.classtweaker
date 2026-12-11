@@ -1,0 +1,12 @@
+classTweaker	v1	official
+# A private static method (Jade's GameRules.registerInteger).
+accessible method game/Rules registerInteger (Ljava/lang/String;I)I
+transitive-mutable field game/Rules SLOT Ljava/lang/Object;
+accessible field game/Rules label Ljava/lang/String;
+accessible method game/Entity tick ()V
+extendable method game/Entity age ()I
+accessible class game/Secret
+accessible method game/Secret <init> ()V
+extendable class game/Sealed
+transitive-inject-interface game/Item fixture/Extra
+extend-enum game/Mode C

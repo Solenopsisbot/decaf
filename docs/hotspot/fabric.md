@@ -346,6 +346,65 @@ time and attribute calls (the counts must be equal, with three `getLastModifiedT
 because a counted `FileTime` cannot be a placeholder: it is a refusal, and the report keeps the entrypoint's first one. `a_second_launch_in_the_jvm_reads_its_own_jar` plays two launches' resets in one JVM
 around a jar replaced in between, and expects the new bytes and the old file system closed.
 
+### Class tweakers
+
+Knot applies every selected mod's access widener or class tweaker (`fabric.mod.json` `accessWidener`, either header) to the game classes as it loads them: `FabricLoaderImpl.loadClassTweakers` reads the files, and `ClassTweakerImpl` chains the access-widener, interface-injection and enum-extension visitors. Decaf's game classes are the shim surface. Its builder applies Fabric API's own tweakers ([shims.md](shims.md)), and a pack mod's only when it is passed with `--fabric-pack`. The shared surface therefore keeps vanilla access for every other mod's rows. Jade widens the private `GameRules.registerInteger`. On the shared surface the call raises `IllegalAccessError`. Real Fabric never hits that error, and a mod that catches it would run clean on a wrong answer.
+
+Since realpack-r22, `decaf.rt.sandbox.Tweaks` reads the selected jars' tweakers under Fabric Loader 0.20.1's rules:
+- the header is `accessWidener` or `classTweaker`, `v1` or `v2`, and the namespace must be `official`;
+- `#` comments are dropped, and tokens split on spaces and tabs;
+- a `transitive-` prefix is applied the same as the plain row.
+
+A file Knot would not read refuses the launch by name, as Knot does. The table's digest is part of the rewrite cache's context.
+
+`TweakSites` plans each site of a mod class that the JVM would fail on the surface but that runs on Fabric because some row changes the game class. It works from the shim's real flags, so a row the surface already carries plans nothing:
+- **Widened member.** A call or field access that the mod's class may not make under the member's vanilla access, and that an `accessible` or `extendable` row widens, is counted: `owner#name desc`, answered as any counted call is. A constructor is refused. A protected instance member reached through another receiver counts too (JVMS 4.10.1.8: the verifier would reject the class).
+- **Mutable field.** A write to a final field that a `mutable` row opens is counted.
+- **Opened class.** A reference to a non-public game class that a class row opens counts on a member call or field access. It refuses on `new`, a cast or a class constant.
+- **Opened definition.** A mod class Java cannot define is refused before it is defined: it extends a final or non-public game class, or overrides a final game method, and a row opens that class or method.
+- **Injected interface.** A call that resolves only through an injected interface's method is counted. A call, cast or `instanceof` through such an interface guards the receiver: a game object whose shim lacks the interface is refused instead of an `IncompatibleClassChangeError` or `ClassCastException`.
+- **Extended enum.** An `extend-enum` constant counts, and so do `values()` and `valueOf` of its enum, which would miss it.
+- **Method handle.** A method-handle constant that would need any of the above is refused, since a handle cannot be counted in place.
+
+A site that no row changes is left alone. Real Fabric fails it the same way.
+
+`tests/class_tweakers.rs` runs each case with the tweaker and again without it. The second run is the behaviour before r22: the raw error, or, for a caught error and for `values()`, a clean run nothing counted.
+
+Over the settled 198, 84 mods ship a tweaker, 10,459 rows in all, every one in `official`. By kind:
+
+| Kind | Rows |
+|---|---:|
+| `mutable field` | 4,231 |
+| `transitive-accessible method` | 2,861 |
+| `accessible field` | 1,122 |
+| `transitive-accessible field` | 642 |
+| `accessible method` | 510 |
+| `inject-interface`, both forms | 453 |
+| `accessible class` | 390 |
+| `transitive-accessible class` | 87 |
+| `extendable method` | 78 |
+| `transitive-extendable method` | 47 |
+| `extendable class` | 29 |
+| `transitive-mutable field` | 7 |
+| `extend-enum` (farmers-delight-refabricated) | 2 |
+
+The largest files by row count:
+
+| Mod | Rows |
+|---|---:|
+| supermartijn642s-core-lib | 4,136 |
+| distanthorizons | 2,029 |
+| fabric-api, nested modules included | 1,001 |
+| puzzles-lib | 821 |
+| sodium | 466 |
+| architectury-api | 235 |
+| advanced-loot-info | 177 |
+| c2me-fabric | 101 |
+| fusion-connected-textures | 99 |
+| jade | 89 |
+
+Applying the rows to the surface, so that the widened member behaves as on Fabric, is the next step. One route is a pack-specific surface built with every selected mod's `--fabric-pack`.
+
 ## Per-jar comparison
 
 Each row summarizes three fresh processes per runtime on x86-64 agentbox standard-4 with Temurin 25.0.5+8 and the shared H3 Fabric surface. S runs `main,server`, C runs `main,client`. The client role applies to a client-only root or a root declaring client without main. Each root runs with its declared libraries. All 120 HotSpot processes exited with status zero. The three repetitions agreed on verdict, registration sequence and call multiplicities.
