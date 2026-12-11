@@ -112,6 +112,11 @@ pub struct State {
     /// Whether the facts hold an exact shim for every loader class HotSpot hands out
     /// (`loader/exact.rs`): the same gate the launcher used to turn the exact surface on.
     loader_exact: bool,
+    /// The exact class of the running server's object (`game/server`), once an embedder has
+    /// said which server runs ([`State::set_server_class`]): `IntegratedServer` in a single
+    /// player game, `DedicatedServer` on a dedicated server. Until then the server has no
+    /// Java object (it refuses, as before: `MinecraftServer` is abstract).
+    server_class: Option<&'static str>,
     /// Strong JVM roots for handles whose real-game counterparts are strongly reachable
     /// for the session (static `final` fields, registered registry contents, loader singletons,
     /// and Fabric's exact per-run container/metadata/origin objects), keyed by bridge handle ID.
@@ -419,6 +424,13 @@ fn with_thread<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// [`with_thread`] for a unit test that opens a session with [`install`] and no JVM: `f` runs
+/// with the calling thread admitted, as a session's thread is inside [`scope`].
+#[cfg(test)]
+pub(crate) fn admitted<R>(f: impl FnOnce() -> R) -> R {
+    with_thread(f)
+}
+
 fn check_thread() -> Result<(), Fail> {
     match THREAD_CONTEXT.get() {
         ThreadContext::Ready => Ok(()),
@@ -492,13 +504,30 @@ pub fn register(env: &mut JNIEnv) -> Result<(), String> {
 /// A tick boundary for the model session: it stores its state, the interpreter
 /// runs its ordinary collection check, and the next tick adopts what survives.
 /// Call it between ticks, when no native is running.
+///
+/// A store that fails (the resident heap past `MAX_RESIDENT_BYTES`, `_FIELDS` or
+/// `_ARRAYS`, say) is counted in the session's host under [`COLLECTION_POINT_FAILED`]
+/// before the error goes back (H10 in-game review B1): the error alone reached only a
+/// log line, and a pack with no other count read clean.
 pub fn collection_point() -> Result<(), String> {
     with_active_state(|state| {
-        state.backend.collection_point()?;
+        if let Err(fail) = state.backend.collection_point() {
+            state
+                .backend
+                .host()
+                .note_unknown_game_hook(COLLECTION_POINT_FAILED);
+            return Err(fail);
+        }
         Ok(())
     })
     .map_err(|fail| format!("collection point: {fail:?}"))
 }
+
+/// The count of a failed collection point, one per failure ([`collection_point`]). One key
+/// whatever the reason, so a pack that fails every tick keeps one row; the reason is in the
+/// error the caller logs.
+pub const COLLECTION_POINT_FAILED: &str =
+    "hotspot: collection point failed: the model session's store was refused";
 
 /// Record a refusal that Java constructed: `decaf.rt.Refused` logs itself when it is
 /// created, so a refusal thrown by rewritten mod code is counted like one from a
@@ -682,6 +711,7 @@ impl State {
             attachment_handlers: HashMap::new(),
             model_pins: BTreeMap::new(),
             loader_exact,
+            server_class: None,
             session_pins: BTreeMap::new(),
             deferred_pins: BTreeMap::new(),
             initialized: HashSet::new(),
@@ -992,6 +1022,42 @@ impl State {
         self.handles.id(value).and_then(|id| self.pinned_object(id))
     }
 
+    /// Say which server runs, so the server's handle (`game/server`) crosses as the exact
+    /// object vanilla 26.3 hands a mod: an `IntegratedServer` in a single player game, a
+    /// `DedicatedServer` on a dedicated server (H10 in-game round 2). Neither overrides
+    /// `toString`, `equals` or `hashCode`, so the object has `Object`'s identity semantics, and
+    /// it is pinned for the session ([`Self::should_session_pin`]): the game holds its server
+    /// for the server's whole life, and an embedder's session lasts one server.
+    ///
+    /// The class is fixed once said: one session never sees both kinds of server, and a
+    /// server object of one class must not change class. Saying the other one is refused
+    /// with the reason, and the class said first stays.
+    pub fn set_server_class(&mut self, dedicated: bool) -> Result<(), String> {
+        let class = if dedicated {
+            DEDICATED_SERVER
+        } else {
+            INTEGRATED_SERVER
+        };
+        match self.server_class {
+            None => {
+                self.server_class = Some(class);
+                Ok(())
+            }
+            Some(said) if said == class => Ok(()),
+            Some(said) => Err(format!(
+                "the session's server is a {said}; a firing named a {class}"
+            )),
+        }
+    }
+
+    /// The exact class `handle` crosses as when it is the running server's
+    /// ([`Self::set_server_class`]).
+    fn exact_server_class(&self, handle: &HostRef) -> Option<&'static str> {
+        (handle.kind() == HostKind::GameSingleton && handle.key() == SERVER_KEY)
+            .then_some(self.server_class)
+            .flatten()
+    }
+
     /// Strongly pin the canonical Java object for `id` in [`Self::session_pins`] for the
     /// lifetime of this session so GC cannot collect and re-mint it with a new identity.
     pub(crate) fn pin_for_session(
@@ -1021,6 +1087,11 @@ impl State {
             return false;
         };
         if session_pinned_kind(self.loader_exact, handle.kind()) {
+            return true;
+        }
+        // The running server: `EXACT_SHIM_IDENTITY_OBJECT`'s `PinPolicy::Always` for its
+        // class, which the handle itself does not name (`HostRef::class` is `None`).
+        if self.exact_server_class(handle).is_some() {
             return true;
         }
         if let Some(exact) = handle.class()
@@ -2070,6 +2141,10 @@ impl State {
                         )));
                     }
                 }
+            } else if let Some(server) = self.exact_server_class(handle) {
+                // The running server, once an embedder said which (`set_server_class`): the
+                // exact shim, never a carrier of the abstract `MinecraftServer`.
+                exact_concrete_shim = Some(server);
             } else if let Some(exact) = handle.class()
                 && self.facts.class(exact).is_some_and(|s| s.is_enum)
             {
@@ -3807,6 +3882,14 @@ enum Pending {
     },
 }
 
+/// The running server's handle key (`horizon_native_java::events`' `SERVER`, a
+/// `HostKind::GameSingleton`).
+const SERVER_KEY: &str = "game/server";
+/// The running server's exact class in a single player game.
+const INTEGRATED_SERVER: &str = "net/minecraft/client/server/IntegratedServer";
+/// The running server's exact class on a dedicated server.
+const DEDICATED_SERVER: &str = "net/minecraft/server/dedicated/DedicatedServer";
+
 /// The package of the classes `decaf.rt.Placeholders` generates, as an internal name.
 const PLACEHOLDER_PACKAGE: &str = "decaf/rt/placeholder/";
 
@@ -3985,6 +4068,21 @@ fn session_pinned_kind(loader_exact: bool, kind: HostKind) -> bool {
 /// Every entry carries an explicit [`PinPolicy`] stating where its real-game counterpart is
 /// strongly reachable (or why it is weak/unpinned in the real game).
 pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
+    // The running server (`State::set_server_class`), H10 in-game round 2.
+    ExactShimEntry {
+        class: INTEGRATED_SERVER,
+        pin: PinPolicy::Always(
+            "pinned: the game holds its server for the server's life, and a session lasts one server",
+        ),
+        why: "javap 26.3 client jar: super=MinecraftServer -> ReentrantBlockableEventLoop -> BlockableEventLoop -> Object, all shims; no toString/equals/hashCode on any; non-shim interfaces Executor and AutoCloseable (via TaskScheduler) declare no defaults",
+    },
+    ExactShimEntry {
+        class: DEDICATED_SERVER,
+        pin: PinPolicy::Always(
+            "pinned: the game holds its server for the server's life, and a session lasts one server",
+        ),
+        why: "javap 26.3 server jar: super=MinecraftServer -> ReentrantBlockableEventLoop -> BlockableEventLoop -> Object, all shims, plus ServerInterface (a shim); no toString/equals/hashCode on any; non-shim interfaces Executor and AutoCloseable declare no defaults",
+    },
     ExactShimEntry {
         class: "net/fabricmc/loader/impl/ModContainerImpl",
         pin: PinPolicy::Always(
@@ -5051,6 +5149,16 @@ extern "system" fn is_shim(
     })
 }
 
+/// Whether `internal` (`net/minecraft/Foo`) is a shim class of the active session's facts, as
+/// `Carriers.isShimClass` answers Java: an embedder's question that holds no state borrow.
+pub fn is_shim_class(internal: &str) -> bool {
+    ACTIVE_FACTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|facts| facts.contains_class(internal))
+}
+
 /// `Carriers.isShimClass`: check whether `internal_name` is a shim class in the active
 /// session's `Facts` mirror (short-held `ACTIVE_FACTS` mutex, separate from `STATE`).
 extern "system" fn carrier_is_shim_class(
@@ -5573,6 +5681,53 @@ mod lock_tests {
 }
 
 #[cfg(test)]
+mod server_class_tests {
+    //! H10 in-game round 2: the running server's handle crosses as the exact server class an
+    //! embedder said, pinned for the session; no JVM (the allocation is `embed_ticks.rs`'s).
+    use super::*;
+
+    fn server() -> HostRef {
+        HostRef::new(HostKind::GameSingleton, SERVER_KEY)
+    }
+
+    #[test]
+    fn the_server_is_the_class_said_first_and_pinned() {
+        let mut state = State::new(StdHost::new(), Facts::default());
+        // Until an embedder says, the server has no exact class.
+        assert_eq!(state.exact_server_class(&server()), None);
+        state.set_server_class(false).unwrap();
+        assert_eq!(state.exact_server_class(&server()), Some(INTEGRATED_SERVER));
+        assert!(state.should_session_pin(&Value::Host(server())));
+        // Said again: unchanged. The other kind: refused, the first stays.
+        state.set_server_class(false).unwrap();
+        let refused = state.set_server_class(true).unwrap_err();
+        assert!(refused.contains(DEDICATED_SERVER), "{refused}");
+        assert_eq!(state.exact_server_class(&server()), Some(INTEGRATED_SERVER));
+        // Only the server's handle: another singleton keeps no server class.
+        let other = HostRef::new(HostKind::GameSingleton, "game/player-list");
+        assert_eq!(state.exact_server_class(&other), None);
+        let mut dedicated = State::new(StdHost::new(), Facts::default());
+        dedicated.set_server_class(true).unwrap();
+        assert_eq!(
+            dedicated.exact_server_class(&server()),
+            Some(DEDICATED_SERVER)
+        );
+    }
+
+    #[test]
+    fn both_server_classes_are_on_the_identity_allow_list_and_always_pinned() {
+        for class in [INTEGRATED_SERVER, DEDICATED_SERVER] {
+            let entry = exact_shim_entry(class).expect("allow-listed");
+            assert!(matches!(entry.pin, PinPolicy::Always(_)), "{class}");
+            assert!(
+                EXACT_SHIM_IDENTITY_OBJECT.iter().any(|e| e.class == class),
+                "{class}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod upcall_allocation_floor_tests {
     //! r14 review M2: the bridge's own upcall counter (`Backend::next_object`, for host models
     //! that number jar objects on an upcall: `Vec2.ZERO`) numbers from the model session's
@@ -5761,5 +5916,38 @@ mod session_pin_tests {
             true,
             HostKind::FabricEntrypointContainer
         ));
+    }
+}
+
+#[cfg(test)]
+mod collection_point_tests {
+    //! H10 in-game review B1: a collection point whose store fails counts in the session's host.
+
+    use super::*;
+
+    #[test]
+    fn a_failed_collection_point_is_counted_in_the_host() {
+        let host = StdHost::default();
+        let facts = crate::facts::Facts::read("facts/fabric.txt").unwrap();
+        let mut state = State::try_new(host, facts).unwrap();
+        // Past `MAX_RESIDENT_ARRAYS` (8,192) retained arrays: the store refuses.
+        for _ in 0..9_000 {
+            let array = state
+                .backend
+                .model_context()
+                .array("[B", vec![Value::Int(1)])
+                .unwrap();
+            state.backend.host().retain(&array);
+        }
+        let _installation = install(state);
+        let error = collection_point().expect_err("the store is over its bound");
+        assert!(error.contains("arrays"), "{error}");
+        let counted =
+            with_active_state(|state| Ok(state.backend.host().unknown_host_calls())).unwrap();
+        assert_eq!(
+            counted,
+            [(format!("bridge: {COLLECTION_POINT_FAILED}"), 1)],
+            "{error}"
+        );
     }
 }

@@ -70,8 +70,182 @@ pub struct FabricStart {
     pub ran: usize,
     /// Every declaration, bootstrap callback or loader check that failed, with its reason.
     pub failures: Vec<String>,
+    /// What each of [`Self::failures`] traces back to, in the same order (H10 in-game round 2:
+    /// vanilla boots the pack with no failed entrypoint, so every failure is Decaf's, and each
+    /// must trace to a Decaf count or refusal).
+    pub causes: Vec<FailureCause>,
     /// Whether a selected nested jar contributed an entrypoint (H8's field).
     pub nested_entrypoints: bool,
+}
+
+/// What one start failure traces back to ([`FabricStart::causes`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FailureCause {
+    /// Decaf did not run the entrypoint, and said why: the bootstrap or the loader's checks
+    /// failed, its plan refused it, or its language adapter is not supported.
+    NotRun,
+    /// A refusal was raised to Java while it ran (`State::raised`): a `decaf.rt.Refused`, the
+    /// use of a counted call's placeholder, a counted opaque result.
+    Refused,
+    /// The failure's cause chain roots in a `decaf.rt.Refused` raised before the entrypoint
+    /// ran ([`refused_in_chain`]). The usual shape: a library's class initializer was refused
+    /// in an earlier entrypoint, and the JVM answers every later user of the class with
+    /// `NoClassDefFoundError: Could not initialize class X`, whose cause keeps the original
+    /// refusal (`ExceptionInInitializerError: Exception decaf.rt.Refused: ...`). Greedy-188 has
+    /// 13: 11 under Puzzles Lib's `ProxyImpl`, Farmer's Delight's `ModBlocks` and libjf-web's
+    /// `JfWeb`.
+    RefusedEarlier,
+    /// A `LinkageError` that names a member of a shim class, a class the shims should hold, or
+    /// was thrown inside a shim or Decaf's runtime: the shims lack what the real game has. It
+    /// is counted in the host under `bridge: hotspot: shim gap: <error>` ([`shim_gap`]).
+    ShimGap(String),
+    /// Neither: nothing ties the failure to a Decaf count. `counted` says whether the host
+    /// counted calls while it ran (an unknown call answered nothing, say), which may be its
+    /// cause but is not shown to be.
+    Untraced { counted: bool },
+}
+
+impl FailureCause {
+    /// The cause's name in a report: `not_run`, `refused`, `refused_earlier`, `shim_gap` or `untraced`
+    /// (`untraced_after_counts` when the host counted calls during the entrypoint).
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::NotRun => "not_run",
+            Self::Refused => "refused",
+            Self::RefusedEarlier => "refused_earlier",
+            Self::ShimGap(_) => "shim_gap",
+            Self::Untraced { counted: false } => "untraced",
+            Self::Untraced { counted: true } => "untraced_after_counts",
+        }
+    }
+}
+
+/// The `LinkageError`s the JVM throws when a class lacks what its user was compiled against.
+/// `ExceptionInInitializerError` is not one here: `Driver.describe` reports its cause.
+const LINKAGE_ERRORS: &[&str] = &[
+    "java.lang.LinkageError",
+    "java.lang.NoSuchMethodError",
+    "java.lang.NoSuchFieldError",
+    "java.lang.NoClassDefFoundError",
+    "java.lang.AbstractMethodError",
+    "java.lang.IncompatibleClassChangeError",
+    "java.lang.IllegalAccessError",
+    "java.lang.InstantiationError",
+    "java.lang.VerifyError",
+    "java.lang.ClassFormatError",
+    "java.lang.ClassCircularityError",
+    "java.lang.BootstrapMethodError",
+    "java.lang.UnsatisfiedLinkError",
+];
+
+/// The namespaces the shims stand in for (the game, Mojang's libraries, Fabric Loader and
+/// Fabric API): a class of one of them that the JVM cannot find is one the shims lack.
+const SHIM_NAMESPACES: &[&str] = &[
+    "net/minecraft/",
+    "com/mojang/",
+    "net/fabricmc/loader/",
+    "net/fabricmc/fabric/",
+    "net/fabricmc/api/",
+];
+
+/// The shim gap a start failure's text (`Driver.describe`: `class: message (at frame)`, then
+/// ` <- caused by ` and its root cause the same way) shows, if any: a `LinkageError` whose
+/// missing member's owner is a shim class (`is_shim`), whose missing class is in one of
+/// [`SHIM_NAMESPACES`], or which was thrown inside a shim or Decaf's runtime (`decaf.rt.`).
+/// The answer is the error's own text, which names the member. A mod's own class that lacks a
+/// member of its own is not a shim gap.
+pub fn shim_gap(text: &str, is_shim: impl Fn(&str) -> bool) -> Option<String> {
+    let internal = |name: &str| {
+        name.trim_matches(|c| c == '.' || c == '\'')
+            .replace('.', "/")
+    };
+    let shimmed = |name: &str| {
+        let name = internal(name);
+        !name.is_empty() && is_shim(&name)
+    };
+    for part in text.split(" <- caused by ") {
+        let Some((class, rest)) = part.split_once(": ") else {
+            continue;
+        };
+        if !LINKAGE_ERRORS.contains(&class) {
+            continue;
+        }
+        let (message, frame) = match rest.rsplit_once(" (at ") {
+            Some((message, frame)) => (message, Some(frame.trim_end_matches(')'))),
+            None => (rest, None),
+        };
+        let owners: Vec<String> = match class {
+            // `'void net.minecraft.Foo.<init>(java.lang.String)'`: the owner of the member.
+            "java.lang.NoSuchMethodError" => message
+                .split_once('(')
+                .and_then(|(head, _)| head.rsplit(' ').next())
+                .and_then(|member| member.rsplit_once('.'))
+                .map(|(owner, _)| vec![owner.to_owned()])
+                .unwrap_or_default(),
+            // `Class net.minecraft.Foo does not have member field 'int x'`.
+            "java.lang.NoSuchFieldError" => message
+                .strip_prefix("Class ")
+                .and_then(|rest| rest.split(' ').next())
+                .map(|owner| vec![owner.to_owned()])
+                .unwrap_or_default(),
+            // `Receiver class R does not define or inherit an implementation of the resolved
+            // method '...' of interface I.`: the receiver and the method's owner.
+            "java.lang.AbstractMethodError" => {
+                let receiver = message
+                    .strip_prefix("Receiver class ")
+                    .and_then(|rest| rest.split(' ').next());
+                let owner = message
+                    .rsplit(' ')
+                    .next()
+                    .map(|owner| owner.trim_end_matches('.'));
+                receiver
+                    .into_iter()
+                    .chain(owner)
+                    .map(str::to_owned)
+                    .collect()
+            }
+            // `net/minecraft/Foo`: a class the shims would hold, missing.
+            "java.lang.NoClassDefFoundError" => {
+                let missing = internal(message.split(' ').next().unwrap_or(""));
+                if SHIM_NAMESPACES.iter().any(|ns| missing.starts_with(ns)) {
+                    return Some(format!("{class}: {message}"));
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        };
+        if owners.iter().any(|owner| shimmed(owner)) {
+            return Some(format!("{class}: {message}"));
+        }
+        // `[loader/][module/]decaf.rt.Bridge.call(Bridge.java:12)`: the frame's class.
+        let thrown_in = frame
+            .and_then(|frame| frame.split_once('('))
+            .and_then(|(at, _)| at.rsplit('/').next())
+            .and_then(|at| at.rsplit_once('.'))
+            .map(|(class, _)| class);
+        if let Some(thrown_in) = thrown_in
+            && (thrown_in.starts_with("decaf.rt.") || shimmed(thrown_in))
+        {
+            return Some(format!("{class}: {message} (at {})", frame.unwrap_or("")));
+        }
+    }
+    None
+}
+
+/// Whether a start failure's text (`Driver.describe`, as [`shim_gap`] reads it) has a
+/// `decaf.rt.Refused` in its cause chain: the throwable itself or its root cause is one, or
+/// the root is the `ExceptionInInitializerError` the JVM keeps for a failed class initializer,
+/// whose message is `Exception <the original throwable> [in thread "T"]`. Raising a refusal
+/// records it (`State::raised`), so a chain that holds one traces to a Decaf refusal even
+/// when it was raised before this entrypoint ran.
+pub fn refused_in_chain(text: &str) -> bool {
+    const REFUSED: &str = "decaf.rt.Refused: ";
+    text.split(" <- caused by ").any(|part| {
+        part.starts_with(REFUSED)
+            || part
+                .strip_prefix("java.lang.ExceptionInInitializerError: Exception ")
+                .is_some_and(|original| original.starts_with(REFUSED))
+    })
 }
 
 /// One started launch: its open bridge session and the class path's private archive copies.
@@ -236,29 +410,59 @@ pub fn start_prepared(
 
         let mut ran = 0;
         let mut failures = std::mem::take(&mut plan.bootstrap_failures);
+        let mut causes = vec![FailureCause::NotRun; failures.len()];
         let booted = failures.is_empty();
         for (index, (kind, entry)) in entries.iter().enumerate().filter(|_| booted) {
             if let Some(reason) = plan.entry_failures.get(&index) {
                 failures.push(format!("{kind} {}: {reason}", entry.class));
+                causes.push(FailureCause::NotRun);
                 continue;
             }
             if let Some(adapter) = &entry.adapter {
                 failures.push(format!("{}: adapter {adapter} not supported", entry.class));
+                causes.push(FailureCause::NotRun);
                 continue;
             }
+            // What the entrypoint's run raised and counted: a failure traces to them.
+            let marks = || {
+                bridge::try_with(|state| {
+                    (
+                        state.raised.len(),
+                        state.backend.host().unknown_host_call_count(),
+                    )
+                })
+                .unwrap_or_default()
+            };
+            let before = marks();
             let class = env.new_string(&entry.class).map_err(|e| e.to_string())?;
             let outcome = fabric::invoke(env, &class, entry, kind, plan.slots[index]);
-            match outcome.and_then(|v| v.l().map_err(|e| e.to_string())) {
-                Ok(thrown) if thrown.is_null() => ran += 1,
-                Ok(thrown) => {
-                    let text: String = env
-                        .get_string((&thrown).into())
-                        .map(Into::into)
-                        .unwrap_or_default();
-                    failures.push(format!("{kind} {}: {text}", entry.class));
+            let text = match outcome.and_then(|v| v.l().map_err(|e| e.to_string())) {
+                Ok(thrown) if thrown.is_null() => {
+                    ran += 1;
+                    continue;
                 }
-                Err(e) => failures.push(format!("{kind} {}: {e}", entry.class)),
-            }
+                Ok(thrown) => env
+                    .get_string((&thrown).into())
+                    .map(Into::into)
+                    .unwrap_or_default(),
+                Err(e) => e,
+            };
+            let after = marks();
+            let cause = if after.0 > before.0 {
+                FailureCause::Refused
+            } else if refused_in_chain(&text) {
+                FailureCause::RefusedEarlier
+            } else if let Some(gap) = shim_gap(&text, bridge::is_shim_class) {
+                // H10 round 2: a shim gap is counted, so the failure traces to a count.
+                count(format!("shim gap: {gap}"));
+                FailureCause::ShimGap(gap)
+            } else {
+                FailureCause::Untraced {
+                    counted: after.1 > before.1,
+                }
+            };
+            failures.push(format!("{kind} {}: {text}", entry.class));
+            causes.push(cause);
         }
         fabric::record_refused_loads(env, plan)?;
         fabric::record_missing_loads(env)?;
@@ -276,9 +480,9 @@ pub fn start_prepared(
         if let Some(why) = poisoned {
             return Err(format!("bridge session poisoned: {why}"));
         }
-        Ok((ran, failures))
+        Ok((ran, failures, causes))
     })();
-    let (ran, failures) = match body {
+    let (ran, failures, causes) = match body {
         Ok(answer) => answer,
         Err(error) => {
             session.close(env);
@@ -294,6 +498,7 @@ pub fn start_prepared(
             .collect(),
         ran,
         failures,
+        causes,
         nested_entrypoints: session._plan.nested_entrypoints,
     };
     Ok((start, session))
@@ -400,6 +605,12 @@ impl Session {
             let _ = env.call_static_method(&carriers, "reset", "()V", &[]);
             let _ = env.delete_local_ref(carriers);
         }
+        // A failed lookup or reset leaves its exception pending, and JNI calls nothing with one
+        // pending: clear it, or `Bridge.shutdown()` below never runs and the reaper outlives the
+        // session (H10 in-game review m5; `bridge::scope` clears it the same way).
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
         if let Ok(class) = env.find_class("decaf/rt/Bridge") {
             let _ = env.call_static_method(&class, "shutdown", "()V", &[]);
             let _ = env.delete_local_ref(class);
@@ -453,33 +664,79 @@ pub fn run_listeners<'a>(
     listeners: impl IntoIterator<Item = &'a GameListener>,
     firing: &mut EventFiring,
 ) -> Vec<ListenerOutcome> {
+    // The firing says which server runs, so the server's handle crosses as the exact
+    // `IntegratedServer` or `DedicatedServer` (`State::set_server_class`). A session whose
+    // server changed kind runs nothing of this firing: the object it handed out is of the
+    // other class. Counted once.
+    let server = bridge::try_with(|state| state.set_server_class(firing.facade.dedicated))
+        .map_err(|fail| format!("bridge session: {fail:?}"))
+        .and_then(|said| said.map_err(count));
     listeners
         .into_iter()
         .map(|listener| {
+            if let Err(why) = &server {
+                return Err(why.clone());
+            }
             if !dispatched(listener) {
                 return Err(count(format!(
                     "listener for {} not dispatched (not a void server or level event)",
                     listener.source
                 )));
             }
-            let call = bridge::try_with(|state| listener.enter(firing, state.backend.host()))
-                .map_err(|fail| format!("bridge session: {fail:?}"))?
-                .map_err(|error| error.to_string())?;
-            let Some(call) = call else {
-                return Ok(horizon_native_java::events::ListenerRun::default());
-            };
-            let result = env
-                .with_local_frame(16, |env| {
-                    Ok::<_, jni::errors::Error>(call_listener(env, listener, &call.arguments))
+            run_one(listener, firing, |arguments| {
+                env.with_local_frame(16, |env| {
+                    Ok::<_, jni::errors::Error>(call_listener(env, listener, arguments))
                 })
-                .unwrap_or_else(|error| Err(format!("{error}: {}", crate::java_error(env))));
-            let _ = bridge::try_with(|state| listener.leave(call, firing, state.backend.host()));
-            result.map(|()| horizon_native_java::events::ListenerRun {
-                ran: true,
-                stop: false,
+                .unwrap_or_else(|error| Err(format!("{error}: {}", crate::java_error(env))))
             })
         })
         .collect()
+}
+
+/// One listener of [`run_listeners`]: `GameListener::enter`, then `call` with its arguments,
+/// then `GameListener::leave`, which a [`Leave`] guard runs even when `call` unwinds (H10
+/// in-game review M2). The embedder catches a panic and goes on serving the session, so a
+/// skipped `leave` would leave the firing installed in the host (`game_event`) and the host's
+/// call log unrewound for every later firing.
+fn run_one(
+    listener: &GameListener,
+    firing: &mut EventFiring,
+    call: impl FnOnce(&[horizon_native_java::Value]) -> Result<(), String>,
+) -> ListenerOutcome {
+    let entered = bridge::try_with(|state| listener.enter(firing, state.backend.host()))
+        .map_err(|fail| format!("bridge session: {fail:?}"))?
+        .map_err(|error| error.to_string())?;
+    let Some(entered) = entered else {
+        return Ok(horizon_native_java::events::ListenerRun::default());
+    };
+    let leave = Leave {
+        listener,
+        firing,
+        call: Some(entered),
+    };
+    let result = call(&leave.call.as_ref().expect("entered").arguments);
+    drop(leave);
+    result.map(|()| horizon_native_java::events::ListenerRun {
+        ran: true,
+        stop: false,
+    })
+}
+
+/// Runs `GameListener::leave` for an entered listener call when dropped ([`run_one`]).
+struct Leave<'l, 'f> {
+    listener: &'l GameListener,
+    firing: &'f mut EventFiring,
+    call: Option<horizon_native_java::events::ListenerCall>,
+}
+
+impl Drop for Leave<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(call) = self.call.take() {
+            let _ = bridge::try_with(|state| {
+                self.listener.leave(call, self.firing, state.backend.host())
+            });
+        }
+    }
 }
 
 /// Count `what` in the session's host as a binding Decaf did not make (`bridge: hotspot: ...`),
@@ -517,7 +774,12 @@ fn call_listener(
             listener.source
         )));
     };
-    let types = parameter_types(descriptor);
+    let Some(types) = parameter_types(descriptor) else {
+        return Err(count(format!(
+            "listener for {} takes a primitive or array argument ({descriptor})",
+            listener.source
+        )));
+    };
     if types.len() != arguments.len() {
         return Err(count(format!(
             "listener for {} takes {} arguments, the event passes {}",
@@ -551,24 +813,20 @@ fn call_listener(
 }
 
 /// The parameter types of a method descriptor whose parameters are all references
-/// (`(Lnet/minecraft/server/MinecraftServer;)V`), as field descriptors. A primitive or array
-/// parameter is not among the events [`run_listeners`] runs, so it ends the list (and the
-/// argument count then refuses the call).
-fn parameter_types(descriptor: &str) -> Vec<String> {
-    let inner = descriptor
-        .strip_prefix('(')
-        .and_then(|rest| rest.split_once(')'))
-        .map_or("", |(params, _)| params);
+/// (`(Lnet/minecraft/server/MinecraftServer;)V`), as field descriptors. `None` for any other:
+/// a primitive or array parameter is not among the events [`run_listeners`] runs, and a
+/// descriptor that is not one refuses too (H10 in-game review m5: the list used to end at the
+/// first such parameter, so `(Lx;I)V` read as one reference).
+fn parameter_types(descriptor: &str) -> Option<Vec<String>> {
+    let (params, _) = descriptor.strip_prefix('(')?.split_once(')')?;
     let mut out = Vec::new();
-    let mut rest = inner;
-    while let Some(after) = rest.strip_prefix('L') {
-        let Some((class, tail)) = after.split_once(';') else {
-            break;
-        };
+    let mut rest = params;
+    while !rest.is_empty() {
+        let (class, tail) = rest.strip_prefix('L')?.split_once(';')?;
         out.push(format!("L{class};"));
         rest = tail;
     }
-    out
+    Some(out)
 }
 
 /// lazyparse: run an embedder's `read` of a started jar ([`FabricStart::jar`]: its listeners,
@@ -611,6 +869,173 @@ mod tests {
     use super::*;
     use std::io::Write;
     use zip::{ZipWriter, write::SimpleFileOptions};
+
+    /// H10 in-game round 2: a `LinkageError` is a shim gap when what it misses is the shims'
+    /// (a member of a shim class, a class of the shims' namespaces) or it was thrown in a shim
+    /// or Decaf's runtime; a mod's own missing member, or any other error, is not.
+    #[test]
+    fn a_linkage_error_in_the_shims_is_a_shim_gap() {
+        let shims = [
+            "net/minecraft/resources/IdentifierException",
+            "net/minecraft/Foo",
+        ];
+        let gap = |text: &str| shim_gap(text, |class| shims.contains(&class));
+        let ctor = "java.lang.NoSuchMethodError: 'void net.minecraft.resources.IdentifierException.<init>(java.lang.String)'";
+        assert_eq!(
+            gap(&format!("{ctor} (at a.A.onInitialize(A.java:5))")).as_deref(),
+            Some(ctor)
+        );
+        // The mod's own class lacks the method: a shim type among its parameters is no gap.
+        assert_eq!(
+            gap(
+                "java.lang.NoSuchMethodError: 'void a.Helper.run(net.minecraft.Foo)' (at a.A.b(A.java:1))"
+            ),
+            None
+        );
+        assert!(
+            gap("java.lang.NoClassDefFoundError: net/minecraft/world/Gone (at a.A.x(A.java:1))")
+                .is_some()
+        );
+        assert_eq!(
+            gap("java.lang.NoClassDefFoundError: org/other/Lib (at a.A.x(A.java:1))"),
+            None
+        );
+        // Thrown inside the runtime, whatever it names.
+        assert!(
+            gap("java.lang.IncompatibleClassChangeError: Expected static method (at app//decaf.rt.Bridge.call(Bridge.java:3))")
+                .is_some()
+        );
+        // A wrapper's root cause.
+        assert!(
+            gap("java.lang.RuntimeException: wrapped (at a.A.b(A.java:2)) <- caused by \
+                 java.lang.NoSuchFieldError: Class net.minecraft.Foo does not have member field 'int x' (at a.A.c(A.java:3))")
+                .is_some()
+        );
+        assert!(
+            gap("java.lang.AbstractMethodError: Receiver class a.Impl does not define or inherit an \
+                 implementation of the resolved method 'abstract void run()' of interface net.minecraft.Foo.")
+                .is_some()
+        );
+        // Not a linkage error, even in the runtime.
+        assert_eq!(
+            gap("java.lang.NullPointerException: x (at decaf.rt.Bridge.y(Bridge.java:1))"),
+            None
+        );
+    }
+
+    /// H10 in-game review m6: `dispatched` takes the eight void server and level events, and
+    /// nothing else: not a listener whose answer decides (`ALLOW_DAMAGE`), not a void event
+    /// outside the eight (`JOIN`), not the same event on another loader.
+    #[test]
+    fn only_void_server_or_level_listeners_of_the_eight_events_are_dispatched() {
+        let fabric =
+            |event| GameListener::fabric_in_jvm(event, horizon_native_java::Value::Int(0)).unwrap();
+        for event in DISPATCHED_EVENTS {
+            assert!(dispatched(&fabric(event)), "{event:?}");
+        }
+        assert!(!dispatched(&fabric(GameEvent::LivingAllowDamage)));
+        assert!(!dispatched(&fabric(GameEvent::PlayerJoin)));
+        let mut neoforge = fabric(GameEvent::ServerStarted);
+        neoforge.loader = horizon_native_java::events::EventLoader::NeoForge;
+        assert!(!dispatched(&neoforge));
+    }
+
+    /// H10 in-game review m5: only an all-reference descriptor has parameter types.
+    #[test]
+    fn parameter_types_take_only_reference_parameters() {
+        assert_eq!(
+            parameter_types("(Lnet/minecraft/server/MinecraftServer;)V"),
+            Some(vec!["Lnet/minecraft/server/MinecraftServer;".to_owned()])
+        );
+        assert_eq!(parameter_types("()V"), Some(vec![]));
+        assert_eq!(parameter_types("(La/B;I)V"), None);
+        assert_eq!(parameter_types("(La/B;[La/C;)V"), None);
+        assert_eq!(parameter_types("(La/B)V"), None);
+        assert_eq!(parameter_types("La/B;"), None);
+    }
+
+    /// H10 in-game review M2: a listener call that unwinds still leaves. `leave` takes the
+    /// firing back out of the host, with what the call did to it: here a cancellation the call
+    /// makes in the host's copy before it panics.
+    #[test]
+    fn a_listener_that_panics_still_leaves_the_host() {
+        let facts = crate::facts::Facts::read("facts/fabric.txt").unwrap();
+        let state = bridge::State::try_new(StdHost::default(), facts).unwrap();
+        let _installation = bridge::install(state);
+        let event = GameEvent::ServerTickStart;
+        let listener =
+            GameListener::fabric_in_jvm(event, horizon_native_java::Value::Int(0)).unwrap();
+        let new_firing = || {
+            EventFiring::new(
+                event,
+                std::sync::Arc::default(),
+                horizon_native_java::events::EventContext::default(),
+            )
+        };
+        // What the call does to the host's copy of the firing.
+        let cancel_in_host = || {
+            let mut cancelled = new_firing();
+            cancelled.cancelled = true;
+            bridge::try_with(|state| state.backend.host().set_game_event_firing(Some(cancelled)))
+                .unwrap();
+        };
+        // The session's thread is admitted, as `Session` admits it around `run_listeners`.
+        let mut firing = new_firing();
+        let ran = bridge::admitted(|| {
+            run_one(&listener, &mut firing, |_| {
+                cancel_in_host();
+                Ok(())
+            })
+        });
+        assert!(ran.is_ok() && firing.cancelled, "{ran:?}");
+        let mut firing = new_firing();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            bridge::admitted(|| {
+                run_one(&listener, &mut firing, |_| {
+                    cancel_in_host();
+                    panic!("a panic in Decaf's Rust");
+                })
+            })
+        }));
+        assert!(panicked.is_err(), "the call never ran");
+        assert!(
+            firing.cancelled,
+            "the panicked call never left: its firing stayed in the host"
+        );
+    }
+
+    /// H10 in-game round 2: a class initializer refused in one entrypoint fails every later
+    /// user of the class with `Could not initialize class`, and the JVM keeps the refusal as
+    /// the root cause. The text is the smoke run's, from the greedy-188 pack in game.
+    #[test]
+    fn a_class_initializer_refused_earlier_traces_to_the_refusal() {
+        let cascade = "java.lang.NoClassDefFoundError: Could not initialize class \
+            fuzs.puzzleslib.common.impl.core.proxy.ProxyImpl (at fuzs.puzzleslib.common.api.core.v1.\
+            ModConstructor.construct(ModConstructor.java:37)) <- caused by \
+            java.lang.ExceptionInInitializerError: Exception decaf.rt.Refused: encoding an answer: \
+            Host(HostRef { kind: JarObject, key: \"fuzs/puzzleslib/fabric/impl/core/FabricCommonProxy#552\" }) \
+            declared Ljava/lang/Object;: no shim class [in thread \"Thread-2\"] \
+            (at decaf.rt.Bridge.call(Native Method))";
+        assert!(refused_in_chain(cascade));
+        // Not a shim gap: the class that failed to initialize is the mod's own.
+        assert_eq!(shim_gap(cascade, |_| false), None);
+        // A refusal thrown straight, or as a wrapper's root cause.
+        assert!(refused_in_chain(
+            "decaf.rt.Refused: host: unknown native host call a/B#c()V (at decaf.rt.Bridge.call(Native Method))"
+        ));
+        assert!(refused_in_chain(
+            "java.lang.RuntimeException: boom (at a.A.b(A.java:1)) <- caused by decaf.rt.Refused: x (at y.Z.w(Z.java:1))"
+        ));
+        // A class initializer that failed on its own, or a message that only mentions one.
+        assert!(!refused_in_chain(
+            "java.lang.NoClassDefFoundError: Could not initialize class a.B (at a.A.b(A.java:1)) <- caused by \
+             java.lang.ExceptionInInitializerError: Exception java.lang.NullPointerException: x [in thread \"main\"] \
+             (at a.B.<clinit>(B.java:2))"
+        ));
+        assert!(!refused_in_chain(
+            "java.lang.IllegalStateException: saw decaf.rt.Refused: earlier (at a.A.b(A.java:1))"
+        ));
+    }
 
     /// A `@Mixin` class with no members, padded by one large pool string so its jar entry is
     /// big and compressible: a lazy read keeps its bytes on disk.

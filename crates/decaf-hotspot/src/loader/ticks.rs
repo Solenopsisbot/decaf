@@ -32,7 +32,8 @@ use crate::{Args, create_vm};
 use decaf_hotspot::vm::Vm;
 use horizon_native_java::StdHost;
 use horizon_native_java::events::{
-    EventContext, EventFacade, EventFiring, FacadeLevel, GameEvent, GameListener,
+    EventContext, EventFacade, EventFiring, FacadeLevel, GameEvent, GameListener, PhaseOrdering,
+    dispatch_order,
 };
 use jni::JNIEnv;
 use serde_json::json;
@@ -143,11 +144,24 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
         let report = ticks(&mut env, args, &start, &mut session);
         session.close(&mut env);
         report.map(|mut report| {
+            let mut by_cause = std::collections::BTreeMap::<&str, usize>::new();
+            for cause in &start.causes {
+                *by_cause.entry(cause.key()).or_default() += 1;
+            }
             report["start"] = json!({
                 "ran": start.ran,
                 "entrypoints": start.entrypoints.len(),
                 "failures": start.failures.len(),
                 "failures_sample": start.failures.iter().take(8).collect::<Vec<_>>(),
+                // H10 in-game round 2: what each failure traces to, and every failure with
+                // its cause, so a run's breakdown can be read and checked by hand.
+                "causes": by_cause,
+                "failures_by_cause": start
+                    .failures
+                    .iter()
+                    .zip(&start.causes)
+                    .map(|(failure, cause)| json!({"cause": cause.key(), "failure": failure}))
+                    .collect::<Vec<_>>(),
                 "selected_roots": start.selected_roots,
                 "nested_entrypoints": start.nested_entrypoints,
                 "start_ms": start_ms,
@@ -219,6 +233,7 @@ impl Firings {
         level: Option<&str>,
         tick: i32,
     ) -> Result<Tally, String> {
+        // No `server` facts: see [`FACADE_NOTE`].
         let facade = EventFacade {
             dedicated: true,
             tick_count: tick,
@@ -291,6 +306,21 @@ fn ticks(
         } else {
             *withheld.entry(listener.event.name()).or_default() += 1;
         }
+    }
+    // The order the mod runs them in (`lib.rs`'s `listener_order`): Fabric phases with the
+    // pack's `addPhaseOrdering`, then registration order (H10 in-game review m1).
+    let orderings: Vec<&PhaseOrdering> = recorded.phase_orderings.iter().collect();
+    for listeners in by_event.values_mut() {
+        let entries: Vec<(usize, usize, &GameListener)> = listeners
+            .iter()
+            .enumerate()
+            .map(|(slot, listener)| (0, slot, listener))
+            .collect();
+        let order = dispatch_order(&entries, &orderings);
+        *listeners = order
+            .iter()
+            .map(|&(_, slot)| listeners[slot].clone())
+            .collect();
     }
     let dispatchable: BTreeMap<&'static str, usize> = by_event
         .iter()
@@ -371,6 +401,12 @@ fn ticks(
             (since > 0).then_some((key, since))
         })
         .collect();
+    // H10 in-game round 2: the shim gaps the start counted (`embed::shim_gap`), which the
+    // firings' `gaps` leave out.
+    let start_shim_gaps: BTreeMap<&String, &usize> = counted_start
+        .iter()
+        .filter(|(key, _)| key.contains("hotspot: shim gap: "))
+        .collect();
     let row = |(d, o, f, c): (usize, usize, usize, usize)| json!({"dispatched": d, "ok": o, "failed": f, "counted": c});
     let tallies = |map: &BTreeMap<&'static str, Tally>| {
         map.iter()
@@ -408,8 +444,10 @@ fn ticks(
             "counted_after_first": per_tick.iter().skip(1).map(|t| t.3).sum::<usize>(),
         },
         "gaps": gaps,
+        "start_shim_gaps": start_shim_gaps,
         "bridge_counts_drained": run.drained,
         "failures": run.failures,
+        "notes": [FACADE_NOTE],
         "timing": {
             "hand_over": run.hand_over.json(),
             "listeners": run.listeners.json(),
@@ -420,6 +458,17 @@ fn ticks(
         "console": console,
     }))
 }
+
+/// What the report's reader should know about the command's own facade. Its `EventFacade` is
+/// synthetic: three vanilla levels and a tick count, and an empty `ServerFacts`. In game the
+/// facade answers `getGameRules` from Sunrise's live rules (`mod/src/server_facts.rs`), so a
+/// listener that reads a game rule fails here and not there (greedy-188's END_WORLD_TICK
+/// listeners, 3 a tick). The game-models lane is adding `ServerFacts::fresh_dedicated_server()`
+/// (a fresh 26.3 dedicated server's rules, checked against an oracle); once it lands, the facade
+/// takes it and this note goes.
+const FACADE_NOTE: &str = "game-rule failures come from this command, not the game: its \
+    synthetic facade has no server facts, so getGameRules answers nothing here, while in game \
+    it answers from Sunrise's live rules";
 
 /// How many of the pack's last console lines the report keeps.
 const CONSOLE_LINES: usize = 200;

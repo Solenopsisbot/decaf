@@ -134,14 +134,22 @@ impl Keeps {
         {
             return Self::Argument(last);
         }
-        // Every Fabric API event registers its listener through one `register`.
-        if m.name == "register"
-            && params.len() == 1
-            && reference(0)
-            && (m.owner.starts_with("net/fabricmc/fabric/api/")
-                || m.owner == "net/fabricmc/fabric/impl/base/event/ArrayBackedEvent")
-        {
-            return Self::Argument(0);
+        // Every Fabric API event registers its listener through one `register`: the
+        // listener alone, or `register(Identifier phase, T listener)` (Fabric's `Event`),
+        // whose listener the real event keeps in that phase's array just the same.
+        let fabric_event = m.owner.starts_with("net/fabricmc/fabric/api/")
+            || m.owner == "net/fabricmc/fabric/impl/base/event/ArrayBackedEvent";
+        if fabric_event && m.name == "register" {
+            match params {
+                [listener] if listener.starts_with('L') => return Self::Argument(0),
+                [phase, listener]
+                    if phase == "Lnet/minecraft/resources/Identifier;"
+                        && listener.starts_with('L') =>
+                {
+                    return Self::Argument(1);
+                }
+                _ => {}
+            }
         }
         if let Some(last) = last
             && kind == RouteKind::Static
@@ -967,6 +975,36 @@ mod tests {
                 RouteKind::Static
             ),
             Keeps::Argument(0)
+        );
+        // Fabric's `Event#register(Identifier phase, T listener)` keeps the listener, not the
+        // phase; a two-argument `register` whose first argument is no phase keeps nothing.
+        let event = "net/fabricmc/fabric/api/event/Event";
+        assert_eq!(
+            keeps(
+                event,
+                "register",
+                "(Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)V",
+                RouteKind::Virtual
+            ),
+            Keeps::Argument(1)
+        );
+        assert_eq!(
+            keeps(
+                event,
+                "register",
+                "(Ljava/lang/Object;)V",
+                RouteKind::Virtual
+            ),
+            Keeps::Argument(0)
+        );
+        assert_eq!(
+            keeps(
+                event,
+                "register",
+                "(Ljava/lang/String;Ljava/lang/Object;)V",
+                RouteKind::Virtual
+            ),
+            Keeps::None
         );
         assert_eq!(
             keeps(

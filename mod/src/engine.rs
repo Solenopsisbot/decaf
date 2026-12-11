@@ -85,6 +85,22 @@ pub(crate) fn preference() -> Vec<Box<dyn Engine>> {
     ]
 }
 
+/// Whether the client pass (`client::State::ensure_loaded_with_version`) may run the jar in
+/// `file` on the interpreter, claiming it there: false for a jar the HotSpot engine holds, which
+/// the client pass refuses without running any of its Java. One pack never runs on two engines
+/// in one process (H10 in-game review M1). Always true in the default build.
+pub(crate) fn client_may_interpret(file: &str) -> bool {
+    #[cfg(decaf_hotspot)]
+    {
+        crate::engine_hotspot::client_claim(file)
+    }
+    #[cfg(not(decaf_hotspot))]
+    {
+        let _ = file;
+        true
+    }
+}
+
 /// Whether the jar in `file` may run Java on the interpreter after its start: a jar the HotSpot
 /// engine started keeps its objects in the JVM, so content code skips it where it would bind the
 /// jar's Java (parts, component codecs, attachment types). Always true in the default build.

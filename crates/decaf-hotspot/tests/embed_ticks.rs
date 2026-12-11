@@ -4,10 +4,12 @@
 //!
 //! `tick-a` registers a `START_LEVEL_TICK` lambda that counts in its statics and crosses a new
 //! `Identifier` each time (which Java then drops), a `START_SERVER_TICK` lambda, an
-//! `END_SERVER_TICK` object and a `SERVER_STOPPED` lambda. `tick-b` (which depends on `tick-a`)
-//! registers an `END_LEVEL_TICK` object of its own class, which reads `tick-a`'s statics and
-//! catches the refusal of a `System.in` read (the sandbox refuses it, and the bridge counts the
-//! refusal on its own side, `State::refusals`), and a `START_SERVER_TICK` lambda in a named phase.
+//! `END_SERVER_TICK` object and a `SERVER_STOPPED` lambda. The three server listeners keep only
+//! the identity hash of the server they are handed, never the object. `tick-b` (which depends
+//! on `tick-a`) registers an `END_LEVEL_TICK` object of its own class, which reads `tick-a`'s
+//! statics and catches the refusal of a `System.in` read (the sandbox refuses it, and the bridge
+//! counts the refusal on its own side, `State::refusals`), and a `START_SERVER_TICK` lambda in
+//! a named phase.
 //!
 //! What it pins:
 //! * the level listeners run on their own Java objects every tick, in order, with the pack's
@@ -15,11 +17,12 @@
 //!   it saw to the host's console, which the report carries);
 //! * `tick-b`'s object listener is found though its class is not in the pack's first jar
 //!   (`game_listeners_in_jvm`);
-//! * two gaps fail their listeners every firing, each counted under its own key and never run
-//!   on a guess: the bridge has no Java object for the `MinecraftServer` a server tick or
-//!   lifecycle listener takes (`java_for`), and it does not pin `register(phase, listener)`'s
-//!   listener (H2 keeps only `register(listener)`'s argument). When either is closed, this test
-//!   changes with it;
+//! * the server listeners are handed the server as its exact class (`DedicatedServer` here: the
+//!   ticks run a dedicated server's order), and as one object for the whole session though no
+//!   mod holds it and Java collects between ticks (`--gc-between`): the bridge pins it
+//!   (`State::set_server_class`, H10 in-game round 2);
+//! * a listener registered in a named phase (`register(phase, listener)`) is pinned like one
+//!   registered without, and runs every tick (round 2);
 //! * what the bridge counted on its own side during a firing reaches the host at the next
 //!   hand-over (`Session::hand_over`'s drain), every tick;
 //! * the host handed out and back around every firing loses nothing: the `Identifier`s the
@@ -131,7 +134,8 @@ const API: &[(&str, &str)] = &[
     (
         "net/minecraft/resources/Identifier",
         "package net.minecraft.resources; public final class Identifier { \
-         public static Identifier fromNamespaceAndPath(String namespace, String path) { return null; } }",
+         public static Identifier fromNamespaceAndPath(String namespace, String path) { return null; } \
+         public static void decafNotInTheGame() {} }",
     ),
 ];
 
@@ -143,9 +147,19 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 public class A implements ModInitializer {
     public static int ticks;
+    public static int ends;
     public static int levelTicks;
+    // The first server's identity hash, never the server itself: nothing of the pack keeps the
+    // object alive, so it is one object across the ticks only if the bridge keeps it.
+    static int server;
+    static boolean oneServer = true;
+    static void handed(MinecraftServer handed) {
+        int id = System.identityHashCode(handed);
+        if (server == 0) server = id;
+        else if (server != id) oneServer = false;
+    }
     @Override public void onInitialize() {
-        ServerTickEvents.START_SERVER_TICK.register(server -> ticks++);
+        ServerTickEvents.START_SERVER_TICK.register(server -> { ticks++; handed(server); });
         ServerTickEvents.START_LEVEL_TICK.register(level -> {
             levelTicks++;
             if (Identifier.fromNamespaceAndPath("tick_a", "t" + levelTicks) == null) {
@@ -153,11 +167,16 @@ public class A implements ModInitializer {
             }
         });
         ServerTickEvents.END_SERVER_TICK.register(new End());
-        ServerLifecycleEvents.SERVER_STOPPED.register(server -> System.out.println("tick-a stopped"));
+        ServerLifecycleEvents.SERVER_STOPPED.register(server -> {
+            handed(server);
+            System.out.println("tick-a stopped: " + ticks + " starts, " + ends + " ends, server "
+                + server.getClass().getName() + ", one object " + oneServer);
+        });
     }
     static final class End implements ServerTickEvents.EndTick {
         @Override public void onEndTick(MinecraftServer server) {
-            ticks--;
+            if (++ends != ticks) throw new IllegalStateException("end before start");
+            handed(server);
         }
     }
 }
@@ -171,11 +190,12 @@ import net.minecraft.server.level.ServerLevel;
 public class B implements ModInitializer {
     public static int seen;
     public static int refused;
+    public static int phased;
     public static String caught = "nothing";
     @Override public void onInitialize() {
         ServerTickEvents.END_LEVEL_TICK.register(new Seen());
         ServerTickEvents.START_SERVER_TICK.register(
-            Identifier.fromNamespaceAndPath("tick_b", "late"), server -> seen += 1000);
+            Identifier.fromNamespaceAndPath("tick_b", "late"), server -> phased++);
     }
     static final class Seen implements ServerTickEvents.EndLevelTick {
         @Override public void onEndTick(ServerLevel level) {
@@ -191,12 +211,40 @@ public class B implements ModInitializer {
             if (seen % 60 == 0) {
                 System.out.println("tick-b: " + seen + " level ends after " + a.A.levelTicks
                     + " level starts, " + refused + " refused (" + caught + "), server ticks "
-                    + a.A.ticks);
+                    + a.A.ticks + ", phased " + phased);
             }
         }
     }
 }
 "#;
+
+/// `tick-c`, the start failures of H10 in-game round 2, one per entrypoint in this order: a class
+/// initializer the sandbox refuses (`System.in`), the same class again (the JVM's `Could not
+/// initialize class`, whose cause keeps the refusal), and a method the game's `Identifier` lacks
+/// (compiled against the stub's `decafNotInTheGame`, run against the shim: a shim gap).
+const TICK_C: &[(&str, &str)] = &[
+    (
+        "c/Refused",
+        "package c; public final class Refused { \
+         static final Object IN = System.in; public static void touch() {} }",
+    ),
+    (
+        "c/First",
+        "package c; public final class First implements net.fabricmc.api.ModInitializer { \
+         @Override public void onInitialize() { Refused.touch(); } }",
+    ),
+    (
+        "c/Again",
+        "package c; public final class Again implements net.fabricmc.api.ModInitializer { \
+         @Override public void onInitialize() { Refused.touch(); } }",
+    ),
+    (
+        "c/Gap",
+        "package c; public final class Gap implements net.fabricmc.api.ModInitializer { \
+         @Override public void onInitialize() { \
+         net.minecraft.resources.Identifier.decafNotInTheGame(); } }",
+    ),
+];
 
 fn javac(classpath: &str, sources: &[PathBuf], out: &Path) {
     let compiled = Command::new("javac")
@@ -233,18 +281,29 @@ fn mod_jar(metadata: Value, classes: &Path, package: &str) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
+/// Writes each `(internal name, source)` under `dir` as a `.java` file: their paths.
+fn sources(dir: &Path, files: &[(&str, &str)]) -> Vec<PathBuf> {
+    files
+        .iter()
+        .map(|(name, text)| {
+            let path = dir.join(format!("{name}.java"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            path
+        })
+        .collect()
+}
+
+/// The compile-only stand-ins ([`API`]), compiled under `work`: their class directory.
+fn stubs(work: &Path) -> PathBuf {
+    let stub_classes = work.join("api-classes");
+    javac("", &sources(&work.join("api"), API), &stub_classes);
+    stub_classes
+}
+
 /// The two jars, built in `work`.
 fn pack(work: &Path) -> [PathBuf; 2] {
-    let api = work.join("api");
-    let mut stubs = Vec::new();
-    for (name, text) in API {
-        let path = api.join(format!("{name}.java"));
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, text).unwrap();
-        stubs.push(path);
-    }
-    let stub_classes = work.join("api-classes");
-    javac("", &stubs, &stub_classes);
+    let stub_classes = stubs(work);
     let src = work.join("src");
     fs::create_dir_all(src.join("a")).unwrap();
     fs::create_dir_all(src.join("b")).unwrap();
@@ -355,8 +414,9 @@ fn a_two_jar_pack_runs_its_tick_listeners_on_hotspot() {
             json!({"dispatched": 3 * N, "ok": 3 * N, "failed": 0}),
             "{report}"
         );
-        // No server listener ran (`server ticks 0`): see below. The pack's `System.out` is the
-        // host's console (the sandbox's), which the report carries.
+        // Every server listener ran: 20 server ticks by the time the last level ended, and the
+        // phase-registered lambda each tick. The pack's `System.out` is the host's console (the
+        // sandbox's), which the report carries.
         let console: Vec<&str> = report["console"]
             .as_array()
             .unwrap()
@@ -365,56 +425,44 @@ fn a_two_jar_pack_runs_its_tick_listeners_on_hotspot() {
             .collect();
         assert!(
             console.contains(
-                &"tick-b: 60 level ends after 60 level starts, 60 refused (decaf.rt.Refused), server ticks 0"
+                &"tick-b: 60 level ends after 60 level starts, 60 refused (decaf.rt.Refused), server ticks 20, phased 20"
             ),
             "{console:?}"
         );
+        // One exact `DedicatedServer` from the first tick to the stop, though Java collected
+        // between the ticks and no mod held it.
         assert!(
-            !console.iter().any(|line| line.contains("tick-a stopped")),
+            console.contains(
+                &"tick-a stopped: 20 starts, 20 ends, server net.minecraft.server.dedicated.DedicatedServer, one object true"
+            ),
             "{console:?}"
         );
-        // The `MinecraftServer` gap: every server tick and lifecycle listener fails, counted.
-        let no_server = |event: &str| {
-            gaps[format!(
-                "bridge: hotspot: listener for {event}: no Lnet/minecraft/server/MinecraftServer; to hand it"
-            )]
-            .clone()
-        };
-        assert_eq!(
-            no_server("ServerTickEvents.START_SERVER_TICK"),
-            N,
-            "{report}"
-        );
-        assert_eq!(no_server("ServerTickEvents.END_SERVER_TICK"), N, "{report}");
-        assert_eq!(
-            no_server("ServerLifecycleEvents.SERVER_STOPPED"),
-            1,
-            "{report}"
-        );
-        // The phase gap: the phase-registered lambda is not pinned, counted every tick.
-        assert_eq!(
-            gaps["bridge: hotspot: listener for ServerTickEvents.START_SERVER_TICK not pinned by the bridge"],
-            N,
-            "{report}"
-        );
+        // Neither round 1 gap is left: no listener lacks its server or its pin.
+        let round_one: Vec<_> = gaps
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|key| key.contains("MinecraftServer; to hand it") || key.contains("not pinned"))
+            .collect();
+        assert!(round_one.is_empty(), "{report}");
         assert_eq!(
             by_event["server_tick_start"],
-            json!({"dispatched": 2 * N, "ok": 0, "failed": 2 * N}),
+            json!({"dispatched": 2 * N, "ok": 2 * N, "failed": 0}),
             "{report}"
         );
         assert_eq!(
             by_event["server_tick_end"],
-            json!({"dispatched": N, "ok": 0, "failed": N}),
+            json!({"dispatched": N, "ok": N, "failed": 0}),
             "{report}"
         );
         assert_eq!(
             report["lifecycle"]["server_stopped"],
-            json!({"dispatched": 1, "ok": 0, "failed": 1}),
+            json!({"dispatched": 1, "ok": 1, "failed": 0}),
             "{report}"
         );
         // The refused `System.in` `tick-b` caught is the bridge's own count: each tick's three
-        // reach the host at that tick's hand-overs, so every tick counts 3 of them plus its
-        // three failed server listeners.
+        // reach the host at that tick's hand-overs, so every tick counts those 3 and nothing
+        // else.
         let refused: Vec<_> = gaps
             .as_object()
             .unwrap()
@@ -426,7 +474,7 @@ fn a_two_jar_pack_runs_its_tick_listeners_on_hotspot() {
         assert_eq!(refused.len(), 1, "{report}");
         assert_eq!(*refused[0].1, 3 * N, "{report}");
         assert_eq!(report["bridge_counts_drained"], 3 * N, "{report}");
-        assert_eq!(report["ticks"]["last"]["counted"], 6, "{report}");
+        assert_eq!(report["ticks"]["last"]["counted"], 3, "{report}");
         // The level ticks crossed 3N Identifiers, which Java dropped while the host was out:
         // their releases reached the host, so its retained values did not grow with them.
         let retained = &report["retained"];
@@ -436,4 +484,57 @@ fn a_two_jar_pack_runs_its_tick_listeners_on_hotspot() {
         );
         assert!(end < start + (N as u64), "{retained}");
     }
+}
+
+/// H10 in-game round 2: every start failure is classified, and a shim gap is counted. In game the
+/// 188-mod pack showed each shape: a library's class initializer refused in one entrypoint and
+/// failing every later one with `Could not initialize class` (Puzzles Lib's `ProxyImpl`), and
+/// `LinkageError`s naming shim members.
+#[test]
+fn start_failures_trace_to_a_refusal_or_a_counted_shim_gap() {
+    let Some(inputs) = inputs() else { return };
+    let work =
+        Work(std::env::temp_dir().join(format!("decaf-embed-causes-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&work.0);
+    fs::create_dir_all(&work.0).unwrap();
+    let stub_classes = stubs(&work.0);
+    let classes = work.0.join("classes");
+    javac(
+        stub_classes.to_str().unwrap(),
+        &sources(&work.0.join("src"), TICK_C),
+        &classes,
+    );
+    let c = work.0.join("tick-c.jar");
+    fs::write(
+        &c,
+        mod_jar(
+            json!({"schemaVersion": 1, "id": "tick-c", "version": "1.0.0",
+                   "entrypoints": {"main": ["c.First", "c.Again", "c.Gap"]}}),
+            &classes,
+            "c",
+        ),
+    )
+    .unwrap();
+    let report = ticks(&inputs, &[c], 1, &[]);
+    eprintln!("{report}");
+    let start = &report["start"];
+    assert_eq!(start["ran"], 0, "{report}");
+    let causes: Vec<&str> = start["failures_by_cause"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|failure| failure["cause"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        causes,
+        ["refused", "refused_earlier", "shim_gap"],
+        "{report}"
+    );
+    // The gap is counted once, under the error's own text, which names the member.
+    assert_eq!(
+        report["start_shim_gaps"],
+        json!({"bridge: hotspot: shim gap: java.lang.NoSuchMethodError: \
+                'void net.minecraft.resources.Identifier.decafNotInTheGame()'": 1}),
+        "{report}"
+    );
 }

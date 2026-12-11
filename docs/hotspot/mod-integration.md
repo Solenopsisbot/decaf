@@ -10,7 +10,7 @@ silent wrong answer, so the design is mostly about where that can't happen.
 | Piece | State |
 |---|---|
 | Engine seam (`mod/src/engine.rs`), interpreter as the default | Done. The default build behaves as before |
-| HotSpot engine (`mod/src/engine_hotspot.rs`) | In-game round 1: a whole Fabric pack, its entrypoints, and its server lifecycle and tick listeners on HotSpot. Every other listener, hook and part is counted ("In-game round 1" below) |
+| HotSpot engine (`mod/src/engine_hotspot.rs`) | In-game rounds 1 and 2: a whole Fabric pack, its entrypoints, and its server lifecycle and tick listeners on HotSpot, run in Sunrise with greedy-188 ("In-game round 2"). Every other listener, hook and part is counted |
 | Library API in `crates/decaf-hotspot` (`embed.rs`, the crate is a library) | Done |
 | Compiling HotSpot into the mod (`tools/vendor_hotspot.py`, `--cfg decaf_hotspot`) | Development builds only |
 | Runtime provisioning in Rust, shim generation at install, other listeners and game hooks, NeoForge, client pass | Designed below, not built |
@@ -417,8 +417,8 @@ Per the 188-mod run below. Each gap fails the listener exactly, counted under it
 
 | Gap | Key | Where it bites |
 |---|---|---|
-| No Java object for the `MinecraftServer` (`java_for` has no server marker) | `listener for <event>: no Lnet/minecraft/server/MinecraftServer; to hand it` | Every server tick and lifecycle listener taking the server: 6 per tick, 44 lifecycle firings |
-| `register(phase, listener)` isn't pinned by the bridge (H2 keeps only `register(listener)`'s argument) | `listener for <event> not pinned by the bridge` | 5 lifecycle listeners in the 188 (none on ticks); one per tick in `embed_ticks.rs` |
+| ~~No Java object for the `MinecraftServer`~~ (closed in round 2) | `listener for <event>: no Lnet/minecraft/server/MinecraftServer; to hand it` | Was every server tick and lifecycle listener taking the server: 6 per tick, 44 lifecycle firings |
+| ~~`register(phase, listener)` isn't pinned by the bridge~~ (closed in round 2) | `listener for <event> not pinned by the bridge` | Was 5 lifecycle listeners in the 188; one per tick in `embed_ticks.rs` |
 | `ServerLevel#getGameRules` not modelled (game models' lane) | `bridge: hotspot: …ServerLevel#getGameRules()…: host: unknown native host call …` | One `END_WORLD_TICK` listener: 3 per tick |
 | `Object#hashCode` counted on a host-backed value (game models' lane) | `java/lang/Object#hashCode()I` | 6 per tick, one per `START_WORLD_TICK` firing of the 2 listeners on 3 levels |
 
@@ -496,6 +496,287 @@ mutation in agentbox:
 | The session lock released while the host is out | `embed_ticks.rs` (retained values grow: 75 against 6) |
 | No drain of the bridge's counts at a hand-over | `embed_ticks.rs` (the refused `System.in` reads never reach the host) |
 
+## In-game round 2
+
+Branch `hotspot-ingame-r2`, from round 1's `8975a3819`. It fixes what round 1's review found, closes
+round 1's two gaps of its own, classifies every start failure, and runs the 188-mod pack in Sunrise.
+
+### Fixes from round 1's review
+
+The review of round 1 (Neon, 2026-12-11) blocked the merge on two findings and raised three majors and
+six minors. All are fixed on this branch, before the round's other work and before the in-game numbers
+below. Each blocker and major has a test that fails on an assertion when the fix is reverted
+("Tests that fail on revert (round 2)", below).
+
+- **B1: a failed collection point is counted.** `bridge::collection_point` used to return the error
+  and count nothing, so a session whose store was refused read clean. It now counts
+  `bridge: hotspot: collection point failed: …` (`COLLECTION_POINT_FAILED`) in the session's host.
+- **B2: a lost or wedged host keeps its counts.** A window past its budget leaves the host on the owner
+  thread. The engine now keeps a mark of the host's counted calls at every hand-back (`Owner::kept`),
+  and when the window is lost it rewinds those counts into the empty host the row keeps. On top, it
+  counts:
+  - each listener of the lost window: `listener for <event> not dispatched: the window was lost with the
+    pack's host` (one, for a window that only collected);
+  - each listener of every later firing: `…: the pack's host was lost`;
+  - each listener of a firing after `shutdown()`, which also refuses the row ("a `<event>` firing came
+    after the JVM shut down"): `…: the pack's JVM has shut down`.
+  So the report's `counted_since_start` never reads clean for a pack that lost listeners.
+- **M1: the client pass runs no Java of a HotSpot pack.** One pack never runs on two engines.
+  `client.rs` asks `engine::client_may_interpret` before it parses a jar, and refuses a jar HotSpot
+  holds (`CLIENT_ON_HOTSPOT`) without running any of it. The other way round, the HotSpot start reserves
+  the pack's files before any Java runs (`reserve`). If the client pass already ran one, HotSpot
+  declines the pack (refuses it under `DECAF_ENGINE=hotspot`).
+- **M2: `leave` always runs.** `embed::run_one` wraps each listener call in a guard (`Leave`) that runs
+  `GameListener::leave` on drop, so a panicking call can't leave the firing installed in the host.
+- **M3: no start once the game thread stopped waiting.** The owner thread sends `ready` first, and
+  starts the entrypoints only if the game thread still receives it (`start_if_awaited`).
+- **m1:** the `ticks` command orders each event's listeners with the recorded phase orderings
+  (`dispatch_order`), as the mod does.
+- **m2:** only the selected roots' game hooks are counted in the pack's row (`Pack::hooks_of`).
+  Round 1 counted every root's, including client-only roots Fabric didn't select.
+- **m3:** `vanilla_fires` is checked before the lost-host check, so a tick vanilla skips counts as
+  skipped, never as not dispatched.
+- **m4:** `register_commands` translates commands only for interpreter jars.
+- **m5:**
+  - `Session::close` clears a pending Java exception before it looks up `decaf/rt/Bridge`.
+  - `parameter_types` refuses any primitive or array parameter. It used to stop at the first one, so
+    `(Lx;I)V` read as one reference. `call_listener` counts the refusal.
+- **m6:** new tests for round 1's untested paths:
+  - consecutive listeners of a HotSpot pack run in one window, and their sounds come back recorded for
+    the pack's jar;
+  - the pack's row is its first selected root; a member's row is the pack's as it stands;
+  - only the eight dispatched events' `void` server-or-level listeners are dispatched.
+
+  Not added: tests for the `drain_counts` watermark and `read_jar`'s refusal.
+
+### The server is the game's own class
+
+The server crosses as an object of the exact shim class the running server is:
+`net.minecraft.client.server.IntegratedServer` in single player, `net.minecraft.server.dedicated.DedicatedServer`
+on a dedicated server.
+
+- **Which one.** `embed::run_listeners` calls `State::set_server_class(firing.facade.dedicated)` before each
+  firing. The class is fixed for the session at the first firing. A later firing that names the other class
+  is a conflict: it is counted, and its listeners fail without running.
+- **How it crosses.** `encode_value` encodes the `game/server` handle as that class (`exact_server_class`),
+  never as a carrier of the abstract `MinecraftServer` shim.
+- **Why the shim object is exact.** Checked with `javap` on 26.3: neither class nor `MinecraftServer` overrides
+  `toString`, `equals` or `hashCode`. Above them, every class up to `Object` is a shim, apart from two
+  interfaces, `Executor` and `AutoCloseable`, which have no default methods. Both classes are on
+  `EXACT_SHIM_IDENTITY_OBJECT` with `PinPolicy::Always`, and `B4B5Scanner.auditAllowlist` audits them.
+- **One object per session.** The server handle is pinned for the session (`should_session_pin`). Every firing
+  hands the same Java object, so `server == lastServer` and the identity hash hold, as in the game, even when
+  Java collects between ticks. `embed_ticks.rs` checks this with `--gc-between`: "one object true".
+
+In game, the server crossed as `IntegratedServer`. One listener showed the next gap: mcwifipnp casts the
+server to `IUPnPProvider`, an interface its Mixin adds to `MinecraftServer`. The cast fails
+(`ClassCastException`), because Mixins aren't applied to the shims. That's the loader/Mixin lane.
+
+### Phase-registered listeners
+
+`Keeps::new` (`bridge/routes.rs`) now keeps a Fabric `Event#register(Identifier, T)`'s second argument, so a
+listener registered with a phase is pinned like one registered without. Only that exact shape counts:
+`(Identifier, L…)`. Any other two-argument `register` keeps nothing, as before.
+
+### Dual-loader jars
+
+`supported_pack` refused any jar with NeoForge entrypoints. FallingTree-26.3-25 ships `fabric.mod.json`,
+`META-INF/neoforge.mods.toml` and `@Mod` classes in one jar, so the whole 188-mod pack was refused in game
+("not a Fabric jar"), though the headless path took it. Real Fabric Loader reads only `fabric.mod.json`, and
+never loads the NeoForge classes. The check is now Fabric metadata only
+(`a_pack_of_fabric_jars_with_a_server_side_entrypoint_is_taken` builds such a jar).
+
+### Start failures, classified
+
+Every start failure now has a cause (`FabricStart::causes`, `embed::FailureCause`):
+
+| Cause | Key | Meaning |
+|---|---|---|
+| Not run | `not_run` | Decaf didn't run the entrypoint, and said why (bootstrap, plan, adapter) |
+| Refused | `refused` | A refusal was raised to Java while it ran (`State::raised` grew): `decaf.rt.Refused`, a counted call's placeholder used, a counted opaque result |
+| Refused earlier | `refused_earlier` | The cause chain roots in a `decaf.rt.Refused` raised before this entrypoint ran (`refused_in_chain`) |
+| Shim gap | `shim_gap` | A `LinkageError` naming a shim member or a class of the shims' namespaces, or thrown inside a shim or `decaf.rt.` (`shim_gap`). Counted: `bridge: hotspot: shim gap: <the error's text>` |
+| Untraced | `untraced`, `untraced_after_counts` | None of these. `_after_counts`: the host counted calls while it ran, which may be the cause but isn't shown to be |
+
+The mod logs the breakdown at the start, and every untraced failure in full. The `ticks` report carries
+`start.causes`, `start.failures_by_cause`, and the start's counted gaps as `start_shim_gaps`.
+
+**Refused earlier** is the class-initializer cascade. A library's static initializer is refused in one
+entrypoint. The JVM then fails every later user of the class with `NoClassDefFoundError: Could not
+initialize class X`, whose cause keeps the original refusal: `ExceptionInInitializerError: Exception
+decaf.rt.Refused: … [in thread "…"]`. Greedy-188 has 13:
+
+- 11 under Puzzles Lib's `ProxyImpl`. Its initializer was refused on "encoding an answer:
+  `FabricCommonProxy` declared `Object`: no shim class", and every Puzzles Lib mod after it failed.
+- Farmer's Delight's `ModBlocks`: a `BlockItemId` with no shim class.
+- libjf-web's `JfWeb`: a refused `ServerSocket`. Its `NoClassDefFoundError` is thrown in
+  `decaf.rt.fabric.Entrypoints.instance`, so the frame rule alone would call it a shim gap. The cascade
+  rule runs first.
+
+`loader/run.rs` (the board's realpack path, loader lane) isn't classified.
+
+### Headless ticks, round 2
+
+`ticks` as in round 1 (agentbox standard-4, release build, greedy-188, 200 ticks, 4 runs: 2 per collect mode),
+on the final tree with the review fixes. Every count was equal across the runs, and equal to the runs
+before the fixes.
+
+- **Start.** 86 of 197 entrypoints ran. The 111 failures are 95 refused, 13 refused earlier, 2 shim gaps
+  and 1 untraced:
+  - **The shim gaps** are counted under `bridge: hotspot: shim gap: …`. Both are `LinkageError`s caught
+    in `decaf.rt.fabric.Entrypoints.run`, and both have causes in other lanes (below, "In game").
+  - **The untraced one** is NotEnoughCrashes (below).
+- **Per tick (steady state).** 18 dispatched, 13 ok, 5 failed and 10 counted calls, against round 1's 9
+  ok, 9 failed and 15 counted. Of the failures:
+  - 1 `START_SERVER_TICK` (JourneyMap);
+  - 1 `END_SERVER_TICK` (`game/player-list`: no shim class, game models);
+  - 3 `END_WORLD_TICK` on `getGameRules`, which come from the command (below).
+- **Still counted.** `Object#hashCode` stays counted, 6 per tick: the game-models lane answers it.
+- **Lifecycle.** 49 dispatched, 30 ok, 19 failed. Round 1 had 0 ok.
+- **Tick time, p50.**
+  - Collecting once per tick (the default): 1.83 and 1.90 ms. Round 1: 1.98 and 2.06.
+  - Collecting after every firing: 2.28 and 2.38 ms.
+- **Firing time.** Listeners took 110–122 µs per firing at p50, and the hand-over 2.0–2.6 µs.
+- **Retained values** stayed flat: 3,731–3,763 after the start, 3,716–3,722 after a collection.
+
+**The game-rule failures are the command's.** Its synthetic `EventFacade` has no server facts, so
+`getGameRules` answers nothing. In game the facade answers from Sunrise's live rules
+(`mod/src/server_facts.rs`). The report says so in `notes`. When the game-models lane's
+`ServerFacts::fresh_dedicated_server()` lands, the facade takes it. In game, the `END_WORLD_TICK` failure
+is a different gap: a `GameRule` value with no shim class.
+
+### In game: greedy-188 in Sunrise
+
+The first run of the HotSpot engine in the game. The mod (`--cfg decaf_hotspot`) runs greedy-188 in
+Sunrise at the mod's SDK pin `814d486`, single player, offscreen, under `unshare -rn`.
+
+**Inputs.** The brief asked for fresh prepared resources from `sunrise-prepare` at `814d486`. That couldn't
+be done offline. `814d486` re-pinned the 26.3 version JSON to Mojang's 25 Nov 2026 re-issue (sha1
+`8696584e…`, patched `lwjgl-freetype` 3.4.3-mojang-2.15.0). The launcher's copy here is the earlier
+one (`5df1795e…`), and `sunrise-prepare --prepare` refuses it. Fetching the new one means contacting
+Mojang, so it wasn't fetched. The run instead used `sunrise-prepared-bd3f-snd`:
+
+- a copy of the version-9 set `sunrise-prepared-bd3f`;
+- with `assets/minecraft/sounds` and `sounds.json` hardlinked from the rig's `prepared-3d34`;
+- which `814d486`'s own `sunrise-prepare --check` passes. On plain `bd3f` it reported only the sounds
+  missing.
+
+Fresh resources at the pin need Viola's launcher to fetch the re-issued JSON, or leave to download it.
+
+**Build.** `cargo-sunrise-mod` (the signed `814d486` tool) strips `RUSTFLAGS`, so the cfg goes in its own
+`CARGO_HOME/config.toml`. The build ran under `flock` and `systemd-run --user --scope -p MemoryMax=8G -p
+CPUQuota=400%`: 211 s, peak 4.1 GB. The built `.so` contains the HotSpot engine's strings.
+
+**Run.** `cargo-sunrise-mod sunrise-mod run -- --world … --creative --seed 7 --offscreen --control-socket …`
+under `unshare -rn`, with `DECAF_ENGINE=hotspot` and the runtime from `DECAF_JAVA_HOME`,
+`DECAF_HOTSPOT_CP` (rt classes, `70d9b323f` shims, libraries) and `DECAF_HOTSPOT_FACTS`. The game was
+driven through `ctl.py`: `resume`, then `wait 400`, then `/tick query`, then `quit`.
+
+The numbers below are run 3's, on a new world, with every review fix in. Run 2 had the round's features
+but not the fixes; it's quoted only where it differs.
+
+- **Start.** "the pack (188 jar(s)) runs on HotSpot". 86 entrypoints ran and 111 failed: 95 refused,
+  13 refused earlier, 2 shim gaps and 1 untraced, as headless. Run 2, before `refused_earlier` existed,
+  had 95, 0, 3 and 13: the rule moved 12 untraced failures and libjf-web's "shim gap" into
+  `refused_earlier`. The one still untraced:
+  - **NotEnoughCrashes.** `NecPlatform.instance()` is null. Only `MixinMain`, a Mixin into vanilla's
+    `Main.main`, sets it, and that code never runs in Sunrise. Nothing counts "a selected Mixin whose
+    target never runs" yet; that's the loader/Mixin lane.
+- **The 2 shim gaps** are `LinkageError`s thrown inside `decaf.rt.`, so each counts as the coordinator's
+  rule says. Their real causes are elsewhere:
+  - `IncompatibleClassChangeError`, in Rechiseled: SuperMartijn's `BaseItem` "overrides final method
+    `Item.getDescriptionId`". Its access widener says `extendable method net/minecraft/world/item/Item
+    getDescriptionId`, which isn't applied to the shims (loader lane).
+  - `NoSuchMethodError: 'void org.ladysnake.cca.internal.item.StaticItemComponentPlugin.INSTANCE()'` in
+    `Entrypoints.run`. A Fabric `Class::member` entrypoint may name a static field holding the
+    entrypoint, which `DefaultLanguageAdapter` reads instead of calling. Decaf looks only for a method
+    (loader lane).
+- **The client pass ran none of the pack.** All 188 jars were refused on the client side ("the pack runs
+  on HotSpot, and its client side is not built there"), with 0 host calls. Run 2 shows what review M1
+  was about: its client pass ran GeckoLib's client bootstrap Mixin callback
+  (`SpecialModelRenderersMixin`) on the interpreter, on the same jars HotSpot was running, and the
+  counted call in it refused 146 client rows.
+
+**Listeners.** Each unpaused server tick fired:
+
+| Event, per tick | Callbacks | Failed | The failure |
+|---|---|---|---|
+| `START_SERVER_TICK` | 2 | 1 | JourneyMap NPE (`getGlobalProperties()` is null), or counted `Charset#forName` |
+| `END_SERVER_TICK` | 2 | 1 | `PlayerList`: no shim class (game models) |
+| `START_WORLD_TICK` | 2 | 0 | |
+| `END_WORLD_TICK` | 1 | 1 | `GameRule` value: no shim class (game models) |
+
+The same four failures as run 2, the same listeners.
+
+- **Totals.** The engine's own count at the stop: 2,796 windows, 7,029 calls, 2,111 failed, 2,919 counted
+  calls, 0 not dispatched, and 2,882 skipped while paused (vanilla skips `tickServer`). 702 collection
+  points, one per unpaused tick.
+- **Cost per window.** 493 µs round trip, 394 µs of it in the listeners, plus an 80 µs collection point
+  per tick. Run 2: 655, 422 and 100 µs.
+- **Levels.** Sunrise fired `START/END_WORLD_TICK` for one level per server tick though 3 levels loaded.
+  The headless command fires 3. Why is the game's side to answer.
+- **Lifecycle.** `SERVER_STARTING`: 10 ran, 7 failed. `SERVER_STARTED`: 8 ran, 5 failed. `SERVER_STOPPING`:
+  6 ran, 3 failed. `SERVER_STOPPED`: 8 ran, 2 failed. The same as run 2. Headless round 1 had 0 of 49
+  succeed, all on the two gaps closed here.
+- **No round-1 gap keys.** The run counted no "to hand it" or "not pinned" keys.
+
+**MSPT** (`/tick query`, 100 samples, after `wait 400`): 9.2 ms average; P50 9.2, P95 11.1, P99 14.0 ms.
+For comparison, on the same seed (each a different world, each one sample, on a machine shared with
+other lanes):
+
+| Run | Average | P50 | P95 | P99 |
+|---|---|---|---|---|
+| Run 1: pack refused at the start ("not a Fabric jar"), no Java ran | 8.1 | 7.2 | 11.7 | 25.5 |
+| Run 2: the pack on HotSpot, and the client pass running it too | 11.0 | 9.0 | 20.6 | 26.8 |
+| Run 3: the pack on HotSpot, review fixes in | 9.2 | 9.2 | 11.1 | 14.0 |
+
+The engine's own timing is firmer than these samples. Its windows take about 2 ms per unpaused tick
+(4 × 0.49 ms, plus a 0.08 ms collection point), which is more than the 1.1 ms between run 1's and run 3's
+averages, so the samples' noise is at least that large. Run 2's heavier tail isn't explained by these
+numbers.
+
+**Shutdown.** Clean: `SERVER_STOPPED` ran on HotSpot, then "client stopping flushed 188 row(s)" and
+"HotSpot stopped". The game exited 0, with the scope's memory peak at 2.91 GB (run 2: 3.05 GB).
+
+**Services.** One line, the blocked fetch: `[Services keys/ERROR]: Sunrise: Failed to request Minecraft
+Services public key`. `unshare -rn` leaves no network, so nothing reached Mojang.
+
+### Tests that fail on revert (round 2)
+
+Checked by mutation in agentbox, on the final tree. Each mutation reverts one change, and each named
+test then fails on an assertion. The unmutated tree passes them all.
+
+**Round 1's review findings:**
+
+| Finding | Mutation | Fails |
+|---|---|---|
+| B1 | `collection_point` doesn't count a failure | `a_failed_collection_point_is_counted_in_the_host` (no count) |
+| B2 | The lost host's counts aren't rewound into the empty host | `a_lost_host_keeps_its_counts_and_counts_what_the_pack_did_not_get` (mock window count 0, not 1) |
+| B2 | The lost window's listeners aren't counted | the same test (`…lost with the pack's host` 0, not 1) |
+| B2 | A firing after the loss isn't counted | the same test (`…the pack's host was lost` 0, not 1) |
+| B2 | A firing after shutdown neither refuses nor counts | `a_firing_after_shutdown_refuses_the_pack_and_is_counted` (row stays `ran-clean`) |
+| M1 | The client pass doesn't ask `client_may_interpret` | `the_client_pass_runs_no_java_of_a_pack_on_hotspot` (the jar is interpreted: `MissingMethod` reasons) |
+| M1 | `reserve` ignores what the client pass ran | `hotspot_does_not_take_a_pack_the_client_pass_ran` |
+| M2 | `Leave` skips `leave` while unwinding | `a_listener_that_panics_still_leaves_the_host` ("its firing stayed in the host") |
+| M3 | Entrypoints start whatever `ready.send` answered | `nothing_starts_once_the_game_thread_stopped_waiting` (`Some(())`, not `None`) |
+| m2 | `hooks_of` ignores the selection | `only_selected_jars_count_their_game_hooks` (3 hooks, not 1) |
+| m5 | `parameter_types` stops at the first non-reference parameter | `parameter_types_take_only_reference_parameters` (`Some(["La/B;"])`, not `None`) |
+
+m1, m4 and the `Session::close` half of m5 have no revert test. m3 is asserted in the lost-host test (a
+tick vanilla skips after the loss reads as skipped, not as not dispatched), but its mutation wasn't run.
+
+**Round 2's own changes:**
+
+| Mutation | Fails |
+|---|---|
+| `Keeps::new` drops the phase arm | `routes_that_keep_a_callback_name_its_argument`; `a_two_jar_pack_runs_its_tick_listeners_on_hotspot` (the phased listener) |
+| `encode_value` ignores the exact server class | `a_two_jar_pack_runs_its_tick_listeners_on_hotspot` |
+| The server isn't session-pinned | `the_server_is_the_class_said_first_and_pinned`; `a_two_jar_pack_…` ("one object true") |
+| `refused_in_chain` is always false | `a_class_initializer_refused_earlier_traces_to_the_refusal`; `start_failures_trace_to_a_refusal_or_a_counted_shim_gap` (`untraced`, not `refused_earlier`) |
+| A shim gap isn't counted | `start_failures_trace_…` (`start_shim_gaps` empty) |
+| `shim_gap` finds nothing | `a_linkage_error_in_the_shims_is_a_shim_gap`; `start_failures_trace_…` (`untraced`, not `shim_gap`) |
+| `supported_pack` refuses NeoForge entrypoints again | `a_pack_of_fabric_jars_with_a_server_side_entrypoint_is_taken` ("a dual-loader jar is refused") |
+
 ## Packaging
 
 **Code.** Three parts:
@@ -569,6 +850,11 @@ Sunrise commit. The round stopped there, without building anything locally. Unti
 `lib.rs` wiring of round 1 (the `tick_open` decision per tick, HotSpot batches in
 `run_listeners_with_sounds`, `SERVER_STOPPED` before shutdown on a real server) is covered by the
 engine tests and the headless ticks, not by the game.
+
+**In-game round 2 ran it**, on `sunrise-prepared-bd3f-snd` (the version-9 set plus the rig's sounds),
+with the mod built by the signed `814d486` tool under memory and CPU caps. Fresh prepared resources at
+the pin need Mojang's re-issued 26.3 version JSON, which wasn't fetched. The run and its results are
+under "In-game round 2", "In game: greedy-188 in Sunrise".
 
 The smoke test is a **headless harness** instead. It drives the mod's engine API the way the content
 phase does: `Engine::start_pack` on the interpreter and on HotSpot, for the same Runes jar, in one
@@ -692,4 +978,7 @@ whole `cargo test --lib` took 824 s against 412 s. So compare times within a rou
 | `crates/decaf-hotspot/src/vm.rs` (`VmConfig::with_settings`) | H1, smallest hook | `from_env` without reading the process |
 | `.github/workflows/ci.yml` (`mod-hotspot`) | shared, new job | The cfg path, non-blocking |
 | `crates/decaf-hotspot/Cargo.toml`, `src/bin/launcher.rs`, `src/main.rs` (root declarations) | shared, smallest hook | The crate is a library, and the command is a three-line bin |
-| `mod/src/content.rs`, `mod/src/lib.rs`, `mod/Cargo.toml`, `.gitignore` | shared, smallest hook | The engine loop, three `runs_on_interpreter` filters, module declarations, shutdown calls, cfg dependencies; round 1: `PackMember` rows, HotSpot batches in `run_listeners_with_sounds`, `tick_open`/`server_ticks`, `tick_ended` |
+| `mod/src/content.rs`, `mod/src/lib.rs`, `mod/Cargo.toml`, `.gitignore` | shared, smallest hook | The engine loop, three `runs_on_interpreter` filters, module declarations, shutdown calls, cfg dependencies; round 1: `PackMember` rows, HotSpot batches in `run_listeners_with_sounds`, `tick_open`/`server_ticks`, `tick_ended`; round 2: `register_commands` translates interpreter jars only (review m4) |
+| `mod/src/client.rs` (`CLIENT_ON_HOTSPOT`) | shared, smallest hook | Round 2 (review M1): the client pass refuses a jar HotSpot holds, through `engine::client_may_interpret` |
+| `crates/decaf-hotspot/src/bridge/mod.rs` (round 2) | shared, smallest hook | The server's exact shim class (`set_server_class`, session pin); `COLLECTION_POINT_FAILED` (review B1) |
+| `crates/decaf-hotspot/src/bridge/routes.rs` (round 2) | shared, smallest hook | `Keeps::new` keeps a phase-registered listener |

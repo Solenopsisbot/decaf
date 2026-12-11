@@ -994,8 +994,15 @@ impl Hooks for HorizonJava {
                     run_listeners(std::slice::from_mut(loaded), &order, &mut firing)[0];
                 let listener_unknown = loaded.host.unknown_host_call_count().saturating_sub(before);
                 let before = loaded.host.unknown_host_call_count();
-                let (native, commands, refused) =
-                    translate_commands(&loaded.jar, &mut loaded.host, &loaded.row.id);
+                // A HotSpot pack's Brigadier tree is in the JVM (the real brigadier jar), never
+                // in the interpreter's command model: nothing to translate, and no command of it
+                // may run on the interpreter (H10 in-game review m4). Its registration listeners
+                // are withheld, counted, at the start.
+                let (native, commands, refused) = if engine::runs_on_interpreter(&loaded.row.file) {
+                    translate_commands(&loaded.jar, &mut loaded.host, &loaded.row.id)
+                } else {
+                    (Vec::new(), Vec::new(), 0)
+                };
                 let translation_unknown =
                     loaded.host.unknown_host_call_count().saturating_sub(before);
                 // Registration is a callback like any other: its listeners' work and failures
