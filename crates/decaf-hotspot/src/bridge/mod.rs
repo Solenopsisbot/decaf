@@ -169,6 +169,9 @@ pub struct State {
     /// leave with its handle (`handle_released`), so the table stays as large as the live
     /// receivers that were read.
     stored_strings: HashMap<i64, Vec<(i32, String, GlobalRef)>>,
+    /// The Java `Double` each stored-double route last answered (`CustomValueImpl#getAsNumber()`),
+    /// by receiver handle and route: `(route, bits, double)`.
+    stored_doubles: HashMap<i64, Vec<(i32, u64, GlobalRef)>>,
     /// H6 review round 2 (docs/hotspot/sandbox.md, "File streams"): the streams one of whose
     /// calls was counted, by marker, with the file each may write. What such a stream holds
     /// (its position, its buffer, whether it is open) is unknown, so every later call on it
@@ -727,6 +730,7 @@ impl State {
             poison_counts: BTreeMap::new(),
             report_refused: None,
             stored_strings: HashMap::new(),
+            stored_doubles: HashMap::new(),
             counted_streams: HashMap::new(),
             stream_session: STREAM_SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
@@ -1114,6 +1118,7 @@ impl State {
     fn handle_released(&mut self, id: i64) {
         self.live_lambdas.remove(&id);
         self.stored_strings.remove(&id);
+        self.stored_doubles.remove(&id);
         self.attachment_handlers
             .retain(|(builder, _), _| *builder != id);
     }
@@ -1139,6 +1144,29 @@ impl State {
         let global = env.new_global_ref(&object)?;
         entries.retain(|(r, _, _)| *r != route);
         entries.push((route, text.to_owned(), global));
+        Ok(object)
+    }
+
+    /// The Java `Double` for a stored-double route's answer (`Route::stored_double`) on `receiver`.
+    fn stored_double<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        value: f64,
+        receiver: i64,
+        route: i32,
+    ) -> Result<JObject<'l>, Fail> {
+        let bits = value.to_bits();
+        if let Some(entries) = self.stored_doubles.get(&receiver)
+            && let Some((_, kept, object)) = entries.iter().find(|(r, _, _)| *r == route)
+            && *kept == bits
+        {
+            return Ok(env.new_local_ref(object.as_obj())?);
+        }
+        let object = self.boxed(env, Upcall::DoubleValueOf, JValue::Double(value).as_jni())?;
+        let global = env.new_global_ref(&object)?;
+        let entries = self.stored_doubles.entry(receiver).or_default();
+        entries.retain(|(r, _, _)| *r != route);
+        entries.push((route, bits, global));
         Ok(object)
     }
 
@@ -2125,7 +2153,10 @@ impl State {
             ("J" | "Ljava/lang/Object;" | "Ljava/lang/Long;", Value::Long(l)) => {
                 return self.boxed(env, Upcall::LongValueOf, JValue::Long(*l).as_jni());
             }
-            ("F" | "D" | "Ljava/lang/Object;" | "Ljava/lang/Double;", Value::Float(f)) => {
+            (
+                "F" | "D" | "Ljava/lang/Object;" | "Ljava/lang/Double;" | "Ljava/lang/Number;",
+                Value::Float(f),
+            ) => {
                 return self.boxed(env, Upcall::DoubleValueOf, JValue::Double(*f).as_jni());
             }
             (t, v) if t.len() == 1 => return Err(Fail::Refuse(format!("{v:?} as {t}"))),
@@ -2384,7 +2415,9 @@ impl State {
         if let Value::Host(handle) = &answer
             && matches!(
                 handle.kind(),
-                HostKind::FabricExactMetadata | HostKind::FabricExactOrigin
+                HostKind::FabricExactMetadata
+                    | HostKind::FabricExactOrigin
+                    | HostKind::FabricExactCustomValue
             )
             && !(self.loader_exact
                 && crate::loader::exact::loader_exact_class(
@@ -2605,12 +2638,125 @@ impl State {
                     Answer::Long(_) => return Err(Fail::Jni),
                 }
             }
-            // `BuiltinModMetadata.getCustomValues()` is `Collections.emptyMap()` (Fabric Loader
-            // 0.20.1 bytecode): the JDK's own singleton, so a mod's `==` against its own
-            // `Collections.emptyMap()`, the class and every method are exact (realpack-r5b).
-            // A mod's map (one id) stays a carrier of `Map`.
-            HostKind::FabricExactCustomValues if handle.key().is_empty() => {
-                match self.upcall(env, Upcall::EmptyMap, &[])? {
+            // `V1ModMetadata.getCustomValues()` is `Collections.unmodifiableMap(HashMap)` in
+            // document insertion order, holding the exact session-pinned `CustomValueImpl$*`
+            // shim objects; `BuiltinModMetadata.getCustomValues()` is `Collections.emptyMap()`.
+            HostKind::FabricExactCustomValues => {
+                let answer = match self
+                    .backend
+                    .host()
+                    .fabric_exact_custom_values_entries(handle)
+                {
+                    Some(None) => self.upcall(env, Upcall::EmptyMap, &[])?,
+                    Some(Some(entries)) => {
+                        let len = i32::try_from(entries.len()).map_err(|_| {
+                            Fail::Refuse("getCustomValues(): too many entries".into())
+                        })?;
+                        let keys =
+                            env.new_object_array(len, "java/lang/String", JObject::null())?;
+                        let values =
+                            env.new_object_array(len, "java/lang/Object", JObject::null())?;
+                        for (i, (k, v)) in (0..len).zip(entries) {
+                            let jk = env.new_string(&k)?;
+                            let jv = self.encode_value(
+                                env,
+                                v,
+                                "Lnet/fabricmc/loader/api/metadata/CustomValue;",
+                            )?;
+                            env.set_object_array_element(&keys, i, &jk)?;
+                            env.set_object_array_element(&values, i, &jv)?;
+                            env.delete_local_ref(jk)?;
+                            env.delete_local_ref(jv)?;
+                        }
+                        let res = self.upcall(
+                            env,
+                            Upcall::CustomValuesMap,
+                            &[
+                                JValue::Object(&keys).as_jni(),
+                                JValue::Object(&values).as_jni(),
+                            ],
+                        );
+                        env.delete_local_ref(keys)?;
+                        env.delete_local_ref(values)?;
+                        res?
+                    }
+                    None => {
+                        return Err(Fail::Refuse(format!(
+                            "{handle:?}: not a getCustomValues() handle"
+                        )));
+                    }
+                };
+                match answer {
+                    Answer::Object(o) => o,
+                    Answer::Long(_) => return Err(Fail::Jni),
+                }
+            }
+            // `CustomValueImpl$ArrayImpl.iterator()` and `ObjectImpl.iterator()` return the real
+            // JDK unmodifiable list / LinkedHashMap entrySet iterator over the session-pinned
+            // `CustomValueImpl$*` shim objects.
+            HostKind::FabricExactCustomIter => {
+                let answer = match self.backend.host().fabric_exact_custom_iter_entries(handle) {
+                    Some(horizon_native_java::FabricExactCustomIterEntries::Array(items)) => {
+                        let len = i32::try_from(items.len()).map_err(|_| {
+                            Fail::Refuse("CvArray.iterator(): too many elements".into())
+                        })?;
+                        let arr = env.new_object_array(len, "java/lang/Object", JObject::null())?;
+                        for (i, v) in (0..len).zip(items) {
+                            let jv = self.encode_value(
+                                env,
+                                v,
+                                "Lnet/fabricmc/loader/api/metadata/CustomValue;",
+                            )?;
+                            env.set_object_array_element(&arr, i, &jv)?;
+                            env.delete_local_ref(jv)?;
+                        }
+                        let res = self.upcall(
+                            env,
+                            Upcall::CustomArrayIter,
+                            &[JValue::Object(&arr).as_jni()],
+                        );
+                        env.delete_local_ref(arr)?;
+                        res?
+                    }
+                    Some(horizon_native_java::FabricExactCustomIterEntries::Object(entries)) => {
+                        let len = i32::try_from(entries.len()).map_err(|_| {
+                            Fail::Refuse("CvObject.iterator(): too many entries".into())
+                        })?;
+                        let keys =
+                            env.new_object_array(len, "java/lang/String", JObject::null())?;
+                        let values =
+                            env.new_object_array(len, "java/lang/Object", JObject::null())?;
+                        for (i, (k, v)) in (0..len).zip(entries) {
+                            let jk = env.new_string(&k)?;
+                            let jv = self.encode_value(
+                                env,
+                                v,
+                                "Lnet/fabricmc/loader/api/metadata/CustomValue;",
+                            )?;
+                            env.set_object_array_element(&keys, i, &jk)?;
+                            env.set_object_array_element(&values, i, &jv)?;
+                            env.delete_local_ref(jk)?;
+                            env.delete_local_ref(jv)?;
+                        }
+                        let res = self.upcall(
+                            env,
+                            Upcall::CustomObjectIter,
+                            &[
+                                JValue::Object(&keys).as_jni(),
+                                JValue::Object(&values).as_jni(),
+                            ],
+                        );
+                        env.delete_local_ref(keys)?;
+                        env.delete_local_ref(values)?;
+                        res?
+                    }
+                    None => {
+                        return Err(Fail::Refuse(format!(
+                            "{handle:?}: not a CustomValue iterator handle"
+                        )));
+                    }
+                };
+                match answer {
                     Answer::Object(o) => o,
                     Answer::Long(_) => return Err(Fail::Jni),
                 }
@@ -2930,7 +3076,7 @@ impl State {
         }
         // A stored field's `String` keeps its identity per receiver; finding the receiver's
         // handle is a reverse-index lookup, which only those routes pay for.
-        let stored = match (&receiver, route.stored_string) {
+        let stored = match (&receiver, route.stored_string || route.stored_double) {
             (_, false) => None,
             (None, true) => Some(0),
             (Some(value), true) => self.handles.id(value),
@@ -3091,6 +3237,9 @@ enum Upcall {
     EmptyMap,
     EmptyList,
     Provides,
+    CustomValuesMap,
+    CustomArrayIter,
+    CustomObjectIter,
     BuildDfuCodec,
     JarRoots,
 }
@@ -3145,6 +3294,21 @@ impl Upcall {
                 "decaf/rt/fabric/Provides",
                 "of",
                 "([Ljava/lang/String;)Ljava/util/Collection;",
+            ),
+            Self::CustomValuesMap => (
+                "decaf/rt/fabric/CustomValues",
+                "map",
+                "([Ljava/lang/String;[Ljava/lang/Object;)Ljava/util/Map;",
+            ),
+            Self::CustomArrayIter => (
+                "decaf/rt/fabric/CustomValues",
+                "arrayIterator",
+                "([Ljava/lang/Object;)Ljava/util/Iterator;",
+            ),
+            Self::CustomObjectIter => (
+                "decaf/rt/fabric/CustomValues",
+                "objectIterator",
+                "([Ljava/lang/String;[Ljava/lang/Object;)Ljava/util/Iterator;",
             ),
             Self::JarRoots => (
                 "decaf/rt/sandbox/JarRoots",
@@ -3736,6 +3900,11 @@ pub(crate) enum Produced<'l> {
         receiver: i64,
         route: i32,
     },
+    StoredDouble {
+        value: f64,
+        receiver: i64,
+        route: i32,
+    },
     Imc(ImcRead<'l>),
     /// `ModConfigSpec.Builder#configure(Function)`: runs the mod's Java `Function` on HotSpot
     /// with the state released, calls `builder.build()`, and returns `Pair.of(left, spec)`.
@@ -3769,14 +3938,19 @@ fn intern_string<'l>(env: &mut JNIEnv<'l>, text: &str) -> Result<JObject<'l>, Fa
 /// field) when the route answers a stored field's `String` and the receiver has a handle; that
 /// answer is then encoded once per receiver, so repeated reads are one Java object.
 fn produced<'l>(route: &Route, id: i32, receiver: Option<i64>, answer: Value) -> Produced<'l> {
-    match (route.stored_string, receiver, answer) {
-        (_, _, Value::Ref(Some(text))) if route.interned_string => Produced::Interned(text),
-        (true, Some(receiver), Value::Ref(Some(text))) => Produced::Stored {
+    match (route.stored_string, route.stored_double, receiver, answer) {
+        (_, _, _, Value::Ref(Some(text))) if route.interned_string => Produced::Interned(text),
+        (true, _, Some(receiver), Value::Ref(Some(text))) => Produced::Stored {
             text,
             receiver,
             route: id,
         },
-        (_, _, answer) => Produced::Value(answer, Arc::clone(&route.result)),
+        (_, true, Some(receiver), Value::Float(value)) => Produced::StoredDouble {
+            value,
+            receiver,
+            route: id,
+        },
+        (_, _, _, answer) => Produced::Value(answer, Arc::clone(&route.result)),
     }
 }
 
@@ -4169,6 +4343,21 @@ fn native_object<'l>(
                     }
                 };
             }
+            Ok(Produced::StoredDouble {
+                value,
+                receiver,
+                route,
+            }) => {
+                return match retrying(env, |state, env| {
+                    state.stored_double(env, value, receiver, route)
+                }) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Ok(Produced::Interned(text)) => {
                 return match intern_string(env, &text) {
                     Ok(object) => object.into_raw(),
@@ -4549,6 +4738,48 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
             "pinned: reachable from ModContainerImpl.origin in FabricLoaderImpl for JVM lifetime",
         ),
         why: "final, Fabric Loader 0.20.1 mod origin impl (loader/exact.rs); toString is host-answered, equals/hashCode are Object's, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/metadata/CustomValueImpl$ObjectImpl",
+        pin: PinPolicy::Always(
+            "pinned: reachable from V1ModMetadata.customValues in FabricLoaderImpl for JVM lifetime",
+        ),
+        why: "final, Fabric Loader 0.20.1 CvObject impl (loader/exact.rs); inherits Object toString/equals/hashCode; Iterable#forEach/spliterator delegate strictly to exact iterator()",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/metadata/CustomValueImpl$ArrayImpl",
+        pin: PinPolicy::Always(
+            "pinned: reachable from V1ModMetadata.customValues in FabricLoaderImpl for JVM lifetime",
+        ),
+        why: "final, Fabric Loader 0.20.1 CvArray impl (loader/exact.rs); inherits Object toString/equals/hashCode; Iterable#forEach/spliterator delegate strictly to exact iterator()",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/metadata/CustomValueImpl$StringImpl",
+        pin: PinPolicy::Always(
+            "pinned: reachable from V1ModMetadata.customValues in FabricLoaderImpl for JVM lifetime",
+        ),
+        why: "final, Fabric Loader 0.20.1 String CustomValue impl (loader/exact.rs); inherits Object toString/equals/hashCode, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/metadata/CustomValueImpl$NumberImpl",
+        pin: PinPolicy::Always(
+            "pinned: reachable from V1ModMetadata.customValues in FabricLoaderImpl for JVM lifetime",
+        ),
+        why: "final, Fabric Loader 0.20.1 Number CustomValue impl (loader/exact.rs); inherits Object toString/equals/hashCode, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/metadata/CustomValueImpl$BooleanImpl",
+        pin: PinPolicy::Always(
+            "pinned: static final CustomValueImpl.BOOLEAN_TRUE / BOOLEAN_FALSE singletons for JVM lifetime",
+        ),
+        why: "final, Fabric Loader 0.20.1 Boolean CustomValue impl (loader/exact.rs); inherits Object toString/equals/hashCode, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/metadata/CustomValueImpl$NullImpl",
+        pin: PinPolicy::Always(
+            "pinned: static final CustomValueImpl.NULL singleton for JVM lifetime",
+        ),
+        why: "final, Fabric Loader 0.20.1 Null CustomValue impl (loader/exact.rs); inherits Object toString/equals/hashCode, 0 non-shim defaults",
     },
     ExactShimEntry {
         class: "net/neoforged/fml/loading/FMLLoader",

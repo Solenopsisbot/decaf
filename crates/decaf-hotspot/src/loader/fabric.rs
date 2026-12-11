@@ -905,6 +905,7 @@ fn resolve(
                 }),
         );
     }
+    let exact_builtins: BTreeMap<String, String> = selection.builtins.iter().cloned().collect();
     drop(selection);
     drop_colliding_nested(&mut exact_jars, root_paths.len());
     steps.mark("nested");
@@ -993,6 +994,7 @@ fn resolve(
     // the run keeps the interpreter's loader model.
     if loader_exact {
         host.set_exact_fabric_mods(exact_fabric_mods(&providers, &exact_origins, &exact_jars));
+        host.set_exact_fabric_builtins(exact_builtins);
     }
     // realpack-r9: the presented install holds these files and the file model does not, in
     // either mode (`getModsDir` answers `/horizon/game/mods` in both). Every launch jar is in the
@@ -1019,19 +1021,25 @@ fn resolve(
             {
                 slots_by_stage.insert(
                     (*i, kind.as_str(), ordinal),
-                    (query_entries.len() / 5) as i32,
+                    (query_entries.len() / 6) as i32,
                 );
-                // `Entrypoints.open`'s rows: key, class, member, adapter and the declaring
-                // mod's id (which pairs a host container with its row, realpack-r5).
+                // `Entrypoints.open`'s rows: key, class, member, adapter, declaring mod's id
+                // (which pairs a host container with its row, realpack-r5), and exact JSON
+                // definition string (`EntrypointContainer.getDefinition()`).
                 // The adapter is the one the declaration names (realpack-r5b): the discovered
                 // copy clears `kotlin` too, which the lifecycle enters like a class, but
                 // `Entrypoints` answers only Fabric's own adapter and refuses every other.
+                let definition = match entry.method.as_deref() {
+                    Some(m) => format!("{}::{m}", entry.class),
+                    None => entry.class.clone(),
+                };
                 query_entries.extend([
                     kind.clone(),
                     entry.class,
                     entry.method.unwrap_or_default(),
                     entry_adapter(declared, ordinal),
                     provider.fabric_id.clone().unwrap_or_default(),
+                    definition,
                 ]);
             }
         }

@@ -21,7 +21,7 @@ sunrise-mod-api = { path = ".sunrise/sdk/api/crates/sunrise-mod-api" }
 # (docs/modding/src/how-to/native-mods/01-the-mods-crate.md): keeping the same versions as the
 # pinned game build avoids duplicate registry copies across mods.
 crc32fast = "=1.5.2"
-serde_json = { version = "=1.0.151", features = ["preserve_order"] }
+serde_json = { version = "=1.0.151", features = ["preserve_order", "float_roundtrip"] }
 zip = { version = "=9.1.3", default-features = false, features = ["deflate"] }
 log = "=0.4.34"
 
