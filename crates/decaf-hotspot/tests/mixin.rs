@@ -5365,3 +5365,191 @@ public class Main {
         );
     }
 }
+
+/// B1 (calls-r1 review): a mod registering a non-builtin `IExtension` (simulating MixinSquared's
+/// canceller/adjuster or mixinconstraints) paired with another jar whose mixin targets a game
+/// class (`left_to_h5a > 0`) must count once so the launch never reports `ran-clean`. When no
+/// game-target mixin is left to H5a (`left_to_h5a == 0`), the canceller jar alone still runs clean.
+#[test]
+fn non_builtin_mixin_extension_with_game_target_mixin_is_counted() {
+    let work = work("mixin-ext-h5a");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        (
+            "cx/Dummy.java",
+            "package cx; public class Dummy { public static int v() { return 1; } }",
+        ),
+        (
+            "cx/mixin/DummyMixin.java",
+            "package cx.mixin; @org.spongepowered.asm.mixin.Mixin(cx.Dummy.class) public class DummyMixin {}",
+        ),
+        (
+            "cx/CancellerExt.java",
+            r#"package cx;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.transformer.ext.IExtension;
+import org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext;
+public class CancellerExt implements IExtension {
+    @Override public boolean checkActive(MixinEnvironment env) { return true; }
+    @Override public void preApply(ITargetClassContext context) {}
+    @Override public void postApply(ITargetClassContext context) {}
+    @Override public void export(MixinEnvironment env, String name, boolean force, org.objectweb.asm.tree.ClassNode classNode) {}
+}"#,
+        ),
+        (
+            "cx/CancellerReg.java",
+            r#"package cx;
+import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.List;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.transformer.IMixinTransformer;
+import org.spongepowered.asm.mixin.transformer.ext.Extensions;
+import org.spongepowered.asm.mixin.transformer.ext.IExtension;
+public class CancellerReg {
+    @SuppressWarnings("unchecked")
+    public static void install() {
+        try {
+            Extensions ext = (Extensions) ((IMixinTransformer) MixinEnvironment.getDefaultEnvironment()
+                    .getActiveTransformer()).getExtensions();
+            Field fExt = Extensions.class.getDeclaredField("extensions");
+            fExt.setAccessible(true);
+            List<IExtension> all = (List<IExtension>) fExt.get(ext);
+            CancellerExt custom = new CancellerExt();
+            all.add(custom);
+            Field fAct = Extensions.class.getDeclaredField("activeExtensions");
+            fAct.setAccessible(true);
+            List<IExtension> active = new ArrayList<>(ext.getActiveExtensions());
+            active.add(custom);
+            fAct.set(ext, active);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+}"#,
+        ),
+        (
+            "cx/CancellerPlugin.java",
+            r#"package cx;
+import java.util.List;
+import java.util.Set;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
+import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
+public class CancellerPlugin implements IMixinConfigPlugin {
+    @Override public void onLoad(String mixinPackage) { CancellerReg.install(); }
+    @Override public String getRefMapperConfig() { return null; }
+    @Override public boolean shouldApplyMixin(String t, String m) { return true; }
+    @Override public void acceptTargets(Set<String> my, Set<String> other) {}
+    @Override public List<String> getMixins() { return null; }
+    @Override public void preApply(String t, ClassNode tc, String m, IMixinInfo i) {}
+    @Override public void postApply(String t, ClassNode tc, String m, IMixinInfo i) {}
+}"#,
+        ),
+        (
+            "cx/Main.java",
+            "package cx; public class Main { public static void run() { Dummy.v(); } }",
+        ),
+        (
+            "cx/EpMain.java",
+            "package cx; public class EpMain { public static void run() { CancellerReg.install(); Dummy.v(); } }",
+        ),
+        (
+            "gm/mixin/GameTargetMixin.java",
+            r#"package gm.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+@Mixin(targets = "net.minecraft.client.KeyMapping")
+public class GameTargetMixin {}"#,
+        ),
+        (
+            "gm/Main.java",
+            "package gm; public class Main { public static void run() {} }",
+        ),
+    ]);
+
+    // Entrypoint-registered extension (no config plugin, so no interpreter shadow run; the
+    // mod-target DummyMixin bootstraps real Mixin with left_to_h5a == 0): only B1's count
+    // separates ran-hollow from ran-clean, so reverting B1 flips `paired_ep` straight to ran-clean.
+    let canceller_ep_jar = rt.jar(
+        "canceller-ep.jar",
+        json!({"schemaVersion":1,"id":"canceller_ep","version":"1","mixins":["cx-ep.mixins.json"],
+               "entrypoints":{"main":["cx.EpMain::run"]}}),
+        &[
+            "cx/EpMain",
+            "cx/Dummy",
+            "cx/mixin/DummyMixin",
+            "cx/CancellerExt",
+            "cx/CancellerReg",
+        ],
+        vec![(
+            "cx-ep.mixins.json",
+            br#"{"package":"cx.mixin","mixins":["DummyMixin"]}"#.to_vec(),
+        )],
+    );
+    // Config-plugin-registered extension (MixinSquared / mixinconstraints onLoad path).
+    let canceller_plugin_jar = rt.jar(
+        "canceller-plugin.jar",
+        json!({"schemaVersion":1,"id":"canceller_plugin","version":"1","mixins":["cx.mixins.json"],
+               "entrypoints":{"main":["cx.Main::run"]}}),
+        &[
+            "cx/Main",
+            "cx/Dummy",
+            "cx/CancellerExt",
+            "cx/CancellerReg",
+            "cx/CancellerPlugin",
+        ],
+        vec![(
+            "cx.mixins.json",
+            br#"{"package":"cx.mixin","plugin":"cx.CancellerPlugin","mixins":[]}"#.to_vec(),
+        )],
+    );
+    let game_mixin_jar = rt.jar(
+        "gamemixin.jar",
+        json!({"schemaVersion":1,"id":"gamemixin","version":"1","mixins":["gm.mixins.json"],
+               "entrypoints":{"main":["gm.Main::run"]}}),
+        &["gm/Main", "gm/mixin/GameTargetMixin"],
+        vec![(
+            "gm.mixins.json",
+            br#"{"package":"gm.mixin","mixins":["GameTargetMixin"]}"#.to_vec(),
+        )],
+    );
+
+    let expected_key = "org/spongepowered/asm/mixin/transformer/ext/Extensions#preApply(Mixin extension may cancel or adjust mixins H5a applies)V";
+    let has_b1 = |report: &serde_json::Value| {
+        report["unknown_host_calls"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r[0] == expected_key && r[1] == 1))
+    };
+
+    // 1. Entrypoint registration + game-target mixin (left_to_h5a > 0): counted once, never ran-clean.
+    let paired_ep = rt.launch(&[&canceller_ep_jar, &game_mixin_jar], "main", true, "");
+    assert_ne!(paired_ep["verdict"], "ran-clean", "{paired_ep}");
+    assert_eq!(paired_ep["verdict"], "ran-hollow", "{paired_ep}");
+    assert_eq!(paired_ep["unknown_host_call_count"], 1, "{paired_ep}");
+    assert!(
+        has_b1(&paired_ep),
+        "expected B1 H5a extension count {expected_key} in {paired_ep}"
+    );
+
+    // 2. Control: entrypoint registration alone with no game-target mixin (left_to_h5a == 0) stays ran-clean.
+    let alone_ep = rt.launch(&[&canceller_ep_jar], "main", true, "");
+    assert_eq!(alone_ep["verdict"], "ran-clean", "{alone_ep}");
+    assert_eq!(alone_ep["unknown_host_call_count"], 0, "{alone_ep}");
+
+    // 3. Config-plugin onLoad registration + game-target mixin: B1 count is present.
+    let paired_plugin = rt.launch(&[&canceller_plugin_jar, &game_mixin_jar], "main", true, "");
+    assert_ne!(paired_plugin["verdict"], "ran-clean", "{paired_plugin}");
+    assert!(
+        has_b1(&paired_plugin),
+        "expected B1 H5a extension count {expected_key} in {paired_plugin}"
+    );
+
+    // 4. Control: config-plugin registration alone with no game-target mixin has no B1 count.
+    let alone_plugin = rt.launch(&[&canceller_plugin_jar], "main", true, "");
+    assert!(
+        !has_b1(&alone_plugin),
+        "unexpected B1 H5a extension count when left_to_h5a == 0: {alone_plugin}"
+    );
+}

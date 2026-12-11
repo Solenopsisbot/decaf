@@ -82,7 +82,14 @@ public final class MixinWeaver implements Weaving {
     private final Set<String> uncertain = ConcurrentHashMap.newKeySet();
     /** Whether selection ran a counted host call (class docs). */
     private volatile boolean selectionCounted;
+    /** B1: whether a non-builtin IExtension + left_to_h5a > 0 was counted for this launch. */
+    private boolean h5aExtensionCounted;
     private int woven, generated, failed;
+
+    /** Count key recorded once when a non-builtin IExtension is active alongside H5a mixins. */
+    static final String H5A_EXTENSION_COUNT =
+            "org/spongepowered/asm/mixin/transformer/ext/Extensions#preApply"
+            + "(Mixin extension may cancel or adjust mixins H5a applies)V";
 
     /**
      * Mixin's processor. Its {@code configs} and {@code pendingConfigs} lists are Mixin's own
@@ -257,7 +264,54 @@ public final class MixinWeaver implements Weaving {
         // A game library class a left-out mixin targets: the parent loader may use it
         // without any mod loading it, so its missing weave counts at least once.
         for (String target : configs.unwovenParents) count(target);
+        checkH5aExtension();
         started = true;
+    }
+
+    /**
+     * B1 (calls-r1 review, docs/hotspot/mixin.md): non-builtin {@code IExtension}s (MixinSquared
+     * cancellers/adjusters, mixinconstraints method-level constraints, or any mod extension) edit
+     * {@code TargetClassContext.mixins} and {@code MixinInfo$State.classNode} inside real Mixin's
+     * {@code preApply}. Mixins left to H5a ({@code configs.excluded > 0}) never enter real Mixin,
+     * so H5a does not observe those edits. Count once per launch so such a run never reports
+     * {@code ran-clean}.
+     */
+    private synchronized void checkH5aExtension() {
+        if (h5aExtensionCounted || configs.excluded <= 0) return;
+        if (hasNonBuiltinExtension()) {
+            h5aExtensionCounted = true;
+            counts.add(H5A_EXTENSION_COUNT);
+        }
+    }
+
+    private boolean hasNonBuiltinExtension() {
+        if (!(Service.transformer instanceof org.spongepowered.asm.mixin.transformer.IMixinTransformer mt)) {
+            return false;
+        }
+        Object extRegistry = mt.getExtensions();
+        if (extRegistry == null) return false;
+        ClassLoader builtinLoader = MixinBootstrap.class.getClassLoader();
+        for (String fieldName : new String[] {"extensions", "activeExtensions"}) {
+            try {
+                Field f = extRegistry.getClass().getDeclaredField(fieldName);
+                f.setAccessible(true);
+                Object raw = f.get(extRegistry);
+                if (!(raw instanceof List<?> list)) continue;
+                for (Object ext : list) {
+                    if (ext == null) continue;
+                    Class<?> cls = ext.getClass();
+                    String name = cls.getName();
+                    boolean builtin = cls.getClassLoader() == builtinLoader
+                            && (name.startsWith("org.spongepowered.asm.mixin.")
+                                    || name.startsWith("com.llamalad7.mixinextras."));
+                    if (!builtin) return true;
+                }
+            } catch (ReflectiveOperationException e) {
+                // Fail closed: if we cannot inspect Extensions, assume non-builtin may be active.
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -479,6 +533,7 @@ public final class MixinWeaver implements Weaving {
 
     @Override
     public synchronized String[] counts() {
+        checkH5aExtension();
         return counts.toArray(String[]::new);
     }
 
