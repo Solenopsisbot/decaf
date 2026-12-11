@@ -16,7 +16,8 @@ final class BridgeLanes {
 
     /** Whether generated stubs use the lanes. `build.py --abi boxed` sets
      * `decaf.shimgen.abi=boxed` to keep every stub on the boxed `Bridge.call` ABI, the ABI
-     * of the pinned 70d9b323f release, even when this tree's Bridge has the lanes. */
+     * of the pinned releases (docs/hotspot/shims.md, "Pinned releases"), even when this
+     * tree's Bridge has the lanes. */
     static boolean enabled() { return AVAILABLE; }
 
     private static boolean available() {

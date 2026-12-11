@@ -74,6 +74,43 @@ On the 26.3 Fabric inputs of release `70d9b323f`, the rule takes the constructor
 
 `MerchantOffers(int)` and `MerchantOffers(Collection)` still refuse: `ArrayList(int)` branches, and `ArrayList(Collection)` calls `toArray`. The rest of the route table is unchanged, so no route renumbers.
 
+## Pinned releases
+
+The parity board (`tools/hotspot_parity.py`'s `SHIM_ARCHIVES`), the pack benches and the scale bench (`tools/hotspot_pack_bench.py`) download one release per surface from agentbox storage (`decaf-hotspot-shims/<release>/<group>.tgz`) and check its SHA-256:
+
+| Surface | Release | Archive SHA-256 |
+|---|---|---|
+| Fabric | `fdcd7c055` | `9d4b106220620a2bf896afec2eebad1421c60d98af1880ea284e2ff849a28835` |
+| Servux (Fabric + Servux) | `fdcd7c055` | `df3183509962084345e37f72f2773cd68a9c7d12a85e3b402885df05e810772f` |
+| NeoForge | `70d9b323f` | `580d9cd00b1f43c6c117185656a01aed0069539afb5a7efe560f891c80515bc1` |
+
+**Why the Fabric surfaces moved (gamemodels r21).** `70d9b323f` links against a `Bridge` that no longer exists. Since `4cb0b2114` (3 December 2026) the runtime's `Bridge.refuse(String)` and `Bridge.refuseConstructor(int, String)` return `decaf.rt.Refused`, but the release's stubs call them as returning `RuntimeException`. Every refusal in the release therefore throws `NoSuchMethodError`: 513 refused-method sites and 546 refused constructors. Being an `Error`, it was never counted as a refusal. The regenerated release links against today's `Bridge`. It also carries the constructor prologues above: 546 refused constructors become 451, and every refusal that remains is now counted.
+
+**Reproducing it.** The inputs are the ones `facts/26.3-fabric-sources.json` records: client `4508d006…`, server game `a362163e…`, Fabric Loader 0.19.3 and Fabric API 0.161.0+26.3, with the same expanded modules. The new `sources.json` is byte-identical to `70d9b323f`'s. Servux supplies `servux-fabric-26.3-0.12.3.jar` (`192fbd8d…`, the parity board's `SERVUX`) as a pack mod with `--fabric-rules`, as `70d9b323f/servux` did. Build with the generator at `fdcd7c055` and the boxed ABI:
+
+```sh
+t=crates/decaf-hotspot/tools/shimgen
+python3 "$t/build.py" out/fabric --abi boxed \
+  in/{client,server-game,fabric-loader,fabric-api}.jar --classpath 'deps/*'
+python3 "$t/build.py" out/servux --abi boxed \
+  in/{client,server-game,fabric-loader,fabric-api}.jar \
+  --fabric-rules in/servux-fabric-26.3-0.12.3.jar --classpath 'deps/*'
+```
+
+`deps/` holds the game's libraries plus ASM 9.10.1, Sponge Mixin 0.17.3 and launchwrapper 1.12 (one shim's superclass needs `ITweaker`). As a control, the same command with the `70d9b323f` generator reproduces both stored `70d9b323f` releases. `facts.txt` is identical and every jar entry is byte-identical, so the inputs are the same.
+
+**What changed against `70d9b323f`.** In both surfaces `facts.txt` differs only in its header digest and the 95 `X` (refused constructor) rows the prologues remove; no route renumbers. The Fabric `shims.jar` files (old and new) share the same 5,654 shim classes. They were compared with `javap -c -p`, ignoring constant-pool indices, column widths and `ldc` versus `ldc_w`. Every difference falls in one of three kinds:
+
+* **4,999 classes:** a counted static field's getter now refuses a null itself, with `dup; ifnonnull; ldc "counted static field …"; Bridge.refuse; athrow`, as SpikeShimGen's `refuseCountedNull` does. That is 23,504 getters. At run time, `ShimFields` already adds the same refusal where a mod reads the field, so a mod sees the same refusal either way.
+* **513 classes:** a refused method's `Bridge.refuse` call now has the `Refused` return type.
+* **522 classes:** constructors changed. The 95 prologues now run, and the 451 that still refuse call `refuseConstructor` with the `Refused` return type.
+
+The jar's 2,677 `$$Impl` adapters also differ, with the same three kinds. The runtime never loads them: `Carriers` makes carriers.
+
+**Why the boxed ABI.** Today's generator emits the lane ABI (`Bridge.invokeN`/`objectN`) whenever the `Bridge` it compiles against has lanes. A default build would therefore move all 169,174 routes to a new call path at once, along with the fixes above. `--abi boxed` keeps the call path of every route as `70d9b323f` had it. The board and the packs can then measure the refusal and constructor fixes by themselves. Moving the releases to lanes is a separate, deliberate change, with its own board and pack runs.
+
+**NeoForge stays on `70d9b323f`.** The work is Fabric-only for now, so its release was not regenerated. Its refusals still link against the old `RuntimeException` signatures and throw `NoSuchMethodError` in the same way. Regenerate it with `--abi boxed` before relying on any NeoForge refusal count.
+
 ## Verification
 
 ```sh

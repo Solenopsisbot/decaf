@@ -898,11 +898,11 @@ for group in fabric; do
     tar xf - -C "$corpus"
 done
 test "$(find "$corpus/fabric" -name '*.jar' | wc -l)" -eq 40
-# H3's pinned full Fabric surface, the one H8's parity board runs (tools/hotspot_parity.py).
+# The pinned full Fabric surface, the one H8's parity board runs (tools/hotspot_parity.py).
 shims=scratch/scale-shims
 mkdir -p $shims
-curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_URL/decaf-hotspot-shims/70d9b323f/fabric.tgz" -o $shims/fabric.tgz
-echo "75bd864810f6c9b445185368ab89860cc04ed54cc5fd087025fd2171fcd7be1e  $shims/fabric.tgz" | sha256sum -c -
+curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" "$AGENTBOX_STORAGE_URL/decaf-hotspot-shims/fdcd7c055/fabric.tgz" -o $shims/fabric.tgz
+echo "9d4b106220620a2bf896afec2eebad1421c60d98af1880ea284e2ff849a28835  $shims/fabric.tgz" | sha256sum -c -
 tar xf $shims/fabric.tgz -C $shims
 # The archive selector needs jars on the class path (a classes directory makes every cds/aot launch
 # run without an archive): package rt.jar, with the archive trainer, as the launcher does.
