@@ -47,6 +47,12 @@ pub(super) struct Route {
     /// `ModConfigSpec.Builder.configure(Function)`: runs the mod's Java `Function` on HotSpot
     /// with the state released, calls `builder.build()`, and returns `Pair.of(left, spec)`.
     pub(super) configure_spec: bool,
+    /// `Commands.literal(String)` or `Commands.argument(String, ArgumentType)`: vanilla answers
+    /// Brigadier's own `LiteralArgumentBuilder.literal` / `RequiredArgumentBuilder.argument`,
+    /// and so does the bridge, with the state released (H10 in-game round 4). Brigadier is the
+    /// game's library on the JVM's class path, not a shim: the builder, and everything the mod
+    /// chains on it, is the real one.
+    pub(super) brigadier_builder: Option<BrigadierBuilder>,
     /// The argument a model keeps past the call. The bridge pins that
     /// argument's Java object until the model gives it up.
     pub(super) keeps: Keeps,
@@ -228,6 +234,58 @@ fn shape(kind: RouteKind, desc: &str) -> Result<(Vec<String>, String), String> {
     )
 }
 
+/// The vanilla `Commands` builder a route is, by member: see [`Route::brigadier_builder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BrigadierBuilder {
+    /// `Commands.literal(String)`: `LiteralArgumentBuilder.literal(name)`.
+    Literal,
+    /// `Commands.argument(String, ArgumentType)`: `RequiredArgumentBuilder.argument(name, type)`.
+    Argument,
+}
+
+impl BrigadierBuilder {
+    fn of(kind: RouteKind, member: &MethodRef) -> Option<Self> {
+        if kind != RouteKind::Static || member.owner != "net/minecraft/commands/Commands" {
+            return None;
+        }
+        match (member.name.as_str(), member.descriptor.as_str()) {
+            (
+                "literal",
+                "(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;",
+            ) => Some(Self::Literal),
+            (
+                "argument",
+                "(Ljava/lang/String;Lcom/mojang/brigadier/arguments/ArgumentType;)Lcom/mojang/brigadier/builder/RequiredArgumentBuilder;",
+            ) => Some(Self::Argument),
+            _ => None,
+        }
+    }
+
+    /// Brigadier's own static factory vanilla's member calls: `(class, name, descriptor)`.
+    pub(crate) const fn factory(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Literal => (
+                "com/mojang/brigadier/builder/LiteralArgumentBuilder",
+                "literal",
+                "(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;",
+            ),
+            Self::Argument => (
+                "com/mojang/brigadier/builder/RequiredArgumentBuilder",
+                "argument",
+                "(Ljava/lang/String;Lcom/mojang/brigadier/arguments/ArgumentType;)Lcom/mojang/brigadier/builder/RequiredArgumentBuilder;",
+            ),
+        }
+    }
+
+    /// How many arguments the call takes.
+    pub(crate) const fn arity(self) -> i32 {
+        match self {
+            Self::Literal => 1,
+            Self::Argument => 2,
+        }
+    }
+}
+
 impl Route {
     fn new(spec: RouteSpec) -> Result<Self, String> {
         let desc = &spec.member.descriptor;
@@ -273,6 +331,7 @@ impl Route {
                 && spec.member.owner == "net/neoforged/neoforge/common/ModConfigSpec$Builder"
                 && spec.member.name == "configure"
                 && desc == "(Ljava/util/function/Function;)Lorg/apache/commons/lang3/tuple/Pair;",
+            brigadier_builder: BrigadierBuilder::of(spec.kind, &spec.member),
             keeps: Keeps::new(spec.kind, &spec.member, &params),
             has_array_param: params.iter().any(|p| p.starts_with('[')),
             is_constructor: spec.member.name == "<init>",
@@ -1265,7 +1324,7 @@ mod tests {
     /// Everything a call reads of a route.
     fn summary(r: &Route) -> String {
         format!(
-            "{:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {} {:?} {} {:?} {} {} {}",
+            "{:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {} {:?} {:?} {} {:?} {} {} {}",
             r.kind,
             r.member,
             r.params,
@@ -1278,6 +1337,7 @@ mod tests {
             r.neoforge_listener,
             r.imc_read,
             r.configure_spec,
+            r.brigadier_builder,
             r.keeps,
             r.has_array_param,
             r.interface_member,

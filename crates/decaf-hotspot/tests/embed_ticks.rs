@@ -761,3 +761,276 @@ fn listeners_run_in_phase_order_and_a_failure_names_its_class() {
         "{report}"
     );
 }
+
+/// Compile-only stand-ins for the command API (H10 in-game round 4), compiled against the real
+/// Brigadier jar of the class path: vanilla's `Commands` and what its factories take and answer,
+/// and Fabric's `CommandRegistrationCallback`. The descriptors are the game's (26.3 facts).
+const COMMAND_API: &[(&str, &str)] = &[
+    (
+        "net/fabricmc/fabric/api/command/v2/CommandRegistrationCallback",
+        "package net.fabricmc.fabric.api.command.v2; \
+         import net.fabricmc.fabric.api.event.Event; \
+         public interface CommandRegistrationCallback { \
+           Event<CommandRegistrationCallback> EVENT = null; \
+           void register(com.mojang.brigadier.CommandDispatcher<net.minecraft.commands.CommandSourceStack> d, \
+             net.minecraft.commands.CommandBuildContext context, \
+             net.minecraft.commands.Commands.CommandSelection selection); }",
+    ),
+    (
+        "net/minecraft/commands/Commands",
+        "package net.minecraft.commands; \
+         import com.mojang.brigadier.arguments.ArgumentType; \
+         import com.mojang.brigadier.builder.LiteralArgumentBuilder; \
+         import com.mojang.brigadier.builder.RequiredArgumentBuilder; \
+         import net.minecraft.server.permissions.PermissionCheck; \
+         import net.minecraft.server.permissions.PermissionProviderCheck; \
+         public class Commands { \
+           public static final PermissionCheck LEVEL_GAMEMASTERS = null; \
+           public static LiteralArgumentBuilder<CommandSourceStack> literal(String name) { return null; } \
+           public static <T> RequiredArgumentBuilder<CommandSourceStack, T> argument(String name, ArgumentType<T> type) { return null; } \
+           public static <T> PermissionProviderCheck<T> hasPermission(PermissionCheck check) { return null; } \
+           public enum CommandSelection { ALL, DEDICATED, INTEGRATED } }",
+    ),
+    (
+        "net/minecraft/commands/CommandSourceStack",
+        "package net.minecraft.commands; public class CommandSourceStack { \
+         public net.minecraft.world.entity.Entity getEntity() { return null; } }",
+    ),
+    (
+        "net/minecraft/commands/CommandBuildContext",
+        "package net.minecraft.commands; public interface CommandBuildContext {}",
+    ),
+    (
+        "net/minecraft/commands/arguments/EntityArgument",
+        "package net.minecraft.commands.arguments; \
+         public class EntityArgument implements com.mojang.brigadier.arguments.ArgumentType<Object> { \
+           public static EntityArgument player() { return null; } \
+           public Object parse(com.mojang.brigadier.StringReader reader) { return null; } }",
+    ),
+    (
+        "net/minecraft/server/permissions/PermissionCheck",
+        "package net.minecraft.server.permissions; public interface PermissionCheck {}",
+    ),
+    (
+        "net/minecraft/server/permissions/PermissionProviderCheck",
+        "package net.minecraft.server.permissions; \
+         public class PermissionProviderCheck<T> implements java.util.function.Predicate<T> { \
+           public boolean test(T t) { return false; } }",
+    ),
+    (
+        "net/minecraft/world/entity/Entity",
+        "package net.minecraft.world.entity; public class Entity {}",
+    ),
+];
+
+/// `cma`: one command of every shape the walk reads, a redirect to it, and its part of `shared`.
+/// `Commands.hasPermission` is in a listener of its own, so whether it crosses can't hide the
+/// rest.
+const COMMANDS_A: &[(&str, &str)] = &[(
+    "cma/A",
+    r#"package cma;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.tree.LiteralCommandNode;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
+import net.minecraft.commands.arguments.EntityArgument;
+public class A implements ModInitializer {
+    @Override public void onInitialize() {
+        CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) -> {
+            LiteralCommandNode<CommandSourceStack> node = dispatcher.register(Commands.literal("decafa")
+                .then(Commands.argument("n", IntegerArgumentType.integer(0, 9)).executes(c -> 1))
+                .then(Commands.literal("own").requires(s -> s.getEntity() != null).executes(c -> 2))
+                .then(Commands.argument("who", EntityArgument.player()).executes(c -> 3))
+                .then(Commands.argument("word", StringArgumentType.word())
+                    .suggests((c, b) -> b.buildFuture()).executes(c -> 4)));
+            dispatcher.register(Commands.literal("da").redirect(node));
+            dispatcher.register(Commands.literal("shared").then(Commands.literal("a").executes(c -> 5)));
+            System.out.println("cmd-a registered " + selection);
+        });
+        CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) -> {
+            dispatcher.register(Commands.literal("decafop")
+                .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS)).executes(c -> 6));
+            System.out.println("cmd-a op registered");
+        });
+    }
+}
+"#,
+)];
+
+/// `cmb`: the same `shared` literal as `cma`, with a child of its own and a command at the root.
+const COMMANDS_B: &[(&str, &str)] = &[(
+    "cmb/B",
+    r#"package cmb;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.minecraft.commands.Commands;
+public class B implements ModInitializer {
+    @Override public void onInitialize() {
+        CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) -> {
+            dispatcher.register(Commands.literal("shared").executes(c -> 7)
+                .then(Commands.literal("b").executes(c -> 8)));
+            System.out.println("cmd-b registered");
+        });
+    }
+}
+"#,
+)];
+
+/// One command fixture: [`COMMAND_API`] and [`API`] on the compile class path, with Brigadier.
+fn command_fixture(
+    work: &Path,
+    brigadier: &str,
+    files: &[(&str, &str)],
+    package: &str,
+    main: &str,
+) -> PathBuf {
+    let api = stubs(work);
+    let command_api = work.join("command-api-classes");
+    javac(
+        &format!("{}:{brigadier}", api.display()),
+        &sources(&work.join("command-api"), COMMAND_API),
+        &command_api,
+    );
+    let classes = work.join("classes");
+    javac(
+        &format!("{}:{}:{brigadier}", api.display(), command_api.display()),
+        &sources(&work.join("src"), files),
+        &classes,
+    );
+    let jar = work.join(format!("cmd-{package}.jar"));
+    fs::write(
+        &jar,
+        mod_jar(
+            json!({"schemaVersion": 1, "id": format!("cmd-{package}"), "version": "1.0.0",
+                   "entrypoints": {"main": [format!("{package}.{main}")]}}),
+            &classes,
+            package,
+        ),
+    )
+    .unwrap();
+    jar
+}
+
+/// H10 in-game round 4: a pack's `CommandRegistrationCallback` listeners run on HotSpot with the
+/// session's real Brigadier dispatcher, and the walk reads the tree Brigadier built:
+///
+/// - two jars' `shared` merge into one node with both children, and the later command at its
+///   root, as Brigadier's `CommandNode.addChild` merges them;
+/// - nodes in Brigadier's order, a redirect to the node it names;
+/// - argument types: Brigadier's own read from the object, a vanilla factory's as the host
+///   answered it;
+/// - a mod's own `requires` lambda and `suggests` provider kept and counted.
+#[test]
+fn command_listeners_build_the_real_brigadier_tree() {
+    let Some(inputs) = inputs() else { return };
+    let brigadier = inputs
+        .cp
+        .split(':')
+        .find(|entry| entry.contains("brigadier"))
+        .expect("Brigadier on the class path")
+        .to_owned();
+    let work = Work(std::env::temp_dir().join(format!("decaf-embed-cmd-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&work.0);
+    fs::create_dir_all(&work.0).unwrap();
+    let a = command_fixture(&work.0.join("a"), &brigadier, COMMANDS_A, "cma", "A");
+    let b = command_fixture(&work.0.join("b"), &brigadier, COMMANDS_B, "cmb", "B");
+    let report = ticks(&inputs, &[a, b], 1, &[]);
+    eprintln!("{report}");
+    let commands = &report["commands"];
+    eprintln!(
+        "{}",
+        serde_json::to_string_pretty(&commands["detail"]).unwrap()
+    );
+    assert_eq!(
+        report["listeners"]["dispatched"]["register_commands"], 3,
+        "{report}"
+    );
+    assert!(
+        console_lines(&report, "cmd-a registered").contains(&"cmd-a registered DEDICATED"),
+        "{report}"
+    );
+    assert!(
+        !console_lines(&report, "cmd-b registered").is_empty(),
+        "{report}"
+    );
+    // `Commands.hasPermission` answers a `PermissionProviderCheck`, a final record the bridge
+    // has no shim object for yet (routed to game models): that listener fails, counted, and
+    // registers nothing; the other two run.
+    assert_eq!(
+        report["lifecycle"]["register_commands"],
+        json!({"dispatched": 3, "ok": 2, "failed": 1}),
+        "{report}"
+    );
+    let failures = report["failures"].as_object().unwrap();
+    assert!(
+        failures.keys().any(
+            |key| key.starts_with("cma.A$$Lambda: ") && key.contains("kind: CommandPermission")
+        ),
+        "{report}"
+    );
+    assert!(
+        console_lines(&report, "cmd-a op registered").is_empty(),
+        "{report}"
+    );
+    assert!(commands["roots"].get("decafop").is_none(), "{report}");
+    let roots = commands["roots"].as_object().unwrap();
+    assert_eq!(
+        roots["shared"],
+        json!({"nodes": 3, "commands": 3, "redirects": 0}),
+        "{report}"
+    );
+    assert_eq!(roots["da"]["redirects"], 1, "{report}");
+    assert_eq!(roots["decafa"]["commands"], 4, "{report}");
+    let detail: Vec<&str> = commands["detail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let has = |needle: &str| detail.iter().any(|line| line.contains(needle));
+    // The root carries Brigadier's own modifier (`RootCommandNode`), which is no fork of a mod's.
+    let line = |prefix: &str| {
+        detail
+            .iter()
+            .find(|line| line.contains(prefix))
+            .copied()
+            .unwrap_or_else(|| panic!("no node {prefix}: {detail:#?}"))
+    };
+    assert!(
+        line(" Root ").contains("modifier=false fork=false"),
+        "{detail:#?}"
+    );
+    // Two jars' `shared`: one node holding both children, with `cmb`'s command at its root.
+    let shared = line("Literal(\"shared\")");
+    assert!(shared.contains("command=true"), "{shared}");
+    let children = shared
+        .split("children=[")
+        .nth(1)
+        .and_then(|rest| rest.split(']').next());
+    assert_eq!(children.map(|c| c.split(", ").count()), Some(2), "{shared}");
+    assert!(
+        has("Argument { name: \"n\", kind: Integer { min: 0, max: 9 } }"),
+        "{detail:#?}"
+    );
+    assert!(
+        has("Argument { name: \"who\", kind: Entity { single: true, players: true } }"),
+        "{detail:#?}"
+    );
+    assert!(
+        has("Argument { name: \"word\", kind: Word }"),
+        "{detail:#?}"
+    );
+    assert!(has("suggests=true"), "{detail:#?}");
+    assert!(has("requirement=Some(Predicate("), "{detail:#?}");
+    assert_eq!(
+        commands["gaps"],
+        json!({
+            "a custom SuggestionProvider (cma.A$$Lambda)": 1,
+            "a requires predicate Decaf can't evaluate (cma.A$$Lambda)": 1,
+        }),
+        "{report}"
+    );
+}

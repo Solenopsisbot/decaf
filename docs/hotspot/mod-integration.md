@@ -993,6 +993,203 @@ The `Session::close` half of m5 has no revert test:
 | The deciding events aren't dispatched | `only_the_events_run_on_hotspot_are_dispatched`; `use_block_listeners_…` |
 | A listener whose argument can't cross isn't counted | `use_block_listeners_…` |
 
+## In-game round 4
+
+Branch `hotspot-ingame-r4`, from round 3's `ca71fd9e0`. This round builds command registration on the
+JVM:
+
+- the mods register into a real Brigadier dispatcher in the JVM;
+- the engine reads that dispatcher back over JNI;
+- the tree goes to Sunrise as the usages Sunrise can hold.
+
+Running a command is counted until the `CommandSourceStack` carrier exists. JOIN/DISCONNECT is the
+round's second half.
+
+### Registration in the JVM
+
+`embed::dispatched` takes a Fabric `CommandRegistrationCallback` listener (`register_commands`, a
+`void` answer). What it's handed:
+
+- **The dispatcher** is the session's own `com.mojang.brigadier.CommandDispatcher`
+  (`embed::commands::dispatcher`), made once.
+  - Every listener of every jar registers into that one object, so two mods that register the same
+    literal are merged by Brigadier itself, as in vanilla.
+  - The fixture pins this: `cma` and `cmb` both register `shared`, and the walk reads one node holding
+    both children and `cmb`'s command.
+- **The `CommandBuildContext`** is the first one the bridge crossed, reused for every later listener
+  (`commands::build_context`). The host makes a new, non-canonical handle for each listener, and the
+  bridge refuses a second crossing of the same model with "unresolved host identity".
+- **The `CommandSelection`** crosses as any enum does (`DEDICATED`).
+
+The vanilla builder factories:
+
+- **`Commands.literal` and `Commands.argument`.**
+  - Both shim pins, `70d9b323f` and gamemodels-r21's `fdcd7c055`, give the same facts for
+    `net.minecraft.commands`, Brigadier and permissions. Both route these two to the host (route ids
+    63968 and 63969).
+  - The bridge answers them in the JVM (`bridge::routes::BrigadierBuilder`): it calls Brigadier's
+    `LiteralArgumentBuilder.literal` or `RequiredArgumentBuilder.argument` with the mod's operands, so
+    the mod holds a real builder.
+  - Through a lane entry point the same route is refused, not answered.
+- **The `*Argument` factories** (`EntityArgument.player()` and the like) still route to the host. They
+  come back as shim objects linked to the host's value, and the walk names them from it.
+
+When it fires:
+
+- `decaf-hotspot ticks` fires `register_commands` before `server_starting`.
+- In game, `lib.rs`'s `register_commands` fires the pack's listeners through the engine. The engine
+  walks the tree right after (`engine_hotspot::dispatch`), and `engine::commands` hands it on.
+
+**Difference from vanilla: the dispatcher starts empty.** Vanilla's `Commands` constructor registers the
+vanilla commands before any mod's. The JVM dispatcher has none:
+
+- A mod that looks a vanilla node up (`getRoot().getChild("teleport")`) or redirects to one finds
+  nothing.
+- Such a listener's failure is counted like any other.
+- Players still have Sunrise's own commands. Only the mods' view of the tree lacks them.
+
+### The walk
+
+`embed::commands::walk` reads the dispatcher breadth first from `getRoot()`:
+
+- **Identity.** A redirect target or a shared child is one node: nodes are bucketed by
+  `System.identityHashCode` and compared with `IsSameObject`.
+- **Node kinds.** The root, a literal (`getLiteral`) and an argument (`getName`, `getType`). A node of a
+  mod's own class is a counted gap.
+- **Structure, as Brigadier holds it.** Children in insertion order, the command, the redirect, and
+  `isFork`. The modifier is read for every node but the root, whose modifier is Brigadier's own.
+- **Argument types.**
+  - Brigadier's own types are read directly: `bool`, and `integer`, `long`, `float` and `double` with
+    their bounds. `string` is read as word, quoted or greedy.
+  - A vanilla type is the host value its shim object links to (`bridge::linked_value`), named by the
+    interpreter's `ArgumentKind`.
+  - Anything else is `Unmodelled` and a counted gap.
+- **`requires`.**
+  - Brigadier's default `s -> true` is no requirement.
+  - A host permission check (`Commands.hasPermission`) linked to a host value is its level.
+  - Any other predicate is never assumed true. It's counted as `a requires predicate Decaf can't
+    evaluate (<owner>)` and held as a predicate.
+- **Suggestions.** A custom `SuggestionProvider` is counted as `a custom SuggestionProvider (<owner>)`.
+
+A lambda's class is cut at `$$Lambda`, as round 3's failures are.
+
+### Handed to Sunrise
+
+Sunrise's command API holds usages (`decafa <n:integer(0,9)>`), each with an op level. It doesn't hold a
+tree, so there are no redirects, forks, predicates or suggestion providers. `engine_hotspot::usages`
+walks the tree into them:
+
+- **Usages.**
+  - Every node with a command is one usage.
+  - Literals and arguments are interleaved in tree order. Two jars' merged literal is one set of usages.
+- **Op levels.**
+  - A permission level raises the op level for the node and everything under it (`Command::op`), as
+    vanilla's `requires` hides it from lower levels.
+- **Left out, each counted once as `hotspot: command usage left out: <why>`:**
+  - a node with a predicate Decaf can't evaluate, with its subtree. Vanilla sends a node only to sources
+    that pass its predicate. Decaf can't evaluate one, so it sends the node to no one. That's stricter
+    than vanilla, never looser;
+  - a redirect, fork or modifier (`/da` → `/decafa`). Vanilla sends the redirect itself; a usage can't
+    hold one;
+  - an argument whose type has no usage kind (`float`, a bounded `double`, an uncentred `vec3`,
+    `Unmodelled`).
+- **Usage kinds** (`usage_kind`) are the parsers vanilla sends:
+  - `integer`/`long` carry their bounds, leaving out a bound at the type's extreme;
+  - word → `word`, quoted → `string`, greedy → `text`, `bool` → `boolean`;
+  - the entity arguments → `player`, `players`, `entity` or `entities`;
+  - `block_pos`, `vec3`, `id`, `item`, `resource:<reg>` and `resource_or_tag:<reg>`.
+- **Suggestions.** Sunrise's usages carry no provider, so an argument completes as its kind does. The
+  walk counted that already.
+- **Gaps.** Each of the walk's gaps is counted under `hotspot: command tree: <gap>`, once per
+  occurrence.
+
+### Running a command: counted
+
+A player can see every usage. Running one ends in a counted refusal:
+
+- the counted call is `hotspot: command run: no CommandSourceStack to hand it`;
+- the player sees the usage refused with "the HotSpot engine has no CommandSourceStack to hand it yet".
+
+The command needs a `CommandSourceStack` carrier, and that's routed to game models.
+
+### Headless: greedy-188
+
+`ticks --n 2` on greedy-188, with the `70d9b323f` shims:
+
+- **Listeners.** `register_commands`: 25 dispatched, 20 ran, 5 failed.
+- **The tree.** 191 nodes and 154 commands under 8 roots:
+
+| Root | Nodes | Commands |
+|---|---|---|
+| `chunky` | 76 | 76 |
+| `jm` | 41 | 12 |
+| `midnightconfig` | 35 | 32 |
+| `libjf` | 18 | 17 |
+| `pingwheel:server` | 10 | 10 |
+| `carryon` | 6 | 5 |
+| `fallingtree` | 2 | 1 |
+| `modernfix` | 2 | 1 |
+
+- **Gaps.**
+  - Requires predicates Decaf can't evaluate: 34 (chunky 24, carryon 3, journeymap 2, and libjf,
+    midnightlib, modernfix and pingwheel 1 each).
+  - Custom suggestion providers: 21 (chunky 20, pingwheel 1).
+- **The five failed listeners.**
+  - Three are `Commands.hasPermission(..)` answering a `PermissionProviderCheck`, a final record the
+    shims have no class for (`no shim class`). They're controlify (level 2), fzzy_config (level 3) and
+    mcwifipnp (level 4).
+  - The report counts two more command calls whose listeners it doesn't name in its truncated keys:
+    - a `CommandPermission` handle the bridge can't resolve the identity of (`unresolved host
+      identity`, level 4);
+    - a `CommandDispatcher` asked of the host as a route answer (`BrigadierDispatcher`). That's still
+      counted. Answering it with the session's dispatcher is a follow-up.
+  - One `SuggestionProviders.register` call is counted too.
+
+Most of greedy-188's commands use a lambda `requires`, so in game most of the tree is left out. That
+holds until a `CommandSourceStack` carrier lets the engine evaluate a predicate exactly:
+
+- the interpreter's `requirement_level` probes a predicate with sources of levels 0 to 4;
+- HotSpot could do the same with real sources.
+
+### What it waits on (routed by the coordinator)
+
+| Need | For | Lane |
+|---|---|---|
+| `CommandSourceStack` carrier | running a command; evaluating a `requires` predicate | game models |
+| `PermissionProviderCheck` shim class; `CommandPermission` identity | the three `hasPermission` failures; the fourth | game models / bridge |
+| `CommandBuildContext` | registries for the `*Argument` factories that read one | game models |
+| `Component` crossing | `sendSuccess`, `sendFailure` | game models |
+| `EntitySelector`, `Coordinates` | reading a parsed entity or position argument | game models |
+| `ServerPlayNetworking`, `PacketSender` | — | none yet (counted) |
+
+### Tests that fail on revert (round 4)
+
+Checked by mutation in agentbox (`h10r2/rev4h.sh`, `rev4m.sh`). Each mutation reverts one change, and the
+named test then fails on an assertion. The unmutated tree passes them all. The engine's three tests
+passed unmutated in the gate box: a bad filter in `rev4m.sh` kept its own unmutated run from running.
+Each mutated failure's diff is exactly the change it made.
+
+The fixture test is `command_listeners_build_the_real_brigadier_tree` (embed_ticks):
+
+| Mutation | Fails |
+|---|---|
+| `register_commands` listeners aren't dispatched | the fixture (dispatched `null`, not 3) |
+| Each listener gets a dispatcher of its own | the fixture (`shared` 2 nodes, not 3: the merge is lost) |
+| Each listener gets a build context of its own | the fixture (`cmb`'s listener fails on the context's identity) |
+| The root's own modifier is read as the mod's | the fixture (the root's `modifier=false fork=false`) |
+| A predicate Decaf can't evaluate is assumed true | the fixture (no `requirement=Some(Predicate(`) |
+| A custom `SuggestionProvider` isn't counted | the fixture (the gaps lack the provider) |
+
+The engine's tests:
+
+| Mutation | Fails |
+|---|---|
+| A predicate Decaf can't evaluate is held as a usage | `a_brigadier_tree_becomes_the_usages_vanilla_would_send` (`decafa own` sent) |
+| A permission level isn't raised | the same test (`op` at level 0, not 2) |
+| A redirect is held as a usage | the same test (`da` not refused) |
+| The walk's gaps aren't counted | `a_packs_command_gaps_and_runs_are_counted` (0, not 1) |
+| A command run isn't counted | the same test (0, not 1) |
+
 ## Packaging
 
 **Code.** Three parts:
@@ -1200,4 +1397,8 @@ whole `cargo test --lib` took 824 s against 412 s. So compare times within a rou
 | `crates/decaf-hotspot/src/bridge/routes.rs` (round 2) | shared, smallest hook | `Keeps::new` keeps a phase-registered listener |
 | `crates/decaf-hotspot/src/bridge/mod.rs` (round 3) | shared, smallest hook | `java_for_or_why`: why a value can't cross, for a listener's failure |
 | `mod/src/lib.rs` (round 3) | shared, smallest hook | `interpreter_commands` (review m4's guard, testable); the server's levels to `engine::tick_ended`; a HotSpot batch's stop ends the firing |
+| `crates/decaf-hotspot/src/embed/commands.rs` (round 4) | H10 | The session's Brigadier `CommandDispatcher` and `CommandBuildContext`; `walk`, the JNI read of the tree (`JvmCommands`) |
+| `crates/decaf-hotspot/src/bridge/routes.rs`, `bridge/mod.rs` (round 4) | H10 | `BrigadierBuilder`: `Commands.literal`/`argument` answered with Brigadier's own builders; `linked_value` |
+| `crates/horizon-native-java/src/brigadier.rs` (round 4) | interpreter, read-only use | `requirement_of`, `StdHost::command_argument_kind`: the interpreter's names for a host value, reused by the walk |
+| `mod/src/engine_hotspot.rs`, `mod/src/engine.rs`, `mod/src/lib.rs` (round 4) | shared, smallest hook | The walk after `RegisterCommands`; `commands` (the tree as usages, gaps counted); `run_command` (counted) |
 | `crates/decaf-hotspot/src/main.rs` (round 3) | shared, smallest hook | `ticks --use-block` |

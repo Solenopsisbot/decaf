@@ -994,7 +994,14 @@ impl Hooks for HorizonJava {
                     run_listeners(std::slice::from_mut(loaded), &order, &mut firing)[0];
                 let listener_unknown = loaded.host.unknown_host_call_count().saturating_sub(before);
                 let before = loaded.host.unknown_host_call_count();
-                let (native, commands, refused) = interpreter_commands(loaded);
+                let (native, commands, refused) = if engine::runs_on_interpreter(&loaded.row.file) {
+                    interpreter_commands(loaded)
+                } else {
+                    // Another engine's pack: its tree is the JVM's Brigadier one, read by the
+                    // engine after the listeners above (H10 in-game round 4).
+                    let (native, refused) = engine::commands(loaded);
+                    (native, Vec::new(), refused)
+                };
                 let translation_unknown =
                     loaded.host.unknown_host_call_count().saturating_sub(before);
                 // Registration is a callback like any other: its listeners' work and failures
@@ -1017,6 +1024,28 @@ impl Hooks for HorizonJava {
                 log_stdout(&loaded.row.id, &mut loaded.host);
                 loaded.native_commands = native;
                 loaded.commands = commands;
+            }
+            if !engine::runs_on_interpreter(&loaded.row.file) {
+                // Another engine's usages run there (`engine::run_command`).
+                for native in &loaded.native_commands {
+                    let shared = game_dispatch::StateHandle::new(self);
+                    let jar = Arc::clone(&loaded.jar);
+                    let usage = native.usage.clone();
+                    event.commands.push(native.clone().executes(move |_, _, _| {
+                        let mut state = shared.lock();
+                        Err(
+                            match state
+                                .jars
+                                .iter_mut()
+                                .find(|loaded| Arc::ptr_eq(&loaded.jar, &jar))
+                            {
+                                Some(loaded) => engine::run_command(loaded, &usage),
+                                None => refuse(&usage, "its jar is no longer loaded".to_owned()),
+                            },
+                        )
+                    }));
+                }
+                continue;
             }
             // `translate_commands` pushes a usage and its Java command together, so the two lists
             // pair up one to one.

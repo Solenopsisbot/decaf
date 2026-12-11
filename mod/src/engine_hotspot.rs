@@ -67,6 +67,7 @@ use crate::hotspot::embed::{self, FabricLaunch, FabricStart, ListenerOutcome};
 use crate::hotspot::vm::{Vm, VmConfig, VmError};
 
 use crate::engine::{Declined, Engine, JarFile};
+use crate::runtime::brigadier::{ArgumentKind, CommandTree, NodeKind, Requirement};
 use crate::runtime::events::{EventFiring, GameEvent, GameListener, ListenerRun};
 use crate::runtime::{self, NativeJar, StdHost};
 use crate::{JarRow, LOG, LoadedJar, PackMember, State, game_hooks};
@@ -1722,6 +1723,15 @@ fn dispatch(
                         .map(|_| Err(format!("panicked: {panic}")))
                         .collect()
                 });
+                // The registration window reads the tree its listeners built, while the host
+                // is in the session: an argument type the bridge handed out is read as its
+                // host value (H10 in-game round 4).
+                if firing.event == GameEvent::RegisterCommands {
+                    let read =
+                        crate::caught("the HotSpot command tree", || embed::commands::walk(env))
+                            .and_then(|read| read);
+                    *walked() = Some(read);
+                }
                 let ran = begun.elapsed();
                 let begun = Instant::now();
                 if collect && let Err(error) = session.collection_point() {
@@ -1750,6 +1760,222 @@ fn dispatch(
             }
         }
     }
+}
+
+/// The tree the last registration window read ([`dispatch`]), until [`commands`] takes it.
+fn walked() -> std::sync::MutexGuard<'static, Option<Result<embed::commands::JvmCommands, String>>>
+{
+    static WALKED: Mutex<Option<Result<embed::commands::JvmCommands, String>>> = Mutex::new(None);
+    WALKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The usages of the pack's commands, read from its JVM's Brigadier tree (H10 in-game round
+/// 4), and how many usages were left out. Called once, after the pack's registration window
+/// ([`run_listeners`] of `RegisterCommands`): it takes the tree that window read.
+///
+/// Every gap the walk counted (a predicate it can't evaluate, a custom suggestion provider, an
+/// argument type it doesn't model, a mod's own node class) is counted on the pack's row, once
+/// per node, under `hotspot: command tree: …`. A usage is left out, and counted, where Sunrise's
+/// usages can't hold what vanilla would send ([`usages`]).
+pub(crate) fn commands(loaded: &mut LoadedJar) -> (Vec<crate::Command>, usize) {
+    let read = match walked().take() {
+        Some(Ok(read)) => read,
+        Some(Err(error)) => {
+            log::warn!(
+                "{LOG}: {}: the HotSpot command tree: {error}",
+                loaded.row.id
+            );
+            loaded
+                .host
+                .note_unknown_game_hook("hotspot: command tree: not read");
+            return (Vec::new(), 0);
+        }
+        // No registration window ran (no listener, or the JVM stopped first).
+        None => return (Vec::new(), 0),
+    };
+    for (gap, count) in &read.gaps {
+        for _ in 0..*count {
+            loaded
+                .host
+                .note_unknown_game_hook(&format!("hotspot: command tree: {gap}"));
+        }
+    }
+    let (usages, refused) = usages(&read.tree);
+    for (usage, why) in &refused {
+        log::warn!("{LOG}: {}: /{usage} is left out: {why}", loaded.row.id);
+        loaded
+            .host
+            .note_unknown_game_hook(&format!("hotspot: command usage left out: {why}"));
+    }
+    (usages, refused.len())
+}
+
+/// The usages a Brigadier tree executes at, as Sunrise registers them (`Command`): the words
+/// and `<name:kind>` arguments of the path to each node with a command, in the tree's order,
+/// with the highest operator level a node on the path requires. Left out, with why: a path
+/// through a redirect or a fork (Sunrise's usages have none), a requirement that is not a level,
+/// or an argument whose type has no usage kind of the same client parser ([`usage_kind`]).
+fn usages(tree: &CommandTree) -> (Vec<crate::Command>, Vec<(String, String)>) {
+    struct Walk<'t> {
+        tree: &'t CommandTree,
+        usages: Vec<crate::Command>,
+        refused: Vec<(String, String)>,
+    }
+    impl Walk<'_> {
+        fn node(&mut self, id: usize, words: &mut Vec<String>, level: u8, depth: usize) {
+            let Some(node) = self.tree.nodes.get(id) else {
+                return;
+            };
+            // A tree's depth is its registrations'; a cycle is a redirect, refused below.
+            if depth > 64 {
+                return;
+            }
+            let shown = || {
+                let mut shown = words.join(" ");
+                if !node.kind.name().is_empty() {
+                    if !shown.is_empty() {
+                        shown.push(' ');
+                    }
+                    shown.push_str(node.kind.name());
+                }
+                shown
+            };
+            let mut level = level;
+            match &node.requirement {
+                None => {}
+                Some(Requirement::Level(at)) => level = level.max((*at).min(4)),
+                Some(Requirement::Predicate(_)) => {
+                    self.refused
+                        .push((shown(), "a requires predicate Decaf can't evaluate".into()));
+                    return;
+                }
+            }
+            if node.redirect.is_some() || node.modifier || node.fork {
+                self.refused.push((
+                    shown(),
+                    "a redirect or fork, which a usage can't hold".into(),
+                ));
+                return;
+            }
+            let word = match &node.kind {
+                NodeKind::Root => None,
+                NodeKind::Literal(name) => Some(name.clone()),
+                NodeKind::Argument { name, kind } => match usage_kind(kind) {
+                    Some(kind) => Some(format!("<{name}:{kind}>")),
+                    None => {
+                        self.refused.push((
+                            shown(),
+                            format!("an argument of a type with no usage kind ({kind:?})"),
+                        ));
+                        return;
+                    }
+                },
+            };
+            let pushed = word.is_some();
+            if let Some(word) = word {
+                words.push(word);
+            }
+            if node.command.is_some() && !words.is_empty() {
+                let usage = words.join(" ");
+                self.usages.push(if level == 0 {
+                    crate::Command::new(&usage)
+                } else {
+                    crate::Command::op(&usage, level)
+                });
+            }
+            for &child in &node.children {
+                self.node(child, words, level, depth + 1);
+            }
+            if pushed {
+                words.pop();
+            }
+        }
+    }
+    let mut walk = Walk {
+        tree,
+        usages: Vec::new(),
+        refused: Vec::new(),
+    };
+    if !tree.nodes.is_empty() {
+        walk.node(0, &mut Vec::new(), 0, 0);
+    }
+    (walk.usages, walk.refused)
+}
+
+/// The usage kind (`sunrise_mod_vocab::Command`) that parses an argument as vanilla's client
+/// would read its node: the same Brigadier parser with the same bounds. `None` where Sunrise
+/// has no such kind, or its kind would send the client a different parser.
+fn usage_kind(kind: &ArgumentKind) -> Option<String> {
+    fn bounds<T: PartialEq + std::fmt::Display>(min: T, max: T, lowest: T, highest: T) -> String {
+        match (min == lowest, max == highest) {
+            (true, true) => String::new(),
+            (low, high) => format!(
+                "({},{})",
+                if low { String::new() } else { min.to_string() },
+                if high { String::new() } else { max.to_string() }
+            ),
+        }
+    }
+    Some(match kind {
+        ArgumentKind::Bool => "boolean".into(),
+        ArgumentKind::Integer { min, max } => {
+            format!("integer{}", bounds(*min, *max, i32::MIN, i32::MAX))
+        }
+        ArgumentKind::Long { min, max } => {
+            format!("long{}", bounds(*min, *max, i64::MIN, i64::MAX))
+        }
+        // `number` is an unbounded double (`DoubleArgumentType.doubleArg()`).
+        ArgumentKind::Double { min, max } if *min == -f64::MAX && *max == f64::MAX => {
+            "number".into()
+        }
+        ArgumentKind::Word => "word".into(),
+        ArgumentKind::Quoted => "string".into(),
+        ArgumentKind::Greedy => "text".into(),
+        ArgumentKind::Entity {
+            single: true,
+            players: true,
+        } => "player".into(),
+        ArgumentKind::Entity {
+            single: false,
+            players: true,
+        } => "players".into(),
+        ArgumentKind::Entity {
+            single: true,
+            players: false,
+        } => "entity".into(),
+        ArgumentKind::Entity {
+            single: false,
+            players: false,
+        } => "entities".into(),
+        ArgumentKind::BlockPos => "block_pos".into(),
+        // `vec3` is `Vec3Argument.vec3()`, which centres.
+        ArgumentKind::Vec3 { center: true } => "vec3".into(),
+        ArgumentKind::Identifier => "id".into(),
+        ArgumentKind::Item => "item".into(),
+        ArgumentKind::Resource { registry, tag } => {
+            format!(
+                "{}:{registry}",
+                if *tag { "resource_or_tag" } else { "resource" }
+            )
+        }
+        _ => return None,
+    })
+}
+
+/// A usage of the pack's ran: on HotSpot it would run the node's `Command` with a
+/// `CommandSourceStack` for the source, which the bridge has no carrier for yet (routed to game
+/// models). Counted on the pack's row, and the run fails with why, as a refused interpreter
+/// command does ([`crate::refuse`]): never run with a stand-in source.
+pub(crate) fn run_command(loaded: &mut LoadedJar, usage: &str) -> Box<mod_api::Text> {
+    loaded
+        .host
+        .note_unknown_game_hook("hotspot: command run: no CommandSourceStack to hand it");
+    crate::refuse(
+        usage,
+        "the HotSpot engine has no CommandSourceStack to hand it yet".to_owned(),
+    )
 }
 
 /// Wait for the shutdown request, answering nothing else. `None` when the job channel closed.
@@ -1786,6 +2012,7 @@ fn private_folder() -> Result<PathBuf, String> {
 mod tests {
     use super::*;
 
+    use crate::runtime::brigadier::TreeNode;
     use std::io::Write;
 
     /// A jar holding only `fabric.mod.json` (and no classes), with `extra` JSON members after the
@@ -3245,5 +3472,240 @@ mod tests {
         shutdown();
         assert!(begun.elapsed() < Duration::from_secs(1));
         assert!(owner_slot().is_none());
+    }
+
+    /// A node of a hand-built tree: `kind`, its children, whether it executes.
+    fn node(kind: NodeKind, children: Vec<usize>, command: bool) -> TreeNode {
+        TreeNode {
+            kind,
+            children,
+            command: command.then_some(runtime::Value::Int(0)),
+            requirement: None,
+            redirect: None,
+            modifier: false,
+            fork: false,
+            suggests: None,
+        }
+    }
+
+    fn literal(name: &str) -> NodeKind {
+        NodeKind::Literal(name.into())
+    }
+
+    fn argument(name: &str, kind: ArgumentKind) -> NodeKind {
+        NodeKind::Argument {
+            name: name.into(),
+            kind,
+        }
+    }
+
+    /// H10 in-game round 4: a HotSpot pack's Brigadier tree becomes Sunrise usages in the
+    /// tree's order, words and arguments interleaved as the path has them, each argument the
+    /// usage kind of the same client parser with the same bounds, and the highest level the path
+    /// requires. A path Sunrise's usages can't hold as vanilla sends it is left out, with why: a
+    /// predicate, a redirect, a type without a kind (a `float`, which `number` is not).
+    #[test]
+    fn a_brigadier_tree_becomes_the_usages_vanilla_would_send() {
+        let mut nodes = vec![
+            node(NodeKind::Root, vec![1, 7, 8, 11], false),
+            // 1: decafa, and what it reaches.
+            node(literal("decafa"), vec![2, 3, 5, 6], false),
+            node(
+                argument("n", ArgumentKind::Integer { min: 0, max: 9 }),
+                vec![4],
+                true,
+            ),
+            node(literal("own"), vec![], true),
+            node(literal("more"), vec![], true),
+            node(
+                argument(
+                    "who",
+                    ArgumentKind::Entity {
+                        single: true,
+                        players: true,
+                    },
+                ),
+                vec![],
+                true,
+            ),
+            node(
+                argument(
+                    "f",
+                    ArgumentKind::Float {
+                        min: f32::MIN,
+                        max: f32::MAX,
+                    },
+                ),
+                vec![],
+                true,
+            ),
+            // 7: da, a redirect to decafa.
+            node(literal("da"), vec![], false),
+            // 8: shared, merged from two mods.
+            node(literal("shared"), vec![9, 10], true),
+            node(literal("a"), vec![], true),
+            node(
+                argument(
+                    "big",
+                    ArgumentKind::Long {
+                        min: 0,
+                        max: i64::MAX,
+                    },
+                ),
+                vec![],
+                true,
+            ),
+            // 11: an operator command.
+            node(literal("op"), vec![12], true),
+            node(argument("text", ArgumentKind::Quoted), vec![], true),
+        ];
+        nodes[3].requirement = Some(Requirement::Predicate(runtime::Value::Ref(Some(
+            "cma.A$$Lambda".into(),
+        ))));
+        nodes[7].redirect = Some(1);
+        nodes[11].requirement = Some(Requirement::Level(2));
+        let (usages, refused) = usages(&CommandTree { nodes });
+        let usages: Vec<(String, u8)> = usages
+            .into_iter()
+            .map(|command| (command.usage, command.level))
+            .collect();
+        assert_eq!(
+            usages,
+            [
+                ("decafa <n:integer(0,9)>".to_owned(), 0),
+                ("decafa <n:integer(0,9)> more".to_owned(), 0),
+                ("decafa <who:player>".to_owned(), 0),
+                ("shared".to_owned(), 0),
+                ("shared a".to_owned(), 0),
+                ("shared <big:long(0,)>".to_owned(), 0),
+                ("op".to_owned(), 2),
+                ("op <text:string>".to_owned(), 2),
+            ]
+        );
+        assert_eq!(
+            refused,
+            [
+                (
+                    "decafa own".to_owned(),
+                    "a requires predicate Decaf can't evaluate".to_owned()
+                ),
+                (
+                    "decafa f".to_owned(),
+                    format!(
+                        "an argument of a type with no usage kind ({:?})",
+                        ArgumentKind::Float {
+                            min: f32::MIN,
+                            max: f32::MAX
+                        }
+                    )
+                ),
+                (
+                    "da".to_owned(),
+                    "a redirect or fork, which a usage can't hold".to_owned()
+                ),
+            ]
+        );
+    }
+
+    /// Each usage kind is the client parser vanilla sends for the node: bounds at a type's
+    /// extremes are left out (as vanilla's argument info leaves them), a `double` is `number`
+    /// only unbounded, and `vec3` only centred.
+    #[test]
+    fn a_usage_kind_is_the_parser_vanilla_sends() {
+        let kind = |k: ArgumentKind| usage_kind(&k);
+        assert_eq!(
+            kind(ArgumentKind::Integer {
+                min: i32::MIN,
+                max: i32::MAX
+            }),
+            Some("integer".into())
+        );
+        assert_eq!(
+            kind(ArgumentKind::Integer {
+                min: i32::MIN,
+                max: 5
+            }),
+            Some("integer(,5)".into())
+        );
+        assert_eq!(
+            kind(ArgumentKind::Double {
+                min: -f64::MAX,
+                max: f64::MAX
+            }),
+            Some("number".into())
+        );
+        assert_eq!(
+            kind(ArgumentKind::Double {
+                min: 0.0,
+                max: f64::MAX
+            }),
+            None
+        );
+        assert_eq!(kind(ArgumentKind::Vec3 { center: false }), None);
+        assert_eq!(kind(ArgumentKind::Greedy), Some("text".into()));
+        assert_eq!(kind(ArgumentKind::Bool), Some("boolean".into()));
+        assert_eq!(
+            kind(ArgumentKind::Resource {
+                registry: "minecraft:worldgen/biome".into(),
+                tag: true
+            }),
+            Some("resource_or_tag:minecraft:worldgen/biome".into())
+        );
+        assert_eq!(kind(ArgumentKind::Unmodelled("a/B".into())), None);
+    }
+
+    /// The registration window's tree is read once: its gaps and left-out usages are counted on
+    /// the pack's row, and a usage's run is counted and fails with why, never run with a
+    /// stand-in source.
+    #[test]
+    fn a_packs_command_gaps_and_runs_are_counted() {
+        let _serial = serial();
+        let mut jar = pack_jar("commands-r4.jar", Vec::new());
+        let mut nodes = vec![
+            node(NodeKind::Root, vec![1, 2], false),
+            node(literal("ok"), vec![], true),
+            node(literal("own"), vec![], true),
+        ];
+        nodes[2].requirement = Some(Requirement::Predicate(runtime::Value::Ref(Some(
+            "cma.A$$Lambda".into(),
+        ))));
+        let gap = "a requires predicate Decaf can't evaluate (cma.A$$Lambda)";
+        *walked() = Some(Ok(embed::commands::JvmCommands {
+            tree: CommandTree { nodes },
+            commands: Vec::new(),
+            gaps: [(gap.to_owned(), 1)].into(),
+        }));
+        let (usages, refused) = commands(&mut jar);
+        assert_eq!(
+            usages.iter().map(|c| c.usage.as_str()).collect::<Vec<_>>(),
+            ["ok"]
+        );
+        assert_eq!(refused, 1);
+        assert_eq!(
+            counted(&jar.host, &format!("bridge: hotspot: command tree: {gap}")),
+            1
+        );
+        assert_eq!(
+            counted(
+                &jar.host,
+                "bridge: hotspot: command usage left out: a requires predicate Decaf can't evaluate"
+            ),
+            1
+        );
+        // Taken: a second read finds nothing.
+        assert!(commands(&mut jar).0.is_empty());
+        let failure = run_command(&mut jar, "ok");
+        assert!(
+            format!("{failure:?}").contains("no CommandSourceStack"),
+            "{failure:?}"
+        );
+        assert_eq!(
+            counted(
+                &jar.host,
+                "bridge: hotspot: command run: no CommandSourceStack to hand it"
+            ),
+            1
+        );
+        not_interpreted().remove("commands-r4.jar");
     }
 }

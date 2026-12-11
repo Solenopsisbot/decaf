@@ -139,6 +139,38 @@ pub(crate) fn run_listeners(
     }
 }
 
+/// The usages of the commands a jar [`runs_on_interpreter`] refuses registered on its engine,
+/// and how many usages were left out (`engine_hotspot::commands`), once its registration
+/// listeners ran. Nothing in the default build.
+pub(crate) fn commands(loaded: &mut crate::LoadedJar) -> (Vec<crate::Command>, usize) {
+    #[cfg(decaf_hotspot)]
+    {
+        crate::engine_hotspot::commands(loaded)
+    }
+    #[cfg(not(decaf_hotspot))]
+    {
+        let _ = loaded;
+        (Vec::new(), 0)
+    }
+}
+
+/// One of those usages ran: what its engine answers (`engine_hotspot::run_command`). Never
+/// called in the default build, which registers none.
+pub(crate) fn run_command(loaded: &mut crate::LoadedJar, usage: &str) -> Box<mod_api::Text> {
+    #[cfg(decaf_hotspot)]
+    {
+        crate::engine_hotspot::run_command(loaded, usage)
+    }
+    #[cfg(not(decaf_hotspot))]
+    {
+        let _ = loaded;
+        crate::refuse(
+            usage,
+            "this build has no engine but the interpreter".to_owned(),
+        )
+    }
+}
+
 /// A server tick ended: each jar another engine started finishes the tick there
 /// (`engine_hotspot::tick_ended`: the model session's collection point, and the count of level
 /// tick listeners Sunrise gave no hook for). `levels` is the server's levels when vanilla ran

@@ -374,6 +374,16 @@ fn ticks(
     let retained_start = session.with_host(|host| host.retained_count())?;
 
     let mut lifecycle: BTreeMap<&'static str, Tally> = BTreeMap::new();
+    // Vanilla builds the server's `Commands` (and fires `CommandRegistrationCallback`) with its
+    // resources, before the server starts (H10 in-game round 4). The tree is read right after.
+    let one = run.fire(env, session, GameEvent::RegisterCommands, None, 0)?;
+    add(
+        lifecycle
+            .entry(GameEvent::RegisterCommands.name())
+            .or_default(),
+        &one,
+    );
+    let commands = embed::commands::walk(env).map(|read| commands_report(&read));
     for event in [GameEvent::ServerStarting, GameEvent::ServerStarted] {
         let one = run.fire(env, session, event, None, 0)?;
         add(lifecycle.entry(event.name()).or_default(), &one);
@@ -482,6 +492,7 @@ fn ticks(
         "start_shim_gaps": start_shim_gaps,
         "bridge_counts_drained": run.drained,
         "use_block": run.decided,
+        "commands": commands.unwrap_or_else(|error| json!({"error": error})),
         "failures": run.failures,
         "notes": [FACADE_NOTE],
         "timing": {
@@ -493,6 +504,67 @@ fn ticks(
         "retained": {"after_start": retained_start, "after_ticks": retained_ticks, "after_gc": retained_end},
         "console": console,
     }))
+}
+
+/// The pack's command tree as the report shows it (H10 in-game round 4): each root command
+/// with how many nodes and commands it reaches, and what the walk counted.
+fn commands_report(read: &embed::commands::JvmCommands) -> serde_json::Value {
+    use horizon_native_java::brigadier::NodeKind;
+    let tree = &read.tree;
+    let mut roots = BTreeMap::new();
+    for (id, node) in tree.roots() {
+        let (mut nodes, mut commands, mut redirects) = (0usize, 0usize, 0usize);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stack = vec![id];
+        while let Some(at) = stack.pop() {
+            if !seen.insert(at) {
+                continue;
+            }
+            let n = &tree.nodes[at];
+            nodes += 1;
+            commands += usize::from(n.command.is_some());
+            redirects += usize::from(n.redirect.is_some());
+            stack.extend(n.children.iter().copied());
+        }
+        let name = match &node.kind {
+            NodeKind::Literal(name) => name.clone(),
+            other => format!("{other:?}"),
+        };
+        roots.insert(
+            name,
+            json!({"nodes": nodes, "commands": commands, "redirects": redirects}),
+        );
+    }
+    // A small tree, node by node, for a test to read; a pack's is summarized by its roots.
+    let detail: Vec<String> = if tree.nodes.len() <= 64 {
+        tree.nodes
+            .iter()
+            .enumerate()
+            .map(|(id, n)| {
+                format!(
+                    "{id} {:?} children={:?} command={} requirement={:?} redirect={:?} \
+                     modifier={} fork={} suggests={}",
+                    n.kind,
+                    n.children,
+                    n.command.is_some(),
+                    n.requirement,
+                    n.redirect,
+                    n.modifier,
+                    n.fork,
+                    n.suggests.is_some()
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    json!({
+        "nodes": tree.nodes.len(),
+        "commands": read.commands.len(),
+        "roots": roots,
+        "gaps": read.gaps,
+        "detail": detail,
+    })
 }
 
 /// What the report's reader should know about the command's own facade. Its `EventFacade` is

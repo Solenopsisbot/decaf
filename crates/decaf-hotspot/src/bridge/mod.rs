@@ -2756,6 +2756,22 @@ impl State {
                 builder, consumer,
             )));
         }
+        if let Some(builder) = route.brigadier_builder {
+            // Vanilla's `Commands.literal`/`argument` are one call to Brigadier's own factory;
+            // the mod's objects go to it as they are (`Bridge.arg` is the identity).
+            let args = args.ok_or_else(|| Fail::Refuse("missing Brigadier operands".into()))?;
+            if env.get_array_length(args)? != builder.arity() {
+                return Err(Fail::Refuse(format!(
+                    "{builder:?} expects {} arguments",
+                    builder.arity()
+                )));
+            }
+            let mut operands = Vec::with_capacity(builder.arity() as usize);
+            for index in 0..builder.arity() {
+                operands.push(env.get_object_array_element(args, index)?);
+            }
+            return Ok(Produced::Brigadier(BrigadierBuild { builder, operands }));
+        }
         if route.shape_union {
             let args = args.ok_or_else(|| Fail::Refuse("missing shape operands".into()))?;
             if env.get_array_length(args)? != 2 {
@@ -3605,6 +3621,27 @@ pub(crate) enum Produced<'l> {
     /// An interned `String` constant's text (`Route::interned_string`): encoded by
     /// `String#intern`, so it is the JVM's one canonical object for that text.
     Interned(String),
+    /// `Commands.literal`/`argument` (`Route::brigadier_builder`): Brigadier's own builder,
+    /// made with the state released.
+    Brigadier(BrigadierBuild<'l>),
+}
+
+/// A vanilla `Commands` builder call, answered as vanilla does: Brigadier's own static factory on
+/// the mod's own operands (H10 in-game round 4). Brigadier is a library on the JVM's class path,
+/// so its builder, and the tree a dispatcher builds from it, are the real ones.
+pub(crate) struct BrigadierBuild<'l> {
+    builder: routes::BrigadierBuilder,
+    operands: Vec<JObject<'l>>,
+}
+
+impl<'l> BrigadierBuild<'l> {
+    fn run(self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, Fail> {
+        let (class, name, descriptor) = self.builder.factory();
+        let args: Vec<JValue<'_, '_>> = self.operands.iter().map(JValue::Object).collect();
+        Ok(env
+            .call_static_method(class, name, descriptor, &args)?
+            .l()?)
+    }
 }
 
 /// The JVM's interned `String` for `text`: the object every `ldc` of that literal resolves to.
@@ -3827,6 +3864,16 @@ fn native_object<'l>(
                     }
                 };
             }
+            // Brigadier's own factory: a Java exception it throws (a null name) goes to the mod.
+            Ok(Produced::Brigadier(build)) => {
+                return match build.run(env) {
+                    Ok(builder) => builder.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Err(fail) => {
                 native_failure(env, fail, site);
                 return std::ptr::null_mut();
@@ -3887,6 +3934,25 @@ pub fn java_for_or_why(env: &mut JNIEnv<'_>, value: Value, ty: &str) -> Result<G
     let obj = retrying(env, |s, env| s.encode_value(env, value.clone(), ty))
         .map_err(|fail| format!("{fail:?}"))?;
     env.new_global_ref(obj).map_err(|error| error.to_string())
+}
+
+/// The host value a JVM object stands for, when the bridge linked it to one: an object it
+/// handed out for a host answer (a vanilla argument type, a permission check), or one a call
+/// already handed it. `None` for an object the bridge never saw (a mod's own lambda,
+/// Brigadier's own objects), and for null: no value is minted for it (H10 in-game round 4, the
+/// command tree's walk).
+pub fn linked_value(env: &mut JNIEnv<'_>, object: &JObject<'_>) -> Result<Option<Value>, String> {
+    if object.is_null() {
+        return Ok(None);
+    }
+    retrying(env, |state, env| {
+        match state.upcall(env, Upcall::Describe, &[JValue::Object(object).as_jni()])? {
+            Answer::Long(code) if code >= 0 => Ok(state.handles.get(code).cloned()),
+            Answer::Long(_) => Ok(None),
+            Answer::Object(_) => Err(Fail::Jni),
+        }
+    })
+    .map_err(|fail| format!("{fail:?}"))
 }
 
 #[cold]

@@ -35,6 +35,8 @@ use horizon_native_java::events::{EventFiring, EventLoader, GameEvent, GameListe
 use horizon_native_java::{NativeJar, StdHost};
 use jni::JNIEnv;
 
+pub mod commands;
+
 /// One Fabric launch: the pack's root jars on one class loader, as `decaf-hotspot run` takes them.
 pub struct FabricLaunch<'a> {
     /// The root jars, as files. Nested jars are selected and copied by the loader.
@@ -601,6 +603,8 @@ impl Session {
         if self.installation.take().is_none() {
             return;
         }
+        // The dispatcher holds the pack's command objects: dropped with the session.
+        commands::forget();
         if let Ok(carriers) = env.find_class("decaf/rt/Carriers") {
             let _ = env.call_static_method(&carriers, "reset", "()V", &[]);
             let _ = env.delete_local_ref(carriers);
@@ -662,6 +666,9 @@ pub const DECIDING_EVENTS: [GameEvent; 6] = [
 /// dispatched.
 pub fn dispatched(listener: &GameListener) -> bool {
     (listener.fabric_void_server_or_level() && DISPATCHED_EVENTS.contains(&listener.event))
+        || (listener.loader == EventLoader::Fabric
+            && listener.event == GameEvent::RegisterCommands
+            && answer_of(listener) == Some(Answer::Nothing))
         || (listener.loader == EventLoader::Fabric
             && DECIDING_EVENTS.contains(&listener.event)
             && matches!(
@@ -880,7 +887,20 @@ fn call_listener(
     }
     let mut objects = Vec::with_capacity(arguments.len());
     for (value, ty) in arguments.iter().zip(&types) {
-        match bridge::java_for_or_why(env, value.clone(), ty) {
+        // The dispatcher and build context a `CommandRegistrationCallback` is handed: the
+        // session's one each, as vanilla's one `Commands` hands every listener its own.
+        let kind = match value {
+            horizon_native_java::Value::Host(handle) => Some(handle.kind()),
+            _ => None,
+        };
+        let crossed = match kind {
+            Some(horizon_native_java::HostKind::BrigadierDispatcher) => commands::dispatcher(env),
+            Some(horizon_native_java::HostKind::CommandBuildContext) => {
+                commands::build_context(env, value.clone(), ty)
+            }
+            _ => bridge::java_for_or_why(env, value.clone(), ty),
+        };
+        match crossed {
             Ok(object) => objects.push(object),
             Err(why) => {
                 if env.exception_check().unwrap_or(false) {
