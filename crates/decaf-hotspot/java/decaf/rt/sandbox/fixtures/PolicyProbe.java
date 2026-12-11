@@ -136,8 +136,13 @@ public final class PolicyProbe {
         counted(enc, "detectedCharset", "()Ljava/nio/charset/Charset;");
         counted(dec, "canEncode", "(C)Z");
         counted(cs, "canEncode", "(C)Z");
-        counted(cs, "forName", "(Ljava/lang/String;)Ljava/nio/charset/Charset;");
-        counted(cs, "forName", "(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/nio/charset/Charset;");
+        if (Policy.direct(cs, "forName", "(Ljava/lang/String;)Ljava/nio/charset/Charset;") != Policy.Action.GUARD) {
+            throw new AssertionError(cs + "#forName(String)");
+        }
+        if (Policy.direct(cs, "forName", "(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/nio/charset/Charset;")
+                != Policy.Action.GUARD) {
+            throw new AssertionError(cs + "#forName(String, Charset)");
+        }
         counted(cs, "isSupported", "(Ljava/lang/String;)Z");
         counted(cs, "availableCharsets", "()Ljava/util/SortedMap;");
         counted(cs, "encode", "(Ljava/lang/String;)Ljava/nio/ByteBuffer;");

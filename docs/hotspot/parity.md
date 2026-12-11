@@ -153,7 +153,7 @@ and left out of the ranking:
 
 `Policy` passes a strict allow-list:
 
-- `Charset`: `displayName` (both), `newEncoder`, `newDecoder`, `canEncode`, `contains`.
+- `Charset`: `displayName` (both), `newEncoder`, `newDecoder`, `canEncode`, `contains`; `forName` (both overloads) is `GUARD`ed on an exact allow-list of the 6 `StandardCharsets` singletons (canonical names and JDK aliases, which no `CharsetProvider` can override in JDK 25), keeping mod-provided `CharsetProvider`s, extended charsets, and unknown names counted.
 - `CharsetEncoder`: `canEncode` (both), `isLegalReplacement`, `malformedInputAction`, `unmappableCharacterAction`.
 - `CharsetDecoder`: the two actions, `isAutoDetecting`, `isCharsetDetected`, `detectedCharset`.
 

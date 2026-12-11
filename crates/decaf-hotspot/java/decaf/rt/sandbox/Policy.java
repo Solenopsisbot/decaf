@@ -300,6 +300,14 @@ final class Policy {
             case "java/nio/charset/Charset" -> switch (name) {
                 case "defaultCharset" -> Action.MODEL;
                 case "name", "toString", "aliases", "isRegistered" -> Action.PASS;
+                // hotspot-calls-r3: JDK StandardCharsets singletons (canonical names & aliases)
+                // cannot be overridden by any CharsetProvider in JDK 25 (`Charset.lookup2` checks
+                // `standardProvider` before `ServiceLoader<CharsetProvider>`). Boundary's GUARD
+                // returns the exact `StandardCharsets` singleton on an allow-list and counts every
+                // other name (mod-provided `CharsetProvider`s, extended charsets, unknown names).
+                case "forName" -> (type.equals("(Ljava/lang/String;)Ljava/nio/charset/Charset;")
+                        || type.equals("(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/nio/charset/Charset;"))
+                        ? Action.GUARD : other(owner, name, type);
                 // realpack-r14 (docs/hotspot/parity.md, "Charset transcoding"): nightconfig
                 // 3.6's WriteAsyncFileConfig.save encodes its text with
                 // `charset.encode(CharBuffer.wrap(chars))`. On a JDK charset that is the JDK's
@@ -315,7 +323,7 @@ final class Policy {
                 // declared to return Charset, CharsetEncoder or CharsetDecoder refuses at return,
                 // since a type with instance fields has no placeholder (Placeholders.check,
                 // "instance field"). JDK 25's charsets answer displayName with name() in every
-                // locale (tests/fabric_entrypoints.rs, charset_transcoding_answers_*). forName,
+                // locale (tests/fabric_entrypoints.rs, charset_transcoding_answers_*).
                 // isSupported and availableCharsets read the installed providers and stay
                 // counted, and so does every member or overload not listed.
                 default -> CHARSET_ANSWERS.contains(owner + "#" + name + type) ? Action.PASS

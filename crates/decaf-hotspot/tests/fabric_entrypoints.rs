@@ -1114,6 +1114,11 @@ public class Charsets {
         Charset utf8 = StandardCharsets.UTF_8, ascii = StandardCharsets.US_ASCII;
         CharsetEncoder encoder = utf8.newEncoder(), narrow = ascii.newEncoder();
         CharsetDecoder decoder = StandardCharsets.UTF_16.newDecoder();
+        String null1, null2;
+        try { Charset.forName(null); null1 = "no"; }
+        catch (Throwable t) { null1 = t.getClass().getSimpleName() + ":" + t.getMessage(); }
+        try { Charset.forName(null, utf8); null2 = "no"; }
+        catch (Throwable t) { null2 = t.getClass().getSimpleName() + ":" + t.getMessage(); }
         return Charset.defaultCharset().displayName() + "|" + utf8.displayName()
                 + "|" + StandardCharsets.ISO_8859_1.displayName(java.util.Locale.GERMAN)
                 + "|" + encoder.canEncode("héllo ☃") + "|" + encoder.canEncode('\ud800')
@@ -1124,7 +1129,17 @@ public class Charsets {
                 + "|" + (decoder.unmappableCharacterAction() == CodingErrorAction.REPORT)
                 + "|" + decoder.isAutoDetecting() + "|" + utf8.contains(ascii) + "|" + ascii.contains(utf8)
                 + "|" + utf8.canEncode() + "|" + utf8.name() + "|" + ascii.isRegistered()
-                + "|" + utf8.aliases().contains("UTF8");
+                + "|" + utf8.aliases().contains("UTF8")
+                + "|" + (Charset.forName("UTF-8") == StandardCharsets.UTF_8)
+                + "|" + (Charset.forName("utf8") == StandardCharsets.UTF_8)
+                + "|" + (Charset.forName("US-ASCII") == StandardCharsets.US_ASCII)
+                + "|" + (Charset.forName("ISO-8859-1") == StandardCharsets.ISO_8859_1)
+                + "|" + (Charset.forName("latin1") == StandardCharsets.ISO_8859_1)
+                + "|" + (Charset.forName("UTF-16") == StandardCharsets.UTF_16)
+                + "|" + (Charset.forName("UTF-16BE") == StandardCharsets.UTF_16BE)
+                + "|" + (Charset.forName("UTF-16LE") == StandardCharsets.UTF_16LE)
+                + "|" + (Charset.forName("UTF-8", ascii) == StandardCharsets.UTF_8)
+                + "|" + null1 + "|" + null2;
     }
     public static void main(String[] args) {
         int checked = 0;
@@ -1185,7 +1200,9 @@ public class Main {{
         kept = StandardCharsets.UTF_8.compareTo(StandardCharsets.US_ASCII) + "|"
                 + StandardCharsets.UTF_8.newEncoder().maxBytesPerChar();
     }}
-    public static void forName() {{ kept = Charset.forName("UTF-8"); }}
+    public static void forNameCustom() {{ kept = Charset.forName("X-MOD-CUSTOM"); }}
+    public static void forNameExtended() {{ kept = Charset.forName("Shift_JIS"); }}
+    public static void forNameFallback() {{ kept = Charset.forName("X-MOD-CUSTOM", StandardCharsets.UTF_8); }}
     public static void reset() {{ kept = StandardCharsets.UTF_8.newEncoder().reset(); }}
 }}"#
         ),
@@ -1235,9 +1252,19 @@ public class Main {{
     // members never see anything but a real JDK object.
     for (file, entry, call) in [
         (
-            "forname.jar",
-            "n.Main::forName",
+            "forname-custom.jar",
+            "n.Main::forNameCustom",
             "java/nio/charset/Charset#forName(Ljava/lang/String;)Ljava/nio/charset/Charset;",
+        ),
+        (
+            "forname-extended.jar",
+            "n.Main::forNameExtended",
+            "java/nio/charset/Charset#forName(Ljava/lang/String;)Ljava/nio/charset/Charset;",
+        ),
+        (
+            "forname-fallback.jar",
+            "n.Main::forNameFallback",
+            "java/nio/charset/Charset#forName(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/nio/charset/Charset;",
         ),
         (
             "reset.jar",
@@ -1260,6 +1287,74 @@ public class Main {{
             "{census}"
         );
     }
+
+    // A mod jar shipping META-INF/services/java.nio.charset.spi.CharsetProvider must NOT have
+    // its provider consulted: standard names return JDK StandardCharsets singletons cleanly,
+    // and the custom provider's charset stays counted and refuses at return.
+    let provider_src = write(
+        &work.0.join("n/ModCharsetProvider.java"),
+        r#"package n;
+import java.nio.charset.*;
+import java.nio.charset.spi.CharsetProvider;
+import java.util.*;
+public final class ModCharsetProvider extends CharsetProvider {
+    static { if (true) throw new AssertionError("ModCharsetProvider must never be loaded"); }
+    @Override public Iterator<Charset> charsets() { return Collections.emptyIterator(); }
+    @Override public Charset charsetForName(String name) { return null; }
+}"#,
+    );
+    javac(&["--release", "25"], &[provider_src], &rt.fixture);
+    let provider_std = work.0.join("provider-std.jar");
+    fs::write(
+        &provider_std,
+        jar(
+            json!({"schemaVersion":1,"id":"provstd","version":"1","entrypoints":{"main":["n.Main::run"]}}),
+            vec![
+                ("n/Main.class", class(&rt.fixture, "n/Main.class")),
+                ("n/Charsets.class", class(&rt.fixture, "n/Charsets.class")),
+                (
+                    "n/ModCharsetProvider.class",
+                    class(&rt.fixture, "n/ModCharsetProvider.class"),
+                ),
+                (
+                    "META-INF/services/java.nio.charset.spi.CharsetProvider",
+                    b"n.ModCharsetProvider\n".to_vec(),
+                ),
+            ],
+        ),
+    )
+    .unwrap();
+    let census = launch(&rt, &[&provider_std], "main", true);
+    assert_eq!(census["verdict"], "ran-clean", "{census}");
+    assert_eq!(census["counted_calls"], json!({}), "{census}");
+
+    let provider_custom = work.0.join("provider-custom.jar");
+    fs::write(
+        &provider_custom,
+        jar(
+            json!({"schemaVersion":1,"id":"provcustom","version":"1","entrypoints":{"main":["n.Main::forNameCustom"]}}),
+            vec![
+                ("n/Main.class", class(&rt.fixture, "n/Main.class")),
+                ("n/Charsets.class", class(&rt.fixture, "n/Charsets.class")),
+                (
+                    "n/ModCharsetProvider.class",
+                    class(&rt.fixture, "n/ModCharsetProvider.class"),
+                ),
+                (
+                    "META-INF/services/java.nio.charset.spi.CharsetProvider",
+                    b"n.ModCharsetProvider\n".to_vec(),
+                ),
+            ],
+        ),
+    )
+    .unwrap();
+    let census = launch(&rt, &[&provider_custom], "main", true);
+    assert_eq!(census["verdict"], "refused", "{census}");
+    assert_eq!(
+        census["counted_calls"],
+        json!({"java/nio/charset/Charset#forName(Ljava/lang/String;)Ljava/nio/charset/Charset;": 1}),
+        "{census}"
+    );
 }
 
 /// Realpack-r14 (docs/hotspot/parity.md, "Charset transcoding"): nightconfig 3.6's

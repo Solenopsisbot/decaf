@@ -694,6 +694,17 @@ public final class Boundary {
                 JulErrors.require(owner.equals("java/util/logging/Logger") ? args[1] : receiver,
                         owner + "#" + name + desc);
             } else if (owner.equals("java/nio/charset/Charset")) {
+                if (isStatic && name.equals("forName")) {
+                    String charsetName = (String) args[0];
+                    if (charsetName == null) {
+                        // JDK 25 Charset.lookup(null) throws IAE for both forName(String) and
+                        // forName(String, Charset) (the 2-arg overload catches only IllegalCharsetNameException).
+                        throw new IllegalArgumentException("Null charset name");
+                    }
+                    java.nio.charset.Charset standard = standardCharset(charsetName);
+                    if (standard != null) return standard;
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
                 // realpack-r14 (Policy's `encode(CharBuffer)`): only a charset the JDK defines
                 // (the boot loader's class) answers. A backstop: a mod subclass's constructor
                 // (`Charset#<init>`) is refused, but were one to get here its encoder would be
@@ -954,6 +965,37 @@ public final class Boundary {
             }
             return false;
         }
+    }
+
+    /**
+     * Exact allow-list of the 6 JLS/Javadoc-mandated {@link StandardCharsets} singletons indexed
+     * by canonical name and every JDK alias (ASCII case-insensitive). In JDK 25,
+     * {@code Charset.lookup2} resolves standard charsets before {@code ServiceLoader<CharsetProvider>},
+     * so no mod-provided {@code CharsetProvider} can override them.
+     */
+    private static final java.util.Map<String, java.nio.charset.Charset> STANDARD_CHARSETS =
+            buildStandardCharsets();
+
+    private static java.util.Map<String, java.nio.charset.Charset> buildStandardCharsets() {
+        var map = new java.util.HashMap<String, java.nio.charset.Charset>();
+        for (java.nio.charset.Charset cs : new java.nio.charset.Charset[] {
+            StandardCharsets.US_ASCII,
+            StandardCharsets.ISO_8859_1,
+            StandardCharsets.UTF_8,
+            StandardCharsets.UTF_16BE,
+            StandardCharsets.UTF_16LE,
+            StandardCharsets.UTF_16,
+        }) {
+            map.put(cs.name().toLowerCase(java.util.Locale.ROOT), cs);
+            for (String alias : cs.aliases()) {
+                map.put(alias.toLowerCase(java.util.Locale.ROOT), cs);
+            }
+        }
+        return java.util.Map.copyOf(map);
+    }
+
+    private static java.nio.charset.Charset standardCharset(String name) {
+        return STANDARD_CHARSETS.get(name.toLowerCase(java.util.Locale.ROOT));
     }
 
     private static volatile ClassLoader mixinCodeSourceLoader;
