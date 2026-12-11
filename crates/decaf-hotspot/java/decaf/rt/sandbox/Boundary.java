@@ -726,6 +726,14 @@ public final class Boundary {
                         // forName(String, Charset) (the 2-arg overload catches only IllegalCharsetNameException).
                         throw new IllegalArgumentException("Null charset name");
                     }
+                    if (!isLegalCharsetName(charsetName)) {
+                        // calls-r3 review m1: JDK 25 Charset.checkName rejects empty and non-ASCII
+                        // or illegal names (e.g. "UnicodeBigUnmar\u212aed" with Kelvin sign) before
+                        // any CharsetProvider lookup. 1-arg throws IllegalCharsetNameException;
+                        // 2-arg catches it and returns the fallback.
+                        if (args.length == 2) return args[1];
+                        throw new java.nio.charset.IllegalCharsetNameException(charsetName);
+                    }
                     java.nio.charset.Charset standard = standardCharset(charsetName);
                     if (standard != null) return standard;
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
@@ -1011,16 +1019,48 @@ public final class Boundary {
             StandardCharsets.UTF_16LE,
             StandardCharsets.UTF_16,
         }) {
-            map.put(cs.name().toLowerCase(java.util.Locale.ROOT), cs);
+            map.put(asciiLower(cs.name()), cs);
             for (String alias : cs.aliases()) {
-                map.put(alias.toLowerCase(java.util.Locale.ROOT), cs);
+                map.put(asciiLower(alias), cs);
             }
         }
         return java.util.Map.copyOf(map);
     }
 
+    /** Matches JDK 25 {@code Charset.checkName(String)}: ASCII-only charset name grammar. */
+    private static boolean isLegalCharsetName(String s) {
+        int n = s.length();
+        if (n == 0) return false;
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) continue;
+            if (i != 0 && (c == '-' || c == '+' || c == ':' || c == '_' || c == '.')) continue;
+            return false;
+        }
+        return true;
+    }
+
+    /** ASCII-only lowercasing; never folds non-ASCII characters such as U+212A Kelvin sign. */
+    private static String asciiLower(String s) {
+        StringBuilder out = null;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= 'A' && c <= 'Z') {
+                if (out == null) {
+                    out = new StringBuilder(s.length());
+                    out.append(s, 0, i);
+                }
+                out.append((char) (c + ('a' - 'A')));
+            } else if (out != null) {
+                out.append(c);
+            }
+        }
+        return out == null ? s : out.toString();
+    }
+
     private static java.nio.charset.Charset standardCharset(String name) {
-        return STANDARD_CHARSETS.get(name.toLowerCase(java.util.Locale.ROOT));
+        if (!isLegalCharsetName(name)) return null;
+        return STANDARD_CHARSETS.get(asciiLower(name));
     }
 
     private static volatile ClassLoader mixinCodeSourceLoader;

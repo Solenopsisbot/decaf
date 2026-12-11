@@ -1114,11 +1114,16 @@ public class Charsets {
         Charset utf8 = StandardCharsets.UTF_8, ascii = StandardCharsets.US_ASCII;
         CharsetEncoder encoder = utf8.newEncoder(), narrow = ascii.newEncoder();
         CharsetDecoder decoder = StandardCharsets.UTF_16.newDecoder();
-        String null1, null2;
+        String null1, null2, kelvin1, kelvin2;
         try { Charset.forName(null); null1 = "no"; }
         catch (Throwable t) { null1 = t.getClass().getSimpleName() + ":" + t.getMessage(); }
         try { Charset.forName(null, utf8); null2 = "no"; }
         catch (Throwable t) { null2 = t.getClass().getSimpleName() + ":" + t.getMessage(); }
+        // calls-r3 review m1: U+212A Kelvin sign must NOT fold to ASCII 'k'.
+        String kelvin = "UnicodeBigUnmar\u212aed";
+        try { Charset.forName(kelvin); kelvin1 = "no"; }
+        catch (Throwable t) { kelvin1 = t.getClass().getSimpleName(); }
+        kelvin2 = String.valueOf(Charset.forName(kelvin, null));
         return Charset.defaultCharset().displayName() + "|" + utf8.displayName()
                 + "|" + StandardCharsets.ISO_8859_1.displayName(java.util.Locale.GERMAN)
                 + "|" + encoder.canEncode("héllo ☃") + "|" + encoder.canEncode('\ud800')
@@ -1131,6 +1136,7 @@ public class Charsets {
                 + "|" + utf8.canEncode() + "|" + utf8.name() + "|" + ascii.isRegistered()
                 + "|" + utf8.aliases().contains("UTF8")
                 + "|" + (Charset.forName("UTF-8") == StandardCharsets.UTF_8)
+                + "|" + (Charset.forName("uTf-8") == StandardCharsets.UTF_8)
                 + "|" + (Charset.forName("utf8") == StandardCharsets.UTF_8)
                 + "|" + (Charset.forName("US-ASCII") == StandardCharsets.US_ASCII)
                 + "|" + (Charset.forName("ISO-8859-1") == StandardCharsets.ISO_8859_1)
@@ -1139,7 +1145,7 @@ public class Charsets {
                 + "|" + (Charset.forName("UTF-16BE") == StandardCharsets.UTF_16BE)
                 + "|" + (Charset.forName("UTF-16LE") == StandardCharsets.UTF_16LE)
                 + "|" + (Charset.forName("UTF-8", ascii) == StandardCharsets.UTF_8)
-                + "|" + null1 + "|" + null2;
+                + "|" + null1 + "|" + null2 + "|" + kelvin1 + "|" + kelvin2;
     }
     public static void main(String[] args) {
         int checked = 0;
