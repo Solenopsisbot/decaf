@@ -35,10 +35,44 @@ Route IDs are zero-based positions among **all** `M` and `F` rows, including abs
 * ConstantValue attributes survive as Java constant fields. Enum constant names, declaration order, ordinals and constant-specific subclasses survive. The generated class initializer creates the enum objects. `values()` returns an independent array and `valueOf` uses the JDK enum implementation.
 * The JVM field exists with its real name, declaring class, type and modifiers. Mod bytecode reading dynamic fields calls a synthetic accessor that routes to `Bridge.getStatic` or `Bridge.getField`. Block and item fields therefore use Decaf's vanilla tables on demand. The loader resolves a field through its declaration, superinterfaces and superclass. A declaration on the mod subclass takes precedence. Final writes retain JVM enforcement. Writable fields without a write model use the counted bridge refusal.
 * Every static reference field is one of three kinds. A `ConstantValue` field keeps the jar's exact constant. A declared enum constant is the real field the generated `<clinit>` creates. Everything else is routed: `getstatic` on it becomes `$decaf$get$<name>`, which asks the host. When the host has no exact answer it counts the read and returns the neutral `null`, and the shim refuses that answer with `decaf.rt.Refused: counted static field <owner>#<name><descriptor>` instead of handing the mod a null. A null is indistinguishable from the game's own value: a mod can branch on it or dereference it, so a counted unknown would read as a silent null (the interpreter hands a value that refuses on use). A modelled field, including a modelled empty collection or opaque codec, passes through unchanged. The 70d9b323f Fabric surface has 25,895 static reference fields: 896 constants, 2,597 enum constants, 22,402 routed, none without an accessor; NeoForge has 26,119: 866, 2,583 and 22,670. Note the field's JVM slot is still the default value, so a reflection path into a shim (H6) sees that default, not the host's answer.
-* The two list constructors from `mutable_container.rs` preserve the identity of the live Java list in `SimpleMutableContainer.items`. This lets BundleAPI use the protected final field through its subclass. Marker constructors implement the generated superclass chain. For external superclasses, the generator can forward an actual direct super-call's local arguments and literals to a JDK throwable or a library constructor proven to call `Object()` and store only local values or literals in its own fields. The resulting object then goes through its original host constructor route. More complex argument computations, constructor chains and library calls with side effects use `refuseConstructor`. A refusal increments the exact `owner#<init>descriptor` histogram entry once and records the external superclass in the refusal details. The `X` rows in the facts file enumerate those constructors.
+* The two list constructors from `mutable_container.rs` preserve the identity of the live Java list in `SimpleMutableContainer.items`. This lets BundleAPI use the protected final field through its subclass. Marker constructors implement the generated superclass chain. For external superclasses, the generator copies a constructor's prologue and its super(...) or this(...) call when the shim can run them itself (see [Constructor prologues](#constructor-prologues)). The resulting object then goes through its original host constructor route. Every other argument computation, and every library constructor with side effects, uses `refuseConstructor`. A refusal increments the exact `owner#<init>descriptor` histogram entry once and records the external superclass in the refusal details. The `X` rows in the facts file enumerate those constructors.
 * The bridge allocates a concrete carrier when a host value has an abstract declared type. Sealed types and inaccessible abstract methods can preclude a legal carrier. Such a value requires a modeled concrete subtype or a counted refusal. For a library interface outside the route table, carrier methods use `Bridge.callNamed`.
 
 The full mod loader shares the compact class index by parent loader and builds field-resolution metadata on demand. The Rust bridge reads the complete route table when installing a host. The metaspace measurements cover JVM class loading and exclude that Rust allocation. Reflective reads and field handles need the H6 hooks. Applications need the Decaf loader and bridge to obtain lazy host fields and unknown-call semantics.
+
+## Constructor prologues
+
+A shim whose superclasses end at a library class (`AbstractList`, `RuntimeException`, netty's `ByteBuf`) must run a real library constructor, because the JVM object needs its library state (`modCount`, a throwable's message). `ShimGen.prologue` decides from the original bytecode whether the shim may run the original constructor's prologue and its super(...) or this(...) call itself. It re-emits them symbolically in the shim's own constant pool and discards the rest of the body. Every instruction before the call must be one of:
+
+* a load of a parameter, or a literal (`null`, a number or a string);
+* `dup`;
+* a call to a static method on `ShimGen.PURE_STATICS`, an exact owner, name and descriptor list. Each entry is pure: it reads only its arguments and constants and returns a value, with no state of its own to change. Its bytecode justifies it here, and an entry needs that proof to be added:
+  * `org/apache/commons/lang3/StringEscapeUtils.escapeJava(String)String` (commons-lang3 3.20.0) is `getstatic ESCAPE_JAVA; aload_0; invokevirtual CharSequenceTranslator.translate(CharSequence)String; areturn`. `ESCAPE_JAVA` is a static final translator that `<clinit>` builds once. `translate` answers null for null and otherwise writes into a fresh `StringWriter` and returns its text. `IdentifierException`'s two constructors pass their message through it;
+* a constant string concatenation (`invokedynamic StringConcatFactory.makeConcatWithConstants`) whose operands are primitives or strings, so no operand's own `toString()` runs (`MissingPaletteEntryException(int)`);
+* `new` plus the constructor of a class on `ShimGen.PURE_NEW` that also passes the library rule below. Today that is only `java/util/ArrayList()` (JDK 25: `super(); this.elementData = DEFAULTCAPACITY_EMPTY_ELEMENTDATA;`), which `ListTag()`'s `this(new ArrayList())` allocates.
+
+The call itself must reach one of:
+
+* a safe library constructor of the direct superclass. That is any constructor of a JDK throwable. Otherwise it is a constructor whose bytecode passes only its parameters and literals to a safe constructor of its own direct superclass (ending at `Object()`), then only stores parameters, literals or its own class's static final fields into its own fields. Examples are `AbstractList()`, `ArrayList()`, netty's `ByteBuf()` and `DecoderException(String)`, which forwards to `CodecException(String)` and then `RuntimeException(String)`;
+* a constructor of the shim superclass that is itself constructible by these rules (`RegistryFriendlyByteBuf` runs `FriendlyByteBuf(ByteBuf)`, its route included; `SerializableChunkData$ChunkReadException` runs `NbtException(String)`);
+* another constructible constructor of the same class (this(...)).
+
+After a super(...) call, the constructor takes its own host route as before. After a this(...) call that ends the body, the shim returns, because the constructor it delegated to already took its route (`ListTag()` routes only `ListTag(List)`, as the game runs `ListTag(List)`'s body and nothing after it). A branch, an exception handler, any other call, or an operand whose own code could run still refuses, counted, with `refuseConstructor`.
+
+The generator fixture (`tools/shimgen/test.py`) covers each rule, plus the ones that must still refuse: an `Object` operand in a concatenation, a virtual call, and `ArrayList(int)`, which branches. The fixture's recording transport checks each copied constructor's route runs once, and the delegating one's not at all. With `--hotspot`, the real `StdHost` counts the same routes. The fixture's own `StringEscapeUtils` stands in for commons-lang3's, because the rule admits a static by exact name and never by body.
+
+On the 26.3 Fabric inputs of release `70d9b323f`, the rule takes the constructor refusals (`X` rows) from 546 to 451. The 95 constructors it adds include:
+
+* `ListTag()` and `ListTag(List)`;
+* `RegistryFriendlyByteBuf(ByteBuf, RegistryAccess)`;
+* `MerchantOffers()`;
+* both `IdentifierException` constructors;
+* `MissingPaletteEntryException(int)` and `SerializableChunkData$ChunkReadException(String)`;
+* both constructors each of `SkipPacketDecoderException` and `SkipPacketEncoderException`;
+* `NonNullList(List, Object)` and `CubePointRange(int)`;
+* 32 data fixers.
+
+`MerchantOffers(int)` and `MerchantOffers(Collection)` still refuse: `ArrayList(int)` branches, and `ArrayList(Collection)` calls `toArray`. The rest of the route table is unchanged, so no route renumbers.
 
 ## Verification
 
