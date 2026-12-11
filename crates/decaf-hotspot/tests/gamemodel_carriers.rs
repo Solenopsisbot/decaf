@@ -9029,3 +9029,640 @@ public class N2StreamCount {{
         );
     }
 }
+
+/// R5: `CollectionPredicate.codec`, `CollectionContentsPredicate.codec`,
+/// `CollectionCountsPredicate.{codec,Entry.codec}`, `MinMaxBounds$Ints.CODEC`,
+/// `ItemPredicate.CODEC`, `DataComponentMatchers.CODEC`, `DataComponentType.*`,
+/// `DataComponentExactPredicate.CODEC`, `DataComponentPredicate.{Type.CODEC,CODEC}`,
+/// `MobEffect.CODEC`, and `MobEffectInstance.CODEC`.
+/// Verifies exact MC 26.3 oracle classes, `toString()` shapes (with backreferences),
+/// cross-codec session identity sharing (`Registry$$Lambda` class, `MinMaxBounds$Bounds$$Lambda`,
+/// `DataComponentType$$Lambda`, `DataComponentMatchers$$Lambda`, `Entry$$Lambda`,
+/// `CollectionPredicate$$Lambda`), `CustomBundleContentsPredicate` RecordCodecBuilder construction,
+/// `checkNoDecaf`, exact LVT NPEs (with & without `-XX:-ShowCodeDetailsInExceptionMessages`),
+/// honest lazy counted refusal, and no named `$DecafLambdaHost` classes.
+#[test]
+fn codecs_r5_collection_predicate_item_predicate_and_mob_effect_codecs() {
+    let s = surface();
+    let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r5") else {
+        return;
+    };
+
+    let api_files: Vec<(String, String)> = vec![
+        (
+            "net/minecraft/resources/Identifier.java".into(),
+            r#"package net.minecraft.resources;
+import com.mojang.serialization.Codec;
+public final class Identifier implements Comparable<Identifier> {
+    public static final Codec<Identifier> CODEC = null;
+    public static Identifier parse(String s) { throw new AssertionError(); }
+    public static Identifier fromNamespaceAndPath(String ns, String path) { throw new AssertionError(); }
+    @Override public int compareTo(Identifier o) { throw new AssertionError(); }
+    @Override public String toString() { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/core/Registry.java".into(),
+            "package net.minecraft.core; public interface Registry<T> {} // end".into(),
+        ),
+        (
+            "net/minecraft/core/registries/codec/HolderSetCodec.java".into(),
+            r#"package net.minecraft.core.registries.codec;
+import com.mojang.datafixers.util.Pair;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.DynamicOps;
+public class HolderSetCodec<E> implements Codec<Object> {
+    @Override public <T> DataResult<Pair<Object, T>> decode(DynamicOps<T> ops, T input) { throw new AssertionError(); }
+    @Override public <T> DataResult<T> encode(Object input, DynamicOps<T> ops, T prefix) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/core/component/DataComponentType.java".into(),
+            r#"package net.minecraft.core.component;
+import com.mojang.serialization.Codec;
+import java.util.Map;
+public interface DataComponentType<T> {
+    Codec<DataComponentType<?>> CODEC = null;
+    Codec<DataComponentType<?>> PERSISTENT_CODEC = null;
+    Codec<Map<DataComponentType<?>, Object>> VALUE_MAP_CODEC = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/core/component/DataComponentExactPredicate.java".into(),
+            r#"package net.minecraft.core.component;
+import com.mojang.serialization.Codec;
+public final class DataComponentExactPredicate {
+    public static final Codec<DataComponentExactPredicate> CODEC = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/core/component/predicates/DataComponentPredicate.java".into(),
+            r#"package net.minecraft.core.component.predicates;
+import com.mojang.serialization.Codec;
+import java.util.Map;
+public interface DataComponentPredicate {
+    Codec<Map<Type<?>, DataComponentPredicate>> CODEC = null;
+    interface Type<T extends DataComponentPredicate> {
+        Codec<Type<?>> CODEC = null;
+    }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/advancements/predicates/DataComponentMatchers.java".into(),
+            r#"package net.minecraft.advancements.predicates;
+import com.mojang.serialization.MapCodec;
+public final class DataComponentMatchers {
+    public static final MapCodec<DataComponentMatchers> CODEC = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/advancements/predicates/MinMaxBounds.java".into(),
+            r#"package net.minecraft.advancements.predicates;
+import com.mojang.serialization.Codec;
+public interface MinMaxBounds<T extends Number & Comparable<T>> {
+    final class Bounds<T extends Number & Comparable<T>> {}
+    final class Ints implements MinMaxBounds<Integer> {
+        public static final Codec<Ints> CODEC = null;
+    }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/advancements/predicates/ItemPredicate.java".into(),
+            r#"package net.minecraft.advancements.predicates;
+import com.mojang.serialization.Codec;
+import java.util.function.Predicate;
+public final class ItemPredicate implements Predicate<Object> {
+    public static final Codec<ItemPredicate> CODEC = null;
+    @Override public boolean test(Object o) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/advancements/predicates/CollectionContentsPredicate.java".into(),
+            r#"package net.minecraft.advancements.predicates;
+import com.mojang.serialization.Codec;
+import java.util.function.Predicate;
+public interface CollectionContentsPredicate<T, P extends Predicate<T>> extends Predicate<Iterable<? extends T>> {
+    static <T, P extends Predicate<T>> Codec<CollectionContentsPredicate<T, P>> codec(Codec<P> elementCodec) {
+        throw new AssertionError();
+    }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/advancements/predicates/CollectionCountsPredicate.java".into(),
+            r#"package net.minecraft.advancements.predicates;
+import com.mojang.serialization.Codec;
+import java.util.function.Predicate;
+public interface CollectionCountsPredicate<T, P extends Predicate<T>> extends Predicate<Iterable<? extends T>> {
+    final class Entry<T, P extends Predicate<T>> {
+        public static <T, P extends Predicate<T>> Codec<Entry<T, P>> codec(Codec<P> elementCodec) {
+            throw new AssertionError();
+        }
+    }
+    static <T, P extends Predicate<T>> Codec<CollectionCountsPredicate<T, P>> codec(Codec<P> elementCodec) {
+        throw new AssertionError();
+    }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/advancements/predicates/CollectionPredicate.java".into(),
+            r#"package net.minecraft.advancements.predicates;
+import com.mojang.serialization.Codec;
+import java.util.function.Predicate;
+public final class CollectionPredicate<T, P extends Predicate<T>> implements Predicate<Iterable<? extends T>> {
+    public static <T, P extends Predicate<T>> Codec<CollectionPredicate<T, P>> codec(Codec<P> elementCodec) {
+        throw new AssertionError();
+    }
+    @Override public boolean test(Iterable<? extends T> o) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/effect/MobEffect.java".into(),
+            r#"package net.minecraft.world.effect;
+import com.mojang.serialization.Codec;
+public class MobEffect {
+    public static final Codec<Object> CODEC = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/effect/MobEffectInstance.java".into(),
+            r#"package net.minecraft.world.effect;
+import com.mojang.serialization.Codec;
+public class MobEffectInstance {
+    public static final Codec<MobEffectInstance> CODEC = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate.java".into(),
+            r#"package net.minecraft.world.level.levelgen.blockpredicates;
+import com.mojang.serialization.Codec;
+public interface BlockPredicate {
+    Codec<BlockPredicate> CODEC = null;
+} // end"#
+                .into(),
+        ),
+    ];
+
+    let (api_classes, shims_jar, facts) =
+        build_full_shim_surface(s, "codecs-r5", &dfu_cp, &api_files);
+    let mut mod_cp = vec![api_classes];
+    mod_cp.extend(dfu_cp.iter().cloned());
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt, shims_jar];
+    run_cp.extend(dfu_cp.iter().cloned());
+
+    let exact_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r5"),
+        "codecs_r5_exact",
+        &mod_cp,
+        "fabric",
+        "probe/R5Exact.java",
+        r#"package probe;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.JsonOps;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import java.util.List;
+import java.util.Optional;
+import java.util.function.Predicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import net.minecraft.advancements.predicates.CollectionContentsPredicate;
+import net.minecraft.advancements.predicates.CollectionCountsPredicate;
+import net.minecraft.advancements.predicates.CollectionPredicate;
+import net.minecraft.advancements.predicates.DataComponentMatchers;
+import net.minecraft.advancements.predicates.ItemPredicate;
+import net.minecraft.advancements.predicates.MinMaxBounds;
+import net.minecraft.core.component.DataComponentExactPredicate;
+import net.minecraft.core.component.DataComponentType;
+import net.minecraft.core.component.predicates.DataComponentPredicate;
+import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.level.levelgen.blockpredicates.BlockPredicate;
+
+public class R5Exact {
+    record BundlePred(Optional<CollectionPredicate<Object, ItemPredicate>> items) {
+        static final Codec<BundlePred> CODEC = RecordCodecBuilder.create(i -> i.group(
+            CollectionPredicate.codec(ItemPredicate.CODEC).optionalFieldOf("items").forGetter(BundlePred::items)
+        ).apply(i, BundlePred::new));
+    }
+
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }
+    static void checkNoDecaf(String label, Codec<?> c) {
+        String[] forms = {
+            c.toString(),
+            c.listOf().toString(),
+            c.fieldOf("x").toString(),
+            c.optionalFieldOf("x").toString(),
+            c.fieldOf("x").codec().toString()
+        };
+        for (String s : forms) {
+            check(!s.contains("decaf."), label + " leaked decaf.: " + s);
+        }
+    }
+    static void checkNoDecafMap(String label, MapCodec<?> mc) {
+        String[] forms = { mc.toString(), mc.codec().toString(), mc.codec().listOf().toString() };
+        for (String s : forms) {
+            check(!s.contains("decaf."), label + " leaked decaf.: " + s);
+        }
+    }
+
+    public void onInitialize() {
+        // 1. DataComponentType.{CODEC, PERSISTENT_CODEC, VALUE_MAP_CODEC} & DataComponentExactPredicate.CODEC
+        Codec<?> dct = DataComponentType.CODEC;
+        Codec<?> dctP = DataComponentType.PERSISTENT_CODEC;
+        Codec<?> dctMap = DataComponentType.VALUE_MAP_CODEC;
+        Codec<?> dcep = DataComponentExactPredicate.CODEC;
+        check(dct == DataComponentType.CODEC && dctP == DataComponentType.PERSISTENT_CODEC
+            && dctMap == DataComponentType.VALUE_MAP_CODEC && dcep == DataComponentExactPredicate.CODEC, "DataComponent* pinned");
+        check("com.mojang.serialization.Codec$RecursiveCodec".equals(dct.getClass().getName()), "DataComponentType.CODEC cls");
+        check("com.mojang.serialization.Codec$2".equals(dctP.getClass().getName()), "PERSISTENT_CODEC cls");
+        check("com.mojang.serialization.codecs.DispatchedMapCodec".equals(dctMap.getClass().getName()), "VALUE_MAP_CODEC cls");
+        check("com.mojang.serialization.Codec$2".equals(dcep.getClass().getName()), "DataComponentExactPredicate.CODEC cls");
+        String dctStr = dct.toString();
+        check(dctStr.matches("RecursiveCodec\\[net\\.minecraft\\.core\\.component\\.DataComponentType\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\]"),
+            "DataComponentType.CODEC str=" + dctStr);
+        check((dctStr + "[flatXmapped]").equals(dctP.toString()), "PERSISTENT_CODEC wraps SAME CODEC");
+        String dctMapStr = dctMap.toString();
+        check(dctMapStr.startsWith("DispatchedMapCodec[keyCodec=" + dctStr + "[flatXmapped], valueCodecFunction=net.minecraft.core.component.DataComponentType$$Lambda/0x"),
+            "VALUE_MAP_CODEC str=" + dctMapStr);
+        check((dctMapStr + "[xmapped]").equals(dcep.toString()), "DataComponentExactPredicate.CODEC wraps SAME VALUE_MAP_CODEC");
+        checkNoDecaf("DataComponentType.CODEC", dct);
+        checkNoDecaf("DataComponentType.VALUE_MAP_CODEC", dctMap);
+        checkNoDecaf("DataComponentExactPredicate.CODEC", dcep);
+
+        // 2. DataComponentPredicate.Type.CODEC & DataComponentPredicate.CODEC (sharing Registry$$Lambda class!)
+        Codec<?> dcpt = DataComponentPredicate.Type.CODEC;
+        Codec<?> dcp = DataComponentPredicate.CODEC;
+        check(dcpt == DataComponentPredicate.Type.CODEC && dcp == DataComponentPredicate.CODEC, "DataComponentPredicate* pinned");
+        String dcptStr = dcpt.toString();
+        String dcpStr = dcp.toString();
+        check("com.mojang.serialization.Codec$2".equals(dcpt.getClass().getName()), "Type.CODEC cls");
+        check("com.mojang.serialization.codecs.DispatchedMapCodec".equals(dcp.getClass().getName()), "DataComponentPredicate.CODEC cls");
+        check(dcptStr.matches("EitherCodec\\[first=String\\[comapFlatMapped\\]\\[comapFlatMapped\\]\\[mapResult WithLifecycle\\[(net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+)@([0-9a-f]+) \\1@\\2\\]\\]\\[flatComapMapped\\], second=String\\[comapFlatMapped\\]\\[comapFlatMapped\\]\\[mapResult WithLifecycle\\[\\1@([0-9a-f]+) \\1@\\3\\]\\]\\[flatComapMapped\\]\\]\\[xmapped\\]"),
+            "DataComponentPredicate.Type.CODEC str=" + dcptStr);
+        check(dcpStr.startsWith("DispatchedMapCodec[keyCodec=" + dcptStr + ", valueCodecFunction=net.minecraft.core.component.predicates.DataComponentPredicate$$Lambda/0x"),
+            "DataComponentPredicate.CODEC str=" + dcpStr);
+        checkNoDecaf("DataComponentPredicate.Type.CODEC", dcpt);
+        checkNoDecaf("DataComponentPredicate.CODEC", dcp);
+
+        // 3. DataComponentMatchers.CODEC
+        MapCodec<DataComponentMatchers> dcm = DataComponentMatchers.CODEC;
+        check(dcm == DataComponentMatchers.CODEC, "DataComponentMatchers.CODEC pinned");
+        check("com.mojang.serialization.codecs.RecordCodecBuilder$2".equals(dcm.getClass().getName()), "DataComponentMatchers.CODEC cls=" + dcm.getClass().getName());
+        String dcmStr = dcm.toString();
+        check(dcmStr.matches("RecordCodec\\[UnitDecoder\\[net\\.minecraft\\.advancements\\.predicates\\.DataComponentMatchers\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\] \\* OptionalFieldCodec\\[components: .*\\]\\[xmapped\\] \\* OptionalFieldCodec\\[predicates: .*\\]\\[xmapped\\]\\]"),
+            "DataComponentMatchers.CODEC str=" + dcmStr);
+        check(dcmStr.contains("OptionalFieldCodec[components: " + dcep.toString() + "][xmapped]"), "Matchers embeds exact DataComponentExactPredicate.CODEC");
+        check(dcmStr.contains("OptionalFieldCodec[predicates: " + dcpStr + "][xmapped]"), "Matchers embeds exact DataComponentPredicate.CODEC");
+        List<String> dcmKeys = dcm.keys(JsonOps.INSTANCE).map(JsonElement::getAsString).collect(Collectors.toList());
+        check(List.of("components", "components", "predicates", "predicates").equals(dcmKeys), "DataComponentMatchers keys=" + dcmKeys);
+        checkNoDecafMap("DataComponentMatchers.CODEC", dcm);
+
+        // 4. MinMaxBounds.Ints.CODEC
+        Codec<MinMaxBounds.Ints> intsC = MinMaxBounds.Ints.CODEC;
+        check(intsC == MinMaxBounds.Ints.CODEC, "MinMaxBounds.Ints.CODEC pinned");
+        check("com.mojang.serialization.Codec$2".equals(intsC.getClass().getName()), "MinMaxBounds.Ints.CODEC cls");
+        String intsStr = intsC.toString();
+        check(intsStr.matches("EitherCodec\\[first=RecordCodec\\[UnitDecoder\\[net\\.minecraft\\.advancements\\.predicates\\.MinMaxBounds\\$Bounds\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\] \\* OptionalFieldCodec\\[min: Int\\] \\* OptionalFieldCodec\\[max: Int\\]\\], second=Int\\]\\[xmapped\\]\\[flatXmapped\\]\\[xmapped\\]"),
+            "MinMaxBounds.Ints.CODEC str=" + intsStr);
+        DataResult<MinMaxBounds.Ints> badInts = intsC.parse(JsonOps.INSTANCE, new JsonPrimitive("bad"));
+        check(badInts.isError() && "Failed to parse either. First: Not a JSON object: \"bad\"; Second: Not a number: \"bad\"".equals(badInts.error().orElseThrow().message()),
+            "Ints.parse(\"bad\")=" + badInts);
+        checkNoDecaf("MinMaxBounds.Ints.CODEC", intsC);
+
+        // 5. ItemPredicate.CODEC
+        Codec<ItemPredicate> ipC = ItemPredicate.CODEC;
+        check(ipC == ItemPredicate.CODEC, "ItemPredicate.CODEC pinned");
+        check("com.mojang.serialization.MapCodec$MapCodecCodec".equals(ipC.getClass().getName()), "ItemPredicate.CODEC cls");
+        String ipStr = ipC.toString();
+        check(ipStr.matches("RecordCodec\\[UnitDecoder\\[net\\.minecraft\\.advancements\\.predicates\\.ItemPredicate\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\] \\* OptionalFieldCodec\\[items: net\\.minecraft\\.core\\.registries\\.codec\\.HolderSetCodec@[0-9a-f]+\\] \\* OptionalFieldCodec\\[count: .*\\]\\[xmapped\\] \\* RecordCodec\\[.*\\]\\]"),
+            "ItemPredicate.CODEC str=" + ipStr);
+        check(ipStr.contains("OptionalFieldCodec[count: " + intsStr + "][xmapped]"), "ItemPredicate embeds SAME MinMaxBounds.Ints.CODEC");
+        check(ipStr.endsWith(" * " + dcmStr + "]"), "ItemPredicate embeds SAME DataComponentMatchers.CODEC");
+        List<String> ipKeys = ((MapCodec.MapCodecCodec<?>) ipC).codec().keys(JsonOps.INSTANCE).map(JsonElement::getAsString).collect(Collectors.toList());
+        check(List.of("items", "count", "count", "components", "components", "predicates", "predicates").equals(ipKeys), "ItemPredicate keys=" + ipKeys);
+        DataResult<ItemPredicate> ipBad = ipC.parse(JsonOps.INSTANCE, new JsonPrimitive(123));
+        check(ipBad.isError() && "Not a JSON object: 123".equals(ipBad.error().orElseThrow().message()), "ItemPredicate.parse(123)=" + ipBad);
+        checkNoDecaf("ItemPredicate.CODEC", ipC);
+
+        // 6. CollectionContentsPredicate / CollectionCountsPredicate / CollectionPredicate factories
+        Codec<Predicate<String>> pred = Codec.STRING.xmap(s -> s::equals, p -> "x");
+        Codec<?> ccp = CollectionContentsPredicate.codec(pred);
+        check("com.mojang.serialization.Codec$2".equals(ccp.getClass().getName()), "CollectionContentsPredicate cls");
+        check("ListCodec[String[xmapped]][xmapped]".equals(ccp.toString()), "CollectionContentsPredicate str=" + ccp);
+        checkNoDecaf("CollectionContentsPredicate.codec", ccp);
+
+        Codec<?> entry1 = CollectionCountsPredicate.Entry.codec(pred);
+        Codec<?> entry2 = CollectionCountsPredicate.Entry.codec(pred);
+        check(entry1 != entry2, "Entry.codec returns fresh codec");
+        check("com.mojang.serialization.MapCodec$MapCodecCodec".equals(entry1.getClass().getName()), "Entry.codec cls");
+        String entry1Str = entry1.toString();
+        check(entry1Str.equals(entry2.toString()), "Entry.codec shares ONE Entry$$Lambda singleton: " + entry1Str + " vs " + entry2);
+        check(entry1Str.matches("RecordCodec\\[UnitDecoder\\[net\\.minecraft\\.advancements\\.predicates\\.CollectionCountsPredicate\\$Entry\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\] \\* Field\\[test: String\\[xmapped\\]\\] \\* Field\\[count: .*\\]\\]"),
+            "Entry.codec str=" + entry1Str);
+        check(entry1Str.contains("Field[count: " + intsStr + "]"), "Entry.codec embeds SAME MinMaxBounds.Ints.CODEC");
+        DataResult<?> entryEmpty = entry1.parse(JsonOps.INSTANCE, new JsonObject());
+        check(entryEmpty.isError() && "No key count in MapLike[{}]; No key test in MapLike[{}]".equals(entryEmpty.error().orElseThrow().message()),
+            "Entry.parse({})=" + entryEmpty);
+        checkNoDecaf("CollectionCountsPredicate.Entry.codec", entry1);
+
+        Codec<?> countsC = CollectionCountsPredicate.codec(pred);
+        check("com.mojang.serialization.Codec$2".equals(countsC.getClass().getName()), "CollectionCountsPredicate cls");
+        check(("ListCodec[" + entry1Str + "][xmapped]").equals(countsC.toString()), "CollectionCountsPredicate wraps SAME Entry$$Lambda");
+        checkNoDecaf("CollectionCountsPredicate.codec", countsC);
+
+        Codec<?> cp1 = CollectionPredicate.codec(pred);
+        Codec<?> cp2 = CollectionPredicate.codec(pred);
+        check(cp1 != cp2, "CollectionPredicate.codec returns fresh codec");
+        check("com.mojang.serialization.MapCodec$MapCodecCodec".equals(cp1.getClass().getName()), "CollectionPredicate.codec cls");
+        String cp1Str = cp1.toString();
+        check(cp1Str.equals(cp2.toString()), "CollectionPredicate.codec shares ONE CollectionPredicate$$Lambda singleton");
+        check(cp1Str.matches("RecordCodec\\[UnitDecoder\\[net\\.minecraft\\.advancements\\.predicates\\.CollectionPredicate\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\] \\* OptionalFieldCodec\\[contains: ListCodec\\[String\\[xmapped\\]\\]\\[xmapped\\]\\] \\* OptionalFieldCodec\\[count: .*\\] \\* OptionalFieldCodec\\[size: .*\\]\\]"),
+            "CollectionPredicate.codec str=" + cp1Str);
+        check(cp1Str.contains("OptionalFieldCodec[count: " + countsC.toString() + "]"), "CollectionPredicate embeds SAME Entry$$Lambda");
+        check(cp1Str.endsWith("OptionalFieldCodec[size: " + intsStr + "]]"), "CollectionPredicate embeds SAME MinMaxBounds.Ints.CODEC");
+        List<String> cpKeys = ((MapCodec.MapCodecCodec<?>) cp1).codec().keys(JsonOps.INSTANCE).map(JsonElement::getAsString).collect(Collectors.toList());
+        check(List.of("contains", "count", "size").equals(cpKeys), "CollectionPredicate keys=" + cpKeys);
+        DataResult<?> cpBad = cp1.parse(JsonOps.INSTANCE, new JsonPrimitive(123));
+        check(cpBad.isError() && "Not a JSON object: 123".equals(cpBad.error().orElseThrow().message()), "CollectionPredicate.parse(123)=" + cpBad);
+        checkNoDecaf("CollectionPredicate.codec(pred)", cp1);
+
+        // BundleAPI CustomBundleContentsPredicate pattern!
+        Codec<BundlePred> bpCodec = BundlePred.CODEC;
+        check(bpCodec.toString().contains("OptionalFieldCodec[items: " + CollectionPredicate.codec(ItemPredicate.CODEC).toString() + "]"),
+            "BundlePred.CODEC embeds exact CollectionPredicate.codec(ItemPredicate.CODEC)");
+        checkNoDecaf("BundlePred.CODEC", bpCodec);
+
+        // Exact LVT NPEs for codec(null) on all 4 factories
+        checkNullNpe("CollectionPredicate.codec(null)", () -> CollectionPredicate.codec(null),
+            "Cannot invoke \"com.mojang.serialization.Codec.listOf()\" because \"elementCodec\" is null");
+        checkNullNpe("CollectionContentsPredicate.codec(null)", () -> CollectionContentsPredicate.codec(null),
+            "Cannot invoke \"com.mojang.serialization.Codec.listOf()\" because \"elementCodec\" is null");
+        checkNullNpe("CollectionCountsPredicate.codec(null)", () -> CollectionCountsPredicate.codec(null),
+            "Cannot invoke \"com.mojang.serialization.Codec.fieldOf(String)\" because \"elementCodec\" is null");
+        checkNullNpe("CollectionCountsPredicate.Entry.codec(null)", () -> CollectionCountsPredicate.Entry.codec(null),
+            "Cannot invoke \"com.mojang.serialization.Codec.fieldOf(String)\" because \"elementCodec\" is null");
+
+        // 7. MobEffect.CODEC & MobEffectInstance.CODEC
+        Codec<Object> meC = MobEffect.CODEC;
+        Codec<MobEffectInstance> meiC = MobEffectInstance.CODEC;
+        check(meC == MobEffect.CODEC && meiC == MobEffectInstance.CODEC, "MobEffect* pinned");
+        check("com.mojang.serialization.Codec$2".equals(meC.getClass().getName()), "MobEffect.CODEC cls");
+        check("com.mojang.serialization.MapCodec$MapCodecCodec".equals(meiC.getClass().getName()), "MobEffectInstance.CODEC cls");
+        String meStr = meC.toString();
+        String meiStr = meiC.toString();
+        check(meStr.matches("String\\[comapFlatMapped\\]\\[comapFlatMapped\\]\\[mapResult WithLifecycle\\[(net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+) \\1\\]\\]\\[flatComapMapped\\]"),
+            "MobEffect.CODEC str=" + meStr);
+        check(meiStr.matches("RecordCodec\\[UnitDecoder\\[net\\.minecraft\\.world\\.effect\\.MobEffectInstance\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\] \\* Field\\[id: .*\\] \\* RecursiveMapCodec\\[MobEffectInstance\\.Details\\]\\]"),
+            "MobEffectInstance.CODEC str=" + meiStr);
+        check(meiStr.contains("Field[id: " + meStr + "]"), "MobEffectInstance.CODEC embeds SAME MobEffect.CODEC");
+        checkNoDecaf("MobEffect.CODEC", meC);
+        checkNoDecaf("MobEffectInstance.CODEC", meiC);
+
+        // Cross-codec Registry$$Lambda hidden class sharing across MobEffect, DataComponentPredicate.Type, and BlockPredicate!
+        String bpStr = BlockPredicate.CODEC.toString();
+        Pattern sharedReg = Pattern.compile(
+            "WithLifecycle\\[(net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+)@([0-9a-f]+) \\1@\\2\\]"
+            + ".*\\n.*"
+            + "WithLifecycle\\[\\1@([0-9a-f]+) \\1@\\3\\]"
+            + ".*\\n.*"
+            + "WithLifecycle\\[\\1@([0-9a-f]+) \\1@\\4\\]"
+        );
+        Matcher rm = sharedReg.matcher(meStr + "\n" + dcptStr + "\n" + bpStr);
+        check(rm.find(), "MobEffect / DataComponentPredicate.Type / BlockPredicate must share ONE Registry$$Lambda class");
+        check(!rm.group(2).equals(rm.group(3)) && !rm.group(2).equals(rm.group(4)) && !rm.group(3).equals(rm.group(4)),
+            "distinct Registry$$Lambda instances per registry codec");
+    }
+
+    static void checkNullNpe(String label, Runnable r, String wantMsg) {
+        try {
+            r.run();
+        } catch (NullPointerException expected) {
+            check(wantMsg.equals(expected.getMessage()), label + " NPE msg mismatch: " + expected.getMessage());
+            return;
+        }
+        throw new IllegalStateException("assertion failed: " + label + " did not throw NPE");
+    }
+} // end"#,
+    );
+    let hs = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &exact_jar,
+    );
+    assert_eq!(
+        hs["failed"],
+        serde_json::json!([]),
+        "r5 codecs exact test failed: {hs}"
+    );
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "r5 codecs exact test counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
+    );
+
+    // No named `$DecafLambdaHost` classes in any r5 package (separate jar because Class.forName on
+    // a missing class counts `#<load>()V`).
+    let no_host_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r5"),
+        "codecs_r5_no_host",
+        &mod_cp,
+        "fabric",
+        "probe/R5NoHost.java",
+        r#"package probe;
+import net.minecraft.advancements.predicates.CollectionPredicate;
+import net.minecraft.advancements.predicates.ItemPredicate;
+import net.minecraft.world.effect.MobEffectInstance;
+public class R5NoHost {
+    public void onInitialize() {
+        if (CollectionPredicate.codec(ItemPredicate.CODEC).toString().isEmpty()
+                || MobEffectInstance.CODEC.toString().isEmpty()) {
+            throw new IllegalStateException("empty toString");
+        }
+        for (String pkg : new String[] {
+            "net.minecraft.advancements.predicates",
+            "net.minecraft.core.component",
+            "net.minecraft.core.component.predicates",
+            "net.minecraft.world.effect"
+        }) {
+            boolean cnfe = false;
+            try {
+                Class.forName(pkg + ".$DecafLambdaHost");
+            } catch (ClassNotFoundException expected) {
+                cnfe = true;
+            }
+            if (!cnfe) {
+                throw new IllegalStateException("assertion failed: " + pkg + ".$DecafLambdaHost must not exist");
+            }
+        }
+    }
+} // end"#,
+    );
+    let hs_nh = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &no_host_jar,
+    );
+    assert_eq!(
+        hs_nh["failed"],
+        serde_json::json!([]),
+        "r5 no-lambda-host check failed: {hs_nh}"
+    );
+
+    // n1 check: codec(null) honours `-XX:-ShowCodeDetailsInExceptionMessages` (`getMessage() == null`).
+    let n1_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r5"),
+        "codecs_r5_n1",
+        &mod_cp,
+        "fabric",
+        "probe/R5N1.java",
+        r#"package probe;
+import net.minecraft.advancements.predicates.CollectionContentsPredicate;
+import net.minecraft.advancements.predicates.CollectionCountsPredicate;
+import net.minecraft.advancements.predicates.CollectionPredicate;
+public class R5N1 {
+    static void checkNullMsg(String label, Runnable r) {
+        try { r.run(); } catch (NullPointerException e) {
+            if (e.getMessage() != null) throw new IllegalStateException(label + " non-null msg: " + e.getMessage());
+            return;
+        }
+        throw new IllegalStateException(label + " did not throw NPE");
+    }
+    public void onInitialize() {
+        checkNullMsg("CollectionPredicate.codec(null)", () -> CollectionPredicate.codec(null));
+        checkNullMsg("CollectionContentsPredicate.codec(null)", () -> CollectionContentsPredicate.codec(null));
+        checkNullMsg("CollectionCountsPredicate.codec(null)", () -> CollectionCountsPredicate.codec(null));
+        checkNullMsg("CollectionCountsPredicate.Entry.codec(null)", () -> CollectionCountsPredicate.Entry.codec(null));
+    }
+} // end"#,
+    );
+    let hs_n1 = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off -XX:-ShowCodeDetailsInExceptionMessages",
+        &n1_jar,
+    );
+    assert_eq!(
+        hs_n1["failed"],
+        serde_json::json!([]),
+        "r5 -XX:-ShowCodeDetailsInExceptionMessages failed: {hs_n1}"
+    );
+    assert!(
+        hotspot_counts(&hs_n1).is_empty(),
+        "r5 n1 counted unexpectedly: {:?}\nhs={hs_n1}",
+        hotspot_counts(&hs_n1)
+    );
+
+    // Honest lazy refusal checks on decode/encode/keys of unmodeled leaves.
+    for (name, expected_member, body) in [
+        (
+            "r5_mob_effect_parse",
+            "MobEffect#CODEC",
+            r#"MobEffect.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive("minecraft:speed"));"#,
+        ),
+        (
+            "r5_mob_effect_instance_parse",
+            "MobEffectInstance#CODEC",
+            r#"MobEffectInstance.CODEC.parse(JsonOps.INSTANCE, new JsonObject());"#,
+        ),
+        (
+            "r5_mob_effect_instance_keys",
+            "MobEffectInstance#CODEC",
+            r#"((MapCodec.MapCodecCodec<?>) MobEffectInstance.CODEC).codec().keys(JsonOps.INSTANCE).count();"#,
+        ),
+        (
+            "r5_item_predicate_parse_empty",
+            "DataComponentMatchers#CODEC",
+            r#"ItemPredicate.CODEC.parse(JsonOps.INSTANCE, new JsonObject());"#,
+        ),
+        (
+            "r5_collection_predicate_parse_empty",
+            "CollectionPredicate#codec",
+            r#"CollectionPredicate.codec(ItemPredicate.CODEC).parse(JsonOps.INSTANCE, new JsonObject());"#,
+        ),
+        (
+            "r5_min_max_ints_parse_int",
+            "MinMaxBounds$Ints#CODEC",
+            r#"MinMaxBounds.Ints.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive(3));"#,
+        ),
+        (
+            "r5_data_component_type_parse",
+            "DataComponentType#CODEC",
+            r#"DataComponentType.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive("minecraft:damage"));"#,
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join("codecs-r5"),
+            name,
+            &mod_cp,
+            "fabric",
+            "probe/R5Refuse.java",
+            &format!(
+                r#"package probe;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.JsonOps;
+import com.mojang.serialization.MapCodec;
+import net.minecraft.advancements.predicates.CollectionPredicate;
+import net.minecraft.advancements.predicates.ItemPredicate;
+import net.minecraft.advancements.predicates.MinMaxBounds;
+import net.minecraft.core.component.DataComponentType;
+import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.effect.MobEffectInstance;
+public class R5Refuse {{
+    public void onInitialize() {{
+        {body}
+        throw new IllegalStateException("must refuse before here");
+    }}
+}} // end"#
+            ),
+        );
+        let hs_r = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        assert!(
+            !hs_r["failed"].as_array().unwrap().is_empty(),
+            "{name} must refuse: {hs_r}"
+        );
+        assert!(
+            hotspot_counts(&hs_r)
+                .iter()
+                .any(|c| c.0.contains(expected_member)),
+            "{name} must count {expected_member}: {:?}\nhs={hs_r}",
+            hotspot_counts(&hs_r)
+        );
+    }
+}

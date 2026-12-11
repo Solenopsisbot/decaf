@@ -103,6 +103,29 @@ import java.util.stream.IntStream;
  *       fresh {@code RecordCodecBuilder} per call.</li>
  *   <li>{@code SinglePoolElement.processorsCodec()}: fresh {@code RecordCodecBuilder} per call over
  *       lazy-refusing leaf (never invents {@code toString()}).</li>
+ *   <li>{@code DataComponentType.{CODEC,PERSISTENT_CODEC,VALUE_MAP_CODEC}},
+ *       {@code DataComponentExactPredicate.CODEC}: static once per session; share
+ *       {@code DataComponentType$$Lambda} Supplier + Function singletons.</li>
+ *   <li>{@code DataComponentPredicate$Type.CODEC}, {@code DataComponentPredicate.CODEC}: static
+ *       once per session; share {@code Registry$$Lambda} class ({@code registryLifecycleFnCtor},
+ *       2 distinct instances) and {@code DataComponentPredicate$$Lambda} Function singleton.</li>
+ *   <li>{@code DataComponentMatchers.CODEC}: static once per session ({@code MapCodec}); wraps
+ *       cached {@code DataComponentExactPredicate.CODEC} and {@code DataComponentPredicate.CODEC},
+ *       prints {@code DataComponentMatchers$$Lambda} BiFunction singleton.</li>
+ *   <li>{@code MinMaxBounds$Ints.CODEC}: static once per session; prints
+ *       {@code MinMaxBounds$Bounds$$Lambda} BiFunction singleton (shared across
+ *       {@code ItemPredicate.CODEC}, {@code CollectionCountsPredicate}, {@code CollectionPredicate}).</li>
+ *   <li>{@code ItemPredicate.CODEC}: static once per session; wraps bare {@code HolderSetCodec},
+ *       cached {@code MinMaxBounds$Ints.CODEC}, cached {@code DataComponentMatchers.CODEC}, and
+ *       {@code ItemPredicate$$Lambda} Function3 singleton.</li>
+ *   <li>{@code CollectionContentsPredicate.codec}, {@code CollectionCountsPredicate$Entry.codec},
+ *       {@code CollectionCountsPredicate.codec}, {@code CollectionPredicate.codec}: fresh per call;
+ *       share cached {@code MinMaxBounds$Ints.CODEC} and non-capturing {@code Entry$$Lambda} /
+ *       {@code CollectionPredicate$$Lambda} singletons per session.</li>
+ *   <li>{@code MobEffect.CODEC}, {@code MobEffectInstance.CODEC}: static once per session;
+ *       {@code MobEffectInstance.CODEC} wraps cached {@code MobEffect.CODEC} (sharing the session
+ *       {@code Registry$$Lambda} class), {@code MapCodec.recursive("MobEffectInstance.Details", ...)},
+ *       and {@code MobEffectInstance$$Lambda} BiFunction singleton.</li>
  * </ul>
  */
 public final class DfuCodecs {
@@ -144,6 +167,30 @@ public final class DfuCodecs {
     private static final String CODEC_OPERATION =
             "net/minecraft/network/codec/StreamCodec$CodecOperation";
     private static final String BYTE_BUF_CODECS = "net/minecraft/network/codec/ByteBufCodecs";
+    private static final String DATA_COMPONENT_TYPE = "net/minecraft/core/component/DataComponentType";
+    private static final String DATA_COMPONENT_EXACT_PREDICATE =
+            "net/minecraft/core/component/DataComponentExactPredicate";
+    private static final String DATA_COMPONENT_PREDICATE =
+            "net/minecraft/core/component/predicates/DataComponentPredicate";
+    private static final String DATA_COMPONENT_PREDICATE_TYPE =
+            "net/minecraft/core/component/predicates/DataComponentPredicate$Type";
+    private static final String DATA_COMPONENT_MATCHERS =
+            "net/minecraft/advancements/predicates/DataComponentMatchers";
+    private static final String MIN_MAX_BOUNDS_BOUNDS =
+            "net/minecraft/advancements/predicates/MinMaxBounds$Bounds";
+    private static final String MIN_MAX_BOUNDS_INTS =
+            "net/minecraft/advancements/predicates/MinMaxBounds$Ints";
+    private static final String ITEM_PREDICATE = "net/minecraft/advancements/predicates/ItemPredicate";
+    private static final String COLLECTION_CONTENTS_PREDICATE =
+            "net/minecraft/advancements/predicates/CollectionContentsPredicate";
+    private static final String COLLECTION_COUNTS_PREDICATE =
+            "net/minecraft/advancements/predicates/CollectionCountsPredicate";
+    private static final String COLLECTION_COUNTS_ENTRY =
+            "net/minecraft/advancements/predicates/CollectionCountsPredicate$Entry";
+    private static final String COLLECTION_PREDICATE =
+            "net/minecraft/advancements/predicates/CollectionPredicate";
+    private static final String MOB_EFFECT = "net/minecraft/world/effect/MobEffect";
+    private static final String MOB_EFFECT_INSTANCE = "net/minecraft/world/effect/MobEffectInstance";
 
     private static final ClassDesc DFU_CODECS_DESC = ClassDesc.ofInternalName("decaf/rt/DfuCodecs");
     private static final ClassDesc FN_DESC = ClassDesc.of("java.util.function.Function");
@@ -242,6 +289,18 @@ public final class DfuCodecs {
         Object singlePoolElementTemplateCodec;
         Object projectionCodec;
         Object liquidSettingsCodec;
+        Object dataComponentTypeCodec;
+        Object dataComponentTypePersistentCodec;
+        Object dataComponentTypeValueMapCodec;
+        Object dataComponentExactPredicateCodec;
+        Object dataComponentPredicateTypeCodec;
+        Object dataComponentPredicateCodec;
+        Object dataComponentMatchersCodec;
+        Object minMaxBoundsIntsCodec;
+        Object itemPredicateCodec;
+        Object mobEffectCodec;
+        Object mobEffectDetailsMapCodec;
+        Object mobEffectInstanceCodec;
         BiFunction<Object, Object, Object> weightedMaker;
         Object byteBufListOp;
         Function<Object, Object> dataComponentPatchFn;
@@ -254,6 +313,15 @@ public final class DfuCodecs {
         Supplier<String> nonEmptyListErr;
         Function<Object, Object> positiveIntMsgFn;
         Function<Object, Object> nonNegativeIntMsgFn;
+        Supplier<Object> dataComponentTypeLazySupplier;
+        Function<Object, Object> dataComponentTypeValueCodecFn;
+        Function<Object, Object> dataComponentPredicateValueCodecFn;
+        BiFunction<Object, Object, Object> dataComponentMatchersCtorFn;
+        BiFunction<Object, Object, Object> minMaxBoundsCtorFn;
+        Object itemPredicateCtorFn;
+        BiFunction<Object, Object, Object> collectionCountsEntryCtorFn;
+        Object collectionPredicateCtorFn;
+        BiFunction<Object, Object, Object> mobEffectInstanceCtorFn;
 
         // Cached hidden-lambda constructors (one class per owner/indy-site per session).
         MethodHandle byteBufListBoundedCtor;
@@ -433,6 +501,35 @@ public final class DfuCodecs {
             if (LIQUID_SETTINGS.equals(owner) && "CODEC".equals(name)) {
                 return isShimCodecAvailable(STRING_REPRESENTABLE_CODEC, codecCls, parent);
             }
+            if (DATA_COMPONENT_TYPE.equals(owner)
+                    && ("CODEC".equals(name) || "PERSISTENT_CODEC".equals(name) || "VALUE_MAP_CODEC".equals(name))) {
+                return isDataComponentTypeCodecAvailable(codecCls);
+            }
+            if (DATA_COMPONENT_EXACT_PREDICATE.equals(owner) && "CODEC".equals(name)) {
+                return isDataComponentTypeCodecAvailable(codecCls)
+                        && Driver.classFor(DATA_COMPONENT_EXACT_PREDICATE) != null;
+            }
+            if (DATA_COMPONENT_PREDICATE_TYPE.equals(owner) && "CODEC".equals(name)) {
+                return isDataComponentPredicateTypeCodecAvailable(codecCls, parent);
+            }
+            if (DATA_COMPONENT_PREDICATE.equals(owner) && "CODEC".equals(name)) {
+                return isDataComponentPredicateCodecAvailable(codecCls, parent);
+            }
+            if (DATA_COMPONENT_MATCHERS.equals(owner) && "CODEC".equals(name)) {
+                return isDataComponentMatchersCodecAvailable(codecCls, parent);
+            }
+            if (MIN_MAX_BOUNDS_INTS.equals(owner) && "CODEC".equals(name)) {
+                return isMinMaxBoundsIntsCodecAvailable(codecCls, parent);
+            }
+            if (ITEM_PREDICATE.equals(owner) && "CODEC".equals(name)) {
+                return isItemPredicateCodecAvailable(codecCls, parent);
+            }
+            if (MOB_EFFECT.equals(owner) && "CODEC".equals(name)) {
+                return isMobEffectCodecAvailable(codecCls, parent);
+            }
+            if (MOB_EFFECT_INSTANCE.equals(owner) && "CODEC".equals(name)) {
+                return isMobEffectInstanceCodecAvailable(codecCls, parent);
+            }
             return false;
         } catch (Throwable unavailable) {
             return false;
@@ -572,6 +669,35 @@ public final class DfuCodecs {
                     mapCodecCls.getMethod("forGetter", Function.class);
                     yield true;
                 }
+                case "collectionContentsPredicateCodec" -> {
+                    if (Driver.loader == null || Driver.classFor(COLLECTION_CONTENTS_PREDICATE) == null) yield false;
+                    codecCls.getMethod("listOf");
+                    codecCls.getMethod("xmap", Function.class, Function.class);
+                    yield true;
+                }
+                case "collectionCountsEntryCodec", "collectionCountsPredicateCodec" -> {
+                    if (!isMinMaxBoundsIntsCodecAvailable(codecCls, parent)) yield false;
+                    if (Driver.classFor(COLLECTION_COUNTS_PREDICATE) == null
+                            || Driver.classFor(COLLECTION_COUNTS_ENTRY) == null) yield false;
+                    codecCls.getMethod("fieldOf", String.class);
+                    codecCls.getMethod("listOf");
+                    codecCls.getMethod("xmap", Function.class, Function.class);
+                    requireRecordCodecBuilderP2(parent);
+                    yield true;
+                }
+                case "collectionPredicateCodec" -> {
+                    if (!isMinMaxBoundsIntsCodecAvailable(codecCls, parent)) yield false;
+                    if (Driver.classFor(COLLECTION_CONTENTS_PREDICATE) == null
+                            || Driver.classFor(COLLECTION_COUNTS_PREDICATE) == null
+                            || Driver.classFor(COLLECTION_COUNTS_ENTRY) == null
+                            || Driver.classFor(COLLECTION_PREDICATE) == null) yield false;
+                    codecCls.getMethod("fieldOf", String.class);
+                    codecCls.getMethod("optionalFieldOf", String.class);
+                    codecCls.getMethod("listOf");
+                    codecCls.getMethod("xmap", Function.class, Function.class);
+                    requireRecordCodecBuilderP3(parent);
+                    yield true;
+                }
                 default -> false;
             };
         } catch (Throwable unavailable) {
@@ -660,6 +786,38 @@ public final class DfuCodecs {
             }
             if (LIQUID_SETTINGS.equals(owner) && "CODEC".equals(name)) {
                 return getOrBuildLiquidSettingsCodec(codecCls, parent);
+            }
+            if (DATA_COMPONENT_TYPE.equals(owner)) {
+                return switch (name) {
+                    case "CODEC" -> getOrBuildDataComponentTypeCodec(codecCls);
+                    case "PERSISTENT_CODEC" -> getOrBuildDataComponentTypePersistentCodec(codecCls);
+                    case "VALUE_MAP_CODEC" -> getOrBuildDataComponentTypeValueMapCodec(codecCls);
+                    default -> null;
+                };
+            }
+            if (DATA_COMPONENT_EXACT_PREDICATE.equals(owner) && "CODEC".equals(name)) {
+                return getOrBuildDataComponentExactPredicateCodec(codecCls);
+            }
+            if (DATA_COMPONENT_PREDICATE_TYPE.equals(owner) && "CODEC".equals(name)) {
+                return getOrBuildDataComponentPredicateTypeCodec(codecCls, dataResultCls, parent);
+            }
+            if (DATA_COMPONENT_PREDICATE.equals(owner) && "CODEC".equals(name)) {
+                return getOrBuildDataComponentPredicateCodec(codecCls, dataResultCls, parent);
+            }
+            if (DATA_COMPONENT_MATCHERS.equals(owner) && "CODEC".equals(name)) {
+                return getOrBuildDataComponentMatchersCodec(codecCls, dataResultCls, parent);
+            }
+            if (MIN_MAX_BOUNDS_INTS.equals(owner) && "CODEC".equals(name)) {
+                return getOrBuildMinMaxBoundsIntsCodec(codecCls, parent);
+            }
+            if (ITEM_PREDICATE.equals(owner) && "CODEC".equals(name)) {
+                return getOrBuildItemPredicateCodec(codecCls, dataResultCls, parent);
+            }
+            if (MOB_EFFECT.equals(owner) && "CODEC".equals(name)) {
+                return getOrBuildMobEffectCodec(codecCls, dataResultCls, parent);
+            }
+            if (MOB_EFFECT_INSTANCE.equals(owner) && "CODEC".equals(name)) {
+                return getOrBuildMobEffectInstanceCodec(codecCls, dataResultCls, parent);
             }
             return null;
         } catch (Throwable unavailable) {
@@ -1603,6 +1761,582 @@ public final class DfuCodecs {
         return invokeUnwrapped(forGetter, field, getter);
     }
 
+    // ---- R5: CollectionPredicate / ItemPredicate / DataComponent* / MinMaxBounds / MobEffectInstance ----
+
+    private static boolean isDataComponentTypeCodecAvailable(Class<?> codecCls) throws Exception {
+        if (Driver.loader == null || Driver.classFor(DATA_COMPONENT_TYPE) == null) return false;
+        codecCls.getMethod("lazyInitialized", Supplier.class);
+        codecCls.getMethod("validate", Function.class);
+        codecCls.getMethod("dispatchedMap", codecCls, Function.class);
+        codecCls.getMethod("xmap", Function.class, Function.class);
+        return true;
+    }
+
+    private static boolean isDataComponentPredicateTypeCodecAvailable(
+            Class<?> codecCls, ClassLoader parent) throws Exception {
+        if (!isRegistryByNameLazyAvailable(codecCls, parent)) return false;
+        if (Driver.classFor(DATA_COMPONENT_PREDICATE_TYPE) == null) return false;
+        codecCls.getMethod("either", codecCls, codecCls);
+        codecCls.getMethod("xmap", Function.class, Function.class);
+        return true;
+    }
+
+    private static boolean isDataComponentPredicateCodecAvailable(
+            Class<?> codecCls, ClassLoader parent) throws Exception {
+        if (!isDataComponentPredicateTypeCodecAvailable(codecCls, parent)) return false;
+        if (Driver.classFor(DATA_COMPONENT_PREDICATE) == null) return false;
+        codecCls.getMethod("dispatchedMap", codecCls, Function.class);
+        return true;
+    }
+
+    private static boolean isDataComponentMatchersCodecAvailable(
+            Class<?> codecCls, ClassLoader parent) throws Exception {
+        if (!isDataComponentTypeCodecAvailable(codecCls)) return false;
+        if (!isDataComponentPredicateCodecAvailable(codecCls, parent)) return false;
+        if (Driver.classFor(DATA_COMPONENT_EXACT_PREDICATE) == null
+                || Driver.classFor(DATA_COMPONENT_MATCHERS) == null) return false;
+        codecCls.getMethod("optionalFieldOf", String.class, Object.class);
+        requireRecordCodecBuilderP2(parent);
+        return true;
+    }
+
+    private static boolean isMinMaxBoundsIntsCodecAvailable(
+            Class<?> codecCls, ClassLoader parent) throws Exception {
+        if (Driver.loader == null) return false;
+        if (Driver.classFor(MIN_MAX_BOUNDS_BOUNDS) == null || Driver.classFor(MIN_MAX_BOUNDS_INTS) == null) {
+            return false;
+        }
+        codecCls.getField("INT");
+        codecCls.getMethod("optionalFieldOf", String.class);
+        codecCls.getMethod("either", codecCls, codecCls);
+        codecCls.getMethod("xmap", Function.class, Function.class);
+        codecCls.getMethod("validate", Function.class);
+        requireRecordCodecBuilderP2(parent);
+        return true;
+    }
+
+    private static boolean isItemPredicateCodecAvailable(
+            Class<?> codecCls, ClassLoader parent) throws Exception {
+        if (!isShimCodecAvailable(HOLDER_SET_CODEC, codecCls, parent)) return false;
+        if (!isMinMaxBoundsIntsCodecAvailable(codecCls, parent)) return false;
+        if (!isDataComponentMatchersCodecAvailable(codecCls, parent)) return false;
+        if (Driver.classFor(ITEM_PREDICATE) == null) return false;
+        codecCls.getMethod("optionalFieldOf", String.class);
+        codecCls.getMethod("optionalFieldOf", String.class, Object.class);
+        requireRecordCodecBuilderP3(parent);
+        return true;
+    }
+
+    private static boolean isMobEffectCodecAvailable(Class<?> codecCls, ClassLoader parent) throws Exception {
+        if (!isRegistryByNameLazyAvailable(codecCls, parent)) return false;
+        return Driver.classFor(MOB_EFFECT) != null;
+    }
+
+    private static boolean isMobEffectInstanceCodecAvailable(Class<?> codecCls, ClassLoader parent) throws Exception {
+        if (!isMobEffectCodecAvailable(codecCls, parent)) return false;
+        if (Driver.classFor(MOB_EFFECT_INSTANCE) == null) return false;
+        Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+        mapCodecCls.getMethod("recursive", String.class, Function.class);
+        codecCls.getMethod("fieldOf", String.class);
+        requireRecordCodecBuilderP2(parent);
+        return true;
+    }
+
+    private static Object getOrBuildDataComponentTypeCodec(Class<?> codecCls) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.dataComponentTypeCodec == null) {
+                Method lazyInit = codecCls.getMethod("lazyInitialized", Supplier.class);
+                st.dataComponentTypeCodec = invokeUnwrapped(
+                        lazyInit, null, getOrBuildDataComponentTypeLazySupplier());
+            }
+            return st.dataComponentTypeCodec;
+        }
+    }
+
+    private static Object getOrBuildDataComponentTypePersistentCodec(Class<?> codecCls) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.dataComponentTypePersistentCodec == null) {
+                Object base = getOrBuildDataComponentTypeCodec(codecCls);
+                Method validate = codecCls.getMethod("validate", Function.class);
+                Function<Object, Object> refuse = raw -> {
+                    throw Bridge.countAndRefuse(
+                            DATA_COMPONENT_TYPE,
+                            "PERSISTENT_CODEC",
+                            "Lcom/mojang/serialization/Codec;",
+                            "com/mojang/serialization/Codec#validate");
+                };
+                st.dataComponentTypePersistentCodec = invokeUnwrapped(validate, base, refuse);
+            }
+            return st.dataComponentTypePersistentCodec;
+        }
+    }
+
+    private static Object getOrBuildDataComponentTypeValueMapCodec(Class<?> codecCls) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.dataComponentTypeValueMapCodec == null) {
+                Object keyCodec = getOrBuildDataComponentTypePersistentCodec(codecCls);
+                Method dispatchedMap = codecCls.getMethod("dispatchedMap", codecCls, Function.class);
+                st.dataComponentTypeValueMapCodec = invokeUnwrapped(
+                        dispatchedMap, null, keyCodec, getOrBuildDataComponentTypeValueCodecFn());
+            }
+            return st.dataComponentTypeValueMapCodec;
+        }
+    }
+
+    private static Object getOrBuildDataComponentExactPredicateCodec(Class<?> codecCls) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.dataComponentExactPredicateCodec == null) {
+                Object mapCodec = getOrBuildDataComponentTypeValueMapCodec(codecCls);
+                Method xmap = codecCls.getMethod("xmap", Function.class, Function.class);
+                Function<Object, Object> refuseDec = raw -> {
+                    throw Bridge.countAndRefuse(
+                            DATA_COMPONENT_EXACT_PREDICATE,
+                            "CODEC",
+                            "Lcom/mojang/serialization/Codec;",
+                            "com/mojang/serialization/Decoder#decode");
+                };
+                Function<Object, Object> refuseEnc = raw -> {
+                    throw Bridge.countAndRefuse(
+                            DATA_COMPONENT_EXACT_PREDICATE,
+                            "CODEC",
+                            "Lcom/mojang/serialization/Codec;",
+                            "com/mojang/serialization/Encoder#encode");
+                };
+                st.dataComponentExactPredicateCodec = invokeUnwrapped(xmap, mapCodec, refuseDec, refuseEnc);
+            }
+            return st.dataComponentExactPredicateCodec;
+        }
+    }
+
+    private static Object getOrBuildDataComponentPredicateTypeCodec(
+            Class<?> codecCls, Class<?> dataResultCls, ClassLoader parent) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.dataComponentPredicateTypeCodec == null) {
+                Object first = buildRegistryByNameLazyCodec(
+                        codecCls,
+                        dataResultCls,
+                        parent,
+                        DATA_COMPONENT_PREDICATE_TYPE,
+                        "CODEC",
+                        "Lcom/mojang/serialization/Codec;");
+                Object second = buildRegistryByNameLazyCodec(
+                        codecCls,
+                        dataResultCls,
+                        parent,
+                        DATA_COMPONENT_PREDICATE_TYPE,
+                        "CODEC",
+                        "Lcom/mojang/serialization/Codec;");
+                Method either = codecCls.getMethod("either", codecCls, codecCls);
+                Method xmap = codecCls.getMethod("xmap", Function.class, Function.class);
+                Object eitherCodec = invokeUnwrapped(either, null, first, second);
+                Function<Object, Object> refuseDec = raw -> {
+                    throw Bridge.countAndRefuse(
+                            DATA_COMPONENT_PREDICATE_TYPE,
+                            "CODEC",
+                            "Lcom/mojang/serialization/Codec;",
+                            "com/mojang/serialization/Decoder#decode");
+                };
+                Function<Object, Object> refuseEnc = raw -> {
+                    throw Bridge.countAndRefuse(
+                            DATA_COMPONENT_PREDICATE_TYPE,
+                            "CODEC",
+                            "Lcom/mojang/serialization/Codec;",
+                            "com/mojang/serialization/Encoder#encode");
+                };
+                st.dataComponentPredicateTypeCodec = invokeUnwrapped(xmap, eitherCodec, refuseDec, refuseEnc);
+            }
+            return st.dataComponentPredicateTypeCodec;
+        }
+    }
+
+    private static Object getOrBuildDataComponentPredicateCodec(
+            Class<?> codecCls, Class<?> dataResultCls, ClassLoader parent) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.dataComponentPredicateCodec == null) {
+                Object keyCodec = getOrBuildDataComponentPredicateTypeCodec(codecCls, dataResultCls, parent);
+                Method dispatchedMap = codecCls.getMethod("dispatchedMap", codecCls, Function.class);
+                st.dataComponentPredicateCodec = invokeUnwrapped(
+                        dispatchedMap, null, keyCodec, getOrBuildDataComponentPredicateValueCodecFn());
+            }
+            return st.dataComponentPredicateCodec;
+        }
+    }
+
+    private static Object getOrBuildDataComponentMatchersCodec(
+            Class<?> codecCls, Class<?> dataResultCls, ClassLoader parent) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.dataComponentMatchersCodec == null) {
+                Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+                Class<?> rcbCls = Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder", true, parent);
+                Class<?> instCls =
+                        Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder$Instance", true, parent);
+                Class<?> appCls = Class.forName("com.mojang.datafixers.kinds.App", true, parent);
+                Class<?> applicativeCls = Class.forName("com.mojang.datafixers.kinds.Applicative", true, parent);
+                Class<?> p2Cls = Class.forName("com.mojang.datafixers.Products$P2", true, parent);
+
+                Object exactPred = getOrBuildDataComponentExactPredicateCodec(codecCls);
+                Object predMap = getOrBuildDataComponentPredicateCodec(codecCls, dataResultCls, parent);
+                Method optFieldOfDef = codecCls.getMethod("optionalFieldOf", String.class, Object.class);
+                Method forGetter = mapCodecCls.getMethod("forGetter", Function.class);
+                Method rcbMapCodec = rcbCls.getMethod("mapCodec", Function.class);
+                Method instGroup = instCls.getMethod("group", appCls, appCls);
+                Method p2Apply = p2Cls.getMethod("apply", applicativeCls, BiFunction.class);
+
+                Object compField = invokeUnwrapped(optFieldOfDef, exactPred, "components", new Object());
+                Object predField = invokeUnwrapped(optFieldOfDef, predMap, "predicates", new Object());
+                BiFunction<Object, Object, Object> ctorFn = getOrBuildDataComponentMatchersCtorFn();
+                Function<Object, Object> refuseGet = raw -> {
+                    throw Bridge.countAndRefuse(
+                            DATA_COMPONENT_MATCHERS,
+                            "CODEC",
+                            "Lcom/mojang/serialization/MapCodec;",
+                            "com/mojang/serialization/MapEncoder#encode");
+                };
+                Function<Object, Object> builder = instance -> {
+                    Object f1 = invokeUnwrapped(forGetter, compField, refuseGet);
+                    Object f2 = invokeUnwrapped(forGetter, predField, refuseGet);
+                    Object p2 = invokeUnwrapped(instGroup, instance, f1, f2);
+                    return invokeUnwrapped(p2Apply, p2, instance, ctorFn);
+                };
+                st.dataComponentMatchersCodec = invokeUnwrapped(rcbMapCodec, null, builder);
+            }
+            return st.dataComponentMatchersCodec;
+        }
+    }
+
+    private static Object getOrBuildMinMaxBoundsIntsCodec(Class<?> codecCls, ClassLoader parent) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.minMaxBoundsIntsCodec == null) {
+                Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+                Class<?> rcbCls = Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder", true, parent);
+                Class<?> instCls =
+                        Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder$Instance", true, parent);
+                Class<?> appCls = Class.forName("com.mojang.datafixers.kinds.App", true, parent);
+                Class<?> applicativeCls = Class.forName("com.mojang.datafixers.kinds.Applicative", true, parent);
+                Class<?> p2Cls = Class.forName("com.mojang.datafixers.Products$P2", true, parent);
+
+                Object intCodec = codecCls.getField("INT").get(null);
+                Method optFieldOf = codecCls.getMethod("optionalFieldOf", String.class);
+                Method forGetter = mapCodecCls.getMethod("forGetter", Function.class);
+                Method rcbCreate = rcbCls.getMethod("create", Function.class);
+                Method instGroup = instCls.getMethod("group", appCls, appCls);
+                Method p2Apply = p2Cls.getMethod("apply", applicativeCls, BiFunction.class);
+                Method either = codecCls.getMethod("either", codecCls, codecCls);
+                Method xmap = codecCls.getMethod("xmap", Function.class, Function.class);
+                Method validate = codecCls.getMethod("validate", Function.class);
+
+                Object minField = invokeUnwrapped(optFieldOf, intCodec, "min");
+                Object maxField = invokeUnwrapped(optFieldOf, intCodec, "max");
+                BiFunction<Object, Object, Object> boundsCtor = getOrBuildMinMaxBoundsCtorFn();
+                Function<Object, Object> refuseGet = raw -> {
+                    throw Bridge.countAndRefuse(
+                            MIN_MAX_BOUNDS_INTS,
+                            "CODEC",
+                            "Lcom/mojang/serialization/Codec;",
+                            "com/mojang/serialization/Encoder#encode");
+                };
+                Function<Object, Object> builder = instance -> {
+                    Object f1 = invokeUnwrapped(forGetter, minField, refuseGet);
+                    Object f2 = invokeUnwrapped(forGetter, maxField, refuseGet);
+                    Object p2 = invokeUnwrapped(instGroup, instance, f1, f2);
+                    return invokeUnwrapped(p2Apply, p2, instance, boundsCtor);
+                };
+                Object boundsRecord = invokeUnwrapped(rcbCreate, null, builder);
+                Object eitherCodec = invokeUnwrapped(either, null, boundsRecord, intCodec);
+                Function<Object, Object> refuseDec = raw -> {
+                    throw Bridge.countAndRefuse(
+                            MIN_MAX_BOUNDS_INTS,
+                            "CODEC",
+                            "Lcom/mojang/serialization/Codec;",
+                            "com/mojang/serialization/Decoder#decode");
+                };
+                Function<Object, Object> refuseEnc = raw -> {
+                    throw Bridge.countAndRefuse(
+                            MIN_MAX_BOUNDS_INTS,
+                            "CODEC",
+                            "Lcom/mojang/serialization/Codec;",
+                            "com/mojang/serialization/Encoder#encode");
+                };
+                Object step1 = invokeUnwrapped(xmap, eitherCodec, refuseDec, refuseEnc);
+                Object step2 = invokeUnwrapped(validate, step1, refuseDec);
+                st.minMaxBoundsIntsCodec = invokeUnwrapped(xmap, step2, refuseDec, refuseEnc);
+            }
+            return st.minMaxBoundsIntsCodec;
+        }
+    }
+
+    private static Object getOrBuildItemPredicateCodec(
+            Class<?> codecCls, Class<?> dataResultCls, ClassLoader parent) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.itemPredicateCodec == null) {
+                Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+                Class<?> rcbCls = Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder", true, parent);
+                Class<?> instCls =
+                        Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder$Instance", true, parent);
+                Class<?> appCls = Class.forName("com.mojang.datafixers.kinds.App", true, parent);
+                Class<?> applicativeCls = Class.forName("com.mojang.datafixers.kinds.Applicative", true, parent);
+                Class<?> p3Cls = Class.forName("com.mojang.datafixers.Products$P3", true, parent);
+                Class<?> fn3Cls = Class.forName("com.mojang.datafixers.util.Function3", true, parent);
+
+                Object holderSetShim = allocateShimCodec(HOLDER_SET_CODEC, codecCls, parent);
+                Object intsCodec = getOrBuildMinMaxBoundsIntsCodec(codecCls, parent);
+                Object matchersMapCodec = getOrBuildDataComponentMatchersCodec(codecCls, dataResultCls, parent);
+                Method optFieldOf = codecCls.getMethod("optionalFieldOf", String.class);
+                Method optFieldOfDef = codecCls.getMethod("optionalFieldOf", String.class, Object.class);
+                Method forGetter = mapCodecCls.getMethod("forGetter", Function.class);
+                Method rcbCreate = rcbCls.getMethod("create", Function.class);
+                Method instGroup = instCls.getMethod("group", appCls, appCls, appCls);
+                Method p3Apply = p3Cls.getMethod("apply", applicativeCls, fn3Cls);
+
+                Object itemsField = invokeUnwrapped(optFieldOf, holderSetShim, "items");
+                Object countField = invokeUnwrapped(optFieldOfDef, intsCodec, "count", new Object());
+                Object ctorFn = getOrBuildItemPredicateCtorFn();
+                Function<Object, Object> refuseGet = raw -> {
+                    throw Bridge.countAndRefuse(
+                            ITEM_PREDICATE,
+                            "CODEC",
+                            "Lcom/mojang/serialization/Codec;",
+                            "com/mojang/serialization/Encoder#encode");
+                };
+                Function<Object, Object> builder = instance -> {
+                    Object f1 = invokeUnwrapped(forGetter, itemsField, refuseGet);
+                    Object f2 = invokeUnwrapped(forGetter, countField, refuseGet);
+                    Object f3 = invokeUnwrapped(forGetter, matchersMapCodec, refuseGet);
+                    Object p3 = invokeUnwrapped(instGroup, instance, f1, f2, f3);
+                    return invokeUnwrapped(p3Apply, p3, instance, ctorFn);
+                };
+                st.itemPredicateCodec = invokeUnwrapped(rcbCreate, null, builder);
+            }
+            return st.itemPredicateCodec;
+        }
+    }
+
+    /**
+     * Exact MC 26.3 {@code CollectionContentsPredicate.codec(Codec<P>)}:
+     * {@code elementCodec.listOf().xmap(CollectionContentsPredicate::of, CollectionContentsPredicate::unpack)}.
+     */
+    public static Object collectionContentsPredicateCodec(Object elementCodec) throws Throwable {
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
+        Object listCodec = invokeOp(getOpHolderSetListOf(), elementCodec);
+        Method xmap = codecCls.getMethod("xmap", Function.class, Function.class);
+        Function<Object, Object> refuseDec = raw -> {
+            throw Bridge.countAndRefuse(
+                    COLLECTION_CONTENTS_PREDICATE,
+                    "codec",
+                    "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+                    "com/mojang/serialization/Decoder#decode");
+        };
+        Function<Object, Object> refuseEnc = raw -> {
+            throw Bridge.countAndRefuse(
+                    COLLECTION_CONTENTS_PREDICATE,
+                    "codec",
+                    "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+                    "com/mojang/serialization/Encoder#encode");
+        };
+        return invokeUnwrapped(xmap, listCodec, refuseDec, refuseEnc);
+    }
+
+    /**
+     * Exact MC 26.3 {@code CollectionCountsPredicate.Entry.codec(Codec<P>)}:
+     * {@code RecordCodecBuilder.create(i -> i.group(elementCodec.fieldOf("test").forGetter(...),
+     * MinMaxBounds.Ints.CODEC.fieldOf("count").forGetter(...)).apply(i, Entry::new))}.
+     */
+    public static Object collectionCountsEntryCodec(Object elementCodec) throws Throwable {
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
+        Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+        Class<?> rcbCls = Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder", true, parent);
+        Class<?> instCls =
+                Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder$Instance", true, parent);
+        Class<?> appCls = Class.forName("com.mojang.datafixers.kinds.App", true, parent);
+        Class<?> applicativeCls = Class.forName("com.mojang.datafixers.kinds.Applicative", true, parent);
+        Class<?> p2Cls = Class.forName("com.mojang.datafixers.Products$P2", true, parent);
+
+        Object testField = invokeOp(getOpWeightedFieldOf(), elementCodec, "test");
+        Object intsCodec = getOrBuildMinMaxBoundsIntsCodec(codecCls, parent);
+        Method fieldOf = codecCls.getMethod("fieldOf", String.class);
+        Method forGetter = mapCodecCls.getMethod("forGetter", Function.class);
+        Method rcbCreate = rcbCls.getMethod("create", Function.class);
+        Method instGroup = instCls.getMethod("group", appCls, appCls);
+        Method p2Apply = p2Cls.getMethod("apply", applicativeCls, BiFunction.class);
+
+        Object countField = invokeUnwrapped(fieldOf, intsCodec, "count");
+        BiFunction<Object, Object, Object> entryCtor = getOrBuildCollectionCountsEntryCtorFn();
+        Function<Object, Object> refuseGet = raw -> {
+            throw Bridge.countAndRefuse(
+                    COLLECTION_COUNTS_ENTRY,
+                    "codec",
+                    "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+                    "com/mojang/serialization/Encoder#encode");
+        };
+        Function<Object, Object> builder = instance -> {
+            Object f1 = invokeUnwrapped(forGetter, testField, refuseGet);
+            Object f2 = invokeUnwrapped(forGetter, countField, refuseGet);
+            Object p2 = invokeUnwrapped(instGroup, instance, f1, f2);
+            return invokeUnwrapped(p2Apply, p2, instance, entryCtor);
+        };
+        return invokeUnwrapped(rcbCreate, null, builder);
+    }
+
+    /**
+     * Exact MC 26.3 {@code CollectionCountsPredicate.codec(Codec<P>)}:
+     * {@code Entry.codec(elementCodec).listOf().xmap(CollectionCountsPredicate::of, CollectionCountsPredicate::unpack)}.
+     */
+    public static Object collectionCountsPredicateCodec(Object elementCodec) throws Throwable {
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
+        Object entryCodec = collectionCountsEntryCodec(elementCodec);
+        Method listOf = codecCls.getMethod("listOf");
+        Method xmap = codecCls.getMethod("xmap", Function.class, Function.class);
+        Object listCodec = invokeUnwrapped(listOf, entryCodec);
+        Function<Object, Object> refuseDec = raw -> {
+            throw Bridge.countAndRefuse(
+                    COLLECTION_COUNTS_PREDICATE,
+                    "codec",
+                    "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+                    "com/mojang/serialization/Decoder#decode");
+        };
+        Function<Object, Object> refuseEnc = raw -> {
+            throw Bridge.countAndRefuse(
+                    COLLECTION_COUNTS_PREDICATE,
+                    "codec",
+                    "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+                    "com/mojang/serialization/Encoder#encode");
+        };
+        return invokeUnwrapped(xmap, listCodec, refuseDec, refuseEnc);
+    }
+
+    /**
+     * Exact MC 26.3 {@code CollectionPredicate.codec(Codec<P>)}:
+     * {@code RecordCodecBuilder.create(i -> i.group(CollectionContentsPredicate.codec(elementCodec).optionalFieldOf("contains")...,
+     * CollectionCountsPredicate.codec(elementCodec).optionalFieldOf("count")...,
+     * MinMaxBounds.Ints.CODEC.optionalFieldOf("size")...).apply(i, CollectionPredicate::new))}.
+     */
+    public static Object collectionPredicateCodec(Object elementCodec) throws Throwable {
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
+        Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+        Class<?> rcbCls = Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder", true, parent);
+        Class<?> instCls =
+                Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder$Instance", true, parent);
+        Class<?> appCls = Class.forName("com.mojang.datafixers.kinds.App", true, parent);
+        Class<?> applicativeCls = Class.forName("com.mojang.datafixers.kinds.Applicative", true, parent);
+        Class<?> p3Cls = Class.forName("com.mojang.datafixers.Products$P3", true, parent);
+        Class<?> fn3Cls = Class.forName("com.mojang.datafixers.util.Function3", true, parent);
+
+        Object contentsCodec = collectionContentsPredicateCodec(elementCodec);
+        Object countsCodec = collectionCountsPredicateCodec(elementCodec);
+        Object intsCodec = getOrBuildMinMaxBoundsIntsCodec(codecCls, parent);
+        Method optFieldOf = codecCls.getMethod("optionalFieldOf", String.class);
+        Method forGetter = mapCodecCls.getMethod("forGetter", Function.class);
+        Method rcbCreate = rcbCls.getMethod("create", Function.class);
+        Method instGroup = instCls.getMethod("group", appCls, appCls, appCls);
+        Method p3Apply = p3Cls.getMethod("apply", applicativeCls, fn3Cls);
+
+        Object containsField = invokeUnwrapped(optFieldOf, contentsCodec, "contains");
+        Object countField = invokeUnwrapped(optFieldOf, countsCodec, "count");
+        Object sizeField = invokeUnwrapped(optFieldOf, intsCodec, "size");
+        Object ctorFn = getOrBuildCollectionPredicateCtorFn();
+        Function<Object, Object> refuseGet = raw -> {
+            throw Bridge.countAndRefuse(
+                    COLLECTION_PREDICATE,
+                    "codec",
+                    "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+                    "com/mojang/serialization/Encoder#encode");
+        };
+        Function<Object, Object> builder = instance -> {
+            Object f1 = invokeUnwrapped(forGetter, containsField, refuseGet);
+            Object f2 = invokeUnwrapped(forGetter, countField, refuseGet);
+            Object f3 = invokeUnwrapped(forGetter, sizeField, refuseGet);
+            Object p3 = invokeUnwrapped(instGroup, instance, f1, f2, f3);
+            return invokeUnwrapped(p3Apply, p3, instance, ctorFn);
+        };
+        return invokeUnwrapped(rcbCreate, null, builder);
+    }
+
+    private static Object getOrBuildMobEffectCodec(
+            Class<?> codecCls, Class<?> dataResultCls, ClassLoader parent) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.mobEffectCodec == null) {
+                st.mobEffectCodec = buildRegistryByNameLazyCodec(
+                        codecCls, dataResultCls, parent, MOB_EFFECT, "CODEC", "Lcom/mojang/serialization/Codec;");
+            }
+            return st.mobEffectCodec;
+        }
+    }
+
+    private static Object getOrBuildMobEffectDetailsMapCodec(ClassLoader parent) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.mobEffectDetailsMapCodec == null) {
+                Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+                Method recursive = mapCodecCls.getMethod("recursive", String.class, Function.class);
+                Function<Object, Object> factory = self -> {
+                    throw Bridge.countAndRefuse(
+                            MOB_EFFECT_INSTANCE,
+                            "CODEC",
+                            "Lcom/mojang/serialization/Codec;",
+                            "com/mojang/serialization/MapCodec#recursive");
+                };
+                st.mobEffectDetailsMapCodec = invokeUnwrapped(recursive, null, "MobEffectInstance.Details", factory);
+            }
+            return st.mobEffectDetailsMapCodec;
+        }
+    }
+
+    private static Object getOrBuildMobEffectInstanceCodec(
+            Class<?> codecCls, Class<?> dataResultCls, ClassLoader parent) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.mobEffectInstanceCodec == null) {
+                Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+                Class<?> rcbCls = Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder", true, parent);
+                Class<?> instCls =
+                        Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder$Instance", true, parent);
+                Class<?> appCls = Class.forName("com.mojang.datafixers.kinds.App", true, parent);
+                Class<?> applicativeCls = Class.forName("com.mojang.datafixers.kinds.Applicative", true, parent);
+                Class<?> p2Cls = Class.forName("com.mojang.datafixers.Products$P2", true, parent);
+
+                Object effectCodec = getOrBuildMobEffectCodec(codecCls, dataResultCls, parent);
+                Object detailsMapCodec = getOrBuildMobEffectDetailsMapCodec(parent);
+                Method fieldOf = codecCls.getMethod("fieldOf", String.class);
+                Method forGetter = mapCodecCls.getMethod("forGetter", Function.class);
+                Method rcbCreate = rcbCls.getMethod("create", Function.class);
+                Method instGroup = instCls.getMethod("group", appCls, appCls);
+                Method p2Apply = p2Cls.getMethod("apply", applicativeCls, BiFunction.class);
+
+                Object idField = invokeUnwrapped(fieldOf, effectCodec, "id");
+                BiFunction<Object, Object, Object> ctorFn = getOrBuildMobEffectInstanceCtorFn();
+                Function<Object, Object> refuseGet = raw -> {
+                    throw Bridge.countAndRefuse(
+                            MOB_EFFECT_INSTANCE,
+                            "CODEC",
+                            "Lcom/mojang/serialization/Codec;",
+                            "com/mojang/serialization/Encoder#encode");
+                };
+                Function<Object, Object> builder = instance -> {
+                    Object f1 = invokeUnwrapped(forGetter, idField, refuseGet);
+                    Object f2 = invokeUnwrapped(forGetter, detailsMapCodec, refuseGet);
+                    Object p2 = invokeUnwrapped(instGroup, instance, f1, f2);
+                    return invokeUnwrapped(p2Apply, p2, instance, ctorFn);
+                };
+                st.mobEffectInstanceCodec = invokeUnwrapped(rcbCreate, null, builder);
+            }
+            return st.mobEffectInstanceCodec;
+        }
+    }
+
     private static boolean isVec3iCodecAvailable(Class<?> codecCls, Class<?> dataResultCls) throws Exception {
         if (Driver.loader == null) return false;
         Class<?> vecCls = Driver.classFor(VEC3I);
@@ -2414,6 +3148,22 @@ public final class DfuCodecs {
                 "com/mojang/serialization/Decoder#decode");
     }
 
+    public static Object refuseCodecSite(String owner, String name, String desc, String site) {
+        throw Bridge.countAndRefuse(owner, name, desc, site);
+    }
+
+    public static Object getDataComponentTypeLazyCodec() {
+        try {
+            Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, DfuCodecs.class.getClassLoader());
+            return lazyRefusingCodec(
+                    codecCls, DATA_COMPONENT_TYPE, "CODEC", "Lcom/mojang/serialization/Codec;", new boolean[] {false});
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            throw sneakyThrow(t);
+        }
+    }
+
     public static Object encodeSinglePoolElementTemplate(Object template, Object ops, Object prefix) {
         try {
             Optional<?> location = (Optional<?>) invokeOp(getOpEitherLeft(), template);
@@ -2433,6 +3183,233 @@ public final class DfuCodecs {
             throw e;
         } catch (Throwable t) {
             throw sneakyThrow(t);
+        }
+    }
+
+    private static MethodHandle defineRefusingUnitLambda(
+            String ownerInternal,
+            ClassDesc ifaceDesc,
+            String samName,
+            MethodTypeDesc samType,
+            String refuseOwner,
+            String refuseName,
+            String refuseDesc,
+            String refuseSite) throws Throwable {
+        return defineExactLambda(
+                ownerInternal,
+                ifaceDesc,
+                samName,
+                samType,
+                new ClassDesc[0],
+                new Class<?>[0],
+                (selfDesc, mb) -> {
+                    mb.ldc(refuseOwner);
+                    mb.ldc(refuseName);
+                    mb.ldc(refuseDesc);
+                    mb.ldc(refuseSite);
+                    mb.invokestatic(
+                            DFU_CODECS_DESC,
+                            "refuseCodecSite",
+                            MethodTypeDesc.of(
+                                    ConstantDescs.CD_Object,
+                                    ConstantDescs.CD_String,
+                                    ConstantDescs.CD_String,
+                                    ConstantDescs.CD_String,
+                                    ConstantDescs.CD_String));
+                    mb.areturn();
+                },
+                true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Supplier<Object> getOrBuildDataComponentTypeLazySupplier() throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.dataComponentTypeLazySupplier == null) {
+                MethodHandle ctor = defineExactLambda(
+                        DATA_COMPONENT_TYPE,
+                        SUP_DESC,
+                        "get",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object),
+                        new ClassDesc[0],
+                        new Class<?>[0],
+                        (selfDesc, mb) -> {
+                            mb.invokestatic(
+                                    DFU_CODECS_DESC,
+                                    "getDataComponentTypeLazyCodec",
+                                    MethodTypeDesc.of(ConstantDescs.CD_Object));
+                            mb.areturn();
+                        },
+                        true);
+                st.dataComponentTypeLazySupplier = (Supplier<Object>) ctor.invoke();
+            }
+            return st.dataComponentTypeLazySupplier;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Function<Object, Object> getOrBuildDataComponentTypeValueCodecFn() throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.dataComponentTypeValueCodecFn == null) {
+                MethodHandle ctor = defineRefusingUnitLambda(
+                        DATA_COMPONENT_TYPE,
+                        FN_DESC,
+                        "apply",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object),
+                        DATA_COMPONENT_TYPE,
+                        "VALUE_MAP_CODEC",
+                        "Lcom/mojang/serialization/Codec;",
+                        "com/mojang/serialization/Decoder#decode");
+                st.dataComponentTypeValueCodecFn = (Function<Object, Object>) ctor.invoke();
+            }
+            return st.dataComponentTypeValueCodecFn;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Function<Object, Object> getOrBuildDataComponentPredicateValueCodecFn() throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.dataComponentPredicateValueCodecFn == null) {
+                MethodHandle ctor = defineRefusingUnitLambda(
+                        DATA_COMPONENT_PREDICATE,
+                        FN_DESC,
+                        "apply",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object),
+                        DATA_COMPONENT_PREDICATE,
+                        "CODEC",
+                        "Lcom/mojang/serialization/Codec;",
+                        "com/mojang/serialization/Decoder#decode");
+                st.dataComponentPredicateValueCodecFn = (Function<Object, Object>) ctor.invoke();
+            }
+            return st.dataComponentPredicateValueCodecFn;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static BiFunction<Object, Object, Object> getOrBuildDataComponentMatchersCtorFn() throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.dataComponentMatchersCtorFn == null) {
+                MethodHandle ctor = defineRefusingUnitLambda(
+                        DATA_COMPONENT_MATCHERS,
+                        BIFN_DESC,
+                        "apply",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object, ConstantDescs.CD_Object),
+                        DATA_COMPONENT_MATCHERS,
+                        "CODEC",
+                        "Lcom/mojang/serialization/MapCodec;",
+                        "com/mojang/serialization/MapDecoder#decode");
+                st.dataComponentMatchersCtorFn = (BiFunction<Object, Object, Object>) ctor.invoke();
+            }
+            return st.dataComponentMatchersCtorFn;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static BiFunction<Object, Object, Object> getOrBuildMinMaxBoundsCtorFn() throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.minMaxBoundsCtorFn == null) {
+                MethodHandle ctor = defineRefusingUnitLambda(
+                        MIN_MAX_BOUNDS_BOUNDS,
+                        BIFN_DESC,
+                        "apply",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object, ConstantDescs.CD_Object),
+                        MIN_MAX_BOUNDS_INTS,
+                        "CODEC",
+                        "Lcom/mojang/serialization/Codec;",
+                        "com/mojang/serialization/Decoder#decode");
+                st.minMaxBoundsCtorFn = (BiFunction<Object, Object, Object>) ctor.invoke();
+            }
+            return st.minMaxBoundsCtorFn;
+        }
+    }
+
+    private static Object getOrBuildItemPredicateCtorFn() throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.itemPredicateCtorFn == null) {
+                MethodHandle ctor = defineRefusingUnitLambda(
+                        ITEM_PREDICATE,
+                        FN3_DESC,
+                        "apply",
+                        MethodTypeDesc.of(
+                                ConstantDescs.CD_Object,
+                                ConstantDescs.CD_Object,
+                                ConstantDescs.CD_Object,
+                                ConstantDescs.CD_Object),
+                        ITEM_PREDICATE,
+                        "CODEC",
+                        "Lcom/mojang/serialization/Codec;",
+                        "com/mojang/serialization/Decoder#decode");
+                st.itemPredicateCtorFn = ctor.invoke();
+            }
+            return st.itemPredicateCtorFn;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static BiFunction<Object, Object, Object> getOrBuildCollectionCountsEntryCtorFn() throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.collectionCountsEntryCtorFn == null) {
+                MethodHandle ctor = defineRefusingUnitLambda(
+                        COLLECTION_COUNTS_ENTRY,
+                        BIFN_DESC,
+                        "apply",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object, ConstantDescs.CD_Object),
+                        COLLECTION_COUNTS_ENTRY,
+                        "codec",
+                        "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+                        "com/mojang/serialization/Decoder#decode");
+                st.collectionCountsEntryCtorFn = (BiFunction<Object, Object, Object>) ctor.invoke();
+            }
+            return st.collectionCountsEntryCtorFn;
+        }
+    }
+
+    private static Object getOrBuildCollectionPredicateCtorFn() throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.collectionPredicateCtorFn == null) {
+                MethodHandle ctor = defineRefusingUnitLambda(
+                        COLLECTION_PREDICATE,
+                        FN3_DESC,
+                        "apply",
+                        MethodTypeDesc.of(
+                                ConstantDescs.CD_Object,
+                                ConstantDescs.CD_Object,
+                                ConstantDescs.CD_Object,
+                                ConstantDescs.CD_Object),
+                        COLLECTION_PREDICATE,
+                        "codec",
+                        "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+                        "com/mojang/serialization/Decoder#decode");
+                st.collectionPredicateCtorFn = ctor.invoke();
+            }
+            return st.collectionPredicateCtorFn;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static BiFunction<Object, Object, Object> getOrBuildMobEffectInstanceCtorFn() throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.mobEffectInstanceCtorFn == null) {
+                MethodHandle ctor = defineRefusingUnitLambda(
+                        MOB_EFFECT_INSTANCE,
+                        BIFN_DESC,
+                        "apply",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object, ConstantDescs.CD_Object),
+                        MOB_EFFECT_INSTANCE,
+                        "CODEC",
+                        "Lcom/mojang/serialization/Codec;",
+                        "com/mojang/serialization/Decoder#decode");
+                st.mobEffectInstanceCtorFn = (BiFunction<Object, Object, Object>) ctor.invoke();
+            }
+            return st.mobEffectInstanceCtorFn;
         }
     }
 

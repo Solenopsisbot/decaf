@@ -4601,6 +4601,62 @@ impl<'l> DfuCodecCallOp<'l> {
                     &[],
                 )?
                 .l()?,
+            DfuCodecCall::CollectionContentsPredicateCodec => {
+                let [element_codec] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "CollectionContentsPredicate.codec expects 1 object arg".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "collectionContentsPredicateCodec",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(element_codec)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::CollectionCountsEntryCodec => {
+                let [element_codec] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "CollectionCountsPredicate$Entry.codec expects 1 object arg".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "collectionCountsEntryCodec",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(element_codec)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::CollectionCountsPredicateCodec => {
+                let [element_codec] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "CollectionCountsPredicate.codec expects 1 object arg".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "collectionCountsPredicateCodec",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(element_codec)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::CollectionPredicateCodec => {
+                let [element_codec] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "CollectionPredicate.codec expects 1 object arg".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "collectionPredicateCodec",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(element_codec)],
+                )?
+                .l()?
+            }
         };
         for o in self.objs {
             if !o.is_null() {

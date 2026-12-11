@@ -129,6 +129,10 @@ pub(super) enum DfuCodecCall {
     SinglePoolElementProcessorsCodec,
     SinglePoolElementOverrideLiquidSettingsCodec,
     StructurePoolElementProjectionCodec,
+    CollectionContentsPredicateCodec,
+    CollectionCountsEntryCodec,
+    CollectionCountsPredicateCodec,
+    CollectionPredicateCodec,
 }
 
 impl DfuCodecCall {
@@ -158,6 +162,10 @@ impl DfuCodecCall {
                 "singlePoolElementOverrideLiquidSettingsCodec"
             }
             Self::StructurePoolElementProjectionCodec => "structurePoolElementProjectionCodec",
+            Self::CollectionContentsPredicateCodec => "collectionContentsPredicateCodec",
+            Self::CollectionCountsEntryCodec => "collectionCountsEntryCodec",
+            Self::CollectionCountsPredicateCodec => "collectionCountsPredicateCodec",
+            Self::CollectionPredicateCodec => "collectionPredicateCodec",
         }
     }
 }
@@ -303,6 +311,26 @@ fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
             "projectionCodec",
             "()Lcom/mojang/serialization/codecs/RecordCodecBuilder;",
         ) => Some(DfuCodecCall::StructurePoolElementProjectionCodec),
+        (
+            "net/minecraft/advancements/predicates/CollectionContentsPredicate",
+            "codec",
+            "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::CollectionContentsPredicateCodec),
+        (
+            "net/minecraft/advancements/predicates/CollectionCountsPredicate$Entry",
+            "codec",
+            "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::CollectionCountsEntryCodec),
+        (
+            "net/minecraft/advancements/predicates/CollectionCountsPredicate",
+            "codec",
+            "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::CollectionCountsPredicateCodec),
+        (
+            "net/minecraft/advancements/predicates/CollectionPredicate",
+            "codec",
+            "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::CollectionPredicateCodec),
         _ => None,
     }
 }
@@ -361,6 +389,42 @@ fn dfu_static_codec(kind: RouteKind, m: &MethodRef) -> bool {
                 "Lnet/minecraft/util/StringRepresentable$EnumCodec;",
             ) | (
                 "net/minecraft/world/level/levelgen/structure/templatesystem/LiquidSettings",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
+                "net/minecraft/core/component/DataComponentType",
+                "CODEC" | "PERSISTENT_CODEC" | "VALUE_MAP_CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
+                "net/minecraft/core/component/DataComponentExactPredicate",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
+                "net/minecraft/core/component/predicates/DataComponentPredicate$Type",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
+                "net/minecraft/core/component/predicates/DataComponentPredicate",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
+                "net/minecraft/advancements/predicates/DataComponentMatchers",
+                "CODEC",
+                "Lcom/mojang/serialization/MapCodec;",
+            ) | (
+                "net/minecraft/advancements/predicates/MinMaxBounds$Ints",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
+                "net/minecraft/advancements/predicates/ItemPredicate",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
+                "net/minecraft/world/effect/MobEffect",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
+                "net/minecraft/world/effect/MobEffectInstance",
                 "CODEC",
                 "Lcom/mojang/serialization/Codec;",
             )
