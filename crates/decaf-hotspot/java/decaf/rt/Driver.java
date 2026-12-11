@@ -27,9 +27,9 @@ public final class Driver {
     public static ModClassLoader loader;
 
     /**
-     * Stage 0 (`docs/hotspot/threads.md`): reset ambient dispatch-thread state (interrupt flag,
-     * priority, uncaught exception handler) at session open so a prior session in the same JVM
-     * cannot leak thread state into Session N+1.
+     * Stage 0 (`docs/hotspot/threads.md`, M23): reset ambient dispatch-thread state (interrupt
+     * flag, priority, uncaught exception handler, and pre-server phase name {@code "main"}) at
+     * session open so a prior session in the same JVM cannot leak thread state into Session N+1.
      */
     public static void resetDispatchThread() {
         Thread current = Thread.currentThread();
@@ -39,6 +39,9 @@ public final class Driver {
         }
         if (current.getUncaughtExceptionHandler() != current.getThreadGroup()) {
             current.setUncaughtExceptionHandler(null);
+        }
+        if (Bridge.isDispatchThread() && !"main".equals(current.getName())) {
+            current.setName("main");
         }
     }
 

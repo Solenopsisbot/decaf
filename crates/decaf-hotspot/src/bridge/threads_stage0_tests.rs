@@ -18,6 +18,10 @@
 //! 8. A lost model session (`backend.session = None`, e.g. `ensure_models_bound` returning `Err`,
 //!    S0-M1) produces counted `decaf.rt.Refused`s on `Counted.total()`, `Boundary.refusalCount()`,
 //!    and subsequent model/count calls, never an uncounted `java.lang.InternalError`.
+//! 9. Dispatch-thread Java name (M23): `Vm::attach()` reattaches the thread as `"Thread-N"`,
+//!    session open sets it to `"main"` across all pre-server phases (Mixin selection, `preLaunch`,
+//!    `main`, `server`) with 0 counts, and session close restores the thread's actual previous
+//!    Java name (never hard-coding `"decaf-jvm"`).
 //!
 //! One HotSpot VM per process, so the test runs itself in a child process.
 
@@ -231,6 +235,30 @@ public final class Stage0Probe {
         }
     }
 
+    /** 9 (M23). Current Java thread name (before/during/after session). */
+    public static String currentThreadName() {
+        return Thread.currentThread().getName();
+    }
+
+    /** 9b (M23). Set Java thread name outside a session to test actual previous-name restoration. */
+    public static void setCurrentThreadName(String name) {
+        Thread.currentThread().setName(name);
+    }
+
+    /**
+     * 9c (M23). Load a rewritten mod jar and invoke each pre-server phase method (Mixin selection,
+     * preLaunch, main, server) through Driver.fabric, returning their observed Thread#getName().
+     */
+    public static String modPhaseThreadNames(String modJarPath, String factsPath) throws Exception {
+        Driver.open(new String[] { modJarPath }, factsPath);
+        String[] methods = { "onMixinSelect", "onPreLaunch", "onInitialize", "onInitializeServer" };
+        for (String m : methods) {
+            String err = Driver.fabric("nameprobe.PhaseMod", m);
+            if (err != null) return "err:" + m + ":" + err;
+        }
+        return (String) Driver.loader.loadClass("nameprobe.PhaseMod").getField("seen").get(null);
+    }
+
     /**
      * 8 (S0-M1). After the model session is lost (e.g. ensure_models_bound returns Err),
      * Counted.total(), Boundary.refusalCount(), and counted calls must throw counted Refused,
@@ -347,6 +375,54 @@ public final class Stage0Probe {
 }
 "#;
 
+fn build_name_probe_jar(work: &Path) -> PathBuf {
+    let src = work.join("nameprobe_src/nameprobe");
+    let cls = work.join("nameprobe_classes");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&cls).unwrap();
+    let p = src.join("PhaseMod.java");
+    std::fs::write(
+        &p,
+        "package nameprobe;\n\
+         public class PhaseMod {\n\
+             public static String seen = \"\";\n\
+             private static void record(String phase) {\n\
+                 String name = Thread.currentThread().getName();\n\
+                 if (!seen.isEmpty()) seen += \",\";\n\
+                 seen += phase + \"=\" + name;\n\
+                 if (!\"main\".equals(name)) {\n\
+                     throw new AssertionError(phase + \" saw thread name: \" + name);\n\
+                 }\n\
+             }\n\
+             public void onMixinSelect() { record(\"mixin\"); }\n\
+             public void onPreLaunch() { record(\"preLaunch\"); }\n\
+             public void onInitialize() { record(\"main\"); }\n\
+             public void onInitializeServer() { record(\"server\"); }\n\
+         }\n",
+    )
+    .unwrap();
+    let javac = Command::new("javac")
+        .args(["--release", "21", "-nowarn", "-d"])
+        .arg(&cls)
+        .arg(&p)
+        .output()
+        .expect("javac nameprobe jar");
+    assert!(
+        javac.status.success(),
+        "javac nameprobe jar failed:\n{}",
+        String::from_utf8_lossy(&javac.stderr)
+    );
+    let jar_path = work.join("nameprobe.jar");
+    let file = std::fs::File::create(&jar_path).unwrap();
+    let mut zip = ZipWriter::new(file);
+    let rel = "nameprobe/PhaseMod.class";
+    zip.start_file(rel, SimpleFileOptions::default()).unwrap();
+    zip.write_all(&std::fs::read(cls.join(rel)).unwrap())
+        .unwrap();
+    zip.finish().unwrap();
+    jar_path
+}
+
 fn build_stress_jar(work: &Path, count: usize) -> PathBuf {
     let src = work.join("stress_src/stress");
     let cls = work.join("stress_classes");
@@ -443,6 +519,7 @@ fn threads_stage0_concurrency_hardening() {
 
     let stress_count = 64;
     let stress_jar = build_stress_jar(&out, stress_count);
+    let name_probe_jar = build_name_probe_jar(&out);
     let empty_facts = out.join("empty.facts");
     std::fs::write(&empty_facts, "").unwrap();
 
@@ -462,8 +539,70 @@ fn threads_stage0_concurrency_hardening() {
         crate::sandbox::register(env)?;
         crate::mixin::register(env)?;
 
+        // M23 probe: confirm Vm::attach() reattaches without a name ("Thread-N") before open.
+        let pre_session_name = env
+            .call_static_method(
+                "decaf/rt/Stage0Probe",
+                "currentThreadName",
+                "()Ljava/lang/String;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        let pre_session_name: String = env
+            .get_string(&JString::from(pre_session_name))
+            .unwrap()
+            .into();
+        assert!(
+            pre_session_name.starts_with("Thread-"),
+            "expected Vm::attach() unnamed Thread-N before session open, got: {pre_session_name:?}"
+        );
+
         let state = State::try_new(StdHost::with_counted_history(), Facts::default())?;
         let session = install(state);
+
+        // M23: immediately at session open and across all pre-server phases (Mixin selection,
+        // preLaunch, main, server), a rewritten mod reading Thread.currentThread().getName()
+        // must see "main" with 0 counts.
+        let active_name = env
+            .call_static_method(
+                "decaf/rt/Stage0Probe",
+                "currentThreadName",
+                "()Ljava/lang/String;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        let active_name: String = env.get_string(&JString::from(active_name)).unwrap().into();
+        assert_eq!(
+            active_name, "main",
+            "dispatch thread must be named \"main\" during active session, got: {active_name:?}"
+        );
+        let counts_before_name_probe = with(|s| s.unknown_count());
+        let name_jar_j = env.new_string(name_probe_jar.to_string_lossy()).unwrap();
+        let name_facts_j = env.new_string(empty_facts.to_string_lossy()).unwrap();
+        let phases = env
+            .call_static_method(
+                "decaf/rt/Stage0Probe",
+                "modPhaseThreadNames",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                &[
+                    JValue::Object(&JObject::from(name_jar_j)),
+                    JValue::Object(&JObject::from(name_facts_j)),
+                ],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        let phases_str: String = env.get_string(&JString::from(phases)).unwrap().into();
+        assert_eq!(
+            phases_str, "mixin=main,preLaunch=main,main=main,server=main",
+            "mod reading Thread.currentThread().getName() across pre-server phases must get \"main\": {phases_str}"
+        );
+        assert_eq!(
+            with(|s| s.unknown_count()),
+            counts_before_name_probe,
+            "Thread.currentThread().getName() on dispatch thread must be exact (0 counts)"
+        );
 
         // 1. Counted.total() from an un-admitted thread must be a counted Refused, never InternalError.
         let (outside_before, refusals_before) =
@@ -684,11 +823,40 @@ fn threads_stage0_concurrency_hardening() {
             "8-thread ModClassLoader stress test failed: {stress_str}"
         );
 
-        // 7 (S0-m5). Pollute dispatch-thread ambient state at the end of Session 1, close Session 1,
-        // install Session 2, and assert Driver.open resets interrupt flag, priority, and UEH.
+        // 7 (S0-m5 + M23). Pollute dispatch-thread ambient state at the end of Session 1, close
+        // Session 1 (asserting M23 restores the thread's actual previous name, not "decaf-jvm"),
+        // then test a custom caller thread name across Session 2 open/close, and assert
+        // Driver.open resets interrupt flag, priority, UEH, and name to "main".
         env.call_static_method("decaf/rt/Stage0Probe", "polluteDispatchThread", "()V", &[])
             .map_err(|_| crate::java_error(env))?;
         drop(session);
+
+        let restored_after_s1 = env
+            .call_static_method(
+                "decaf/rt/Stage0Probe",
+                "currentThreadName",
+                "()Ljava/lang/String;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        let restored_after_s1: String = env
+            .get_string(&JString::from(restored_after_s1))
+            .unwrap()
+            .into();
+        assert_eq!(
+            restored_after_s1, pre_session_name,
+            "closing Session 1 must restore actual previous thread name {pre_session_name:?}, got {restored_after_s1:?}"
+        );
+
+        let custom_name = env.new_string("caller-owned-thread").unwrap();
+        env.call_static_method(
+            "decaf/rt/Stage0Probe",
+            "setCurrentThreadName",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&JObject::from(custom_name))],
+        )
+        .map_err(|_| crate::java_error(env))?;
 
         let state2 = State::try_new(StdHost::with_counted_history(), Facts::default())?;
         let session2 = install(state2);
@@ -706,6 +874,20 @@ fn threads_stage0_concurrency_hardening() {
         assert_eq!(
             reset_str, "interrupted=false,prio=5,uehIsGroup=true",
             "Driver.open must reset interrupt flag, priority, and UEH across sessions: {reset_str}"
+        );
+        let s2_name = env
+            .call_static_method(
+                "decaf/rt/Stage0Probe",
+                "currentThreadName",
+                "()Ljava/lang/String;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        let s2_name: String = env.get_string(&JString::from(s2_name)).unwrap().into();
+        assert_eq!(
+            s2_name, "main",
+            "Session 2 must set dispatch name to \"main\""
         );
 
         // 8 (S0-M1). Simulate ensure_models_bound failing after taking backend.session (leaving
@@ -755,6 +937,24 @@ fn threads_stage0_concurrency_hardening() {
         }
 
         drop(session2);
+
+        let restored_after_s2 = env
+            .call_static_method(
+                "decaf/rt/Stage0Probe",
+                "currentThreadName",
+                "()Ljava/lang/String;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        let restored_after_s2: String = env
+            .get_string(&JString::from(restored_after_s2))
+            .unwrap()
+            .into();
+        assert_eq!(
+            restored_after_s2, "caller-owned-thread",
+            "closing Session 2 must restore actual previous thread name \"caller-owned-thread\", got {restored_after_s2:?}"
+        );
         Ok(())
     });
     assert!(result.is_ok(), "{result:?}");

@@ -158,17 +158,41 @@ public final class Bridge {
     private static volatile boolean closed;
     /** Active session's dispatch thread (Stage 0); null between sessions. */
     private static volatile Thread dispatchThread;
+    /** Saved Java name of {@link #dispatchThread} before session open (M23), restored at close. */
+    private static volatile String savedDispatchName;
     /** Monotonic table epoch bumped by {@link #resetHandles} and {@link #shutdown}. */
     private static volatile long tableEpoch;
 
-    /** Called by Rust on session open / register so the hot path avoids a JNI check. */
+    /**
+     * Called by Rust on session open / register so the hot path avoids a JNI check, and
+     * sets the dispatch thread's Java name to {@code "main"} (matching stock Fabric Loader 0.20.1
+     * across Mixin selection, preLaunch, and pre-server entrypoints, M23) while saving its actual
+     * previous Java name for restoration at session close.
+     */
     static void bindDispatchThread() {
-        dispatchThread = Thread.currentThread();
+        Thread cur = Thread.currentThread();
+        if (dispatchThread != cur) {
+            savedDispatchName = cur.getName();
+            dispatchThread = cur;
+        }
+        if (!"main".equals(cur.getName())) {
+            cur.setName("main");
+        }
     }
 
-    /** Called by Rust on session close / drop. */
+    /** Called by Rust on session close / drop; restores the dispatch thread's actual previous name. */
     static void clearDispatchThread() {
+        Thread prev = dispatchThread;
+        String saved = savedDispatchName;
         dispatchThread = null;
+        savedDispatchName = null;
+        if (prev != null && saved != null && Thread.currentThread() == prev && !saved.equals(prev.getName())) {
+            prev.setName(saved);
+        }
+    }
+
+    static boolean isDispatchThread() {
+        return Thread.currentThread() == dispatchThread;
     }
 
     private static native void checkAdmitted();
@@ -219,7 +243,7 @@ public final class Bridge {
     /** Called by Rust after closing native admission, while the owner is still attached. */
     private static void shutdown() {
         closed = true;
-        dispatchThread = null;
+        clearDispatchThread();
         isShimLinked = false;
         REAPER.interrupt();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
