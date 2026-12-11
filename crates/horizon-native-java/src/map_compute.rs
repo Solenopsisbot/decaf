@@ -1053,50 +1053,16 @@ impl<H: Host> Runtime<'_, H> {
             // For HashMap/LinkedHashMap, use bin-walking logic like HashMap.removeNode.
             // For other map types, use simple position-based removal.
             let node_marker = if is_hash {
-                if let Some(mut table) = self.host.take_hash_table(source_marker) {
-                    match table.stored_hash(&item_marker) {
-                        Some(stored_hash) => {
-                            let hash = crate::hash_table::spread(stored_hash);
-                            // Walk the bin and check each node with matching hash using run_checked_callback.
-                            let mut found_node = None;
-                            for candidate in table.candidates(hash) {
-                                if object_methods::identical(&candidate, key) {
-                                    found_node = Some(collection_item_marker(&candidate));
-                                    break;
-                                }
-                                // Call equals through run_checked_callback to handle jar methods correctly.
-                                if *key != Value::Ref(None) {
-                                    match self.run_checked_callback(
-                                        "java/lang/Object",
-                                        "equals",
-                                        "(Ljava/lang/Object;)Z",
-                                        key,
-                                        std::slice::from_ref(&candidate),
-                                    )? {
-                                        CallbackOutcome::Exact(Value::Int(flag))
-                                            if flag != 0 =>
-                                        {
-                                            found_node = Some(collection_item_marker(&candidate));
-                                            break;
-                                        }
-                                        CallbackOutcome::Exact(_) => {}
-                                        CallbackOutcome::Counted => {
-                                            self.host.store_hash_table(source_marker, table);
-                                            return self.count_and_taint_collection(r, &map);
-                                        }
-                                    }
-                                }
-                            }
-                            self.host.store_hash_table(source_marker, table);
-                            found_node.unwrap_or_else(|| item_marker.clone())
-                        }
-                        None => {
-                            self.host.store_hash_table(source_marker, table);
-                            item_marker.clone()
+                match self.host.take_hash_table(source_marker) {
+                    Some(table) => {
+                        let walked = self.remove_node_walk(&table, key);
+                        self.host.store_hash_table(source_marker, table);
+                        match walked? {
+                            Some(node) => node,
+                            None => return self.count_and_taint_collection(r, &map),
                         }
                     }
-                } else {
-                    item_marker.clone()
+                    None => item_marker.clone(),
                 }
             } else {
                 item_marker.clone()
