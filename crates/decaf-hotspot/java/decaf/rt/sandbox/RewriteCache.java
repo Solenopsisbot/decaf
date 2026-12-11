@@ -58,8 +58,13 @@ public final class RewriteCache {
      * modpacks (nested jars included) stay cached while keeping crafted Class-Path graphs finite.
      */
     private static final int MAX_CLOSURE = 4096;
-    /** Payload layout of one cache file. A reader of another format falls back to rewriting. */
-    private static final int FORMAT = 0x48433603;
+    /**
+     * Payload layout of one cache file. A reader of another format falls back to rewriting.
+     * Bumped to {@code 0x48433604} when each entry gained a 32-byte SHA-256 digest of the
+     * original class bytes verified on every hit.
+     */
+    private static final int FORMAT = 0x48433604;
+    private static final int ORIGINAL_HASH_BYTES = 32;
     private static final byte[] UNCHANGED = new byte[0];
     private static final Set<JarCache> DIRTY = ConcurrentHashMap.newKeySet();
 
@@ -661,12 +666,16 @@ public final class RewriteCache {
     }
 
     public static final class JarCache {
+        private record CachedEntry(byte[] originalHash, byte[] bytes) {}
+
         private final RewriteCache owner;
         private final String fingerprint;
         private final Path file;
         private final ClassInputs inputs;
-        private final Map<String, byte[]> entries = new HashMap<>();
+        private final Map<String, CachedEntry> entries = new HashMap<>();
         private final Map<String, String> dependencies = new HashMap<>();
+        private final Sha256 hasher = new Sha256();
+        private final byte[] lookupHash = new byte[ORIGINAL_HASH_BYTES];
         private boolean loaded;
         private boolean dirty;
         private volatile Snapshot snapshot;
@@ -694,12 +703,19 @@ public final class RewriteCache {
         }
 
         public synchronized byte[] lookup(String originalHash, byte[] original) {
+            if (original == null) return null;
             if (!loaded) {
                 loaded = true;
                 read();
             }
-            byte[] bytes = entries.get(entryKey(originalHash));
-            return bytes == UNCHANGED ? original : bytes;
+            CachedEntry entry = entries.get(entryKey(originalHash));
+            if (entry == null) return null;
+            // Verify the actual class bytes against the digest recorded at store time so a jar
+            // that keeps a spoofed central-directory CRC/size cannot get a stale hit or bypass
+            // sandbox rewriting on an UNCHANGED entry.
+            hasher.digestInto(original, lookupHash);
+            if (!Arrays.equals(entry.originalHash, lookupHash)) return null;
+            return entry.bytes == UNCHANGED ? original : entry.bytes;
         }
 
         private void read() {
@@ -756,7 +772,7 @@ public final class RewriteCache {
                 if (count < 0 || count > MAX_CLASSES) return;
                 // Decode into a local map: a file that fails any later check (including the
                 // final length check) must contribute nothing, not the entries read so far.
-                var decoded = new HashMap<String, byte[]>();
+                var decoded = new HashMap<String, CachedEntry>();
                 for (int i = 0; i < count; i++) {
                     if (at + 2 > length) return;
                     int keyLength = shortAt(bytes, at);
@@ -764,11 +780,15 @@ public final class RewriteCache {
                     if (keyLength < 0 || at + keyLength > length) return;
                     String key = new String(bytes, at, keyLength, StandardCharsets.UTF_8);
                     at += keyLength;
+                    if (at + ORIGINAL_HASH_BYTES > length) return;
+                    byte[] origHash = Arrays.copyOfRange(bytes, at, at + ORIGINAL_HASH_BYTES);
+                    at += ORIGINAL_HASH_BYTES;
                     if (at + 4 > length) return;
                     int sizeOfClass = intAt(bytes, at);
                     at += 4;
                     if (sizeOfClass < 0 || sizeOfClass > MAX_CLASS_BYTES || at + sizeOfClass > length) return;
-                    decoded.put(key, sizeOfClass == 0 ? UNCHANGED : Arrays.copyOfRange(bytes, at, at + sizeOfClass));
+                    decoded.put(key, new CachedEntry(origHash,
+                            sizeOfClass == 0 ? UNCHANGED : Arrays.copyOfRange(bytes, at, at + sizeOfClass)));
                     at += sizeOfClass;
                 }
                 if (at != length) return;
@@ -822,7 +842,7 @@ public final class RewriteCache {
         }
 
         public synchronized void store(String key, Set<String> names, byte[] original, byte[] bytes) {
-            if (bytes.length > MAX_CLASS_BYTES) return;
+            if (original == null || bytes.length > MAX_CLASS_BYTES) return;
             if (!loaded) {
                 loaded = true;
                 read();
@@ -832,7 +852,8 @@ public final class RewriteCache {
                     String value = inputs.hash(name);
                     if (!inputs.impliedValue(value)) dependencies.putIfAbsent(name, value);
                 }
-                entries.put(entryKey(key), bytes == original ? UNCHANGED : bytes);
+                entries.put(entryKey(key),
+                        new CachedEntry(hasher.digest(original), bytes == original ? UNCHANGED : bytes));
                 dirty = true;
                 Shutdown.register();
                 DIRTY.add(this);
@@ -885,8 +906,10 @@ public final class RewriteCache {
                         out.writeInt(entries.size());
                         for (var pair : entries.entrySet()) {
                             bytes(out, pair.getKey());
-                            out.writeInt(pair.getValue().length);
-                            out.write(pair.getValue());
+                            CachedEntry entry = pair.getValue();
+                            out.write(entry.originalHash);
+                            out.writeInt(entry.bytes.length);
+                            out.write(entry.bytes);
                         }
                         out.flush();
                         // Write the 8-byte payload CRC32 trailer outside CheckedOutputStream so
