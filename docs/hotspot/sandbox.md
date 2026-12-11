@@ -495,6 +495,59 @@ before the JVM's (`restore_files`).
 - **To memory**: the store sets the epoch.
 - **Subclass**: the store sets the epoch.
 
+### File channels (realpack-r19)
+
+servercore's config library (dazzleconf, `ConfigManager.reloadConfigData`) runs in Mixin selection. It
+opens its YAML config through `FileChannel.open` three times:
+1. `(CREATE_NEW, WRITE)` writes the defaults through `Channels.newWriter(ch, encoder, -1)`;
+2. `(READ)` loads them through `Channels.newReader(ch, decoder, -1)`;
+3. `(WRITE, TRUNCATE_EXISTING)` writes them back.
+
+All of `FileChannel` was counted, so the first open set the epoch and servercore was dropped.
+
+On JDK 25's default file system, `FileChannel.open`, `Files.newInputStream` and `Files.newOutputStream`
+all open through `newByteChannel` with the same option set. So a channel can be modelled from the
+factories, which answer two opens: reading an existing file, and the default create-or-truncate
+write. `FileChannels.open` (Policy's MODEL row) handles:
+- **read-only** (no options, or `READ`);
+- **write-only** (`WRITE` plus any of `CREATE`, `CREATE_NEW`, `TRUNCATE_EXISTING`).
+
+It asks the model's `Files.exists` first, and then:
+- `CREATE_NEW` of an existing file throws `FileAlreadyExistsException`;
+- a read, or a write with neither `CREATE` nor `CREATE_NEW`, of a missing file throws
+  `NoSuchFileException`. Below a regular file it throws `FileSystemException` "Not a directory" (ENOTDIR),
+  found by walking up to the first ancestor that exists;
+- a write-only open of an existing file without `TRUNCATE_EXISTING` overwrites in place. The model has
+  no answer for that, so it is counted;
+- everything else opens through the factory (`FileStreams.openChannel`, with no options) and wraps the
+  stand-in stream in `FileChannels.Channel`.
+
+A check the model counts makes the whole open counted.
+
+The channel answers these members, and counts the rest (positioned I/O, `size`, `truncate`, `force`, `map`,
+locks, transfers):
+- `read(ByteBuffer)` is one bulk read of the stand-in. If the model counted that read, it refuses
+  instead of returning a placeholder: `StreamDecoder` loops until `-1`, and only the answer could
+  end that loop (the r16 counted-return rule);
+- `write(ByteBuffer)` writes every byte;
+- `position()`, `close` and `isOpen`;
+- after `close`, `ClosedChannelException`; reading a write channel throws `NonReadableChannelException`,
+  writing a read channel `NonWritableChannelException`.
+
+`Channels.newReader`/`newWriter` (the `CharsetDecoder`/`CharsetEncoder` + `int` forms and the `Charset`
+forms) pass for such a channel with a boot-loader coder, and are otherwise counted.
+
+These are counted, as before: any other option set (`APPEND`, read and write together,
+`DELETE_ON_CLOSE`, `SYNC`, a mod's own `OpenOption`), a `Path` from another file system, and
+`FileChannel`'s constructor (REFUSE). The interpreter, frozen, still counts all of `FileChannel`, so
+the probe rows are HotSpot-only.
+
+`FileProbe.r19Channel*` pins these against JDK 25:
+- **RoundTrip**: dazzleconf's three opens and both coders;
+- **Edges**: partial read, position, write to a read channel, closed, missing;
+- **Missing**: `TRUNCATE_EXISTING` of a missing file, ENOTDIR for a read and for `CREATE_NEW`;
+- **Append**: counted, sets the epoch.
+
 ### Asynchronous file writes (realpack-r16)
 
 nightconfig 3.6's `WriteAsyncFileConfig`, the default `FileConfig` its builders make, saves through
