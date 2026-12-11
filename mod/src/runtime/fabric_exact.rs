@@ -954,20 +954,35 @@ impl StdHost {
             ("isDevelopmentEnvironment", "()Z") if args.is_empty() => {
                 Some(Ok(Value::Int(self.development_environment as i32)))
             }
-            ("getGameDir", "()Ljava/nio/file/Path;") | ("getGameDirectory", "()Ljava/io/File;")
-                if args.is_empty() =>
-            {
+            ("getGameDir", "()Ljava/nio/file/Path;") if args.is_empty() => {
+                // calls-r3 review M1: cache the Path singleton like FabricLoaderImpl.gameDir
+                // (and lib.rs:18195) so `getGameDir() == getGameDir()` is true.
+                static DIR: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+                Some(Ok(DIR.get_or_init(|| path_value("/horizon/game")).clone()))
+            }
+            ("getGameDirectory", "()Ljava/io/File;") if args.is_empty() => {
+                // Fresh File per call, matching `gameDir.toFile()`.
                 Some(Ok(path_value("/horizon/game")))
             }
-            ("getConfigDir", "()Ljava/nio/file/Path;")
-            | ("getConfigDirectory", "()Ljava/io/File;")
-                if args.is_empty() =>
-            {
+            ("getConfigDir", "()Ljava/nio/file/Path;") if args.is_empty() => {
+                // calls-r3 review M1: cache the Path singleton like FabricLoaderImpl.configDir.
+                static DIR: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+                Some(Ok(DIR
+                    .get_or_init(|| path_value("/horizon/game/config"))
+                    .clone()))
+            }
+            ("getConfigDirectory", "()Ljava/io/File;") if args.is_empty() => {
+                // Fresh File per call, matching `configDir.toFile()`.
                 Some(Ok(path_value("/horizon/game/config")))
             }
-            ("getModsDir", "()Ljava/nio/file/Path;") | ("getModsDirectory", "()Ljava/io/File;")
-                if args.is_empty() =>
-            {
+            ("getModsDir", "()Ljava/nio/file/Path;") if args.is_empty() => {
+                static DIR: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+                Some(Ok(DIR
+                    .get_or_init(|| path_value("/horizon/game/mods"))
+                    .clone()))
+            }
+            ("getModsDirectory", "()Ljava/io/File;") if args.is_empty() => {
+                // Fresh File per call, matching `modsDir.toFile()`.
                 Some(Ok(path_value("/horizon/game/mods")))
             }
             ("getMappingResolver", "()Lnet/fabricmc/loader/api/MappingResolver;")

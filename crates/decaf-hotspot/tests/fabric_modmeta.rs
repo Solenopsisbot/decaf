@@ -1743,19 +1743,32 @@ public final class LoaderProbe implements ModInitializer {
             check(sawSelf, tag + " allMods self");
             check(sawClient == expectClientMod, tag + " allMods client=" + sawClient);
 
-            String gameDir = (pass == 0 ? api.getGameDir() : legacy.getGameDir()).toString();
-            String cfgDir = (pass == 0 ? api.getConfigDir() : legacy.getConfigDir()).toString();
-            check("/horizon/game".equals(gameDir), tag + " gameDir=" + gameDir);
-            check("/horizon/game/config".equals(cfgDir), tag + " cfgDir=" + cfgDir);
+            java.nio.file.Path gamePath1 = pass == 0 ? api.getGameDir() : legacy.getGameDir();
+            java.nio.file.Path gamePath2 = pass == 0 ? api.getGameDir() : legacy.getGameDir();
+            check(gamePath1 == gamePath2, tag + " gameDirSame");
+            java.nio.file.Path cfgPath1 = pass == 0 ? api.getConfigDir() : legacy.getConfigDir();
+            java.nio.file.Path cfgPath2 = pass == 0 ? api.getConfigDir() : legacy.getConfigDir();
+            check(cfgPath1 == cfgPath2, tag + " configDirSame");
+            check("/horizon/game".equals(gamePath1.toString()), tag + " gameDir=" + gamePath1);
+            check("/horizon/game/config".equals(cfgPath1.toString()), tag + " cfgDir=" + cfgPath1);
 
-            File gameFile = pass == 0 ? api.getGameDirectory() : legacy.getGameDirectory();
-            File cfgFile = pass == 0 ? api.getConfigDirectory() : legacy.getConfigDirectory();
-            check("/horizon/game".equals(gameFile.getPath()), tag + " gameFile=" + gameFile);
-            check("/horizon/game/config".equals(cfgFile.getPath()), tag + " cfgFile=" + cfgFile);
+            File gameFile1 = pass == 0 ? api.getGameDirectory() : legacy.getGameDirectory();
+            File gameFile2 = pass == 0 ? api.getGameDirectory() : legacy.getGameDirectory();
+            check(gameFile1 != gameFile2, tag + " gameFileFresh");
+            check(gameFile1.toPath().equals(gamePath1), tag + " gameFilePath");
+            File cfgFile1 = pass == 0 ? api.getConfigDirectory() : legacy.getConfigDirectory();
+            File cfgFile2 = pass == 0 ? api.getConfigDirectory() : legacy.getConfigDirectory();
+            check(cfgFile1 != cfgFile2, tag + " configFileFresh");
+            check("/horizon/game".equals(gameFile1.getPath()), tag + " gameFile=" + gameFile1);
+            check("/horizon/game/config".equals(cfgFile1.getPath()), tag + " cfgFile=" + cfgFile1);
+            // Reverse order: File first then cached Path still preserves Path identity.
+            check((pass == 0 ? api.getGameDir() : legacy.getGameDir()) == gamePath1, tag + " fileThenGameDir");
         }
 
-        File modsFile = legacy.getModsDirectory();
-        check("/horizon/game/mods".equals(modsFile.getPath()), "modsFile=" + modsFile);
+        File modsFile1 = legacy.getModsDirectory();
+        File modsFile2 = legacy.getModsDirectory();
+        check(modsFile1 != modsFile2, "modsFileFresh");
+        check("/horizon/game/mods".equals(modsFile1.getPath()), "modsFile=" + modsFile1);
     }
 
     @Override
