@@ -290,23 +290,14 @@ final class FabricClassLoader extends ModClassLoader {
     private static final MethodTypeDesc GET_ENTRYPOINTS_DESC =
             MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;");
 
-    private static boolean entrypointQuery(CodeElement element) {
-        return entrypointQuery(element, "getEntrypoints");
-    }
-
-    /** realpack-r5: a mod's {@code getEntrypointContainers(String, Class)}, answered by {@code Entrypoints}. */
-    private static boolean containerQuery(CodeElement element) {
-        return entrypointQuery(element, "getEntrypointContainers");
-    }
-
     /**
      * Both spellings a mod can compile: the API interface's ({@code INVOKEINTERFACE}) and the
      * deprecated {@code net.fabricmc.loader.FabricLoader} class's ({@code INVOKEVIRTUAL}, realpack-r6
      * NB4; its {@code INSTANCE} is the same loader). {@code Entrypoints} answers only this launch's
      * loader and dispatches any other receiver to its own method.
      */
-    private static boolean entrypointQuery(CodeElement element, String name) {
-        if (!(element instanceof InvokeInstruction call) || !call.name().equalsString(name)
+    private static boolean entrypointQuery(InvokeInstruction call, String name) {
+        if (!call.name().equalsString(name)
                 || !call.type().equalsString("(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;")) {
             return false;
         }
@@ -326,8 +317,7 @@ final class FabricClassLoader extends ModClassLoader {
      * name). {@code Entrypoints} answers the containers it built and dispatches any other receiver
      * to its own method.
      */
-    private static String containerCall(CodeElement element) {
-        if (!(element instanceof InvokeInstruction call)) return null;
+    private static String containerCall(InvokeInstruction call) {
         String owner = call.owner().asInternalName();
         boolean shape = call.opcode() == Opcode.INVOKEINTERFACE
                 ? owner.equals("net/fabricmc/loader/api/entrypoint/EntrypointContainer")
@@ -349,30 +339,37 @@ final class FabricClassLoader extends ModClassLoader {
     // ModClassLoader's single-pass scan to avoid scanning every method's bytecode twice.
     @Override
     protected boolean needsCustomRewrite(CodeElement element) {
-        return entrypointQuery(element) || containerQuery(element) || containerCall(element) != null;
+        if (!(element instanceof InvokeInstruction call)) return false;
+        return entrypointQuery(call, "getEntrypoints")
+                || entrypointQuery(call, "getEntrypointContainers")
+                || containerCall(call) != null;
     }
 
     @Override
     protected void rewrite(CodeBuilder code, CodeElement element, String source, int siteOffset,
             Rewrite.Pass sandboxPass) {
-        String container;
-        if (entrypointQuery(element)) {
-            code.invokestatic(ENTRYPOINTS, "getEntrypoints", GET_ENTRYPOINTS_DESC);
-        } else if (containerQuery(element)) {
-            code.invokestatic(ENTRYPOINTS, "getEntrypointContainers", GET_ENTRYPOINTS_DESC);
-        } else if ((container = containerCall(element)) != null) {
-            switch (container) {
-                case "containerGetDefinition" -> code.invokestatic(ENTRYPOINTS, container,
-                        MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Ljava/lang/String;"));
-                default -> {
-                    code.invokestatic(ENTRYPOINTS, container,
-                            MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Ljava/lang/Object;"));
-                    if (container.equals("containerGetProvider")) code.checkcast(MOD_CONTAINER);
+        if (element instanceof InvokeInstruction call) {
+            String container;
+            if (entrypointQuery(call, "getEntrypoints")) {
+                code.invokestatic(ENTRYPOINTS, "getEntrypoints", GET_ENTRYPOINTS_DESC);
+                return;
+            } else if (entrypointQuery(call, "getEntrypointContainers")) {
+                code.invokestatic(ENTRYPOINTS, "getEntrypointContainers", GET_ENTRYPOINTS_DESC);
+                return;
+            } else if ((container = containerCall(call)) != null) {
+                switch (container) {
+                    case "containerGetDefinition" -> code.invokestatic(ENTRYPOINTS, container,
+                            MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Ljava/lang/String;"));
+                    default -> {
+                        code.invokestatic(ENTRYPOINTS, container,
+                                MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Ljava/lang/Object;"));
+                        if (container.equals("containerGetProvider")) code.checkcast(MOD_CONTAINER);
+                    }
                 }
+                return;
             }
-        } else {
-            super.rewrite(code, element, source, siteOffset, sandboxPass);
         }
+        super.rewrite(code, element, source, siteOffset, sandboxPass);
     }
 
     // Classfile hierarchy queries must see the same bytes that loadClass defines.

@@ -30,37 +30,59 @@ impl LinkedClassTable {
     ) {
         self.bump_cache_id();
         let mut data_layer = BTreeMap::new();
-        if use_jar_markers {
-            for (name, marker) in &jar.resources {
-                if !jar.resource_bytes.contains_key(name) && !self.has_resource(name.as_str()) {
-                    self.marker_only_resources
-                        .entry(name.clone())
-                        .or_insert_with(|| marker.clone());
+        // Both `jar.resources` and `jar.resource_bytes` are sorted `BTreeMap`s. Walking them
+        // in lockstep finds marker-only entries and pairs each payload entry with its marker
+        // in O(N) without repeated `contains_key` / `get` lookups.
+        let mut res_iter = jar.resources.iter().peekable();
+        let mut bytes_iter = jar.resource_bytes.iter().peekable();
+        loop {
+            match (res_iter.peek(), bytes_iter.peek()) {
+                (Some(&(r_name, r_marker)), Some(&(b_name, _))) if r_name < b_name => {
+                    if use_jar_markers && !self.has_resource(r_name.as_str()) {
+                        self.marker_only_resources
+                            .entry(r_name.clone())
+                            .or_insert_with(|| r_marker.clone());
+                    }
+                    res_iter.next();
                 }
-            }
-        }
-        for (name, bytes) in &jar.resource_bytes {
-            if !name.ends_with(".class")
-                && !jar.data_namespaces_unknown
-                && name.starts_with("data/")
-            {
-                data_layer.insert(name.clone(), bytes.clone());
-            }
-            if !use_jar_markers && name.ends_with(".class") {
-                continue;
-            }
-            if !self.has_resource(name.as_str()) {
-                let marker = self
-                    .marker_only_resources
-                    .remove(name.as_str())
-                    .or_else(|| {
-                        use_jar_markers
-                            .then(|| jar.resources.get(name).cloned())
-                            .flatten()
-                    })
-                    .unwrap_or_else(|| format!("resource-bytes/{name}"));
-                self.resources
-                    .insert(Arc::from(name.as_str()), (marker, bytes.clone()));
+                (Some(&(r_name, r_marker)), None) => {
+                    if use_jar_markers && !self.has_resource(r_name.as_str()) {
+                        self.marker_only_resources
+                            .entry(r_name.clone())
+                            .or_insert_with(|| r_marker.clone());
+                    }
+                    res_iter.next();
+                }
+                (r_peek, Some(&(name, bytes))) => {
+                    let matched_marker = if let Some(&(r_name, r_marker)) = r_peek
+                        && r_name == name
+                    {
+                        res_iter.next();
+                        Some(r_marker)
+                    } else {
+                        None
+                    };
+                    bytes_iter.next();
+                    let is_class = name.ends_with(".class");
+                    if !is_class && !jar.data_namespaces_unknown && name.starts_with("data/") {
+                        data_layer.insert(name.clone(), bytes.clone());
+                    }
+                    if !use_jar_markers && is_class {
+                        continue;
+                    }
+                    if !self.has_resource(name.as_str()) {
+                        let marker = if !self.marker_only_resources.is_empty() {
+                            self.marker_only_resources.remove(name.as_str())
+                        } else {
+                            None
+                        }
+                        .or_else(|| use_jar_markers.then_some(matched_marker).flatten().cloned())
+                        .unwrap_or_else(|| format!("resource-bytes/{name}"));
+                        self.resources
+                            .insert(Arc::from(name.as_str()), (marker, bytes.clone()));
+                    }
+                }
+                (None, None) => break,
             }
         }
         if !data_layer.is_empty() || !jar.data_namespaces.is_empty() || jar.data_namespaces_unknown
