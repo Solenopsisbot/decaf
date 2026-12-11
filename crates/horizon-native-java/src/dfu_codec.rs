@@ -1869,6 +1869,381 @@ fn unit_value_exact<H: Host>(
     }
 }
 
+/// Result of converting a [`DfuNumber`] to a Java primitive for DFU `PrimitiveCodec`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum NumConv<T> {
+    /// Exact Java/DFU answer matching the real `DynamicOps` (`JsonOps` or `NbtOps`).
+    Ok(T),
+    /// Cannot be answered without guessing (e.g. Gson `NumberLimits.parseBigDecimal`
+    /// throws `NumberFormatException`, or a pre-parsed `serde_json::Number` discarded
+    /// the original decimal spelling at a rounding/truncation boundary). Caller counts.
+    Unmodelled(&'static str),
+}
+
+/// Returns `true` iff `f` sits on an exact IEEE-754 `f32` rounding midpoint (normal,
+/// subnormal, underflow-to-zero, or overflow-to-infinity) or is non-finite.
+///
+/// When `serde_json` (with `float_roundtrip`) parsed a decimal JSON token into `f`,
+/// single-rounded `Float.parseFloat(text)` is guaranteed to equal `f as f32` iff
+/// `!is_f32_midpoint(f)`. At a midpoint, two decimals strictly below and above the
+/// midpoint both round to `f` in `f64` yet round to different `f32` values (for
+/// example `1.00000005960464478`, `3.4028235677973366e38`, `7.006492321624085e-46`).
+pub(crate) fn is_f32_midpoint(f: f64) -> bool {
+    let bits = f.abs().to_bits();
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    if exp_bits == 0x7ff {
+        return true;
+    }
+    if exp_bits == 0 {
+        return false;
+    }
+    let exp = exp_bits - 1023;
+    if (-126..=127).contains(&exp) {
+        (frac & 0x1fff_ffff) == 0x1000_0000
+    } else if (-149..=-127).contains(&exp) {
+        let half_bit = 1u64 << ((-98 - exp) as u32);
+        let mask = (half_bit << 1) - 1;
+        (frac & mask) == half_bit
+    } else if exp == -150 {
+        frac == 0
+    } else {
+        false
+    }
+}
+
+/// A numeric value supplied to a DFU codec decode, preserving its `DynamicOps` carrier:
+/// raw JSON decimal text (`JsonOps` / Gson `LazilyParsedNumber`), an exact NBT numeric
+/// tag (`NbtOps`), or a pre-parsed `serde_json::Number`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DfuNumber {
+    JsonText(String),
+    NbtByte(i8),
+    NbtShort(i16),
+    NbtInt(i32),
+    NbtLong(i64),
+    NbtFloat(u32),
+    NbtDouble(u64),
+    Serde(serde_json::Number),
+}
+
+impl std::fmt::Display for DfuNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::JsonText(text) => f.write_str(text),
+            Self::NbtByte(n) => write!(f, "{n}"),
+            Self::NbtShort(n) => write!(f, "{n}"),
+            Self::NbtInt(n) => write!(f, "{n}"),
+            Self::NbtLong(n) => write!(f, "{n}"),
+            Self::NbtFloat(bits) => write!(f, "{}", f32::from_bits(*bits)),
+            Self::NbtDouble(bits) => write!(f, "{}", f64::from_bits(*bits)),
+            Self::Serde(num) => write!(f, "{num}"),
+        }
+    }
+}
+
+impl DfuNumber {
+    fn json_text_low_bits(text: &str) -> NumConv<u64> {
+        if let Some(n) = crate::gson_tree::java_long(text) {
+            return NumConv::Ok(n as u64);
+        }
+        match crate::gson_tree::big_decimal_low_bits(text) {
+            Ok(Some(bits)) => NumConv::Ok(bits),
+            Ok(None) => NumConv::Unmodelled("unparsed JSON number token for integer codec"),
+            Err(_) => {
+                NumConv::Unmodelled("JSON number exceeds Gson NumberLimits (NumberFormatException)")
+            }
+        }
+    }
+
+    pub(crate) fn to_byte(&self) -> NumConv<i8> {
+        match self.to_int() {
+            NumConv::Ok(n) => NumConv::Ok(n as i8),
+            NumConv::Unmodelled(why) => NumConv::Unmodelled(why),
+        }
+    }
+
+    pub(crate) fn to_short(&self) -> NumConv<i16> {
+        match self.to_int() {
+            NumConv::Ok(n) => NumConv::Ok(n as i16),
+            NumConv::Unmodelled(why) => NumConv::Unmodelled(why),
+        }
+    }
+
+    pub(crate) fn to_int(&self) -> NumConv<i32> {
+        match self {
+            Self::JsonText(text) => match Self::json_text_low_bits(text) {
+                NumConv::Ok(bits) => NumConv::Ok(bits as i32),
+                NumConv::Unmodelled(why) => NumConv::Unmodelled(why),
+            },
+            Self::NbtByte(n) => NumConv::Ok(i32::from(*n)),
+            Self::NbtShort(n) => NumConv::Ok(i32::from(*n)),
+            Self::NbtInt(n) => NumConv::Ok(*n),
+            Self::NbtLong(n) => NumConv::Ok(*n as i32),
+            Self::NbtFloat(bits) => NumConv::Ok(f32::from_bits(*bits) as i32),
+            Self::NbtDouble(bits) => NumConv::Ok(f64::from_bits(*bits) as i32),
+            Self::Serde(num) => {
+                if let Some(i) = num.as_i64() {
+                    NumConv::Ok(i as i32)
+                } else if let Some(u) = num.as_u64() {
+                    NumConv::Ok(u as i32)
+                } else {
+                    NumConv::Unmodelled(
+                        "pre-parsed JSON float lost decimal spelling for integer codec",
+                    )
+                }
+            }
+        }
+    }
+
+    pub(crate) fn to_long(&self) -> NumConv<i64> {
+        match self {
+            Self::JsonText(text) => match Self::json_text_low_bits(text) {
+                NumConv::Ok(bits) => NumConv::Ok(bits as i64),
+                NumConv::Unmodelled(why) => NumConv::Unmodelled(why),
+            },
+            Self::NbtByte(n) => NumConv::Ok(i64::from(*n)),
+            Self::NbtShort(n) => NumConv::Ok(i64::from(*n)),
+            Self::NbtInt(n) => NumConv::Ok(i64::from(*n)),
+            Self::NbtLong(n) => NumConv::Ok(*n),
+            Self::NbtFloat(bits) => NumConv::Ok(f32::from_bits(*bits) as i64),
+            Self::NbtDouble(bits) => NumConv::Ok(f64::from_bits(*bits) as i64),
+            Self::Serde(num) => {
+                if let Some(i) = num.as_i64() {
+                    NumConv::Ok(i)
+                } else if let Some(u) = num.as_u64() {
+                    NumConv::Ok(u as i64)
+                } else {
+                    NumConv::Unmodelled(
+                        "pre-parsed JSON float lost decimal spelling for long codec",
+                    )
+                }
+            }
+        }
+    }
+
+    pub(crate) fn to_float_bits(&self) -> NumConv<u32> {
+        match self {
+            Self::JsonText(text) => match text.parse::<f32>() {
+                Ok(v) => NumConv::Ok(v.to_bits()),
+                Err(_) => NumConv::Unmodelled("unparsed JSON number token for float codec"),
+            },
+            Self::NbtByte(n) => NumConv::Ok(f32::from(*n).to_bits()),
+            Self::NbtShort(n) => NumConv::Ok(f32::from(*n).to_bits()),
+            Self::NbtInt(n) => NumConv::Ok((*n as f32).to_bits()),
+            Self::NbtLong(n) => NumConv::Ok((*n as f32).to_bits()),
+            Self::NbtFloat(bits) => NumConv::Ok(*bits),
+            Self::NbtDouble(bits) => NumConv::Ok((f64::from_bits(*bits) as f32).to_bits()),
+            Self::Serde(num) => {
+                if let Some(i) = num.as_i64() {
+                    NumConv::Ok((i as f32).to_bits())
+                } else if let Some(u) = num.as_u64() {
+                    NumConv::Ok((u as f32).to_bits())
+                } else if let Some(f) = num.as_f64() {
+                    if is_f32_midpoint(f) {
+                        NumConv::Unmodelled(
+                            "pre-parsed JSON float sits on an f32 rounding midpoint",
+                        )
+                    } else {
+                        NumConv::Ok((f as f32).to_bits())
+                    }
+                } else {
+                    NumConv::Unmodelled("unsupported serde_json::Number for float codec")
+                }
+            }
+        }
+    }
+
+    pub(crate) fn to_double(&self) -> NumConv<f64> {
+        match self {
+            Self::JsonText(text) => match text.parse::<f64>() {
+                Ok(v) => NumConv::Ok(v),
+                Err(_) => NumConv::Unmodelled("unparsed JSON number token for double codec"),
+            },
+            Self::NbtByte(n) => NumConv::Ok(f64::from(*n)),
+            Self::NbtShort(n) => NumConv::Ok(f64::from(*n)),
+            Self::NbtInt(n) => NumConv::Ok(f64::from(*n)),
+            Self::NbtLong(n) => NumConv::Ok(*n as f64),
+            Self::NbtFloat(bits) => NumConv::Ok(f64::from(f32::from_bits(*bits))),
+            Self::NbtDouble(bits) => NumConv::Ok(f64::from_bits(*bits)),
+            Self::Serde(num) => {
+                if let Some(i) = num.as_i64() {
+                    NumConv::Ok(i as f64)
+                } else if let Some(u) = num.as_u64() {
+                    NumConv::Ok(u as f64)
+                } else if let Some(f) = num.as_f64() {
+                    NumConv::Ok(f)
+                } else {
+                    NumConv::Unmodelled("unsupported serde_json::Number for double codec")
+                }
+            }
+        }
+    }
+}
+
+/// Insertion-ordered map input for DFU `MapCodec` decoding (preserving duplicate-key
+/// last-value-at-first-position order as Gson's `JsonObject` does).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct DfuObject(pub(crate) Vec<(String, DfuInput)>);
+
+impl DfuObject {
+    pub(crate) fn from_serde_map(map: &serde_json::Map<String, serde_json::Value>) -> Self {
+        Self(
+            map.iter()
+                .map(|(k, v)| (k.clone(), DfuInput::from_serde(v)))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&DfuInput> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &DfuInput)> {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
+}
+
+impl std::fmt::Display for DfuObject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("{")?;
+        for (idx, (k, v)) in self.0.iter().enumerate() {
+            if idx > 0 {
+                f.write_str(",")?;
+            }
+            let escaped = serde_json::to_string(k).unwrap_or_else(|_| format!("\"{k}\""));
+            write!(f, "{escaped}:{v}")?;
+        }
+        f.write_str("}")
+    }
+}
+
+/// Decoded-input value tree for DFU codecs, carrying exact [`DfuNumber`] values for
+/// `JsonOps` (raw token text), `NbtOps` (exact numeric tags), and `serde_json::Value`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DfuInput {
+    Null,
+    Bool(bool),
+    Number(DfuNumber),
+    String(String),
+    Array(Vec<DfuInput>),
+    Object(DfuObject),
+}
+
+impl DfuInput {
+    pub(crate) fn from_serde(value: &serde_json::Value) -> Self {
+        match value {
+            serde_json::Value::Null => Self::Null,
+            serde_json::Value::Bool(b) => Self::Bool(*b),
+            serde_json::Value::Number(n) => Self::Number(DfuNumber::Serde(n.clone())),
+            serde_json::Value::String(s) => Self::String(s.clone()),
+            serde_json::Value::Array(items) => {
+                Self::Array(items.iter().map(Self::from_serde).collect())
+            }
+            serde_json::Value::Object(map) => Self::Object(DfuObject::from_serde_map(map)),
+        }
+    }
+
+    fn from_gson_tree(tree: crate::gson_tree::parse::Tree) -> Self {
+        use crate::gson_tree::parse::Tree;
+        match tree {
+            Tree::Null => Self::Null,
+            Tree::Bool(b) => Self::Bool(b),
+            Tree::Num(text) => Self::Number(DfuNumber::JsonText(text)),
+            Tree::Str(s) => Self::String(s),
+            Tree::Array(items) => {
+                Self::Array(items.into_iter().map(Self::from_gson_tree).collect())
+            }
+            Tree::Object(members) => Self::Object(DfuObject(
+                members
+                    .into_iter()
+                    .map(|(k, v)| (k, Self::from_gson_tree(v)))
+                    .collect(),
+            )),
+        }
+    }
+
+    /// Parse raw JSON text matching Gson's `JsonParser.parseString`, preserving raw number text.
+    pub(crate) fn parse_json_str(text: &str) -> Option<Self> {
+        match crate::gson_tree::parse::Parser::parse(text) {
+            crate::gson_tree::parse::Parsed::Value(tree) => Some(Self::from_gson_tree(tree)),
+            _ => None,
+        }
+    }
+
+    /// Parse strict RFC 8259 JSON matching MC 26.3's `StrictJsonParser`, preserving raw number text.
+    pub(crate) fn parse_strict_json_str(text: &str) -> Option<Self> {
+        match crate::gson_tree::parse::Parser::parse_strict(text) {
+            crate::gson_tree::parse::Parsed::Value(tree) => Some(Self::from_gson_tree(tree)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    pub(crate) fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_number(&self) -> Option<&DfuNumber> {
+        match self {
+            Self::Number(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_array(&self) -> Option<&[DfuInput]> {
+        match self {
+            Self::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_object(&self) -> Option<&DfuObject> {
+        match self {
+            Self::Object(obj) => Some(obj),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for DfuInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Null => f.write_str("null"),
+            Self::Bool(b) => write!(f, "{b}"),
+            Self::Number(n) => write!(f, "{n}"),
+            Self::String(s) => {
+                let escaped = serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
+                f.write_str(&escaped)
+            }
+            Self::Array(items) => {
+                f.write_str("[")?;
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                f.write_str("]")
+            }
+            Self::Object(obj) => write!(f, "{obj}"),
+        }
+    }
+}
+
 /// Decode a JSON object using a DFU `MapCodec` node built by the mod's own bytecode.
 ///
 /// Reuses the exact DFU construction graph recorded by [`invoke`] and [`runtime_instance_call`].
@@ -1878,6 +2253,16 @@ pub(crate) fn decode_map_json<H: Host>(
     runtime: &mut Runtime<'_, H>,
     codec: &Value,
     map: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Result<Value, crate::recipe_models::DecodeError>, NativeError> {
+    let obj = DfuObject::from_serde_map(map);
+    decode_map_input(runtime, codec, &obj)
+}
+
+/// Decode a [`DfuObject`] using a DFU `MapCodec` node built by the mod's own bytecode.
+pub(crate) fn decode_map_input<H: Host>(
+    runtime: &mut Runtime<'_, H>,
+    codec: &Value,
+    map: &DfuObject,
 ) -> Result<Result<Value, crate::recipe_models::DecodeError>, NativeError> {
     use crate::recipe_models::DecodeError;
     Ok(match decode_map_json_depth(runtime, codec, map, 0)? {
@@ -1890,7 +2275,7 @@ pub(crate) fn decode_map_json<H: Host>(
 fn decode_map_json_depth<H: Host>(
     runtime: &mut Runtime<'_, H>,
     codec: &Value,
-    map: &serde_json::Map<String, serde_json::Value>,
+    map: &DfuObject,
     depth: usize,
 ) -> Result<DfuCodecResult<Value>, NativeError> {
     if depth > MAX_NODE_DEPTH {
@@ -1933,10 +2318,7 @@ fn decode_map_json_depth<H: Host>(
             // DFU JsonOps MapLike.get(String) treats JsonNull identically to a missing key.
             let Some(field_val) = map.get(name).filter(|v| !v.is_null()) else {
                 return Ok(DfuCodecResult::Error {
-                    message: format!(
-                        "No key {name} in MapLike[{}]",
-                        crate::recipe_models::format_json_map(map)
-                    ),
+                    message: format!("No key {name} in MapLike[{map}]"),
                     partial: None,
                 });
             };
@@ -2128,7 +2510,7 @@ fn decode_map_json_depth<H: Host>(
 fn decode_app_json<H: Host>(
     runtime: &mut Runtime<'_, H>,
     app: &Value,
-    map: &serde_json::Map<String, serde_json::Value>,
+    map: &DfuObject,
     depth: usize,
 ) -> Result<DfuCodecResult<Value>, NativeError> {
     if depth > MAX_NODE_DEPTH {
@@ -2314,7 +2696,7 @@ fn run_data_result_callback<H: Host>(
 fn decode_value_json_depth<H: Host>(
     runtime: &mut Runtime<'_, H>,
     codec: &Value,
-    value: &serde_json::Value,
+    value: &DfuInput,
     depth: usize,
 ) -> Result<DfuCodecResult<Value>, NativeError> {
     use crate::Boxed;
@@ -2375,11 +2757,15 @@ fn decode_value_json_depth<H: Host>(
                     "ExtraCodecs.intRange missing bounds".into(),
                 ));
             };
-            let Some(n) = crate::recipe_models::json_number_to_i64(value).map(|n| n as i32) else {
+            let Some(num) = value.as_number() else {
                 return Ok(DfuCodecResult::Error {
                     message: format!("Not a number: {value}"),
                     partial: None,
                 });
+            };
+            let n = match num.to_int() {
+                NumConv::Ok(n) => n,
+                NumConv::Unmodelled(why) => return Ok(DfuCodecResult::Unmodelled(why.to_owned())),
             };
             if n < *min || n > *max {
                 return Ok(DfuCodecResult::Error {
@@ -2546,57 +2932,80 @@ fn decode_value_json_depth<H: Host>(
                         partial: None,
                     }),
                 },
-                (CODEC, "BYTE") => match crate::recipe_models::json_number_to_i64(value) {
-                    Some(n) => Ok(DfuCodecResult::Ok(Value::Boxed(Boxed::Byte(n as i8)))),
+                (CODEC, "BYTE") => match value.as_number() {
+                    Some(num) => match num.to_byte() {
+                        NumConv::Ok(n) => Ok(DfuCodecResult::Ok(Value::Boxed(Boxed::Byte(n)))),
+                        NumConv::Unmodelled(why) => Ok(DfuCodecResult::Unmodelled(why.to_owned())),
+                    },
                     None => Ok(DfuCodecResult::Error {
                         message: format!("Not a number: {value}"),
                         partial: None,
                     }),
                 },
-                (CODEC, "SHORT") => match crate::recipe_models::json_number_to_i64(value) {
-                    Some(n) => Ok(DfuCodecResult::Ok(Value::Boxed(Boxed::Short(n as i16)))),
+                (CODEC, "SHORT") => match value.as_number() {
+                    Some(num) => match num.to_short() {
+                        NumConv::Ok(n) => Ok(DfuCodecResult::Ok(Value::Boxed(Boxed::Short(n)))),
+                        NumConv::Unmodelled(why) => Ok(DfuCodecResult::Unmodelled(why.to_owned())),
+                    },
                     None => Ok(DfuCodecResult::Error {
                         message: format!("Not a number: {value}"),
                         partial: None,
                     }),
                 },
-                (CODEC, "INT") => match crate::recipe_models::json_number_to_i64(value) {
-                    Some(n) => Ok(DfuCodecResult::Ok(Value::Boxed(Boxed::Integer(n as i32)))),
+                (CODEC, "INT") => match value.as_number() {
+                    Some(num) => match num.to_int() {
+                        NumConv::Ok(n) => Ok(DfuCodecResult::Ok(Value::Boxed(Boxed::Integer(n)))),
+                        NumConv::Unmodelled(why) => Ok(DfuCodecResult::Unmodelled(why.to_owned())),
+                    },
                     None => Ok(DfuCodecResult::Error {
                         message: format!("Not a number: {value}"),
                         partial: None,
                     }),
                 },
-                (CODEC, "LONG") => match crate::recipe_models::json_number_to_i64(value) {
-                    Some(n) => Ok(DfuCodecResult::Ok(Value::Long(n))),
+                (CODEC, "LONG") => match value.as_number() {
+                    Some(num) => match num.to_long() {
+                        NumConv::Ok(n) => Ok(DfuCodecResult::Ok(Value::Long(n))),
+                        NumConv::Unmodelled(why) => Ok(DfuCodecResult::Unmodelled(why.to_owned())),
+                    },
                     None => Ok(DfuCodecResult::Error {
                         message: format!("Not a number: {value}"),
                         partial: None,
                     }),
                 },
-                (CODEC, "FLOAT") => match value.as_f64() {
-                    Some(n) => Ok(DfuCodecResult::Ok(Value::Boxed(Boxed::Float(
-                        (n as f32).to_bits(),
-                    )))),
+                (CODEC, "FLOAT") => match value.as_number() {
+                    Some(num) => match num.to_float_bits() {
+                        NumConv::Ok(bits) => {
+                            Ok(DfuCodecResult::Ok(Value::Boxed(Boxed::Float(bits))))
+                        }
+                        NumConv::Unmodelled(why) => Ok(DfuCodecResult::Unmodelled(why.to_owned())),
+                    },
                     None => Ok(DfuCodecResult::Error {
                         message: format!("Not a number: {value}"),
                         partial: None,
                     }),
                 },
-                (CODEC, "DOUBLE") => match value.as_f64() {
-                    Some(n) => Ok(DfuCodecResult::Ok(Value::Float(n))),
+                (CODEC, "DOUBLE") => match value.as_number() {
+                    Some(num) => match num.to_double() {
+                        NumConv::Ok(n) => Ok(DfuCodecResult::Ok(Value::Float(n))),
+                        NumConv::Unmodelled(why) => Ok(DfuCodecResult::Unmodelled(why.to_owned())),
+                    },
                     None => Ok(DfuCodecResult::Error {
                         message: format!("Not a number: {value}"),
                         partial: None,
                     }),
                 },
                 ("net/minecraft/util/ExtraCodecs", "POSITIVE_INT") => {
-                    let Some(n) = crate::recipe_models::json_number_to_i64(value).map(|n| n as i32)
-                    else {
+                    let Some(num) = value.as_number() else {
                         return Ok(DfuCodecResult::Error {
                             message: format!("Not a number: {value}"),
                             partial: None,
                         });
+                    };
+                    let n = match num.to_int() {
+                        NumConv::Ok(n) => n,
+                        NumConv::Unmodelled(why) => {
+                            return Ok(DfuCodecResult::Unmodelled(why.to_owned()));
+                        }
                     };
                     if n < 1 {
                         return Ok(DfuCodecResult::Error {
@@ -2607,12 +3016,17 @@ fn decode_value_json_depth<H: Host>(
                     Ok(DfuCodecResult::Ok(Value::Boxed(Boxed::Integer(n))))
                 }
                 ("net/minecraft/util/ExtraCodecs", "NON_NEGATIVE_INT") => {
-                    let Some(n) = crate::recipe_models::json_number_to_i64(value).map(|n| n as i32)
-                    else {
+                    let Some(num) = value.as_number() else {
                         return Ok(DfuCodecResult::Error {
                             message: format!("Not a number: {value}"),
                             partial: None,
                         });
+                    };
+                    let n = match num.to_int() {
+                        NumConv::Ok(n) => n,
+                        NumConv::Unmodelled(why) => {
+                            return Ok(DfuCodecResult::Unmodelled(why.to_owned()));
+                        }
                     };
                     if n < 0 {
                         return Ok(DfuCodecResult::Error {
@@ -2730,11 +3144,62 @@ impl<T> From<Result<T, crate::recipe_models::DecodeError>> for DfuCodecResult<T>
     }
 }
 
-/// Decode a JSON value using a modelled DFU `Codec` node built by jar bytecode.
+/// Decode a pre-parsed JSON value using a modelled DFU `Codec` node built by jar bytecode.
 pub(crate) fn decode_value_json<H: Host>(
     runtime: &mut Runtime<'_, H>,
     codec: &Value,
     value: &serde_json::Value,
+) -> Result<DfuCodecResult<Value>, NativeError> {
+    let input = DfuInput::from_serde(value);
+    decode_value_input(runtime, codec, &input)
+}
+
+/// Decode a raw JSON string using a modelled DFU `Codec` node built by jar bytecode,
+/// preserving exact `LazilyParsedNumber` token spelling (matching DFU `JsonOps` + Gson).
+pub(crate) fn decode_value_json_str<H: Host>(
+    runtime: &mut Runtime<'_, H>,
+    codec: &Value,
+    raw_json: &str,
+) -> Result<DfuCodecResult<Value>, NativeError> {
+    let Some(input) = DfuInput::parse_json_str(raw_json) else {
+        runtime.host.unknown_operand_call(&MethodRef {
+            owner: CODEC.into(),
+            name: "parse".into(),
+            descriptor: "(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;".into(),
+        })?;
+        return Ok(DfuCodecResult::Unmodelled(
+            "JSON input outside modelled Gson parser".into(),
+        ));
+    };
+    decode_value_input(runtime, codec, &input)
+}
+
+/// Decode an NBT tag using a modelled DFU `Codec` node built by jar bytecode,
+/// matching MC 26.3's `NbtOps.INSTANCE`.
+pub(crate) fn decode_value_nbt<H: Host>(
+    runtime: &mut Runtime<'_, H>,
+    codec: &Value,
+    nbt: &crate::java_nbt::Nbt,
+) -> Result<DfuCodecResult<Value>, NativeError> {
+    let Some(input) = codec_nbt_shape(codec).and_then(|shape| codec_input_from_nbt(&shape, nbt))
+    else {
+        runtime.host.unknown_operand_call(&MethodRef {
+            owner: CODEC.into(),
+            name: "parse".into(),
+            descriptor: "(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;".into(),
+        })?;
+        return Ok(DfuCodecResult::Unmodelled(
+            "NBT input outside modelled NbtOps shape".into(),
+        ));
+    };
+    decode_value_input(runtime, codec, &input)
+}
+
+/// Decode a [`DfuInput`] using a modelled DFU `Codec` node built by jar bytecode.
+pub(crate) fn decode_value_input<H: Host>(
+    runtime: &mut Runtime<'_, H>,
+    codec: &Value,
+    value: &DfuInput,
 ) -> Result<DfuCodecResult<Value>, NativeError> {
     let before = runtime.host.counted_unknown_calls();
     let res = decode_value_json_depth(runtime, codec, value, 0)?;
@@ -3913,46 +4378,92 @@ fn map_shape(node: &Value, fields: &mut Vec<(String, NbtShape)>, depth: usize) -
     }
 }
 
-/// The JSON the codec of `shape` decodes exactly as it would decode `nbt` with `NbtOps`, or
-/// `None` where `NbtOps` and the JSON interpreter could disagree (a tag of another type than
-/// the codec writes, a non-finite float, a list of mixed element kinds): the caller counts it.
-/// Keys a record does not read are left out: a `MapCodec` ignores them either way.
-pub(crate) fn codec_json_from_nbt(shape: &NbtShape, nbt: &Nbt) -> Option<serde_json::Value> {
-    json_from_nbt_depth(shape, nbt, 0)
+/// The [`DfuInput`] the codec of `shape` decodes identically to `NbtOps.INSTANCE` on `nbt`,
+/// preserving exact NBT numeric tag carriers (`NbtByte`/`NbtShort`/`NbtInt`/`NbtLong`/
+/// `NbtFloat`/`NbtDouble`) so `NbtOps` `NumericTag.box()` conversions match MC 26.3 bit-for-bit
+/// without lossy `serde_json` double-rounding. Returns `None` where `NbtOps` and the shape
+/// cannot agree (non-matching tag kind, untyped field, list of mixed element kinds): the caller
+/// counts it.
+pub(crate) fn codec_input_from_nbt(shape: &NbtShape, nbt: &Nbt) -> Option<DfuInput> {
+    input_from_nbt_depth(shape, nbt, 0)
 }
 
-fn json_from_nbt_depth(shape: &NbtShape, nbt: &Nbt, depth: usize) -> Option<serde_json::Value> {
+fn input_from_nbt_depth(shape: &NbtShape, nbt: &Nbt, depth: usize) -> Option<DfuInput> {
     if depth > crate::java_nbt::MAX_DEPTH {
         return None;
     }
     Some(match (shape, nbt) {
         (NbtShape::Compound(fields), Nbt::Compound(entries)) => {
-            let mut object = serde_json::Map::new();
+            let mut object = Vec::new();
             for (name, field) in fields {
                 if let Some(tag) = entries.get(name) {
-                    object.insert(name.clone(), json_from_nbt_depth(field, tag, depth + 1)?);
+                    object.push((name.clone(), input_from_nbt_depth(field, tag, depth + 1)?));
                 }
             }
-            serde_json::Value::Object(object)
+            DfuInput::Object(DfuObject(object))
         }
-        (NbtShape::List(element), Nbt::List(items)) => serde_json::Value::Array(
+        (NbtShape::List(element), Nbt::List(items)) => DfuInput::Array(
             items
                 .iter()
-                .map(|item| json_from_nbt_depth(element, item, depth + 1))
+                .map(|item| input_from_nbt_depth(element, item, depth + 1))
                 .collect::<Option<_>>()?,
         ),
-        (NbtShape::Bool, Nbt::Byte(b)) => serde_json::Value::Bool(*b != 0),
-        (NbtShape::Byte, Nbt::Byte(n)) => serde_json::Value::from(*n),
-        (NbtShape::Short, Nbt::Short(n)) => serde_json::Value::from(*n),
-        (NbtShape::Int, Nbt::Int(n)) => serde_json::Value::from(*n),
-        (NbtShape::Long, Nbt::Long(n)) => serde_json::Value::from(*n),
-        (NbtShape::Float, Nbt::Float(bits)) => serde_json::Value::Number(
-            serde_json::Number::from_f64(f64::from(f32::from_bits(*bits)))?,
-        ),
-        (NbtShape::Double, Nbt::Double(bits)) => {
-            serde_json::Value::Number(serde_json::Number::from_f64(f64::from_bits(*bits))?)
-        }
-        (NbtShape::String, Nbt::String(s)) => serde_json::Value::String(s.clone()),
+        (NbtShape::Bool, Nbt::Byte(b)) => DfuInput::Bool(*b != 0),
+        (
+            NbtShape::Byte
+            | NbtShape::Short
+            | NbtShape::Int
+            | NbtShape::Long
+            | NbtShape::Float
+            | NbtShape::Double,
+            Nbt::Byte(n),
+        ) => DfuInput::Number(DfuNumber::NbtByte(*n)),
+        (
+            NbtShape::Byte
+            | NbtShape::Short
+            | NbtShape::Int
+            | NbtShape::Long
+            | NbtShape::Float
+            | NbtShape::Double,
+            Nbt::Short(n),
+        ) => DfuInput::Number(DfuNumber::NbtShort(*n)),
+        (
+            NbtShape::Byte
+            | NbtShape::Short
+            | NbtShape::Int
+            | NbtShape::Long
+            | NbtShape::Float
+            | NbtShape::Double,
+            Nbt::Int(n),
+        ) => DfuInput::Number(DfuNumber::NbtInt(*n)),
+        (
+            NbtShape::Byte
+            | NbtShape::Short
+            | NbtShape::Int
+            | NbtShape::Long
+            | NbtShape::Float
+            | NbtShape::Double,
+            Nbt::Long(n),
+        ) => DfuInput::Number(DfuNumber::NbtLong(*n)),
+        (
+            NbtShape::Byte
+            | NbtShape::Short
+            | NbtShape::Int
+            | NbtShape::Long
+            | NbtShape::Float
+            | NbtShape::Double,
+            Nbt::Float(bits),
+        ) => DfuInput::Number(DfuNumber::NbtFloat(*bits)),
+        (
+            NbtShape::Byte
+            | NbtShape::Short
+            | NbtShape::Int
+            | NbtShape::Long
+            | NbtShape::Float
+            | NbtShape::Double,
+            Nbt::Double(bits),
+        ) => DfuInput::Number(DfuNumber::NbtDouble(*bits)),
+        (NbtShape::String, Nbt::String(s)) => DfuInput::String(s.clone()),
         _ => return None,
     })
 }
@@ -4455,5 +4966,107 @@ mod tests {
             .is_none()
         );
         assert!(host.unknown_host_calls().is_empty());
+    }
+
+    #[test]
+    fn is_f32_midpoint_detects_normal_overflow_subnormal_and_underflow_boundaries() {
+        // Normal midpoint: 1.0 + 2^-24 (both 1.00000005960464478 and 1.00000005960464477 round here in f64).
+        let mid_one: f64 = "1.00000005960464478".parse().unwrap();
+        assert!(is_f32_midpoint(mid_one));
+        assert!(is_f32_midpoint(-mid_one));
+        assert!(!is_f32_midpoint(f64::from_bits(mid_one.to_bits() + 1)));
+        assert!(!is_f32_midpoint(f64::from_bits(mid_one.to_bits() - 1)));
+
+        // Overflow midpoint: (2 - 2^-24) * 2^127 (both 3.4028235677973366e38 and ...3367e38 round here).
+        let mid_ovf: f64 = "3.4028235677973366e38".parse().unwrap();
+        assert!(is_f32_midpoint(mid_ovf));
+        assert!(is_f32_midpoint(-mid_ovf));
+        assert!(!is_f32_midpoint(f64::from_bits(mid_ovf.to_bits() - 1)));
+        assert!(!is_f32_midpoint(f64::from_bits(mid_ovf.to_bits() + 1)));
+        assert!(!is_f32_midpoint(1e39));
+
+        // Subnormal midpoint between largest subnormal and smallest normal (2^-126 - 2^-150).
+        let sub_hi = f64::from(f32::MIN_POSITIVE) - 2.0_f64.powi(-150);
+        assert!(is_f32_midpoint(sub_hi));
+        assert!(!is_f32_midpoint(f64::from_bits(sub_hi.to_bits() - 1)));
+        assert!(!is_f32_midpoint(f64::from_bits(sub_hi.to_bits() + 1)));
+
+        // Subnormal midpoint 1.5 * 2^-149 (exp == -149).
+        let sub_lo = 1.5 * 2.0_f64.powi(-149);
+        assert!(is_f32_midpoint(sub_lo));
+        assert!(!is_f32_midpoint(f64::from_bits(sub_lo.to_bits() - 1)));
+        assert!(!is_f32_midpoint(f64::from_bits(sub_lo.to_bits() + 1)));
+
+        // Underflow-to-zero midpoint: 2^-150 (7.006492321624085e-46 vs ...086e-46).
+        let underflow_mid: f64 = "7.006492321624085e-46".parse().unwrap();
+        assert!(is_f32_midpoint(underflow_mid));
+        assert!(is_f32_midpoint(-underflow_mid));
+        assert!(!is_f32_midpoint(f64::from_bits(
+            underflow_mid.to_bits() - 1
+        )));
+        assert!(!is_f32_midpoint(f64::from_bits(
+            underflow_mid.to_bits() + 1
+        )));
+
+        // Ordinary values and zeros are never midpoints.
+        for safe in [0.0, -0.0, 0.5, 1.0, 1.25, 0.1, 1e-50, 1e-320] {
+            assert!(!is_f32_midpoint(safe), "unexpected midpoint for {safe}");
+        }
+        assert!(is_f32_midpoint(f64::NAN));
+        assert!(is_f32_midpoint(f64::INFINITY));
+    }
+
+    #[test]
+    fn dfu_number_conversions_match_gson_and_nbtops_oracles() {
+        // Gson LazilyParsedNumber (JsonText)
+        let n_float = DfuNumber::JsonText("1.00000005960464478".into());
+        assert_eq!(n_float.to_float_bits(), NumConv::Ok(0x3f80_0001));
+        assert_eq!(n_float.to_int(), NumConv::Ok(1));
+
+        let n_max = DfuNumber::JsonText("3.4028235677973366e38".into());
+        assert_eq!(n_max.to_float_bits(), NumConv::Ok(0x7f7f_ffff));
+        assert_eq!(n_max.to_int(), NumConv::Ok(-377_487_360));
+        assert_eq!(n_max.to_long(), NumConv::Ok(4_220_827_102_007_525_376));
+
+        let n_1e20 = DfuNumber::JsonText("1e20".into());
+        assert_eq!(n_1e20.to_int(), NumConv::Ok(1_661_992_960));
+        assert_eq!(n_1e20.to_long(), NumConv::Ok(7_766_279_631_452_241_920));
+        assert_eq!(n_1e20.to_short(), NumConv::Ok(0));
+        assert_eq!(n_1e20.to_byte(), NumConv::Ok(0));
+
+        // Scale >= 10000 throws NumberFormatException on int/long -> Unmodelled, exact on float/double.
+        let n_huge = DfuNumber::JsonText("1e10000".into());
+        assert!(matches!(n_huge.to_int(), NumConv::Unmodelled(_)));
+        assert!(matches!(n_huge.to_long(), NumConv::Unmodelled(_)));
+        assert_eq!(n_huge.to_float_bits(), NumConv::Ok(0x7f80_0000));
+        assert_eq!(n_huge.to_double(), NumConv::Ok(f64::INFINITY));
+
+        // NbtOps numeric tags
+        let nbt_1e20 = DfuNumber::NbtDouble(1e20_f64.to_bits());
+        assert_eq!(nbt_1e20.to_int(), NumConv::Ok(i32::MAX));
+        assert_eq!(nbt_1e20.to_long(), NumConv::Ok(i64::MAX));
+        let nbt_mid = DfuNumber::NbtDouble(1.0000000596046448_f64.to_bits());
+        assert_eq!(nbt_mid.to_float_bits(), NumConv::Ok(0x3f80_0000));
+        let nbt_long = DfuNumber::NbtLong((1_i64 << 54) + (1_i64 << 30) + 1);
+        assert_eq!(nbt_long.to_float_bits(), NumConv::Ok(0x5a80_0001));
+
+        // Pre-parsed serde_json::Number counts midpoints on FLOAT and all floats on INT/LONG.
+        let serde_mid: serde_json::Value = serde_json::from_str("1.00000005960464478").unwrap();
+        let DfuInput::Number(n_serde_mid) = DfuInput::from_serde(&serde_mid) else {
+            panic!("expected number");
+        };
+        assert!(matches!(
+            n_serde_mid.to_float_bits(),
+            NumConv::Unmodelled(_)
+        ));
+        assert!(matches!(n_serde_mid.to_int(), NumConv::Unmodelled(_)));
+        assert_eq!(n_serde_mid.to_double(), NumConv::Ok(1.0000000596046448));
+
+        let serde_1e20: serde_json::Value = serde_json::from_str("1e20").unwrap();
+        let DfuInput::Number(n_serde_1e20) = DfuInput::from_serde(&serde_1e20) else {
+            panic!("expected number");
+        };
+        assert!(matches!(n_serde_1e20.to_int(), NumConv::Unmodelled(_)));
+        assert_eq!(n_serde_1e20.to_float_bits(), NumConv::Ok(0x60ad_78ec));
     }
 }

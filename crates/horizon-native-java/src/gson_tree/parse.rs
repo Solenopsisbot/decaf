@@ -78,6 +78,9 @@ pub(crate) struct Parser<'a> {
     /// position, last value), Gson's map adapter throws "duplicate key".
     duplicate: bool,
     allow_special_floats: bool,
+    /// When true, reject Gson's lenient forms (comments, `\'` escape, unescaped
+    /// control characters, leading BOM) so parsing matches `StrictJsonParser`.
+    strict: bool,
     /// The containers open at the current position.
     path: Vec<PathPart>,
     /// The nesting-limit message, once the 256th bracket is reached.
@@ -87,6 +90,12 @@ pub(crate) struct Parser<'a> {
 impl<'a> Parser<'a> {
     pub(crate) fn parse(text: &'a str) -> Parsed {
         Self::parse_noting_duplicates(text).0
+    }
+
+    /// Parse strict RFC 8259 JSON (matching Minecraft's `StrictJsonParser`),
+    /// preserving raw number text in [`Tree::Num`].
+    pub(crate) fn parse_strict(text: &'a str) -> Parsed {
+        Self::parse_with_options(text, false, true).0
     }
 
     /// [`Self::parse`], and whether any object repeated a name.
@@ -100,16 +109,29 @@ impl<'a> Parser<'a> {
         text: &'a str,
         allow_special_floats: bool,
     ) -> (Parsed, bool) {
+        Self::parse_with_options(text, allow_special_floats, false)
+    }
+
+    fn parse_with_options(
+        text: &'a str,
+        allow_special_floats: bool,
+        strict: bool,
+    ) -> (Parsed, bool) {
         if text.len() > MAX_GSON_JSON_BYTES {
             return (Parsed::Unsupported, false);
         }
         let mut parser = Parser {
             bytes: text.as_bytes(),
             text,
-            // `JsonReader`'s first fill skips one byte order mark.
-            pos: if text.starts_with('\u{feff}') { 3 } else { 0 },
+            // `JsonReader`'s first fill skips one byte order mark in lenient mode.
+            pos: if !strict && text.starts_with('\u{feff}') {
+                3
+            } else {
+                0
+            },
             duplicate: false,
             allow_special_floats,
+            strict,
             path: Vec::new(),
             too_deep: None,
         };
@@ -168,8 +190,8 @@ impl<'a> Parser<'a> {
         loop {
             match self.peek() {
                 Some(b' ' | b'\t' | b'\n' | b'\r') => self.pos += 1,
-                Some(b'#') => self.skip_line(),
-                Some(b'/') => match self.bytes.get(self.pos + 1) {
+                Some(b'#') if !self.strict => self.skip_line(),
+                Some(b'/') if !self.strict => match self.bytes.get(self.pos + 1) {
                     Some(b'/') => self.skip_line(),
                     Some(b'*') => {
                         let rest = &self.text[self.pos + 2..];
@@ -195,10 +217,11 @@ impl<'a> Parser<'a> {
     /// After a number or keyword the next character must end the token, or
     /// the lenient reader reads the whole run as unquoted text.
     fn at_delimiter(&self) -> bool {
-        matches!(
-            self.peek(),
-            None | Some(b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}' | b'/' | b'#')
-        )
+        match self.peek() {
+            None | Some(b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}') => true,
+            Some(b'/' | b'#') => !self.strict,
+            _ => false,
+        }
     }
 
     fn value(&mut self, depth: usize) -> Option<Tree> {
@@ -352,11 +375,13 @@ impl<'a> Parser<'a> {
                         'n' => 0x0a,
                         'r' => 0x0d,
                         'f' => 0x0c,
-                        '\'' | '"' | '\\' | '/' => escaped as u16,
+                        '\'' if !self.strict => escaped as u16,
+                        '"' | '\\' | '/' => escaped as u16,
                         _ => return None,
                     };
                     units.push(unit);
                 }
+                ch if self.strict && (ch as u32) < 0x20 => return None,
                 ch => {
                     let mut buffer = [0u16; 2];
                     units.extend_from_slice(ch.encode_utf16(&mut buffer));

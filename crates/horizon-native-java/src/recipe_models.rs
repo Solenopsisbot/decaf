@@ -864,21 +864,6 @@ pub(crate) fn normalize_id(raw: &str) -> Option<String> {
     Some(format!("{ns}:{path}"))
 }
 
-/// Convert a JSON number to a truncated 64-bit integer matching DFU `JsonOps` + Gson
-/// `LazilyParsedNumber` semantics (`1.2` -> `1`, `-1.9` -> `-1`, `1e2` -> `100`, wrapping on
-/// narrowing casts to `i32`/`i16`/`i8`). Returns `None` for non-numbers.
-pub(crate) fn json_number_to_i64(val: &serde_json::Value) -> Option<i64> {
-    let num = val.as_number()?;
-    if let Some(i) = num.as_i64() {
-        return Some(i);
-    }
-    if let Some(u) = num.as_u64() {
-        return Some(u as i64);
-    }
-    let f = num.as_f64()?;
-    f.is_finite().then_some(f.trunc() as i64)
-}
-
 pub(crate) fn is_known_item_id(host: &StdHost, id: &str) -> bool {
     vanilla_item_data::is_vanilla_item(id)
         || host
@@ -1439,15 +1424,16 @@ fn resolve_item_tag_inner(
 
 pub(crate) fn decode_component_patch_json(
     host: &mut StdHost,
-    value: &serde_json::Value,
+    value: &crate::dfu_codec::DfuInput,
 ) -> Result<ComponentPatch, DecodeError> {
+    use crate::dfu_codec::NumConv;
     let Some(obj) = value.as_object() else {
         return Err(DecodeError::Invalid(format!(
             "Not a JSON object for DataComponentPatch: {value}"
         )));
     };
     let mut patch = ComponentPatch::default();
-    for (raw_key, val) in obj {
+    for (raw_key, val) in obj.iter() {
         if let Some(removed) = raw_key.strip_prefix('!') {
             let Some(id) = normalize_id(removed) else {
                 return Err(DecodeError::Invalid(format!(
@@ -1464,10 +1450,16 @@ pub(crate) fn decode_component_patch_json(
         };
         let decoded = match id.as_str() {
             "minecraft:max_stack_size" => {
-                let Some(n) = json_number_to_i64(val).map(|v| v as i32) else {
+                let Some(num) = val.as_number() else {
                     return Err(DecodeError::Invalid(format!(
                         "Not a number for minecraft:max_stack_size: {val}"
                     )));
+                };
+                let n = match num.to_int() {
+                    NumConv::Ok(n) => n,
+                    NumConv::Unmodelled(why) => {
+                        return Err(DecodeError::Unmodelled(why.to_owned()));
+                    }
                 };
                 if !(1..=99).contains(&n) {
                     return Err(DecodeError::Invalid(format!(
@@ -1477,10 +1469,16 @@ pub(crate) fn decode_component_patch_json(
                 Value::Boxed(Boxed::Integer(n))
             }
             "minecraft:max_damage" => {
-                let Some(n) = json_number_to_i64(val).map(|v| v as i32) else {
+                let Some(num) = val.as_number() else {
                     return Err(DecodeError::Invalid(format!(
                         "Not a number for minecraft:max_damage: {val}"
                     )));
+                };
+                let n = match num.to_int() {
+                    NumConv::Ok(n) => n,
+                    NumConv::Unmodelled(why) => {
+                        return Err(DecodeError::Unmodelled(why.to_owned()));
+                    }
                 };
                 if n < 1 {
                     return Err(DecodeError::Invalid(format!(
@@ -1490,10 +1488,16 @@ pub(crate) fn decode_component_patch_json(
                 Value::Boxed(Boxed::Integer(n))
             }
             "minecraft:damage" | "minecraft:repair_cost" => {
-                let Some(n) = json_number_to_i64(val).map(|v| v as i32) else {
+                let Some(num) = val.as_number() else {
                     return Err(DecodeError::Invalid(format!(
                         "Not a number for {id}: {val}"
                     )));
+                };
+                let n = match num.to_int() {
+                    NumConv::Ok(n) => n,
+                    NumConv::Unmodelled(why) => {
+                        return Err(DecodeError::Unmodelled(why.to_owned()));
+                    }
                 };
                 if n < 0 {
                     return Err(DecodeError::Invalid(format!(
@@ -1538,10 +1542,11 @@ impl std::fmt::Display for DecodeError {
 
 pub(crate) fn decode_ingredient_json(
     host: &mut StdHost,
-    value: &serde_json::Value,
+    value: &crate::dfu_codec::DfuInput,
 ) -> Result<Value, DecodeError> {
+    use crate::dfu_codec::DfuInput;
     match value {
-        serde_json::Value::String(text) => {
+        DfuInput::String(text) => {
             if let Some(tag_raw) = text.strip_prefix('#') {
                 let Some(tag_id) = normalize_id(tag_raw) else {
                     return Err(DecodeError::Invalid(format!(
@@ -1561,7 +1566,7 @@ pub(crate) fn decode_ingredient_json(
                     .alloc_ingredient(IngredientSpec::Items(vec![id])))
             }
         }
-        serde_json::Value::Array(items) => {
+        DfuInput::Array(items) => {
             if items.is_empty() {
                 return Err(DecodeError::Invalid("List must have contents".into()));
             }
@@ -1606,16 +1611,11 @@ pub(crate) fn decode_non_air_item_id(host: &StdHost, raw: &str) -> Result<String
     Ok(id)
 }
 
-pub(crate) fn format_json_map(map: &serde_json::Map<String, serde_json::Value>) -> String {
-    serde_json::to_string(&serde_json::Value::Object(map.clone()))
-        .unwrap_or_else(|_| "{}".to_owned())
-}
-
 pub(crate) fn decode_item_stack_template_map(
     host: &mut StdHost,
-    map: &serde_json::Map<String, serde_json::Value>,
+    map: &crate::dfu_codec::DfuObject,
 ) -> crate::dfu_codec::DfuCodecResult<Value> {
-    use crate::dfu_codec::DfuCodecResult;
+    use crate::dfu_codec::{DfuCodecResult, NumConv};
     // Evaluate all three RecordCodecBuilder fields (`id`, `count`, `components`) in field order
     // and accumulate errors just like DFU's `ItemStackTemplate.MAP_CODEC`. `count` and
     // `components` are `optionalFieldOf` with defaults `1` and `EMPTY`, so they always produce
@@ -1626,7 +1626,7 @@ pub(crate) fn decode_item_stack_template_map(
 
     let item_id = match map.get("id").filter(|v| !v.is_null()) {
         None => {
-            invalid_errors.push(format!("No key id in MapLike[{}]", format_json_map(map)));
+            invalid_errors.push(format!("No key id in MapLike[{map}]"));
             None
         }
         Some(v) => match v.as_str() {
@@ -1655,16 +1655,24 @@ pub(crate) fn decode_item_stack_template_map(
     // keep partial value `1`.
     let count = match map.get("count").filter(|v| !v.is_null()) {
         None => 1,
-        Some(v) => match json_number_to_i64(v).map(|n| n as i32) {
+        Some(v) => match v.as_number() {
             None => {
                 invalid_errors.push(format!("Not a number: {v}"));
                 1
             }
-            Some(n) if !(1..=99).contains(&n) => {
-                invalid_errors.push(format!("Value must be within range [1;99]: {n}"));
-                1
-            }
-            Some(n) => n,
+            Some(num) => match num.to_int() {
+                NumConv::Unmodelled(why) => {
+                    if first_unmodelled.is_none() {
+                        first_unmodelled = Some(why.to_owned());
+                    }
+                    1
+                }
+                NumConv::Ok(n) if !(1..=99).contains(&n) => {
+                    invalid_errors.push(format!("Value must be within range [1;99]: {n}"));
+                    1
+                }
+                NumConv::Ok(n) => n,
+            },
         },
     };
 
@@ -1710,14 +1718,14 @@ pub(crate) fn decode_item_stack_template_map(
 
 pub(crate) fn decode_item_stack_template_json(
     host: &mut StdHost,
-    value: &serde_json::Value,
+    value: &crate::dfu_codec::DfuInput,
 ) -> crate::dfu_codec::DfuCodecResult<Value> {
-    use crate::dfu_codec::DfuCodecResult;
+    use crate::dfu_codec::{DfuCodecResult, DfuInput};
     // `ItemStackTemplate.CODEC = Codec.withAlternative(MAP_CODEC.codec(), Item.CODEC, ItemStackTemplate::new)`
     // (`EitherCodec`): try object form first, then string item-id form; on dual error prefer a
     // partial from first (then second), else format DFU's combined `EitherCodec` message.
     let first = match value {
-        serde_json::Value::Object(map) => decode_item_stack_template_map(host, map),
+        DfuInput::Object(map) => decode_item_stack_template_map(host, map),
         _ => DfuCodecResult::Error {
             message: format!("Not a JSON object: {value}"),
             partial: None,
@@ -1729,7 +1737,7 @@ pub(crate) fn decode_item_stack_template_json(
         DfuCodecResult::Error { message, partial } => (message, partial),
     };
     let second = match value {
-        serde_json::Value::String(raw_id) => match decode_non_air_item_id(host, raw_id) {
+        DfuInput::String(raw_id) => match decode_non_air_item_id(host, raw_id) {
             Ok(item_id) => DfuCodecResult::Ok(host.recipes.alloc_template(TemplateData::bound(
                 item_id,
                 1,
@@ -1771,12 +1779,12 @@ pub(crate) fn decode_item_stack_template_json(
 
 pub(crate) fn decode_common_info_map(
     host: &mut StdHost,
-    map: &serde_json::Map<String, serde_json::Value>,
+    map: &crate::dfu_codec::DfuObject,
 ) -> Result<Value, DecodeError> {
     // `Codec.BOOL.optionalFieldOf("show_notification", true)`: JSON `null` = absent/default.
     let show_notification = match map.get("show_notification").filter(|v| !v.is_null()) {
         None => true,
-        Some(serde_json::Value::Bool(b)) => *b,
+        Some(crate::dfu_codec::DfuInput::Bool(b)) => *b,
         Some(other) => {
             return Err(DecodeError::Invalid(format!(
                 "Not a boolean for show_notification: {other}"
@@ -3447,15 +3455,21 @@ pub(crate) fn ensure_recipes_loaded<H: Host>(
     let mut skipped_recipe_ids = BTreeSet::new();
 
     for (recipe_id, (source_pack, bytes)) in recipe_entries {
-        let parsed: serde_json::Value = match serde_json::from_slice(&bytes) {
-            Ok(v) => v,
-            Err(err) => {
-                errors.push((
-                    recipe_id,
-                    format!("[{source_pack}] invalid recipe JSON: {err}"),
-                ));
-                continue;
-            }
+        let parsed = match std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(crate::dfu_codec::DfuInput::parse_strict_json_str)
+        {
+            Some(input) => input,
+            None => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(v) => crate::dfu_codec::DfuInput::from_serde(&v),
+                Err(err) => {
+                    errors.push((
+                        recipe_id,
+                        format!("[{source_pack}] invalid recipe JSON: {err}"),
+                    ));
+                    continue;
+                }
+            },
         };
         let Some(obj) = parsed.as_object() else {
             errors.push((
@@ -3464,7 +3478,7 @@ pub(crate) fn ensure_recipes_loaded<H: Host>(
             ));
             continue;
         };
-        let Some(raw_type) = obj.get("type").and_then(serde_json::Value::as_str) else {
+        let Some(raw_type) = obj.get("type").and_then(crate::dfu_codec::DfuInput::as_str) else {
             errors.push((
                 recipe_id,
                 format!("[{source_pack}] missing recipe serializer type"),
@@ -3487,7 +3501,7 @@ pub(crate) fn ensure_recipes_loaded<H: Host>(
         };
 
         let before_decode = runtime.host.counted_unknown_calls();
-        let decode_result = crate::dfu_codec::decode_map_json(runtime, map_codec, obj)?;
+        let decode_result = crate::dfu_codec::decode_map_input(runtime, map_codec, obj)?;
         let decode_counted = runtime.host.counted_unknown_calls() != before_decode;
         let outcome = if decode_counted {
             Err(DecodeError::Unmodelled(

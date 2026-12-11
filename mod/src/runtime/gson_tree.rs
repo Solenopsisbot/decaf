@@ -353,7 +353,7 @@ impl Num {
 }
 
 /// `Long.parseLong(text)` for the texts it accepts, `None` for the rest.
-fn java_long(text: &str) -> Option<i64> {
+pub(crate) fn java_long(text: &str) -> Option<i64> {
     let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -363,7 +363,7 @@ fn java_long(text: &str) -> Option<i64> {
 
 /// The parts of a JSON number token: sign, integer digits, fraction digits,
 /// exponent. `None` when `text` is not one.
-fn json_number(text: &str) -> Option<(bool, &str, &str, i64)> {
+pub(crate) fn json_number(text: &str) -> Option<(bool, &str, &str, i64)> {
     let bytes = text.as_bytes();
     let mut pos = 0;
     let negative = bytes.first() == Some(&b'-');
@@ -431,7 +431,7 @@ fn json_number(text: &str) -> Option<(bool, &str, &str, i64)> {
 /// `NumberLimits.parseBigDecimal` runs first and raises its two
 /// `NumberFormatException`s. `Ok(None)` is a text this model does not parse
 /// (not a JSON number): the caller counts the call.
-fn big_decimal_low_bits(text: &str) -> Result<Option<u64>, NativeError> {
+pub(crate) fn big_decimal_low_bits(text: &str) -> Result<Option<u64>, NativeError> {
     if text.encode_utf16().count() > MAX_NUMBER_STRING_LENGTH {
         let prefix: String = text.chars().take(30).collect();
         return Err(thrown(
@@ -443,8 +443,8 @@ fn big_decimal_low_bits(text: &str) -> Result<Option<u64>, NativeError> {
         return Ok(None);
     };
     // `BigDecimal`'s scale is the fraction length minus the exponent.
-    let scale = fraction.len() as i64 - exponent;
-    if scale.abs() >= MAX_NUMBER_STRING_LENGTH as i64 {
+    let scale = (fraction.len() as i64).saturating_sub(exponent);
+    if scale.unsigned_abs() >= MAX_NUMBER_STRING_LENGTH as u64 {
         return Err(thrown(
             "java/lang/NumberFormatException",
             Some(format!("Number has unsupported scale: {text}")),

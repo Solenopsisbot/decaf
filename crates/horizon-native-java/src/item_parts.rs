@@ -712,18 +712,18 @@ fn decode_component<H: Host>(
     type_value: &Value,
     nbt: &Nbt,
 ) -> Result<Option<Value>, NativeError> {
-    let json = component_codec(rt, type_value).and_then(|codec| {
+    let input = component_codec(rt, type_value).and_then(|codec| {
         let shape = crate::dfu_codec::codec_nbt_shape(&codec)?;
-        Some((codec, crate::dfu_codec::codec_json_from_nbt(&shape, nbt)?))
+        Some((codec, crate::dfu_codec::codec_input_from_nbt(&shape, nbt)?))
     });
-    let Some((codec, json)) = json else {
+    let Some((codec, input)) = input else {
         rt.host
             .unknown_operand_call(&component_unknown(component, "decode"))?;
         return Ok(None);
     };
-    match crate::dfu_codec::decode_value_json(rt, &codec, &json)? {
+    match crate::dfu_codec::decode_value_input(rt, &codec, &input)? {
         crate::DfuCodecResult::Ok(value) => Ok(Some(value)),
-        // `decode_value_json` counted an unmodelled codec itself; a DFU error on data the game
+        // `decode_value_input` counted an unmodelled codec itself; a DFU error on data the game
         // stored is a value vanilla's `NbtOps` would have refused with its own message.
         crate::DfuCodecResult::Error { .. } => {
             rt.host

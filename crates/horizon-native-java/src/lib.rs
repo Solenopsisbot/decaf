@@ -29702,7 +29702,11 @@ impl NativeJar {
         }
     }
 
-    /// Decode a JSON value through a modelled DFU `Codec` handle constructed by this jar.
+    /// Decode a pre-parsed JSON value through a modelled DFU `Codec` handle constructed by this jar.
+    ///
+    /// Prefer [`Self::decode_dfu_codec_json_str`] when raw JSON text is available: `serde_json::Value`
+    /// discards exact decimal spelling for floats, so ambiguous `f32` rounding midpoints and
+    /// pre-parsed floats passed to integer codecs are counted rather than guessed.
     pub fn decode_dfu_codec_json<H: Host>(
         &self,
         codec: &Value,
@@ -29712,6 +29716,55 @@ impl NativeJar {
         let mut outcome: Option<DfuCodecResult<Value>> = None;
         self.with_persistent_runtime(host, std::slice::from_ref(codec), |runtime| {
             let res = dfu_codec::decode_value_json(runtime, codec, json)?;
+            let rooted = match &res {
+                DfuCodecResult::Ok(v)
+                | DfuCodecResult::Error {
+                    partial: Some(v), ..
+                } => v.clone(),
+                _ => Value::Void,
+            };
+            outcome = Some(res);
+            Ok(rooted)
+        })?;
+        Ok(outcome.unwrap_or_else(|| DfuCodecResult::Unmodelled("no decode outcome".into())))
+    }
+
+    /// Decode a raw JSON document through a modelled DFU `Codec` handle constructed by this jar,
+    /// matching DFU `JsonOps.INSTANCE` + Gson `LazilyParsedNumber` (single-rounded `Float.parseFloat`
+    /// and exact `BigDecimal` low-bit integer conversions).
+    pub fn decode_dfu_codec_json_str<H: Host>(
+        &self,
+        codec: &Value,
+        raw_json: &str,
+        host: &mut H,
+    ) -> Result<DfuCodecResult<Value>, NativeError> {
+        let mut outcome: Option<DfuCodecResult<Value>> = None;
+        self.with_persistent_runtime(host, std::slice::from_ref(codec), |runtime| {
+            let res = dfu_codec::decode_value_json_str(runtime, codec, raw_json)?;
+            let rooted = match &res {
+                DfuCodecResult::Ok(v)
+                | DfuCodecResult::Error {
+                    partial: Some(v), ..
+                } => v.clone(),
+                _ => Value::Void,
+            };
+            outcome = Some(res);
+            Ok(rooted)
+        })?;
+        Ok(outcome.unwrap_or_else(|| DfuCodecResult::Unmodelled("no decode outcome".into())))
+    }
+
+    /// Decode an NBT tag through a modelled DFU `Codec` handle constructed by this jar,
+    /// matching MC 26.3's `NbtOps.INSTANCE` (`NumericTag.box()` conversions and `ByteTag` booleans).
+    pub fn decode_dfu_codec_nbt<H: Host>(
+        &self,
+        codec: &Value,
+        nbt: &Nbt,
+        host: &mut H,
+    ) -> Result<DfuCodecResult<Value>, NativeError> {
+        let mut outcome: Option<DfuCodecResult<Value>> = None;
+        self.with_persistent_runtime(host, std::slice::from_ref(codec), |runtime| {
+            let res = dfu_codec::decode_value_nbt(runtime, codec, nbt)?;
             let rooted = match &res {
                 DfuCodecResult::Ok(v)
                 | DfuCodecResult::Error {
