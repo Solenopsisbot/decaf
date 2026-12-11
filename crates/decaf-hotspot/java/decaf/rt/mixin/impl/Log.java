@@ -38,8 +38,8 @@ import org.spongepowered.asm.logging.LoggerAdapterAbstract;
  * The other {@code ILogger} members ({@code debug}, {@code info}, ... and {@code catching(Throwable)})
  * are {@code LoggerAdapterAbstract}'s, shared code that calls these. What Fabric's Log4j handler
  * then does with a logged exception (rendering its stack trace, causes and suppressed
- * exceptions) can run a mod's overrides; a logged exception whose chain has a class the boot
- * loader did not define is counted instead, as is a null throwable to {@code catching} or
+ * exceptions) can run a mod's overrides; a logged exception whose chain has a mod's class (one
+ * neither the JDK nor the host's libraries define) is counted instead, as is a null throwable to {@code catching} or
  * {@code throwing} (the JDK's NullPointerException text names Fabric's frame).
  *
  * <p>Warnings and errors go to the host console sink ({@link Boundary#console}), never the
@@ -162,10 +162,21 @@ final class Log extends LoggerAdapterAbstract {
         write(level == null ? Level.INFO : level, message, t);
     }
 
-    /** Whether {@code t}, its causes and suppressed exceptions are all of boot-loader classes. */
+    /**
+     * Whether {@code t}, its causes and suppressed exceptions are all of trusted classes: the
+     * JDK's, or the host's own libraries (Mixin logs its own exceptions here), defined by this
+     * class's loader or one of its parents. A mod's class is defined by a mod loader below it.
+     */
+    private static boolean trusted(ClassLoader loader) {
+        for (ClassLoader l = Log.class.getClassLoader(); l != null; l = l.getParent()) {
+            if (l == loader) return true;
+        }
+        return loader == null;
+    }
+
     private static boolean bootChain(Throwable t, java.util.Set<Throwable> seen) {
         if (t == null || !seen.add(t)) return true;
-        if (t.getClass().getClassLoader() != null) return false;
+        if (!trusted(t.getClass().getClassLoader())) return false;
         if (!bootChain(t.getCause(), seen)) return false;
         for (Throwable s : t.getSuppressed()) {
             if (!bootChain(s, seen)) return false;

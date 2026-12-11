@@ -139,12 +139,13 @@ public final class FileStreams {
         }
         if (type == null) return type;
         if (type.getEnclosingClass() != FileStreams.class) {
-            // Review r19 B2: any other class of Decaf's runtime a mod can hold (the Mixin
-            // service and its logger, `decaf.rt.mixin.impl.*`; the logging configuration;
-            // a lambda of the runtime's) would leak a `decaf.` name: counted. Placeholders
-            // stand for a counted call already, and keep their own class.
-            String name = type.getName();
-            if (name.startsWith("decaf.") && !name.startsWith("decaf.rt.placeholder.")) {
+            // Review r19 B2: the Mixin service and its logger (`decaf.rt.mixin.impl.*`), which
+            // `MixinService.getService()` and `getLogger` hand mods uncounted, would leak a
+            // `decaf.` name where Fabric's are `MixinServiceKnot`/`MixinLogger`: counted.
+            // (Other `decaf.` classes a mod can reach are other lanes' documented residuals,
+            // e.g. the bridge's `decaf.impl.carrier.*` carriers; placeholders and
+            // `decaf.rt.Refused` only follow a counted call.)
+            if (type.getName().startsWith("decaf.rt.mixin.impl.")) {
                 return (Class<?>) Boundary.counted("java/lang/Object", "getClass", "()Ljava/lang/Class;", Class.class);
             }
             return type;

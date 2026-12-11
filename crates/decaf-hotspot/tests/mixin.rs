@@ -3197,15 +3197,28 @@ fn mixin_api_for_mods_is_gated() {
     assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
     // `getClass` on either would name a `decaf.` class: counted, and refused at its return
     // (a `Class` has no placeholder).
-    for stage in ["loggerclass", "serviceclass"] {
+    // (On the service the call's owner is `IMixinService`, whose other members count.)
+    for (stage, member) in [
+        (
+            "loggerclass",
+            "java/lang/Object#getClass()Ljava/lang/Class;",
+        ),
+        (
+            "serviceclass",
+            "org/spongepowered/asm/service/IMixinService#getClass()Ljava/lang/Class;",
+        ),
+    ] {
         let report = rt.launch(&[&jar], stage, true, "");
         assert_eq!(report["verdict"], "refused", "{stage}: {report}");
         assert_eq!(
             report["unknown_host_calls"],
-            json!([["java/lang/Object#getClass()Ljava/lang/Class;", 1]]),
+            json!([[member, 1]]),
             "{stage}: {report}"
         );
-        assert!(!report.to_string().contains("class=decaf."), "{stage}: {report}");
+        assert!(
+            !report.to_string().contains("class=decaf."),
+            "{stage}: {report}"
+        );
     }
     // Formatting as Fabric's `MixinLogger` does: an INFO message's arguments (and a null
     // level's, which is INFO) are formatted, a DEBUG one's never are; `\{}` is a literal.
