@@ -433,6 +433,13 @@ unshare -rn env -u RUST_MIN_STACK -u RUSTC_WRAPPER cargo test --locked --offline
   --manifest-path "$spike/Cargo.toml" --test fabric_runes -- --ignored --nocapture
 ```
 
+The test is `#[ignore]`d because its inputs are external, so neither `cargo test` nor CI runs it. `crates/decaf-hotspot/scripts/gate_runes.sh` is the committed gate that does. Every review gate of a decaf-hotspot change runs it in agentbox from the checkout root, with `RUNES_JAR` naming the Runes 1.3.2 jar. The script builds the tree unless `DECAF_FABRIC_CP` is already set. It downloads the pinned Fabric shim release (`SHIM_ARCHIVES`, SHA-256 checked) and the pinned Fabric API jar, then runs `--test fabric_runes -- --ignored` under `unshare -rn`. It fails rather than skips in each of these cases:
+
+- `RUNES_JAR` is unset;
+- an input does not match its pin;
+- the test fails;
+- the output says `skipped:`.
+
 ### Native stack
 
 Release Runes passed **3/3 at `-Xss1m` and 3/3 at `-Xss512k`** with the shared H3 surface and H1 VM. Every run completed three entrypoints and reproduced all 17 interpreter registrations. H3's follow-up starts the VM on a Rust worker with a 32 MiB native stack. These results exercise the Java stack options on that runtime. The H1 base before this worker change separately passed 3/3 at each size with the full H3 surface. Earlier focused and spike-corpus tests also passed at both sizes and with the full lowmem profile. Diagnostic repeats on the original launcher confirmed 1,024 KiB and 512 KiB on the attached launcher thread. The observed 1 MiB segfault occurred only in the unoptimized build. H1 supplies the debug `-Xss4m` guard.

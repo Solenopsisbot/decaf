@@ -94,6 +94,23 @@ pub(super) fn phase_json(
     json!({"stage": stage, "failures": failures, "registrations": registrations, "events": events})
 }
 
+/// The stage a refused census names (r21 re-review FU2): `hotspot_parity.py`'s `normalize`
+/// makes a phase-less refusal's stage and reason the stop, and refuses a refused census
+/// without a stage. A refused report (a mutated `facts.bin`, a jar changed on disk) is
+/// `report`; no entrypoint at all is `discover`, the bare refusal. Entrypoints that failed
+/// are stops their phase already names, so the census names no stage for them, as every
+/// census with phase stops does (`fabric_entrypoints`' `stage: null` launches). `None` too
+/// for a run that is not refused.
+fn refusal_stage(report_refused: bool, ran: usize, failures: usize) -> Option<&'static str> {
+    if report_refused {
+        Some("report")
+    } else if ran == 0 && failures == 0 {
+        Some("discover")
+    } else {
+        None
+    }
+}
+
 /// The report both loaders publish: the phases they ran, then the verdict,
 /// the counted calls and the host's final state.
 #[allow(clippy::too_many_arguments, reason = "one field per reported fact")]
@@ -134,10 +151,11 @@ fn census(
     } else {
         None
     };
+    let stage = refusal_stage(state.report_refused().is_some(), ran, failures.len());
     // The route-table bridge keeps the host in its backend.
     let registrations = verdict::registration_facts(state.backend.host());
     json!({
-        "schema_version": 2, "phases": phases,
+        "schema_version": 2, "phases": phases, "stage": stage,
         "bridge_diagnostics": state.refusals, "outside_context_refusals": outside,
         "missing_phases": missing,
         "verdict": match label { "ran-hollow" => "hollow", "ran-partial" => "partial", other => other },
@@ -328,6 +346,27 @@ fn warm_load(row: &Value, mut env: Option<&mut JNIEnv>) -> Result<Value, String>
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// Every phase-less refused census names its stage; a census whose phases name its stops,
+    /// or one that is not refused, names none (r21 re-review FU2).
+    #[test]
+    fn a_refused_census_names_its_stage() {
+        assert_eq!(refusal_stage(true, 3, 0), Some("report"));
+        assert_eq!(refusal_stage(true, 0, 0), Some("report"));
+        assert_eq!(refusal_stage(false, 0, 0), Some("discover"));
+        assert_eq!(refusal_stage(false, 0, 2), None);
+        assert_eq!(refusal_stage(false, 1, 0), None);
+        assert_eq!(refusal_stage(false, 2, 1), None);
+        // A refused verdict with no failure to name it always has a stage.
+        for (ran, failures) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            if verdict::verdict(ran, failures, 0) == "refused" && failures == 0 {
+                assert!(
+                    refusal_stage(false, ran, failures).is_some(),
+                    "ran {ran}, failures {failures}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn warm_worker_keeps_later_samples_after_a_bad_jar() {

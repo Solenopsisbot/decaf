@@ -2632,7 +2632,10 @@ pub(crate) enum Holding<'a> {
 ///
 /// Host handles answer it themselves ([`HostRef::same_object`]): a canonical kind's equal
 /// handles are one object (a serial per allocation, or a singleton), a non-canonical kind's
-/// only when they come from one construction. `null` is `null`. No host kind is a `String` or
+/// only when they come from one construction. `null` is not `==` any object, but two `null`s
+/// are not answered either (`None`): `Value::Ref(None)` also stands for a value the models
+/// lost, so two of them are no proof of one object, and a lookup by `null` must count (r21
+/// re-review FU1: `getKey(null)` answered a `null` registration's id). No host kind is a `String` or
 /// a box, so a handle is never one of those. A `String`, a box or a legacy `Ref` marker has
 /// no identity in its `Value`: two equal ones may be two objects (`new String("x")`,
 /// `Integer.valueOf(1000)` twice), so equal ones are `None`. Values of different shapes may
@@ -2641,7 +2644,7 @@ pub(crate) enum Holding<'a> {
 pub(crate) fn same_java_object(a: &Value, b: &Value) -> Option<bool> {
     match (a, b) {
         (Value::Host(a), Value::Host(b)) => a.same_object(b),
-        (Value::Ref(None), Value::Ref(None)) => Some(true),
+        (Value::Ref(None), Value::Ref(None)) => None,
         (Value::Ref(None), _) | (_, Value::Ref(None)) => Some(false),
         (Value::Host(_), _) | (_, Value::Host(_)) => Some(false),
         _ if a != b && std::mem::discriminant(a) == std::mem::discriminant(b) => Some(false),
@@ -8718,14 +8721,18 @@ impl StdHost {
             (!namespace.is_empty() && !path.is_empty()).then(|| format!("{namespace}:{path}"))
         })?;
         let value = args.get(value_index).cloned().unwrap_or(Value::Void);
+        // Every `register` overload ends in `MappedRegistry.register(key, value, info)`, whose
+        // first act is `Objects.requireNonNull(value)` (26.3): a `null` value throws there and
+        // registers nothing. The call stays counted, and nothing is recorded (r21 re-review
+        // FU1: the static overloads recorded `null`, and `getKey(null)` then answered its id).
+        if matches!(value, Value::Ref(None)) {
+            return None;
+        }
         // `MappedRegistry.register(ResourceKey, T, RegistrationInfo)` binds and returns a
         // `Holder$Reference<T>` with the same canonical identity as `registerForHolder`, `get`,
         // `wrapAsHolder`, and `Item.builtInRegistryHolder()`. Validate before mutating state
         // so an invalid key or null value stays counted without partial registration.
         let holder_return = if registration_info {
-            if matches!(value, Value::Ref(None)) {
-                return None;
-            }
             let holder = host_registry_holder::make_for_key(receiver?, &args[0], &value, true)?;
             Some(holder)
         } else {
@@ -18641,10 +18648,16 @@ impl Host for StdHost {
                         .to_owned(),
                 };
                 let (namespace, path) = identifier_parts(Self::argument(r, args, 1)?);
+                // A `null` supplier is NeoForge's `NullPointerException` when the event runs
+                // it, and registers nothing: counted, never recorded (r21 re-review FU1).
+                let supplier = Self::argument(r, args, 2)?;
+                if matches!(supplier, Value::Ref(None)) {
+                    return self.unknown_host_call(r);
+                }
                 self.registrations.push(RegistryEntry {
                     registry,
                     id: format!("{namespace}:{path}"),
-                    value: Self::argument(r, args, 2)?.clone(),
+                    value: supplier.clone(),
                     declaration: None,
                 });
                 Ok(Value::Void)

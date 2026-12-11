@@ -618,6 +618,45 @@ fn a_second_world_gets_a_new_player_list_and_new_players() {
             Some(format!("game/player/{UUID:032x}/1.0/42").as_str())
         );
 
+        // The in-game embedder names the kind each time a server listener runs, so the same kind
+        // said again mid-server is a no-op: nothing is swept, and the list, the player and the
+        // level cross as the very objects that crossed before, still held. The other kind is
+        // refused, and the kind said first stays (ingame-r5's question for r22).
+        with(|s| s.set_player_list_class(false))?;
+        let refused = with(|s| s.set_player_list_class(true)).unwrap_err();
+        assert!(refused.contains("IntegratedPlayerList"), "{refused}");
+        let list2_again = cross(env, &player_list(), PLAYER_LIST);
+        let player2_again = cross(env, &player(1, 0, 42), SERVER_PLAYER);
+        let level2_again = cross(env, &overworld(), SERVER_LEVEL);
+        assert_eq!(
+            list2_again.class, LIST,
+            "the other kind changed the list's class"
+        );
+        for (again, first, what) in [
+            (&list2_again, &list2, "list"),
+            (&player2_again, &player2, "player"),
+            (&level2_again, &level2, "level"),
+        ] {
+            assert!(
+                same(env, &again.object, &first.object),
+                "naming the same kind again let go of world 2's {what}"
+            );
+            assert_eq!(
+                again.counted, 0,
+                "world 2's {what} counted after the repeat"
+            );
+        }
+        assert!(
+            session_pinned(&player_list()),
+            "the repeat unpinned world 2's list"
+        );
+        assert_eq!(
+            pinned_life().as_deref(),
+            Some(format!("game/player/{UUID:032x}/1.0/42").as_str()),
+            "the repeat let go of world 2's player"
+        );
+        drop((list2_again, player2_again, level2_again));
+
         // World 2's player answers; world 1's, handed back, is refused, not answered from a
         // dead server.
         let hash = env

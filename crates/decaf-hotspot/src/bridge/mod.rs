@@ -5436,7 +5436,10 @@ fn list_tag_body<'l>(
     // After a real call whose index `get` refused: the list's `set`/`remove` did not throw
     // (a `List` whose `get` and `set` disagree), so the list changed. The real body's cast of
     // what it returned is a `checkcast` whose JVM message the bridge cannot spell, so a
-    // non-`Tag` there is refused, never answered.
+    // non-`Tag` there is refused, never answered. The refusal is counted: `decaf.rt.Refused`'s
+    // constructor logs itself into the session's refusals (`Boundary.logRefusal` →
+    // `log_refusal`), so a mod that catches it still leaves the verdict counted
+    // (`list_tag_tests`, `pathological`; r21 re-review FU4).
     macro_rules! cast_after {
         ($old:expr, $tag:expr, $member:literal) => {{
             if !act!(env.is_instance_of(&$old, $tag)) {

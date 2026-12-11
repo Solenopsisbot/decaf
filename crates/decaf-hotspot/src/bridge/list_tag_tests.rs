@@ -196,6 +196,41 @@ public final class Probe {
         return out.toString();
     }
 
+    /**
+     * A list whose `get` refuses every index while `set` and `remove` change it and hand back a
+     * non-`Tag` (r21 re-review FU4): the real body's `checkcast` would throw a
+     * `ClassCastException` the bridge cannot spell, so each is refused, and counted.
+     */
+    public static String pathological() throws ReflectiveOperationException {
+        // Raw, so no checkcast of its own stops "not a tag" before the bridge sees it (a typed
+        // `(Tag) (Object)` cast throws ClassCastException inside the list).
+        @SuppressWarnings({"rawtypes", "unchecked"})
+        List<Tag> odd = new java.util.AbstractList() {
+            public Object get(int i) { throw new IndexOutOfBoundsException("odd"); }
+            public int size() { return 1; }
+            public Object set(int i, Object e) { return "not a tag"; }
+            public Object remove(int i) { return "not a tag"; }
+        };
+        java.lang.reflect.Constructor<ListTag> make = ListTag.class.getDeclaredConstructor(List.class);
+        make.setAccessible(true);
+        ListTag t = make.newInstance(odd);
+        StringBuilder out = new StringBuilder();
+        try {
+            t.set(0, new StringTag("x"));
+            out.append("none");
+        } catch (Throwable e) {
+            out.append(e.getClass().getName());
+        }
+        out.append('|');
+        try {
+            t.remove(0);
+            out.append("none");
+        } catch (Throwable e) {
+            out.append(e.getClass().getName());
+        }
+        return out.toString();
+    }
+
     /** The `add(int, Object)` stub with an argument that is not a `Tag`. */
     public static String foreign() {
         ListTag t = new ListTag();
@@ -308,6 +343,17 @@ fn list_tag_runs_on_the_shims_own_list() {
             with(|s| s.raised.is_empty()),
             "refusals raised: {:?}",
             with(|s| s.raised.clone())
+        );
+        // A list that changed at an index its `get` refused, handing back a non-`Tag`: refused,
+        // and each refusal counted (`decaf.rt.Refused` logs itself into the session's
+        // refusals when it is made), not only raised (r21 re-review FU4).
+        let refusals = with(|s| s.refusals.len());
+        assert_eq!(probe("pathological"), "decaf.rt.Refused|decaf.rt.Refused");
+        assert_eq!(
+            with(|s| s.refusals.len()) - refusals,
+            2,
+            "a cast_after refusal was not counted: {:?}",
+            with(|s| s.refusals.clone())
         );
         // A cast the real method fails on is the route's: counted, and the list unchanged.
         assert_eq!(probe("foreign"), "size=0");
