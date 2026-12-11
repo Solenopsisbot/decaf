@@ -4148,6 +4148,23 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
         ),
         why: "final, super=Object, ifaces=[FeatureElement] (a shim, so its isEnabled default routes); toString is a shim bridge stub (host-answered id); equals/hashCode are Object identity in the 26.3 server jar and NeoForge 26.3.0.101's patched one",
     },
+    // `BuiltInRegistries.*` (and `NeoForgeRegistries.*` on NeoForge). Both registry classes
+    // inherit `Iterable#forEach` and `#spliterator` from the JDK, as the real classes do
+    // ([`REAL_INHERITED_DEFAULTS`]).
+    ExactShimEntry {
+        class: "net/minecraft/core/MappedRegistry",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned iff a BuiltInRegistries.* (or NeoForgeRegistries.* on NeoForge) static final registry; any other registry is unpinned",
+        ),
+        why: "super=Object (BaseMappedRegistry, a NeoForge shim, on NeoForge); toString is a shim bridge stub; equals/hashCode are Object identity in 26.3 and NeoForge 26.3.0.101; non-shim defaults only Iterable#forEach/#spliterator, which the real class inherits too",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/core/DefaultedMappedRegistry",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned iff a BuiltInRegistries.* (or NeoForgeRegistries.* on NeoForge) static final registry; any other registry is unpinned",
+        ),
+        why: "super=MappedRegistry; toString is MappedRegistry's shim bridge stub; equals/hashCode are Object identity in 26.3 and NeoForge 26.3.0.101; non-shim defaults only Iterable#forEach/#spliterator, which the real class inherits too",
+    },
     ExactShimEntry {
         class: "net/neoforged/neoforge/attachment/AttachmentType",
         pin: PinPolicy::WhenHostStronglyReachable(
@@ -4569,6 +4586,31 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
         ),
         why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
     },
+];
+
+/// Non-shim interface defaults an allow-listed class may inherit, because the real class
+/// inherits the very same default: the method resolves to the JDK interface's own body in the
+/// real game too, so running it on the shim (where it calls the shim's routed methods, as it
+/// calls the real class's) is what the game runs. Each row was checked by reflection over the
+/// real 26.3 server jar and NeoForge 26.3.0.101's patched one (`Class#getMethod` resolving to
+/// the interface). `B4B5Scanner.auditAllowlist` refuses every other non-shim default.
+// Only the audits read it (B4B5Scanner.auditAllowlist and the lock tests); nothing at run time.
+#[cfg(test)]
+pub(crate) const REAL_INHERITED_DEFAULTS: &[(&str, &[&str])] = &[
+    (
+        "net/minecraft/core/MappedRegistry",
+        &[
+            "java/lang/Iterable#forEach",
+            "java/lang/Iterable#spliterator",
+        ],
+    ),
+    (
+        "net/minecraft/core/DefaultedMappedRegistry",
+        &[
+            "java/lang/Iterable#forEach",
+            "java/lang/Iterable#spliterator",
+        ],
+    ),
 ];
 
 /// Look up an exact-shim entry by exact string equality (rejects non-canonical spellings such as
@@ -5729,12 +5771,36 @@ mod lock_tests {
             };
             assert!(!pin_why.is_empty(), "{}", entry.class);
         }
-        // Unverified, non-canonical ($+1 / $01), or unguarded-default classes (including
-        // MappedRegistry/DefaultedMappedRegistry, whose frozen 70d9b323f shims inherit
-        // Iterable#spliterator and Iterable#forEach defaults) must be rejected.
-        for rejected in [
+        // The registries are verified (r21): the only non-shim defaults they inherit are the
+        // ones the real classes inherit too, and each is listed. The list is exactly what
+        // reflection over the real 26.3 classes resolves to Iterable's own defaults; anything
+        // else would let a shim default leak (the bench scan proves it on the shipped jar).
+        for registry in [
             "net/minecraft/core/MappedRegistry",
             "net/minecraft/core/DefaultedMappedRegistry",
+        ] {
+            assert!(super::is_verified_exact_shim(registry), "{registry}");
+            let listed = super::REAL_INHERITED_DEFAULTS
+                .iter()
+                .find(|(class, _)| *class == registry)
+                .map(|(_, defaults)| *defaults);
+            assert_eq!(
+                listed,
+                Some(
+                    &[
+                        "java/lang/Iterable#forEach",
+                        "java/lang/Iterable#spliterator"
+                    ][..]
+                ),
+                "{registry}: its inherited defaults"
+            );
+        }
+        // Every exemption names an allow-listed class.
+        for (class, _) in super::REAL_INHERITED_DEFAULTS {
+            assert!(super::is_verified_exact_shim(class), "{class}");
+        }
+        // Unverified, non-canonical ($+1 / $01), or unguarded-default classes must be rejected.
+        for rejected in [
             "net/minecraft/util/StringRepresentable$EnumCodec",
             "com/mojang/serialization/MapCodec$MapCodecCodec",
             "com/mojang/serialization/Codec$RecursiveCodec",
@@ -5924,9 +5990,11 @@ mod door_host_epoch_tests {
 #[cfg(test)]
 mod game_rule_tests;
 #[cfg(test)]
-mod util_make_tests;
-#[cfg(test)]
 mod level_hash_tests;
+#[cfg(test)]
+mod registry_tests;
+#[cfg(test)]
+mod util_make_tests;
 
 #[cfg(test)]
 mod session_pin_tests {

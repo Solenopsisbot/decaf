@@ -1777,6 +1777,13 @@ public final class B4B5Scanner {
     }
 
     private static void checkNoUnguardedNonShimDefaults(Class<?> cls, String internal, String label) {
+        checkNoUnguardedNonShimDefaults(cls, internal, label, Set.of());
+    }
+
+    /** As above, except the defaults in {@code realInherited} ("iface#name", internal names):
+     * the ones the real class inherits too (bridge::REAL_INHERITED_DEFAULTS). */
+    private static void checkNoUnguardedNonShimDefaults(Class<?> cls, String internal, String label,
+            Set<String> realInherited) {
         ArrayDeque<Class<?>> q = new ArrayDeque<>();
         Set<Class<?>> seenIfaces = new HashSet<>();
         for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
@@ -1792,7 +1799,8 @@ public final class B4B5Scanner {
             if (Carriers.isShim(iface)) continue;
             for (Method m : iface.getDeclaredMethods()) {
                 int mm = m.getModifiers();
-                if (m.isDefault() && !Modifier.isStatic(mm) && !Modifier.isPrivate(mm)) {
+                if (m.isDefault() && !Modifier.isStatic(mm) && !Modifier.isPrivate(mm)
+                        && !realInherited.contains(iface.getName().replace('.', '/') + "#" + m.getName())) {
                     throw new AssertionError("Allowlist " + label + " shim leaked default: "
                             + internal + " -> " + iface.getName() + "#" + m.getName());
                 }
@@ -1801,6 +1809,17 @@ public final class B4B5Scanner {
     }
 
     public static void auditAllowlist(String[] objOverridden, String[] identityObject) {
+        auditAllowlist(objOverridden, identityObject, new String[0]);
+    }
+
+    /** {@code realInherited}: "class|iface#name" rows of bridge::REAL_INHERITED_DEFAULTS. */
+    public static void auditAllowlist(String[] objOverridden, String[] identityObject,
+            String[] realInherited) {
+        java.util.Map<String, Set<String>> exempt = new java.util.HashMap<>();
+        for (String row : realInherited) {
+            String[] parts = row.split("\\|", 2);
+            exempt.computeIfAbsent(parts[0], k -> new HashSet<>()).add(parts[1]);
+        }
         int checkedObj = 0;
         int checkedIdent = 0;
         for (String internal : objOverridden) {
@@ -1854,7 +1873,8 @@ public final class B4B5Scanner {
                     throw new AssertionError("Allowlist identity shim non-shim super: " + internal + " -> " + s.getName());
                 }
             }
-            checkNoUnguardedNonShimDefaults(cls, internal, "identity");
+            checkNoUnguardedNonShimDefaults(cls, internal, "identity",
+                    exempt.getOrDefault(internal, Set.of()));
         }
         // Explicitly assert FMLLoader (if present in this pack) is rejected by isSafeFinalShim
         // (it inherits Object's toString/equals/hashCode, so it is only admitted via
@@ -2374,17 +2394,30 @@ public final class B4B5Scanner {
                     .iter()
                     .map(|e| e.class)
                     .collect();
+                let inherited: Vec<String> = super::super::REAL_INHERITED_DEFAULTS
+                    .iter()
+                    .flat_map(|(class, defaults)| {
+                        defaults.iter().map(move |d| format!("{class}|{d}"))
+                    })
+                    .collect();
+                let inherited: Vec<&str> = inherited.iter().map(String::as_str).collect();
                 let obj_arr = make_arr(env, &str_cls, &obj_classes);
                 let ident_arr = make_arr(env, &str_cls, &ident_classes);
+                let inherited_arr = make_arr(env, &str_cls, &inherited);
                 env.call_static_method(
                     "decaf/rt/B4B5Scanner",
                     "auditAllowlist",
-                    "([Ljava/lang/String;[Ljava/lang/String;)V",
-                    &[JValue::Object(&obj_arr), JValue::Object(&ident_arr)],
+                    "([Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)V",
+                    &[
+                        JValue::Object(&obj_arr),
+                        JValue::Object(&ident_arr),
+                        JValue::Object(&inherited_arr),
+                    ],
                 )
                 .map_err(|_| crate::java_error(env))?;
                 env.delete_local_ref(obj_arr).unwrap();
                 env.delete_local_ref(ident_arr).unwrap();
+                env.delete_local_ref(inherited_arr).unwrap();
 
                 let ext_refs: Vec<&str> = external_shims.iter().map(String::as_str).collect();
                 let arr = make_arr(env, &str_cls, &ext_refs);
