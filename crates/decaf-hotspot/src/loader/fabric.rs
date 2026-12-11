@@ -260,6 +260,16 @@ fn raise_open_file_limit() {
     }
 }
 
+fn resolve_worker_count(items: usize) -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::env::var("DECAF_RESOLVE_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(cores)
+        .min(items)
+        .max(1)
+}
+
 /// Scale-2: `NativeJar::from_path` for every root, on all cores, in `paths` order. Parsing
 /// runs no mod code and shares only the interpreter's thread-safe text interner, so each jar
 /// is what a sequential parse gives; the caller still meets the results in order, so the
@@ -273,41 +283,42 @@ fn parse_roots(paths: &[String]) -> Vec<Result<NativeJar, String>> {
     if lazy {
         raise_open_file_limit();
     }
+    let parse_one = |path: &str| {
+        if lazy {
+            NativeJar::from_path_lazy(Path::new(path))
+        } else {
+            NativeJar::from_path(Path::new(path))
+        }
+        .map_err(|e| format!("{path}: {e}"))
+    };
+    let workers = resolve_worker_count(paths.len());
+    if workers <= 1 {
+        return paths.iter().map(|p| parse_one(p)).collect();
+    }
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
-    // `DECAF_RESOLVE_THREADS` caps the workers (1 parses on this thread's pace, one at a time).
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let workers = std::env::var("DECAF_RESOLVE_THREADS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(cores)
-        .min(paths.len())
-        .max(1);
     let next = AtomicUsize::new(0);
     let slots: Vec<Mutex<Option<Result<NativeJar, String>>>> =
         paths.iter().map(|_| Mutex::new(None)).collect();
+    let run_worker = || loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        let Some(path) = paths.get(i) else { break };
+        let jar = parse_one(path);
+        *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(jar);
+    };
     std::thread::scope(|scope| {
-        for _ in 0..workers {
+        // Spawn `workers - 1` extra threads and participate on this resolve thread so we
+        // avoid allocating an extra 32 MiB stack and glibc arena.
+        for _ in 1..workers {
             // Class parsing recurses through annotation values: the launcher's own stack, not
             // a default 2 MiB worker's.
             std::thread::Builder::new()
                 .name("decaf-parse".into())
                 .stack_size(32 << 20)
-                .spawn_scoped(scope, || {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(path) = paths.get(i) else { break };
-                        let jar = if lazy {
-                            NativeJar::from_path_lazy(Path::new(path))
-                        } else {
-                            NativeJar::from_path(Path::new(path))
-                        }
-                        .map_err(|e| format!("{path}: {e}"));
-                        *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(jar);
-                    }
-                })
+                .spawn_scoped(scope, run_worker)
                 .expect("spawn a parse worker");
         }
+        run_worker();
     });
     slots
         .into_iter()
@@ -315,6 +326,85 @@ fn parse_roots(paths: &[String]) -> Vec<Result<NativeJar, String>> {
             slot.into_inner()
                 .unwrap_or_else(|p| p.into_inner())
                 .expect("every root parsed")
+        })
+        .collect()
+}
+
+/// Move (or copy on cross-device fallback) each selected nested jar into `archives_dir` and
+/// parse it in parallel across cores, returning results in exact `nested` order so error
+/// reporting and provider ordering are identical to the serial loop.
+fn parse_nested(
+    nested: &[super::real::Nested],
+    url_base: usize,
+    archives_dir: &Path,
+    archives: &std::sync::Arc<Archives>,
+) -> Vec<Result<(PathBuf, NativeJar), Refusal>> {
+    if nested.is_empty() {
+        return Vec::new();
+    }
+    let lazy = lazy_jars();
+    let parse_one = |i: usize, item: &super::real::Nested| -> Result<(PathBuf, NativeJar), Refusal> {
+        let file = archives_dir.join(format!("{}.jar", url_base + i));
+        // `item.file` lives in `RealResolver`'s ephemeral 0700 folder on the same temp
+        // filesystem and is dropped right after this loop. Moving it avoids writing all
+        // nested jar bytes a second time; fall back to read+write if rename fails (e.g. EXDEV).
+        let bytes = if fs::rename(&item.file, &file).is_ok() {
+            fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?
+        } else {
+            let bytes =
+                fs::read(&item.file).map_err(|e| format!("{}: {e}", item.file.display()))?;
+            fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+            bytes
+        };
+        // lazyjars: the jar is read from the private copy so its entries stay on disk there;
+        // the copy lives in `archives`, which the plan keeps through the last callback and the
+        // jar's file source keeps until its last entry is dropped.
+        let jar = if lazy {
+            let keep: std::sync::Arc<dyn std::any::Any + Send + Sync> = archives.clone();
+            NativeJar::from_bytes_on_disk(&bytes, &file, Some(keep))
+        } else {
+            NativeJar::from_bytes(&bytes)
+        }
+        .map_err(|e| Refusal::at("load", format!("{}: {e}", item.origin)))?;
+        drop(bytes);
+        same_mod(&jar, &item.id, &item.version, &item.origin)?;
+        Ok((file, jar))
+    };
+    let workers = resolve_worker_count(nested.len());
+    if workers <= 1 {
+        return nested
+            .iter()
+            .enumerate()
+            .map(|(i, item)| parse_one(i, item))
+            .collect();
+    }
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<Result<(PathBuf, NativeJar), Refusal>>>> =
+        nested.iter().map(|_| Mutex::new(None)).collect();
+    let run_worker = || loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        let Some(item) = nested.get(i) else { break };
+        let res = parse_one(i, item);
+        *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(res);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            std::thread::Builder::new()
+                .name("decaf-parse-nested".into())
+                .stack_size(32 << 20)
+                .spawn_scoped(scope, run_worker)
+                .expect("spawn a nested parse worker");
+        }
+        run_worker();
+    });
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|p| p.into_inner())
+                .expect("every nested jar parsed")
         })
         .collect()
 }
@@ -564,12 +654,17 @@ fn presented_root_jars(root_paths: &[&str]) -> Vec<Option<FabricExactJar>> {
         .iter()
         .map(|path| Path::new(path).file_name()?.to_str())
         .collect();
+    let mut counts: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(names.len());
+    for name in names.iter().flatten() {
+        *counts.entry(name).or_default() += 1;
+    }
     root_paths
         .iter()
         .zip(&names)
         .map(|(path, name)| {
             let name = (*name)?;
-            if names.iter().filter(|other| **other == Some(name)).count() != 1 {
+            if counts.get(name).copied().unwrap_or(0) != 1 {
                 return None;
             }
             let file = fs::canonicalize(path).ok()?.to_str()?.to_owned();
@@ -756,23 +851,9 @@ fn resolve(
         exact_jars.iter().map(root_origin).collect();
     // The nested jars it selected, from Fabric's own extracted copies. The loader's own
     // MixinExtras is a builtin and not here; any other MixinExtras provider refuses below.
-    for nested in &selection.nested {
-        let bytes =
-            fs::read(&nested.file).map_err(|e| format!("{}: {e}", nested.file.display()))?;
-        let file = archives_dir.join(format!("{}.jar", urls.len()));
-        fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
-        // lazyjars: the jar is read from the private copy just written so its entries stay on
-        // disk there; the copy lives in `archives`, which the plan keeps through the last
-        // callback and the jar's file source keeps until its last entry is dropped.
-        let jar = if lazy_jars() {
-            let keep: std::sync::Arc<dyn std::any::Any + Send + Sync> = archives.clone();
-            NativeJar::from_bytes_on_disk(&bytes, &file, Some(keep))
-        } else {
-            NativeJar::from_bytes(&bytes)
-        }
-        .map_err(|e| Refusal::at("load", format!("{}: {e}", nested.origin)))?;
-        drop(bytes);
-        same_mod(&jar, &nested.id, &nested.version, &nested.origin)?;
+    let parsed_nested = parse_nested(&selection.nested, urls.len(), archives_dir, &archives);
+    for (nested, parsed) in selection.nested.iter().zip(parsed_nested) {
+        let (file, jar) = parsed?;
         urls.push(file.to_string_lossy().into_owned());
         origins.push(nested.origin.clone());
         providers.push(Cow::Owned(jar));
@@ -953,9 +1034,8 @@ fn resolve(
                 if !matches!(
                     skipped.reason,
                     MixinSkipReason::NotInConfig | MixinSkipReason::OtherSide
-                ) && providers
-                    .iter()
-                    .any(|p| p.contains_class(&skipped.target.owner))
+                ) && (primary.contains_class(&skipped.target.owner)
+                    || host.linked_classes().contains_key(&skipped.target.owner))
                 {
                     weave_counted.insert(skipped.target.owner.replace('/', "."));
                 }
@@ -1037,7 +1117,7 @@ fn resolve(
     // config plugins an entrypoint check runs both set them on the same host. Count a
     // Java load that can initialize a second copy until bootstrap itself runs on the JVM.
     for name in host.persistent_class_state_shared().1.iter() {
-        if providers.iter().any(|p| p.contains_class(name)) {
+        if primary.contains_class(name) || host.linked_classes().contains_key(name) {
             if bootstrap_state.contains(name) {
                 counted_classes.insert(name.replace('/', "."));
             } else {
