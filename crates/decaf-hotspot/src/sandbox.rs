@@ -4018,4 +4018,363 @@ mod tests {
         // SAFETY: the test has released bridge state and its only attachment.
         unsafe { owner.take().unwrap().destroy() }.unwrap();
     }
+
+    /// calls-r3 re-review M5 + M4: real in-process multi-session isolation inside a single JVM.
+    /// Verifies that pre-existing host keys modified by a mod, pre-existing host keys cleared by
+    /// a mod, and brand-new keys added by a mod are all restored exactly on both
+    /// `System.setProperties(null)` and session drop (`SystemProperties.reset()`), and that a
+    /// mod passing a colliding or throwing non-String key cannot mutate protected host keys or
+    /// abort `reset()` before Session 3 runs cleanly.
+    #[test]
+    fn multi_session_system_properties_isolation_in_one_jvm() {
+        if std::env::var_os("DECAF_M5_TEST_CHILD").is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sandbox::tests::multi_session_system_properties_isolation_in_one_jvm",
+                    "--nocapture",
+                ])
+                .env("DECAF_M5_TEST_CHILD", "1")
+                .env("DECAF_SPIKE_FACTS", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let rt = root.join("java/decaf/rt");
+        let workspace = root.parent().unwrap().parent().unwrap();
+        let scratch = Scratch(
+            workspace
+                .join("scratch")
+                .join(format!("m5-isolation-{}", std::process::id())),
+        );
+        let classes = scratch.0.join("runtime");
+        let mods = scratch.0.join("mod");
+        let src_dir = scratch.0.join("src/m5probe");
+        std::fs::create_dir_all(&classes).unwrap();
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let files = [rt.clone(), rt.join("sandbox"), rt.join("logging")]
+            .into_iter()
+            .flat_map(|dir| std::fs::read_dir(dir).unwrap())
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "java"))
+            .collect::<Vec<_>>();
+        let mut compile = vec!["--release", "25", "-d", classes.to_str().unwrap()];
+        compile.extend(files.iter().map(|p| p.to_str().unwrap()));
+        tool("javac", &compile);
+
+        let probe_src = src_dir.join("MultiSessionProbe.java");
+        std::fs::write(
+            &probe_src,
+            r#"package m5probe;
+
+public class MultiSessionProbe {
+    static final class CollidingKey {
+        @Override public int hashCode() { return "java.vendor".hashCode(); }
+        @Override public boolean equals(Object o) { return "java.vendor".equals(o); }
+    }
+
+    static final class ThrowingKey {
+        @Override public int hashCode() { throw new RuntimeException("m4-hash-boom"); }
+        @Override public boolean equals(Object o) { throw new RuntimeException("m4-eq-boom"); }
+    }
+
+    public static String mutateAllThree() {
+        // Condition 5: pre-existing host keys must not leak into a clean launch's overlay.
+        if (System.getProperty("decaf.m5.preexisting.mod") != null) {
+            throw new AssertionError("host preexisting.mod leaked into overlay");
+        }
+        if (System.getProperty("decaf.m5.preexisting.clr") != null) {
+            throw new AssertionError("host preexisting.clr leaked into overlay");
+        }
+        System.setProperty("decaf.m5.preexisting.mod", "changed-by-mod");
+        System.clearProperty("decaf.m5.preexisting.clr");
+        System.setProperty("decaf.m5.added", "added-by-mod");
+        return "mutated";
+    }
+
+    public static String resetViaSetPropertiesNull() {
+        System.setProperties(null);
+        if (System.getProperty("decaf.m5.added") != null) {
+            throw new AssertionError("added key survived setProperties(null)");
+        }
+        return "reset-null";
+    }
+
+    public static String mutateAgainBeforeDrop() {
+        System.setProperty("decaf.m5.preexisting.mod", "changed-before-drop");
+        System.clearProperty("decaf.m5.preexisting.clr");
+        System.setProperty("decaf.m5.added", "added-before-drop");
+        return "mutated-2";
+    }
+
+    public static String session2EvilKeys() {
+        System.setProperty("decaf.m5.s2.added", "s2-val");
+        try {
+            System.getProperties().put(new CollidingKey(), "evil");
+            throw new AssertionError("colliding key put must refuse");
+        } catch (Throwable ignored) {}
+        try {
+            System.getProperties().put(new ThrowingKey(), "evil");
+            throw new AssertionError("throwing key put must refuse");
+        } catch (Throwable ignored) {}
+        return "s2-done";
+    }
+
+    public static String session3Clean() {
+        if (System.getProperty("decaf.m5.added") != null) {
+            throw new AssertionError("s1 added leaked into s3");
+        }
+        if (System.getProperty("decaf.m5.s2.added") != null) {
+            throw new AssertionError("s2 added leaked into s3");
+        }
+        System.setProperty("decaf.m5.s3.clean", "ok");
+        if (!"ok".equals(System.getProperty("decaf.m5.s3.clean"))) {
+            throw new AssertionError("s3 clean write failed");
+        }
+        return "s3-clean";
+    }
+}
+"#,
+        )
+        .unwrap();
+        tool(
+            "javac",
+            &[
+                "--release",
+                "25",
+                "-d",
+                mods.to_str().unwrap(),
+                probe_src.to_str().unwrap(),
+            ],
+        );
+        let jar_path = scratch.0.join("m5.jar");
+        tool(
+            "jar",
+            &[
+                "--create",
+                "--file",
+                jar_path.to_str().unwrap(),
+                "-C",
+                mods.to_str().unwrap(),
+                ".",
+            ],
+        );
+        let facts_path = scratch.0.join("facts");
+        std::fs::write(&facts_path, "").unwrap();
+        let native_jar = NativeJar::from_path(&jar_path).unwrap();
+
+        let mut owner = None;
+        let (vm, _) = crate::create_vm(&mut owner, classes.to_str().unwrap()).unwrap();
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI locals and global references are released before detaching.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::register(&mut env).unwrap();
+
+        let set_host_prop = |env: &mut JNIEnv<'_>, key: &str, val: &str| {
+            let k = env.new_string(key).unwrap();
+            let v = env.new_string(val).unwrap();
+            env.call_static_method(
+                "java/lang/System",
+                "setProperty",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&k), JValue::Object(&v)],
+            )
+            .unwrap();
+        };
+        let get_host_prop = |env: &mut JNIEnv<'_>, key: &str| -> Option<String> {
+            let k = env.new_string(key).unwrap();
+            let v = env
+                .call_static_method(
+                    "java/lang/System",
+                    "getProperty",
+                    "(Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&k)],
+                )
+                .unwrap()
+                .l()
+                .unwrap();
+            if v.is_null() {
+                None
+            } else {
+                Some(env.get_string(&JString::from(v)).unwrap().into())
+            }
+        };
+
+        // Disable rewrite cache and pre-seed two host System properties before Session 1.
+        set_host_prop(&mut env, "decaf.rewrite.cache", "off");
+        set_host_prop(&mut env, "decaf.m5.preexisting.mod", "orig-mod");
+        set_host_prop(&mut env, "decaf.m5.preexisting.clr", "orig-clr");
+        let orig_vendor = get_host_prop(&mut env, "java.vendor").unwrap();
+        assert_eq!(get_host_prop(&mut env, "decaf.m5.added"), None);
+
+        let open_probe = |env: &mut JNIEnv<'_>| -> JClass<'_> {
+            let jars = crate::jstrings(env, &[jar_path.to_str().unwrap().to_owned()]).unwrap();
+            let facts = env.new_string(facts_path.to_str().unwrap()).unwrap();
+            env.call_static_method(
+                "decaf/rt/Driver",
+                "open",
+                "([Ljava/lang/String;Ljava/lang/String;)V",
+                &[JValue::Object(&jars), JValue::Object(&facts)],
+            )
+            .map_err(|_| crate::java_error(env))
+            .unwrap();
+            let cls_name = env.new_string("m5probe/MultiSessionProbe").unwrap();
+            let cls = env
+                .call_static_method(
+                    "decaf/rt/Driver",
+                    "classFor",
+                    "(Ljava/lang/String;)Ljava/lang/Class;",
+                    &[JValue::Object(&cls_name)],
+                )
+                .map_err(|_| crate::java_error(env))
+                .unwrap()
+                .l()
+                .unwrap();
+            JClass::from(cls)
+        };
+
+        // ---- Session 1: modify pre-existing, clear pre-existing, add new; verify both
+        //      System.setProperties(null) and Installation::drop restore all three exactly.
+        {
+            let _session1 =
+                bridge::install(bridge::State::new(seeded(&native_jar), Facts::default()));
+            let probe = open_probe(&mut env);
+            assert_eq!(
+                hotspot(&mut env, &probe, "mutateAllThree"),
+                Ok(Some("mutated".to_owned()))
+            );
+            assert_eq!(
+                get_host_prop(&mut env, "decaf.m5.preexisting.mod").as_deref(),
+                Some("changed-by-mod")
+            );
+            assert_eq!(get_host_prop(&mut env, "decaf.m5.preexisting.clr"), None);
+            assert_eq!(
+                get_host_prop(&mut env, "decaf.m5.added").as_deref(),
+                Some("added-by-mod")
+            );
+
+            // Mid-session System.setProperties(null) must restore host System.props immediately.
+            assert_eq!(
+                hotspot(&mut env, &probe, "resetViaSetPropertiesNull"),
+                Ok(Some("reset-null".to_owned()))
+            );
+            assert_eq!(
+                get_host_prop(&mut env, "decaf.m5.preexisting.mod").as_deref(),
+                Some("orig-mod"),
+                "setProperties(null) must restore modified host key"
+            );
+            assert_eq!(
+                get_host_prop(&mut env, "decaf.m5.preexisting.clr").as_deref(),
+                Some("orig-clr"),
+                "setProperties(null) must restore cleared host key"
+            );
+            assert_eq!(
+                get_host_prop(&mut env, "decaf.m5.added"),
+                None,
+                "setProperties(null) must remove added host key"
+            );
+
+            // Re-apply all three mutations before dropping Session 1.
+            assert_eq!(
+                hotspot(&mut env, &probe, "mutateAgainBeforeDrop"),
+                Ok(Some("mutated-2".to_owned()))
+            );
+            assert_eq!(
+                get_host_prop(&mut env, "decaf.m5.preexisting.mod").as_deref(),
+                Some("changed-before-drop")
+            );
+            assert_eq!(get_host_prop(&mut env, "decaf.m5.preexisting.clr"), None);
+            assert_eq!(
+                get_host_prop(&mut env, "decaf.m5.added").as_deref(),
+                Some("added-before-drop")
+            );
+            assert!(
+                bridge::with(|s| s.host.unknown_host_calls().is_empty()),
+                "session 1 must stay uncounted"
+            );
+        }
+        // Session 1 dropped -> Bridge.resetHandles() -> SystemProperties.reset().
+        assert_eq!(
+            get_host_prop(&mut env, "decaf.m5.preexisting.mod").as_deref(),
+            Some("orig-mod"),
+            "session drop must restore modified pre-existing host key"
+        );
+        assert_eq!(
+            get_host_prop(&mut env, "decaf.m5.preexisting.clr").as_deref(),
+            Some("orig-clr"),
+            "session drop must restore cleared pre-existing host key"
+        );
+        assert_eq!(
+            get_host_prop(&mut env, "decaf.m5.added"),
+            None,
+            "session drop must remove added host key"
+        );
+
+        // ---- Session 2: M4 colliding & throwing non-String keys must not corrupt java.vendor
+        //      or abort reset() for decaf.m5.s2.added.
+        {
+            let _session2 =
+                bridge::install(bridge::State::new(seeded(&native_jar), Facts::default()));
+            let probe = open_probe(&mut env);
+            assert_eq!(
+                hotspot(&mut env, &probe, "session2EvilKeys"),
+                Ok(Some("s2-done".to_owned()))
+            );
+            assert_eq!(
+                get_host_prop(&mut env, "java.vendor").as_deref(),
+                Some(orig_vendor.as_str()),
+                "colliding non-String key must never mutate host java.vendor"
+            );
+            assert_eq!(
+                get_host_prop(&mut env, "decaf.m5.s2.added").as_deref(),
+                Some("s2-val")
+            );
+        }
+        assert_eq!(
+            get_host_prop(&mut env, "decaf.m5.s2.added"),
+            None,
+            "session 2 drop must restore s2 key cleanly after throwing key attempt"
+        );
+        assert_eq!(
+            get_host_prop(&mut env, "java.vendor").as_deref(),
+            Some(orig_vendor.as_str())
+        );
+
+        // ---- Session 3: clean session in the same JVM sees zero leaked state and 0 counts.
+        {
+            let _session3 =
+                bridge::install(bridge::State::new(seeded(&native_jar), Facts::default()));
+            let probe = open_probe(&mut env);
+            assert_eq!(
+                hotspot(&mut env, &probe, "session3Clean"),
+                Ok(Some("s3-clean".to_owned()))
+            );
+            assert!(
+                bridge::with(|s| s.host.unknown_host_calls().is_empty()),
+                "session 3 must run completely clean"
+            );
+        }
+        assert_eq!(get_host_prop(&mut env, "decaf.m5.s3.clean"), None);
+        assert_eq!(
+            get_host_prop(&mut env, "decaf.m5.preexisting.mod").as_deref(),
+            Some("orig-mod")
+        );
+        assert_eq!(
+            get_host_prop(&mut env, "decaf.m5.preexisting.clr").as_deref(),
+            Some("orig-clr")
+        );
+
+        attachment.detach().unwrap();
+        // SAFETY: the test has released bridge state and its only attachment.
+        unsafe { owner.take().unwrap().destroy() }.unwrap();
+    }
 }

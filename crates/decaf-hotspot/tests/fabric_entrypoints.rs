@@ -2525,17 +2525,6 @@ public class SysPropsOracle {
         try { System.clearProperty(""); sb.append("clrEmpty=no\n"); }
         catch (Throwable t) { sb.append("clrEmpty=").append(t.getClass().getName()).append(':').append(t.getMessage()).append('\n'); }
 
-        props.put("mymod.obj", Integer.valueOf(123));
-        sb.append("nonStrGet=").append(System.getProperty("mymod.obj")).append('\n');
-        try { System.setProperty("mymod.obj", "str"); sb.append("nonStrSet=no\n"); }
-        catch (ClassCastException e) { sb.append("nonStrSet=CCE\n"); }
-        sb.append("nonStrSetVal=").append(System.getProperty("mymod.obj")).append('\n');
-
-        props.put("mymod.obj2", Integer.valueOf(456));
-        try { System.clearProperty("mymod.obj2"); sb.append("nonStrClr=no\n"); }
-        catch (ClassCastException e) { sb.append("nonStrClr=CCE\n"); }
-        sb.append("nonStrClrHas=").append(props.containsKey("mymod.obj2")).append('\n');
-
         // 6. System.setProperties(null): resets to initial properties, returns new instance, detaches old handle
         Properties beforeNull = System.getProperties();
         System.setProperty("mymod.beforeReset", "alive");
@@ -2546,12 +2535,7 @@ public class SysPropsOracle {
         sb.append("resetOldKept=").append(beforeNull.getProperty("mymod.beforeReset")).append('\n');
         beforeNull.setProperty("mymod.onDetached", "detached");
         sb.append("detachedNoLeak=").append(System.getProperty("mymod.onDetached")).append('\n');
-        // Detached Properties supports whole-table ops (clone, clear) without affecting live System props.
-        Properties copy = (Properties) beforeNull.clone();
-        sb.append("cloneDiff=").append(copy != beforeNull).append('\n');
-        sb.append("cloneCls=").append(copy.getClass().getName()).append('\n');
-        sb.append("cloneVal=").append(copy.getProperty("mymod.onDetached")).append('\n');
-        beforeNull.clear();
+        sb.append("detachedLocal=").append(beforeNull.getProperty("mymod.onDetached")).append('\n');
         afterNull.setProperty("mymod.afterReset", "fresh");
         sb.append("afterResetLive=").append(System.getProperty("mymod.afterReset")).append('\n');
         sb.append("hasLineSep=").append(System.getProperty("line.separator") != null).append('\n');
@@ -2679,6 +2663,55 @@ public class SysProps {
     public static void wholeClone() { kept = System.getProperties().clone().toString(); }
     public static void wholeList() { System.getProperties().list(new PrintStream(new ByteArrayOutputStream())); }
     public static void wholeStoreToXml() throws Exception { System.getProperties().storeToXML(new ByteArrayOutputStream(), "c"); }
+
+    // calls-r3 re-review M3: detached System.getProperties() held across setProperties(null)
+    // must keep counting (b3) launch keys and whole-table ops.
+    public static void detachedReadClassPath() {
+        Properties old = System.getProperties();
+        System.setProperties(null);
+        kept = old.getProperty("java.class.path");
+    }
+    public static void detachedSize() {
+        Properties old = System.getProperties();
+        System.setProperties(null);
+        kept = old.size();
+    }
+    public static void detachedClone() {
+        Properties old = System.getProperties();
+        System.setProperties(null);
+        kept = old.clone().toString();
+    }
+    public static void detachedClear() {
+        Properties old = System.getProperties();
+        System.setProperties(null);
+        old.clear();
+    }
+
+    // calls-r3 re-review M4: non-String keys (including colliding and throwing keys) and
+    // non-String values must count, taintAll, and never match or mutate protected host keys.
+    static final class CollidingKey {
+        @Override public int hashCode() { return "java.vendor".hashCode(); }
+        @Override public boolean equals(Object o) { return "java.vendor".equals(o); }
+    }
+    static final class ThrowingKey {
+        @Override public int hashCode() { throw new RuntimeException("boom-hash"); }
+        @Override public boolean equals(Object o) { throw new RuntimeException("boom-eq"); }
+    }
+    public static void nonStringKeyPutColliding() {
+        String before = System.getProperty("java.vendor");
+        try { System.getProperties().put(new CollidingKey(), "evil"); } catch (Throwable ignored) {}
+        kept = System.getProperty("java.vendor");
+        if (!before.equals(kept)) throw new AssertionError("mutated java.vendor");
+    }
+    public static void nonStringKeyGetColliding() {
+        kept = System.getProperties().get(new CollidingKey());
+    }
+    public static void nonStringKeyThrowingPut() {
+        System.getProperties().put(new ThrowingKey(), "evil");
+    }
+    public static void nonStringValuePut() {
+        System.getProperties().put("mymod.obj", Integer.valueOf(123));
+    }
 
     public static void propsSetReservedThenRead() {
         System.getProperties().setProperty("io.netty.allocator.maxOrder", "9");
@@ -3053,6 +3086,50 @@ public class SysProps {
             "java/util/Properties#storeToXML(Ljava/io/OutputStream;Ljava/lang/String;)V",
             false,
         ),
+        // calls-r3 re-review M3: detached System.getProperties() alias
+        (
+            "detached-cp.jar",
+            "p.SysProps::detachedReadClassPath",
+            "java/util/Properties#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "detached-size.jar",
+            "p.SysProps::detachedSize",
+            "java/util/Properties#size()I",
+            false,
+        ),
+        (
+            "detached-clone.jar",
+            "p.SysProps::detachedClone",
+            "java/util/Properties#clone()Ljava/lang/Object;",
+            true,
+        ),
+        (
+            "detached-clear.jar",
+            "p.SysProps::detachedClear",
+            "java/util/Properties#clear()V",
+            false,
+        ),
+        // calls-r3 re-review M4: non-String keys and values stay counted and never run mod equals/hashCode
+        (
+            "nonstring-get.jar",
+            "p.SysProps::nonStringKeyGetColliding",
+            "java/util/Properties#get(Ljava/lang/Object;)Ljava/lang/Object;",
+            true,
+        ),
+        (
+            "nonstring-throw-put.jar",
+            "p.SysProps::nonStringKeyThrowingPut",
+            "java/util/Properties#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            true,
+        ),
+        (
+            "nonstring-val-put.jar",
+            "p.SysProps::nonStringValuePut",
+            "java/util/Properties#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            true,
+        ),
     ] {
         let j = mod_jar(file, "sysprops", entry);
         let census = launch(&rt, &[&j], "main", true);
@@ -3067,6 +3144,13 @@ public class SysProps {
     // 4. Negative: live OverlayProperties reserved mutations, clear(), load(), non-null
     //    System.setProperties(custom), and tainted System.setProperties(null) count and taint reads.
     for (file, entry, first_count, second_count, refused) in [
+        (
+            "nonstring-colliding-put.jar",
+            "p.SysProps::nonStringKeyPutColliding",
+            "java/util/Properties#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
         (
             "props-set.jar",
             "p.SysProps::propsSetReservedThenRead",

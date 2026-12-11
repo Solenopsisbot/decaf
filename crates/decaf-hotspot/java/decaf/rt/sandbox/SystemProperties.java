@@ -17,7 +17,6 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
@@ -62,7 +61,7 @@ public final class SystemProperties {
      * mutated during the active launch, restored by {@link #reset()} (even if the launch's
      * {@code ModClassLoader} was already GC'd) and by untainted {@code System.setProperties(null)}.
      */
-    private static final Map<Object, Object> HOST_ORIGINALS = new HashMap<>();
+    private static final Map<String, Object> HOST_ORIGINALS = new HashMap<>();
     private static volatile boolean dirty;
 
     /**
@@ -437,25 +436,42 @@ public final class SystemProperties {
      * {@code Bridge.shutdown}).
      */
     public static void reset() {
-        if (!dirty && STATES.isEmpty()) return;
+        List<State> active;
         synchronized (STATES) {
+            if (!dirty && STATES.isEmpty()) return;
+            active = new ArrayList<>(STATES.values());
             restoreHostLocked();
             STATES.clear();
             dirty = false;
+        }
+        // Detach and taint any still-referenced OverlayProperties outside STATES lock
+        // to preserve the state -> STATES lock order.
+        for (State state : active) {
+            synchronized (state) {
+                state.properties = null;
+                state.taintAll();
+            }
         }
     }
 
     private static void restoreHostLocked() {
         if (HOST_ORIGINALS.isEmpty()) return;
-        Properties host = java.lang.System.getProperties();
-        for (Map.Entry<Object, Object> entry : HOST_ORIGINALS.entrySet()) {
-            if (entry.getValue() == ABSENT) host.remove(entry.getKey());
-            else host.put(entry.getKey(), entry.getValue());
+        try {
+            Properties host = java.lang.System.getProperties();
+            for (Map.Entry<String, Object> entry : HOST_ORIGINALS.entrySet()) {
+                try {
+                    if (entry.getValue() == ABSENT) host.remove(entry.getKey());
+                    else host.put(entry.getKey(), entry.getValue());
+                } catch (Throwable ignored) {
+                    // Never allow a single restore failure to abort remaining restorations.
+                }
+            }
+        } finally {
+            HOST_ORIGINALS.clear();
         }
-        HOST_ORIGINALS.clear();
     }
 
-    private static void writeThroughPut(Object key, Object value) {
+    private static void writeThroughPut(String key, String value) {
         synchronized (STATES) {
             Properties host = java.lang.System.getProperties();
             if (!HOST_ORIGINALS.containsKey(key)) {
@@ -467,7 +483,7 @@ public final class SystemProperties {
         }
     }
 
-    private static void writeThroughRemove(Object key) {
+    private static void writeThroughRemove(String key) {
         synchronized (STATES) {
             Properties host = java.lang.System.getProperties();
             if (!HOST_ORIGINALS.containsKey(key)) {
@@ -726,22 +742,42 @@ public final class SystemProperties {
             return state.properties != this;
         }
 
-        private boolean blockedWrite(Object key) {
-            if (isDetached()) return false;
-            if (state.isTainted(key) || (key instanceof String s && isWriteProtected(s))) {
-                state.taintKey(key);
+        private boolean blockedKeyWrite(Object key) {
+            if (!(key instanceof String s)) {
+                if (!isDetached()) state.taintAll();
+                return true;
+            }
+            if (isLaunchCounted(s)) {
+                if (!isDetached()) state.taintKey(s);
+                return true;
+            }
+            if (!isDetached() && (state.isTainted(s) || isWriteProtected(s))) {
+                state.taintKey(s);
                 return true;
             }
             return false;
         }
 
+        private boolean blockedWrite(Object key, Object value) {
+            if (!(key instanceof String s) || !(value instanceof String)) {
+                if (!isDetached()) state.taintAll();
+                return true;
+            }
+            return blockedKeyWrite(s);
+        }
+
         private boolean readBlocked(Object key) {
-            if (isDetached()) return false;
-            return state.isTainted(key) || (key instanceof String s && isLaunchCounted(s));
+            // M4: non-String keys never match or touch super/host; M3: detached overlays still
+            // omit (b3) launch-dependent keys (such as java.class.path) and must keep counting them.
+            if (!(key instanceof String s)) return true;
+            if (isLaunchCounted(s)) return true;
+            return !isDetached() && state.isTainted(s);
         }
 
         private boolean wholeTableCounted() {
-            return !isDetached();
+            // M3: even after setProperties(null) detaches an OverlayProperties handle, the real
+            // JDK table still contains (b3) launch keys, so whole-table ops must stay counted.
+            return true;
         }
 
         private boolean anyTainted() {
@@ -751,7 +787,7 @@ public final class SystemProperties {
         @Override public Object setProperty(String key, String value) {
             if (key == null || value == null) throw new NullPointerException();
             synchronized (state) {
-                if (blockedWrite(key)) {
+                if (blockedWrite(key, value)) {
                     return Boundary.counted("java/util/Properties", "setProperty",
                             "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;", Object.class);
                 }
@@ -764,12 +800,14 @@ public final class SystemProperties {
         @Override public Object put(Object key, Object value) {
             if (key == null || value == null) throw new NullPointerException();
             synchronized (state) {
-                if (blockedWrite(key)) {
+                if (blockedWrite(key, value)) {
                     return Boundary.counted("java/util/Properties", "put",
                             "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", Object.class);
                 }
-                Object prev = super.put(key, value);
-                if (!isDetached()) writeThroughPut(key, value);
+                String k = (String) key;
+                String v = (String) value;
+                Object prev = super.put(k, v);
+                if (!isDetached()) writeThroughPut(k, v);
                 return prev;
             }
         }
@@ -777,12 +815,14 @@ public final class SystemProperties {
         @Override public Object putIfAbsent(Object key, Object value) {
             if (key == null || value == null) throw new NullPointerException();
             synchronized (state) {
-                if (blockedWrite(key)) {
+                if (blockedWrite(key, value)) {
                     return Boundary.counted("java/util/Properties", "putIfAbsent",
                             "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", Object.class);
                 }
-                Object prev = super.putIfAbsent(key, value);
-                if (prev == null && !isDetached()) writeThroughPut(key, value);
+                String k = (String) key;
+                String v = (String) value;
+                Object prev = super.putIfAbsent(k, v);
+                if (prev == null && !isDetached()) writeThroughPut(k, v);
                 return prev;
             }
         }
@@ -794,30 +834,32 @@ public final class SystemProperties {
                 if (entry.getKey() == null || entry.getValue() == null) throw new NullPointerException();
             }
             synchronized (state) {
-                if (isDetached()) {
-                    for (Map.Entry<?, ?> entry : snapshot) {
-                        super.put(entry.getKey(), entry.getValue());
-                    }
-                    return;
-                }
-                boolean blocked = state.allTainted;
-                if (!blocked) {
-                    for (Map.Entry<?, ?> entry : snapshot) {
-                        Object k = entry.getKey();
-                        if (state.isTainted(k) || (k instanceof String s && isWriteProtected(s))) {
-                            blocked = true;
-                            break;
-                        }
+                boolean detached = isDetached();
+                boolean blocked = !detached && state.allTainted;
+                boolean hasNonString = false;
+                for (Map.Entry<?, ?> entry : snapshot) {
+                    Object k = entry.getKey();
+                    Object v = entry.getValue();
+                    if (!(k instanceof String s) || !(v instanceof String)) {
+                        hasNonString = true;
+                        blocked = true;
+                    } else if (isLaunchCounted(s) || (!detached && (state.isTainted(s) || isWriteProtected(s)))) {
+                        blocked = true;
                     }
                 }
                 if (blocked) {
-                    for (Map.Entry<?, ?> entry : snapshot) state.taintKey(entry.getKey());
+                    if (!detached) {
+                        if (hasNonString) state.taintAll();
+                        else for (Map.Entry<?, ?> entry : snapshot) state.taintKey(entry.getKey());
+                    }
                     Boundary.count("java/util/Properties", "putAll", "(Ljava/util/Map;)V");
                     return;
                 }
                 for (Map.Entry<?, ?> entry : snapshot) {
-                    super.put(entry.getKey(), entry.getValue());
-                    writeThroughPut(entry.getKey(), entry.getValue());
+                    String k = (String) entry.getKey();
+                    String v = (String) entry.getValue();
+                    super.put(k, v);
+                    if (!detached) writeThroughPut(k, v);
                 }
             }
         }
@@ -825,12 +867,13 @@ public final class SystemProperties {
         @Override public Object remove(Object key) {
             if (key == null) throw new NullPointerException();
             synchronized (state) {
-                if (blockedWrite(key)) {
+                if (blockedKeyWrite(key)) {
                     return Boundary.counted("java/util/Properties", "remove",
                             "(Ljava/lang/Object;)Ljava/lang/Object;", Object.class);
                 }
-                Object prev = super.remove(key);
-                if (!isDetached()) writeThroughRemove(key);
+                String k = (String) key;
+                Object prev = super.remove(k);
+                if (!isDetached()) writeThroughRemove(k);
                 return prev;
             }
         }
@@ -839,12 +882,18 @@ public final class SystemProperties {
             if (key == null) throw new NullPointerException();
             if (value == null) return false;
             synchronized (state) {
-                if (blockedWrite(key)) {
+                if (blockedKeyWrite(key)) {
                     return (boolean) Boundary.counted("java/util/Properties", "remove",
                             "(Ljava/lang/Object;Ljava/lang/Object;)Z", boolean.class);
                 }
-                boolean removed = super.remove(key, value);
-                if (removed && !isDetached()) writeThroughRemove(key);
+                if (!(value instanceof String v)) {
+                    // OverlayProperties stores only String values; String.equals(nonString) is false
+                    // without ever invoking mod equals/hashCode.
+                    return false;
+                }
+                String k = (String) key;
+                boolean removed = super.remove(k, v);
+                if (removed && !isDetached()) writeThroughRemove(k);
                 return removed;
             }
         }
@@ -852,12 +901,14 @@ public final class SystemProperties {
         @Override public Object replace(Object key, Object value) {
             if (key == null || value == null) throw new NullPointerException();
             synchronized (state) {
-                if (blockedWrite(key)) {
+                if (blockedWrite(key, value)) {
                     return Boundary.counted("java/util/Properties", "replace",
                             "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", Object.class);
                 }
-                Object prev = super.replace(key, value);
-                if (prev != null && !isDetached()) writeThroughPut(key, value);
+                String k = (String) key;
+                String v = (String) value;
+                Object prev = super.replace(k, v);
+                if (prev != null && !isDetached()) writeThroughPut(k, v);
                 return prev;
             }
         }
@@ -865,12 +916,17 @@ public final class SystemProperties {
         @Override public boolean replace(Object key, Object oldValue, Object newValue) {
             if (key == null || oldValue == null || newValue == null) throw new NullPointerException();
             synchronized (state) {
-                if (blockedWrite(key)) {
+                if (blockedWrite(key, newValue)) {
                     return (boolean) Boundary.counted("java/util/Properties", "replace",
                             "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z", boolean.class);
                 }
-                boolean replaced = super.replace(key, oldValue, newValue);
-                if (replaced && !isDetached()) writeThroughPut(key, newValue);
+                if (!(oldValue instanceof String ov)) {
+                    return false;
+                }
+                String k = (String) key;
+                String nv = (String) newValue;
+                boolean replaced = super.replace(k, ov, nv);
+                if (replaced && !isDetached()) writeThroughPut(k, nv);
                 return replaced;
             }
         }
@@ -879,13 +935,23 @@ public final class SystemProperties {
             if (key == null) throw new NullPointerException();
             Objects.requireNonNull(mappingFunction);
             synchronized (state) {
-                if (blockedWrite(key)) {
+                if (blockedKeyWrite(key)) {
                     return Boundary.counted("java/util/Properties", "computeIfAbsent",
                             "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;", Object.class);
                 }
-                Object value = super.computeIfAbsent(key, mappingFunction);
-                if (value != null && !isDetached()) writeThroughPut(key, value);
-                return value;
+                String k = (String) key;
+                Object existing = super.get(k);
+                if (existing != null) return existing;
+                Object value = mappingFunction.apply(k);
+                if (value == null) return null;
+                if (!(value instanceof String v)) {
+                    if (!isDetached()) state.taintAll();
+                    return Boundary.counted("java/util/Properties", "computeIfAbsent",
+                            "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;", Object.class);
+                }
+                super.put(k, v);
+                if (!isDetached()) writeThroughPut(k, v);
+                return v;
             }
         }
 
@@ -893,16 +959,27 @@ public final class SystemProperties {
             if (key == null) throw new NullPointerException();
             Objects.requireNonNull(remappingFunction);
             synchronized (state) {
-                if (blockedWrite(key)) {
+                if (blockedKeyWrite(key)) {
                     return Boundary.counted("java/util/Properties", "computeIfPresent",
                             "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;", Object.class);
                 }
-                Object value = super.computeIfPresent(key, remappingFunction);
-                if (!isDetached()) {
-                    if (value == null) writeThroughRemove(key);
-                    else writeThroughPut(key, value);
+                String k = (String) key;
+                Object existing = super.get(k);
+                if (existing == null) return null;
+                Object value = remappingFunction.apply(k, existing);
+                if (value == null) {
+                    super.remove(k);
+                    if (!isDetached()) writeThroughRemove(k);
+                    return null;
                 }
-                return value;
+                if (!(value instanceof String v)) {
+                    if (!isDetached()) state.taintAll();
+                    return Boundary.counted("java/util/Properties", "computeIfPresent",
+                            "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;", Object.class);
+                }
+                super.put(k, v);
+                if (!isDetached()) writeThroughPut(k, v);
+                return v;
             }
         }
 
@@ -910,16 +987,28 @@ public final class SystemProperties {
             if (key == null) throw new NullPointerException();
             Objects.requireNonNull(remappingFunction);
             synchronized (state) {
-                if (blockedWrite(key)) {
+                if (blockedKeyWrite(key)) {
                     return Boundary.counted("java/util/Properties", "compute",
                             "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;", Object.class);
                 }
-                Object value = super.compute(key, remappingFunction);
-                if (!isDetached()) {
-                    if (value == null) writeThroughRemove(key);
-                    else writeThroughPut(key, value);
+                String k = (String) key;
+                Object existing = super.get(k);
+                Object value = remappingFunction.apply(k, existing);
+                if (value == null) {
+                    if (existing != null) {
+                        super.remove(k);
+                        if (!isDetached()) writeThroughRemove(k);
+                    }
+                    return null;
                 }
-                return value;
+                if (!(value instanceof String v)) {
+                    if (!isDetached()) state.taintAll();
+                    return Boundary.counted("java/util/Properties", "compute",
+                            "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;", Object.class);
+                }
+                super.put(k, v);
+                if (!isDetached()) writeThroughPut(k, v);
+                return v;
             }
         }
 
@@ -927,27 +1016,35 @@ public final class SystemProperties {
             if (key == null || value == null) throw new NullPointerException();
             Objects.requireNonNull(remappingFunction);
             synchronized (state) {
-                if (blockedWrite(key)) {
+                if (blockedWrite(key, value)) {
                     return Boundary.counted("java/util/Properties", "merge",
                             "(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;",
                             Object.class);
                 }
-                Object merged = super.merge(key, value, remappingFunction);
-                if (!isDetached()) {
-                    if (merged == null) writeThroughRemove(key);
-                    else writeThroughPut(key, merged);
+                String k = (String) key;
+                String v = (String) value;
+                Object existing = super.get(k);
+                Object merged = existing == null ? v : remappingFunction.apply(existing, v);
+                if (merged == null) {
+                    super.remove(k);
+                    if (!isDetached()) writeThroughRemove(k);
+                    return null;
                 }
-                return merged;
+                if (!(merged instanceof String mv)) {
+                    if (!isDetached()) state.taintAll();
+                    return Boundary.counted("java/util/Properties", "merge",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;",
+                            Object.class);
+                }
+                super.put(k, mv);
+                if (!isDetached()) writeThroughPut(k, mv);
+                return mv;
             }
         }
 
         @Override public void clear() {
             synchronized (state) {
-                if (isDetached()) {
-                    super.clear();
-                    return;
-                }
-                state.taintAll();
+                if (!isDetached()) state.taintAll();
                 Boundary.count("java/util/Properties", "clear", "()V");
             }
         }
@@ -955,11 +1052,7 @@ public final class SystemProperties {
         @Override public void replaceAll(BiFunction<? super Object, ? super Object, ?> function) {
             Objects.requireNonNull(function);
             synchronized (state) {
-                if (isDetached()) {
-                    super.replaceAll(function);
-                    return;
-                }
-                state.taintAll();
+                if (!isDetached()) state.taintAll();
                 Boundary.count("java/util/Properties", "replaceAll",
                         "(Ljava/util/function/BiFunction;)V");
             }
@@ -979,30 +1072,27 @@ public final class SystemProperties {
 
         private void mergeLoaded(Properties tmp, String desc) {
             synchronized (state) {
-                if (isDetached()) {
-                    for (String name : tmp.stringPropertyNames()) {
-                        super.put(name, tmp.getProperty(name));
-                    }
-                    return;
-                }
-                boolean blocked = state.allTainted;
+                boolean detached = isDetached();
+                boolean blocked = !detached && state.allTainted;
                 if (!blocked) {
                     for (String name : tmp.stringPropertyNames()) {
-                        if (state.isTainted(name) || isWriteProtected(name)) {
+                        if (isLaunchCounted(name) || (!detached && (state.isTainted(name) || isWriteProtected(name)))) {
                             blocked = true;
                             break;
                         }
                     }
                 }
                 if (blocked) {
-                    for (String name : tmp.stringPropertyNames()) state.taintKey(name);
+                    if (!detached) {
+                        for (String name : tmp.stringPropertyNames()) state.taintKey(name);
+                    }
                     Boundary.count("java/util/Properties", "load", desc);
                     return;
                 }
                 for (String name : tmp.stringPropertyNames()) {
                     String val = tmp.getProperty(name);
                     super.put(name, val);
-                    writeThroughPut(name, val);
+                    if (!detached) writeThroughPut(name, val);
                 }
             }
         }
@@ -1293,30 +1383,26 @@ public final class SystemProperties {
             @Override public boolean remove(Object o) {
                 if (o == null) throw new NullPointerException();
                 synchronized (state) {
-                    if (blockedWrite(o)) {
+                    if (blockedKeyWrite(o)) {
                         return (boolean) Boundary.counted("java/util/Set", "remove",
                                 "(Ljava/lang/Object;)Z", boolean.class);
                     }
-                    boolean removed = rawKeySet().remove(o);
-                    if (removed && !isDetached()) writeThroughRemove(o);
+                    String k = (String) o;
+                    boolean removed = rawKeySet().remove(k);
+                    if (removed && !isDetached()) writeThroughRemove(k);
                     return removed;
                 }
             }
 
             @Override public void clear() {
                 synchronized (state) {
-                    if (isDetached()) {
-                        rawKeySet().clear();
-                        return;
-                    }
-                    state.taintAll();
+                    if (!isDetached()) state.taintAll();
                     Boundary.count("java/util/Set", "clear", "()V");
                 }
             }
 
             @Override public boolean removeAll(Collection<?> c) {
                 Objects.requireNonNull(c);
-                if (isDetached()) return super.removeAll(c);
                 boolean modified = false;
                 for (Object e : c) modified |= remove(e);
                 return modified;
@@ -1325,8 +1411,7 @@ public final class SystemProperties {
             @Override public boolean retainAll(Collection<?> c) {
                 Objects.requireNonNull(c);
                 synchronized (state) {
-                    if (isDetached()) return super.retainAll(c);
-                    state.taintAll();
+                    if (!isDetached()) state.taintAll();
                     return (boolean) Boundary.counted("java/util/Collection", "retainAll",
                             "(Ljava/util/Collection;)Z", boolean.class);
                 }
@@ -1335,8 +1420,7 @@ public final class SystemProperties {
             @Override public boolean removeIf(Predicate<? super Object> filter) {
                 Objects.requireNonNull(filter);
                 synchronized (state) {
-                    if (isDetached()) return rawKeySet().removeIf(filter);
-                    state.taintAll();
+                    if (!isDetached()) state.taintAll();
                     return (boolean) Boundary.counted("java/util/Collection", "removeIf",
                             "(Ljava/util/function/Predicate;)Z", boolean.class);
                 }
@@ -1359,33 +1443,7 @@ public final class SystemProperties {
                                 "()Ljava/util/Iterator;", Iterator.class);
                     }
                 }
-                Iterator<Object> delegate = rawKeySet().iterator();
-                return new Iterator<>() {
-                    private Object lastKey;
-                    private boolean hasLast;
-
-                    @Override public boolean hasNext() { return delegate.hasNext(); }
-
-                    @Override public Object next() {
-                        lastKey = delegate.next();
-                        hasLast = true;
-                        return lastKey;
-                    }
-
-                    @Override public void remove() {
-                        if (!hasLast) throw new IllegalStateException();
-                        synchronized (state) {
-                            if (blockedWrite(lastKey)) {
-                                hasLast = false;
-                                Boundary.count("java/util/Iterator", "remove", "()V");
-                                return;
-                            }
-                            delegate.remove();
-                            if (!isDetached()) writeThroughRemove(lastKey);
-                            hasLast = false;
-                        }
-                    }
-                };
+                return rawKeySet().iterator();
             }
         }
 
@@ -1403,39 +1461,39 @@ public final class SystemProperties {
                         return (boolean) Boundary.counted("java/util/Set", "contains",
                                 "(Ljava/lang/Object;)Z", boolean.class);
                     }
-                    return rawEntrySet().contains(o);
+                    if (!(v instanceof String vs)) return false;
+                    Object cur = OverlayProperties.super.get((String) k);
+                    return cur instanceof String cs && cs.equals(vs);
                 }
             }
 
             @Override public boolean remove(Object o) {
                 if (!(o instanceof Map.Entry<?, ?> entry)) return false;
                 Object k = entry.getKey();
-                if (k == null || entry.getValue() == null) return false;
+                Object v = entry.getValue();
+                if (k == null || v == null) return false;
                 synchronized (state) {
-                    if (blockedWrite(k)) {
+                    if (blockedKeyWrite(k)) {
                         return (boolean) Boundary.counted("java/util/Set", "remove",
                                 "(Ljava/lang/Object;)Z", boolean.class);
                     }
-                    boolean removed = rawEntrySet().remove(o);
-                    if (removed && !isDetached()) writeThroughRemove(k);
+                    if (!(v instanceof String vs)) return false;
+                    String ks = (String) k;
+                    boolean removed = OverlayProperties.super.remove(ks, vs);
+                    if (removed && !isDetached()) writeThroughRemove(ks);
                     return removed;
                 }
             }
 
             @Override public void clear() {
                 synchronized (state) {
-                    if (isDetached()) {
-                        rawEntrySet().clear();
-                        return;
-                    }
-                    state.taintAll();
+                    if (!isDetached()) state.taintAll();
                     Boundary.count("java/util/Set", "clear", "()V");
                 }
             }
 
             @Override public boolean removeAll(Collection<?> c) {
                 Objects.requireNonNull(c);
-                if (isDetached()) return super.removeAll(c);
                 boolean modified = false;
                 for (Object e : c) modified |= remove(e);
                 return modified;
@@ -1444,8 +1502,7 @@ public final class SystemProperties {
             @Override public boolean retainAll(Collection<?> c) {
                 Objects.requireNonNull(c);
                 synchronized (state) {
-                    if (isDetached()) return super.retainAll(c);
-                    state.taintAll();
+                    if (!isDetached()) state.taintAll();
                     return (boolean) Boundary.counted("java/util/Collection", "retainAll",
                             "(Ljava/util/Collection;)Z", boolean.class);
                 }
@@ -1454,8 +1511,7 @@ public final class SystemProperties {
             @Override public boolean removeIf(Predicate<? super Map.Entry<Object, Object>> filter) {
                 Objects.requireNonNull(filter);
                 synchronized (state) {
-                    if (isDetached()) return rawEntrySet().removeIf(filter);
-                    state.taintAll();
+                    if (!isDetached()) state.taintAll();
                     return (boolean) Boundary.counted("java/util/Collection", "removeIf",
                             "(Ljava/util/function/Predicate;)Z", boolean.class);
                 }
@@ -1478,64 +1534,8 @@ public final class SystemProperties {
                                 "()Ljava/util/Iterator;", Iterator.class);
                     }
                 }
-                Iterator<Map.Entry<Object, Object>> delegate = rawEntrySet().iterator();
-                return new Iterator<>() {
-                    private Object lastKey;
-                    private boolean hasLast;
-
-                    @Override public boolean hasNext() { return delegate.hasNext(); }
-
-                    @Override public Map.Entry<Object, Object> next() {
-                        Map.Entry<Object, Object> raw = delegate.next();
-                        lastKey = raw.getKey();
-                        hasLast = true;
-                        return new GuardedEntry(raw);
-                    }
-
-                    @Override public void remove() {
-                        if (!hasLast) throw new IllegalStateException();
-                        synchronized (state) {
-                            if (blockedWrite(lastKey)) {
-                                hasLast = false;
-                                Boundary.count("java/util/Iterator", "remove", "()V");
-                                return;
-                            }
-                            delegate.remove();
-                            if (!isDetached()) writeThroughRemove(lastKey);
-                            hasLast = false;
-                        }
-                    }
-                };
+                return rawEntrySet().iterator();
             }
-        }
-
-        private final class GuardedEntry implements Map.Entry<Object, Object> {
-            private final Map.Entry<Object, Object> raw;
-
-            GuardedEntry(Map.Entry<Object, Object> raw) {
-                this.raw = raw;
-            }
-
-            @Override public Object getKey() { return raw.getKey(); }
-            @Override public Object getValue() { return raw.getValue(); }
-
-            @Override public Object setValue(Object value) {
-                if (value == null) throw new NullPointerException();
-                synchronized (state) {
-                    Object key = raw.getKey();
-                    if (blockedWrite(key)) {
-                        return Boundary.counted("java/util/Map$Entry", "setValue",
-                                "(Ljava/lang/Object;)Ljava/lang/Object;", Object.class);
-                    }
-                    Object prev = raw.setValue(value);
-                    if (!isDetached()) writeThroughPut(key, value);
-                    return prev;
-                }
-            }
-
-            @Override public boolean equals(Object o) { return raw.equals(o); }
-            @Override public int hashCode() { return raw.hashCode(); }
-            @Override public String toString() { return raw.toString(); }
         }
 
         private final class GuardedValues extends AbstractCollection<Object> {
@@ -1545,11 +1545,7 @@ public final class SystemProperties {
 
             @Override public void clear() {
                 synchronized (state) {
-                    if (isDetached()) {
-                        rawEntrySet().clear();
-                        return;
-                    }
-                    state.taintAll();
+                    if (!isDetached()) state.taintAll();
                     Boundary.count("java/util/Collection", "clear", "()V");
                 }
             }
@@ -1557,25 +1553,14 @@ public final class SystemProperties {
             @Override public boolean remove(Object o) {
                 if (o == null) return false;
                 synchronized (state) {
-                    if (wholeTableCounted()) {
-                        state.taintAll();
-                        return (boolean) Boundary.counted("java/util/Collection", "remove",
-                                "(Ljava/lang/Object;)Z", boolean.class);
-                    }
-                    Object removableKey = null;
-                    for (Map.Entry<Object, Object> entry : rawEntrySet()) {
-                        if (Objects.equals(entry.getValue(), o)) {
-                            removableKey = entry.getKey();
-                            break;
-                        }
-                    }
-                    return removableKey != null && rawKeySet().remove(removableKey);
+                    if (!isDetached()) state.taintAll();
+                    return (boolean) Boundary.counted("java/util/Collection", "remove",
+                            "(Ljava/lang/Object;)Z", boolean.class);
                 }
             }
 
             @Override public boolean removeAll(Collection<?> c) {
                 Objects.requireNonNull(c);
-                if (isDetached()) return super.removeAll(c);
                 boolean modified = false;
                 for (Object e : c) modified |= remove(e);
                 return modified;
@@ -1584,8 +1569,7 @@ public final class SystemProperties {
             @Override public boolean retainAll(Collection<?> c) {
                 Objects.requireNonNull(c);
                 synchronized (state) {
-                    if (isDetached()) return super.retainAll(c);
-                    state.taintAll();
+                    if (!isDetached()) state.taintAll();
                     return (boolean) Boundary.counted("java/util/Collection", "retainAll",
                             "(Ljava/util/Collection;)Z", boolean.class);
                 }
@@ -1594,8 +1578,7 @@ public final class SystemProperties {
             @Override public boolean removeIf(Predicate<? super Object> filter) {
                 Objects.requireNonNull(filter);
                 synchronized (state) {
-                    if (isDetached()) return super.removeIf(filter);
-                    state.taintAll();
+                    if (!isDetached()) state.taintAll();
                     return (boolean) Boundary.counted("java/util/Collection", "removeIf",
                             "(Ljava/util/function/Predicate;)Z", boolean.class);
                 }
@@ -1618,35 +1601,7 @@ public final class SystemProperties {
                                 "()Ljava/util/Iterator;", Iterator.class);
                     }
                 }
-                Iterator<Map.Entry<Object, Object>> delegate = rawEntrySet().iterator();
-                return new Iterator<>() {
-                    private Object lastKey;
-                    private boolean hasLast;
-
-                    @Override public boolean hasNext() { return delegate.hasNext(); }
-
-                    @Override public Object next() {
-                        if (!delegate.hasNext()) throw new NoSuchElementException();
-                        Map.Entry<Object, Object> entry = delegate.next();
-                        lastKey = entry.getKey();
-                        hasLast = true;
-                        return entry.getValue();
-                    }
-
-                    @Override public void remove() {
-                        if (!hasLast) throw new IllegalStateException();
-                        synchronized (state) {
-                            if (blockedWrite(lastKey)) {
-                                hasLast = false;
-                                Boundary.count("java/util/Iterator", "remove", "()V");
-                                return;
-                            }
-                            delegate.remove();
-                            if (!isDetached()) writeThroughRemove(lastKey);
-                            hasLast = false;
-                        }
-                    }
-                };
+                return OverlayProperties.super.values().iterator();
             }
         }
     }
