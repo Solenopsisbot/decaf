@@ -274,22 +274,29 @@ fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
             "(Ljava/util/function/IntFunction;I)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;",
         ) => Some(DfuCodecCall::ByteBufFixedSizeCollectionOp),
         (
-            "net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement",
+            "net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement"
+            | "net/minecraft/world/level/levelgen/structure/pools/LegacySinglePoolElement",
             "templateCodec",
             "()Lcom/mojang/serialization/codecs/RecordCodecBuilder;",
         ) => Some(DfuCodecCall::SinglePoolElementTemplateCodec),
         (
-            "net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement",
+            "net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement"
+            | "net/minecraft/world/level/levelgen/structure/pools/LegacySinglePoolElement",
             "processorsCodec",
             "()Lcom/mojang/serialization/codecs/RecordCodecBuilder;",
         ) => Some(DfuCodecCall::SinglePoolElementProcessorsCodec),
         (
-            "net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement",
+            "net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement"
+            | "net/minecraft/world/level/levelgen/structure/pools/LegacySinglePoolElement",
             "overrideLiquidSettingsCodec",
             "()Lcom/mojang/serialization/codecs/RecordCodecBuilder;",
         ) => Some(DfuCodecCall::SinglePoolElementOverrideLiquidSettingsCodec),
         (
-            "net/minecraft/world/level/levelgen/structure/pools/StructurePoolElement",
+            "net/minecraft/world/level/levelgen/structure/pools/StructurePoolElement"
+            | "net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement"
+            | "net/minecraft/world/level/levelgen/structure/pools/LegacySinglePoolElement"
+            | "net/minecraft/world/level/levelgen/structure/pools/ListPoolElement"
+            | "net/minecraft/world/level/levelgen/structure/pools/FeaturePoolElement",
             "projectionCodec",
             "()Lcom/mojang/serialization/codecs/RecordCodecBuilder;",
         ) => Some(DfuCodecCall::StructurePoolElementProjectionCodec),

@@ -7750,6 +7750,9 @@ public class BpPoolExact {
         static <E extends StructurePoolElement> RecordCodecBuilder<E, StructureTemplatePool.Projection> proj() {
             return StructurePoolElement.projectionCodec();
         }
+        static <E extends SinglePoolElement> RecordCodecBuilder<E, StructureTemplatePool.Projection> projViaSingle() {
+            return SinglePoolElement.projectionCodec();
+        }
     }
 
     public void onInitialize() {
@@ -7818,7 +7821,7 @@ public class BpPoolExact {
             "Projection.CODEC class=" + projC.getClass().getName());
         checkNoDecaf("Projection.CODEC", projC);
         RecordCodecBuilder<SampleEndPool, StructureTemplatePool.Projection> pc1 = SampleEndPool.proj();
-        RecordCodecBuilder<SampleEndPool, StructureTemplatePool.Projection> pc2 = SampleEndPool.proj();
+        RecordCodecBuilder<SampleEndPool, StructureTemplatePool.Projection> pc2 = SampleEndPool.projViaSingle();
         check(pc1 != pc2, "projectionCodec() returns fresh RecordCodecBuilder per call");
         MapCodec<SampleEndPool> mcP1 = RecordCodecBuilder.mapCodec(i -> i.group(pc1).apply(i, x -> null));
         MapCodec<SampleEndPool> mcP2 = RecordCodecBuilder.mapCodec(i -> i.group(pc2).apply(i, x -> null));
