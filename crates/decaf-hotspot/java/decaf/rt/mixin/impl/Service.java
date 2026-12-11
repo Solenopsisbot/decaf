@@ -68,7 +68,16 @@ public final class Service implements IMixinService, IClassProvider, IClassBytec
 
     // --- IMixinService ---
 
-    @Override public String getName() { return "Decaf/HotSpot"; }
+    // Review r19 B2: what a mod can read of the service matches Fabric Loader 0.20.1's
+    // `MixinServiceKnot`, which `MixinService.getService()` answers on Knot: `getName` is
+    // `launcher instanceof Knot ? "Knot/Fabric" : "Launchwrapper/Fabric"` (Decaf stands in for
+    // Knot), `isValid` is `true`, `getSideName` is the `EnvType`'s name ("SERVER"/"CLIENT"),
+    // `getBytecodeProvider` is the service itself, and `toString` is Object's. `getClass` is
+    // counted (`FileStreams.jdkClass`).
+    @Override public String getName() { return "Knot/Fabric"; }
+    @Override public String toString() {
+        return "net.fabricmc.loader.impl.launch.knot.MixinServiceKnot@" + Integer.toHexString(hashCode());
+    }
     @Override public boolean isValid() { return loader != null; }
     @Override public void prepare() {}
     @Override public Phase getInitialPhase() { return Phase.PREINIT; }

@@ -3009,6 +3009,38 @@ public class ModApi {
         log.debug("dropped");
         out("logger=" + log.getId() + "," + org.spongepowered.asm.logging.Level.WARN);
     }
+    // Review r19 B2: what a mod reads of the service's logger and of the service is Fabric
+    // Loader 0.20.1's (`MixinLogger`, `MixinServiceKnot`).
+    public static void loggerview() {
+        var log = MixinService.getService().getLogger("mixinsquared");
+        out("type=" + log.getType() + ",str="
+                + log.toString().startsWith("net.fabricmc.loader.impl.launch.knot.MixinLogger@")
+                + ",service=" + MixinService.getService().getName()
+                + ",side=" + MixinService.getService().getSideName());
+    }
+    public static void loggerclass() { out("class=" + MixinService.getService().getLogger("mixinsquared").getClass().getName()); }
+    public static void serviceclass() { out("class=" + MixinService.getService().getClass().getName()); }
+    // Fabric formats a message only at a level it logs (INFO and above on the dedicated server):
+    // an INFO argument's `toString` runs, a DEBUG one's does not.
+    public static final class Seen {
+        static String seen = "";
+        final String name;
+        Seen(String name) { this.name = name; }
+        @Override public String toString() { seen += name; return name; }
+    }
+    public static void loggerformat() {
+        var log = MixinService.getService().getLogger("mixinsquared");
+        log.info("info {} \\{} {}", new Seen("I"), new int[] {1, 2});
+        log.debug("debug {}", new Seen("D"));
+        log.log(null, "null level {}", new Seen("N"));
+        out("seen=" + Seen.seen);
+    }
+    // An exception of the mod's own class, logged: rendering it could run its overrides.
+    public static final class ModException extends RuntimeException {}
+    public static void loggerthrowable() {
+        MixinService.getService().getLogger("mixinsquared").warn("failed", new ModException());
+        out("logged");
+    }
     public static void provider() { out("provider=" + MixinService.getService().getClassProvider()); }
     public static void resource() {
         out("resource=" + MixinService.getService().getResourceAsStream("decaf/rt/Bridge.class"));
@@ -3042,6 +3074,11 @@ fn files_jar(rt: &Runtime, file: &str, config: &str) -> PathBuf {
         "option",
         "reads",
         "logger",
+        "loggerview",
+        "loggerclass",
+        "serviceclass",
+        "loggerformat",
+        "loggerthrowable",
         "provider",
         "resource",
         "transformer",
@@ -3063,6 +3100,8 @@ fn files_jar(rt: &Runtime, file: &str, config: &str) -> PathBuf {
             "demo/ArgsT",
             "demo/mixin/ArgsMixin",
             "demo/ModApi",
+            "demo/ModApi$Seen",
+            "demo/ModApi$ModException",
         ],
         vec![("files.mixins.json", config.as_bytes().to_vec())],
     )
@@ -3143,6 +3182,45 @@ fn mixin_api_for_mods_is_gated() {
         report
             .to_string()
             .contains("[mixinsquared/WARN] ModApi warned"),
+        "{report}"
+    );
+
+    // Review r19 B2: the logger's and the service's own answers are Fabric Loader 0.20.1's
+    // (`MixinLogger#getType` is `ldc "Fabric Mixin Logger"`, its `toString` Object's;
+    // `MixinServiceKnot#getName` on Knot is "Knot/Fabric"), and nothing is counted.
+    let report = rt.launch(&[&jar], "loggerview", true, "");
+    assert_eq!(
+        observed(&report),
+        "type=Fabric Mixin Logger,str=true,service=Knot/Fabric,side=SERVER",
+        "{report}"
+    );
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    // `getClass` on either would name a `decaf.` class: counted, and refused at its return
+    // (a `Class` has no placeholder).
+    for stage in ["loggerclass", "serviceclass"] {
+        let report = rt.launch(&[&jar], stage, true, "");
+        assert_eq!(report["verdict"], "refused", "{stage}: {report}");
+        assert_eq!(
+            report["unknown_host_calls"],
+            json!([["java/lang/Object#getClass()Ljava/lang/Class;", 1]]),
+            "{stage}: {report}"
+        );
+        assert!(!report.to_string().contains("class=decaf."), "{stage}: {report}");
+    }
+    // Formatting as Fabric's `MixinLogger` does: an INFO message's arguments (and a null
+    // level's, which is INFO) are formatted, a DEBUG one's never are; `\{}` is a literal.
+    let report = rt.launch(&[&jar], "loggerformat", true, "");
+    assert_eq!(observed(&report), "seen=IN", "{report}");
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    // A mod's own exception, logged, is counted rather than rendered.
+    let report = rt.launch(&[&jar], "loggerthrowable", true, "");
+    assert_eq!(observed(&report), "logged", "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([[
+            "org/spongepowered/asm/logging/ILogger#log(Lorg/spongepowered/asm/logging/Level;Ljava/lang/String;Ljava/lang/Throwable;)V",
+            1
+        ]]),
         "{report}"
     );
 

@@ -137,7 +137,18 @@ public final class FileStreams {
         if (type == AsyncFiles.Channel.class || type == FileChannels.Channel.class) {
             return (Class<?>) Boundary.counted("java/lang/Object", "getClass", "()Ljava/lang/Class;", Class.class);
         }
-        if (type == null || type.getEnclosingClass() != FileStreams.class) return type;
+        if (type == null) return type;
+        if (type.getEnclosingClass() != FileStreams.class) {
+            // Review r19 B2: any other class of Decaf's runtime a mod can hold (the Mixin
+            // service and its logger, `decaf.rt.mixin.impl.*`; the logging configuration;
+            // a lambda of the runtime's) would leak a `decaf.` name: counted. Placeholders
+            // stand for a counted call already, and keep their own class.
+            String name = type.getName();
+            if (name.startsWith("decaf.") && !name.startsWith("decaf.rt.placeholder.")) {
+                return (Class<?>) Boundary.counted("java/lang/Object", "getClass", "()Ljava/lang/Class;", Class.class);
+            }
+            return type;
+        }
         if (type == Output.class) return FileOutputStream.class;
         if (type == Input.class) return FileInputStream.class;
         if (type == TextOutput.class) return FileWriter.class;

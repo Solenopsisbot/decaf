@@ -409,6 +409,23 @@ log writes warnings and errors to the host console sink and keeps the last few f
 starts no thread. So `IMixinService#getLogger` passes, and so does every `ILogger` member and `Level`. Counted, the
 call set the file epoch, and the mod's own config read in selection was then counted and refused.
 
+Review r19 B2: what a mod can read of that logger and of the service now matches Fabric Loader 0.20.1's
+`MixinLogger` and `MixinServiceKnot`, member by member from their bytecode (`Log`'s and `Service`'s comments list
+each one):
+- `getType` is "Fabric Mixin Logger"; it was "Decaf console";
+- the service's `getName` is "Knot/Fabric"; it was "Decaf/HotSpot";
+- both `toString`s name Fabric's classes;
+- a message is formatted only at a level Fabric logs: INFO and above, under the dedicated server's root-INFO
+  `log4j2.xml`. Formatting uses `MixinLogger`'s own loop, so a DEBUG argument's `toString` never runs, and an INFO
+  one's does;
+- `catching` and `throwing` call the throwable's `toString` as Fabric does, and `throwing` logs at ERROR.
+
+These are counted:
+- `getClass` on either object, and on any other `decaf.` class (`FileStreams.jdkClass`; placeholders excepted);
+- a logged exception whose cause or suppressed chain has a class the boot loader did not define, because Log4j's
+  rendering could run that class's overrides;
+- a null throwable passed to `catching` or `throwing`.
+
 Everything else counts:
 - `setOption` and every other `MixinEnvironment` write;
 - every other member of the transformer and of its extension registry, `add(IClassGenerator)` among them;
