@@ -1020,6 +1020,53 @@ impl State {
         Ok(())
     }
 
+    /// `Object#hashCode` on a `ServerLevel` a dedicated server keeps for its whole run
+    /// (`StdHost::level_lives_for_the_run`): the identity hash of the one Java object
+    /// standing for that level, pinned for the session first, so the JVM keeps that
+    /// object, and its hash, for as long as the level lives. `ServerLevel` keeps
+    /// `Object.hashCode` (26.3), so this is an identity hash with every property Java
+    /// gives vanilla's: the same for the object all run, and agreeing with its identity
+    /// `equals` (one key, one pinned object). It is also what `System.identityHashCode`
+    /// gives on that object, which the sandbox lets through, as for the real level.
+    /// `None` for every other call and receiver, which the host model answers (an
+    /// identity hash it cannot give is counted there).
+    fn level_identity_hash(
+        &mut self,
+        env: &mut JNIEnv,
+        route: &Route,
+        receiver: Option<&Value>,
+        recv: &JObject,
+    ) -> Result<Option<i32>, Fail> {
+        let member = &route.member;
+        if member.name != "hashCode"
+            || member.descriptor != "()I"
+            || member.owner != "java/lang/Object"
+        {
+            return Ok(None);
+        }
+        let Some(value) = receiver else {
+            return Ok(None);
+        };
+        if !self.backend.host().level_lives_for_the_run(value) {
+            return Ok(None);
+        }
+        // Not pinned, the object could be collected and made again with another hash
+        // while the level lives on: no exact answer without the pin.
+        let Some(id) = self.handles.id(value) else {
+            return Ok(None);
+        };
+        self.pin_for_session(env, id, recv)?;
+        let hash = env
+            .call_static_method(
+                "java/lang/System",
+                "identityHashCode",
+                "(Ljava/lang/Object;)I",
+                &[JValue::Object(recv)],
+            )?
+            .i()?;
+        Ok(Some(hash))
+    }
+
     /// Pin an already-allocated `GlobalRef` in [`Self::session_pins`] (used when a
     /// lifecycle registration binds a mod-created object such as `AttachmentType` into a
     /// strongly reachable registry).
@@ -2714,6 +2761,9 @@ impl State {
             && let Some(read) = self.imc_read(env, &route, &args)?
         {
             return Ok(Produced::Imc(read));
+        }
+        if let Some(hash) = self.level_identity_hash(env, &route, receiver.as_ref(), recv)? {
+            return Ok(Produced::Value(Value::Int(hash), Arc::clone(&route.result)));
         }
         let arrays = self.boxed_arrays(env, &route, &args)?;
         let answer = self
@@ -5748,6 +5798,9 @@ mod door_host_epoch_tests {
         assert_eq!(open_counts(&mut state), 1, "the epoch counts the open");
     }
 }
+
+#[cfg(test)]
+mod level_hash_tests;
 
 #[cfg(test)]
 mod session_pin_tests {
