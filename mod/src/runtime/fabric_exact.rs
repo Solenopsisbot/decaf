@@ -865,10 +865,9 @@ impl StdHost {
         if self.fabric_exact_mode()
             && matches!(receiver, Value::Host(h) if h.kind() == HostKind::FabricLoaderInstance)
             && LOADER_OWNERS.contains(&r.owner.as_str())
+            && let Some(answer) = self.exact_loader_call(r, args)
         {
-            if let Some(answer) = self.exact_loader_call(r, args) {
-                return Some(answer);
-            }
+            return Some(answer);
         }
         if !self.fabric_exact_mode() || !CONTAINER_OWNERS.contains(&r.owner.as_str()) {
             return None;
