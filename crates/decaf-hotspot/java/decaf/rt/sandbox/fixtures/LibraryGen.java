@@ -519,6 +519,14 @@ public final class LibraryGen {
             // H6 ("File streams"): a mod's `new FileOutputStream(...)` is modelled, because the
             // rewrite swaps the class; a library's own runs unrewritten and opens a host file.
             if (action == Policy.Action.MODEL && name.equals("<init>")) action = Policy.Action.REFUSE;
+            // Realpack-r20 (Policy.serviceClassExact): a `Class` member's GUARD only counts it on
+            // the Mixin service's class, at a mod's own site. A library's reflection runs
+            // unrewritten, as it did when these were PASS, so it is no sink here (the route
+            // through a library to the service's class is a documented residual,
+            // docs/hotspot/mixin.md, "The service's class").
+            if (action == Policy.Action.GUARD && declared.equals("java/lang/Class") && !name.equals("newInstance")) {
+                return;
+            }
             sink(from, action, declared + "#" + name + desc);
         } else if (classes.containsKey(declared)) {
             // A COUNT or REFUSE family is a sink even when the jars hold it (io/netty/util/ beside
