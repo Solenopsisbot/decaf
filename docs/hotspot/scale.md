@@ -3009,3 +3009,60 @@ Reconciling `/proc/self/smaps`, `mallinfo2`, and HotSpot NMT (`-XX:NativeMemoryT
    - `ModClassLoader` / `FabricClassLoader` / `Rewrite` scan bytecode twice with redundant `instanceof` / lookup work on cold rewrites.
    - `Boundary.model` averages 228 µs/call across 809 calls (184 ms).
 6. **Architectural costs deferred past this round:** Interpreter `StdHost` resolve (`parse` + `seed` + `rehome` = ~2.5 s, 36–63 MiB Rust live, ~24–45 MiB residual glibc arena fragmentation), cross-launch resolve/selection cache, Log4j2 `game_logging_ms` (120–128 ms) deferral/AppCDS, and unified Mixin config parsing across Rust + Java + SpongePowered Mixin.
+
+### Before / after on `hotspot-perf-r1` (`213e34230` → `678bb7df2`, interleaved median of 3)
+
+Measured interleaved (`base` / `head` alternating per repetition, 3 reps, same `standard-4` agentbox sandbox, `lowmem`, no archive, `DECAF_SCALE_GC=1`, dedicated-server side, `unshare -rn`):
+
+#### Greedy 188 mods (`greedy-r14.json` kept set)
+
+| Mode | Metric | Before (`213e34230`) | After (`678bb7df2`) | Delta |
+|---|---|---:|---:|---:|
+| **warm** | Time-to-ready | 11,062 ms | **7,913 ms** | **−3,149 ms (−28.5%)** |
+| **warm** | RSS at ready (`after_entry`) | 384.0 MiB | **320.9 MiB** | **−63.1 MiB (−16.4%)** |
+| **warm** | GC-RSS (`rss_after_gc`) | 305.2 MiB | **278.5 MiB** | **−26.7 MiB (−8.7%)** |
+| **warm** | Peak RSS (`ru_maxrss`) | 394.0 MiB | **351.8 MiB** | **−42.2 MiB (−10.7%)** |
+| **warm** | JVM heap high water (used / comm) | 122 / 122 MiB | **90 / 91 MiB** | **−32 / −31 MiB (−26.2%)** |
+| **warm** | Post-trim committed heap | 52 MiB | **42 MiB** | **−10 MiB (−19.2%)** |
+| **warm** | Launch GCs | 230× / 716 ms | **109× / 360 ms** | **−121 GCs / −356 ms** |
+| **warm** | Rewrite cache hits | 2 / 3,656 | **3,461 / 3,656** | **+3,459 hits (94.7%)** |
+| **cold** | Time-to-ready | 11,256 ms | **10,609 ms** | **−647 ms (−5.7%)** |
+| **cold** | RSS at ready (`after_entry`) | 385.8 MiB | **363.9 MiB** | **−21.9 MiB (−5.7%)** |
+| **cold** | GC-RSS (`rss_after_gc`) | 306.9 MiB | **279.9 MiB** | **−27.0 MiB (−8.8%)** |
+| **cold** | Peak RSS (`ru_maxrss`) | 395.0 MiB | **374.9 MiB** | **−20.1 MiB (−5.1%)** |
+| **cold** | JVM heap high water (used / comm) | 122 / 122 MiB | **121 / 122 MiB** | −1 / 0 MiB (trim 52 → 46 MiB) |
+| **pure_cold** | Time-to-ready | 11,119 ms | **10,570 ms** | **−549 ms (−4.9%)** |
+| **pure_cold** | RSS at ready / GC-RSS / Peak | 378.8 / 299.6 / 388.5 MiB | **368.6 / 283.8 / 381.6 MiB** | −10.2 / −15.8 / −6.9 MiB |
+| **resolve-only** | RSS / HWM | 106.1 / 255.1 MiB | **84.7 / 246.2 MiB** | **−21.4 / −8.9 MiB** |
+
+#### Fabric API alone (`fabric-api-0.168.0+26.3.jar`)
+
+| Mode | Metric | Before (`213e34230`) | After (`678bb7df2`) | Delta |
+|---|---|---:|---:|---:|
+| **warm** | Time-to-ready | 964 ms | **946 ms** | **−18 ms (−1.9%)** |
+| **warm** | RSS at ready (`after_entry`) | 125.2 MiB | **125.5 MiB** | +0.3 MiB |
+| **warm** | GC-RSS (`rss_after_gc`) | 113.3 MiB | **111.9 MiB** | **−1.4 MiB** |
+| **warm** | JVM heap high water (used / comm) | 25 / 26 MiB | **25 / 26 MiB** | 0 / 0 MiB (trim 21 → 19 MiB) |
+| **cold** | Time-to-ready | 1,060 ms | **1,014 ms** | **−46 ms (−4.3%)** |
+| **cold** | RSS at ready (`after_entry`) | 129.3 MiB | **130.6 MiB** | +1.3 MiB |
+| **cold** | GC-RSS (`rss_after_gc`) | 115.4 MiB | **115.1 MiB** | −0.3 MiB |
+| **cold** | JVM heap high water (used / comm) | 27 / 28 MiB | **27 / 28 MiB** | 0 / 0 MiB (trim 21 → 19 MiB) |
+| **pure_cold** | Time-to-ready | 1,254 ms | **1,225 ms** | **−29 ms (−2.3%)** |
+| **pure_cold** | RSS at ready / GC-RSS | 129.4 / 115.7 MiB | **129.3 / 113.8 MiB** | −0.1 / −1.9 MiB |
+
+#### Changes landed in this round
+
+1. **`e886073cb`** — Key absent `Class-Path` entries in `RewriteCache` by parent jar fingerprint + entry token (`closure-v2`) instead of PID-dependent temp path (`greedy188` warm hits `2 → 3,461/3,656`, rewrite `2,534 → 343 ms`, warm total `−2.8 s`, heap peak `122 → 90 MiB`, RSS `−45 MiB`).
+2. **`d77d04366`** — Move `RealResolver`'s extracted nested jars via `fs::rename`, parse nested jars in parallel across cores, participate on the resolve thread, and replace O(N) provider scans with `linked_classes` / `HashMap` lookups (`nested` `562 → 265 ms`, `decisions` `343 → 193 ms`, resolve-only RSS `106.1 → 84.7 MiB`).
+3. **`beb1dfb0c`** — Cache per-parent zip scans and hoist reflection in `RealResolver.entryCertain` (eliminates O(K²) `ZipFile` re-opens on parent jars such as `fabric-api.jar`).
+4. **`7bccc86f7`** — Cache `Configs.owners.owner(target)` with `JarIndex` O(1) `isGame` short-circuit, fast-path `Service.refuseDecaf`, cut `JarIndex.of` allocation churn, and avoid per-method lambda/array allocation in `ModClassLoader` / `FabricClassLoader` (`mixin_open` `376 → 328 ms`, `loader` `205 → 198 ms`).
+5. **`06ec59a3a`** — Share static `EMPTY_JAR` in `sandbox::file` and fuse `LinkedClassTable` jar/resource linking into single-pass merges (`seed` `893 → 814 ms`, `sandbox_model` `184 → 161 ms`).
+6. **`d610d2b0e`** — Tighten `lowmem.opts` heap free ratios from `10/30` to `5/20` (post-trim committed heap `52 → 46 MiB` cold, `48 → 42 MiB` warm on `greedy188`; `21 → 19 MiB` on `fapi`, with identical GC counts).
+
+#### Bigger architectural ideas not yet built (ranked)
+
+1. **Skip or lazily build the interpreter `StdHost` linked table on HotSpot launches** (~2.2 s wall time, ~36–63 MiB Rust live + ~24–45 MiB glibc fragmentation on `greedy188`; only 84 / 47,290 dormant classes are ever revived by model calls). *Plan:* keep `NativeJar` metadata + class-index table lightweight in Rust, parse/link individual classes into `StdHost` only on first interpreter/model fallback.
+2. **Cross-launch resolved selection & jar-summary cache** (~1.8 s warm on `greedy188`: `real_select` ~580 ms + `parse` ~1,200 ms + `nested` ~265 ms). *Plan:* content-hash the input jar set + Fabric Loader version + `shims.jar` digest, caching the `RealResolver` selection, extracted nested jars (content-addressed), and serialized `NativeJar` headers/manifests.
+3. **Dedicated arena or isolated allocator for resolve scratch** (~24–45 MiB residual glibc `fordblks` RSS + ~360 ms `rehome` on `greedy188`). *Plan:* run transient `NativeJar` parse allocations in a disposable allocator/arena or worker process so freeing parse scratch returns 100% of pages to the OS without `rehome` cloning.
+4. **Defer Log4j2 programmatic configuration or add selective AppCDS for runtime + Log4j2 + Mixin** (`game_logging_ms` = 120–128 ms on every launch, ~13% of `fapi` warm; `mixin_open` + `mixin_select` = ~775 ms on `greedy188`). *Plan:* initialize Log4j2 lazily on first logger call or pre-train selective AppCDS covering `rt.jar` + logging/ASM/Mixin jars.
+5. **Unify Mixin config/target parsing across Rust, `Configs.java`, and SpongePowered Mixin** (`mixin_rows` 26 ms + `mixin_open` 328 ms + `mixin_select` 449 ms = ~800 ms on `greedy188`). *Plan:* parse mixin JSON configs and class-owner maps once and pass the validated metadata across Rust and Java instead of re-reading and re-parsing every config three times.
