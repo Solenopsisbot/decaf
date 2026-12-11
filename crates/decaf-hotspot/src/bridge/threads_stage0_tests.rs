@@ -8,11 +8,16 @@
 //!    (a refusal logged on thread B never trips thread A's `stageGuard`).
 //! 4. `Bridge.linkHandle` / `linkReceiver` / `callNamed` refuse un-admitted threads *before*
 //!    mutating `Bridge.IDS`/`OBJECTS`/`FREE` or `NAMED`.
-//! 5. `Driver.open` resets dispatch-thread ambient state (interrupt flag, priority, UEH) across
-//!    sessions in the same JVM.
-//! 6. 8-thread concurrent `ModClassLoader` stress test with cold and warm `RewriteCache` verifies
-//!    exact atomic `cacheHits` / `transformed` / `transformNanos`, byte-identical rewrites, and
-//!    shared thread-safe `Boundary.console(...)` streams.
+//! 5. Shared `Boundary.console(...)` streams are thread-safe and unbuffered (S0-m2): a refused
+//!    write from an un-admitted thread never leaves buffered bytes for the next writer.
+//! 6. `ModClassLoader` counters (`cacheHits`, `transformed`, `transformNanos`) are atomic under
+//!    high 8-thread contention (1.6M increments each), and concurrent cold/warm `RewriteCache`
+//!    transforms stay byte-identical.
+//! 7. `Driver.open` resets dispatch-thread ambient state (interrupt flag, priority, UEH) across
+//!    distinct sessions (Session 1 -> Session 2) in the same JVM.
+//! 8. A lost model session (`backend.session = None`, e.g. `ensure_models_bound` returning `Err`,
+//!    S0-M1) produces counted `decaf.rt.Refused`s on `Counted.total()`, `Boundary.refusalCount()`,
+//!    and subsequent model/count calls, never an uncounted `java.lang.InternalError`.
 //!
 //! One HotSpot VM per process, so the test runs itself in a child process.
 
@@ -152,17 +157,104 @@ public final class Stage0Probe {
         return "entries=" + entriesBefore + "->" + entriesAfter + "|" + outcome.get();
     }
 
-    /** 5. Pollute dispatch-thread ambient state, then call Driver.open and verify reset. */
-    public static String dispatchThreadReset(String factsPath) throws Exception {
+    /** 5. Pollute dispatch-thread ambient state at the end of Session 1. */
+    public static void polluteDispatchThread() {
         Thread cur = Thread.currentThread();
         cur.setPriority(Thread.MIN_PRIORITY);
         cur.setUncaughtExceptionHandler((th, ex) -> {});
         cur.interrupt();
+    }
+
+    /** 5b. Open Session 2's loader and verify dispatch-thread ambient state was reset. */
+    public static String openAndInspectDispatchThread(String factsPath) throws Exception {
+        Thread cur = Thread.currentThread();
         Driver.open(new String[0], factsPath);
         boolean interrupted = cur.isInterrupted();
         int prio = cur.getPriority();
         boolean uehIsGroup = cur.getUncaughtExceptionHandler() == cur.getThreadGroup();
         return "interrupted=" + interrupted + ",prio=" + prio + ",uehIsGroup=" + uehIsGroup;
+    }
+
+    /**
+     * 6a (S0-m2). Foreign thread calling Boundary.console(false).println("leaked") must refuse
+     * without leaving buffered text for the dispatch thread's subsequent write.
+     */
+    public static String consoleRefusalLeavesNoBuffer() throws Exception {
+        AtomicReference<String> foreignOutcome = new AtomicReference<>();
+        Thread t = new Thread(() -> {
+            try {
+                Boundary.console(false).println("leaked-from-foreign");
+                foreignOutcome.set("passed");
+            } catch (Throwable ex) {
+                foreignOutcome.set(ex.getClass().getName() + ":" + ex.getMessage());
+            }
+        }, "stage0-console-refuse");
+        t.start();
+        t.join();
+        Boundary.console(false).println("ok-from-dispatch");
+        return foreignOutcome.get();
+    }
+
+    /**
+     * 6b. High-contention 8-thread atomic counter hammer on ModClassLoader's updaters (1.6M bumps
+     * each). Reverting the Atomic*FieldUpdaters to plain ++ reliably loses thousands of updates.
+     */
+    public static String modClassLoaderAtomicCounters(String factsPath) throws Exception {
+        int threads = 8;
+        int iters = 200_000;
+        try (ModClassLoader loader = new ModClassLoader(new String[0], factsPath,
+                Stage0Probe.class.getClassLoader())) {
+            CyclicBarrier barrier = new CyclicBarrier(threads);
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            Thread[] workers = new Thread[threads];
+            for (int t = 0; t < threads; t++) {
+                workers[t] = new Thread(() -> {
+                    try {
+                        barrier.await();
+                        for (int i = 0; i < iters; i++) {
+                            loader.recordCacheHit();
+                            loader.recordTransformed();
+                            loader.recordTransformNanos(3L);
+                        }
+                    } catch (Throwable ex) {
+                        failure.compareAndSet(null, ex);
+                    }
+                }, "stage0-atomics-" + t);
+                workers[t].start();
+            }
+            for (Thread w : workers) w.join();
+            if (failure.get() != null) {
+                throw new AssertionError("atomic counter hammer failed", failure.get());
+            }
+            return "hits=" + loader.cacheHits + ",transformed=" + loader.transformed
+                    + ",nanos=" + loader.transformNanos;
+        }
+    }
+
+    /**
+     * 8 (S0-M1). After the model session is lost (e.g. ensure_models_bound returns Err),
+     * Counted.total(), Boundary.refusalCount(), and counted calls must throw counted Refused,
+     * never an uncounted java.lang.InternalError.
+     */
+    public static String lostSessionCalls() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            sb.append("counted=").append(Counted.total()).append(';');
+        } catch (Throwable ex) {
+            sb.append("counted=").append(ex.getClass().getName()).append(':').append(ex.getMessage()).append(';');
+        }
+        try {
+            sb.append("refusals=").append(Boundary.refusalCount()).append(';');
+        } catch (Throwable ex) {
+            sb.append("refusals=").append(ex.getClass().getName()).append(':').append(ex.getMessage()).append(';');
+        }
+        try {
+            Boundary.countTrusted("java/lang/Thread", "sleep", "()V");
+            sb.append("count=passed;");
+        } catch (Throwable ex) {
+            sb.append("count=").append(ex.getClass().getName()).append(':').append(ex.getMessage()).append(';');
+        }
+        return sb.toString();
     }
 
     /**
@@ -517,24 +609,51 @@ fn threads_stage0_concurrency_hardening() {
             "all 3 off-thread Bridge calls must increment outside_context_refusals"
         );
 
-        // 5. Dispatch-thread ambient reset across sessions.
-        let facts_j = env.new_string(empty_facts.to_string_lossy()).unwrap();
-        let reset = env
+        // 5 (S0-m2). Foreign-thread refused console write must leave zero buffered bytes for the
+        // dispatch thread's subsequent write.
+        let _ = with(|s| s.host().take_stdout());
+        let console_refuse = env
             .call_static_method(
                 "decaf/rt/Stage0Probe",
-                "dispatchThreadReset",
-                "(Ljava/lang/String;)Ljava/lang/String;",
-                &[JValue::Object(&JObject::from(facts_j))],
+                "consoleRefusalLeavesNoBuffer",
+                "()Ljava/lang/String;",
+                &[],
             )
             .and_then(|v| v.l())
             .map_err(|_| crate::java_error(env))?;
-        let reset_str: String = env.get_string(&JString::from(reset)).unwrap().into();
+        let console_refuse_str: String = env
+            .get_string(&JString::from(console_refuse))
+            .unwrap()
+            .into();
+        assert!(
+            console_refuse_str.starts_with("decaf.rt.Refused:")
+                && console_refuse_str.contains("no active bridge context on this thread"),
+            "foreign console write must throw counted Refused, got: {console_refuse_str}"
+        );
+        let captured_stdout = with(|s| s.host().take_stdout());
         assert_eq!(
-            reset_str, "interrupted=false,prio=5,uehIsGroup=true",
-            "Driver.open must reset interrupt flag, priority, and UEH: {reset_str}"
+            captured_stdout, "ok-from-dispatch\n",
+            "refused foreign console write leaked into dispatch stdout: {captured_stdout:?}"
         );
 
-        // 6. 8-thread concurrent ModClassLoader stress test (cold & warm RewriteCache + shared consoles).
+        // 6a. High-contention 8-thread ModClassLoader atomic counter hammer (1.6M bumps each).
+        let facts_j_atomics = env.new_string(empty_facts.to_string_lossy()).unwrap();
+        let atomics = env
+            .call_static_method(
+                "decaf/rt/Stage0Probe",
+                "modClassLoaderAtomicCounters",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&JObject::from(facts_j_atomics))],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        let atomics_str: String = env.get_string(&JString::from(atomics)).unwrap().into();
+        assert_eq!(
+            atomics_str, "hits=1600000,transformed=1600000,nanos=4800000",
+            "8-thread ModClassLoader atomic counter hammer lost updates: {atomics_str}"
+        );
+
+        // 6b. 8-thread concurrent ModClassLoader stress test (cold & warm RewriteCache + shared consoles).
         let jar_j = env.new_string(stress_jar.to_string_lossy()).unwrap();
         let facts_j2 = env.new_string(empty_facts.to_string_lossy()).unwrap();
         let cache_j = env.new_string(cache_dir.to_string_lossy()).unwrap();
@@ -553,11 +672,9 @@ fn threads_stage0_concurrency_hardening() {
             .and_then(|v| v.l())
             .map_err(|_| crate::java_error(env))?;
         let stress_str: String = env.get_string(&JString::from(stress)).unwrap().into();
-        // Each class is transformed once directly via transform() and once via loadClass() if
-        // loadClass misses cache? Wait: loadClass calls findClass -> transform(bytes, url), which
-        // hits the in-memory RewriteCache populated by the preceding transform(raw, url) call!
-        // So cold loader sees: 64 cold transforms + 64 in-memory cache hits; warm loader sees:
-        // 128 cache hits + 0 transforms! Assert exact totals so any lost atomic increment fails.
+        // Each class runs transform(raw, url) and then loadClass() (whose findClass hits the
+        // in-memory RewriteCache entry populated by transform): cold sees 64 transforms + 64 hits;
+        // warm sees 128 hits + 0 transforms, with byte-identical rewritten output.
         assert_eq!(
             stress_str,
             format!(
@@ -567,7 +684,77 @@ fn threads_stage0_concurrency_hardening() {
             "8-thread ModClassLoader stress test failed: {stress_str}"
         );
 
+        // 7 (S0-m5). Pollute dispatch-thread ambient state at the end of Session 1, close Session 1,
+        // install Session 2, and assert Driver.open resets interrupt flag, priority, and UEH.
+        env.call_static_method("decaf/rt/Stage0Probe", "polluteDispatchThread", "()V", &[])
+            .map_err(|_| crate::java_error(env))?;
         drop(session);
+
+        let state2 = State::try_new(StdHost::with_counted_history(), Facts::default())?;
+        let session2 = install(state2);
+        let facts_j = env.new_string(empty_facts.to_string_lossy()).unwrap();
+        let reset = env
+            .call_static_method(
+                "decaf/rt/Stage0Probe",
+                "openAndInspectDispatchThread",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&JObject::from(facts_j))],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        let reset_str: String = env.get_string(&JString::from(reset)).unwrap().into();
+        assert_eq!(
+            reset_str, "interrupted=false,prio=5,uehIsGroup=true",
+            "Driver.open must reset interrupt flag, priority, and UEH across sessions: {reset_str}"
+        );
+
+        // 8 (S0-M1). Simulate ensure_models_bound failing after taking backend.session (leaving
+        // backend.session == None) and assert Counted.total(), Boundary.refusalCount(), and
+        // subsequent counted calls throw counted decaf.rt.Refused, never java.lang.InternalError.
+        {
+            let mut guard = super::STATE.lock();
+            let s = guard.as_mut().as_mut().expect("active Session 2");
+            s.backend.session = None;
+        }
+        let lost = env
+            .call_static_method(
+                "decaf/rt/Stage0Probe",
+                "lostSessionCalls",
+                "()Ljava/lang/String;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        let lost_str: String = env.get_string(&JString::from(lost)).unwrap().into();
+        assert!(
+            !lost_str.contains("InternalError"),
+            "lost model session must never throw uncounted InternalError, got: {lost_str}"
+        );
+        assert!(
+            lost_str.contains("counted=decaf.rt.Refused:")
+                && lost_str.contains("refusals=decaf.rt.Refused:")
+                && lost_str.contains("count=decaf.rt.Refused:"),
+            "lost model session must throw counted Refused on all three calls, got: {lost_str}"
+        );
+        {
+            let guard = super::STATE.lock();
+            let s = guard.as_ref().as_ref().expect("active Session 2");
+            assert!(
+                s.poisoned().is_some(),
+                "lost model session must poison the session"
+            );
+            assert!(
+                s.poison_count() >= 3,
+                "each refused call after lost session must be counted, got {}",
+                s.poison_count()
+            );
+            assert!(
+                !s.raised.is_empty(),
+                "Refused.<init> logRefusal must still record raised refusals after lost session"
+            );
+        }
+
+        drop(session2);
         Ok(())
     });
     assert!(result.is_ok(), "{result:?}");

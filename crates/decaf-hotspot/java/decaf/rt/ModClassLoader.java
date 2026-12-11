@@ -116,6 +116,18 @@ public class ModClassLoader extends URLClassLoader {
     private static final java.util.concurrent.atomic.AtomicLongFieldUpdater<ModClassLoader> TRANSFORM_NANOS =
             java.util.concurrent.atomic.AtomicLongFieldUpdater.newUpdater(ModClassLoader.class, "transformNanos");
 
+    void recordCacheHit() {
+        CACHE_HITS.incrementAndGet(this);
+    }
+
+    void recordTransformed() {
+        TRANSFORMED.incrementAndGet(this);
+    }
+
+    void recordTransformNanos(long nanos) {
+        TRANSFORM_NANOS.addAndGet(this, nanos);
+    }
+
     static {
         registerAsParallelCapable();
     }
@@ -412,7 +424,7 @@ public class ModClassLoader extends URLClassLoader {
         } finally {
             Scale.end(Scale.REWRITE);
         }
-        TRANSFORM_NANOS.addAndGet(this, System.nanoTime() - t0);
+        recordTransformNanos(System.nanoTime() - t0);
         return timedDefine(name, bytes, bytes != woven);
     }
 
@@ -498,7 +510,7 @@ public class ModClassLoader extends URLClassLoader {
         if (cache == null || !inputs.cacheable()) return rewriteClass(bytes);
         byte[] cached = cache.lookup(key, bytes);
         if (cached != null) {
-            CACHE_HITS.incrementAndGet(this);
+            recordCacheHit();
             return cached;
         }
         Set<String> previous = inputs.begin();
@@ -625,7 +637,7 @@ public class ModClassLoader extends URLClassLoader {
         sandbox.validate(cm);
         Set<String> methods = rewrittenMethods(cm);
         if (methods.isEmpty()) return bytes;
-        TRANSFORMED.incrementAndGet(this);
+        recordTransformed();
         String cls = cm.thisClass().asInternalName();
         // Stack maps are regenerated; the hierarchy comes from this loader's cached resolver
         // (the mod, the shims, the JDK), recording every queried type as a rewrite dependency.

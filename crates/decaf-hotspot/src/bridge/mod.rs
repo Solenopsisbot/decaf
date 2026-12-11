@@ -150,6 +150,8 @@ pub struct State {
     /// it once (`refusals` or the host's count). H2 (docs/hotspot/bridge.md, "Placeholders").
     pub raised: Vec<String>,
     constructor_counts: BTreeMap<String, usize>,
+    /// O(1) running sum of `constructor_counts` so `unknown_count` never walks the map (S0-m1).
+    constructor_counts_total: usize,
     /// Why the session's model state can no longer be trusted, once a panic unwound out of a
     /// call into it ([`State::poison`]). A panic in the model skips the interpreter's own
     /// bookkeeping on the way out (a failed class initialiser's rollback, the call depth,
@@ -160,6 +162,8 @@ pub struct State {
     /// [`POISONED_BY_PANIC`], [`POISONED_LATER`]): in [`Self::unknown_calls`] and so in every
     /// verdict, the parity report's `counted_calls` and the embedder's host.
     poison_counts: BTreeMap<String, usize>,
+    /// O(1) running sum of `poison_counts` so `unknown_count`/`poison_count` never walk the map (S0-m1).
+    poison_counts_total: usize,
     /// Why a report's own read of the resolved jar was refused ([`State::read_jar`]): the
     /// facts it was reading are not reported, and the launch's verdict is `refused`.
     report_refused: Option<String>,
@@ -192,6 +196,10 @@ pub struct State {
 /// Stage 0 routes by "active session, dispatch thread only" (worker thread tags arrive in
 /// Stage 1), replacing process-global `OUTSIDE_CONTEXT` / `REENTRANT_REFUSALS` and global
 /// refusal windows with session-scoped, per-thread records.
+///
+/// Note (S0-m4): in Stage 0, an off-dispatch refusal (for example a mod `finalize()` on the
+/// JVM Finalizer thread) is counted in this session's ledger (so the session is non-clean),
+/// but no stage guard or per-mod verdict fails for it until Stage 1's attribution lands.
 #[derive(Debug)]
 pub struct SessionLedger {
     pub session_id: u64,
@@ -299,6 +307,10 @@ fn sync_dispatch_thread(bind: bool) {
         "clearDispatchThread"
     };
     if let Ok(mut env) = vm.get_env() {
+        // S0-m3: never make JNI calls or clear a caller's exception while one is pending.
+        if env.exception_check().unwrap_or(true) {
+            return;
+        }
         if let Ok(bridge_cls) = env.find_class("decaf/rt/Bridge") {
             let _ = env.call_static_method(&bridge_cls, method, "()V", &[]);
             let _ = env.delete_local_ref(bridge_cls);
@@ -749,8 +761,10 @@ pub fn log_refusal(text: String) {
     let tid = std::thread::current().id();
     // No thread check: a refusal raised on a thread the bridge did not admit
     // (a JDK thread running mod code) is counted like any other. A closed
-    // session has nothing to count into.
-    let _ = with_active_state(|state| {
+    // session has nothing to count into. Uses `with_active_state_uncounted` so
+    // `Refused.<init>` still records the refusal even if the model session was
+    // lost (S0-M1) without touching `unknown_count()` or double-poisoning.
+    let _ = with_active_state_uncounted(|state| {
         state.raised.push(text.clone());
         state
             .ledger
@@ -772,7 +786,7 @@ pub fn log_refusal(text: String) {
 /// count it twice. H2.
 pub fn log_raised(text: String) {
     let tid = std::thread::current().id();
-    let _ = with_active_state(|state| {
+    let _ = with_active_state_uncounted(|state| {
         state.raised.push(text.clone());
         state
             .ledger
@@ -817,19 +831,15 @@ pub fn outside_context_refusals() -> usize {
 /// Non-panicking per-thread counted-call total for `decaf.rt.mixin.Counted#total()` (Stage 0).
 ///
 /// Admits only the active session's admitted thread (`check_thread()` + `check_active()`) and
-/// returns that thread's own counted-call total (never another thread's counts, preserving
-/// `MixinWeaver.java:435-440`, and never panicking into an uncounted `InternalError`).
+/// reads that thread's TLS counter (`THREAD_COUNTED_CALLS`, never another thread's counts,
+/// preserving `MixinWeaver.java:435-440`, and never panicking into an uncounted `InternalError`).
 pub(crate) fn try_with_thread_counted() -> Result<u64, Fail> {
     access(|state| {
-        let tid = std::thread::current().id();
-        let total = state
-            .ledger
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .thread_counted
-            .get(&tid)
-            .copied()
-            .unwrap_or(0);
+        let session_id = state.session_id;
+        let total = THREAD_COUNTED_CALLS.with(|cell| {
+            let (sid, count) = cell.get();
+            if sid == session_id { count } else { 0 }
+        });
         Ok(total)
     })
 }
@@ -841,14 +851,35 @@ fn access<R>(f: impl FnOnce(&mut State) -> Result<R, Fail>) -> Result<R, Fail> {
     with_active_state(f)
 }
 
+/// Run `f` with the active state borrowed without consulting `unknown_count()`, for
+/// refusal-logging natives (`log_refusal`, `log_raised`) that never mutate host counts
+/// and must still record refusals when the model session has been lost (S0-M1).
+fn with_active_state_uncounted<R>(
+    f: impl FnOnce(&mut State) -> Result<R, Fail>,
+) -> Result<R, Fail> {
+    let mut state = STATE.lock();
+    check_active()?;
+    match state.as_mut() {
+        Some(state) => {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *state))) {
+                Ok(answer) => answer,
+                Err(payload) => Err(state.poison(payload)),
+            }
+        }
+        None => Err(Fail::Inactive),
+    }
+}
+
 /// Run `f` with the state borrowed, if the session is active.
 ///
-/// A panic out of `f` stops here: it would otherwise unwind out of the model past the
-/// interpreter's own bookkeeping and reach `native::boundary`, which throws an uncounted
-/// `InternalError` that a mod can catch and carry on from, with a launch that still reads
-/// clean. Instead the session is poisoned ([`State::poison`]): the call is counted under its
-/// own key and refused, and every later native that would reach the model ([`retrying`])
-/// refuses and is counted. (A disk-backed jar read that is refused, lazyjars, panics this way.)
+/// A panic out of `f` (or out of `unknown_count()` if a prior `ensure_models_bound` /
+/// `collection_point` failure left the model session absent, S0-M1) stops here: it would
+/// otherwise unwind past the interpreter's own bookkeeping and reach `native::boundary`,
+/// which throws an uncounted `InternalError` that a mod can catch and carry on from, with
+/// a launch that still reads clean. Instead the session is poisoned ([`State::poison`]):
+/// the call is counted under its own key and refused, and every later native that would
+/// reach the model ([`retrying`]) refuses and is counted. (A disk-backed jar read that is
+/// refused, lazyjars, panics this way.)
 fn with_active_state<R>(f: impl FnOnce(&mut State) -> Result<R, Fail>) -> Result<R, Fail> {
     let mut state = STATE.lock();
     // Check after locking, so a waiter that was queued before shutdown cannot enter.
@@ -856,16 +887,31 @@ fn with_active_state<R>(f: impl FnOnce(&mut State) -> Result<R, Fail>) -> Result
     match state.as_mut() {
         Some(state) => {
             let session_id = state.session_id;
-            let ledger = Arc::clone(&state.ledger);
-            let before = state.unknown_count();
-            let result =
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *state))) {
-                    Ok(answer) => answer,
-                    Err(payload) => Err(state.poison(payload)),
+            let mut before = None;
+            let (result, delta) =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let b = state.unknown_count();
+                    before = Some(b);
+                    let answer = f(&mut *state);
+                    let delta = state.unknown_count().saturating_sub(b) as u64;
+                    (answer, delta)
+                })) {
+                    Ok((answer, delta)) => (answer, delta),
+                    Err(payload) => {
+                        let fail = state.poison(payload);
+                        let delta = before
+                            .and_then(|b| {
+                                state
+                                    .try_unknown_count()
+                                    .map(|a| a.saturating_sub(b) as u64)
+                            })
+                            .unwrap_or(1)
+                            .max(1);
+                        (Err(fail), delta)
+                    }
                 };
-            let delta = state.unknown_count().saturating_sub(before) as u64;
             if delta > 0 {
-                record_thread_counted(&ledger, session_id, delta);
+                record_thread_counted(&state.ledger, session_id, delta);
             }
             result
         }
@@ -1033,8 +1079,10 @@ impl State {
             refusals: Vec::new(),
             raised: Vec::new(),
             constructor_counts: BTreeMap::new(),
+            constructor_counts_total: 0,
             poisoned: None,
             poison_counts: BTreeMap::new(),
+            poison_counts_total: 0,
             report_refused: None,
             stored_strings: HashMap::new(),
             stored_doubles: HashMap::new(),
@@ -1161,14 +1209,39 @@ impl State {
 
     pub fn unknown_count(&mut self) -> usize {
         self.backend.host().unknown_host_call_count()
-            + self.constructor_counts.values().sum::<usize>()
-            + self.poison_count()
+            + self.constructor_counts_total
+            + self.poison_counts_total
+    }
+
+    /// Non-panicking [`Self::unknown_count`], returning `None` if the model session (or its
+    /// inner runtime) is absent after a failed reopen or collection point.
+    fn try_unknown_count(&mut self) -> Option<usize> {
+        let session = self.backend.session.as_mut()?;
+        let host_count = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            session.host_mut().unknown_host_call_count()
+        }))
+        .ok()?;
+        Some(host_count + self.constructor_counts_total + self.poison_counts_total)
     }
 
     /// The calls counted because the session was poisoned ([`Self::poison`]). The CLI's
     /// verdict, which does not add the constructor counts, adds these.
     pub fn poison_count(&self) -> usize {
-        self.poison_counts.values().sum()
+        self.poison_counts_total
+    }
+
+    fn record_poison_count(&mut self, key: &str) {
+        *self.poison_counts.entry(key.to_owned()).or_default() += 1;
+        self.poison_counts_total += 1;
+    }
+
+    fn record_poison_once(&mut self, key: &str) {
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            self.poison_counts.entry(key.to_owned())
+        {
+            entry.insert(1);
+            self.poison_counts_total += 1;
+        }
     }
 
     /// Why the session was poisoned, if it was ([`Self::poison`]).
@@ -1199,7 +1272,7 @@ impl State {
             .unwrap_or_else(|| "a panic without a message".to_owned());
         // Even dropping a panic payload may unwind.
         decaf_hotspot::native::catch(|| drop(payload));
-        *self.poison_counts.entry(key.to_owned()).or_default() += 1;
+        self.record_poison_count(key);
         let text = format!("{key}: {why}");
         self.mark_poisoned(&text);
         Fail::Poisoned(text)
@@ -1233,9 +1306,7 @@ impl State {
             .unwrap_or_else(|| "a panic without a message".to_owned());
         // Even dropping a panic payload may unwind.
         decaf_hotspot::native::catch(|| drop(payload));
-        self.poison_counts
-            .entry(POISONED_BY_JAR.to_owned())
-            .or_insert(1);
+        self.record_poison_once(POISONED_BY_JAR);
         let text = format!("{POISONED_BY_JAR}: {why}");
         self.mark_poisoned(&text);
         self.report_refused.get_or_insert_with(|| text.clone());
@@ -1250,9 +1321,7 @@ impl State {
     /// and never clean.
     pub fn verify_facts(&mut self) -> Result<(), String> {
         if let Err(why) = self.facts.verify_integrity() {
-            self.poison_counts
-                .entry(POISONED_BY_FACTS.to_owned())
-                .or_insert(1);
+            self.record_poison_once(POISONED_BY_FACTS);
             let text = format!("{POISONED_BY_FACTS}: {why}");
             self.mark_poisoned(&text);
             self.report_refused.get_or_insert_with(|| text.clone());
@@ -1266,9 +1335,7 @@ impl State {
     /// Poisons the session under [`POISONED_BY_REWRITE_CACHE`] (counted once) and sets
     /// [`Self::report_refused`] so the launch report's verdict is `refused` and never clean.
     pub fn poison_rewrite_cache(&mut self, why: &str) {
-        self.poison_counts
-            .entry(POISONED_BY_REWRITE_CACHE.to_owned())
-            .or_insert(1);
+        self.record_poison_once(POISONED_BY_REWRITE_CACHE);
         let text = format!("{POISONED_BY_REWRITE_CACHE}: {why}");
         self.mark_poisoned(&text);
         self.report_refused.get_or_insert(text);
@@ -1286,10 +1353,7 @@ impl State {
             return Ok(());
         };
         let text = format!("{POISONED_LATER} ({why})");
-        *self
-            .poison_counts
-            .entry(POISONED_LATER.to_owned())
-            .or_default() += 1;
+        self.record_poison_count(POISONED_LATER);
         Err(Fail::Poisoned(text))
     }
 
@@ -6716,6 +6780,7 @@ extern "system" fn refuse_constructor(
             let parent: String = env.get_string(&parent)?.into();
             let site = s.member_text(id);
             *s.constructor_counts.entry(site.clone()).or_default() += 1;
+            s.constructor_counts_total += 1;
             Ok(Ok(format!(
                 "{site}: external superclass constructor {parent}"
             )))
@@ -6814,7 +6879,6 @@ pub fn scope<'l, T>(
     }));
 
     LIFECYCLE.store(STARTING_OR_CLOSING, Ordering::Release);
-    sync_dispatch_thread(false);
     *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     FACTS_EPOCH.fetch_add(1, Ordering::AcqRel);
     let mut state = STATE.lock().as_mut().take();
@@ -6834,6 +6898,8 @@ pub fn scope<'l, T>(
         .exception_check()
         .unwrap_or(false)
         .then(|| crate::java_error(env));
+    // S0-m3: clear Java's dispatch-thread cache only after capturing any pending exception.
+    sync_dispatch_thread(false);
     if let Ok(carriers) = env.find_class("decaf/rt/Carriers") {
         let _ = env.call_static_method(&carriers, "reset", "()V", &[]);
         let _ = env.delete_local_ref(carriers);
