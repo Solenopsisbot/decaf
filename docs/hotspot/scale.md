@@ -2121,8 +2121,8 @@ selection: zfastnoise, distanthorizons and do-a-barrel-roll.*
   counted, and it makes only that file unknown.
 - **do-a-barrel-roll's `IMixinService#getLogger`.** MixinSquared, which it bundles, calls it in its registrars'
   `<clinit>`. Fixed ([mixin.md](mixin.md)): `getLogger` answers Decaf's console log, and `ILogger`/`Level` pass.
-- **distanthorizons' `ThreadPoolExecutor#execute`**, during its own plugin's class initialisation (`DhLoggerBuilder`
-  in `AbstractDhMixinPlugin.<clinit>`, which builds its logger). After it, its config read (`Files#newInputStream`)
+- **distanthorizons' `ThreadPoolExecutor#execute`**, while its own plugin is set up. The likely caller is
+  `AbstractDhMixinPlugin.<clinit>`, which builds its `DhLogger`. That was not confirmed with a stack. After it, its config read (`Files#newInputStream`)
   and `File#listFiles(FileFilter)` are counted. This is thread execution, so it was not built this round.
 
 **Greedy over settled-198**:
