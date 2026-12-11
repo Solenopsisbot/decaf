@@ -16,12 +16,22 @@ tools=crates/decaf-hotspot/tools/session_bench
 out=${SESSION_BENCH_OUT:-/root/session-bench}
 if test -z "${SUMMARY_ONLY:-}"; then rm -rf "$out"; fi
 mkdir -p "$out"
+# The lane ABI's release. H2's `977250daa-h2` is the only release generated with lane stubs
+# (`Bridge.invokeN`/`objectN`); the pinned board and pack releases (`fdcd7c055` for Fabric,
+# tools/hotspot_parity.py's SHIM_ARCHIVES) are boxed, so they are this tree's own `boxed` row,
+# never a lane default. The archive is checked against its recorded SHA-256 (docs/hotspot/
+# shims.md, "Pinned releases"); another SHIM_RELEASE is taken as given.
 release=${SHIM_RELEASE:-977250daa-h2}
 lane=$root/scratch/session-bench-shims/$release
 if ! test -f "$lane/shims.jar"; then
   mkdir -p "$lane"
   curl -fsSL -H "Authorization: Bearer $AGENTBOX_CACHE_TOKEN" \
-    "$AGENTBOX_STORAGE_URL/decaf-hotspot-shims/$release/fabric.tgz" | tar xz -C "$lane"
+    "$AGENTBOX_STORAGE_URL/decaf-hotspot-shims/$release/fabric.tgz" -o "$lane/fabric.tgz" || exit 1
+  if test "$release" = 977250daa-h2; then
+    echo "f941fe299f14bd2a790540980c1e668f736f9516b3b662739c531af8a03fa652  $lane/fabric.tgz" \
+      | sha256sum -c --quiet - || exit 1
+  fi
+  tar xzf "$lane/fabric.tgz" -C "$lane" && rm "$lane/fabric.tgz" || exit 1
 fi
 libs=$(ls "$root"/scratch/libs/*.jar | tr '\n' ':')
 cases=${CASES:-getXHost getXJar containsKeyDefaulted containsKeyRegistry getPath getGameDir getString literal fromNamespaceAndPath}

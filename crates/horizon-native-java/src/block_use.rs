@@ -1038,10 +1038,11 @@ pub(crate) fn resolve_menu_type_id(host: &StdHost, menu_type: &Value) -> Option<
     {
         return Some(id.to_owned());
     }
-    host.registrations()
-        .iter()
-        .find(|entry| entry.registry == "minecraft:menu" && &entry.value == menu_type)
-        .map(|entry| entry.id.clone())
+    // The registered object itself, as `BuiltInRegistries.MENU.getKey` finds it.
+    match host.registration_holding("minecraft:menu", menu_type) {
+        crate::Holding::Entry(entry) => Some(entry.id.clone()),
+        crate::Holding::NotSeen | crate::Holding::Unknown => None,
+    }
 }
 
 // ---------------------------------------------------------------------------

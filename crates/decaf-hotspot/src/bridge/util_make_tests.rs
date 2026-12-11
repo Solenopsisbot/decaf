@@ -10,7 +10,10 @@
 //! * the lambda's own shim calls re-enter the bridge;
 //! * the consumer runs on the object, and that object comes back;
 //! * the lambda's exception propagates unchanged;
-//! * a null lambda throws the NullPointerException the real 26.3 method throws.
+//! * a null lambda throws the NullPointerException the real 26.3 method throws;
+//! * an alias route (`Bridge.alias`, another owner) runs the same trampoline;
+//! * once the session is poisoned, the call is refused and counted, and the lambda never runs
+//!   (r21 review F6.4).
 //!
 //! One HotSpot VM per process, so the test runs itself in a child process.
 
@@ -99,7 +102,25 @@ public final class Probe {
         } catch (NullPointerException e) {
             out.append("npe-consumer=").append(e.getMessage()).append('\n');
         }
+        // A route `Bridge.alias` links for another owner (a mod's subclass of the non-final
+        // `Util` calling `make` through its own name) runs the same trampoline.
+        int alias = decaf.rt.Bridge.alias(0, "demo/SubUtil");
+        Supplier<Object> factory = () -> mine;
+        out.append("alias=").append(alias != 0).append('|')
+                .append(decaf.rt.Bridge.call(alias, null, new Object[] { decaf.rt.Bridge.arg(factory) }) == mine)
+                .append('\n');
         return out.toString();
+    }
+
+    /** `Util.make` once the session is poisoned: refused, and the lambda never runs. */
+    public static String poisoned() {
+        boolean[] ran = { false };
+        try {
+            Util.make(() -> { ran[0] = true; return "x"; });
+            return "answered ran=" + ran[0];
+        } catch (Throwable e) {
+            return e.getClass().getName() + " ran=" + ran[0];
+        }
     }
 } // Probe
 "#;
@@ -185,7 +206,8 @@ fn util_make_runs_the_mods_own_lambda_in_java() {
              consumer=true,[a]\n\
              thrown=true\n\
              npe-supplier=Cannot invoke \"java.util.function.Supplier.get()\" because \"factory\" is null\n\
-             npe-consumer=Cannot invoke \"java.util.function.Consumer.accept(Object)\" because \"consumer\" is null\n",
+             npe-consumer=Cannot invoke \"java.util.function.Consumer.accept(Object)\" because \"consumer\" is null\n\
+             alias=true|true\n",
         );
         // Nothing reached the host: no call counted, no refusal raised.
         assert_eq!(
@@ -197,6 +219,27 @@ fn util_make_runs_the_mods_own_lambda_in_java() {
             with(|s| s.raised.is_empty()),
             "refusals raised: {:?}",
             with(|s| s.raised.clone())
+        );
+        // A poisoned session refuses every call, counted (r21 review F6.4): the trampoline
+        // must not answer past it, so the lambda never runs.
+        let _ = with(|s| s.poison(Box::new(String::from("a test panic"))));
+        let before = with(|s| s.poison_count());
+        let poisoned = env
+            .call_static_method("demo/Probe", "poisoned", "()Ljava/lang/String;", &[])
+            .and_then(|v| v.l());
+        assert!(
+            poisoned.is_ok(),
+            "Probe.poisoned threw: {}",
+            crate::java_error(env)
+        );
+        let poisoned: String = env
+            .get_string(&JString::from(poisoned.unwrap()))
+            .unwrap()
+            .into();
+        assert_eq!(poisoned, "decaf.rt.Refused ran=false");
+        assert!(
+            with(|s| s.poison_count()) > before,
+            "the poisoned call was not counted"
         );
         drop(session);
         Ok(())

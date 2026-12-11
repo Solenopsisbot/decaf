@@ -1780,8 +1780,9 @@ public final class B4B5Scanner {
         checkNoUnguardedNonShimDefaults(cls, internal, label, Set.of());
     }
 
-    /** As above, except the defaults in {@code realInherited} ("iface#name", internal names):
-     * the ones the real class inherits too (bridge::REAL_INHERITED_DEFAULTS). */
+    /** As above, except the defaults in {@code realInherited} ("iface#name(desc)ret", internal
+     * names): the ones the real class inherits too (bridge::REAL_INHERITED_DEFAULTS). The
+     * descriptor is part of the key, so an overload of an exempt default is still refused. */
     private static void checkNoUnguardedNonShimDefaults(Class<?> cls, String internal, String label,
             Set<String> realInherited) {
         ArrayDeque<Class<?>> q = new ArrayDeque<>();
@@ -1799,8 +1800,11 @@ public final class B4B5Scanner {
             if (Carriers.isShim(iface)) continue;
             for (Method m : iface.getDeclaredMethods()) {
                 int mm = m.getModifiers();
+                String key = iface.getName().replace('.', '/') + "#" + m.getName()
+                        + java.lang.invoke.MethodType.methodType(m.getReturnType(), m.getParameterTypes())
+                                .toMethodDescriptorString();
                 if (m.isDefault() && !Modifier.isStatic(mm) && !Modifier.isPrivate(mm)
-                        && !realInherited.contains(iface.getName().replace('.', '/') + "#" + m.getName())) {
+                        && !realInherited.contains(key)) {
                     throw new AssertionError("Allowlist " + label + " shim leaked default: "
                             + internal + " -> " + iface.getName() + "#" + m.getName());
                 }

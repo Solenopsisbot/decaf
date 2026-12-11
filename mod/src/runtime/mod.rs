@@ -2619,6 +2619,38 @@ pub struct HostInvocation {
     pub args: Vec<Value>,
 }
 
+/// What [`StdHost::registration_holding`] found for one object.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Holding<'a> {
+    /// The newest registration holding the object itself.
+    Entry(&'a RegistryEntry),
+    /// No registration this host saw holds it (vanilla's entries are not among them).
+    NotSeen,
+    /// A registration might hold it: the models cannot tell whether its value is this object.
+    Unknown,
+}
+
+/// JVM reference equality (`a == b`) of two values, where the models can tell it.
+///
+/// Host handles answer it themselves ([`HostRef::same_object`]): a canonical kind's equal
+/// handles are one object (a serial per allocation, or a singleton), a non-canonical kind's
+/// only when they come from one construction. `null` is `null`. No host kind is a `String` or
+/// a box, so a handle is never one of those. A `String`, a box or a legacy `Ref` marker has
+/// no identity in its `Value`: two equal ones may be two objects (`new String("x")`,
+/// `Integer.valueOf(1000)` twice), so equal ones are `None`. Values of different shapes may
+/// still be one object (an `Integer` as `Int` or as `Boxed`), so only unequal values of one
+/// shape are surely two objects.
+pub(crate) fn same_java_object(a: &Value, b: &Value) -> Option<bool> {
+    match (a, b) {
+        (Value::Host(a), Value::Host(b)) => a.same_object(b),
+        (Value::Ref(None), Value::Ref(None)) => Some(true),
+        (Value::Ref(None), _) | (_, Value::Ref(None)) => Some(false),
+        (Value::Host(_), _) | (_, Value::Host(_)) => Some(false),
+        _ if a != b && std::mem::discriminant(a) == std::mem::discriminant(b) => Some(false),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegistryEntry {
     pub registry: String,
@@ -7618,11 +7650,10 @@ impl StdHost {
         {
             return vanilla_items::field_id(field);
         }
-        self.registrations
-            .iter()
-            .rev()
-            .find(|entry| entry.registry == "minecraft:item" && entry.value == *item)
-            .map(|entry| entry.id.clone())
+        match self.registration_holding("minecraft:item", item) {
+            Holding::Entry(entry) => Some(entry.id.clone()),
+            Holding::NotSeen | Holding::Unknown => None,
+        }
     }
 
     fn item_required_features_mask_impl(&self, item: &Value) -> Option<u64> {
@@ -7891,6 +7922,32 @@ impl StdHost {
 
     pub fn registrations(&self) -> &[RegistryEntry] {
         &self.registrations
+    }
+
+    /// The registration of `registry` that holds `value` itself: the reverse lookup of
+    /// 26.3's `MappedRegistry.byValue`, an `IdentityHashMap`. Real `getKey`, `getResourceKey`
+    /// and `wrapAsHolder` find an entry only for the very object registered. An equal but
+    /// distinct object (a second `Identifier.fromNamespaceAndPath("demo", "kills")`) is not
+    /// found (r21 review F1), so equal values are not enough here; [`same_java_object`] says
+    /// when they are one object.
+    ///
+    /// The newest registration wins, as `byValue.put` overwrites. An entry whose identity with
+    /// `value` the models cannot tell, newer than any match, makes the answer
+    /// [`Holding::Unknown`]: it might be the one `byValue` holds.
+    /// [`Holding::NotSeen`] only says no registration this host saw holds it. Vanilla's own
+    /// entries are not in the table, so it never proves the registry lacks the object.
+    pub(crate) fn registration_holding(&self, registry: &str, value: &Value) -> Holding<'_> {
+        for entry in self.registrations.iter().rev() {
+            if entry.registry != registry {
+                continue;
+            }
+            match same_java_object(&entry.value, value) {
+                Some(true) => return Holding::Entry(entry),
+                Some(false) => {}
+                None => return Holding::Unknown,
+            }
+        }
+        Holding::NotSeen
     }
 
     /// Record a registry entry whose id and value were observed by a bounded

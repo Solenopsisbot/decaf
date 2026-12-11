@@ -100,8 +100,18 @@ fn runes_launches_with_fabric_api_and_stops_only_on_counted_calls() {
         );
     }
     // bundle-api registers its component and predicate types exactly, then stops on a game
-    // value Decaf counts. Runes stops on a counted recipe codec before it registers anything.
-    // Both are refusals that name the counted call, never a wrong answer.
+    // value Decaf counts. Runes registers its crafting sound, then stops on a counted recipe
+    // codec. Both stops are refusals that name the counted call, never a wrong answer.
+    //
+    // The sound (gamemodels r21, review F3): `BuiltInRegistries.SOUND_EVENT` crosses as its
+    // exact `MappedRegistry` since r21, so the registration that real 26.3 + Fabric makes is
+    // made here too. Oracle, `javap -c -p` of runes-fabric-1.3.2+26.3.jar (sha256 8515d3c5…):
+    // `FabricMod.onInitialize` calls `RunesMod.registerSounds()` first, which is
+    // `Registry.register(BuiltInRegistries.SOUND_EVENT, RuneCrafting.ID, RuneCrafting.SOUND)`
+    // with no condition, and `RuneCrafting.<clinit>` makes `ID` `runes:crafting` and `SOUND`
+    // `SoundEvent.createVariableRangeEvent(ID)`. Only `registerRecipeType()`, next, reaches the
+    // counted `Recipe$CommonInfo#MAP_CODEC`. Fabric does not freeze the built-in registries
+    // before `main` entrypoints, so the real game holds `runes:crafting` there too.
     // History (bisected in realpack-r11, docs/hotspot/scale.md): the test last passed on
     // 940334306. d575d19aa (the session bridge, 2026-12-04) refused bundle-api's use of a
     // counted `ContainerComponentManipulators#ALL_MANIPULATORS`, which Runes' 15 registrations
@@ -138,6 +148,7 @@ fn runes_launches_with_fabric_api_and_stops_only_on_counted_calls() {
                 false,
                 None
             ),
+            ("minecraft:sound_event", "runes:crafting", false, None),
         ],
         "{report}"
     );

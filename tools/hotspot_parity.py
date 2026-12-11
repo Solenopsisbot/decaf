@@ -296,16 +296,28 @@ def normalize(report, runtime, kind):
         stops = [stop(p["stage"], f) for p in phases for f in p["failures"]]
         if report["verdict"] == "refused" and not stops:
             # A refusal that ran no phase. HotSpot names the loader step and the rule in `stage`
-            # and `reason` (a missing `depends`, a duplicate id, no mod for this side). Only a
-            # report that names neither is the bare "no entrypoint" discovery refusal; labelling
-            # a dependency refusal that way hid why nine Fabric jars stopped (7 December board).
-            named = report.get("reason")
+            # and `reason` (a missing `depends`, a duplicate id, no mod for this side, a stale
+            # shim surface). Labelling a dependency refusal "no entrypoint" hid why nine Fabric
+            # jars stopped (7 December board).
+            stage, named = report.get("stage"), report.get("reason")
+            # Fail closed (r21 review F2): a HotSpot refusal that names no stage, or names one
+            # without a reason, is a broken census, never rewritten. Without its stage the
+            # stale-NeoForge refusal read as "no entrypoint" on all 30 NeoForge rows, and a
+            # jar HotSpot never opened could grade MATCH against an interpreter discovery
+            # refusal. The interpreter's census has no `stage`: its bare refusal is its only
+            # one with no phase, and nothing else may pass for it.
+            if runtime == "hotspot" and (stage is None or not named):
+                raise ValueError(f"refused HotSpot census without its stage and reason: "
+                                 f"stage={stage!r} reason={named!r}")
+            if runtime != "hotspot" and (stage is not None or named not in (None, "no entrypoint")):
+                raise ValueError(f"refused {runtime} census that is not the bare discovery refusal: "
+                                 f"stage={stage!r} reason={named!r}")
             # `discover` is the bare refusal on both runtimes ("no main entrypoint" is the same
             # fact as the interpreter's "no entrypoint"), so it keeps its portable identity.
-            if runtime == "hotspot" and report.get("stage") not in (None, "discover") and named:
-                stops = [stop(report["stage"], named)]
-            else:
+            if stage in (None, "discover"):
                 stops = [stop("discover", "no entrypoint")]
+            else:
+                stops = [stop(stage, named)]
         reason = "\n".join(s["detail"] for s in stops) or None
     label = {"ran-hollow": "hollow", "ran-partial": "partial"}.get(report["verdict"], report["verdict"])
     if label not in PROGRESS:
@@ -833,9 +845,31 @@ def self_test():
     assert [(f["stage"], f["detail"]) for f in dep["stops"]] == [
         ("resolve", "midnightlib requires fabric-resource-loader-v0")]
     assert dep["reason"] == "midnightlib requires fabric-resource-loader-v0"
-    for bare in (refused, dict(refused, stage="discover", reason="no main entrypoint"),
-                 dict(refused, reason="no entrypoint")):
+    for bare in (dict(refused, stage="discover", reason="no main entrypoint"),
+                 dict(refused, stage="discover", reason="no entrypoint")):
         assert normalize(bare, "hotspot", "main")["stops"] == [stop("discover", "no entrypoint")]
+    # r21 review F2: a HotSpot refusal must name its stage and reason. The stale-NeoForge
+    # census once named only a reason, and normalize erased it to "no entrypoint", so a jar
+    # HotSpot never opened graded MATCH against the interpreter's discovery refusal.
+    stale = ("stale NeoForge shim release 70d9b323f: its refuse sites throw NoSuchMethodError "
+             "instead of counting")
+    for broken in (refused, dict(refused, reason=stale), dict(refused, reason="no entrypoint"),
+                   dict(refused, stage="shims")):
+        try:
+            normalize(broken, "hotspot", "neoforge")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"normalize accepted a refused HotSpot census without its stage: {broken}")
+    shims = normalize(dict(refused, stage="shims", reason=stale), "hotspot", "neoforge")
+    assert [(f["stage"], f["detail"]) for f in shims["stops"]] == [("shims", stale)]
+    assert diff(normalize(refused, "decaf", "neoforge"), shims)["class"] != "MATCH"
+    try:
+        normalize(dict(refused, reason=stale), "decaf", "neoforge")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("normalize rewrote a named interpreter refusal to no entrypoint")
     # The interpreter's own bare refusal keeps matching HotSpot's discover-stage one.
     assert normalize(refused, "decaf", "main")["stops"] == [stop("discover", "no entrypoint")]
     assert diff(normalize(refused, "decaf", "main"), normalize(dict(refused, stage="discover",

@@ -19,36 +19,13 @@ const BUS: &str = "Lnet/neoforged/bus/api/IEventBus;";
 const CONTAINER: &str = "Lnet/neoforged/fml/ModContainer;";
 const DIST: &str = "Lnet/neoforged/api/distmarker/Dist;";
 
-/// NeoForge shim releases this runtime refuses to run, by the surface digest in their
-/// `facts.txt` header, with the release's name.
-///
-/// `70d9b323f` predates `4cb0b2114`: its stubs call `Bridge.refuse` and
-/// `Bridge.refuseConstructor` as returning `RuntimeException`, and the runtime's return
-/// `decaf.rt.Refused`. So every refuse site throws `NoSuchMethodError` instead of counting.
-/// Uncaught, that fails the stage; but a mod that catches `Throwable`, `Error` or
-/// `LinkageError` swallows it, the bridge never records the refusal, and the launch can end
-/// ran-clean on a call it never answered. A run on such a surface cannot be trusted, so it
-/// is refused before anything of the pack runs. Regenerating the release with
-/// `build.py --abi boxed` gives it a new digest (docs/hotspot/shims.md, "Pinned releases").
-const STALE_SURFACES: &[(&str, &str)] = &[(
-    "b8440b0423862e692c5784b8fa4811f7eeeaeee5658c04484d25a1314ba47b10",
-    "70d9b323f",
-)];
-
-/// The stale release `facts` was generated as, if it is one ([`STALE_SURFACES`]).
-fn stale_release(facts: &facts::Facts) -> Option<&'static str> {
-    let digest = facts.full_surface_digest()?;
-    STALE_SURFACES
-        .iter()
-        .find(|&&(stale, _)| stale == digest)
-        .map(|&(_, release)| release)
-}
-
-/// The census a load publishes when it refuses before the VM: a stage with nothing run,
-/// and why (`normalize` names the stop).
-fn refused_census(reason: &str, started: Instant) -> serde_json::Value {
+/// The census a load publishes when it refuses before the VM: the stage that refused, with
+/// nothing run, and why. `hotspot_parity.py`'s `normalize` makes the stage and reason the
+/// stop, and refuses a refused census that names no stage (r21 review F2: without one, the
+/// stale-surface refusal read as "no entrypoint" on every NeoForge row).
+fn refused_census(stage: &str, reason: &str, started: Instant) -> serde_json::Value {
     serde_json::json!({
-        "schema_version": 2, "verdict": "refused", "reason": reason,
+        "schema_version": 2, "verdict": "refused", "stage": stage, "reason": reason,
         "phases": [], "registrations": [], "counted_calls": {},
         "events": {"events": {}, "unsupported": {}},
         "missing_phases": [
@@ -71,14 +48,10 @@ pub fn run(
     let rss_start = crate::rss().0;
     // The shim surface first: on a stale release nothing of the pack is opened, seeded or run.
     let facts = facts::Facts::read(&args.facts)?;
-    if let Some(release) = stale_release(&facts) {
-        let reason = format!(
-            "stale NeoForge shim release {release}: its refuse sites throw NoSuchMethodError \
-             instead of counting; regenerate it with build.py --abi boxed \
-             (docs/hotspot/shims.md, \"Pinned releases\")"
-        );
+    if let Some(release) = facts.stale_release() {
+        let reason = facts::stale_surface_reason(release);
         if args.facts_json {
-            return Ok(refused_census(&reason, started));
+            return Ok(refused_census(facts::STALE_SURFACE_STAGE, &reason, started));
         }
         return Err(format!("refused: {reason}"));
     }
@@ -91,7 +64,7 @@ pub fn run(
         if args.facts_json {
             // The same census a Fabric load publishes when it refuses before the VM:
             // a discovered stage with nothing to run.
-            return Ok(refused_census("no entrypoint", started));
+            return Ok(refused_census("discover", "no entrypoint", started));
         }
         return Ok(serde_json::json!({
             "status": "error", "stage": "discover", "kind": args.kind, "error": "no entrypoint",
@@ -687,6 +660,9 @@ mod stale_surface_tests {
         assert!(owner.is_none(), "a VM was created");
         let census = run(&args(dir.path(), stale, true), &mut owner).unwrap();
         assert_eq!(census["verdict"], "refused");
+        // The stage the parity board makes the stop (r21 review F2): without it the refusal
+        // read as "no entrypoint" on all 30 NeoForge rows.
+        assert_eq!(census["stage"], "shims", "{census}");
         assert!(
             census["reason"]
                 .as_str()

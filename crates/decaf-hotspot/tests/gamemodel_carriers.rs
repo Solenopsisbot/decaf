@@ -284,17 +284,22 @@ C 0x0601 net/minecraft/core/IdMap java/lang/Object java/lang/Iterable known
 C 0x0601 net/minecraft/core/Registry java/lang/Object net/minecraft/core/IdMap known
 M 0x0401 net/minecraft/core/Registry key ()Lnet/minecraft/resources/ResourceKey; known
 M 0x0401 net/minecraft/core/Registry wrapAsHolder (Ljava/lang/Object;)Lnet/minecraft/core/Holder; known
+M 0x0401 net/minecraft/core/Registry getKey (Ljava/lang/Object;)Lnet/minecraft/resources/Identifier; known
+M 0x0401 net/minecraft/core/Registry getResourceKey (Ljava/lang/Object;)Ljava/util/Optional; known
 M 0x0009 net/minecraft/core/Registry register (Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object; known
 C 0x0601 net/minecraft/core/WritableRegistry java/lang/Object net/minecraft/core/Registry known
 C 0x0601 net/minecraft/core/DefaultedRegistry java/lang/Object net/minecraft/core/Registry known
 C 0x0001 net/minecraft/core/MappedRegistry java/lang/Object net/minecraft/core/WritableRegistry known
 M 0x0001 net/minecraft/core/MappedRegistry key ()Lnet/minecraft/resources/ResourceKey; known
 M 0x0001 net/minecraft/core/MappedRegistry wrapAsHolder (Ljava/lang/Object;)Lnet/minecraft/core/Holder; known
+M 0x0001 net/minecraft/core/MappedRegistry getKey (Ljava/lang/Object;)Lnet/minecraft/resources/Identifier; known
+M 0x0001 net/minecraft/core/MappedRegistry getResourceKey (Ljava/lang/Object;)Ljava/util/Optional; known
 M 0x0001 net/minecraft/core/MappedRegistry iterator ()Ljava/util/Iterator; known
 M 0x0001 net/minecraft/core/MappedRegistry toString ()Ljava/lang/String; known
 C 0x0001 net/minecraft/core/DefaultedMappedRegistry net/minecraft/core/MappedRegistry net/minecraft/core/DefaultedRegistry known
 C 0x0001 net/minecraft/core/registries/BuiltInRegistries java/lang/Object - known
 F 0x0019 net/minecraft/core/registries/BuiltInRegistries ITEM Lnet/minecraft/core/DefaultedRegistry; known
+F 0x0019 net/minecraft/core/registries/BuiltInRegistries CUSTOM_STAT Lnet/minecraft/core/Registry; known
 C 0x0001 net/neoforged/neoforge/registries/NeoForgeRegistries java/lang/Object - known
 F 0x0019 net/neoforged/neoforge/registries/NeoForgeRegistries FLUID_TYPES Lnet/minecraft/core/Registry; known
 F 0x0019 net/neoforged/neoforge/registries/NeoForgeRegistries ATTACHMENT_TYPES Lnet/minecraft/core/Registry; known
@@ -653,6 +658,8 @@ import net.minecraft.resources.ResourceKey;
 public interface Registry<T> extends IdMap<T> {
     ResourceKey<? extends Registry<T>> key();
     Holder<T> wrapAsHolder(T value);
+    Identifier getKey(T value);
+    java.util.Optional<ResourceKey<T>> getResourceKey(T value);
     static <V, T extends V> T register(Registry<V> registry, Identifier id, T value) { throw new AssertionError(); }
 }"#,
         ),
@@ -672,6 +679,8 @@ import net.minecraft.resources.ResourceKey;
 public class MappedRegistry<T> implements WritableRegistry<T> {
     public ResourceKey<? extends Registry<T>> key() { throw new AssertionError(); }
     public Holder<T> wrapAsHolder(T value) { throw new AssertionError(); }
+    public net.minecraft.resources.Identifier getKey(T value) { throw new AssertionError(); }
+    public java.util.Optional<ResourceKey<T>> getResourceKey(T value) { throw new AssertionError(); }
     public Iterator<T> iterator() { throw new AssertionError(); }
     @Override public String toString() { throw new AssertionError(); }
 }"#,
@@ -686,6 +695,7 @@ public class MappedRegistry<T> implements WritableRegistry<T> {
 import net.minecraft.core.DefaultedRegistry;
 public class BuiltInRegistries {
     public static final DefaultedRegistry<Object> ITEM = null;
+    public static final net.minecraft.core.Registry<Object> CUSTOM_STAT = null;
 }"#,
         ),
         write_file(
@@ -1095,6 +1105,127 @@ fn b1_wrap_as_holder_counts_unknown_and_answers_registered_on_both_runtimes() {
     assert_registry_outcomes(&outcomes);
 }
 
+/// r21 review F1, the reviewer's probes (`hj-scratch/rv21/ProbeStatAssert.java`) on both
+/// runtimes. 26.3's `MappedRegistry.byValue` is an `IdentityHashMap` (`javap -c -p`), and the
+/// live oracle (`rv21/OracleRegistryIdentity.java`, 26.3 under `unshare -rn`) shows it: with
+/// `stat1` registered in `CUSTOM_STAT`, an equal `stat2` gets `getKey == null`, an empty
+/// `getResourceKey` and a keyless `Holder$Direct`. Before the fix both runtimes answered
+/// `stat2` with `demo:kills` in a clean run.
+///
+/// The registered object itself answers exactly. An equal but distinct object, a `String` or
+/// a box (whose identity no `Value` carries), and a mod-built `Identifier` equal to a vanilla
+/// one (vanilla's own `Stats.JUMP` is another object) are counted at the lookup: the host
+/// holds no vanilla entries, so it cannot prove the registry lacks them.
+#[test]
+fn b1_registry_reverse_lookups_follow_java_identity_on_both_runtimes() {
+    let s = surface();
+    assert_clean_both(
+        s,
+        "b1_identity_registered",
+        "1.0.0",
+        r#"
+        Identifier stat1 = Identifier.fromNamespaceAndPath("demo", "kills");
+        Registry.register(BuiltInRegistries.CUSTOM_STAT, stat1, stat1);
+        check(stat1.equals(BuiltInRegistries.CUSTOM_STAT.getKey(stat1)), "getKey(stat1)");
+        check(BuiltInRegistries.CUSTOM_STAT.getResourceKey(stat1).isPresent(), "getResourceKey(stat1)");
+        Holder<Object> h = BuiltInRegistries.CUSTOM_STAT.wrapAsHolder(stat1);
+        check(h instanceof Holder.Reference, "wrapAsHolder(stat1) is a Reference");
+        check(h.unwrapKey().isPresent(), "wrapAsHolder(stat1) has a key");
+        net.minecraft.network.chat.Component comp = net.minecraft.network.chat.Component.literal("x");
+        Identifier compId = Identifier.fromNamespaceAndPath("demo", "comp");
+        Registry.register(BuiltInRegistries.CUSTOM_STAT, compId, comp);
+        check(compId.equals(BuiltInRegistries.CUSTOM_STAT.getKey(comp)), "getKey(comp)");
+        "#,
+    );
+    // One lookup per jar: a counted answer is a placeholder, and HotSpot cannot encode one for
+    // `getResourceKey`'s `Optional`, so that run stops on it, and a later lookup would never run.
+    let lookups = [
+        (
+            "getKey(",
+            "SINK = BuiltInRegistries.CUSTOM_STAT.getKey(probe);",
+        ),
+        (
+            "getResourceKey(",
+            "SINK = BuiltInRegistries.CUSTOM_STAT.getResourceKey(probe);",
+        ),
+        (
+            "wrapAsHolder(",
+            "SINK = BuiltInRegistries.CUSTOM_STAT.wrapAsHolder(probe);",
+        ),
+    ];
+    let mut outcomes = Vec::new();
+    for (name, setup) in [
+        (
+            "b1_identity_equal_identifier",
+            r#"Identifier stat1 = Identifier.fromNamespaceAndPath("demo", "kills");
+            Registry.register(BuiltInRegistries.CUSTOM_STAT, stat1, stat1);
+            Object probe = Identifier.fromNamespaceAndPath("demo", "kills");"#,
+        ),
+        (
+            "b1_identity_equal_component",
+            r#"Registry.register(BuiltInRegistries.CUSTOM_STAT, Identifier.fromNamespaceAndPath("demo", "comp"),
+                net.minecraft.network.chat.Component.literal("x"));
+            Object probe = net.minecraft.network.chat.Component.literal("x");"#,
+        ),
+        (
+            "b1_identity_string",
+            r#"String registered = new String("registered");
+            Registry.register(BuiltInRegistries.CUSTOM_STAT, Identifier.fromNamespaceAndPath("demo", "text"), registered);
+            Object probe = registered;"#,
+        ),
+        (
+            "b1_identity_boxed",
+            r#"Integer registered = Integer.valueOf(1000);
+            Registry.register(BuiltInRegistries.CUSTOM_STAT, Identifier.fromNamespaceAndPath("demo", "boxed"), registered);
+            Object probe = registered;"#,
+        ),
+        (
+            "b1_identity_vanilla_equal",
+            r#"Object probe = Identifier.withDefaultNamespace("jump");"#,
+        ),
+    ] {
+        for (member, lookup) in lookups {
+            // The case name is the mod id, which Fabric requires in lower case.
+            let case = format!("{name}_{}", member.trim_end_matches('(').to_lowercase());
+            let body = format!("{setup}\n{lookup}");
+            outcomes.push(reverse_lookup_counted(s, &case, &body, member));
+        }
+    }
+    assert_registry_outcomes(&outcomes);
+}
+
+/// The lookup `member` counted on both runtimes: `None`, else how it differs. The interpreter
+/// runs on (its placeholder is never used). HotSpot runs on too, or stops on that very count
+/// when it cannot encode the placeholder (`Optional`): a count it refuses to guess past, never
+/// an answer.
+fn reverse_lookup_counted(s: &Surface, name: &str, body: &str, member: &str) -> Option<String> {
+    let jar = mod_jar(s, name, "1.0.0", body);
+    let (dc_res, dc_counts) = interpreter(&jar);
+    let hs = hotspot(s, &jar);
+    let hs_counts = hotspot_counts(&hs);
+    let mut wrong = Vec::new();
+    if dc_res.is_err() {
+        wrong.push(format!("interpreter failed: {dc_res:?}"));
+    }
+    let stopped_on_it = hs["failed"].as_array().is_some_and(|failed| {
+        failed.len() == 1
+            && failed[0].as_str().is_some_and(|f| {
+                f.contains("unknown value from counted host call") && f.contains(member)
+            })
+    });
+    if hs["failed"] != serde_json::json!([]) && !stopped_on_it {
+        wrong.push(format!("hotspot failed: {}", hs["failed"]));
+    }
+    let counted = |counts: &[(String, usize)]| counts.iter().any(|(c, _)| c.contains(member));
+    if !counted(&dc_counts) {
+        wrong.push(format!("interpreter did not count {member}: {dc_counts:?}"));
+    }
+    if !counted(&hs_counts) {
+        wrong.push(format!("hotspot did not count {member}: {hs_counts:?}"));
+    }
+    (!wrong.is_empty()).then(|| format!("{name}: {}", wrong.join("; ")))
+}
+
 /// One registry case's HotSpot and interpreter outcome against what it should be: `None` if
 /// it matches, else a line saying how it differs (all cases run before any assertion, so one
 /// run shows every difference).
@@ -1393,12 +1524,16 @@ fn b4_neoforge_and_builtin_registries_placeholders_and_zero_spliterator_or_forea
     // - spliterator() is `Spliterators.spliteratorUnknownSize(iterator(), 0)`: the registry's
     //   routed iterator() is what the host does not model, so that is the count;
     // - forEach(null) is `Objects.requireNonNull(action)` first: the game's own NPE, before any
-    //   routed call, so nothing counts and the entrypoint fails as it does in the game.
+    //   routed call, so nothing counts. The mod catches exactly `NullPointerException` (directly,
+    //   or as the cause of reflection's `InvocationTargetException`), so a `decaf.rt.Refused`
+    //   or any other throwable still fails the entrypoint (r21 review F6.2).
+    // - `spliteratorUnknownSize` reports `Long.MAX_VALUE` without touching the iterator, so the
+    //   mod checks the exact size, not only that one came back.
     let mut outcomes = Vec::new();
     for (name, body, hs_count, hs_refuses, dc_count) in [
         (
             "b4_nf_spliterator_direct",
-            "Spliterator<?> sp = NeoForgeRegistries.FLUID_TYPES.spliterator(); SINK = sp.estimateSize();",
+            "Spliterator<?> sp = NeoForgeRegistries.FLUID_TYPES.spliterator(); long n = sp.estimateSize(); check(n == Long.MAX_VALUE, \"estimateSize \" + n); SINK = n;",
             Some("#iterator()"),
             false,
             Some("spliterator"),
@@ -1419,16 +1554,16 @@ fn b4_neoforge_and_builtin_registries_placeholders_and_zero_spliterator_or_forea
         ),
         (
             "b4_nf_foreach_null",
-            "NeoForgeRegistries.FLUID_TYPES.forEach(null);",
+            "try { NeoForgeRegistries.FLUID_TYPES.forEach(null); check(false, \"forEach(null) returned\"); } catch (NullPointerException e) { SINK = e; }",
             None,
-            true,
+            false,
             Some("forEach"),
         ),
         (
             "b4_item_foreach_reflection_null",
-            "Method m = Iterable.class.getMethod(\"forEach\", java.util.function.Consumer.class); m.invoke(BuiltInRegistries.ITEM, new Object[]{ null });",
+            "Method m = Iterable.class.getMethod(\"forEach\", java.util.function.Consumer.class); try { m.invoke(BuiltInRegistries.ITEM, new Object[]{ null }); check(false, \"forEach(null) returned\"); } catch (InvocationTargetException e) { check(e.getCause() instanceof NullPointerException, \"cause \" + e.getCause()); SINK = e; }",
             None,
-            true,
+            false,
             Some("Method#invoke"),
         ),
     ] {
