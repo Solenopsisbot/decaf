@@ -2822,3 +2822,266 @@ public class SysProps {
         );
     }
 }
+
+#[test]
+fn proxy_get_invocation_handler_answers_mod_proxies_and_refuses_stand_ins() {
+    let work = work("proxy-handler");
+    let rt = runtime(&work);
+    let src_file = write(
+        &work.0.join("src/p/ProxyProbe.java"),
+        r#"
+package p;
+
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.List;
+import java.util.Objects;
+
+public class ProxyProbe {
+    public interface ConfigIface {
+        String value();
+    }
+
+    @Retention(RetentionPolicy.RUNTIME)
+    public @interface Marker {
+        String value();
+    }
+
+    @Marker("ok")
+    public static final class Annotated {}
+
+    public static final class ManualProxy extends Proxy {
+        ManualProxy(InvocationHandler h) {
+            super(h);
+        }
+    }
+
+    public static void modProxiesExact() throws Throwable {
+        // 1. Mod-loader proxy (dazzleconf ConfigurationInvoker pattern): exact handler identity.
+        InvocationHandler cfgHandler = new InvocationHandler() {
+            @Override
+            public Object invoke(Object proxy, Method method, Object[] args) {
+                return "cfg:" + method.getName();
+            }
+        };
+        ConfigIface cfg = (ConfigIface) Proxy.newProxyInstance(
+                ConfigIface.class.getClassLoader(),
+                new Class<?>[] { ConfigIface.class },
+                cfgHandler);
+        if (!Proxy.isProxyClass(cfg.getClass())) {
+            throw new AssertionError("expected proxy class");
+        }
+        InvocationHandler got = Proxy.getInvocationHandler(cfg);
+        if (got != cfgHandler) {
+            throw new AssertionError("handler identity mismatch");
+        }
+        Object direct = got.invoke(cfg, ConfigIface.class.getMethod("value"), null);
+        if (!Objects.equals(direct, "cfg:value") || !Objects.equals(cfg.value(), "cfg:value")) {
+            throw new AssertionError("unexpected invoke result: " + direct);
+        }
+
+        // 2. Boot-loader (null loader) interface proxy with a mod lambda handler: exact identity.
+        InvocationHandler runHandler = (p, m, a) -> null;
+        Runnable r = (Runnable) Proxy.newProxyInstance(null, new Class<?>[] { Runnable.class }, runHandler);
+        if (Proxy.getInvocationHandler(r) != runHandler) {
+            throw new AssertionError("boot-loader proxy handler identity mismatch");
+        }
+
+        // 3. null -> NullPointerException (matches JDK 25 Proxy.getInvocationHandler(null)).
+        boolean sawNpe = false;
+        try {
+            Proxy.getInvocationHandler(null);
+        } catch (NullPointerException expected) {
+            sawNpe = true;
+        }
+        if (!sawNpe) {
+            throw new AssertionError("expected NPE for null");
+        }
+
+        // 4. Non-proxy object and manual Proxy subclass -> IllegalArgumentException("not a proxy instance").
+        for (Object nonProxy : new Object[] { "not-a-proxy", new ManualProxy(cfgHandler) }) {
+            boolean sawIae = false;
+            try {
+                Proxy.getInvocationHandler(nonProxy);
+            } catch (IllegalArgumentException expected) {
+                sawIae = "not a proxy instance".equals(expected.getMessage());
+            }
+            if (!sawIae) {
+                throw new AssertionError("expected IAE for " + nonProxy.getClass());
+            }
+        }
+    }
+
+    public static void parallelStreamStandInRefused() {
+        // Decaf wraps parallelStream() in a Proxy backed by decaf.rt.sandbox.ParallelStreams.
+        // Proxy.getInvocationHandler MUST refuse rather than exposing decaf.rt.* internals.
+        Object stream = List.of("a", "b").parallelStream();
+        Proxy.getInvocationHandler(stream);
+    }
+
+    public static void annotationJdkProxyCounted() {
+        // JDK-internal AnnotationInvocationHandler (boot loader) must stay counted, not leaked.
+        Marker m = Annotated.class.getAnnotation(Marker.class);
+        InvocationHandler h = Proxy.getInvocationHandler(m);
+        h.toString();
+    }
+
+    public static void countedPlaceholderRefusesNotIae() throws Throwable {
+        // A counted placeholder (from an unknown host call returning an interface) must refuse
+        // as unknown-value-used, never falsely throw IllegalArgumentException("not a proxy instance").
+        Object placeholder = java.time.Clock.systemUTC();
+        try {
+            Proxy.getInvocationHandler(placeholder);
+        } catch (IllegalArgumentException wrong) {
+            throw new AssertionError("placeholder threw IAE instead of Refused", wrong);
+        }
+    }
+
+    public static void reflectiveLookupRefused() throws Throwable {
+        MethodHandles.lookup().findStatic(
+                Proxy.class,
+                "getInvocationHandler",
+                MethodType.methodType(InvocationHandler.class, Object.class));
+    }
+
+    public static void reflectiveInvokeCounted() throws Throwable {
+        InvocationHandler h = (p, m, a) -> null;
+        Runnable r = (Runnable) Proxy.newProxyInstance(
+                ProxyProbe.class.getClassLoader(), new Class<?>[] { Runnable.class }, h);
+        Method m = Proxy.class.getMethod("getInvocationHandler", Object.class);
+        Object got = m.invoke(null, r);
+        got.toString();
+    }
+
+    public static void proxyFieldSetAccessibleRefused() throws Throwable {
+        var f = Proxy.class.getDeclaredField("h");
+        f.setAccessible(true);
+    }
+}
+"#,
+    );
+    let classes = work.0.join("classes");
+    fs::create_dir_all(&classes).unwrap();
+    javac(&[], &[src_file], &classes);
+
+    let mod_jar = |file: &str, id: &str, entry: &str| {
+        let p = work.0.join(file);
+        let meta = json!({
+            "schemaVersion": 1,
+            "id": id,
+            "version": "1.0",
+            "entrypoints": { "main": [entry] }
+        });
+        let mut owned: Vec<(String, Vec<u8>)> = Vec::new();
+        for ent in fs::read_dir(classes.join("p")).unwrap() {
+            let path = ent.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_string();
+            owned.push((format!("p/{name}"), fs::read(&path).unwrap()));
+        }
+        let files: Vec<(&str, Vec<u8>)> =
+            owned.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        fs::write(&p, jar(meta, files)).unwrap();
+        p
+    };
+
+    // Positive: mod/bundled proxies (both ModClassLoader and null loader) + null/non-proxy exceptions.
+    let exact = mod_jar(
+        "proxy-exact.jar",
+        "proxy_exact",
+        "p.ProxyProbe::modProxiesExact",
+    );
+    let report = launch(&rt, &[&exact], "main", true);
+    assert_eq!(
+        report["verdict"], "ran-clean",
+        "exact mod proxies: {report}"
+    );
+    assert_eq!(
+        report["counted_calls"],
+        json!({}),
+        "exact mod proxies: {report}"
+    );
+
+    // Negative 1: Decaf stand-in proxy (ParallelStreams) must be REFUSED.
+    let standin = mod_jar(
+        "proxy-standin.jar",
+        "proxy_standin",
+        "p.ProxyProbe::parallelStreamStandInRefused",
+    );
+    let report = launch(&rt, &[&standin], "main", true);
+    assert_eq!(report["verdict"], "refused", "stand-in proxy: {report}");
+    assert!(
+        report["phases"]
+            .to_string()
+            .contains("java/lang/reflect/Proxy#getInvocationHandler"),
+        "expected Proxy#getInvocationHandler refusal for ParallelStreams: {report}"
+    );
+
+    // Negative 2: JDK-internal AnnotationInvocationHandler proxy must stay COUNTED.
+    let anno = mod_jar(
+        "proxy-anno.jar",
+        "proxy_anno",
+        "p.ProxyProbe::annotationJdkProxyCounted",
+    );
+    let report = launch(&rt, &[&anno], "main", true);
+    assert_eq!(
+        report["verdict"], "refused",
+        "annotation proxy use: {report}"
+    );
+    assert!(
+        report["counted_calls"]
+            .get("java/lang/reflect/Proxy#getInvocationHandler(Ljava/lang/Object;)Ljava/lang/reflect/InvocationHandler;")
+            .is_some(),
+        "expected Proxy#getInvocationHandler counted for AnnotationInvocationHandler: {report}"
+    );
+
+    // Negative 3: Counted placeholder refuses as unknown value used (not IAE).
+    let ph = mod_jar(
+        "proxy-placeholder.jar",
+        "proxy_placeholder",
+        "p.ProxyProbe::countedPlaceholderRefusesNotIae",
+    );
+    let report = launch(&rt, &[&ph], "main", true);
+    assert_eq!(report["verdict"], "refused", "placeholder: {report}");
+    assert!(
+        report["phases"]
+            .to_string()
+            .contains("unknown value from counted host call"),
+        "expected unknown-value refusal for placeholder: {report}"
+    );
+
+    // Negative 4: Reflective lookup / invoke / Proxy.h field access stay gated.
+    for (file, id, entry, expected) in [
+        (
+            "proxy-mh.jar",
+            "proxy_mh",
+            "p.ProxyProbe::reflectiveLookupRefused",
+            "java/lang/reflect/Proxy#getInvocationHandler",
+        ),
+        (
+            "proxy-inv.jar",
+            "proxy_inv",
+            "p.ProxyProbe::reflectiveInvokeCounted",
+            "java/lang/reflect/Method#invoke",
+        ),
+        (
+            "proxy-field.jar",
+            "proxy_field",
+            "p.ProxyProbe::proxyFieldSetAccessibleRefused",
+            "java/lang/reflect/Field#setAccessible(Z)V",
+        ),
+    ] {
+        let j = mod_jar(file, id, entry);
+        let report = launch(&rt, &[&j], "main", true);
+        assert_eq!(report["verdict"], "refused", "{file}: {report}");
+        assert!(
+            report["phases"].to_string().contains(expected)
+                || report["counted_calls"].to_string().contains(expected),
+            "{file}: expected {expected} in {report}"
+        );
+    }
+}

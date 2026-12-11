@@ -669,6 +669,31 @@ public final class Boundary {
                         throw Bridge.refuse(internal(target) + "#" + member + type);
                     }
                 }
+            } else if (isStatic && owner.equals("java/lang/reflect/Proxy") && name.equals("getInvocationHandler")) {
+                // hotspot-calls-r3 (docs/hotspot/sandbox.md, "Proxy#getInvocationHandler"):
+                // return the exact InvocationHandler identity for proxies whose handler belongs to
+                // the caller's ModClassLoader (mod and bundled-library proxies such as dazzleconf);
+                // refuse Decaf runtime/stand-in proxies (e.g. ParallelStreams) and shim handlers;
+                // count JDK/parent-library proxies (e.g. AnnotationInvocationHandler). Placeholders
+                // refuse as unknown value used rather than throwing IllegalArgumentException.
+                Object proxy = args[0];
+                if (decaf.rt.Placeholders.isPlaceholder(proxy)) {
+                    decaf.rt.Placeholders.check(proxy, owner + "#" + name + desc);
+                }
+                if (proxy != null && java.lang.reflect.Proxy.isProxyClass(proxy.getClass())) {
+                    java.lang.reflect.InvocationHandler handler =
+                            java.lang.reflect.Proxy.getInvocationHandler(proxy);
+                    if (handler != null) {
+                        Class<?> handlerType = handler.getClass();
+                        if (handlerType.getName().startsWith("decaf.rt.") || shim(handlerType)) {
+                            throw Bridge.refuse(owner + "#" + name + desc);
+                        }
+                        if (handlerType.getClassLoader() != lookup.lookupClass().getClassLoader()) {
+                            return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                        }
+                    }
+                    return handler;
+                }
             } else if (isStatic && owner.equals("java/lang/invoke/MethodHandles")) {
                 Class<?> target = (Class<?>) args[0];
                 if (!isRealMixinLookupTarget(target)) requireLocal(target);

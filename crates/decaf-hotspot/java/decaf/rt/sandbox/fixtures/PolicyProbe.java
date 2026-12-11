@@ -166,6 +166,10 @@ public final class PolicyProbe {
         if (Policy.direct(cs, "defaultCharset", "()Ljava/nio/charset/Charset;") != Policy.Action.MODEL) {
             throw new AssertionError(cs + "#defaultCharset");
         }
+        if (Policy.direct("java/lang/reflect/Proxy", "getInvocationHandler",
+                "(Ljava/lang/Object;)Ljava/lang/reflect/InvocationHandler;") != Policy.Action.GUARD) {
+            throw new AssertionError("Proxy#getInvocationHandler");
+        }
     }
 
     private static void counted(String owner, String name, String desc) {

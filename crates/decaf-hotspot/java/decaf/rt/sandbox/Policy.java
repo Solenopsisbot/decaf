@@ -348,8 +348,14 @@ final class Policy {
                 default -> other(owner, name, type);
             };
             case "java/nio/charset/CodingErrorAction" -> Action.PASS;
+            // hotspot-calls-r3: Proxy#getInvocationHandler is guarded in Boundary so mod/bundled
+            // proxies return their exact InvocationHandler identity (dazzleconf in servercore),
+            // Decaf stand-in/runtime proxies (e.g. ParallelStreams) are refused, and JDK/parent
+            // internal proxies (e.g. AnnotationInvocationHandler) stay counted.
             case "java/lang/reflect/Proxy" ->
-                    name.equals("getInvocationHandler") ? Action.COUNT : Action.PASS;
+                    name.equals("getInvocationHandler")
+                            && type.equals("(Ljava/lang/Object;)Ljava/lang/reflect/InvocationHandler;")
+                            ? Action.GUARD : Action.PASS;
             case "java/lang/reflect/Method", "java/lang/reflect/Constructor", "java/lang/reflect/Field",
                     "java/lang/reflect/AccessibleObject", "java/lang/reflect/Executable" ->
                     reflectiveOperation(name) ? Action.GUARD : Action.PASS;
