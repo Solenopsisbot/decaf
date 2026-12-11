@@ -6532,3 +6532,371 @@ public class NoCtorCheck {
         hotspot_counts(&hs_nc)
     );
 }
+
+/// Codecs R1 (wover cluster): JVM-side DFU codecs for `IntProviders.{CODEC,NON_NEGATIVE_CODEC,
+/// POSITIVE_CODEC,codec,validateCodec}`, `Vec3i.{CODEC,offsetCodec}`, `ExtraCodecs.nonEmptyList`,
+/// and `ResourceKey.codec`, matching MC 26.3 exact classes, `toString()`, error messages, NPEs,
+/// and lazy refusal on unmodeled non-constant `IntProviders` decode/encode.
+#[test]
+fn codecs_r1_wover_int_providers_vec3i_non_empty_list_and_resource_key() {
+    let s = surface();
+    let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r1-wover") else {
+        return;
+    };
+    let api_files: Vec<(String, String)> = vec![
+        (
+            "net/minecraft/resources/Identifier.java".into(),
+            r#"package net.minecraft.resources;
+import com.mojang.serialization.Codec;
+public final class Identifier implements Comparable<Identifier> {
+    public static final Codec<Identifier> CODEC = null;
+    public static Identifier parse(String s) { throw new AssertionError(); }
+    public static Identifier fromNamespaceAndPath(String ns, String path) { throw new AssertionError(); }
+    public String getNamespace() { throw new AssertionError(); }
+    public String getPath() { throw new AssertionError(); }
+    @Override public int compareTo(Identifier o) { throw new AssertionError(); }
+    @Override public String toString() { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/resources/ResourceKey.java".into(),
+            r#"package net.minecraft.resources;
+import com.mojang.serialization.Codec;
+public class ResourceKey<T> {
+    public static <T> ResourceKey<T> createRegistryKey(Identifier id) { throw new AssertionError(); }
+    public static <T> ResourceKey<T> create(ResourceKey<T> registryKey, Identifier id) { throw new AssertionError(); }
+    public static <T> Codec<ResourceKey<T>> codec(ResourceKey<T> registryKey) { throw new AssertionError(); }
+    public Identifier identifier() { throw new AssertionError(); }
+    public Identifier registry() { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/core/Vec3i.java".into(),
+            r#"package net.minecraft.core;
+import com.mojang.serialization.Codec;
+public class Vec3i {
+    public static final Codec<Vec3i> CODEC = null;
+    public Vec3i(int x, int y, int z) { throw new AssertionError(); }
+    public static Codec<Vec3i> offsetCodec(int maxOffset) { throw new AssertionError(); }
+    public int getX() { throw new AssertionError(); }
+    public int getY() { throw new AssertionError(); }
+    public int getZ() { throw new AssertionError(); }
+    @Override public String toString() { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/ExtraCodecs.java".into(),
+            r#"package net.minecraft.util;
+import com.mojang.serialization.Codec;
+import java.util.List;
+public class ExtraCodecs {
+    public static <E> Codec<List<E>> nonEmptyList(Codec<List<E>> listCodec) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/valueproviders/IntProvider.java".into(),
+            r#"package net.minecraft.util.valueproviders;
+public abstract class IntProvider {
+    public abstract int minInclusive();
+    public abstract int maxInclusive();
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/valueproviders/ConstantInt.java".into(),
+            r#"package net.minecraft.util.valueproviders;
+public class ConstantInt extends IntProvider {
+    public static ConstantInt of(int value) { throw new AssertionError(); }
+    public int value() { throw new AssertionError(); }
+    @Override public int minInclusive() { throw new AssertionError(); }
+    @Override public int maxInclusive() { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/valueproviders/IntProviders.java".into(),
+            r#"package net.minecraft.util.valueproviders;
+import com.mojang.serialization.Codec;
+public class IntProviders {
+    public static final Codec<IntProvider> CODEC = null;
+    public static final Codec<IntProvider> NON_NEGATIVE_CODEC = null;
+    public static final Codec<IntProvider> POSITIVE_CODEC = null;
+    public static Codec<IntProvider> codec(int minInclusive, int maxInclusive) { throw new AssertionError(); }
+    public static <T extends IntProvider> Codec<T> validateCodec(int minInclusive, int maxInclusive, Codec<T> codec) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+    ];
+
+    let (api_classes, shims_jar, facts) =
+        build_full_shim_surface(s, "codecs-r1-wover", &dfu_cp, &api_files);
+    let mut mod_cp = vec![api_classes];
+    mod_cp.extend(dfu_cp.iter().cloned());
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt, shims_jar];
+    run_cp.extend(dfu_cp.iter().cloned());
+
+    let exact_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r1-wover"),
+        "codecs_r1_wover_exact",
+        &mod_cp,
+        "fabric",
+        "probe/WoverExact.java",
+        r#"package probe;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.JsonOps;
+import java.util.List;
+import net.minecraft.core.Vec3i;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.util.ExtraCodecs;
+import net.minecraft.util.valueproviders.IntProvider;
+import net.minecraft.util.valueproviders.IntProviders;
+
+public class WoverExact {
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }
+
+    public void onInitialize() {
+        // 1. IntProviders static codecs + IntProviders.codec(int, int)
+        Codec<IntProvider> base = IntProviders.CODEC;
+        Codec<IntProvider> nonNeg = IntProviders.NON_NEGATIVE_CODEC;
+        Codec<IntProvider> pos = IntProviders.POSITIVE_CODEC;
+        check(base == IntProviders.CODEC, "IntProviders.CODEC pinned");
+        check(nonNeg == IntProviders.NON_NEGATIVE_CODEC, "IntProviders.NON_NEGATIVE_CODEC pinned");
+        check(pos == IntProviders.POSITIVE_CODEC, "IntProviders.POSITIVE_CODEC pinned");
+        check("com.mojang.serialization.Codec$2".equals(base.getClass().getName()), "CODEC class=" + base.getClass().getName());
+        check("com.mojang.serialization.Codec$2".equals(nonNeg.getClass().getName()), "NON_NEGATIVE_CODEC class");
+        check("com.mojang.serialization.Codec$2".equals(pos.getClass().getName()), "POSITIVE_CODEC class");
+
+        Codec<IntProvider> r1 = IntProviders.codec(0, 16);
+        Codec<IntProvider> r2 = IntProviders.codec(0, 16);
+        check(r1 != r2, "IntProviders.codec returns fresh instance per call");
+        check("com.mojang.serialization.Codec$2".equals(r1.getClass().getName()), "codec(0,16) class=" + r1.getClass().getName());
+        check(r1.fieldOf("height") != null && r1.listOf() != null, "IntProviders.codec combinators");
+
+        // 2. IntProviders.validateCodec(0, 16, null) exact NPE
+        boolean gotValidateNpe = false;
+        try {
+            IntProviders.validateCodec(0, 16, null);
+        } catch (NullPointerException expected) {
+            gotValidateNpe = "Cannot invoke \"com.mojang.serialization.Codec.validate(java.util.function.Function)\" because \"codec\" is null"
+                .equals(expected.getMessage());
+        }
+        check(gotValidateNpe, "validateCodec(0, 16, null) exact NPE");
+
+        // 3. Vec3i.CODEC and Vec3i.offsetCodec(int)
+        Codec<Vec3i> vCodec = Vec3i.CODEC;
+        check(vCodec == Vec3i.CODEC, "Vec3i.CODEC pinned");
+        check("com.mojang.serialization.Codec$2".equals(vCodec.getClass().getName()), "Vec3i.CODEC class");
+        check("IntStream[comapFlatMapped]".equals(vCodec.toString()), "Vec3i.CODEC toString=" + vCodec);
+
+        JsonArray arrOk = new JsonArray();
+        arrOk.add(1); arrOk.add(-2); arrOk.add(3);
+        Vec3i parsedV = vCodec.parse(JsonOps.INSTANCE, arrOk).getOrThrow();
+        check(parsedV.getX() == 1 && parsedV.getY() == -2 && parsedV.getZ() == 3, "Vec3i.CODEC decode");
+        JsonElement encV = vCodec.encodeStart(JsonOps.INSTANCE, parsedV).getOrThrow();
+        check(encV.getAsJsonArray().size() == 3 && encV.getAsJsonArray().get(1).getAsInt() == -2, "Vec3i.CODEC encode");
+
+        Codec<Vec3i> off16 = Vec3i.offsetCodec(16);
+        check("com.mojang.serialization.Codec$2".equals(off16.getClass().getName()), "Vec3i.offsetCodec class");
+        check("IntStream[comapFlatMapped][flatXmapped]".equals(off16.toString()), "Vec3i.offsetCodec toString=" + off16);
+        Vec3i offOk = off16.parse(JsonOps.INSTANCE, arrOk).getOrThrow();
+        check(offOk.getX() == 1 && offOk.getY() == -2 && offOk.getZ() == 3, "offsetCodec in-range");
+        JsonArray arrBad = new JsonArray();
+        arrBad.add(17); arrBad.add(0); arrBad.add(0);
+        DataResult<Vec3i> offErr = off16.parse(JsonOps.INSTANCE, arrBad);
+        check(offErr.isError() && "Position out of range, expected at most 16: Vec3i{x=17, y=0, z=0}".equals(offErr.error().orElseThrow().message()),
+            "offsetCodec out-of-range error=" + offErr);
+
+        // 4. ExtraCodecs.nonEmptyList(Codec)
+        Codec<List<String>> nel = ExtraCodecs.nonEmptyList(Codec.STRING.listOf());
+        check("com.mojang.serialization.Codec$2".equals(nel.getClass().getName()), "nonEmptyList class");
+        check("ListCodec[String][flatXmapped]".equals(nel.toString()), "nonEmptyList toString=" + nel);
+        JsonArray oneStr = new JsonArray();
+        oneStr.add("a");
+        List<String> parsedL = nel.parse(JsonOps.INSTANCE, oneStr).getOrThrow();
+        check(List.of("a").equals(parsedL), "nonEmptyList decode");
+        DataResult<List<String>> emptyErr = nel.parse(JsonOps.INSTANCE, new JsonArray());
+        check(emptyErr.isError() && "List must have contents".equals(emptyErr.error().orElseThrow().message()),
+            "nonEmptyList empty error=" + emptyErr);
+        boolean gotNelNpe = false;
+        try {
+            ExtraCodecs.nonEmptyList(null);
+        } catch (NullPointerException expected) {
+            gotNelNpe = "Cannot invoke \"com.mojang.serialization.Codec.validate(java.util.function.Function)\" because \"listCodec\" is null"
+                .equals(expected.getMessage());
+        }
+        check(gotNelNpe, "nonEmptyList(null) exact NPE");
+
+        // 5. ResourceKey.codec(ResourceKey)
+        ResourceKey<Object> regKey = ResourceKey.createRegistryKey(Identifier.fromNamespaceAndPath("minecraft", "worldgen/biome"));
+        Codec<ResourceKey<Object>> rkCodec = ResourceKey.codec(regKey);
+        check("com.mojang.serialization.Codec$2".equals(rkCodec.getClass().getName()), "ResourceKey.codec class");
+        check("String[comapFlatMapped][xmapped]".equals(rkCodec.toString()), "ResourceKey.codec toString=" + rkCodec);
+        ResourceKey<Object> rkParsed = rkCodec.parse(JsonOps.INSTANCE, new JsonPrimitive("betterend:crystal_mountains")).getOrThrow();
+        check("betterend:crystal_mountains".equals(rkParsed.identifier().toString()), "ResourceKey.codec decode id=" + rkParsed.identifier());
+        check("minecraft:worldgen/biome".equals(rkParsed.registry().toString()), "ResourceKey.codec decode reg=" + rkParsed.registry());
+        String rkEnc = rkCodec.encodeStart(JsonOps.INSTANCE, rkParsed).getOrThrow().getAsString();
+        check("betterend:crystal_mountains".equals(rkEnc), "ResourceKey.codec encode=" + rkEnc);
+        DataResult<ResourceKey<Object>> rkBad = rkCodec.parse(JsonOps.INSTANCE, new JsonPrimitive("BAD:ID"));
+        check(rkBad.isError(), "ResourceKey.codec invalid id must error: " + rkBad);
+        // null registryKey does NOT throw at build time (matching MC 26.3).
+        check(ResourceKey.codec(null) != null, "ResourceKey.codec(null) builds without throwing");
+    }
+} // end"#,
+    );
+    let hs = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &exact_jar,
+    );
+    assert_eq!(
+        hs["failed"],
+        serde_json::json!([]),
+        "wover codecs failed: {hs}"
+    );
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "wover codecs counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
+    );
+
+    // IntProviders.validateCodec(int, int, Codec) exact bounds and error messages on a concrete
+    // IntProvider subclass (IntProvider.<init>()V itself is an unmodeled super-ctor and counted,
+    // while validateCodec itself must have zero counts).
+    let val_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r1-wover"),
+        "codecs_r1_wover_validate",
+        &mod_cp,
+        "fabric",
+        "probe/WoverValidate.java",
+        r#"package probe;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.util.valueproviders.IntProvider;
+import net.minecraft.util.valueproviders.IntProviders;
+
+public class WoverValidate {
+    static final class RangeProvider extends IntProvider {
+        final int lo, hi;
+        RangeProvider(int lo, int hi) { this.lo = lo; this.hi = hi; }
+        @Override public int minInclusive() { return lo; }
+        @Override public int maxInclusive() { return hi; }
+    }
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }
+    public void onInitialize() {
+        Codec<RangeProvider> rawRange = Codec.STRING.xmap(
+            s -> {
+                String[] parts = s.split(",");
+                return new RangeProvider(Integer.parseInt(parts[0]), Integer.parseInt(parts[1]));
+            },
+            p -> p.lo + "," + p.hi
+        );
+        Codec<RangeProvider> valRange = IntProviders.validateCodec(0, 16, rawRange);
+        check("com.mojang.serialization.Codec$2".equals(valRange.getClass().getName()), "validateCodec class");
+        RangeProvider okP = valRange.parse(JsonOps.INSTANCE, new JsonPrimitive("2,10")).getOrThrow();
+        check(okP.lo == 2 && okP.hi == 10, "validateCodec parsed in-range");
+        check("2,10".equals(valRange.encodeStart(JsonOps.INSTANCE, okP).getOrThrow().getAsString()), "validateCodec encoded in-range");
+
+        DataResult<RangeProvider> tooLow = valRange.parse(JsonOps.INSTANCE, new JsonPrimitive("-1,5"));
+        check(tooLow.isError() && "Value provider too low: 0 [-1-5]".equals(tooLow.error().orElseThrow().message()),
+            "tooLow error=" + tooLow);
+        DataResult<RangeProvider> tooHigh = valRange.parse(JsonOps.INSTANCE, new JsonPrimitive("1,17"));
+        check(tooHigh.isError() && "Value provider too high: 16 [1-17]".equals(tooHigh.error().orElseThrow().message()),
+            "tooHigh error=" + tooHigh);
+    }
+} // end"#,
+    );
+    let hs_val = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &val_jar,
+    );
+    assert_eq!(
+        hs_val["failed"],
+        serde_json::json!([]),
+        "validateCodec failed: {hs_val}"
+    );
+    assert!(
+        hotspot_counts(&hs_val)
+            .iter()
+            .all(|c| !c.0.contains("IntProviders#")),
+        "validateCodec must not count IntProviders: {:?}\nhs={hs_val}",
+        hotspot_counts(&hs_val)
+    );
+
+    // Non-constant IntProviders decode/encode must count and refuse IntProviders#CODEC.
+    for (name, body) in [
+        (
+            "int_providers_parse_object",
+            "IntProviders.codec(0, 16).parse(JsonOps.INSTANCE, new JsonObject());",
+        ),
+        (
+            "int_providers_encode_custom",
+            "IntProviders.CODEC.encodeStart(JsonOps.INSTANCE, new CustomIp());",
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join("codecs-r1-wover"),
+            name,
+            &mod_cp,
+            "fabric",
+            "probe/WoverRefuse.java",
+            &format!(
+                r#"package probe;
+import com.google.gson.JsonObject;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.util.valueproviders.IntProvider;
+import net.minecraft.util.valueproviders.IntProviders;
+public class WoverRefuse {{
+    static final class CustomIp extends IntProvider {{
+        @Override public int minInclusive() {{ return 1; }}
+        @Override public int maxInclusive() {{ return 2; }}
+    }}
+    public void onInitialize() {{
+        {body}
+        throw new IllegalStateException("must refuse before here");
+    }}
+}} // end"#
+            ),
+        );
+        let hs_r = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        assert!(
+            !hs_r["failed"].as_array().unwrap().is_empty(),
+            "{name} must refuse: {hs_r}"
+        );
+        assert!(
+            hotspot_counts(&hs_r)
+                .iter()
+                .any(|c| c.0.contains("IntProviders#CODEC")),
+            "{name} must count IntProviders#CODEC: {:?}\nhs={hs_r}",
+            hotspot_counts(&hs_r)
+        );
+    }
+}

@@ -3874,6 +3874,77 @@ impl<'l> DfuCodecCallOp<'l> {
                 )?
                 .l()?
             }
+            DfuCodecCall::IntProvidersCodec => {
+                let [min, max] = self.ints.as_slice() else {
+                    return Err(Fail::Refuse("IntProviders.codec expects 2 int args".into()));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "intProvidersCodec",
+                    "(II)Ljava/lang/Object;",
+                    &[JValue::Int(*min), JValue::Int(*max)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::IntProvidersValidateCodec => {
+                let [min, max] = self.ints.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "IntProviders.validateCodec expects 2 int args".into(),
+                    ));
+                };
+                let [codec] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "IntProviders.validateCodec expects 1 object arg".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "intProvidersValidateCodec",
+                    "(IILjava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Int(*min), JValue::Int(*max), JValue::Object(codec)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::Vec3iOffsetCodec => {
+                let [max_offset] = self.ints.as_slice() else {
+                    return Err(Fail::Refuse("Vec3i.offsetCodec expects 1 int arg".into()));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "vec3iOffsetCodec",
+                    "(I)Ljava/lang/Object;",
+                    &[JValue::Int(*max_offset)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::NonEmptyList => {
+                let [list_codec] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "ExtraCodecs.nonEmptyList expects 1 object arg".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "nonEmptyList",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(list_codec)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::ResourceKeyCodec => {
+                let [registry_key] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "ResourceKey.codec expects 1 object arg".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "resourceKeyCodec",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(registry_key)],
+                )?
+                .l()?
+            }
             DfuCodecCall::WeightedFromMapCodec => {
                 let [map_codec] = self.objs.as_slice() else {
                     return Err(Fail::Refuse(

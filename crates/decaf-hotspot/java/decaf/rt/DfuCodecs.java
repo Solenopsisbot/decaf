@@ -36,6 +36,11 @@ public final class DfuCodecs {
     private static final String HOLDER_SET_CODEC = "net/minecraft/core/registries/codec/HolderSetCodec";
     private static final String ENUM_CODEC = "net/minecraft/util/StringRepresentable$EnumCodec";
     private static final String WEIGHTED = "net/minecraft/util/random/Weighted";
+    private static final String INT_PROVIDERS = "net/minecraft/util/valueproviders/IntProviders";
+    private static final String INT_PROVIDER = "net/minecraft/util/valueproviders/IntProvider";
+    private static final String CONSTANT_INT = "net/minecraft/util/valueproviders/ConstantInt";
+    private static final String VEC3I = "net/minecraft/core/Vec3i";
+    private static final String RESOURCE_KEY = "net/minecraft/resources/ResourceKey";
 
     private DfuCodecs() {}
 
@@ -133,6 +138,13 @@ public final class DfuCodecs {
                 codecCls.getMethod("recursive", String.class, Function.class);
                 return true;
             }
+            if (INT_PROVIDERS.equals(owner)
+                    && ("CODEC".equals(name) || "NON_NEGATIVE_CODEC".equals(name) || "POSITIVE_CODEC".equals(name))) {
+                return isIntProvidersCodecAvailable(codecCls, parent);
+            }
+            if (VEC3I.equals(owner) && "CODEC".equals(name)) {
+                return isVec3iCodecAvailable(codecCls, dataResultCls);
+            }
             return false;
         } catch (Throwable unavailable) {
             return false;
@@ -180,6 +192,39 @@ public final class DfuCodecs {
                     codecCls.getMethod("validate", Function.class);
                     codecCls.getMethod("fieldOf", String.class);
                     requireRecordCodecBuilderP2(parent);
+                    yield true;
+                }
+                case "intProvidersCodec" -> isIntProvidersCodecAvailable(codecCls, parent);
+                case "intProvidersValidateCodec" -> {
+                    if (Driver.loader == null) yield false;
+                    Class<?> ipCls = Driver.classFor(INT_PROVIDER);
+                    if (ipCls == null) yield false;
+                    ipCls.getMethod("minInclusive");
+                    ipCls.getMethod("maxInclusive");
+                    codecCls.getMethod("validate", Function.class);
+                    yield true;
+                }
+                case "vec3iOffsetCodec" -> {
+                    if (!isVec3iCodecAvailable(codecCls, dataResultCls)) yield false;
+                    codecCls.getMethod("validate", Function.class);
+                    yield true;
+                }
+                case "nonEmptyList" -> {
+                    codecCls.getMethod("validate", Function.class);
+                    yield true;
+                }
+                case "resourceKeyCodec" -> {
+                    if (Driver.loader == null) yield false;
+                    Class<?> idCls = Driver.classFor("net/minecraft/resources/Identifier");
+                    Class<?> rkCls = Driver.classFor(RESOURCE_KEY);
+                    if (idCls == null || rkCls == null) yield false;
+                    idCls.getMethod("parse", String.class);
+                    rkCls.getMethod("create", rkCls, idCls);
+                    rkCls.getMethod("identifier");
+                    codecCls.getField("STRING");
+                    codecCls.getMethod("comapFlatMap", Function.class, Function.class);
+                    codecCls.getMethod("stable");
+                    codecCls.getMethod("xmap", Function.class, Function.class);
                     yield true;
                 }
                 default -> false;
@@ -249,6 +294,17 @@ public final class DfuCodecs {
                         COMPONENT_SERIALIZATION,
                         "CODEC",
                         "Lcom/mojang/serialization/Codec;");
+            }
+            if (INT_PROVIDERS.equals(owner)) {
+                return switch (name) {
+                    case "CODEC" -> buildIntProvidersCodec(codecCls, parent);
+                    case "NON_NEGATIVE_CODEC" -> intProvidersCodec(0, Integer.MAX_VALUE);
+                    case "POSITIVE_CODEC" -> intProvidersCodec(1, Integer.MAX_VALUE);
+                    default -> null;
+                };
+            }
+            if (VEC3I.equals(owner) && "CODEC".equals(name)) {
+                return buildVec3iCodec(codecCls, dataResultCls);
             }
             return null;
         } catch (Throwable unavailable) {
@@ -428,6 +484,261 @@ public final class DfuCodecs {
         ClassLoader parent = DfuCodecs.class.getClassLoader();
         Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
         return allocateShimCodec(HOLDER_SET_CODEC, codecCls, parent);
+    }
+
+    /**
+     * Exact MC 26.3 {@code IntProviders.codec(int, int)}:
+     * {@code validateCodec(minInclusive, maxInclusive, IntProviders.CODEC)}.
+     */
+    public static Object intProvidersCodec(int minInclusive, int maxInclusive) throws Exception {
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
+        Object base = buildIntProvidersCodec(codecCls, parent);
+        return intProvidersValidateCodec(minInclusive, maxInclusive, base);
+    }
+
+    /**
+     * Exact MC 26.3 {@code IntProviders.validateCodec(int, int, Codec<T>)}.
+     */
+    public static Object intProvidersValidateCodec(
+            int minInclusive, int maxInclusive, Object codec) throws Exception {
+        if (codec == null) {
+            throw new NullPointerException(
+                    "Cannot invoke \"com.mojang.serialization.Codec.validate(java.util.function.Function)\" because \"codec\" is null");
+        }
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
+        Class<?> dataResultCls = Class.forName("com.mojang.serialization.DataResult", true, parent);
+        Class<?> ipCls = Driver.classFor(INT_PROVIDER);
+        if (ipCls == null) return null;
+        Method minMethod = ipCls.getMethod("minInclusive");
+        Method maxMethod = ipCls.getMethod("maxInclusive");
+        Method validate = codecCls.getMethod("validate", Function.class);
+        Method drSuccess = dataResultCls.getMethod("success", Object.class);
+        Method drError = dataResultCls.getMethod("error", Supplier.class);
+
+        Function<Object, Object> checker = raw -> {
+            Object provider = ipCls.cast(raw);
+            int lo = (Integer) invokeUnwrapped(minMethod, provider);
+            if (lo < minInclusive) {
+                Supplier<String> msg = () -> {
+                    int loNow = (Integer) invokeUnwrapped(minMethod, provider);
+                    int hiNow = (Integer) invokeUnwrapped(maxMethod, provider);
+                    return "Value provider too low: " + minInclusive + " [" + loNow + "-" + hiNow + "]";
+                };
+                return invokeUnwrapped(drError, null, msg);
+            }
+            int hi = (Integer) invokeUnwrapped(maxMethod, provider);
+            if (hi > maxInclusive) {
+                Supplier<String> msg = () -> {
+                    int loNow = (Integer) invokeUnwrapped(minMethod, provider);
+                    int hiNow = (Integer) invokeUnwrapped(maxMethod, provider);
+                    return "Value provider too high: " + maxInclusive + " [" + loNow + "-" + hiNow + "]";
+                };
+                return invokeUnwrapped(drError, null, msg);
+            }
+            return invokeUnwrapped(drSuccess, null, provider);
+        };
+        return invokeUnwrapped(validate, codec, checker);
+    }
+
+    private static boolean isIntProvidersCodecAvailable(Class<?> codecCls, ClassLoader parent) throws Exception {
+        if (Driver.loader == null) return false;
+        Class<?> ipCls = Driver.classFor(INT_PROVIDER);
+        Class<?> ciCls = Driver.classFor(CONSTANT_INT);
+        if (ipCls == null || ciCls == null) return false;
+        ipCls.getMethod("minInclusive");
+        ipCls.getMethod("maxInclusive");
+        ciCls.getMethod("of", int.class);
+        ciCls.getMethod("value");
+        codecCls.getField("INT");
+        codecCls.getMethod("either", codecCls, codecCls);
+        codecCls.getMethod("xmap", Function.class, Function.class);
+        codecCls.getMethod("validate", Function.class);
+        Class<?> eitherCls = Class.forName("com.mojang.datafixers.util.Either", true, parent);
+        eitherCls.getMethod("left", Object.class);
+        eitherCls.getMethod("right", Object.class);
+        eitherCls.getMethod("map", Function.class, Function.class);
+        return true;
+    }
+
+    /**
+     * Exact MC 26.3 {@code IntProviders.CODEC}:
+     * {@code Codec.either(Codec.INT, dispatch).xmap(e -> e.map(ConstantInt::of, id), p -> p instanceof ConstantInt c ? left(c.value()) : right(p))}.
+     * Non-constant dispatch decode/encode hits the lazy-refusing leaf and counts+refuses
+     * {@code IntProviders#CODEC}.
+     */
+    private static Object buildIntProvidersCodec(Class<?> codecCls, ClassLoader parent) throws Exception {
+        Class<?> ciCls = Driver.classFor(CONSTANT_INT);
+        if (ciCls == null) return null;
+        Method ciOf = ciCls.getMethod("of", int.class);
+        Method ciValue = ciCls.getMethod("value");
+        Class<?> eitherCls = Class.forName("com.mojang.datafixers.util.Either", true, parent);
+        Method eitherLeft = eitherCls.getMethod("left", Object.class);
+        Method eitherRight = eitherCls.getMethod("right", Object.class);
+        Method eitherMap = eitherCls.getMethod("map", Function.class, Function.class);
+        Object intCodec = codecCls.getField("INT").get(null);
+        Method codecEither = codecCls.getMethod("either", codecCls, codecCls);
+        Method xmap = codecCls.getMethod("xmap", Function.class, Function.class);
+
+        boolean[] building = {true};
+        try {
+            Object dispatchLeaf = lazyRefusingCodec(
+                    codecCls,
+                    INT_PROVIDERS,
+                    "CODEC",
+                    "Lcom/mojang/serialization/Codec;",
+                    building,
+                    "KeyDispatchCodec[IntProviderType]");
+            Object eitherCodec = invokeUnwrapped(codecEither, null, intCodec, dispatchLeaf);
+            Function<Object, Object> makeConst = i -> invokeUnwrapped(ciOf, null, ((Integer) i).intValue());
+            Function<Object, Object> toProvider = e -> invokeUnwrapped(eitherMap, e, makeConst, Function.identity());
+            Function<Object, Object> fromProvider = p -> {
+                if (ciCls.isInstance(p)) {
+                    Object v = invokeUnwrapped(ciValue, p);
+                    return invokeUnwrapped(eitherLeft, null, v);
+                }
+                return invokeUnwrapped(eitherRight, null, p);
+            };
+            return invokeUnwrapped(xmap, eitherCodec, toProvider, fromProvider);
+        } finally {
+            building[0] = false;
+        }
+    }
+
+    /**
+     * Exact MC 26.3 {@code Vec3i.offsetCodec(int)}:
+     * {@code Vec3i.CODEC.validate(v -> |x|,|y|,|z| <= maxOffset ? success(v) : error("Position out of range, expected at most " + maxOffset + ": " + v))}.
+     */
+    public static Object vec3iOffsetCodec(int maxOffset) throws Exception {
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
+        Class<?> dataResultCls = Class.forName("com.mojang.serialization.DataResult", true, parent);
+        Class<?> vecCls = Driver.classFor(VEC3I);
+        if (vecCls == null) return null;
+        Method getX = vecCls.getMethod("getX");
+        Method getY = vecCls.getMethod("getY");
+        Method getZ = vecCls.getMethod("getZ");
+        Method validate = codecCls.getMethod("validate", Function.class);
+        Method drSuccess = dataResultCls.getMethod("success", Object.class);
+        Method drError = dataResultCls.getMethod("error", Supplier.class);
+        Object base = buildVec3iCodec(codecCls, dataResultCls);
+
+        Function<Object, Object> checker = raw -> {
+            Object v = vecCls.cast(raw);
+            int x = (Integer) invokeUnwrapped(getX, v);
+            int y = (Integer) invokeUnwrapped(getY, v);
+            int z = (Integer) invokeUnwrapped(getZ, v);
+            if (Math.abs(x) <= maxOffset && Math.abs(y) <= maxOffset && Math.abs(z) <= maxOffset) {
+                return invokeUnwrapped(drSuccess, null, v);
+            }
+            Supplier<String> msg = () -> "Position out of range, expected at most " + maxOffset + ": " + v;
+            return invokeUnwrapped(drError, null, msg);
+        };
+        return invokeUnwrapped(validate, base, checker);
+    }
+
+    /**
+     * Exact MC 26.3 {@code ExtraCodecs.nonEmptyList(Codec<List<T>>)}.
+     */
+    @SuppressWarnings("unchecked")
+    public static Object nonEmptyList(Object listCodec) throws Exception {
+        if (listCodec == null) {
+            throw new NullPointerException(
+                    "Cannot invoke \"com.mojang.serialization.Codec.validate(java.util.function.Function)\" because \"listCodec\" is null");
+        }
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
+        Class<?> dataResultCls = Class.forName("com.mojang.serialization.DataResult", true, parent);
+        Method validate = codecCls.getMethod("validate", Function.class);
+        Method drSuccess = dataResultCls.getMethod("success", Object.class);
+        Method drError = dataResultCls.getMethod("error", Supplier.class);
+        Function<Object, Object> checker = raw -> {
+            java.util.List<?> list = (java.util.List<?>) raw;
+            if (list.isEmpty()) {
+                Supplier<String> msg = () -> "List must have contents";
+                return invokeUnwrapped(drError, null, msg);
+            }
+            return invokeUnwrapped(drSuccess, null, list);
+        };
+        return invokeUnwrapped(validate, listCodec, checker);
+    }
+
+    /**
+     * Exact MC 26.3 {@code ResourceKey.codec(ResourceKey<? extends Registry<T>>)}:
+     * {@code Identifier.CODEC.xmap(id -> ResourceKey.create(registryKey, id), ResourceKey::identifier)}.
+     */
+    public static Object resourceKeyCodec(Object registryKey) throws Exception {
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
+        Class<?> dataResultCls = Class.forName("com.mojang.serialization.DataResult", true, parent);
+        Class<?> idCls = Driver.classFor("net/minecraft/resources/Identifier");
+        Class<?> rkCls = Driver.classFor(RESOURCE_KEY);
+        if (idCls == null || rkCls == null) return null;
+        Method create = rkCls.getMethod("create", rkCls, idCls);
+        Method identifier = rkCls.getMethod("identifier");
+        Method xmap = codecCls.getMethod("xmap", Function.class, Function.class);
+        Object idCodec = buildIdentifierCodec(codecCls, dataResultCls);
+
+        Function<Object, Object> toKey = id -> invokeUnwrapped(create, null, registryKey, id);
+        Function<Object, Object> fromKey = rk -> invokeUnwrapped(identifier, rkCls.cast(rk));
+        return invokeUnwrapped(xmap, idCodec, toKey, fromKey);
+    }
+
+    private static boolean isVec3iCodecAvailable(Class<?> codecCls, Class<?> dataResultCls) throws Exception {
+        if (Driver.loader == null) return false;
+        Class<?> vecCls = Driver.classFor(VEC3I);
+        if (vecCls == null) return false;
+        vecCls.getConstructor(int.class, int.class, int.class);
+        vecCls.getMethod("getX");
+        vecCls.getMethod("getY");
+        vecCls.getMethod("getZ");
+        codecCls.getField("INT_STREAM");
+        codecCls.getMethod("comapFlatMap", Function.class, Function.class);
+        dataResultCls.getMethod("error", Supplier.class, Object.class);
+        return true;
+    }
+
+    /**
+     * Exact reproduction of MC 26.3 {@code Vec3i.<clinit>}:
+     * {@code Codec.INT_STREAM.comapFlatMap(s -> Util.fixedSize(s, 3).map(a -> new Vec3i(a[0], a[1], a[2])), v -> IntStream.of(v.getX(), v.getY(), v.getZ()))}.
+     */
+    private static Object buildVec3iCodec(Class<?> codecCls, Class<?> dataResultCls) throws Exception {
+        if (Driver.loader == null) return null;
+        Class<?> vecCls = Driver.classFor(VEC3I);
+        if (vecCls == null) return null;
+        Constructor<?> ctor = vecCls.getConstructor(int.class, int.class, int.class);
+        Method getX = vecCls.getMethod("getX");
+        Method getY = vecCls.getMethod("getY");
+        Method getZ = vecCls.getMethod("getZ");
+        Object intStreamCodec = codecCls.getField("INT_STREAM").get(null);
+        Method comapFlatMap = codecCls.getMethod("comapFlatMap", Function.class, Function.class);
+        Method drSuccess = dataResultCls.getMethod("success", Object.class);
+        Method drError = dataResultCls.getMethod("error", Supplier.class);
+        Method drErrorPartial = dataResultCls.getMethod("error", Supplier.class, Object.class);
+
+        Function<Object, Object> to = raw -> {
+            IntStream stream = (IntStream) raw;
+            int[] arr = stream.limit(4L).toArray();
+            if (arr.length != 3) {
+                Supplier<String> msg = () -> "Input is not a list of 3 ints";
+                if (arr.length >= 3) {
+                    Object partial = newInstanceUnwrapped(ctor, arr[0], arr[1], arr[2]);
+                    return invokeUnwrapped(drErrorPartial, null, msg, partial);
+                }
+                return invokeUnwrapped(drError, null, msg);
+            }
+            Object v = newInstanceUnwrapped(ctor, arr[0], arr[1], arr[2]);
+            return invokeUnwrapped(drSuccess, null, v);
+        };
+        Function<Object, Object> from = raw -> {
+            Object v = vecCls.cast(raw);
+            int x = (Integer) invokeUnwrapped(getX, v);
+            int y = (Integer) invokeUnwrapped(getY, v);
+            int z = (Integer) invokeUnwrapped(getZ, v);
+            return IntStream.of(x, y, z);
+        };
+        return invokeUnwrapped(comapFlatMap, intStreamCodec, to, from);
     }
 
     // ---- Static codec builders ------------------------------------------------------------

@@ -84,6 +84,11 @@ pub(super) enum DfuCodecCall {
     IdResolverCodec,
     IdResolverCodecInt,
     IntRange,
+    IntProvidersCodec,
+    IntProvidersValidateCodec,
+    Vec3iOffsetCodec,
+    NonEmptyList,
+    ResourceKeyCodec,
     WeightedFromMapCodec,
     WeightedFromCodec,
     HolderSet { require_element_codec: bool },
@@ -95,6 +100,11 @@ impl DfuCodecCall {
             Self::IdResolverCodec => "idResolverCodec",
             Self::IdResolverCodecInt => "idResolverCodecInt",
             Self::IntRange => "intRange",
+            Self::IntProvidersCodec => "intProvidersCodec",
+            Self::IntProvidersValidateCodec => "intProvidersValidateCodec",
+            Self::Vec3iOffsetCodec => "vec3iOffsetCodec",
+            Self::NonEmptyList => "nonEmptyList",
+            Self::ResourceKeyCodec => "resourceKeyCodec",
             Self::WeightedFromMapCodec => "weightedCodecFromMapCodec",
             Self::WeightedFromCodec => "weightedCodecFromCodec",
             Self::HolderSet { .. } => "holderSetCodec",
@@ -120,6 +130,29 @@ fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
         ("net/minecraft/util/ExtraCodecs", "intRange", "(II)Lcom/mojang/serialization/Codec;") => {
             Some(DfuCodecCall::IntRange)
         }
+        (
+            "net/minecraft/util/valueproviders/IntProviders",
+            "codec",
+            "(II)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::IntProvidersCodec),
+        (
+            "net/minecraft/util/valueproviders/IntProviders",
+            "validateCodec",
+            "(IILcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::IntProvidersValidateCodec),
+        ("net/minecraft/core/Vec3i", "offsetCodec", "(I)Lcom/mojang/serialization/Codec;") => {
+            Some(DfuCodecCall::Vec3iOffsetCodec)
+        }
+        (
+            "net/minecraft/util/ExtraCodecs",
+            "nonEmptyList",
+            "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::NonEmptyList),
+        (
+            "net/minecraft/resources/ResourceKey",
+            "codec",
+            "(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::ResourceKeyCodec),
         (
             "net/minecraft/util/random/Weighted",
             "codec",
@@ -181,6 +214,14 @@ fn dfu_static_codec(kind: RouteKind, m: &MethodRef) -> bool {
                 "Lcom/mojang/serialization/Codec;",
             ) | (
                 "net/minecraft/network/chat/ComponentSerialization",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
+                "net/minecraft/util/valueproviders/IntProviders",
+                "CODEC" | "NON_NEGATIVE_CODEC" | "POSITIVE_CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
+                "net/minecraft/core/Vec3i",
                 "CODEC",
                 "Lcom/mojang/serialization/Codec;",
             )
