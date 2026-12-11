@@ -3064,7 +3064,7 @@ public class ModApi {
     }
     // A mod that casts to Fabric's class gets the interface members' answers; Knot's own
     // `getClassBytes` is counted.
-    public static void servicedirect() {
+    public static void servicedirect() throws Exception {
         var knot = (net.fabricmc.loader.impl.launch.knot.MixinServiceKnot) MixinService.getService();
         out("name=" + knot.getName() + ",node=" + knot.getClassNode("demo.ModApi").name);
     }
@@ -3111,6 +3111,26 @@ public class ModApi {
         log.debug("debug {}", new Seen("D"));
         log.log(null, "null level {}", new Seen("N"));
         out("seen=" + Seen.seen);
+    }
+    // Review r19 B1': a null message at a logged level is Fabric's `msg.trim()` NPE; below them,
+    // nothing runs.
+    static String outcome(Runnable r) {
+        try {
+            r.run();
+            return "OK";
+        } catch (NullPointerException e) {
+            return "NPE(" + e.getMessage() + ")";
+        }
+    }
+    public static void loggernull() {
+        var log = MixinService.getService().getLogger("mixinsquared");
+        var noMessage = new RuntimeException();
+        out("info=" + outcome(() -> log.info((String) null))
+                + "|infoArg=" + outcome(() -> log.info((String) null, "arg"))
+                + "|warnEx=" + outcome(() -> log.warn(noMessage.getMessage(), noMessage))
+                + "|nullLevel=" + outcome(() -> log.log(null, (String) null))
+                + "|debug=" + outcome(() -> log.debug((String) null))
+                + "|debugEx=" + outcome(() -> log.debug((String) null, noMessage)));
     }
     // An exception of the mod's own class, logged: rendering it could run its overrides.
     public static final class ModException extends RuntimeException {}
@@ -3163,6 +3183,7 @@ fn files_jar(rt: &Runtime, file: &str, config: &str) -> PathBuf {
         "findagent",
         "loggerformat",
         "loggerthrowable",
+        "loggernull",
         "resource",
         "transformer",
         "generator",
@@ -3362,6 +3383,16 @@ fn mixin_api_for_mods_is_gated() {
     // level's, which is INFO) are formatted, a DEBUG one's never are; `\{}` is a literal.
     let report = rt.launch(&[&jar], "loggerformat", true, "");
     assert_eq!(observed(&report), "seen=IN", "{report}");
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    // Review r19 B1': a null message throws Fabric's NullPointerException at INFO and above (and
+    // at a null level, which is INFO), uncounted; DEBUG runs nothing.
+    let npe = r#"NPE(Cannot invoke "String.trim()" because "msg" is null)"#;
+    let report = rt.launch(&[&jar], "loggernull", true, "");
+    assert_eq!(
+        observed(&report),
+        format!("info={npe}|infoArg={npe}|warnEx={npe}|nullLevel={npe}|debug=OK|debugEx=OK"),
+        "{report}"
+    );
     assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
     // A mod's own exception, logged, is counted rather than rendered.
     let report = rt.launch(&[&jar], "loggerthrowable", true, "");
@@ -5283,4 +5314,138 @@ public final class RefuseDecafFuzzTest {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// Review r19 B2': the Mixin logger writes a logged exception only when its whole cause and
+/// suppressed graph is the JDK's boot classes or Mixin's own; anything else is counted. A game
+/// library's exception can render a mod's callback, which Fabric's Log4j runs once per appender
+/// (three under Mojang's `log4j2.xml`) and whose exceptions its `AppenderControl` swallows: the
+/// reviewer's Brigadier `CommandSyntaxException` (a mod `Message`) and Commons Lang
+/// `ContextedRuntimeException` (a mod context value). Decaf neither renders nor runs them.
+#[test]
+fn mixin_logger_counts_library_throwables() {
+    let work = work("logger-throwables");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    for prefix in ["brigadier-", "commons-lang3-"] {
+        assert!(
+            extra.iter().any(|p| p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(prefix))),
+            "no {prefix} jar among the game libraries"
+        );
+    }
+    rt.compile_with(
+        &[(
+            "demo/LogLibs.java",
+            r#"package demo;
+import com.mojang.brigadier.Message;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import org.apache.commons.lang3.exception.ContextedRuntimeException;
+import org.spongepowered.asm.logging.ILogger;
+import org.spongepowered.asm.logging.Level;
+import org.spongepowered.asm.service.MixinService;
+public class LogLibs {
+    static void out(String s) { throw new AssertionError("OBSERVED " + s); }
+    static ILogger log() { return MixinService.getService().getLogger("mixinsquared"); }
+    static String c(Runnable r) {
+        try { r.run(); return "OK"; } catch (Throwable t) { return "ERR:" + t.getClass().getSimpleName(); }
+    }
+    public static void brigadier() {
+        int[] n = {0};
+        Message m = () -> { n[0]++; return "brig-msg"; };
+        var cse = new CommandSyntaxException(CommandSyntaxException.BUILT_IN_EXCEPTIONS.dispatcherUnknownCommand(), m);
+        int ctor = n[0];
+        log().info("cmd", cse);
+        out("calls=" + (n[0] - ctor));
+    }
+    public static void brigadierWarn() {
+        int[] n = {0};
+        Message m = () -> { if (++n[0] > 1) throw new IllegalStateException("from-msg"); return "ok"; };
+        var cse = new CommandSyntaxException(CommandSyntaxException.BUILT_IN_EXCEPTIONS.dispatcherUnknownCommand(), m);
+        out("warn=" + c(() -> log().warn("cmd", cse)));
+    }
+    public static void brigadierCause() {
+        int[] n = {0};
+        Message m = () -> { n[0]++; return "brig-msg"; };
+        var cse = new CommandSyntaxException(CommandSyntaxException.BUILT_IN_EXCEPTIONS.dispatcherUnknownCommand(), m);
+        int ctor = n[0];
+        log().warn("wrapped", new RuntimeException("w", cse));
+        out("calls=" + (n[0] - ctor));
+    }
+    public static void brigadierSuppressed() {
+        Message m = () -> "brig-msg";
+        var outer = new RuntimeException("outer");
+        outer.addSuppressed(new CommandSyntaxException(CommandSyntaxException.BUILT_IN_EXCEPTIONS.dispatcherUnknownCommand(), m));
+        log().error("suppressed", outer);
+        out("logged");
+    }
+    public static void lang3() {
+        int[] n = {0};
+        Object val = new Object() { @Override public String toString() { n[0]++; return "v"; } };
+        var cre = new ContextedRuntimeException("ctx").addContextValue("k", val);
+        log().warn("lang3", cre);
+        out("calls=" + n[0]);
+    }
+    // Trusted: the JDK's own exceptions and Mixin's, causes included.
+    public static void trusted() {
+        log().warn("jdk", new IllegalStateException("x", new java.io.IOException("y")));
+        log().catching(Level.WARN, new org.spongepowered.asm.mixin.throwables.MixinException("mixin"));
+        out("logged");
+    }
+}"#,
+        )],
+        &extra,
+    );
+    let stages = [
+        "brigadier",
+        "brigadierWarn",
+        "brigadierCause",
+        "brigadierSuppressed",
+        "lang3",
+        "trusted",
+    ];
+    let entrypoints: serde_json::Map<String, Value> = stages
+        .iter()
+        .map(|s| (s.to_string(), json!([format!("demo.LogLibs::{s}")])))
+        .collect();
+    let jar = rt.jar(
+        "loglibs.jar",
+        json!({"schemaVersion":1,"id":"loglibs","version":"1","entrypoints":entrypoints}),
+        &["demo/LogLibs"],
+        vec![],
+    );
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let logged = |desc: &str| {
+        json!([[
+            format!("org/spongepowered/asm/logging/ILogger#log({desc})V"),
+            1
+        ]])
+    };
+    let with_throwable =
+        "Lorg/spongepowered/asm/logging/Level;Ljava/lang/String;Ljava/lang/Throwable;";
+    for (stage, seen) in [
+        ("brigadier", "calls=0"),
+        ("brigadierWarn", "warn=OK"),
+        ("brigadierCause", "calls=0"),
+        ("brigadierSuppressed", "logged"),
+        ("lang3", "calls=0"),
+    ] {
+        let report = rt.launch_with(&cwd, &[&jar], stage, &extra, "");
+        assert_eq!(observed(&report), seen, "{stage}: {report}");
+        assert_eq!(
+            report["unknown_host_calls"],
+            logged(with_throwable),
+            "{stage}: {report}"
+        );
+    }
+    let report = rt.launch_with(&cwd, &[&jar], "trusted", &extra, "");
+    assert_eq!(observed(&report), "logged", "{report}");
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
 }

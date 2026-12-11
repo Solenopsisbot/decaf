@@ -422,11 +422,24 @@ each one):
 - `catching` and `throwing` call the throwable's `toString` as Fabric does, and `throwing` logs at ERROR.
 
 These are counted:
-- `getClass` on the logger (`FileStreams.jdkClass`). Until realpack-r20 it was also counted on the service, which
-  is now Fabric's class ("The service's class" below);
-- a logged exception whose cause or suppressed chain has a class the boot loader did not define, because Log4j's
-  rendering could run that class's overrides;
+- `getClass` on the logger. `FileStreams.jdkClass` counts it on the `decaf.rt.mixin.impl` classes only. Other
+  `decaf.` classes a mod can reach (the bridge's `decaf.impl.carrier.*`, the JUL handler) are other lanes'
+  documented residuals. The service is now Fabric's own class ("The service's class" below), and its `getClass`
+  passes;
+- a logged exception unless every throwable in its cause and suppressed graph is trusted (review r19 B2').
+  Trusted means its whole class chain is the JDK's boot classes or Mixin's own `org.spongepowered.asm` classes (by
+  package and defining loader). Fabric's Log4j renders a logged exception once per appender, three times under
+  Mojang's `log4j2.xml`, and its `AppenderControl` swallows what a callback throws. So a game library's exception
+  that renders a mod's callback is not written and is counted: Brigadier's `CommandSyntaxException` (a mod
+  `Message`), Commons Lang's `ContextedRuntimeException` (a mod context value). r19's first fix trusted everything
+  the parent loader defined;
 - a null throwable passed to `catching` or `throwing`.
+
+A null message at a logged level (INFO and above, or a null level) throws what Fabric's `Log.log` throws for its
+`msg.trim()`: `NullPointerException("Cannot invoke "String.trim()" because "msg" is null")`, the JVM's helpful text
+(review r19 B1'). Loader is compiled with its local names, and neither launch turns
+`-XX:ShowCodeDetailsInExceptionMessages` off. Below INFO nothing runs, so nothing is thrown. The exception's stack
+frames are Decaf's, as for any exception thrown from Decaf's runtime.
 
 Everything else counts:
 - `setOption` and every other `MixinEnvironment` write;
