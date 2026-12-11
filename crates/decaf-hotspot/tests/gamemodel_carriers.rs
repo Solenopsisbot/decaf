@@ -3984,7 +3984,7 @@ public class T1Exact {
         "T1 exact expected zero bridge refusals: {hs}"
     );
 
-    // Part B: unmodeled ItemStackTemplate.CODEC must remain an honest counted #705 placeholder.
+    // Part B: unmodeled ItemStackTemplate.MAP_CODEC must remain an honest counted #705 placeholder.
     let unmodeled_jar = build_mod_jar_with_cp(
         &s.dir.join("r10-t1-dfu"),
         "r10_t1_unmodeled",
@@ -3995,10 +3995,10 @@ public class T1Exact {
 import net.minecraft.world.item.ItemStackTemplate;
 public class T1Unmodeled {
     public void onInitialize() {
-        Object list = ItemStackTemplate.CODEC.listOf();
-        if (list != null) throw new IllegalStateException("must refuse placeholder before here");
+        Object codec = ItemStackTemplate.MAP_CODEC.codec();
+        if (codec != null) throw new IllegalStateException("must refuse placeholder before here");
     }
-}"#,
+} // end"#,
     );
     let hs_un = run_hotspot_full(
         s,
@@ -4010,13 +4010,13 @@ public class T1Unmodeled {
     );
     assert!(
         !hs_un["failed"].as_array().unwrap().is_empty(),
-        "unmodeled ItemStackTemplate.CODEC must refuse on use: {hs_un}"
+        "unmodeled ItemStackTemplate.MAP_CODEC must refuse on use: {hs_un}"
     );
     assert!(
         hotspot_counts(&hs_un)
             .iter()
-            .any(|c| c.0.contains("ItemStackTemplate#CODEC")),
-        "unmodeled ItemStackTemplate.CODEC must be counted: {:?}\nhs={hs_un}",
+            .any(|c| c.0.contains("ItemStackTemplate#MAP_CODEC")),
+        "unmodeled ItemStackTemplate.MAP_CODEC must be counted: {:?}\nhs={hs_un}",
         hotspot_counts(&hs_un)
     );
 }
@@ -5640,4 +5640,895 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
         }
     }
     files
+}
+
+fn dfu_libs_and_logging_rt(s: &Surface, tag: &str) -> Option<(Vec<PathBuf>, PathBuf)> {
+    let libs = real_libs_dir()?;
+    let dfu_cp = vec![
+        libs.join("datafixerupper-10.0.21.jar"),
+        libs.join("gson-2.14.0.jar"),
+        libs.join("guava-33.6.0-jre.jar"),
+        libs.join("failureaccess-1.0.3.jar"),
+        libs.join("fastutil-8.5.18.jar"),
+        libs.join("slf4j-api-2.0.17.jar"),
+        libs.join("log4j-api-2.26.0.jar"),
+        libs.join("log4j-core-2.26.0.jar"),
+        libs.join("log4j-slf4j2-impl-2.26.0.jar"),
+        libs.join("commons-lang3-3.20.0.jar"),
+    ];
+    let logging_rt = s.dir.join(format!("{tag}-logging-rt"));
+    fs::create_dir_all(&logging_rt).unwrap();
+    let logging_sources: Vec<PathBuf> =
+        walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt/logging/impl"))
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "java"))
+            .collect();
+    let mut log_cp = vec![s.dir.join("runtime")];
+    log_cp.extend(dfu_cp.iter().cloned());
+    let log_cp_str = log_cp
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(":");
+    run(Command::new("javac")
+        .args(["--release", "25", "-cp", &log_cp_str, "-d"])
+        .arg(&logging_rt)
+        .args(&logging_sources));
+    Some((dfu_cp, logging_rt))
+}
+
+/// Codecs R1: JVM-side DFU codec factories (`ExtraCodecs.idResolverCodec` both overloads,
+/// `ExtraCodecs.intRange`, `Weighted.codec` both overloads) match MC 26.3 oracle semantics,
+/// NPE messages, `Codec#dispatch` (`BiomeModifiersImpl` pattern), and refuse #705 placeholders.
+#[test]
+fn codecs_r1_extra_codecs_id_resolver_int_range_and_weighted() {
+    let s = surface();
+    let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r1-factories") else {
+        return;
+    };
+    let api_files = vec![
+        (
+            "net/minecraft/resources/Identifier.java".into(),
+            r#"package net.minecraft.resources;
+import com.mojang.serialization.Codec;
+public final class Identifier implements Comparable<Identifier> {
+    public static final Codec<Identifier> CODEC = null;
+    public static Identifier parse(String s) { throw new AssertionError(); }
+    public static Identifier fromNamespaceAndPath(String ns, String path) { throw new AssertionError(); }
+    @Override public String toString() { throw new AssertionError(); }
+    @Override public boolean equals(Object o) { throw new AssertionError(); }
+    @Override public int hashCode() { throw new AssertionError(); }
+    @Override public int compareTo(Identifier o) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/ExtraCodecs.java".into(),
+            r#"package net.minecraft.util;
+import com.mojang.serialization.Codec;
+import java.util.function.Function;
+import java.util.function.IntFunction;
+import java.util.function.ToIntFunction;
+public class ExtraCodecs {
+    public static final Codec<Object> UNMODELED_CODEC = null;
+    public static <I, E> Codec<E> idResolverCodec(Codec<I> codec, Function<I, E> fromId, Function<E, I> toId) { throw new AssertionError(); }
+    public static <E> Codec<E> idResolverCodec(ToIntFunction<E> toInt, IntFunction<E> fromInt, int unknownId) { throw new AssertionError(); }
+    public static Codec<Integer> intRange(int min, int max) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/random/Weighted.java".into(),
+            r#"package net.minecraft.util.random;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.MapCodec;
+public record Weighted<T>(T value, int weight) {
+    public static <E> Codec<Weighted<E>> codec(Codec<E> elementCodec) { throw new AssertionError(); }
+    public static <E> Codec<Weighted<E>> codec(MapCodec<E> elementCodec) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+    ];
+    let (api_classes, shims_jar, facts) =
+        build_full_shim_surface(s, "codecs-r1-factories", &dfu_cp, &api_files);
+    let mut mod_cp = vec![api_classes];
+    mod_cp.extend(dfu_cp.iter().cloned());
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt, shims_jar];
+    run_cp.extend(dfu_cp.iter().cloned());
+
+    let exact_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r1-factories"),
+        "codecs_r1_factories_exact",
+        &mod_cp,
+        "fabric",
+        "probe/FactoriesExact.java",
+        r#"package probe;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.JsonOps;
+import com.mojang.serialization.MapCodec;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.function.Function;
+import net.minecraft.resources.Identifier;
+import net.minecraft.util.ExtraCodecs;
+import net.minecraft.util.random.Weighted;
+
+public class FactoriesExact {
+    interface Mod { MapCodec<? extends Mod> codec(); }
+    record AddMod(String tag) implements Mod {
+        static final MapCodec<AddMod> CODEC = Codec.STRING.fieldOf("tag").xmap(AddMod::new, AddMod::tag);
+        @Override public MapCodec<? extends Mod> codec() { return CODEC; }
+    }
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }
+    public void onInitialize() {
+        // 1. ExtraCodecs.idResolverCodec(Codec, Function, Function) + Codec#dispatch (BiomeModifiersImpl pattern)
+        Map<Identifier, MapCodec<? extends Mod>> byId = new HashMap<>();
+        Map<MapCodec<? extends Mod>, Identifier> byCodec = new HashMap<>();
+        Identifier addId = Identifier.fromNamespaceAndPath("fabric", "add");
+        byId.put(addId, AddMod.CODEC);
+        byCodec.put(AddMod.CODEC, addId);
+        Codec<MapCodec<? extends Mod>> idCodec = ExtraCodecs.idResolverCodec(Identifier.CODEC, byId::get, byCodec::get);
+        check("com.mojang.serialization.Codec$2".equals(idCodec.getClass().getName()), "idResolver class=" + idCodec.getClass().getName());
+        check("String[comapFlatMapped][flatXmapped]".equals(idCodec.toString()), "idResolver toString=" + idCodec);
+        Codec<Mod> dispatched = idCodec.dispatch(Mod::codec, Function.identity());
+        JsonObject in = new JsonObject();
+        in.addProperty("type", "fabric:add");
+        in.addProperty("tag", "hello");
+        Mod decoded = dispatched.parse(JsonOps.INSTANCE, in).getOrThrow();
+        check(decoded instanceof AddMod a && "hello".equals(a.tag()), "dispatched decode=" + decoded);
+        JsonElement enc = dispatched.encodeStart(JsonOps.INSTANCE, decoded).getOrThrow();
+        check("fabric:add".equals(enc.getAsJsonObject().get("type").getAsString()), "dispatched encode=" + enc);
+
+        // Miss error messages match MC 26.3 oracle
+        DataResult<MapCodec<? extends Mod>> missDec = idCodec.parse(JsonOps.INSTANCE, new JsonPrimitive("fabric:nope"));
+        check(missDec.isError() && "Unknown element id: fabric:nope".equals(missDec.error().orElseThrow().message()),
+            "idResolver missDec=" + missDec);
+        DataResult<JsonElement> missEnc = idCodec.encodeStart(JsonOps.INSTANCE, Codec.INT.fieldOf("x").xmap(i -> new AddMod("x"), a -> 1));
+        check(missEnc.isError() && missEnc.error().orElseThrow().message().startsWith("Element with unknown id: "),
+            "idResolver missEnc=" + missEnc);
+
+        // Null codec throws exact MC 26.3 NPE
+        String idrNpe = null;
+        try { ExtraCodecs.idResolverCodec(null, byId::get, byCodec::get); } catch (NullPointerException e) { idrNpe = e.getMessage(); }
+        check("Cannot invoke \"com.mojang.serialization.Codec.flatXmap(java.util.function.Function, java.util.function.Function)\" because \"value\" is null".equals(idrNpe),
+            "idResolver NPE=" + idrNpe);
+
+        // 2. ExtraCodecs.idResolverCodec(ToIntFunction, IntFunction, int)
+        Codec<String> intRes = ExtraCodecs.idResolverCodec(s -> "A".equals(s) ? 7 : -1, i -> i == 7 ? "A" : null, -1);
+        check("com.mojang.serialization.Codec$2".equals(intRes.getClass().getName()), "idResolverInt class");
+        check("Int[flatXmapped]".equals(intRes.toString()), "idResolverInt toString=" + intRes);
+        check("A".equals(intRes.parse(JsonOps.INSTANCE, new JsonPrimitive(7)).getOrThrow()), "idResolverInt decode hit");
+        check("Unknown element id: 2".equals(intRes.parse(JsonOps.INSTANCE, new JsonPrimitive(2)).error().orElseThrow().message()), "idResolverInt decode miss");
+        check(intRes.encodeStart(JsonOps.INSTANCE, "A").getOrThrow().getAsInt() == 7, "idResolverInt encode hit");
+        check("Element with unknown id: Z".equals(intRes.encodeStart(JsonOps.INSTANCE, "Z").error().orElseThrow().message()), "idResolverInt encode miss");
+
+        // 3. ExtraCodecs.intRange(1, 15) (armor-stand-poses pattern)
+        Codec<Integer> range = ExtraCodecs.intRange(1, 15);
+        check("com.mojang.serialization.Codec$2".equals(range.getClass().getName()), "intRange class");
+        check("Int[flatXmapped]".equals(range.toString()), "intRange toString=" + range);
+        check(range.parse(JsonOps.INSTANCE, new JsonPrimitive(1)).getOrThrow() == 1, "intRange 1");
+        check(range.parse(JsonOps.INSTANCE, new JsonPrimitive(15)).getOrThrow() == 15, "intRange 15");
+        check("Value must be within range [1;15]: 0".equals(range.parse(JsonOps.INSTANCE, new JsonPrimitive(0)).error().orElseThrow().message()), "intRange lo");
+        check("Value must be within range [1;15]: 16".equals(range.parse(JsonOps.INSTANCE, new JsonPrimitive(16)).error().orElseThrow().message()), "intRange hi");
+        check(range.optionalFieldOf("level", 1) != null, "intRange optionalFieldOf");
+
+        // 4. Weighted.codec(MapCodec) and Weighted.codec(Codec)
+        Codec<Weighted<String>> wMap = Weighted.codec(Codec.STRING.fieldOf("v"));
+        Codec<Weighted<String>> wCod = Weighted.codec(Codec.STRING);
+        check("com.mojang.serialization.MapCodec$MapCodecCodec".equals(wMap.getClass().getName()), "Weighted(MapCodec) class=" + wMap.getClass().getName());
+        check("com.mojang.serialization.MapCodec$MapCodecCodec".equals(wCod.getClass().getName()), "Weighted(Codec) class=" + wCod.getClass().getName());
+        check(wMap.listOf() != null && wCod.listOf() != null, "Weighted listOf");
+        String wMapNpe = null;
+        try { Weighted.codec((MapCodec<String>) null); } catch (NullPointerException e) { wMapNpe = e.getMessage(); }
+        check("Cannot invoke \"com.mojang.serialization.MapCodec.forGetter(java.util.function.Function)\" because \"elementCodec\" is null".equals(wMapNpe),
+            "Weighted(MapCodec) NPE=" + wMapNpe);
+        String wCodNpe = null;
+        try { Weighted.codec((Codec<String>) null); } catch (NullPointerException e) { wCodNpe = e.getMessage(); }
+        check("Cannot invoke \"com.mojang.serialization.Codec.fieldOf(String)\" because \"elementCodec\" is null".equals(wCodNpe),
+            "Weighted(Codec) NPE=" + wCodNpe);
+    }
+} // end"#,
+    );
+    let hs = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &exact_jar,
+    );
+    assert_eq!(
+        hs["failed"],
+        serde_json::json!([]),
+        "factories failed: {hs}"
+    );
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "factories counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
+    );
+
+    // Passing a #705 placeholder into idResolverCodec or Weighted.codec must refuse cleanly.
+    for (name, call) in [
+        (
+            "id_resolver_placeholder",
+            "ExtraCodecs.idResolverCodec(ExtraCodecs.UNMODELED_CODEC, x -> x, x -> x);",
+        ),
+        (
+            "weighted_placeholder",
+            "Weighted.codec(ExtraCodecs.UNMODELED_CODEC);",
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join("codecs-r1-factories"),
+            name,
+            &mod_cp,
+            "fabric",
+            "probe/PhCheck.java",
+            &format!(
+                r#"package probe;
+import net.minecraft.util.ExtraCodecs;
+import net.minecraft.util.random.Weighted;
+public class PhCheck {{
+    public void onInitialize() {{
+        {call}
+        throw new IllegalStateException("must refuse placeholder before here");
+    }}
+}} // end"#
+            ),
+        );
+        let hs_ph = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        let failed = hs_ph["failed"].as_array().unwrap();
+        assert!(
+            failed.len() == 1 && failed[0].as_str().unwrap().contains("UNMODELED_CODEC"),
+            "{name} must refuse placeholder: {hs_ph}"
+        );
+    }
+}
+
+/// Codecs R1: `RegistryCodecs.holderSet`, `HolderSetCodec.create`, `GenerationStep$Decoration.CODEC`,
+/// `MobSpawnSettings$SpawnerData.CODEC`, and `EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL`
+/// build exact DFU/shim codec objects with 0 counts for construction and combinators, and count+refuse
+/// on `decode`/`encode` (and `SpawnerData.CODEC.toString()`).
+#[test]
+fn codecs_r1_holder_set_and_biome_modifier_static_codecs() {
+    let s = surface();
+    let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r1-biome") else {
+        return;
+    };
+    let api_files = vec![
+        (
+            "net/minecraft/resources/ResourceKey.java".into(),
+            r#"package net.minecraft.resources;
+public class ResourceKey<T> {
+    @Override public String toString() { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/core/registries/codec/HolderSetCodec.java".into(),
+            r#"package net.minecraft.core.registries.codec;
+import com.mojang.datafixers.util.Pair;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.DynamicOps;
+public class HolderSetCodec<E> implements Codec<Object> {
+    public static <E> Codec<Object> create(net.minecraft.resources.ResourceKey<?> key, Codec<E> elementCodec, boolean forceList) { throw new AssertionError(); }
+    @Override public <T> DataResult<Pair<Object, T>> decode(DynamicOps<T> ops, T input) { throw new AssertionError(); }
+    @Override public <T> DataResult<T> encode(Object input, DynamicOps<T> ops, T prefix) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/core/registries/codec/RegistryCodecs.java".into(),
+            r#"package net.minecraft.core.registries.codec;
+import com.mojang.serialization.Codec;
+import net.minecraft.resources.ResourceKey;
+public class RegistryCodecs {
+    public static <E> Codec<Object> holderSet(ResourceKey<?> key) { throw new AssertionError(); }
+    public static <E> Codec<Object> holderSet(ResourceKey<?> key, boolean forceList) { throw new AssertionError(); }
+    public static <E> Codec<Object> holderSet(ResourceKey<?> key, Codec<E> elementCodec) { throw new AssertionError(); }
+    public static <E> Codec<Object> holderSet(ResourceKey<?> key, Codec<E> elementCodec, boolean forceList) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/StringRepresentable.java".into(),
+            r#"package net.minecraft.util;
+import com.mojang.datafixers.util.Pair;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.DynamicOps;
+public interface StringRepresentable {
+    public static class EnumCodec<E extends Enum<E>> implements Codec<E> {
+        @Override public <T> DataResult<Pair<E, T>> decode(DynamicOps<T> ops, T input) { throw new AssertionError(); }
+        @Override public <T> DataResult<T> encode(E input, DynamicOps<T> ops, T prefix) { throw new AssertionError(); }
+    }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/level/levelgen/GenerationStep.java".into(),
+            r#"package net.minecraft.world.level.levelgen;
+import com.mojang.serialization.Codec;
+public class GenerationStep {
+    public enum Decoration {
+        RAW_GENERATION;
+        public static final Codec<Decoration> CODEC = null;
+    }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/level/biome/MobSpawnSettings.java".into(),
+            r#"package net.minecraft.world.level.biome;
+import com.mojang.serialization.MapCodec;
+public class MobSpawnSettings {
+    public record SpawnerData() {
+        public static final MapCodec<SpawnerData> CODEC = null;
+    }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/attribute/EnvironmentAttributeMap.java".into(),
+            r#"package net.minecraft.world.attribute;
+import com.mojang.serialization.Codec;
+public final class EnvironmentAttributeMap {
+    public static final Codec<EnvironmentAttributeMap> CODEC_ONLY_POSITIONAL = null;
+} // end"#
+                .into(),
+        ),
+    ];
+    let (api_classes, shims_jar, facts) =
+        build_full_shim_surface(s, "codecs-r1-biome", &dfu_cp, &api_files);
+    let mut mod_cp = vec![api_classes];
+    mod_cp.extend(dfu_cp.iter().cloned());
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt, shims_jar];
+    run_cp.extend(dfu_cp.iter().cloned());
+
+    let exact_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r1-biome"),
+        "codecs_r1_biome_exact",
+        &mod_cp,
+        "fabric",
+        "probe/BiomeExact.java",
+        r#"package probe;
+import com.google.gson.JsonElement;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JsonOps;
+import com.mojang.serialization.MapCodec;
+import java.util.List;
+import net.minecraft.core.registries.codec.HolderSetCodec;
+import net.minecraft.core.registries.codec.RegistryCodecs;
+import net.minecraft.util.StringRepresentable;
+import net.minecraft.world.attribute.EnvironmentAttributeMap;
+import net.minecraft.world.level.biome.MobSpawnSettings;
+import net.minecraft.world.level.levelgen.GenerationStep;
+
+public class BiomeExact {
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }
+    public void onInitialize() {
+        // 1. RegistryCodecs.holderSet & HolderSetCodec.create
+        Codec<Object> hs1 = RegistryCodecs.holderSet(null);
+        Codec<Object> hs2 = RegistryCodecs.holderSet(null, true);
+        Codec<Object> hs3 = RegistryCodecs.holderSet(null, Codec.STRING);
+        Codec<Object> hs4 = RegistryCodecs.holderSet(null, null, false);
+        Codec<Object> hs5 = HolderSetCodec.create(null, Codec.STRING, false);
+        check(hs1.getClass() == HolderSetCodec.class && hs1 != hs2, "fresh HolderSetCodec");
+        check(hs3.getClass() == HolderSetCodec.class && hs4.getClass() == HolderSetCodec.class && hs5.getClass() == HolderSetCodec.class,
+            "all overloads return HolderSetCodec");
+        check(hs1.fieldOf("biomes") != null && hs1.listOf() != null, "HolderSetCodec combinators");
+        String hscNpe = null;
+        try { HolderSetCodec.create(null, null, false); } catch (NullPointerException e) { hscNpe = e.getMessage(); }
+        check("Cannot invoke \"com.mojang.serialization.Codec.listOf()\" because \"elementCodec\" is null".equals(hscNpe),
+            "HolderSetCodec.create null NPE=" + hscNpe);
+
+        // 2. GenerationStep.Decoration.CODEC
+        Codec<GenerationStep.Decoration> dec = GenerationStep.Decoration.CODEC;
+        check(dec == GenerationStep.Decoration.CODEC, "Decoration.CODEC pinned");
+        check(dec.getClass() == StringRepresentable.EnumCodec.class, "Decoration.CODEC exact EnumCodec");
+        check(dec.fieldOf("step") != null && dec.optionalFieldOf("step") != null && dec.listOf() != null, "Decoration combinators");
+
+        // 3. MobSpawnSettings.SpawnerData.CODEC
+        MapCodec<MobSpawnSettings.SpawnerData> sp = MobSpawnSettings.SpawnerData.CODEC;
+        check(sp == MobSpawnSettings.SpawnerData.CODEC, "SpawnerData.CODEC pinned");
+        check("com.mojang.serialization.codecs.RecordCodecBuilder$2".equals(sp.getClass().getName()), "SpawnerData class=" + sp.getClass().getName());
+        List<String> keys = sp.keys(JsonOps.INSTANCE).map(JsonElement::getAsString).toList();
+        check(List.of("type", "type", "count", "count").equals(keys), "SpawnerData keys=" + keys);
+
+        // 4. EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL
+        Codec<EnvironmentAttributeMap> env = EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL;
+        check(env == EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL, "CODEC_ONLY_POSITIONAL pinned");
+        check("com.mojang.serialization.Codec$2".equals(env.getClass().getName()), "CODEC_ONLY_POSITIONAL class=" + env.getClass().getName());
+        check(env.fieldOf("attributes") != null, "CODEC_ONLY_POSITIONAL fieldOf");
+    }
+} // end"#,
+    );
+    let hs = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &exact_jar,
+    );
+    assert_eq!(
+        hs["failed"],
+        serde_json::json!([]),
+        "biome codecs failed: {hs}"
+    );
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "biome codecs counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
+    );
+
+    // Every lazy-refusing leaf / shim codec must count and refuse when actually used to decode/encode
+    // (or SpawnerData.CODEC.toString()).
+    let refuse_cases = [
+        (
+            "holder_set_parse",
+            "RegistryCodecs.holderSet(null).parse(JsonOps.INSTANCE, new JsonPrimitive(\"minecraft:plains\"));",
+            "HolderSetCodec#decode",
+        ),
+        (
+            "decoration_parse",
+            "GenerationStep.Decoration.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive(\"raw_generation\"));",
+            "StringRepresentable$EnumCodec#decode",
+        ),
+        (
+            "spawner_data_decode",
+            "JsonObject o = new JsonObject(); o.addProperty(\"type\", \"minecraft:pig\"); MobSpawnSettings.SpawnerData.CODEC.codec().parse(JsonOps.INSTANCE, o);",
+            "MobSpawnSettings$SpawnerData#CODEC",
+        ),
+        (
+            "spawner_data_to_string",
+            "MobSpawnSettings.SpawnerData.CODEC.toString();",
+            "MobSpawnSettings$SpawnerData#CODEC",
+        ),
+        (
+            "env_attr_parse",
+            "EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL.parse(JsonOps.INSTANCE, new JsonObject());",
+            "EnvironmentAttributeMap#CODEC_ONLY_POSITIONAL",
+        ),
+        (
+            "env_attr_encode",
+            "EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL.encodeStart(JsonOps.INSTANCE, null);",
+            "EnvironmentAttributeMap#CODEC_ONLY_POSITIONAL",
+        ),
+    ];
+    for (name, body, expected_count) in refuse_cases {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join("codecs-r1-biome"),
+            name,
+            &mod_cp,
+            "fabric",
+            "probe/RefuseCheck.java",
+            &format!(
+                r#"package probe;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.core.registries.codec.RegistryCodecs;
+import net.minecraft.world.attribute.EnvironmentAttributeMap;
+import net.minecraft.world.level.biome.MobSpawnSettings;
+import net.minecraft.world.level.levelgen.GenerationStep;
+public class RefuseCheck {{
+    public void onInitialize() {{
+        {body}
+        throw new IllegalStateException("must refuse before here");
+    }}
+}} // end"#
+            ),
+        );
+        let hs_r = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        assert!(
+            !hs_r["failed"].as_array().unwrap().is_empty(),
+            "{name} must refuse: {hs_r}"
+        );
+        assert!(
+            hotspot_counts(&hs_r)
+                .iter()
+                .any(|c| c.0.contains(expected_count)),
+            "{name} must count {expected_count}: {:?}\nhs={hs_r}",
+            hotspot_counts(&hs_r)
+        );
+    }
+}
+
+/// Codecs R1: Runes + armor-stand-poses codecs (`Recipe$CommonInfo.MAP_CODEC`, `Ingredient.CODEC`,
+/// `ItemStackTemplate.CODEC`, `ComponentSerialization.CODEC`, `Recipe$CommonInfo.STREAM_CODEC`,
+/// `Ingredient.{CONTENTS,OPTIONAL_CONTENTS}_STREAM_CODEC`, `ItemStackTemplate.STREAM_CODEC`, and
+/// `StreamCodec#dispatch`), plus honest #705 fallback when `Recipe$CommonInfo.<init>(Z)` is absent.
+#[test]
+fn codecs_r1_runes_common_info_ingredient_item_stack_template_and_component_codecs() {
+    let s = surface();
+    let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r1-runes") else {
+        return;
+    };
+    let mut api_files = vec![
+        (
+            "net/minecraft/core/registries/codec/HolderSetCodec.java".into(),
+            r#"package net.minecraft.core.registries.codec;
+import com.mojang.datafixers.util.Pair;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.DynamicOps;
+public class HolderSetCodec<E> implements Codec<Object> {
+    @Override public <T> DataResult<Pair<Object, T>> decode(DynamicOps<T> ops, T input) { throw new AssertionError(); }
+    @Override public <T> DataResult<T> encode(Object input, DynamicOps<T> ops, T prefix) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/network/codec/StreamEncoder.java".into(),
+            "package net.minecraft.network.codec; public interface StreamEncoder<O, T> { void encode(O buf, T value); } // end".into(),
+        ),
+        (
+            "net/minecraft/network/codec/StreamDecoder.java".into(),
+            "package net.minecraft.network.codec; public interface StreamDecoder<I, T> { T decode(I buf); } // end".into(),
+        ),
+        (
+            "net/minecraft/network/codec/StreamCodec.java".into(),
+            r#"package net.minecraft.network.codec;
+import com.mojang.datafixers.util.Function4;
+import java.util.function.Function;
+public interface StreamCodec<B, V> extends StreamEncoder<B, V>, StreamDecoder<B, V> {
+    default <U> StreamCodec<B, U> dispatch(Function<? super U, ? extends V> type, Function<? super V, ? extends StreamCodec<? super B, ? extends U>> codec) { throw new AssertionError(); }
+    static <B, C, T1, T2, T3, T4> StreamCodec<B, C> composite(
+        StreamCodec<? super B, T1> c1, Function<C, T1> f1,
+        StreamCodec<? super B, T2> c2, Function<C, T2> f2,
+        StreamCodec<? super B, T3> c3, Function<C, T3> f3,
+        StreamCodec<? super B, T4> c4, Function<C, T4> f4,
+        Function4<T1, T2, T3, T4, C> ctor) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/network/codec/ByteBufCodecs.java".into(),
+            r#"package net.minecraft.network.codec;
+public interface ByteBufCodecs {
+    StreamCodec<Object, Integer> VAR_INT = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/item/crafting/Recipe.java".into(),
+            r#"package net.minecraft.world.item.crafting;
+import com.mojang.serialization.MapCodec;
+import net.minecraft.network.codec.StreamCodec;
+public interface Recipe {
+    public record CommonInfo(boolean showNotification) {
+        public static final MapCodec<CommonInfo> MAP_CODEC = null;
+        public static final StreamCodec<Object, CommonInfo> STREAM_CODEC = null;
+    }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/item/crafting/Ingredient.java".into(),
+            r#"package net.minecraft.world.item.crafting;
+import com.mojang.serialization.Codec;
+import net.minecraft.network.codec.StreamCodec;
+public final class Ingredient {
+    public static final Codec<Ingredient> CODEC = null;
+    public static final StreamCodec<Object, Ingredient> CONTENTS_STREAM_CODEC = null;
+    public static final StreamCodec<Object, Object> OPTIONAL_CONTENTS_STREAM_CODEC = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/item/ItemStackTemplate.java".into(),
+            r#"package net.minecraft.world.item;
+import com.mojang.serialization.Codec;
+import net.minecraft.network.codec.StreamCodec;
+public record ItemStackTemplate() {
+    public static final Codec<ItemStackTemplate> CODEC = null;
+    public static final StreamCodec<Object, ItemStackTemplate> STREAM_CODEC = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/network/chat/ComponentSerialization.java".into(),
+            r#"package net.minecraft.network.chat;
+import com.mojang.serialization.Codec;
+public class ComponentSerialization {
+    public static final Codec<Object> CODEC = null;
+} // end"#
+                .into(),
+        ),
+    ];
+    for n in [4, 6, 7, 9, 10] {
+        api_files.push((
+            format!("net/minecraft/network/codec/StreamCodec${n}.java"),
+            format!(
+                "package net.minecraft.network.codec; class StreamCodec${n}<B, V> implements StreamCodec<B, V> {{ public void encode(B b, V v) {{ throw new AssertionError(); }} public V decode(B b) {{ throw new AssertionError(); }} }} // end"
+            ),
+        ));
+    }
+    api_files.push((
+        "net/minecraft/network/codec/ByteBufCodecs$6.java".into(),
+        "package net.minecraft.network.codec; class ByteBufCodecs$6<B, V> implements StreamCodec<B, V> { public void encode(B b, V v) { throw new AssertionError(); } public V decode(B b) { throw new AssertionError(); } } // end".into(),
+    ));
+
+    let (api_classes, shims_jar, facts) =
+        build_full_shim_surface(s, "codecs-r1-runes", &dfu_cp, &api_files);
+    let mut mod_cp = vec![api_classes];
+    mod_cp.extend(dfu_cp.iter().cloned());
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt.clone(), shims_jar];
+    run_cp.extend(dfu_cp.iter().cloned());
+
+    let exact_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r1-runes"),
+        "codecs_r1_runes_exact",
+        &mod_cp,
+        "fabric",
+        "probe/RunesExact.java",
+        r#"package probe;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.JsonOps;
+import com.mojang.serialization.MapCodec;
+import java.util.List;
+import net.minecraft.network.chat.ComponentSerialization;
+import net.minecraft.network.codec.ByteBufCodecs;
+import net.minecraft.network.codec.StreamCodec;
+import net.minecraft.world.item.ItemStackTemplate;
+import net.minecraft.world.item.crafting.Ingredient;
+import net.minecraft.world.item.crafting.Recipe;
+
+public class RunesExact {
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }
+    public void onInitialize() {
+        // 1. Recipe$CommonInfo.MAP_CODEC: exact RecordCodecBuilder$2, keys, round-trip, Object methods
+        MapCodec<Recipe.CommonInfo> ciCodec = Recipe.CommonInfo.MAP_CODEC;
+        check(ciCodec == Recipe.CommonInfo.MAP_CODEC, "CommonInfo.MAP_CODEC pinned");
+        check("com.mojang.serialization.codecs.RecordCodecBuilder$2".equals(ciCodec.getClass().getName()),
+            "CommonInfo.MAP_CODEC class=" + ciCodec.getClass().getName());
+        List<String> keys = ciCodec.keys(JsonOps.INSTANCE).map(JsonElement::getAsString).toList();
+        check(List.of("show_notification", "show_notification").equals(keys), "CommonInfo keys=" + keys);
+
+        Recipe.CommonInfo def = ciCodec.codec().parse(JsonOps.INSTANCE, new JsonObject()).getOrThrow();
+        check(def.getClass() == Recipe.CommonInfo.class, "CommonInfo exact class=" + def.getClass());
+        check(def.showNotification(), "CommonInfo default showNotification=true");
+        check("CommonInfo[showNotification=true]".equals(def.toString()), "CommonInfo toString=" + def);
+
+        JsonObject jFalse = new JsonObject();
+        jFalse.addProperty("show_notification", false);
+        Recipe.CommonInfo off = ciCodec.codec().parse(JsonOps.INSTANCE, jFalse).getOrThrow();
+        check(!off.showNotification(), "CommonInfo parsed false");
+        check("CommonInfo[showNotification=false]".equals(off.toString()), "CommonInfo false toString=" + off);
+        check(def.equals(new Recipe.CommonInfo(true)) && !def.equals(off), "CommonInfo equals");
+        check(def.hashCode() == new Recipe.CommonInfo(true).hashCode(), "CommonInfo hashCode");
+
+        JsonObject encTrue = ciCodec.codec().encodeStart(JsonOps.INSTANCE, def).getOrThrow().getAsJsonObject();
+        check(encTrue.size() == 0, "encode(true) omits default: " + encTrue);
+        JsonObject encFalse = ciCodec.codec().encodeStart(JsonOps.INSTANCE, off).getOrThrow().getAsJsonObject();
+        check(encFalse.size() == 1 && !encFalse.get("show_notification").getAsBoolean(), "encode(false)=" + encFalse);
+
+        JsonObject jBad = new JsonObject();
+        jBad.addProperty("show_notification", "not-a-bool");
+        DataResult<Recipe.CommonInfo> bad = ciCodec.codec().parse(JsonOps.INSTANCE, jBad);
+        check(bad.isError(), "bad type must error: " + bad);
+
+        // 2. Ingredient.CODEC, ItemStackTemplate.CODEC, ComponentSerialization.CODEC
+        Codec<Ingredient> ing = Ingredient.CODEC;
+        check(ing == Ingredient.CODEC, "Ingredient.CODEC pinned");
+        check("com.mojang.serialization.Codec$2".equals(ing.getClass().getName()), "Ingredient.CODEC class");
+        check(ing.toString().startsWith("net.minecraft.core.registries.codec.HolderSetCodec@")
+            && ing.toString().endsWith("[flatXmapped][xmapped]"), "Ingredient.CODEC toString=" + ing);
+        check(ing.fieldOf("ingredient") != null && ing.listOf() != null, "Ingredient.CODEC combinators");
+
+        Codec<ItemStackTemplate> ist = ItemStackTemplate.CODEC;
+        check(ist == ItemStackTemplate.CODEC, "ItemStackTemplate.CODEC pinned");
+        check("com.mojang.serialization.Codec$2".equals(ist.getClass().getName()), "ItemStackTemplate.CODEC class");
+        check(ist.fieldOf("result") != null && ist.listOf() != null, "ItemStackTemplate.CODEC combinators");
+
+        Codec<Object> comp = ComponentSerialization.CODEC;
+        check(comp == ComponentSerialization.CODEC, "ComponentSerialization.CODEC pinned");
+        check("com.mojang.serialization.Codec$RecursiveCodec".equals(comp.getClass().getName()), "ComponentSerialization.CODEC class");
+        check("RecursiveCodec[Component]".equals(comp.toString()), "ComponentSerialization.CODEC toString=" + comp);
+        check(comp.fieldOf("name") != null && comp.listOf() != null, "ComponentSerialization.CODEC combinators");
+
+        // 3. StreamCodecs (Runes + shogi pattern)
+        StreamCodec<Object, Recipe.CommonInfo> ciSc = Recipe.CommonInfo.STREAM_CODEC;
+        StreamCodec<Object, Ingredient> ingSc = Ingredient.CONTENTS_STREAM_CODEC;
+        StreamCodec<Object, Object> optIngSc = Ingredient.OPTIONAL_CONTENTS_STREAM_CODEC;
+        StreamCodec<Object, ItemStackTemplate> istSc = ItemStackTemplate.STREAM_CODEC;
+        check("net.minecraft.network.codec.StreamCodec$7".equals(ciSc.getClass().getName()), "CommonInfo.STREAM_CODEC class=" + ciSc.getClass().getName());
+        check("net.minecraft.network.codec.StreamCodec$4".equals(ingSc.getClass().getName()), "Ingredient.CONTENTS_STREAM_CODEC class=" + ingSc.getClass().getName());
+        check("net.minecraft.network.codec.StreamCodec$4".equals(optIngSc.getClass().getName()), "Ingredient.OPTIONAL_CONTENTS_STREAM_CODEC class=" + optIngSc.getClass().getName());
+        check("net.minecraft.network.codec.StreamCodec$9".equals(istSc.getClass().getName()), "ItemStackTemplate.STREAM_CODEC class=" + istSc.getClass().getName());
+
+        StreamCodec<Object, Object> comp4 = StreamCodec.composite(
+            ciSc, o -> null,
+            ingSc, o -> null,
+            istSc, o -> null,
+            ByteBufCodecs.VAR_INT, o -> 0,
+            (a, b, c, d) -> a
+        );
+        check("net.minecraft.network.codec.StreamCodec$10".equals(comp4.getClass().getName()), "composite(4) class=" + comp4.getClass().getName());
+
+        StreamCodec<Object, Object> dispatched = ByteBufCodecs.VAR_INT.dispatch(o -> 0, k -> istSc);
+        check("net.minecraft.network.codec.StreamCodec$6".equals(dispatched.getClass().getName()), "dispatch class=" + dispatched.getClass().getName());
+    }
+} // end"#,
+    );
+    let hs = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &exact_jar,
+    );
+    assert_eq!(
+        hs["failed"],
+        serde_json::json!([]),
+        "runes codecs failed: {hs}"
+    );
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "runes codecs counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
+    );
+
+    // Lazy-refusing leaves on Ingredient.CODEC, ItemStackTemplate.CODEC, ComponentSerialization.CODEC
+    // must count and refuse on parse/encodeStart.
+    for (name, body, expected_count) in [
+        (
+            "ingredient_parse",
+            "Ingredient.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive(\"minecraft:stone\"));",
+            "HolderSetCodec#decode",
+        ),
+        (
+            "ingredient_encode",
+            "Ingredient.CODEC.encodeStart(JsonOps.INSTANCE, null);",
+            "Ingredient#CODEC",
+        ),
+        (
+            "item_stack_template_parse",
+            "ItemStackTemplate.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive(\"minecraft:stone\"));",
+            "ItemStackTemplate#CODEC",
+        ),
+        (
+            "item_stack_template_encode",
+            "ItemStackTemplate.CODEC.encodeStart(JsonOps.INSTANCE, null);",
+            "ItemStackTemplate#CODEC",
+        ),
+        (
+            "component_parse",
+            "ComponentSerialization.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive(\"hi\"));",
+            "ComponentSerialization#CODEC",
+        ),
+        (
+            "component_encode",
+            "ComponentSerialization.CODEC.encodeStart(JsonOps.INSTANCE, null);",
+            "ComponentSerialization#CODEC",
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join("codecs-r1-runes"),
+            name,
+            &mod_cp,
+            "fabric",
+            "probe/RunesRefuse.java",
+            &format!(
+                r#"package probe;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.network.chat.ComponentSerialization;
+import net.minecraft.world.item.ItemStackTemplate;
+import net.minecraft.world.item.crafting.Ingredient;
+public class RunesRefuse {{
+    public void onInitialize() {{
+        {body}
+        throw new IllegalStateException("must refuse before here");
+    }}
+}} // end"#
+            ),
+        );
+        let hs_r = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        assert!(
+            !hs_r["failed"].as_array().unwrap().is_empty(),
+            "{name} must refuse: {hs_r}"
+        );
+        assert!(
+            hotspot_counts(&hs_r)
+                .iter()
+                .any(|c| c.0.contains(expected_count)),
+            "{name} must count {expected_count}: {:?}\nhs={hs_r}",
+            hotspot_counts(&hs_r)
+        );
+    }
+
+    // Sub-case B: when Recipe$CommonInfo.<init>(Z) is absent from the shim surface (like spike
+    // facts/fabric.txt), Recipe$CommonInfo.MAP_CODEC must fall back to a counted #705 placeholder.
+    let no_ctor_api = vec![(
+        "net/minecraft/world/item/crafting/Recipe.java".into(),
+        r#"package net.minecraft.world.item.crafting;
+import com.mojang.serialization.MapCodec;
+public interface Recipe {
+    public static final class CommonInfo {
+        public static final MapCodec<CommonInfo> MAP_CODEC = null;
+        private CommonInfo() {}
+        public boolean showNotification() { throw new AssertionError(); }
+    }
+} // end"#
+            .into(),
+    )];
+    let (no_ctor_classes, no_ctor_shims, no_ctor_facts) =
+        build_full_shim_surface(s, "codecs-r1-no-ctor", &dfu_cp, &no_ctor_api);
+    let mut no_ctor_mod_cp = vec![no_ctor_classes];
+    no_ctor_mod_cp.extend(dfu_cp.iter().cloned());
+    let mut no_ctor_run_cp = vec![s.dir.join("runtime"), logging_rt, no_ctor_shims];
+    no_ctor_run_cp.extend(dfu_cp.iter().cloned());
+    let no_ctor_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r1-no-ctor"),
+        "codecs_r1_no_ctor",
+        &no_ctor_mod_cp,
+        "fabric",
+        "probe/NoCtorCheck.java",
+        r#"package probe;
+import net.minecraft.world.item.crafting.Recipe;
+public class NoCtorCheck {
+    public void onInitialize() {
+        Object c = Recipe.CommonInfo.MAP_CODEC.codec();
+        if (c != null) throw new IllegalStateException("must refuse placeholder when CommonInfo(boolean) is absent");
+    }
+} // end"#,
+    );
+    let hs_nc = run_hotspot_full(
+        s,
+        "main",
+        &no_ctor_facts,
+        &no_ctor_run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &no_ctor_jar,
+    );
+    assert!(
+        !hs_nc["failed"].as_array().unwrap().is_empty(),
+        "CommonInfo.MAP_CODEC without <init>(Z) must refuse: {hs_nc}"
+    );
+    assert!(
+        hotspot_counts(&hs_nc)
+            .iter()
+            .any(|c| c.0.contains("Recipe$CommonInfo#MAP_CODEC")),
+        "CommonInfo.MAP_CODEC without <init>(Z) must be counted: {:?}\nhs={hs_nc}",
+        hotspot_counts(&hs_nc)
+    );
 }

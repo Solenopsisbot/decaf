@@ -47,6 +47,13 @@ pub(super) struct Route {
     /// `ModConfigSpec.Builder.configure(Function)`: runs the mod's Java `Function` on HotSpot
     /// with the state released, calls `builder.build()`, and returns `Pair.of(left, spec)`.
     pub(super) configure_spec: bool,
+    /// JVM-side DFU codec factory (`ExtraCodecs.idResolverCodec`, `ExtraCodecs.intRange`,
+    /// `Weighted.codec`, `RegistryCodecs.holderSet`, `HolderSetCodec.create`): runs real DFU
+    /// or verified codec-shim allocation on HotSpot with the state released.
+    pub(super) dfu_codec_call: Option<DfuCodecCall>,
+    /// Static `final` DFU `Codec`/`MapCodec` field materialized and pinned JVM-side by
+    /// `decaf.rt.DfuCodecs` when DFU and any required shim members are available.
+    pub(super) dfu_static_codec: bool,
     /// The argument a model keeps past the call. The bridge pins that
     /// argument's Java object until the model gives it up.
     pub(super) keeps: Keeps,
@@ -69,6 +76,115 @@ pub(super) struct Route {
     /// every call, on every receiver, is the one interned object a mod's own `"..."` literal is
     /// too. The bridge encodes such an answer with `String#intern` (`Produced::Interned`).
     pub(super) interned_string: bool,
+}
+
+/// A JVM-side DFU codec factory routed to `decaf.rt.DfuCodecs` with the bridge lock released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DfuCodecCall {
+    IdResolverCodec,
+    IdResolverCodecInt,
+    IntRange,
+    WeightedFromMapCodec,
+    WeightedFromCodec,
+    HolderSet { require_element_codec: bool },
+}
+
+impl DfuCodecCall {
+    pub(super) const fn factory_name(self) -> &'static str {
+        match self {
+            Self::IdResolverCodec => "idResolverCodec",
+            Self::IdResolverCodecInt => "idResolverCodecInt",
+            Self::IntRange => "intRange",
+            Self::WeightedFromMapCodec => "weightedCodecFromMapCodec",
+            Self::WeightedFromCodec => "weightedCodecFromCodec",
+            Self::HolderSet { .. } => "holderSetCodec",
+        }
+    }
+}
+
+fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
+    if kind != RouteKind::Static {
+        return None;
+    }
+    match (m.owner.as_str(), m.name.as_str(), m.descriptor.as_str()) {
+        (
+            "net/minecraft/util/ExtraCodecs",
+            "idResolverCodec",
+            "(Lcom/mojang/serialization/Codec;Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::IdResolverCodec),
+        (
+            "net/minecraft/util/ExtraCodecs",
+            "idResolverCodec",
+            "(Ljava/util/function/ToIntFunction;Ljava/util/function/IntFunction;I)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::IdResolverCodecInt),
+        ("net/minecraft/util/ExtraCodecs", "intRange", "(II)Lcom/mojang/serialization/Codec;") => {
+            Some(DfuCodecCall::IntRange)
+        }
+        (
+            "net/minecraft/util/random/Weighted",
+            "codec",
+            "(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::WeightedFromMapCodec),
+        (
+            "net/minecraft/util/random/Weighted",
+            "codec",
+            "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::WeightedFromCodec),
+        (
+            "net/minecraft/core/registries/codec/RegistryCodecs",
+            "holderSet",
+            "(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;"
+            | "(Lnet/minecraft/resources/ResourceKey;Z)Lcom/mojang/serialization/Codec;"
+            | "(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;"
+            | "(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Codec;Z)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::HolderSet {
+            require_element_codec: false,
+        }),
+        (
+            "net/minecraft/core/registries/codec/HolderSetCodec",
+            "create",
+            "(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Codec;Z)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::HolderSet {
+            require_element_codec: true,
+        }),
+        _ => None,
+    }
+}
+
+fn dfu_static_codec(kind: RouteKind, m: &MethodRef) -> bool {
+    kind == RouteKind::StaticField
+        && matches!(
+            (m.owner.as_str(), m.name.as_str(), m.descriptor.as_str()),
+            (
+                "net/minecraft/world/item/crafting/Recipe$CommonInfo",
+                "MAP_CODEC",
+                "Lcom/mojang/serialization/MapCodec;",
+            ) | (
+                "net/minecraft/world/level/levelgen/GenerationStep$Decoration",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
+                "net/minecraft/world/item/crafting/Ingredient",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
+                "net/minecraft/world/level/biome/MobSpawnSettings$SpawnerData",
+                "CODEC",
+                "Lcom/mojang/serialization/MapCodec;",
+            ) | (
+                "net/minecraft/world/attribute/EnvironmentAttributeMap",
+                "CODEC_ONLY_POSITIONAL",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
+                "net/minecraft/world/item/ItemStackTemplate",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
+                "net/minecraft/network/chat/ComponentSerialization",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            )
+        )
 }
 
 /// What a route's model keeps of its arguments: listeners, consumers, deferred
@@ -243,6 +359,7 @@ impl Route {
                     "net/minecraft/core/Vec3i"
                         | "net/minecraft/core/BlockPos"
                         | "net/minecraft/core/BlockPos$MutableBlockPos"
+                        | "net/minecraft/world/item/crafting/Recipe$CommonInfo"
                 ),
             neoforge_listener: spec.kind == RouteKind::Virtual
                 && matches!(
@@ -265,6 +382,8 @@ impl Route {
                 && spec.member.owner == "net/neoforged/neoforge/common/ModConfigSpec$Builder"
                 && spec.member.name == "configure"
                 && desc == "(Ljava/util/function/Function;)Lorg/apache/commons/lang3/tuple/Pair;",
+            dfu_codec_call: dfu_codec_call(spec.kind, &spec.member),
+            dfu_static_codec: dfu_static_codec(spec.kind, &spec.member),
             keeps: Keeps::new(spec.kind, &spec.member, &params),
             has_array_param: params.iter().any(|p| p.starts_with('[')),
             is_constructor: spec.member.name == "<init>",
@@ -1227,7 +1346,7 @@ mod tests {
     /// Everything a call reads of a route.
     fn summary(r: &Route) -> String {
         format!(
-            "{:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {} {:?} {} {:?} {} {} {}",
+            "{:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {} {:?} {} {:?} {} {:?} {} {} {}",
             r.kind,
             r.member,
             r.params,
@@ -1240,6 +1359,8 @@ mod tests {
             r.neoforge_listener,
             r.imc_read,
             r.configure_spec,
+            r.dfu_codec_call,
+            r.dfu_static_codec,
             r.keeps,
             r.has_array_param,
             r.interface_member,

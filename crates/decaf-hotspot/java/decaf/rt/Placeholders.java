@@ -692,6 +692,11 @@ public final class Placeholders {
         }
     }
 
+    /** Allocate a bare instance of {@code type} without running any constructor. */
+    static Object allocateBare(Class<?> type) throws Throwable {
+        return (Object) ALLOCATE.invokeExact(type);
+    }
+
     /**
      * {@code sun.misc.Unsafe.allocateInstance}, bound, found reflectively so that nothing here
      * names the unsupported class at compile time. jdk.unsupported opens {@code sun.misc}, and

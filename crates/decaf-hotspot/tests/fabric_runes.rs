@@ -147,8 +147,12 @@ fn runes_launches_with_fabric_api_and_stops_only_on_counted_calls() {
         .iter()
         .map(|f| f.as_str().unwrap())
         .collect();
-    // realpack-r12: exactly four entrypoints stop. Fabric API's 18 others run, as on the board;
-    // with the spike shims most of them threw `NoSuchMethodError` on `$g$` accessors.
+    // codecs-r1: Fabric API's BiomeModifiersImpl now runs cleanly (all 19 Fabric API main
+    // entrypoints succeed). Runes clears all recipe codec/StreamCodec construction stops
+    // (Recipe$CommonInfo#MAP_CODEC, Ingredient#CODEC, ItemStackTemplate#CODEC, and their
+    // STREAM_CODECs + StreamCodec.composite(4)) and stops at Registry#register for RECIPE_TYPE;
+    // nested bundle-api clears ItemStackTemplate#CODEC and STREAM_CODEC and stops at
+    // StreamCodec#apply(ByteBufCodecs.list()).
     assert!(
         failed.iter().all(|f| !f.contains("NoSuchMethodError")),
         "{report}"
@@ -160,25 +164,24 @@ fn runes_launches_with_fabric_api_and_stops_only_on_counted_calls() {
             .collect::<Vec<_>>(),
         [
             "main com.github.theredbrain.fabric.FabricMod",
-            "main net.fabricmc.fabric.impl.biome.modification.data.BiomeModifiersImpl",
             "main net.runes.fabric.FabricMod",
             "main net.runes.fabric.compat.jei.JeiRecipeSync",
         ],
         "{report}"
     );
-    // Runes' JEI sync reads the serializer its main entrypoint never got to register.
+    // Runes' JEI sync reads the serializer its main entrypoint stopped before registering.
     assert!(
-        failed[3].contains("NullPointerException: serializer can't be null!"),
+        failed[2].contains("NullPointerException: serializer can't be null!"),
         "{report}"
     );
     for (entrypoint, counted) in [
         (
             "com.github.theredbrain.fabric.FabricMod",
-            "net/minecraft/world/item/ItemStackTemplate#CODECLcom/mojang/serialization/Codec;",
+            "net/minecraft/network/codec/StreamCodec#apply(Lnet/minecraft/network/codec/StreamCodec$CodecOperation;)Lnet/minecraft/network/codec/StreamCodec;",
         ),
         (
             "net.runes.fabric.FabricMod",
-            "net/minecraft/world/item/crafting/Recipe$CommonInfo#MAP_CODECLcom/mojang/serialization/MapCodec;",
+            "net/minecraft/core/Registry#register(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;",
         ),
     ] {
         let stop = failed
