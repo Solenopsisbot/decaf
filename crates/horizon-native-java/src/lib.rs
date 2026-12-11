@@ -39,6 +39,7 @@ pub mod cow_io;
 mod interner;
 mod jar_bytes;
 mod jar_classes;
+pub use game_object::ends_with_the_server;
 use jar_bytes::JarBytes;
 pub use jar_bytes::{is_jar_source_refusal, jar_source_refusals};
 mod pool_text;

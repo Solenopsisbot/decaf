@@ -50,7 +50,16 @@ fn write_java(base: &Path, rel: &str, content: &str) -> PathBuf {
 
 const PLAYER_LIST: &str = "Lnet/minecraft/server/players/PlayerList;";
 const SERVER_PLAYER: &str = "Lnet/minecraft/server/level/ServerPlayer;";
+const SERVER_LEVEL: &str = "Lnet/minecraft/server/level/ServerLevel;";
 const UUID: u128 = 0x1234_5678_9abc_def0_1122_3344_5566_7788;
+
+/// The overworld, as every world's integrated server keys it.
+fn overworld() -> Value {
+    Value::Host(HostRef::new(
+        HostKind::GameLevel,
+        "game/level/minecraft:overworld",
+    ))
+}
 
 fn player_list() -> Value {
     Value::Host(HostRef::new(HostKind::GameSingleton, "game/player-list"))
@@ -172,6 +181,10 @@ fn with_vm(tag: &str, body: impl FnOnce(&mut JNIEnv) -> Result<(), String>) {
         ),
         ("net/minecraft/world/entity/Entity.java", ENTITY),
         (
+            "net/minecraft/server/level/ServerLevel.java",
+            SERVER_LEVEL_SOURCE,
+        ),
+        (
             "net/minecraft/world/entity/player/Player.java",
             "package net.minecraft.world.entity.player;\npublic abstract class Player extends net.minecraft.world.entity.Entity { }\n",
         ),
@@ -232,6 +245,17 @@ public abstract class Entity {
 } // Entity
 "#;
 
+/// `ServerLevel`'s `equals`, routed as the shim routes it (route 3, after `Entity`'s): the host
+/// answers a level's `equals` by identity.
+const SERVER_LEVEL_SOURCE: &str = r#"package net.minecraft.server.level;
+
+import decaf.rt.Bridge;
+
+public class ServerLevel {
+    public boolean equals(Object o) { return Bridge.unZ(Bridge.call(3, this, new Object[] { o })); }
+} // ServerLevel
+"#;
+
 fn facts() -> Facts {
     let mut facts = Facts::default();
     for name in [
@@ -241,6 +265,7 @@ fn facts() -> Facts {
         "net/minecraft/world/entity/Entity",
         "net/minecraft/world/entity/player/Player",
         "net/minecraft/server/level/ServerPlayer",
+        "net/minecraft/server/level/ServerLevel",
     ] {
         facts.insert_class(name, Shim::default());
     }
@@ -253,6 +278,13 @@ fn facts() -> Facts {
             descriptor,
         );
     }
+    facts.push_member(
+        false,
+        false,
+        "net/minecraft/server/level/ServerLevel",
+        "equals",
+        "(Ljava/lang/Object;)Z",
+    );
     facts
 }
 
@@ -507,9 +539,11 @@ fn a_second_world_gets_a_new_player_list_and_new_players() {
         state.set_player_list_class(false)?;
         let session = install(state);
 
-        // World 1: its list and its player, held by the bridge.
+        // World 1: its list and its player, held by the bridge, and its overworld (an integrated
+        // server's level: a carrier, which the test holds).
         let list1 = cross(env, &player_list(), PLAYER_LIST);
         let player1 = cross(env, &player(1, 0, 42), SERVER_PLAYER);
+        let level1 = cross(env, &overworld(), SERVER_LEVEL);
         assert_eq!(
             (list1.class.as_str(), player1.class.as_str()),
             (LIST, CLASS)
@@ -517,8 +551,8 @@ fn a_second_world_gets_a_new_player_list_and_new_players() {
         assert!(session_pinned(&player_list()));
         assert!(pinned_life().is_some());
 
-        // World 1 stops: both handles go, nothing is held, and the list's class is unsaid.
-        assert_eq!(with(|s| s.end_server()), 2, "handles released");
+        // World 1 stops: the three handles go, nothing is held, and the list's class is unsaid.
+        assert_eq!(with(|s| s.end_server()), 3, "handles released");
         assert!(
             !session_pinned(&player_list()),
             "world 1's list still pinned"
@@ -556,6 +590,11 @@ fn a_second_world_gets_a_new_player_list_and_new_players() {
         with(|s| s.set_player_list_class(false))?;
         let list2 = cross(env, &player_list(), PLAYER_LIST);
         let player2 = cross(env, &player(1, 0, 42), SERVER_PLAYER);
+        let level2 = cross(env, &overworld(), SERVER_LEVEL);
+        assert!(
+            !same(env, &level2.object, &level1.object),
+            "world 2 got world 1's overworld"
+        );
         assert_eq!(
             (list2.class.as_str(), player2.class.as_str()),
             (LIST, CLASS)
@@ -593,13 +632,38 @@ fn a_second_world_gets_a_new_player_list_and_new_players() {
             "world 1's player answered after its server stopped: {stale:?}"
         );
 
+        // The same for the level: world 2's answers its own `equals`; world 1's, handed back, is
+        // refused.
+        let level_equals = |env: &mut JNIEnv, level: &GlobalRef| {
+            let result = env
+                .call_method(
+                    level.as_obj(),
+                    "equals",
+                    "(Ljava/lang/Object;)Z",
+                    &[JValue::Object(level.as_obj())],
+                )
+                .and_then(|v| v.z());
+            let threw = env.exception_check().unwrap();
+            env.exception_clear().unwrap();
+            (result.ok(), threw)
+        };
+        assert_eq!(
+            level_equals(env, &level2.object),
+            (Some(true), false),
+            "world 2's level"
+        );
+        let (_, threw) = level_equals(env, &level1.object);
+        assert!(threw, "world 1's level answered after its server stopped");
+
         // Nothing of world 1's is held by the bridge any more: once the test lets go, Java may
         // collect it. World 2's list, which the test lets go of too, is the control.
         let weak =
             |env: &mut JNIEnv, c: &Crossed| env.new_weak_ref(c.object.as_obj()).unwrap().unwrap();
         let (list1_weak, player1_weak, list2_weak) =
             (weak(env, &list1), weak(env, &player1), weak(env, &list2));
-        drop((list1, player1, late, late_list, list2, player2));
+        drop((
+            list1, player1, late, late_list, list2, player2, level1, level2,
+        ));
         gc(env);
         assert!(
             list1_weak.is_garbage_collected(env).unwrap()

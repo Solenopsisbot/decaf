@@ -730,6 +730,53 @@ pub(crate) const REGISTRY_METHODS: Methods = Methods {
 
 /// A level: identity `equals`; `ClientLevel.toString()` is `ClientLevel`
 /// (vanilla 26.3), a `ServerLevel`'s needs the world's name (counted).
+/// Whether `handle` names one of the running server's own objects, which vanilla 26.3 builds
+/// anew for each server: in a client each single player world is a new `IntegratedServer`
+/// (`Minecraft.doWorldLoad`), so world 2's objects are never world 1's, though the host keys
+/// them alike. An embedder that ends a server lets go of every handle this names (the HotSpot
+/// bridge's `State::end_server`), so the next server's cross as new objects.
+///
+/// - Its entities (`game/player/`, `game/entity/`, `game/original-player/`) and its levels
+///   (`game/level/`): `ServerLevel`s are built per server (`MinecraftServer#createLevels`).
+///   A dedicated server keeps its levels for the run, and ends only with the process.
+/// - Its one-per-server objects: the server, its `PlayerList`, `Commands`, `GameRules` (the
+///   world data's), its `RegistryAccess` (`game/registries/main`) and `LayeredRegistryAccess`
+///   (`game/registries/layered`, `MinecraftServer.registries`, loaded per world with the
+///   world's data packs), its saved-data storage, its levels' world borders and its
+///   `RecipeManager` (the server's `ReloadableServerResources`).
+/// - A registry looked up through that access (`game/registry/<id>`) only when the id is no
+///   built-in one: a data-pack registry (`minecraft:enchantment`, worldgen) is the world's,
+///   while the access hands out `BuiltInRegistries`' own object for a built-in one, which
+///   lives for the JVM.
+///
+/// Built-in registry entries (`game/item/`, `game/block/`, `game-rule/`, ...), value objects,
+/// transients and every client object stay: none of them is the server's.
+pub fn ends_with_the_server(handle: &HostRef) -> bool {
+    let Some(rest) = handle.key().strip_prefix("game/") else {
+        return false;
+    };
+    let (family, key) = rest.split_once('/').unwrap_or((rest, ""));
+    match handle.kind() {
+        HostKind::GameEntity => matches!(family, "player" | "entity" | "original-player"),
+        HostKind::GameLevel => family == "level",
+        HostKind::GameSingleton => matches!(
+            family,
+            "server"
+                | "player-list"
+                | "commands"
+                | "rules"
+                | "registries"
+                | "saved-data"
+                | "world-border"
+                | "recipe-manager"
+        ),
+        HostKind::GameRegistryObject => {
+            family == "registry" && !crate::runtime::host_registry::is_stable_built_in(key)
+        }
+        _ => false,
+    }
+}
+
 pub(crate) const LEVEL_METHODS: Methods = Methods {
     to_string: |handle, _| Ok((handle.key() == "client/level").then(|| "ClientLevel".to_owned())),
     ..IDENTITY_METHODS
@@ -752,6 +799,50 @@ mod tests {
         let mut nested = crate::runtime::MarkerText;
         assert_eq!(a.compare_to(&below, &mut nested).unwrap(), Some(1));
         assert_eq!(a.compare_to(&path, &mut nested).unwrap(), None);
+    }
+
+    /// A server's own objects end with it; built-in registries and their entries, values,
+    /// transients and the client's objects do not (`ends_with_the_server`).
+    #[test]
+    fn only_the_servers_own_objects_end_with_it() {
+        let ends = |marker: &str| match value(marker) {
+            Some(Value::Host(handle)) => ends_with_the_server(&handle),
+            other => panic!("{marker} is no handle: {other:?}"),
+        };
+        for marker in [
+            "game/server",
+            "game/player-list",
+            "game/player/00000000000000000000000000000001/1.0/42",
+            "game/player/00000000000000000000000000000001",
+            "game/entity/57",
+            "game/level/minecraft:overworld",
+            "game/level/demo:mine",
+            "game/commands",
+            "game/rules/main",
+            "game/registries/main",
+            "game/registries/layered",
+            "game/registry/minecraft:enchantment",
+            "game/saved-data/storage",
+            "game/world-border/minecraft:overworld",
+            "game/recipe-manager",
+        ] {
+            assert!(ends(marker), "{marker} outlived its server");
+        }
+        for marker in [
+            "game/registry/minecraft:item",
+            "game/registry/minecraft:block",
+            "game/registry/minecraft:menu",
+            "game/item/minecraft:stone",
+            "game/block/minecraft:stone",
+            "game-rule/minecraft:keep_inventory",
+            "block-pos/1,2,3",
+            "game/damage/1",
+            "client/level",
+            "client/player",
+            "client/minecraft",
+        ] {
+            assert!(!ends(marker), "{marker} ended with the server");
+        }
     }
 
     /// Every family names its kind; text of no game family names none.

@@ -1317,8 +1317,9 @@ impl State {
     /// builds one per world) with its own `PlayerList` and its own `ServerPlayer`s, but the
     /// host keys every world's alike (`game/player-list`, `game/player/<uuid>/<session>.<life>`),
     /// so without this world 2 would be handed world 1's objects. Every handle that ends with
-    /// the server ([`ends_with_the_server`]) goes, with its session pin; every held player life
-    /// goes; the list's class is unsaid. Until the next server is named
+    /// the server ([`ends_with_the_server`]: its list, players, entities, levels, registry
+    /// access, ...) goes, with its session pin; every held player life goes; the list's class
+    /// is unsaid. Until the next server is named
     /// ([`Self::set_player_list_class`]) no player crosses as a `ServerPlayer` or is held. A mod
     /// that kept a stopped world's object still has it; handed back, the bridge no longer knows
     /// it and refuses, where vanilla would answer from a dead server. Answers how many handles
@@ -1326,9 +1327,9 @@ impl State {
     ///
     /// One hook for both lanes: the in-game embedder calls it once per integrated
     /// `SERVER_STOPPED`, after the listeners ran, on the owner thread (`embed::run_listeners`).
-    /// The in-game lane's per-server handles (`game/server`, the `CommandBuildContext`) join
-    /// [`ends_with_the_server`]'s list when the branches meet (docs/hotspot/bridge.md,
-    /// "Hand-off: the player list and server players").
+    /// The host's rule already names `game/server`; the in-game lane's own per-server kind (the
+    /// `CommandBuildContext`) joins [`ends_with_the_server`] when the branches meet
+    /// (docs/hotspot/bridge.md, "Hand-off: the player list and server players").
     #[allow(
         dead_code,
         reason = "hand-off API (bridge.md, r22): the in-game embedder calls it; tests drive it here"
@@ -4301,15 +4302,14 @@ const PLAYER_PREFIX: &str = "game/player/";
 const SERVER_PLAYER: &str = "net/minecraft/server/level/ServerPlayer";
 
 /// Whether `handle` is one of the running server's own objects, which the next server makes
-/// anew ([`State::end_server`]): its `PlayerList` and every one of its players, known life or
-/// not. (The in-game lane adds `game/server` and the `CommandBuildContext` here.) A static or
-/// registry object, a level a dedicated server keeps for its run, and anything else stay.
+/// anew ([`State::end_server`]): the host's rule for its game objects
+/// ([`horizon_native_java::ends_with_the_server`]: the server and its player list, players,
+/// entities, levels, commands, rules, registry access, saved data, world borders, recipe
+/// manager and data-pack registries). The in-game lane adds the bridge's own per-server kinds
+/// here (the `CommandBuildContext`). Statics, built-in registries and their entries, values
+/// and the client's objects stay.
 fn ends_with_the_server(handle: &HostRef) -> bool {
-    match handle.kind() {
-        HostKind::GameSingleton => handle.key() == PLAYER_LIST_KEY,
-        HostKind::GameEntity => handle.key().starts_with(PLAYER_PREFIX),
-        _ => false,
-    }
+    horizon_native_java::ends_with_the_server(handle)
 }
 
 /// The UUID, session and life a server player's key names
