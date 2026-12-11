@@ -343,33 +343,34 @@ fn parse_nested(
         return Vec::new();
     }
     let lazy = lazy_jars();
-    let parse_one = |i: usize, item: &super::real::Nested| -> Result<(PathBuf, NativeJar), Refusal> {
-        let file = archives_dir.join(format!("{}.jar", url_base + i));
-        // `item.file` lives in `RealResolver`'s ephemeral 0700 folder on the same temp
-        // filesystem and is dropped right after this loop. Moving it avoids writing all
-        // nested jar bytes a second time; fall back to read+write if rename fails (e.g. EXDEV).
-        let bytes = if fs::rename(&item.file, &file).is_ok() {
-            fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?
-        } else {
-            let bytes =
-                fs::read(&item.file).map_err(|e| format!("{}: {e}", item.file.display()))?;
-            fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
-            bytes
+    let parse_one =
+        |i: usize, item: &super::real::Nested| -> Result<(PathBuf, NativeJar), Refusal> {
+            let file = archives_dir.join(format!("{}.jar", url_base + i));
+            // `item.file` lives in `RealResolver`'s ephemeral 0700 folder on the same temp
+            // filesystem and is dropped right after this loop. Moving it avoids writing all
+            // nested jar bytes a second time; fall back to read+write if rename fails (e.g. EXDEV).
+            let bytes = if fs::rename(&item.file, &file).is_ok() {
+                fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?
+            } else {
+                let bytes =
+                    fs::read(&item.file).map_err(|e| format!("{}: {e}", item.file.display()))?;
+                fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+                bytes
+            };
+            // lazyjars: the jar is read from the private copy so its entries stay on disk there;
+            // the copy lives in `archives`, which the plan keeps through the last callback and the
+            // jar's file source keeps until its last entry is dropped.
+            let jar = if lazy {
+                let keep: std::sync::Arc<dyn std::any::Any + Send + Sync> = archives.clone();
+                NativeJar::from_bytes_on_disk(&bytes, &file, Some(keep))
+            } else {
+                NativeJar::from_bytes(&bytes)
+            }
+            .map_err(|e| Refusal::at("load", format!("{}: {e}", item.origin)))?;
+            drop(bytes);
+            same_mod(&jar, &item.id, &item.version, &item.origin)?;
+            Ok((file, jar))
         };
-        // lazyjars: the jar is read from the private copy so its entries stay on disk there;
-        // the copy lives in `archives`, which the plan keeps through the last callback and the
-        // jar's file source keeps until its last entry is dropped.
-        let jar = if lazy {
-            let keep: std::sync::Arc<dyn std::any::Any + Send + Sync> = archives.clone();
-            NativeJar::from_bytes_on_disk(&bytes, &file, Some(keep))
-        } else {
-            NativeJar::from_bytes(&bytes)
-        }
-        .map_err(|e| Refusal::at("load", format!("{}: {e}", item.origin)))?;
-        drop(bytes);
-        same_mod(&jar, &item.id, &item.version, &item.origin)?;
-        Ok((file, jar))
-    };
     let workers = resolve_worker_count(nested.len());
     if workers <= 1 {
         return nested
