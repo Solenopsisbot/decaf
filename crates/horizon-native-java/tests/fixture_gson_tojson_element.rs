@@ -35,6 +35,24 @@ const PROBE: &str = include_str!("fixtures/gson_tojson_element/demo/Probe.java")
 ///   is a different overload and is not claimed.
 const COUNTED: &[&str] = &["nanDefault", "infinityInArray", "objectWithAdapter"];
 
+/// Rows whose `GsonBuilder` is given a `ToNumberPolicy` constant: the runtime does not model the
+/// constant, so the setter that receives it is counted and the row stops there
+/// (`UnknownValueUsed`), never answered with a guessed text.
+const STRATEGY_COUNTED: &[(&str, &str)] = &[
+    (
+        "objectToNumber",
+        "com/google/gson/GsonBuilder#setObjectToNumberStrategy(Lcom/google/gson/ToNumberStrategy;)Lcom/google/gson/GsonBuilder;",
+    ),
+    (
+        "numberToNumber",
+        "com/google/gson/GsonBuilder#setNumberToNumberStrategy(Lcom/google/gson/ToNumberStrategy;)Lcom/google/gson/GsonBuilder;",
+    ),
+    (
+        "everythingAtOnce",
+        "com/google/gson/GsonBuilder#setObjectToNumberStrategy(Lcom/google/gson/ToNumberStrategy;)Lcom/google/gson/GsonBuilder;",
+    ),
+];
+
 /// Signature-only copies of the gson-2.14.0 members the probe calls. The bodies
 /// never run: the classes stay out of the fixture jar.
 const STUBS: &[(&str, &str)] = &[
@@ -204,6 +222,18 @@ public interface TypeAdapterFactory {
 import java.io.Writer;
 public class JsonWriter implements java.io.Closeable, java.io.Flushable {
     public JsonWriter(Writer out) {}
+    public JsonWriter beginArray() throws java.io.IOException { return this; }
+    public JsonWriter endArray() throws java.io.IOException { return this; }
+    public JsonWriter beginObject() throws java.io.IOException { return this; }
+    public JsonWriter endObject() throws java.io.IOException { return this; }
+    public JsonWriter name(String name) throws java.io.IOException { return this; }
+    public JsonWriter value(String value) throws java.io.IOException { return this; }
+    public JsonWriter value(boolean value) throws java.io.IOException { return this; }
+    public JsonWriter value(Boolean value) throws java.io.IOException { return this; }
+    public JsonWriter value(float value) throws java.io.IOException { return this; }
+    public JsonWriter value(double value) throws java.io.IOException { return this; }
+    public JsonWriter value(long value) throws java.io.IOException { return this; }
+    public JsonWriter value(Number value) throws java.io.IOException { return this; }
     public void flush() throws java.io.IOException {}
     public void close() throws java.io.IOException {}
 }
@@ -304,6 +334,15 @@ fn every_probe_row_is_java_25_text_or_counted() {
         if COUNTED.contains(label) {
             if unknown.is_empty() {
                 failures.push(format!("{label}: expected a counted call, nothing counted"));
+            }
+            continue;
+        }
+        if let Some((_, setter)) = STRATEGY_COUNTED.iter().find(|(row, _)| row == label) {
+            let stopped = matches!(&value, Err(error) if format!("{error:?}").starts_with("UnknownValueUsed"));
+            if !stopped || !unknown.iter().any(|(call, _)| call == setter) {
+                failures.push(format!(
+                    "{label}: expected {setter} counted, got {value:?} {unknown:?}"
+                ));
             }
             continue;
         }

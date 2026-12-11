@@ -298,6 +298,17 @@ impl State {
         }
         self.raw("null")
     }
+    /// The `null` of a `JsonNull` that `Gson.toJson(JsonElement, JsonWriter)` writes: Gson writes
+    /// with its own `serializeNulls`, not the writer's, so an object member's `null` and its
+    /// name are skipped when that Gson does not serialize nulls; an array element (or a
+    /// top-level value) is always `null`.
+    pub(crate) fn tree_null(&mut self, serialize_nulls: bool) -> Result<String, NativeError> {
+        if self.deferred_name.is_some() && !serialize_nulls {
+            self.deferred_name = None;
+            return Ok(String::new());
+        }
+        self.raw("null")
+    }
     pub(crate) fn json_value(&mut self, v: Option<&str>) -> Result<String, NativeError> {
         match v {
             Some(v) => self.raw(v),

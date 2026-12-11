@@ -37293,12 +37293,9 @@ impl<H: Host> Runtime<'_, H> {
                             let writer = self.gson_writers.get_mut(&writer).expect("writer exists");
                             match tree {
                                 Some(text) => writer.raw_tree(text)?,
-                                None => {
-                                    // JsonNull with unknown exact value: check context.
-                                    // In object members with deferred name and !serialize_nulls:
-                                    // skip the name. In arrays or when serialize_nulls=true: write null.
-                                    writer.null_value()?
-                                }
+                                // A `JsonNull` the tree text leaves to the writer: an
+                                // array element, or a member skipped with its name.
+                                None => writer.tree_null(style.serialize_nulls)?,
                             }
                         };
                         if !fragment.is_empty() {

@@ -271,6 +271,70 @@ public final class Probe {
     return w.toString();
   }
 
+  /** A JsonNull written through a JsonWriter inside an array the jar opened: an element. */
+  public static String jsonWriterNullInArray() throws IOException {
+    StringWriter w = new StringWriter();
+    JsonWriter jw = new JsonWriter(w);
+    Gson g = new Gson();
+    jw.beginArray();
+    g.toJson(JsonNull.INSTANCE, jw);
+    jw.value(1);
+    g.toJson(JsonNull.INSTANCE, jw);
+    jw.endArray();
+    jw.flush();
+    return w.toString();
+  }
+
+  /** A JsonNull as an object member's value: the member is skipped without serializeNulls. */
+  public static String jsonWriterNullMember() throws IOException {
+    StringWriter w = new StringWriter();
+    JsonWriter jw = new JsonWriter(w);
+    Gson g = new Gson();
+    jw.beginObject();
+    jw.name("a");
+    g.toJson(JsonNull.INSTANCE, jw);
+    jw.name("b");
+    jw.value(2);
+    jw.endObject();
+    jw.flush();
+    return w.toString();
+  }
+
+  /** The same member with a Gson that serializes nulls: written. */
+  public static String jsonWriterNullMemberNulls() throws IOException {
+    StringWriter w = new StringWriter();
+    JsonWriter jw = new JsonWriter(w);
+    Gson g = new GsonBuilder().serializeNulls().create();
+    jw.beginObject();
+    jw.name("a");
+    g.toJson(JsonNull.INSTANCE, jw);
+    jw.endObject();
+    jw.flush();
+    return w.toString();
+  }
+
+  /** An array holding nulls and a nested array of nulls, written inside a jar-opened object. */
+  public static String jsonWriterNestedNulls() throws IOException {
+    StringWriter w = new StringWriter();
+    JsonWriter jw = new JsonWriter(w);
+    Gson g = new Gson();
+    JsonArray inner = new JsonArray();
+    inner.add(JsonNull.INSTANCE);
+    JsonArray a = new JsonArray();
+    a.add(JsonNull.INSTANCE);
+    a.add(inner);
+    JsonObject o = new JsonObject();
+    o.add("n", JsonNull.INSTANCE);
+    o.add("k", new JsonPrimitive(3));
+    a.add(o);
+    jw.beginObject();
+    jw.name("list");
+    g.toJson(a, jw);
+    jw.endObject();
+    jw.flush();
+    return w.toString();
+  }
+
   /* ---------------- options the tree ignores ---------------- */
 
   public static String modMenuStyle() {
@@ -476,6 +540,10 @@ public final class Probe {
     row(b, "stringBuilderAppends", Probe::stringBuilderAppends);
     row(b, "jsonWriterCompact", Probe::jsonWriterCompact);
     row(b, "jsonWriterOptions", Probe::jsonWriterOptions);
+    row(b, "jsonWriterNullInArray", Probe::jsonWriterNullInArray);
+    row(b, "jsonWriterNullMember", Probe::jsonWriterNullMember);
+    row(b, "jsonWriterNullMemberNulls", Probe::jsonWriterNullMemberNulls);
+    row(b, "jsonWriterNestedNulls", Probe::jsonWriterNestedNulls);
     row(b, "modMenuStyle", Probe::modMenuStyle);
     row(b, "adapterJsonObject", Probe::adapterJsonObject);
     row(b, "adapterJsonArray", Probe::adapterJsonArray);

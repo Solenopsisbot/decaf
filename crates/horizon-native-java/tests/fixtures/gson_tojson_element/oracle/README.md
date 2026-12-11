@@ -44,6 +44,14 @@ U+2028/9, supplementary characters, keys that need escaping, `int`/`long`/`doubl
 nested containers, `JsonNull` members and elements), `topLevels`, `nullElement*` (a null `JsonElement` is `null`),
 `nullMemberTop`, `stringWriter`, `stringBuilderAppends`, `jsonWriterCompact`, `roundTrip`, `objectDefault`.
 
+`toJson(JsonElement, JsonWriter)` into a writer the jar opened writes with the Gson's `serializeNulls`, not the
+writer's: a `JsonNull` array element is always `null` (`jsonWriterNullInArray` `[null,1,null]`, `jsonWriterNestedNulls`
+`{"list":[null,[null],{"k":3}]}`), and a `JsonNull` member value drops the member's name unless the Gson serializes
+nulls (`jsonWriterNullMember` `{"b":2}`, `jsonWriterNullMemberNulls` `{"a":null}`).
+
 Rows the runtime keeps counting: `nanDefault` (`NaN`) and `infinityInArray` (`[1,Infinity]`) (a default `Gson` writes
 them, a strict one throws; the runtime does not record the writer's strictness), and `objectWithAdapter`
 (`toJson(Object)` of a tree with an adapter registered: same text as the default, but a different overload).
+`objectToNumber`, `numberToNumber` and `everythingAtOnce` hand the builder a `ToNumberPolicy` constant the runtime
+does not model, so `setObjectToNumberStrategy`/`setNumberToNumberStrategy` is counted and the row stops there (their
+Java text above stays the oracle's; the runtime gives none).
