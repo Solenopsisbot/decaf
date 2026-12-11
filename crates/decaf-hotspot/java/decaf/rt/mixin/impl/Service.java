@@ -139,6 +139,15 @@ public final class Service implements IMixinService, IClassProvider, IClassBytec
      * {@code ..} through the file system.
      */
     static void refuseDecaf(String name, String what) {
+        // Fast path for normal class/resource names without path traversal or backslashes.
+        if (!name.isEmpty() && name.charAt(0) != '/' && name.charAt(0) != '.'
+                && name.indexOf('\\') < 0 && !name.contains("..") && !name.contains("/./")
+                && !name.contains("//")) {
+            if (name.equals("decaf") || name.startsWith("decaf/") || name.startsWith("decaf.")) {
+                throw decaf.rt.Bridge.refuse("Mixin service " + what + " " + name);
+            }
+            return;
+        }
         String path = normalized(name).replace('.', '/');
         if (path.equals("decaf") || path.startsWith("decaf/")) {
             throw decaf.rt.Bridge.refuse("Mixin service " + what + " " + name);

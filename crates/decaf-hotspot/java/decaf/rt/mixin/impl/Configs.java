@@ -139,6 +139,8 @@ final class Configs {
             if (!extrasAdded) addExtras(owner, extras);
         } finally {
             targetCache.clear();
+            ownerCache.clear();
+            gameModCache.clear();
         }
     }
 
@@ -200,15 +202,52 @@ final class Configs {
         selected.add(new Selected(path, modId, Math.max(compat, 0), document, keptHere, droppedHere));
     }
 
+    private final Map<String, Integer> ownerCache = new java.util.HashMap<>();
+    private final Map<String, Boolean> gameModCache = new java.util.HashMap<>();
+
+    private int ownerOf(String target) {
+        Integer cached = ownerCache.get(target);
+        if (cached != null) return cached;
+        int owner = owners.owner(target);
+        ownerCache.put(target, owner);
+        return owner;
+    }
+
+    /**
+     * Fast path for game/loader targets ({@link #isGame}): when no mod jar contains the class
+     * (O(1) package check via {@code JarIndex}), {@code owners.owner(target)} can never return
+     * {@link Weaving#MOD}, avoiding a parent-classpath zip scan across 20+ jars including shims.jar.
+     */
+    private boolean isGameModClass(String target) {
+        Boolean cached = gameModCache.get(target);
+        if (cached != null) return cached;
+        boolean result;
+        if (loader instanceof java.net.URLClassLoader ucl) {
+            if (ucl.findResource(target.replace('.', '/') + ".class") == null) {
+                result = false;
+            } else {
+                result = ownerOf(target) == Weaving.MOD;
+            }
+        } else {
+            result = ownerOf(target) == Weaving.MOD;
+        }
+        gameModCache.put(target, result);
+        return result;
+    }
+
     /** Whether the mixin class {@code name} goes to Mixin (class docs). */
     private boolean weaves(String name, boolean applies) {
         List<String> targets = targets(name);
         // Unreadable or not a @Mixin class: Mixin itself reports it, as on real Fabric.
         if (targets == null) return true;
         for (String target : targets) {
-            int owner = owners.owner(target);
+            if (isGame(target)) {
+                if (!isGameModClass(target)) return false;
+                continue;
+            }
+            int owner = ownerOf(target);
             if (owner == Weaving.MOD) continue;
-            if (isGame(target) || owner == Weaving.PARENT) return false;
+            if (owner == Weaving.PARENT) return false;
         }
         return true;
     }
@@ -217,11 +256,18 @@ final class Configs {
         List<String> targets = targets(name);
         if (targets == null) return;
         for (String target : targets) {
-            int owner = owners.owner(target);
+            if (isGame(target)) {
+                if (isGameModClass(target)) {
+                    unwoven.add(target);
+                    if (required) unwovenRequired.add(target);
+                }
+                continue;
+            }
+            int owner = ownerOf(target);
             if (owner == Weaving.MOD) {
                 unwoven.add(target);
                 if (required) unwovenRequired.add(target);
-            } else if (owner == Weaving.PARENT && !isGame(target) && knotTransforms(target)) {
+            } else if (owner == Weaving.PARENT && knotTransforms(target)) {
                 unwovenParents.add(target);
             }
         }

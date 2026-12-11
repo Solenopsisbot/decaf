@@ -669,19 +669,19 @@ public class ModClassLoader extends URLClassLoader {
         for (MethodModel mm : cm.methods()) {
             var opt = mm.code();
             if (opt.isEmpty()) continue;
-            boolean[] found = {false};
-            opt.get().forEach(e -> {
-                if (found[0]) return;
+            boolean found = false;
+            for (CodeElement e : opt.get()) {
                 if (sandbox.fastNeeds(e)
                         || needsCustomRewrite(e)
                         || e instanceof InvokeDynamicInstruction idi && (isLambda(idi) || sandbox.needsInvokeDynamic(idi))
                         || e instanceof InvokeInstruction call
                             && (fullFields != null && fullFields.routedOwner(call) != null || sandbox.needsInvoke(call))
                         || e instanceof FieldInstruction fi && rewritesField(fi)) {
-                    found[0] = true;
+                    found = true;
+                    break;
                 }
-            });
-            if (found[0]) {
+            }
+            if (found) {
                 if (methods == null) methods = new HashSet<>();
                 methods.add(methodKey(mm));
             }
