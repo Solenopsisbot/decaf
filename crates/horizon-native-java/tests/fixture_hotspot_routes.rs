@@ -783,3 +783,41 @@ fn a_recorded_unknown_host_call_sets_the_io_epoch() {
     let (_, added) = open(&mut ctx, OTHER);
     assert_eq!(added, 1, "the epoch counts the open");
 }
+
+/// Realpack-r17 (`io_epoch.rs`, entry F): Mixin's `MixinService.getService()`, counted with no
+/// operand (`Pure`), is file-inert: a later open of a known file is still answered. It is the
+/// exact member only: Mixin's `getInstance()` (same class) and a `getService()` of another
+/// class (a relocated copy) still set the epoch.
+#[test]
+fn mixin_get_service_counted_leaves_the_io_epoch_alone() {
+    use horizon_native_java::OperandTier;
+    use round8_streams::*;
+    let get_service = MethodRef {
+        owner: "org/spongepowered/asm/service/MixinService".into(),
+        name: "getService".into(),
+        descriptor: "()Lorg/spongepowered/asm/service/IMixinService;".into(),
+    };
+    let mut session = session();
+    let mut ctx = session.enter();
+    ctx.note_counted_call(&get_service, OperandTier::Pure);
+    let (_, added) = open(&mut ctx, OTHER);
+    assert_eq!(added, 0, "getService leaves the file model known");
+
+    for near in [
+        MethodRef {
+            name: "getInstance".into(),
+            descriptor: "()Lorg/spongepowered/asm/service/MixinService;".into(),
+            ..get_service.clone()
+        },
+        MethodRef {
+            owner: "com/example/shadow/org/spongepowered/asm/service/MixinService".into(),
+            ..get_service.clone()
+        },
+    ] {
+        let mut session = session();
+        let mut ctx = session.enter();
+        ctx.note_counted_call(&near, OperandTier::Pure);
+        let (_, added) = open(&mut ctx, OTHER);
+        assert_eq!(added, 1, "{}#{} sets the epoch", near.owner, near.name);
+    }
+}

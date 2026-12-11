@@ -225,6 +225,13 @@ marked unknown in the default model, so calls on them are counted. See
      `InputStream`, `FileInputStream`, `BufferedInputStream`, `Reader`, `FileReader`,
      `InputStreamReader`, `BufferedReader`, `StringReader`, and E. `Scanner`'s reads, at JDK
      data: only the interpreter's model-built streams qualify as receivers.
+   - F. (realpack-r17) Mixin's `MixinService.getService()`, by exact owner, name and
+     descriptor, at Pure. In the sponge-mixin Fabric Loader 0.20.1 ships it is
+     `getInstance().getServiceInstance()`: the static singleton's `service` field, built by
+     `initService` (a `ServiceLoader` lookup) only while the field is null, and Knot runs
+     `MixinBootstrap.init` before any config plugin. A plugin calling it to reach the bytecode
+     provider used to set the epoch in the interpreter's run of that jar's plugins. A jar that
+     ships its own `MixinService` is a jar owner and still sets the epoch.
 
    A jar class under a JDK name is never on the list. `createSymbolicLink` and `createLink` are
    never answered, so they always set the epoch. With `DECAF_EPOCH_TRACE=<file>` set, the first

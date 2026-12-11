@@ -317,6 +317,22 @@ fn scanner_read_member(name: &str) -> bool {
 ///   [`OperandTier::JdkData`]. The receiver qualifies only in the interpreter
 ///   ([`Runtime::io_operand_tier`]).
 ///
+/// - **F. Mixin's service lookup** ([`MIXIN_GET_SERVICE`]), exactly
+///   `org.spongepowered.asm.service.MixinService.getService()`, at [`OperandTier::Pure`]
+///   (it takes no operand). In the sponge-mixin the game's Fabric Loader 0.20.1 ships
+///   (0.17.5+mixin.0.8.7, `fetch_mixin.sh`), it is `getInstance().getServiceInstance()`:
+///   `getInstance` returns the static singleton, and `getServiceInstance` (synchronized) its
+///   `service` field. Only while that field is null does it run `initService`, the
+///   `ServiceLoader` lookup. On Fabric, Knot initialises Mixin (`MixinBootstrap.init`) before
+///   any config plugin runs, so a plugin's call is a field read, and the service it answers
+///   is the one already built. Config plugins call it to reach the bytecode provider
+///   (`getBytecodeProvider().getClassNode`), so every jar whose plugin does used to set the
+///   epoch in the interpreter's run of its plugins. Exact class: the entry names the parent's
+///   class, and a jar that ships its own `MixinService` sets the epoch anyway (the
+///   interpreter's jar-owner check, [`Runtime::io_counted_call`]; on HotSpot,
+///   `FabricClassLoader` loads `org.spongepowered` parent-first, and `LibraryPolicy` passes
+///   the parent's `getService`).
+///
 /// The list grows only with members argued here to be file-inert.
 pub(crate) fn file_inert_tier(r: &MethodRef) -> Option<OperandTier> {
     if pure_jdk::is_pure_value_class(&r.owner) {
@@ -340,8 +356,20 @@ pub(crate) fn file_inert_tier(r: &MethodRef) -> Option<OperandTier> {
     if r.owner == "java/util/Scanner" && scanner_read_member(&r.name) {
         return Some(OperandTier::JdkData);
     }
+    let (owner, name, descriptor) = MIXIN_GET_SERVICE;
+    if r.owner == owner && r.name == name && r.descriptor == descriptor {
+        return Some(OperandTier::Pure);
+    }
     None
 }
+
+/// Entry F of [`file_inert_tier`]: Mixin's `MixinService.getService()`, by exact owner, name
+/// and descriptor.
+const MIXIN_GET_SERVICE: (&str, &str, &str) = (
+    "org/spongepowered/asm/service/MixinService",
+    "getService",
+    "()Lorg/spongepowered/asm/service/IMixinService;",
+);
 
 /// The rule itself: whether a counted call of `r`, whose receiver and operands classify as
 /// `tier`, sets the epoch. Every counted call does, unless it is on the allow-list with a
@@ -916,6 +944,40 @@ mod tests {
             assert!(
                 counted_call_sets_epoch(&member(owner, name, desc), OperandTier::Pure),
                 "{owner}#{name}"
+            );
+        }
+    }
+
+    /// Realpack-r17: entry F is Mixin's `getService()` by exact owner, name and descriptor.
+    #[test]
+    fn mixin_get_service_is_inert_by_exact_member() {
+        let service = "org/spongepowered/asm/service/MixinService";
+        let desc = "()Lorg/spongepowered/asm/service/IMixinService;";
+        assert!(!counted_call_sets_epoch(
+            &member(service, "getService", desc),
+            OperandTier::Pure
+        ));
+        for (owner, name, desc) in [
+            (
+                service,
+                "getInstance",
+                "()Lorg/spongepowered/asm/service/MixinService;",
+            ),
+            (service, "getService", "()Ljava/lang/Object;"),
+            (
+                "org/spongepowered/asm/service/IMixinService",
+                "getService",
+                desc,
+            ),
+            (
+                "com/example/shadow/org/spongepowered/asm/service/MixinService",
+                "getService",
+                desc,
+            ),
+        ] {
+            assert!(
+                counted_call_sets_epoch(&member(owner, name, desc), OperandTier::Pure),
+                "{owner}#{name}{desc}"
             );
         }
     }
