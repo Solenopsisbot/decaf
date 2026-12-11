@@ -490,3 +490,127 @@ fn a_server_player_is_one_object_per_life_as_vanilla_makes_them() {
         Ok(())
     });
 }
+
+/// Two single player worlds in one client (ingame-r5 review M1): each world is a new
+/// `IntegratedServer` with its own `IntegratedPlayerList` and its own `ServerPlayer`s, though
+/// the host keys both worlds' alike. `State::end_server` at world 1's `SERVER_STOPPED` must leave
+/// world 2 new objects, hold nothing of world 1's, and refuse world 1's objects handed back.
+#[test]
+fn a_second_world_gets_a_new_player_list_and_new_players() {
+    if in_child("bridge::player_tests::a_second_world_gets_a_new_player_list_and_new_players") {
+        return;
+    }
+    with_vm("two-worlds", |env| {
+        const LIST: &str = "net.minecraft.client.server.IntegratedPlayerList";
+        const CLASS: &str = "net.minecraft.server.level.ServerPlayer";
+        let mut state = State::try_new(StdHost::with_counted_history(), facts())?;
+        state.set_player_list_class(false)?;
+        let session = install(state);
+
+        // World 1: its list and its player, held by the bridge.
+        let list1 = cross(env, &player_list(), PLAYER_LIST);
+        let player1 = cross(env, &player(1, 0, 42), SERVER_PLAYER);
+        assert_eq!(
+            (list1.class.as_str(), player1.class.as_str()),
+            (LIST, CLASS)
+        );
+        assert!(session_pinned(&player_list()));
+        assert!(pinned_life().is_some());
+
+        // World 1 stops: both handles go, nothing is held, and the list's class is unsaid.
+        assert_eq!(with(|s| s.end_server()), 2, "handles released");
+        assert!(
+            !session_pinned(&player_list()),
+            "world 1's list still pinned"
+        );
+        assert_eq!(pinned_life(), None, "world 1's player still held");
+        assert_eq!(
+            with(|s| s.end_server()),
+            0,
+            "a second stop released something"
+        );
+
+        // Between the worlds no server runs: a late crossing of world 1's player is no running
+        // server's `ServerPlayer`, and is not held onto a dead server.
+        let late = cross(env, &player(1, 0, 42), SERVER_PLAYER);
+        assert_ne!(late.class, CLASS, "a player crossed as a stopped server's");
+        assert_eq!(pinned_life(), None, "a player was held between worlds");
+        // Crossing again takes the existing handle's path, which holds a current life whatever
+        // class it crossed as: still nothing is held.
+        let late_again = cross(env, &player(1, 0, 42), SERVER_PLAYER);
+        assert!(same(env, &late_again.object, &late.object));
+        assert_eq!(
+            pinned_life(),
+            None,
+            "a player crossing twice was held between worlds"
+        );
+        drop(late_again);
+        let late_list = cross(env, &player_list(), PLAYER_LIST);
+        assert_ne!(
+            late_list.class, LIST,
+            "the list kept a stopped server's class"
+        );
+
+        // World 2 is named afresh (it could be the other kind; it is not here). Its list and its
+        // player, even under world 1's very keys, are new objects, held for world 2.
+        with(|s| s.set_player_list_class(false))?;
+        let list2 = cross(env, &player_list(), PLAYER_LIST);
+        let player2 = cross(env, &player(1, 0, 42), SERVER_PLAYER);
+        assert_eq!(
+            (list2.class.as_str(), player2.class.as_str()),
+            (LIST, CLASS)
+        );
+        assert_eq!((list2.counted, player2.counted), (0, 0));
+        for (old, what) in [(&list1, "list"), (&late_list, "between-worlds list")] {
+            assert!(
+                !same(env, &list2.object, &old.object),
+                "world 2 got world 1's {what}"
+            );
+        }
+        for (old, what) in [(&player1, "player"), (&late, "between-worlds player")] {
+            assert!(
+                !same(env, &player2.object, &old.object),
+                "world 2 got world 1's {what}"
+            );
+        }
+        assert!(session_pinned(&player_list()), "world 2's list not pinned");
+        assert_eq!(
+            pinned_life().as_deref(),
+            Some(format!("game/player/{UUID:032x}/1.0/42").as_str())
+        );
+
+        // World 2's player answers; world 1's, handed back, is refused, not answered from a
+        // dead server.
+        let hash = env
+            .call_method(player2.object.as_obj(), "hashCode", "()I", &[])
+            .and_then(|v| v.i());
+        assert_eq!(hash.ok(), Some(42), "world 2's player");
+        let stale = env.call_method(player1.object.as_obj(), "hashCode", "()I", &[]);
+        let threw = env.exception_check().unwrap();
+        env.exception_clear().unwrap();
+        assert!(
+            threw && stale.is_err(),
+            "world 1's player answered after its server stopped: {stale:?}"
+        );
+
+        // Nothing of world 1's is held by the bridge any more: once the test lets go, Java may
+        // collect it. World 2's list, which the test lets go of too, is the control.
+        let weak =
+            |env: &mut JNIEnv, c: &Crossed| env.new_weak_ref(c.object.as_obj()).unwrap().unwrap();
+        let (list1_weak, player1_weak, list2_weak) =
+            (weak(env, &list1), weak(env, &player1), weak(env, &list2));
+        drop((list1, player1, late, late_list, list2, player2));
+        gc(env);
+        assert!(
+            list1_weak.is_garbage_collected(env).unwrap()
+                && player1_weak.is_garbage_collected(env).unwrap(),
+            "world 1's list or player is still held (or no collection ran)"
+        );
+        assert!(
+            !list2_weak.is_garbage_collected(env).unwrap(),
+            "world 2's list was collected: the bridge did not hold it"
+        );
+        drop(session);
+        Ok(())
+    });
+}

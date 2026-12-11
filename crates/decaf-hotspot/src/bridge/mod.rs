@@ -125,6 +125,10 @@ pub struct State {
     /// too ([`State::pin_current_player`]). The next life's object, or the player leaving
     /// ([`State::player_left`]), releases it, as vanilla drops the old object.
     player_pins: BTreeMap<u128, PlayerPin>,
+    /// Between [`State::end_server`] and the next server's [`State::set_player_list_class`]:
+    /// no server runs, so no player is a running server's `ServerPlayer` (none crosses as one,
+    /// none is held) and the list has no class.
+    server_stopped: bool,
     /// Strong JVM roots for `HostKind::DeferredWork` `CompletableFuture`s and their JDK
     /// `AsyncRun`/`AsyncSupply` runners queued by `ParallelDispatchEvent#enqueueWork`, keyed by
     /// monotonic task serial, held until `loader::neoforge::run_work` drains them (matching
@@ -866,6 +870,7 @@ impl State {
             session_pins: BTreeMap::new(),
             player_list_class: None,
             player_pins: BTreeMap::new(),
+            server_stopped: false,
             deferred_pins: BTreeMap::new(),
             initialized: HashSet::new(),
             carriers: HashMap::new(),
@@ -1179,17 +1184,24 @@ impl State {
     /// overrides `toString`, `equals` or `hashCode`, or implements an interface (javap, 26.3
     /// server and client jars), so it has `Object`'s identity semantics.
     ///
-    /// **Hand-off (gamemodels r22).** The in-game embedder says this once, before the first
-    /// firing, from the same fact that names the server (`EventFacade::dedicated`). Until it
-    /// does, the list crosses as it did before r22 (a carrier of `PlayerList`, whose
-    /// `getClass()` is counted). The class is fixed once said: one session never sees both
-    /// kinds of server, and an object must not change class, so saying the other is refused
-    /// with the reason and the class said first stays.
+    /// **Hand-off (gamemodels r22).** The in-game embedder says this at each server's start,
+    /// before its first firing, from the same fact that names the server
+    /// (`EventFacade::dedicated`): once on a dedicated server, once per world in a client. Until
+    /// it does, the list crosses as it did before r22 (a carrier of `PlayerList`, whose
+    /// `getClass()` is counted). The class is fixed for the server once said: an object must not
+    /// change class, so saying the other kind is refused with the reason and the class said
+    /// first stays. After [`Self::end_server`] the next server is named afresh, and naming it
+    /// first lets go of anything of the stopped server's that crossed in between, so the new
+    /// server's list and players are new objects.
     #[allow(
         dead_code,
         reason = "hand-off API (bridge.md, r22): the in-game embedder calls it; tests drive it here"
     )]
     pub fn set_player_list_class(&mut self, dedicated: bool) -> Result<(), String> {
+        if self.server_stopped {
+            self.release_server_models();
+            self.server_stopped = false;
+        }
         let class = if dedicated {
             DEDICATED_PLAYER_LIST
         } else {
@@ -1215,7 +1227,12 @@ impl State {
     ///   list holds, which vanilla builds as `ServerPlayer` itself (`PlayerList#placeNewPlayer`,
     ///   `#respawn`). A player whose session is unknown (`game/player/<uuid>`) may be any of
     ///   their objects, so it stays a carrier, its identity counted.
+    ///
+    /// Between two servers ([`Self::end_server`]) neither: no server holds them.
     fn exact_game_class(&self, handle: &HostRef) -> Option<&'static str> {
+        if self.server_stopped {
+            return None;
+        }
         let class = match handle.kind() {
             HostKind::GameSingleton if handle.key() == PLAYER_LIST_KEY => self.player_list_class?,
             HostKind::GameEntity
@@ -1251,7 +1268,9 @@ impl State {
         let Value::Host(handle) = value else {
             return Ok(());
         };
-        if handle.kind() != HostKind::GameEntity || !handle.canonical() {
+        // A player crossing after their server stopped is no running server's: never held, so
+        // nothing of the stopped world is pinned for the next one.
+        if handle.kind() != HostKind::GameEntity || !handle.canonical() || self.server_stopped {
             return Ok(());
         }
         let Some((uuid, life)) = player_key_life(handle.key()) else {
@@ -1291,6 +1310,53 @@ impl State {
             .get_mut(&uuid)
             .and_then(|pin| pin.object.take())
             .is_some()
+    }
+
+    /// **Hand-off (gamemodels r22, ingame-r5 review M1).** The running server stopped. In a
+    /// client each single player world is a new `IntegratedServer` (`Minecraft.doWorldLoad`
+    /// builds one per world) with its own `PlayerList` and its own `ServerPlayer`s, but the
+    /// host keys every world's alike (`game/player-list`, `game/player/<uuid>/<session>.<life>`),
+    /// so without this world 2 would be handed world 1's objects. Every handle that ends with
+    /// the server ([`ends_with_the_server`]) goes, with its session pin; every held player life
+    /// goes; the list's class is unsaid. Until the next server is named
+    /// ([`Self::set_player_list_class`]) no player crosses as a `ServerPlayer` or is held. A mod
+    /// that kept a stopped world's object still has it; handed back, the bridge no longer knows
+    /// it and refuses, where vanilla would answer from a dead server. Answers how many handles
+    /// went.
+    ///
+    /// One hook for both lanes: the in-game embedder calls it once per integrated
+    /// `SERVER_STOPPED`, after the listeners ran, on the owner thread (`embed::run_listeners`).
+    /// The in-game lane's per-server handles (`game/server`, the `CommandBuildContext`) join
+    /// [`ends_with_the_server`]'s list when the branches meet (docs/hotspot/bridge.md,
+    /// "Hand-off: the player list and server players").
+    #[allow(
+        dead_code,
+        reason = "hand-off API (bridge.md, r22): the in-game embedder calls it; tests drive it here"
+    )]
+    pub fn end_server(&mut self) -> usize {
+        let released = self.release_server_models();
+        self.player_list_class = None;
+        self.server_stopped = true;
+        released
+    }
+
+    /// Let go of every handle that ends with the server, with its session pin, and of every
+    /// held player life. How many handles went.
+    fn release_server_models(&mut self) -> usize {
+        let ids = self.handles.ids_where(
+            |value| matches!(value, Value::Host(handle) if ends_with_the_server(handle)),
+        );
+        for &id in &ids {
+            // Dropping the `GlobalRef` deletes the JVM's strong root; the caller's thread is
+            // attached (the owner thread, in `embed::run_listeners`).
+            self.session_pins.remove(&id);
+            if let Some(value) = self.handles.remove(id) {
+                self.backend.host().release(&value);
+                self.handle_released(id);
+            }
+        }
+        self.player_pins.clear();
+        ids.len()
     }
 
     /// The key of the life whose object the bridge holds for player `uuid`, if it holds one.
@@ -4233,6 +4299,18 @@ const DEDICATED_PLAYER_LIST: &str = "net/minecraft/server/dedicated/DedicatedPla
 const PLAYER_PREFIX: &str = "game/player/";
 /// The class of every player the server's list holds.
 const SERVER_PLAYER: &str = "net/minecraft/server/level/ServerPlayer";
+
+/// Whether `handle` is one of the running server's own objects, which the next server makes
+/// anew ([`State::end_server`]): its `PlayerList` and every one of its players, known life or
+/// not. (The in-game lane adds `game/server` and the `CommandBuildContext` here.) A static or
+/// registry object, a level a dedicated server keeps for its run, and anything else stay.
+fn ends_with_the_server(handle: &HostRef) -> bool {
+    match handle.kind() {
+        HostKind::GameSingleton => handle.key() == PLAYER_LIST_KEY,
+        HostKind::GameEntity => handle.key().starts_with(PLAYER_PREFIX),
+        _ => false,
+    }
+}
 
 /// The UUID, session and life a server player's key names
 /// (`game/player/<32 hex digits>/<session>.<life>[/<id>]`); `None` for any other key,

@@ -182,11 +182,26 @@ The gamemodels lane builds these so the in-game lane can wire them into its join
 
 | Call | When the embedder makes it | What it does |
 |---|---|---|
-| `State::set_player_list_class(dedicated)` | Once, before the first firing, from the fact that names the server (`EventFacade::dedicated`). | `game/player-list` crosses as `DedicatedPlayerList` (`true`) or `IntegratedPlayerList` (`false`), pinned for the session. Fixed once said: the other kind is refused with the reason, and the first stays. Unsaid, the list crosses as before (a carrier). |
+| `State::set_player_list_class(dedicated)` | At each server's start, before its first firing, from the fact that names the server (`EventFacade::dedicated`): once on a dedicated server, once per world in a client. | `game/player-list` crosses as `DedicatedPlayerList` (`true`) or `IntegratedPlayerList` (`false`), pinned while the server runs. Fixed for the server once said: the other kind is refused with the reason, and the first stays. Unsaid, the list crosses as before (a carrier). After `end_server` it lets go of anything of the stopped server's that crossed between the two servers before it names the new one. |
 | (nothing) | Every firing that hands out a player. | A player with a known session and life crosses as `ServerPlayer` (`State::exact_game_class`). The bridge holds the newest life's object per UUID (`State::player_pins`), as `PlayerList.players` does. A newer life (a respawn, the End exit, a relog) replaces the hold, and the old object is left to whoever still has it. An older life crossing again (the clone's `oldPlayer`) is the old object while anything holds it, and is never held by the bridge. A player whose session is unknown (`game/player/<uuid>`) stays a carrier, its identity counted. |
 | `State::player_left(uuid)` | In the logout firing, after its listeners ran. | The bridge lets go of the player's object; a later crossing of that life holds nothing. Returns whether it held one. |
+| `State::end_server()` | At each integrated `SERVER_STOPPED`, after its listeners ran, on the owner thread (`embed::run_listeners`). Never on a dedicated server, whose stop ends the process. | See "One `end_server` hook" below. Returns how many handles went. |
 | `State::pinned_player_life(uuid)` | Tests and diagnostics. | The key of the life whose object the bridge holds. |
 | (Sunrise) | Facts above checked at SDK `814d486` (and `4198d23`). | Re-check `player_clone`'s call sites and its order against `player_respawned` when the rig's SDK moves. |
+
+**One `end_server` hook (agreed with the in-game lane; ingame-r5 review M1).** In a client each single player world is a new `IntegratedServer` with its own `IntegratedPlayerList` and `ServerPlayer`s, but the host keys every world's objects alike. If nothing ended them, world 2 would be handed world 1's. Both lanes put their per-server state behind one call, `State::end_server(&mut self) -> usize`, which the in-game embedder makes once per integrated `SERVER_STOPPED`:
+
+- **Handles.** Every handle that `ends_with_the_server(handle)` names goes, with its session pin, released to the host. When the branches meet, that predicate is the union of the two lanes' lists:
+  - r22: `game/player-list` and every `game/player/…`, whether or not its life is known;
+  - in-game: `game/server` and the `CommandBuildContext`.
+  
+  Statics, registries, and the levels a dedicated server keeps for its run are not on it.
+- **Bridge state.** Each lane resets its own:
+  - r22: every held player life (`player_pins`), and the list's class (unsaid again);
+  - in-game: nothing more in the bridge (the server class it said stays). Its `commands::forget` and `walked()` resets stay in `embed`/`engine_hotspot`, next to the call.
+- **Until the next server is named.** Between `end_server` and the next `set_player_list_class`, no player crosses as a `ServerPlayer` or is held. A late crossing of a stopped world's player is a carrier, its identity counted, and is never pinned onto a dead server. Naming the next server first sweeps anything that crossed in between.
+- **Afterwards.** The new server's list and players, even under the stopped world's very keys, are new Java objects. A mod that kept a stopped world's object still has it, but handing it back is refused, where vanilla would answer from a dead server.
+- **Test.** `bridge::player_tests::a_second_world_gets_a_new_player_list_and_new_players` drives two worlds. World 2's list and player are new objects. World 1's player, handed back, is refused. World 1's objects become collectable while world 2's stay held.
 
 **Not in r22.** The interpreter side keeps its own rules (one handle per key; `getClass()` on a player still counted there). `LocalPlayer` on the client stays a carrier: the client rebuilds it on every respawn packet, dimension changes included, so its key does not say which object it is. The fixture tests drive these calls directly; the in-game lane's join, leave and per-tick dispatch call them once both lanes have landed.
 
