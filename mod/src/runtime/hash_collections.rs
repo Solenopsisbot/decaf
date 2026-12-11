@@ -1860,6 +1860,12 @@ impl<H: Host> Runtime<'_, H> {
                     ModVerdict::Same => {}
                     ModVerdict::Changed => return Err(concurrent_modification()),
                     ModVerdict::Unknown => {
+                        // Mark the table as unknown since we may have removed entries already.
+                        if removed {
+                            let mut table = self.take_table(marker, kind);
+                            table.tainted = true;
+                            self.host.store_hash_table(marker, table);
+                        }
                         return self.count_and_taint_collection(counted, receiver);
                     }
                 }
@@ -1875,6 +1881,12 @@ impl<H: Host> Runtime<'_, H> {
                     matches!(answer, Value::Int(flag) if flag != 0)
                 }
                 crate::runtime::map_compute::CallbackOutcome::Counted => {
+                    // Mark the table as unknown since we may have removed entries already.
+                    if removed {
+                        let mut table = self.take_table(marker, kind);
+                        table.tainted = true;
+                        self.host.store_hash_table(marker, table);
+                    }
                     return self.count_and_taint_collection(counted, receiver);
                 }
             };
@@ -1887,6 +1899,12 @@ impl<H: Host> Runtime<'_, H> {
                 ModVerdict::Same => {}
                 ModVerdict::Changed => return Err(concurrent_modification()),
                 ModVerdict::Unknown => {
+                    // Mark the table as unknown since we may have removed entries already.
+                    if removed {
+                        let mut table = self.take_table(marker, kind);
+                        table.tainted = true;
+                        self.host.store_hash_table(marker, table);
+                    }
                     return self.count_and_taint_collection(counted, receiver);
                 }
             }
@@ -1894,10 +1912,14 @@ impl<H: Host> Runtime<'_, H> {
             let node = match self.remove_node_walk(&table, element) {
                 Ok(Some(node)) => node,
                 Ok(None) => {
+                    // Mark the table as unknown since we may have removed entries already.
+                    table.tainted = true;
                     self.host.store_hash_table(marker, table);
                     return self.count_and_taint_collection(counted, receiver);
                 }
                 Err(error) => {
+                    // Mark the table as unknown since we may have removed entries already.
+                    table.tainted = true;
                     self.host.store_hash_table(marker, table);
                     return Err(error);
                 }
