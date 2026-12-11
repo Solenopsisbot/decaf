@@ -850,6 +850,37 @@ public final class Boundary {
                         && !SystemProperties.canLibraryRead(lookup.lookupClass().getClassLoader(), key)) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
+            } else if (owner.equals("org/apache/commons/io/IOUtils")) {
+                // calls-r4 (carpet): decode read-only jar-resource streams with exact JDK charsets
+                // file-inertly; keep non-jar streams and non-standard CharsetProvider names counted.
+                Object rawStream = args[0];
+                if (decaf.rt.Placeholders.isPlaceholder(rawStream)) {
+                    decaf.rt.Placeholders.check(rawStream, owner + "#" + name + desc);
+                }
+                if (args.length == 2 && decaf.rt.Placeholders.isPlaceholder(args[1])) {
+                    decaf.rt.Placeholders.check(args[1], owner + "#" + name + desc);
+                }
+                // Match commons-io evaluation order: Charsets.toCharset(...) runs before reading input.
+                if (desc.equals("(Ljava/io/InputStream;Ljava/lang/String;)Ljava/lang/String;")) {
+                    String csName = (String) args[1];
+                    if (csName != null) {
+                        if (!isLegalCharsetName(csName)) {
+                            throw new java.nio.charset.IllegalCharsetNameException(csName);
+                        }
+                        if (standardCharset(csName) == null) {
+                            return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                        }
+                    }
+                } else if (desc.equals("(Ljava/io/InputStream;Ljava/nio/charset/Charset;)Ljava/lang/String;")) {
+                    if (args[1] != null
+                            && (!(args[1] instanceof java.nio.charset.Charset cs)
+                                    || cs.getClass().getClassLoader() != null)) {
+                        return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                    }
+                }
+                if (rawStream != null && !Models.isJarResourceStream(rawStream)) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
             } else if (owner.equals("java/util/concurrent/ScheduledThreadPoolExecutor")) {
                 // Policy flag getters/setters only on the exact JDK class; mod subclasses stay counted.
                 if (receiver.getClass() != java.util.concurrent.ScheduledThreadPoolExecutor.class) {

@@ -2,6 +2,7 @@ package decaf.rt.sandbox;
 
 import decaf.rt.Bridge;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -18,6 +19,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * realpack-r7: a jar mod's root, as Fabric Loader 0.20.1 makes it, and the JDK calls a mod may
@@ -70,6 +72,10 @@ public final class JarRoots {
      * is exactly that one: the map is an identity map, and no mod code runs to ask.
      */
     private static final Map<DirectoryStream<?>, Boolean> STREAMS = Collections.synchronizedMap(new WeakHashMap<>());
+    /** InputStreams the JDK opened via {@code Files.newInputStream} over {@link #FILE_SYSTEMS}. */
+    private static final Map<InputStream, Boolean> INPUT_STREAMS = Collections.synchronizedMap(new WeakHashMap<>());
+    /** Exact JDK zipfs InputStream runtime classes seen from {@link #call}. */
+    private static final Set<Class<?>> INPUT_STREAM_CLASSES = ConcurrentHashMap.newKeySet();
     /** {@code jdk.nio.zipfs.ZipPath}, once a file system is open. */
     private static volatile Class<?> zipPath;
     /** {@code jdk.nio.zipfs.ZipDirectoryStream}, once one is open. */
@@ -93,6 +99,7 @@ public final class JarRoots {
         FILE_SYSTEMS.clear();
         ROOTS.clear();
         STREAMS.clear();
+        INPUT_STREAMS.clear();
     }
 
     /**
@@ -194,6 +201,13 @@ public final class JarRoots {
         return type != null && value != null && value.getClass() == type && STREAMS.containsKey(value);
     }
 
+    /** Whether {@code value} is an input stream {@link #call} opened over one of our read-only jar roots. */
+    public static boolean ownsInputStream(Object value) {
+        return value instanceof InputStream
+                && INPUT_STREAM_CLASSES.contains(value.getClass())
+                && INPUT_STREAMS.containsKey(value);
+    }
+
     /**
      * Whether a gated {@code Files} or {@code Path} call over {@code args} may run as the JDK's
      * own: at least one operand is a path and every path operand is {@link #ours}. A call that
@@ -235,6 +249,9 @@ public final class JarRoots {
         if (result instanceof DirectoryStream<?> stream) {
             zipStream = stream.getClass();
             STREAMS.put(stream, Boolean.TRUE);
+        } else if (result instanceof InputStream in) {
+            INPUT_STREAM_CLASSES.add(in.getClass());
+            INPUT_STREAMS.put(in, Boolean.TRUE);
         }
         return result;
     }

@@ -1231,6 +1231,15 @@ On HotSpot (`crates/decaf-hotspot/src/bridge/mod.rs`, `is_identity_hashed_regist
 
 Carriers whose real class overrides (or may override) `hashCode()` stay counted: `BlockState` (`game/block-state/`, `game/default-block-state/`, which inherits `StateHolder#hashCode()`), `Registry` (`game/registry/`), `DataComponentType` (`game/data-component-type/`), and `Holder` (`client/effect-holder/`).
 
+## `commons-io` `IOUtils#toString` on jar resources (`carpet`)
+
+`fabric-carpet` (`carpet.script.Module`) reads bundled `.sc` script resources via `Class.getClassLoader().getResourceAsStream(path)` and decodes them with `org.apache.commons.io.IOUtils.toString(InputStream, StandardCharsets.UTF_8)`. Previously, `org/apache/commons/io/` was wholly `Family.COUNT`, which counted `IOUtils#toString` and advanced the file epoch.
+
+In `LibraryPolicy.commonsIoAction` and `Boundary.Guard`, the three exact `InputStream` overloads `IOUtils#toString(InputStream)`, `IOUtils#toString(InputStream, Charset)`, and `IOUtils#toString(InputStream, String)` are `Action.GUARD`:
+- Verified from `commons-io-2.20.0.jar` bytecode: `IOUtils.<clinit>` only reads `File.separatorChar`, `System.lineSeparator()`, and allocates `ThreadLocal` scratch buffers; `toString(InputStream, Charset)` copies the stream through `InputStreamReader(input, Charsets.toCharset(charset))` into a `StringBuilderWriter` without touching files, URLs, or host state.
+- Pass-through is allowed **only** when the stream is a read-only jar resource opened by Decaf (`Models.isJarResourceStream`: either `Models.ResourceStream` from `Class`/`ClassLoader#getResourceAsStream` or a JDK zipfs `InputStream` recorded by `JarRoots.ownsInputStream` from `Files.newInputStream` over a mod archive; `null` passes through to throw `NullPointerException`) and the charset is `null` (UTF-8 on JDK 25), an exact boot-loader JDK `Charset`, or a standard JDK charset name validated with ASCII-only `Charset.checkName` (mod `CharsetProvider` names stay counted; non-ASCII names such as Kelvin sign throw `IllegalCharsetNameException`).
+- Any non-jar stream (arbitrary `InputStream`, mod subclass, VFS `FileStreams`), every `URL`/`URI`/`Reader` overload, and every other `org/apache/commons/io/*` member (`FileUtils.*`, `IOUtils.resourceToString`, etc.) stay `Action.COUNT`.
+
 ## Scope and remaining gaps
 
 - The pass covers classes defined by `ModClassLoader`. Calls into parent-loaded libraries are gated

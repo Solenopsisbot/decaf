@@ -133,11 +133,14 @@ final class LibraryPolicy {
             case PASS -> Action.PASS;
             // LogUtils.getLogger() answers exactly from the call site (MojangLogging); Guava's
             // final ThreadFactoryBuilder builds an inert ThreadFactory without creating threads;
-            // Netty SystemPropertyUtil enforces the (a)/(b)/(c) property rule (LibraryPolicy).
+            // Netty SystemPropertyUtil enforces the (a)/(b)/(c) property rule; commons-io
+            // IOUtils#toString(InputStream[, Charset|String]) decodes immutable jar resource streams.
             case COUNT -> MojangLogging.modeled(owner, name, type) ? Action.MODEL
                     : threadFactoryBuilderPass(owner, name, type) ? Action.PASS
                     : nettySystemPropertyAction(owner, name, type) != null
                             ? nettySystemPropertyAction(owner, name, type)
+                    : commonsIoAction(owner, name, type) != null
+                            ? commonsIoAction(owner, name, type)
                     : counted(name);
             case TAINT -> {
                 if (gameLoggingState(owner, name)) yield counted(name);
@@ -253,6 +256,24 @@ final class LibraryPolicy {
      */
     static boolean guarded(String owner) {
         return GAME_LOGGING_HANDLES.contains(owner) || owner.startsWith("org/apache/logging/log4j/core/");
+    }
+
+    /**
+     * calls-r4 (carpet): {@code org.apache.commons.io.IOUtils#toString(InputStream[, Charset|String])}
+     * decodes bytes from an {@code InputStream} into a {@code String} without touching files, URLs,
+     * or host state (its {@code <clinit>} only reads {@code File.separatorChar},
+     * {@code System.lineSeparator()}, and allocates {@code ThreadLocal} buffers). Route these three
+     * exact overloads to {@code Action.GUARD} so jar-resource streams decode exact bytes file-inertly,
+     * while all other streams, URLs, URIs, and {@code FileUtils} members stay {@code Action.COUNT}.
+     */
+    static Action commonsIoAction(String owner, String name, String type) {
+        if (!owner.equals("org/apache/commons/io/IOUtils")) return null;
+        return switch (name + type) {
+            case "toString(Ljava/io/InputStream;Ljava/nio/charset/Charset;)Ljava/lang/String;",
+                    "toString(Ljava/io/InputStream;Ljava/lang/String;)Ljava/lang/String;",
+                    "toString(Ljava/io/InputStream;)Ljava/lang/String;" -> Action.GUARD;
+            default -> null;
+        };
     }
 
     /**

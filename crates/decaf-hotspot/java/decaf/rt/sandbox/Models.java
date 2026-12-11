@@ -501,6 +501,15 @@ final class Models {
         @Override public void close() { pos = count; }
     }
 
+    /**
+     * Whether {@code value} is a read-only jar-resource stream opened by Decaf: either a
+     * {@link ResourceStream} from {@code Class}/{@code ClassLoader#getResourceAsStream} or a
+     * {@code Files.newInputStream} stream opened over a {@link JarRoots} mod archive.
+     */
+    static boolean isJarResourceStream(Object value) {
+        return value instanceof ResourceStream || JarRoots.ownsInputStream(value);
+    }
+
     static boolean isLocalModel(Object receiver) {
         return receiver instanceof InlineExecutor || receiver instanceof InlineExecutor.Factory ||
                 receiver instanceof OfflineHttpClient || receiver instanceof OfflineHttpClient.Builder;

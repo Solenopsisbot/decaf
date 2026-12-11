@@ -2171,3 +2171,165 @@ public class HashProbe implements ModInitializer {
         "BlockState#hashCode() must stay counted (StateHolder overrides Object#hashCode): {state_rep}"
     );
 }
+
+/// calls-r4 (carpet): `org.apache.commons.io.IOUtils#toString(InputStream[, Charset|String])`
+/// decodes immutable jar-resource streams (`ClassLoader#getResourceAsStream` and
+/// `Files.newInputStream` over a `JarRoots` path) with exact JDK charsets without counting or
+/// advancing the file epoch, while keeping non-jar streams, `URL` overloads, and custom
+/// `CharsetProvider` names counted.
+#[test]
+fn commons_io_to_string_decodes_jar_resources_and_counts_other_streams_and_urls() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = work("commons-io-tostring");
+    let cp = format!("{}:{}", inputs.loader.to_str().unwrap(), inputs.cp);
+    let src = work.0.join("src/carpetprobe/IoProbe.java");
+    fs::create_dir_all(src.parent().unwrap()).unwrap();
+    fs::write(
+        &src,
+        r#"package carpetprobe;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URI;
+import java.nio.charset.Charset;
+import java.nio.charset.IllegalCharsetNameException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import net.fabricmc.loader.api.FabricLoader;
+import org.apache.commons.io.IOUtils;
+
+public final class IoProbe {
+    public static Object kept;
+
+    static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+
+    public static void jarResourcesExactAndFileInert() throws Exception {
+        // Carpet's exact call pattern: ClassLoader.getResourceAsStream + IOUtils.toString(InputStream, Charset).
+        try (InputStream in = IoProbe.class.getClassLoader().getResourceAsStream("assets/carpetprobe/hello.txt")) {
+            check(in != null, "missing resource stream");
+            String text = IOUtils.toString(in, StandardCharsets.UTF_8);
+            check("caf\u00e9 \u2603\n".equals(text), "utf8 mismatch: " + text);
+        }
+        // Same bytes decoded with ISO-8859-1 via String charset name.
+        try (InputStream in = IoProbe.class.getClassLoader().getResourceAsStream("assets/carpetprobe/latin1.bin")) {
+            String text = IOUtils.toString(in, "ISO-8859-1");
+            check("A\u00e9Z".equals(text), "latin1 mismatch: " + text);
+        }
+        // 1-arg default-charset overload (UTF-8 on JDK 25) and null Charset fallback.
+        try (InputStream in = IoProbe.class.getClassLoader().getResourceAsStream("assets/carpetprobe/hello.txt")) {
+            check("caf\u00e9 \u2603\n".equals(IOUtils.toString(in)), "1-arg utf8 mismatch");
+        }
+        try (InputStream in = IoProbe.class.getClassLoader().getResourceAsStream("assets/carpetprobe/hello.txt")) {
+            check("caf\u00e9 \u2603\n".equals(IOUtils.toString(in, (Charset) null)), "null charset mismatch");
+        }
+        // JarRoots stream via ModContainer.findPath + Files.newInputStream.
+        Path p = FabricLoader.getInstance()
+                .getModContainer("carpetprobe")
+                .orElseThrow()
+                .findPath("assets/carpetprobe/hello.txt")
+                .orElseThrow();
+        try (InputStream in = Files.newInputStream(p)) {
+            check("caf\u00e9 \u2603\n".equals(IOUtils.toString(in, StandardCharsets.UTF_8)), "jarroot mismatch");
+        }
+        // Null stream throws NullPointerException; illegal Kelvin-sign charset throws IllegalCharsetNameException.
+        boolean gotNpe = false;
+        try {
+            IOUtils.toString((InputStream) null, StandardCharsets.UTF_8);
+        } catch (NullPointerException expected) {
+            gotNpe = true;
+        }
+        check(gotNpe, "null stream must throw NPE");
+        boolean gotIllegal = false;
+        try (InputStream in = IoProbe.class.getClassLoader().getResourceAsStream("assets/carpetprobe/hello.txt")) {
+            IOUtils.toString(in, "UnicodeBigUnmar\u212aed");
+        } catch (IllegalCharsetNameException expected) {
+            gotIllegal = true;
+        }
+        check(gotIllegal, "kelvin sign must throw IllegalCharsetNameException");
+
+        // File-inert check: file epoch must NOT have advanced.
+        check(!Files.exists(Path.of("missing-carpet-config.conf")), "unexpected config");
+    }
+
+    public static void nonJarStreamCounted() throws IOException {
+        InputStream custom = new ByteArrayInputStream("abc".getBytes(StandardCharsets.UTF_8));
+        kept = IOUtils.toString(custom, StandardCharsets.UTF_8);
+    }
+
+    public static void customCharsetProviderCounted() throws IOException {
+        try (InputStream in = IoProbe.class.getClassLoader().getResourceAsStream("assets/carpetprobe/hello.txt")) {
+            kept = IOUtils.toString(in, "X-Mod-Custom-Charset");
+        }
+    }
+
+    public static void urlOverloadCounted() throws Exception {
+        kept = IOUtils.toString(URI.create("https://example.invalid/script.sc").toURL(), StandardCharsets.UTF_8);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let classes = work.0.join("classes");
+    fs::create_dir_all(&classes).unwrap();
+    javac(&["-cp", &cp], &[src], &classes);
+    let probe_bytes = fs::read(classes.join("carpetprobe/IoProbe.class")).unwrap();
+
+    let make_jar = |entry: &str| {
+        let path = work.0.join(format!("carpet-{entry}.jar"));
+        let meta = format!(
+            r#"{{"schemaVersion":1,"id":"carpetprobe","version":"1.0.0","entrypoints":{{"main":["carpetprobe.IoProbe::{entry}"]}}}}"#
+        );
+        fs::write(
+            &path,
+            jar(&[
+                ("fabric.mod.json", meta.into_bytes()),
+                ("carpetprobe/IoProbe.class", probe_bytes.clone()),
+                (
+                    "assets/carpetprobe/hello.txt",
+                    "caf\u{00e9} \u{2603}\n".as_bytes().to_vec(),
+                ),
+                ("assets/carpetprobe/latin1.bin", vec![b'A', 0xE9, b'Z']),
+            ]),
+        )
+        .unwrap();
+        path
+    };
+
+    // 1. Positive: jar resource streams decode exact bytes file-inertly.
+    let ok_jar = make_jar("jarResourcesExactAndFileInert");
+    let rep = launch(&inputs, "main", &[ok_jar]);
+    assert_eq!(rep["verdict"], "ran-clean", "{rep}");
+    assert_eq!(counted(&rep), BTreeMap::new(), "{rep}");
+
+    // 2. Negative: non-jar stream, custom CharsetProvider name, and URL overload stay counted.
+    for (entry, expected_key) in [
+        (
+            "nonJarStreamCounted",
+            "org/apache/commons/io/IOUtils#toString(Ljava/io/InputStream;Ljava/nio/charset/Charset;)Ljava/lang/String;",
+        ),
+        (
+            "customCharsetProviderCounted",
+            "org/apache/commons/io/IOUtils#toString(Ljava/io/InputStream;Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "urlOverloadCounted",
+            "org/apache/commons/io/IOUtils#toString(Ljava/net/URL;Ljava/nio/charset/Charset;)Ljava/lang/String;",
+        ),
+    ] {
+        let j = make_jar(entry);
+        let r = launch(&inputs, "main", &[j]);
+        assert_eq!(r["verdict"], "refused", "{entry}: {r}");
+        assert!(
+            counted(&r).contains_key(expected_key),
+            "{entry}: expected {expected_key} in {:?}",
+            counted(&r)
+        );
+    }
+}
