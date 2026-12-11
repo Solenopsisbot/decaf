@@ -259,6 +259,9 @@ public final class RealResolver {
                     + "; Decaf runs only that loader";
         }
 
+        Map<Path, Integer> rootIndex = new HashMap<>(roots.size() * 2);
+        for (int i = 0; i < roots.size(); i++) rootIndex.putIfAbsent(roots.get(i), i);
+        EntryCertainChecker certainChecker = new EntryCertainChecker(candidate, cl, out.resolve("parents"));
         StringBuilder answer = new StringBuilder("ok\n");
         int extracted = 0;
         for (Object c : selected) {
@@ -275,7 +278,9 @@ public final class RealResolver {
                 }
             } else if ((Boolean) isRoot.invoke(c)) {
                 List<Path> origin = (List<Path>) originPaths.invoke(c);
-                int index = origin.size() == 1 ? roots.indexOf(origin.get(0).toAbsolutePath().normalize()) : -1;
+                int index = origin.size() == 1
+                        ? rootIndex.getOrDefault(origin.get(0).toAbsolutePath().normalize(), -1)
+                        : -1;
                 if (index < 0) {
                     return "decaf\nDecaf cannot match Fabric's root mod " + id + " " + version + " at " + origin
                             + " to one launch jar";
@@ -289,8 +294,7 @@ public final class RealResolver {
                 Path file = (Path) copyToDir.invoke(c, dir, false);
                 List<String> ids = new ArrayList<>();
                 for (Object parent : parents) ids.add((String) getId.invoke(parent));
-                boolean certain = entryCertain(c, entry, discoveredParents.get(c), candidate, cl,
-                        out.resolve("parents").resolve(Integer.toString(extracted)));
+                boolean certain = certainChecker.isCertain(c, entry, discoveredParents.get(c));
                 line(answer, "nested", file.toAbsolutePath().toString(), id, version,
                         origin(c, roots, parentMods, getId, isRoot, originPaths, localPath, chosen),
                         String.join(",", ids), entry, certain ? "entry" : "raced");
@@ -365,59 +369,117 @@ public final class RealResolver {
     }
 
     /**
-     * Whether a nested candidate's {@code getLocalPath()} is the same in every run. Discovery
-     * scans parents on a {@code ForkJoinPool} and keeps one candidate per nested jar's bytes
-     * ({@code ModDiscoverer$ModScanTask.computeNestedMods}: {@code nestedCache}, keyed by
-     * {@code ModCandidateImpl.hash}, the entry's CRC-32 and size), so its local path is the entry
-     * name of whichever parent scanned it first. {@code ModResolver.resolve} later prunes losing
-     * parents but never changes that path. It is certain only when every parent discovery gave
-     * it (env-disabled roots scan no nested jars, so they are none) declares exactly one entry
-     * with those bytes, under that very name. Anything this cannot read is not certain.
+     * Checks whether each nested candidate's {@code getLocalPath()} is the same in every run,
+     * caching the per-parent zip scan of declared nested jars so a parent with K nested jars
+     * (such as Fabric API's 45+ modules) is opened once instead of K times.
+     *
+     * <p>Discovery scans parents on a {@code ForkJoinPool} and keeps one candidate per nested
+     * jar's bytes ({@code ModDiscoverer$ModScanTask.computeNestedMods}: {@code nestedCache}, keyed
+     * by {@code ModCandidateImpl.hash}, the entry's CRC-32 and size), so its local path is the
+     * entry name of whichever parent scanned it first. {@code ModResolver.resolve} later prunes
+     * losing parents but never changes that path. It is certain only when every parent discovery
+     * gave it (env-disabled roots scan no nested jars, so they are none) declares exactly one
+     * entry with those bytes, under that very name. Anything this cannot read is not certain.
      */
-    private static boolean entryCertain(Object c, String entry, List<Object> parents, Class<?> candidate,
-            ClassLoader cl, Path scratch) {
-        try {
-            if (parents == null || parents.isEmpty()) return false;
-            var hashField = candidate.getDeclaredField("hash");
-            hashField.setAccessible(true);
-            long hash = hashField.getLong(c);
-            Method entryHash = candidate.getDeclaredMethod("hash", ZipEntry.class);
-            entryHash.setAccessible(true);
-            Method hasPath = candidate.getMethod("hasPath");
-            Method getPaths = candidate.getMethod("getPaths");
-            Method copyToDir = candidate.getMethod("copyToDir", Path.class, boolean.class);
-            Method getMetadata = candidate.getMethod("getMetadata");
-            Method getJars = cl.loadClass("net.fabricmc.loader.impl.metadata.LoaderModMetadata").getMethod("getJars");
-            Method getFile = cl.loadClass("net.fabricmc.loader.impl.metadata.NestedJarEntry").getMethod("getFile");
-            int[] copies = {0};
-            for (Object parent : parents) {
+    private static final class EntryCertainChecker {
+        private final Path scratch;
+        private final java.lang.reflect.Field hashField;
+        private final Method entryHash;
+        private final Method hasPath;
+        private final Method getPaths;
+        private final Method copyToDir;
+        private final Method getMetadata;
+        private final Method getJars;
+        private final Method getFile;
+        private final boolean available;
+        private final Map<Object, Map<Long, Set<String>>> parentByHash = new IdentityHashMap<>();
+        private int copies;
+
+        EntryCertainChecker(Class<?> candidate, ClassLoader cl, Path scratch) {
+            this.scratch = scratch;
+            java.lang.reflect.Field hf = null;
+            Method eh = null, hp = null, gp = null, ctd = null, gm = null, gj = null, gf = null;
+            boolean ok = false;
+            try {
+                hf = candidate.getDeclaredField("hash");
+                hf.setAccessible(true);
+                eh = candidate.getDeclaredMethod("hash", ZipEntry.class);
+                eh.setAccessible(true);
+                hp = candidate.getMethod("hasPath");
+                gp = candidate.getMethod("getPaths");
+                ctd = candidate.getMethod("copyToDir", Path.class, boolean.class);
+                gm = candidate.getMethod("getMetadata");
+                gj = cl.loadClass("net.fabricmc.loader.impl.metadata.LoaderModMetadata").getMethod("getJars");
+                gf = cl.loadClass("net.fabricmc.loader.impl.metadata.NestedJarEntry").getMethod("getFile");
+                ok = true;
+            } catch (Throwable ignored) {
+                // Fail closed: any reflective failure treats every nested entry as uncertain.
+            }
+            this.hashField = hf;
+            this.entryHash = eh;
+            this.hasPath = hp;
+            this.getPaths = gp;
+            this.copyToDir = ctd;
+            this.getMetadata = gm;
+            this.getJars = gj;
+            this.getFile = gf;
+            this.available = ok;
+        }
+
+        boolean isCertain(Object c, String entry, List<Object> parents) {
+            if (!available || parents == null || parents.isEmpty()) return false;
+            try {
+                long hash = hashField.getLong(c);
+                for (Object parent : parents) {
+                    Map<Long, Set<String>> byHash = scanParent(parent);
+                    Set<String> names = byHash.get(hash);
+                    if (names == null || names.size() != 1 || !names.contains(entry)) return false;
+                }
+                return true;
+            } catch (Throwable unreadable) {
+                return false;
+            }
+        }
+
+        private Map<Long, Set<String>> scanParent(Object parent) {
+            Map<Long, Set<String>> cached = parentByHash.get(parent);
+            if (cached != null) return cached;
+            Map<Long, Set<String>> result = Map.of();
+            try {
                 Path jar;
                 List<?> paths = (Boolean) hasPath.invoke(parent) ? (List<?>) getPaths.invoke(parent) : null;
                 if (paths != null) {
-                    if (paths.size() != 1) return false;
+                    if (paths.size() != 1) {
+                        parentByHash.put(parent, result);
+                        return result;
+                    }
                     jar = (Path) paths.get(0);
                 } else {
                     // A parent nested in another jar: Fabric's own copy of its bytes, one
                     // directory per parent (the copy is named after the parent's id).
-                    Path dir = Files.createDirectories(scratch.resolve(Integer.toString(copies[0]++)));
+                    Path dir = Files.createDirectories(scratch.resolve(Integer.toString(copies++)));
                     jar = (Path) copyToDir.invoke(parent, dir, false);
                 }
                 Set<String> declared = new TreeSet<>();
                 for (Object nested : (Collection<?>) getJars.invoke(getMetadata.invoke(parent))) {
                     declared.add((String) getFile.invoke(nested));
                 }
-                Set<String> names = new TreeSet<>();
+                Map<Long, Set<String>> byHash = new HashMap<>(declared.size() * 2);
                 try (ZipFile zip = new ZipFile(jar.toFile())) {
                     for (String name : declared) {
                         ZipEntry e = zip.getEntry(name);
-                        if (e != null && (Long) entryHash.invoke(null, e) == hash) names.add(name);
+                        if (e != null) {
+                            long h = (Long) entryHash.invoke(null, e);
+                            byHash.computeIfAbsent(h, k -> new TreeSet<>()).add(name);
+                        }
                     }
                 }
-                if (!names.equals(Set.of(entry))) return false;
+                result = byHash;
+            } catch (Throwable unreadable) {
+                result = Map.of();
             }
-            return true;
-        } catch (Throwable unreadable) {
-            return false;
+            parentByHash.put(parent, result);
+            return result;
         }
     }
 
