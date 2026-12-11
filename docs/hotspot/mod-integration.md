@@ -1389,6 +1389,81 @@ same box.
 M1's other half has no mutation. `CommandsRead` holds no reference by its type, so a revert doesn't
 compile.
 
+### Dual-loader jars: only Fabric's Mixin configs (r5, review B5)
+
+A dual-loader jar can name Mixin configs in three places besides `fabric.mod.json`:
+
+- for NeoForge, as `[[mixins]]` in `META-INF/neoforge.mods.toml`;
+- for Forge, in `META-INF/mods.toml`;
+- in its manifest's `MixinConfigs` attribute (for example Serilum's `*_forge.mixins.json`).
+
+Real Fabric Loader reads configs only from `fabric.mod.json`. hnj reads all of them, in every Mixin
+path it has, and it's frozen.
+
+So on a Fabric launch, Decaf builds its interpreter-side model of such a jar from a *Fabric view*
+(`loader/fabric_view.rs`). That's the same jar with exactly the lines hnj's scan would read as a
+non-Fabric declaration removed; every other entry is copied raw. Root jars, nested jars and the mod's
+`supported_pack` all use it. The JVM still loads the jar on disk.
+
+Before this, two things went wrong:
+
+- a NeoForge-only config whose package held the Fabric entrypoint refused that entrypoint
+  (`IllegalClassLoadError`);
+- NeoForge-only Mixins fed bogus game-hook and load counts.
+
+In greedy-188 this affects Collective, DifficultyLock, DoubleDoors, StarterKit, TreeHarvester,
+VillagerNames, Distant Horizons and Emotecraft.
+
+Interpreter code that runs before the launch (a config plugin or a bootstrap injector) reads the
+stripped metadata files. That isn't counted, and no known mod reads its own loader metadata there.
+
+Tests: `a_dual_loader_jar_on_fabric_keeps_only_fabric_mixin_configs` and
+`a_dual_loader_jar_on_fabric_weaves_only_its_fabric_mixins`.
+
+### One server object per single player world (r5, review M2)
+
+A client hosts each single player world on a new `IntegratedServer`. But its JVM and bridge session
+last until the client stops, and the server's handle was pinned for the session, so world 2's
+listeners got world 1's object.
+
+Now an integrated `SERVER_STOPPED` ends the server in the bridge (`State::end_server`): its handle and
+session pin go after that firing's listeners.
+
+- `embed::run_listeners` does this.
+- The mod sends the firing even to a pack with no listener of it (`engine_hotspot::server_stopped`).
+  With no listener, the firing names no server class (B2).
+
+The next world's server crosses as a new object. A mod that kept the old object and hands it back is
+refused and counted. A dedicated server's stop changes nothing, since its process ends.
+
+Tests: `a_second_single_player_world_gets_a_new_server_object`,
+`a_stopped_server_leaves_no_handle_for_the_next_world` and
+`an_integrated_server_stop_always_reaches_the_owner_thread`.
+
+### A client-first pass under `DECAF_ENGINE=hotspot` (r5, review M3)
+
+Under `DECAF_ENGINE=hotspot` every jar of the pack belongs to HotSpot, started or refused.
+
+- Before, a client pass that ran before the server's start claimed the jar and ran its `main` and
+  `client` entrypoints on the interpreter. The HotSpot start then refused the whole pack.
+- Now the client pass refuses each jar with `CLIENT_ON_HOTSPOT` even when it runs first
+  (`client_claim_in` checks the mode). Nothing is claimed, so the start still takes the pack.
+- `auto` and an unknown value keep the old claim.
+
+Test: `under_decaf_engine_hotspot_a_client_pass_that_runs_first_claims_nothing`.
+
+Revert checks, run by the delegate in agentbox:
+
+| Mutation | Fails |
+|---|---|
+| B5: the Fabric view never strips | `a_dual_loader_jar_on_fabric_weaves_only_its_fabric_mixins`, `dual` variant: ran 0, the entrypoint refused as in a Mixin config's package. Also the unit test: six configs, not `[common, fabric]` |
+| M2 (bridge): no release after an integrated stop | `a_second_single_player_world_gets_a_new_server_object` (`WORLD2 ... sameObj=true`) |
+| M2 (mod): the stop never reaches the owner thread | `an_integrated_server_stop_always_reaches_the_owner_thread` (`["shutdown"]`) |
+| M3: the mode isn't checked | `under_decaf_engine_hotspot_a_client_pass_that_runs_first_claims_nothing` |
+
+The `dual.nfmixin` variant (the review's ri4 hijack) didn't fail under the B5 revert in the delegate's
+fixture; it stays as the check that Fabric's own Mixin still applies.
+
 ## Packaging
 
 **Code.** Three parts:
