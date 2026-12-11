@@ -1,0 +1,4999 @@
+{
+ "machine": "cytonic",
+ "cpus": 16,
+ "date_utc": "2026-12-11T02:46:52Z",
+ "decaf_rev": "213e34230",
+ "sunrise_rev": "7a489357",
+ "workload": {
+  "players": 0,
+  "seed": "1234",
+  "view_distance": 10,
+  "simulation_distance": 10,
+  "pause_when_empty_seconds": 0,
+  "warmup_s": 20,
+  "samples": 10,
+  "interval_s": 5,
+  "forceload_cmd": "forceload add -64 -64 64 64",
+  "forceload_expected_chunks": 81
+ },
+ "reps": 3,
+ "sets": {
+  "fabric-api": 1,
+  "settled-186": 186,
+  "greedy-188": 188,
+  "settled-198": 198
+ },
+ "load": [
+  [
+   4.44,
+   4.02,
+   4.07
+  ],
+  [
+   8.84,
+   8.12,
+   6.53
+  ],
+  [
+   7.94,
+   9.66,
+   9.52
+  ]
+ ],
+ "vanilla": {
+  "floor/lowmem768": [
+   {
+    "init": {
+     "ms": 7543.4,
+     "uptime_ms": 7539,
+     "rss_mib": 273.81,
+     "hwm_mib": 273.81
+    },
+    "done": {
+     "ms": 9698.3,
+     "rss_mib": 336.4,
+     "hwm_mib": 336.4,
+     "server_s": 0.417
+    },
+    "idle_60s": {
+     "rss_mib": 340.52,
+     "hwm_mib": 340.52,
+     "at_s": 60.1
+    },
+    "phase_a": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 0.1,
+     "p50": 0.1,
+     "p95": 0.1,
+     "p99": 1.76,
+     "worst_p99": 5.7,
+     "raw": [
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.2,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 5.7,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 5.7,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.1,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 1.8,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.1,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 1.0,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 1.4,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.8,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.8,
+       "sample": 100
+      }
+     ]
+    },
+    "phase_b": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 0.41,
+     "p50": 0.4,
+     "p95": 0.63,
+     "p99": 1.59,
+     "worst_p99": 3.7,
+     "raw": [
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.8,
+       "p99": 2.0,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.6,
+       "p99": 1.4,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.7,
+       "p99": 1.6,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.6,
+       "p99": 1.1,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.6,
+       "p99": 1.0,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.6,
+       "p99": 0.7,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.6,
+       "p99": 1.2,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.6,
+       "p99": 1.5,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.4,
+       "p95": 0.7,
+       "p99": 3.7,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.5,
+       "p99": 1.7,
+       "sample": 100
+      }
+     ]
+    },
+    "forceload_chunks": 81,
+    "end_rss_mib": 549.05,
+    "end_hwm_mib": 694.06,
+    "paused_seen": false,
+    "exit": 0,
+    "wall_s": 152.43,
+    "mods_loaded": 44,
+    "oom_lines": [],
+    "services_audit": {
+     "engine": "vanilla",
+     "ok": true,
+     "match_count": 25,
+     "blocked_count": 8,
+     "blocked_lines": [
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+      "[13:52:36] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "[13:52:36] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"
+     ],
+     "suspicious_lines": []
+    },
+    "load1": 2.56
+   },
+   {
+    "init": {
+     "ms": 7237.9,
+     "uptime_ms": 7234,
+     "rss_mib": 265.98,
+     "hwm_mib": 265.98
+    },
+    "done": {
+     "ms": 9521.2,
+     "rss_mib": 339.96,
+     "hwm_mib": 339.96,
+     "server_s": 0.344
+    },
+    "idle_60s": {
+     "rss_mib": 344.1,
+     "hwm_mib": 344.1,
+     "at_s": 60.0
+    },
+    "phase_a": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 0.1,
+     "p50": 0.1,
+     "p95": 0.1,
+     "p99": 1.06,
+     "worst_p99": 3.3,
+     "raw": [
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.3,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 3.3,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 1.0,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.8,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.1,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.9,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.1,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 1.2,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.1,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 2.8,
+       "sample": 100
+      }
+     ]
+    },
+    "phase_b": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 0.42,
+     "p50": 0.4,
+     "p95": 0.6,
+     "p99": 1.59,
+     "worst_p99": 3.1,
+     "raw": [
+      {
+       "average": 0.5,
+       "p50": 0.4,
+       "p95": 0.8,
+       "p99": 3.0,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.6,
+       "p99": 0.7,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.4,
+       "p95": 0.7,
+       "p99": 2.5,
+       "sample": 100
+      },
+      {
+       "average": 0.3,
+       "p50": 0.4,
+       "p95": 0.5,
+       "p99": 0.6,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.7,
+       "p99": 1.7,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.5,
+       "p99": 0.5,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.5,
+       "p99": 1.1,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.5,
+       "p99": 1.4,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.4,
+       "p95": 0.6,
+       "p99": 3.1,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.6,
+       "p99": 1.3,
+       "sample": 100
+      }
+     ]
+    },
+    "forceload_chunks": 81,
+    "end_rss_mib": 607.62,
+    "end_hwm_mib": 607.62,
+    "paused_seen": false,
+    "exit": 0,
+    "wall_s": 152.43,
+    "mods_loaded": 44,
+    "oom_lines": [],
+    "services_audit": {
+     "engine": "vanilla",
+     "ok": true,
+     "match_count": 25,
+     "blocked_count": 8,
+     "blocked_lines": [
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+      "[14:13:44] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "[14:13:44] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"
+     ],
+     "suspicious_lines": []
+    },
+    "load1": 3.02
+   },
+   {
+    "init": {
+     "ms": 7681.0,
+     "uptime_ms": 7676,
+     "rss_mib": 264.22,
+     "hwm_mib": 264.22
+    },
+    "done": {
+     "ms": 9794.6,
+     "rss_mib": 337.5,
+     "hwm_mib": 337.5,
+     "server_s": 0.406
+    },
+    "idle_60s": {
+     "rss_mib": 341.52,
+     "hwm_mib": 341.52,
+     "at_s": 60.1
+    },
+    "phase_a": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 0.11,
+     "p50": 0.1,
+     "p95": 0.11,
+     "p99": 2.24,
+     "worst_p99": 14.3,
+     "raw": [
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.5,
+       "sample": 100
+      },
+      {
+       "average": 0.2,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 14.3,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.8,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.9,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.2,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 1.5,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.8,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 1.7,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.9,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.2,
+       "p99": 0.8,
+       "sample": 100
+      }
+     ]
+    },
+    "phase_b": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 1.25,
+     "p50": 1.11,
+     "p95": 2.3,
+     "p99": 7.05,
+     "worst_p99": 23.8,
+     "raw": [
+      {
+       "average": 0.5,
+       "p50": 0.5,
+       "p95": 0.7,
+       "p99": 3.4,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.5,
+       "p95": 0.9,
+       "p99": 1.5,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.6,
+       "p99": 0.9,
+       "sample": 100
+      },
+      {
+       "average": 0.9,
+       "p50": 0.7,
+       "p95": 1.7,
+       "p99": 18.6,
+       "sample": 100
+      },
+      {
+       "average": 0.9,
+       "p50": 0.7,
+       "p95": 1.6,
+       "p99": 8.4,
+       "sample": 100
+      },
+      {
+       "average": 0.6,
+       "p50": 0.6,
+       "p95": 0.8,
+       "p99": 1.7,
+       "sample": 100
+      },
+      {
+       "average": 0.8,
+       "p50": 0.8,
+       "p95": 1.1,
+       "p99": 2.2,
+       "sample": 100
+      },
+      {
+       "average": 3.8,
+       "p50": 3.2,
+       "p95": 8.6,
+       "p99": 23.8,
+       "sample": 100
+      },
+      {
+       "average": 2.1,
+       "p50": 1.9,
+       "p95": 3.8,
+       "p99": 5.4,
+       "sample": 100
+      },
+      {
+       "average": 2.0,
+       "p50": 1.8,
+       "p95": 3.2,
+       "p99": 4.6,
+       "sample": 100
+      }
+     ]
+    },
+    "forceload_chunks": 81,
+    "end_rss_mib": 681.03,
+    "end_hwm_mib": 681.03,
+    "paused_seen": false,
+    "exit": 0,
+    "wall_s": 153.37,
+    "mods_loaded": 44,
+    "oom_lines": [],
+    "services_audit": {
+     "engine": "vanilla",
+     "ok": true,
+     "match_count": 25,
+     "blocked_count": 8,
+     "blocked_lines": [
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+      "[14:34:15] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "[14:34:15] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"
+     ],
+     "suspicious_lines": []
+    },
+    "load1": 10.87
+   }
+  ],
+  "floor/default": [
+   {
+    "init": {
+     "ms": 5942.3,
+     "uptime_ms": 5936,
+     "rss_mib": 623.09,
+     "hwm_mib": 623.09
+    },
+    "done": {
+     "ms": 7798.7,
+     "rss_mib": 751.57,
+     "hwm_mib": 751.57,
+     "server_s": 0.39
+    },
+    "idle_60s": {
+     "rss_mib": 851.31,
+     "hwm_mib": 851.31,
+     "at_s": 60.0
+    },
+    "phase_a": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 0.1,
+     "p50": 0.1,
+     "p95": 0.1,
+     "p99": 1.06,
+     "worst_p99": 4.3,
+     "raw": [
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.2,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.2,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 4.3,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.4,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.9,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 1.6,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.2,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 1.6,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.4,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.8,
+       "sample": 100
+      }
+     ]
+    },
+    "phase_b": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 0.33,
+     "p50": 0.3,
+     "p95": 0.5,
+     "p99": 1.36,
+     "worst_p99": 3.5,
+     "raw": [
+      {
+       "average": 0.5,
+       "p50": 0.4,
+       "p95": 0.9,
+       "p99": 3.5,
+       "sample": 100
+      },
+      {
+       "average": 0.3,
+       "p50": 0.3,
+       "p95": 0.5,
+       "p99": 1.3,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.3,
+       "p95": 0.6,
+       "p99": 1.2,
+       "sample": 100
+      },
+      {
+       "average": 0.3,
+       "p50": 0.3,
+       "p95": 0.5,
+       "p99": 0.6,
+       "sample": 100
+      },
+      {
+       "average": 0.3,
+       "p50": 0.3,
+       "p95": 0.4,
+       "p99": 1.2,
+       "sample": 100
+      },
+      {
+       "average": 0.3,
+       "p50": 0.3,
+       "p95": 0.4,
+       "p99": 0.5,
+       "sample": 100
+      },
+      {
+       "average": 0.3,
+       "p50": 0.3,
+       "p95": 0.5,
+       "p99": 1.2,
+       "sample": 100
+      },
+      {
+       "average": 0.3,
+       "p50": 0.3,
+       "p95": 0.4,
+       "p99": 0.4,
+       "sample": 100
+      },
+      {
+       "average": 0.3,
+       "p50": 0.3,
+       "p95": 0.4,
+       "p99": 2.9,
+       "sample": 100
+      },
+      {
+       "average": 0.3,
+       "p50": 0.2,
+       "p95": 0.4,
+       "p99": 0.8,
+       "sample": 100
+      }
+     ]
+    },
+    "forceload_chunks": 81,
+    "end_rss_mib": 1068.34,
+    "end_hwm_mib": 1068.34,
+    "paused_seen": false,
+    "exit": 0,
+    "wall_s": 150.58,
+    "mods_loaded": 44,
+    "oom_lines": [],
+    "services_audit": {
+     "engine": "vanilla",
+     "ok": true,
+     "match_count": 25,
+     "blocked_count": 8,
+     "blocked_lines": [
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+      "[13:55:07] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "[13:55:07] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"
+     ],
+     "suspicious_lines": []
+    },
+    "load1": 2.22
+   },
+   {
+    "init": {
+     "ms": 5979.3,
+     "uptime_ms": 5974,
+     "rss_mib": 593.8,
+     "hwm_mib": 593.8
+    },
+    "done": {
+     "ms": 7654.1,
+     "rss_mib": 728.75,
+     "hwm_mib": 728.75,
+     "server_s": 0.283
+    },
+    "idle_60s": {
+     "rss_mib": 816.94,
+     "hwm_mib": 816.94,
+     "at_s": 60.1
+    },
+    "phase_a": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 0.13,
+     "p50": 0.1,
+     "p95": 0.19,
+     "p99": 1.45,
+     "worst_p99": 3.3,
+     "raw": [
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.2,
+       "p99": 0.3,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.2,
+       "p99": 3.3,
+       "sample": 100
+      },
+      {
+       "average": 0.2,
+       "p50": 0.1,
+       "p95": 0.2,
+       "p99": 3.3,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.2,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.2,
+       "p99": 0.9,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.2,
+       "p99": 1.0,
+       "sample": 100
+      },
+      {
+       "average": 0.2,
+       "p50": 0.1,
+       "p95": 0.2,
+       "p99": 0.9,
+       "sample": 100
+      },
+      {
+       "average": 0.2,
+       "p50": 0.1,
+       "p95": 0.2,
+       "p99": 2.4,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.2,
+       "p99": 1.1,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.2,
+       "p99": 1.1,
+       "sample": 100
+      }
+     ]
+    },
+    "phase_b": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 0.4,
+     "p50": 0.35,
+     "p95": 0.6,
+     "p99": 2.43,
+     "worst_p99": 5.7,
+     "raw": [
+      {
+       "average": 0.5,
+       "p50": 0.4,
+       "p95": 0.8,
+       "p99": 4.4,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.7,
+       "p99": 0.8,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.3,
+       "p95": 0.6,
+       "p99": 1.1,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.5,
+       "p99": 0.9,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.6,
+       "p99": 1.3,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.4,
+       "p95": 0.8,
+       "p99": 5.7,
+       "sample": 100
+      },
+      {
+       "average": 0.3,
+       "p50": 0.3,
+       "p95": 0.5,
+       "p99": 1.6,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.3,
+       "p95": 0.5,
+       "p99": 2.8,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.3,
+       "p95": 0.6,
+       "p99": 4.5,
+       "sample": 100
+      },
+      {
+       "average": 0.3,
+       "p50": 0.3,
+       "p95": 0.4,
+       "p99": 1.2,
+       "sample": 100
+      }
+     ]
+    },
+    "forceload_chunks": 81,
+    "end_rss_mib": 1051.86,
+    "end_hwm_mib": 1052.12,
+    "paused_seen": false,
+    "exit": 0,
+    "wall_s": 150.65,
+    "mods_loaded": 44,
+    "oom_lines": [],
+    "services_audit": {
+     "engine": "vanilla",
+     "ok": true,
+     "match_count": 25,
+     "blocked_count": 8,
+     "blocked_lines": [
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+      "[14:16:15] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "[14:16:15] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"
+     ],
+     "suspicious_lines": []
+    },
+    "load1": 4.87
+   },
+   {
+    "init": {
+     "ms": 7754.0,
+     "uptime_ms": 7747,
+     "rss_mib": 639.66,
+     "hwm_mib": 639.66
+    },
+    "done": {
+     "ms": 10801.3,
+     "rss_mib": 803.6,
+     "hwm_mib": 803.6,
+     "server_s": 0.713
+    },
+    "idle_60s": {
+     "rss_mib": 876.37,
+     "hwm_mib": 876.37,
+     "at_s": 60.1
+    },
+    "phase_a": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 0.13,
+     "p50": 0.12,
+     "p95": 0.21,
+     "p99": 1.3,
+     "worst_p99": 4.2,
+     "raw": [
+      {
+       "average": 0.2,
+       "p50": 0.2,
+       "p95": 0.3,
+       "p99": 0.6,
+       "sample": 100
+      },
+      {
+       "average": 0.2,
+       "p50": 0.2,
+       "p95": 0.3,
+       "p99": 2.6,
+       "sample": 100
+      },
+      {
+       "average": 0.2,
+       "p50": 0.1,
+       "p95": 0.2,
+       "p99": 4.2,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.2,
+       "p99": 1.2,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.2,
+       "p99": 0.5,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.2,
+       "p99": 1.2,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.2,
+       "p99": 0.8,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.1,
+       "p99": 0.2,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.2,
+       "p99": 1.5,
+       "sample": 100
+      },
+      {
+       "average": 0.1,
+       "p50": 0.1,
+       "p95": 0.2,
+       "p99": 0.2,
+       "sample": 100
+      }
+     ]
+    },
+    "phase_b": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 0.51,
+     "p50": 0.41,
+     "p95": 0.79,
+     "p99": 3.61,
+     "worst_p99": 19.5,
+     "raw": [
+      {
+       "average": 0.6,
+       "p50": 0.5,
+       "p95": 0.8,
+       "p99": 5.7,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.6,
+       "p99": 1.9,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.4,
+       "p95": 0.8,
+       "p99": 1.1,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.6,
+       "p99": 0.7,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.7,
+       "p99": 1.3,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.3,
+       "p95": 0.7,
+       "p99": 1.0,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.3,
+       "p95": 0.5,
+       "p99": 0.7,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.3,
+       "p95": 0.6,
+       "p99": 1.1,
+       "sample": 100
+      },
+      {
+       "average": 1.0,
+       "p50": 0.6,
+       "p95": 1.7,
+       "p99": 19.5,
+       "sample": 100
+      },
+      {
+       "average": 0.6,
+       "p50": 0.5,
+       "p95": 0.9,
+       "p99": 3.1,
+       "sample": 100
+      }
+     ]
+    },
+    "forceload_chunks": 81,
+    "end_rss_mib": 1098.1,
+    "end_hwm_mib": 1098.1,
+    "paused_seen": false,
+    "exit": 0,
+    "wall_s": 153.86,
+    "mods_loaded": 44,
+    "oom_lines": [],
+    "services_audit": {
+     "engine": "vanilla",
+     "ok": true,
+     "match_count": 25,
+     "blocked_count": 8,
+     "blocked_lines": [
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+      "[14:36:50] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "[14:36:50] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"
+     ],
+     "suspicious_lines": []
+    },
+    "load1": 10.63
+   }
+  ],
+  "settled-186/lowmem768": [
+   {
+    "init": {
+     "ms": 39435.6,
+     "uptime_ms": 39432,
+     "rss_mib": 704.49,
+     "hwm_mib": 704.49
+    },
+    "done": {
+     "ms": 48366.9,
+     "rss_mib": 938.47,
+     "hwm_mib": 938.47,
+     "server_s": 1.593
+    },
+    "idle_60s": {
+     "rss_mib": 1211.83,
+     "hwm_mib": 1211.83,
+     "at_s": 60.1
+    },
+    "phase_a": null,
+    "phase_b": null,
+    "forceload_chunks": null,
+    "end_rss_mib": 1210.21,
+    "end_hwm_mib": 1210.94,
+    "paused_seen": false,
+    "exit": -9,
+    "wall_s": 218.74,
+    "mods_loaded": 303,
+    "oom_lines": [
+     "java.lang.OutOfMemoryError: Java heap space"
+    ],
+    "services_audit": {
+     "engine": "vanilla",
+     "ok": true,
+     "match_count": 29,
+     "blocked_count": 8,
+     "blocked_lines": [
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+      "[13:58:12] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "[13:58:12] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"
+     ],
+     "suspicious_lines": []
+    },
+    "load1": 3.37
+   },
+   {
+    "init": {
+     "ms": 41735.0,
+     "uptime_ms": 41721,
+     "rss_mib": 730.93,
+     "hwm_mib": 730.93
+    },
+    "done": {
+     "ms": 54634.8,
+     "rss_mib": 938.43,
+     "hwm_mib": 938.43,
+     "server_s": 4.52
+    },
+    "idle_60s": {
+     "rss_mib": 1217.32,
+     "hwm_mib": 1217.32,
+     "at_s": 60.1
+    },
+    "phase_a": null,
+    "phase_b": null,
+    "forceload_chunks": null,
+    "end_rss_mib": null,
+    "end_hwm_mib": null,
+    "paused_seen": false,
+    "exit": 1,
+    "wall_s": 149.78,
+    "mods_loaded": 303,
+    "oom_lines": [],
+    "services_audit": {
+     "engine": "vanilla",
+     "ok": true,
+     "match_count": 32,
+     "blocked_count": 8,
+     "blocked_lines": [
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+      "[14:19:23] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "[14:19:23] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"
+     ],
+     "suspicious_lines": []
+    },
+    "load1": 6.94
+   },
+   {
+    "init": {
+     "ms": 44530.0,
+     "uptime_ms": 44526,
+     "rss_mib": 728.99,
+     "hwm_mib": 728.99
+    },
+    "done": {
+     "ms": 58665.4,
+     "rss_mib": 941.02,
+     "hwm_mib": 941.02,
+     "server_s": 1.653
+    },
+    "idle_60s": {
+     "rss_mib": 1193.43,
+     "hwm_mib": 1211.89,
+     "at_s": 60.2
+    },
+    "phase_a": null,
+    "phase_b": null,
+    "forceload_chunks": null,
+    "end_rss_mib": null,
+    "end_hwm_mib": null,
+    "paused_seen": false,
+    "exit": 1,
+    "wall_s": 158.85,
+    "mods_loaded": 303,
+    "oom_lines": [
+     "[14:41:41] [spark-monitoring-2-thread-3/INFO]: [STDERR]: java.lang.OutOfMemoryError: Java heap space",
+     "[14:41:41] [spark-monitoring-2-thread-1/INFO]: [STDERR]: java.lang.OutOfMemoryError: Java heap space"
+    ],
+    "services_audit": {
+     "engine": "vanilla",
+     "ok": true,
+     "match_count": 31,
+     "blocked_count": 8,
+     "blocked_lines": [
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+      "[14:40:01] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "[14:40:02] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"
+     ],
+     "suspicious_lines": []
+    },
+    "load1": 14.34
+   }
+  ],
+  "settled-186/default": [
+   {
+    "init": {
+     "ms": 22274.0,
+     "uptime_ms": 22268,
+     "rss_mib": 1356.62,
+     "hwm_mib": 1356.62
+    },
+    "done": {
+     "ms": 27805.8,
+     "rss_mib": 2389.83,
+     "hwm_mib": 2389.83,
+     "server_s": 0.992
+    },
+    "idle_60s": {
+     "rss_mib": 2836.27,
+     "hwm_mib": 2836.27,
+     "at_s": 60.0
+    },
+    "phase_a": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 1.06,
+     "p50": 0.97,
+     "p95": 1.75,
+     "p99": 3.73,
+     "worst_p99": 7.9,
+     "raw": [
+      {
+       "average": 2.2,
+       "p50": 1.9,
+       "p95": 4.7,
+       "p99": 7.9,
+       "sample": 100
+      },
+      {
+       "average": 1.4,
+       "p50": 1.3,
+       "p95": 1.8,
+       "p99": 7.3,
+       "sample": 100
+      },
+      {
+       "average": 1.1,
+       "p50": 1.1,
+       "p95": 1.4,
+       "p99": 2.9,
+       "sample": 100
+      },
+      {
+       "average": 1.1,
+       "p50": 1.0,
+       "p95": 1.6,
+       "p99": 3.1,
+       "sample": 100
+      },
+      {
+       "average": 1.0,
+       "p50": 0.9,
+       "p95": 1.6,
+       "p99": 4.3,
+       "sample": 100
+      },
+      {
+       "average": 0.9,
+       "p50": 0.8,
+       "p95": 1.3,
+       "p99": 2.7,
+       "sample": 100
+      },
+      {
+       "average": 0.8,
+       "p50": 0.8,
+       "p95": 1.1,
+       "p99": 2.7,
+       "sample": 100
+      },
+      {
+       "average": 0.8,
+       "p50": 0.7,
+       "p95": 1.5,
+       "p99": 2.4,
+       "sample": 100
+      },
+      {
+       "average": 0.8,
+       "p50": 0.8,
+       "p95": 1.2,
+       "p99": 2.1,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.4,
+       "p95": 1.3,
+       "p99": 1.9,
+       "sample": 100
+      }
+     ]
+    },
+    "phase_b": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 1.3,
+     "p50": 1.16,
+     "p95": 1.98,
+     "p99": 9.69,
+     "worst_p99": 15.2,
+     "raw": [
+      {
+       "average": 1.5,
+       "p50": 1.3,
+       "p95": 3.2,
+       "p99": 14.1,
+       "sample": 100
+      },
+      {
+       "average": 1.3,
+       "p50": 1.2,
+       "p95": 2.0,
+       "p99": 3.7,
+       "sample": 100
+      },
+      {
+       "average": 1.4,
+       "p50": 1.2,
+       "p95": 2.0,
+       "p99": 15.2,
+       "sample": 100
+      },
+      {
+       "average": 1.3,
+       "p50": 1.2,
+       "p95": 1.8,
+       "p99": 3.8,
+       "sample": 100
+      },
+      {
+       "average": 1.4,
+       "p50": 1.2,
+       "p95": 1.8,
+       "p99": 14.6,
+       "sample": 100
+      },
+      {
+       "average": 1.1,
+       "p50": 1.1,
+       "p95": 1.5,
+       "p99": 3.7,
+       "sample": 100
+      },
+      {
+       "average": 1.2,
+       "p50": 1.0,
+       "p95": 2.1,
+       "p99": 14.0,
+       "sample": 100
+      },
+      {
+       "average": 1.1,
+       "p50": 1.1,
+       "p95": 1.8,
+       "p99": 3.7,
+       "sample": 100
+      },
+      {
+       "average": 1.3,
+       "p50": 1.1,
+       "p95": 1.8,
+       "p99": 12.6,
+       "sample": 100
+      },
+      {
+       "average": 1.4,
+       "p50": 1.2,
+       "p95": 1.8,
+       "p99": 11.5,
+       "sample": 100
+      }
+     ]
+    },
+    "forceload_chunks": 81,
+    "end_rss_mib": 3527.54,
+    "end_hwm_mib": 3842.42,
+    "paused_seen": false,
+    "exit": 0,
+    "wall_s": 169.98,
+    "mods_loaded": 303,
+    "oom_lines": [],
+    "services_audit": {
+     "engine": "vanilla",
+     "ok": true,
+     "match_count": 29,
+     "blocked_count": 8,
+     "blocked_lines": [
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+      "[14:01:34] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "[14:01:34] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"
+     ],
+     "suspicious_lines": []
+    },
+    "load1": 6.77
+   },
+   {
+    "init": {
+     "ms": 23104.5,
+     "uptime_ms": 23101,
+     "rss_mib": 1482.79,
+     "hwm_mib": 1482.79
+    },
+    "done": {
+     "ms": 29449.7,
+     "rss_mib": 2194.5,
+     "hwm_mib": 2194.52,
+     "server_s": 1.234
+    },
+    "idle_60s": {
+     "rss_mib": 2857.34,
+     "hwm_mib": 2857.34,
+     "at_s": 60.0
+    },
+    "phase_a": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 0.86,
+     "p50": 0.73,
+     "p95": 1.57,
+     "p99": 3.95,
+     "worst_p99": 10.2,
+     "raw": [
+      {
+       "average": 2.9,
+       "p50": 2.4,
+       "p95": 6.3,
+       "p99": 9.5,
+       "sample": 100
+      },
+      {
+       "average": 1.0,
+       "p50": 0.8,
+       "p95": 2.2,
+       "p99": 2.9,
+       "sample": 100
+      },
+      {
+       "average": 0.7,
+       "p50": 0.6,
+       "p95": 0.9,
+       "p99": 2.2,
+       "sample": 100
+      },
+      {
+       "average": 0.8,
+       "p50": 0.6,
+       "p95": 1.6,
+       "p99": 10.2,
+       "sample": 100
+      },
+      {
+       "average": 0.6,
+       "p50": 0.5,
+       "p95": 0.8,
+       "p99": 1.9,
+       "sample": 100
+      },
+      {
+       "average": 0.6,
+       "p50": 0.5,
+       "p95": 0.9,
+       "p99": 4.1,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.5,
+       "p95": 0.8,
+       "p99": 2.3,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.5,
+       "p95": 0.7,
+       "p99": 2.4,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.5,
+       "p95": 0.7,
+       "p99": 2.0,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.4,
+       "p95": 0.8,
+       "p99": 2.0,
+       "sample": 100
+      }
+     ]
+    },
+    "phase_b": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 1.43,
+     "p50": 1.26,
+     "p95": 2.32,
+     "p99": 9.14,
+     "worst_p99": 15.1,
+     "raw": [
+      {
+       "average": 2.2,
+       "p50": 1.8,
+       "p95": 3.9,
+       "p99": 14.9,
+       "sample": 100
+      },
+      {
+       "average": 1.4,
+       "p50": 1.3,
+       "p95": 2.0,
+       "p99": 4.0,
+       "sample": 100
+      },
+      {
+       "average": 1.5,
+       "p50": 1.3,
+       "p95": 2.0,
+       "p99": 14.2,
+       "sample": 100
+      },
+      {
+       "average": 1.3,
+       "p50": 1.2,
+       "p95": 1.8,
+       "p99": 4.1,
+       "sample": 100
+      },
+      {
+       "average": 1.5,
+       "p50": 1.2,
+       "p95": 3.3,
+       "p99": 15.1,
+       "sample": 100
+      },
+      {
+       "average": 1.2,
+       "p50": 1.2,
+       "p95": 1.7,
+       "p99": 3.3,
+       "sample": 100
+      },
+      {
+       "average": 1.3,
+       "p50": 1.2,
+       "p95": 2.1,
+       "p99": 11.4,
+       "sample": 100
+      },
+      {
+       "average": 1.4,
+       "p50": 1.2,
+       "p95": 3.3,
+       "p99": 9.1,
+       "sample": 100
+      },
+      {
+       "average": 1.3,
+       "p50": 1.1,
+       "p95": 1.6,
+       "p99": 11.9,
+       "sample": 100
+      },
+      {
+       "average": 1.2,
+       "p50": 1.1,
+       "p95": 1.5,
+       "p99": 3.4,
+       "sample": 100
+      }
+     ]
+    },
+    "forceload_chunks": 81,
+    "end_rss_mib": 3002.62,
+    "end_hwm_mib": 3017.84,
+    "paused_seen": false,
+    "exit": 0,
+    "wall_s": 171.13,
+    "mods_loaded": 303,
+    "oom_lines": [],
+    "services_audit": {
+     "engine": "vanilla",
+     "ok": true,
+     "match_count": 29,
+     "blocked_count": 8,
+     "blocked_lines": [
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+      "[14:21:35] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "[14:21:35] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"
+     ],
+     "suspicious_lines": []
+    },
+    "load1": 4.6
+   },
+   {
+    "init": {
+     "ms": 30706.3,
+     "uptime_ms": 30693,
+     "rss_mib": 1498.56,
+     "hwm_mib": 1498.56
+    },
+    "done": {
+     "ms": 37375.7,
+     "rss_mib": 2320.3,
+     "hwm_mib": 2320.3,
+     "server_s": 1.435
+    },
+    "idle_60s": {
+     "rss_mib": 2918.07,
+     "hwm_mib": 2918.5,
+     "at_s": 60.1
+    },
+    "phase_a": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 0.9,
+     "p50": 0.76,
+     "p95": 1.82,
+     "p99": 4.77,
+     "worst_p99": 15.7,
+     "raw": [
+      {
+       "average": 3.3,
+       "p50": 2.7,
+       "p95": 7.0,
+       "p99": 15.7,
+       "sample": 100
+      },
+      {
+       "average": 1.1,
+       "p50": 0.8,
+       "p95": 3.7,
+       "p99": 12.1,
+       "sample": 100
+      },
+      {
+       "average": 0.7,
+       "p50": 0.6,
+       "p95": 1.0,
+       "p99": 2.1,
+       "sample": 100
+      },
+      {
+       "average": 0.7,
+       "p50": 0.6,
+       "p95": 1.8,
+       "p99": 2.3,
+       "sample": 100
+      },
+      {
+       "average": 0.6,
+       "p50": 0.6,
+       "p95": 0.9,
+       "p99": 1.9,
+       "sample": 100
+      },
+      {
+       "average": 0.6,
+       "p50": 0.5,
+       "p95": 0.9,
+       "p99": 4.5,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.5,
+       "p95": 0.7,
+       "p99": 2.3,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.4,
+       "p95": 0.8,
+       "p99": 2.2,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.4,
+       "p95": 0.6,
+       "p99": 2.0,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.5,
+       "p95": 0.8,
+       "p99": 2.6,
+       "sample": 100
+      }
+     ]
+    },
+    "phase_b": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 1.48,
+     "p50": 1.28,
+     "p95": 2.22,
+     "p99": 9.91,
+     "worst_p99": 16.6,
+     "raw": [
+      {
+       "average": 1.7,
+       "p50": 1.5,
+       "p95": 3.0,
+       "p99": 13.7,
+       "sample": 100
+      },
+      {
+       "average": 1.4,
+       "p50": 1.3,
+       "p95": 2.0,
+       "p99": 3.6,
+       "sample": 100
+      },
+      {
+       "average": 1.5,
+       "p50": 1.2,
+       "p95": 2.5,
+       "p99": 16.6,
+       "sample": 100
+      },
+      {
+       "average": 1.3,
+       "p50": 1.3,
+       "p95": 1.8,
+       "p99": 3.4,
+       "sample": 100
+      },
+      {
+       "average": 1.6,
+       "p50": 1.3,
+       "p95": 2.2,
+       "p99": 13.9,
+       "sample": 100
+      },
+      {
+       "average": 1.5,
+       "p50": 1.3,
+       "p95": 2.0,
+       "p99": 7.6,
+       "sample": 100
+      },
+      {
+       "average": 1.6,
+       "p50": 1.4,
+       "p95": 2.2,
+       "p99": 12.7,
+       "sample": 100
+      },
+      {
+       "average": 1.3,
+       "p50": 1.2,
+       "p95": 1.7,
+       "p99": 6.3,
+       "sample": 100
+      },
+      {
+       "average": 1.4,
+       "p50": 1.1,
+       "p95": 2.3,
+       "p99": 14.3,
+       "sample": 100
+      },
+      {
+       "average": 1.5,
+       "p50": 1.2,
+       "p95": 2.5,
+       "p99": 7.0,
+       "sample": 100
+      }
+     ]
+    },
+    "forceload_chunks": 81,
+    "end_rss_mib": 3155.38,
+    "end_hwm_mib": 3171.15,
+    "paused_seen": false,
+    "exit": 0,
+    "wall_s": 179.38,
+    "mods_loaded": 303,
+    "oom_lines": [],
+    "services_audit": {
+     "engine": "vanilla",
+     "ok": true,
+     "match_count": 29,
+     "blocked_count": 8,
+     "blocked_lines": [
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+      "[14:42:28] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "[14:42:28] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"
+     ],
+     "suspicious_lines": []
+    },
+    "load1": 6.7
+   }
+  ],
+  "settled-198/lowmem768": [
+   {
+    "init": {
+     "ms": 46933.3,
+     "uptime_ms": 46925,
+     "rss_mib": 829.46,
+     "hwm_mib": 829.46
+    },
+    "done": {
+     "ms": 59399.8,
+     "rss_mib": 1118.6,
+     "hwm_mib": 1118.6,
+     "server_s": 2.665
+    },
+    "idle_60s": {
+     "rss_mib": 1281.57,
+     "hwm_mib": 1281.57,
+     "at_s": 60.1
+    },
+    "phase_a": null,
+    "phase_b": null,
+    "forceload_chunks": null,
+    "end_rss_mib": null,
+    "end_hwm_mib": null,
+    "paused_seen": false,
+    "exit": 1,
+    "wall_s": 155.42,
+    "mods_loaded": 368,
+    "oom_lines": [],
+    "services_audit": {
+     "engine": "vanilla",
+     "ok": true,
+     "match_count": 31,
+     "blocked_count": 8,
+     "blocked_lines": [
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+      "[14:04:50] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "[14:04:50] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"
+     ],
+     "suspicious_lines": []
+    },
+    "load1": 4.1
+   },
+   {
+    "init": {
+     "ms": 48149.5,
+     "uptime_ms": 48141,
+     "rss_mib": 803.52,
+     "hwm_mib": 803.52
+    },
+    "done": {
+     "ms": 60256.8,
+     "rss_mib": 1122.55,
+     "hwm_mib": 1122.55,
+     "server_s": 3.658
+    },
+    "idle_60s": {
+     "rss_mib": 1283.08,
+     "hwm_mib": 1283.08,
+     "at_s": 60.1
+    },
+    "phase_a": null,
+    "phase_b": null,
+    "forceload_chunks": null,
+    "end_rss_mib": null,
+    "end_hwm_mib": null,
+    "paused_seen": false,
+    "exit": 1,
+    "wall_s": 164.3,
+    "mods_loaded": 368,
+    "oom_lines": [],
+    "services_audit": {
+     "engine": "vanilla",
+     "ok": true,
+     "match_count": 31,
+     "blocked_count": 8,
+     "blocked_lines": [
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+      "[14:24:52] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "[14:24:52] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"
+     ],
+     "suspicious_lines": []
+    },
+    "load1": 6.05
+   },
+   {
+    "init": {
+     "ms": 57376.4,
+     "uptime_ms": 57367,
+     "rss_mib": 804.66,
+     "hwm_mib": 804.66
+    },
+    "done": {
+     "ms": 70445.2,
+     "rss_mib": 1125.0,
+     "hwm_mib": 1125.0,
+     "server_s": 2.999
+    },
+    "idle_60s": {
+     "rss_mib": 1280.12,
+     "hwm_mib": 1280.12,
+     "at_s": 60.1
+    },
+    "phase_a": null,
+    "phase_b": null,
+    "forceload_chunks": null,
+    "end_rss_mib": 1253.13,
+    "end_hwm_mib": 1287.66,
+    "paused_seen": false,
+    "exit": 1,
+    "wall_s": 221.7,
+    "mods_loaded": 368,
+    "oom_lines": [],
+    "services_audit": {
+     "engine": "vanilla",
+     "ok": true,
+     "match_count": 31,
+     "blocked_count": 8,
+     "blocked_lines": [
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+      "[14:45:55] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "[14:45:55] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"
+     ],
+     "suspicious_lines": []
+    },
+    "load1": 11.54
+   }
+  ],
+  "settled-198/default": [
+   {
+    "init": {
+     "ms": 25824.1,
+     "uptime_ms": 25819,
+     "rss_mib": 1487.7,
+     "hwm_mib": 1487.7
+    },
+    "done": {
+     "ms": 32653.2,
+     "rss_mib": 2360.62,
+     "hwm_mib": 2360.62,
+     "server_s": 1.596
+    },
+    "idle_60s": {
+     "rss_mib": 3099.89,
+     "hwm_mib": 3099.89,
+     "at_s": 60.1
+    },
+    "phase_a": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 0.49,
+     "p50": 0.45,
+     "p95": 0.85,
+     "p99": 2.18,
+     "worst_p99": 7.6,
+     "raw": [
+      {
+       "average": 0.7,
+       "p50": 0.7,
+       "p95": 1.3,
+       "p99": 1.6,
+       "sample": 100
+      },
+      {
+       "average": 0.7,
+       "p50": 0.6,
+       "p95": 0.9,
+       "p99": 7.6,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.4,
+       "p95": 0.9,
+       "p99": 4.5,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.4,
+       "p95": 0.9,
+       "p99": 1.2,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.8,
+       "p99": 0.9,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.7,
+       "p99": 1.1,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.7,
+       "p99": 1.0,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.4,
+       "p95": 0.8,
+       "p99": 1.1,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.8,
+       "p99": 1.9,
+       "sample": 100
+      },
+      {
+       "average": 0.4,
+       "p50": 0.4,
+       "p95": 0.7,
+       "p99": 0.9,
+       "sample": 100
+      }
+     ]
+    },
+    "phase_b": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 1.16,
+     "p50": 1.13,
+     "p95": 1.62,
+     "p99": 3.52,
+     "worst_p99": 6.8,
+     "raw": [
+      {
+       "average": 1.3,
+       "p50": 1.3,
+       "p95": 1.8,
+       "p99": 3.8,
+       "sample": 100
+      },
+      {
+       "average": 1.2,
+       "p50": 1.2,
+       "p95": 1.7,
+       "p99": 2.2,
+       "sample": 100
+      },
+      {
+       "average": 1.1,
+       "p50": 1.1,
+       "p95": 1.6,
+       "p99": 1.9,
+       "sample": 100
+      },
+      {
+       "average": 1.2,
+       "p50": 1.2,
+       "p95": 1.7,
+       "p99": 6.8,
+       "sample": 100
+      },
+      {
+       "average": 1.3,
+       "p50": 1.3,
+       "p95": 1.7,
+       "p99": 2.7,
+       "sample": 100
+      },
+      {
+       "average": 1.3,
+       "p50": 1.2,
+       "p95": 1.7,
+       "p99": 3.8,
+       "sample": 100
+      },
+      {
+       "average": 1.2,
+       "p50": 1.1,
+       "p95": 1.7,
+       "p99": 2.4,
+       "sample": 100
+      },
+      {
+       "average": 1.0,
+       "p50": 0.9,
+       "p95": 1.3,
+       "p99": 3.4,
+       "sample": 100
+      },
+      {
+       "average": 0.9,
+       "p50": 0.9,
+       "p95": 1.3,
+       "p99": 3.4,
+       "sample": 100
+      },
+      {
+       "average": 1.1,
+       "p50": 1.1,
+       "p95": 1.7,
+       "p99": 4.8,
+       "sample": 100
+      }
+     ]
+    },
+    "forceload_chunks": 81,
+    "end_rss_mib": 3320.25,
+    "end_hwm_mib": 3320.25,
+    "paused_seen": false,
+    "exit": 0,
+    "wall_s": 174.84,
+    "mods_loaded": 368,
+    "oom_lines": [],
+    "services_audit": {
+     "engine": "vanilla",
+     "ok": true,
+     "match_count": 29,
+     "blocked_count": 8,
+     "blocked_lines": [
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+      "[14:07:05] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "[14:07:05] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"
+     ],
+     "suspicious_lines": []
+    },
+    "load1": 3.64
+   },
+   {
+    "init": {
+     "ms": 29284.4,
+     "uptime_ms": 29275,
+     "rss_mib": 1488.77,
+     "hwm_mib": 1488.77
+    },
+    "done": {
+     "ms": 37060.4,
+     "rss_mib": 2740.15,
+     "hwm_mib": 2740.15,
+     "server_s": 1.849
+    },
+    "idle_60s": {
+     "rss_mib": 3895.34,
+     "hwm_mib": 3895.34,
+     "at_s": 60.0
+    },
+    "phase_a": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 0.61,
+     "p50": 0.58,
+     "p95": 1.0,
+     "p99": 1.78,
+     "worst_p99": 4.2,
+     "raw": [
+      {
+       "average": 1.2,
+       "p50": 1.2,
+       "p95": 1.8,
+       "p99": 2.6,
+       "sample": 100
+      },
+      {
+       "average": 0.7,
+       "p50": 0.6,
+       "p95": 1.0,
+       "p99": 1.7,
+       "sample": 100
+      },
+      {
+       "average": 0.6,
+       "p50": 0.5,
+       "p95": 0.9,
+       "p99": 4.2,
+       "sample": 100
+      },
+      {
+       "average": 0.6,
+       "p50": 0.5,
+       "p95": 0.9,
+       "p99": 1.1,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.5,
+       "p95": 0.9,
+       "p99": 0.9,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.5,
+       "p95": 0.9,
+       "p99": 1.6,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.5,
+       "p95": 0.9,
+       "p99": 1.2,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.5,
+       "p95": 0.9,
+       "p99": 1.2,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.5,
+       "p95": 0.9,
+       "p99": 2.3,
+       "sample": 100
+      },
+      {
+       "average": 0.5,
+       "p50": 0.5,
+       "p95": 0.9,
+       "p99": 1.0,
+       "sample": 100
+      }
+     ]
+    },
+    "phase_b": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 1.31,
+     "p50": 1.22,
+     "p95": 1.86,
+     "p99": 3.61,
+     "worst_p99": 7.6,
+     "raw": [
+      {
+       "average": 1.6,
+       "p50": 1.5,
+       "p95": 2.4,
+       "p99": 4.2,
+       "sample": 100
+      },
+      {
+       "average": 1.4,
+       "p50": 1.3,
+       "p95": 1.8,
+       "p99": 2.5,
+       "sample": 100
+      },
+      {
+       "average": 1.4,
+       "p50": 1.3,
+       "p95": 1.8,
+       "p99": 2.9,
+       "sample": 100
+      },
+      {
+       "average": 1.5,
+       "p50": 1.4,
+       "p95": 2.4,
+       "p99": 7.6,
+       "sample": 100
+      },
+      {
+       "average": 1.3,
+       "p50": 1.3,
+       "p95": 1.8,
+       "p99": 2.4,
+       "sample": 100
+      },
+      {
+       "average": 1.2,
+       "p50": 1.1,
+       "p95": 1.7,
+       "p99": 2.2,
+       "sample": 100
+      },
+      {
+       "average": 1.3,
+       "p50": 1.1,
+       "p95": 1.9,
+       "p99": 5.8,
+       "sample": 100
+      },
+      {
+       "average": 1.2,
+       "p50": 1.1,
+       "p95": 1.8,
+       "p99": 4.5,
+       "sample": 100
+      },
+      {
+       "average": 1.1,
+       "p50": 1.1,
+       "p95": 1.5,
+       "p99": 1.7,
+       "sample": 100
+      },
+      {
+       "average": 1.1,
+       "p50": 1.0,
+       "p95": 1.5,
+       "p99": 2.3,
+       "sample": 100
+      }
+     ]
+    },
+    "forceload_chunks": 81,
+    "end_rss_mib": 4017.85,
+    "end_hwm_mib": 4017.85,
+    "paused_seen": false,
+    "exit": 0,
+    "wall_s": 178.8,
+    "mods_loaded": 368,
+    "oom_lines": [],
+    "services_audit": {
+     "engine": "vanilla",
+     "ok": true,
+     "match_count": 29,
+     "blocked_count": 8,
+     "blocked_lines": [
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+      "[14:27:18] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "[14:27:18] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"
+     ],
+     "suspicious_lines": []
+    },
+    "load1": 6.54
+   },
+   {
+    "init": {
+     "ms": 33778.2,
+     "uptime_ms": 33762,
+     "rss_mib": 1924.08,
+     "hwm_mib": 1924.08
+    },
+    "done": {
+     "ms": 44305.6,
+     "rss_mib": 2235.55,
+     "hwm_mib": 2235.55,
+     "server_s": 2.268
+    },
+    "idle_60s": {
+     "rss_mib": 3990.38,
+     "hwm_mib": 3990.38,
+     "at_s": 60.0
+    },
+    "phase_a": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 0.78,
+     "p50": 0.65,
+     "p95": 1.46,
+     "p99": 4.8,
+     "worst_p99": 17.2,
+     "raw": [
+      {
+       "average": 0.9,
+       "p50": 0.7,
+       "p95": 1.6,
+       "p99": 2.0,
+       "sample": 100
+      },
+      {
+       "average": 0.9,
+       "p50": 0.7,
+       "p95": 1.2,
+       "p99": 17.2,
+       "sample": 100
+      },
+      {
+       "average": 0.7,
+       "p50": 0.6,
+       "p95": 1.1,
+       "p99": 4.9,
+       "sample": 100
+      },
+      {
+       "average": 0.7,
+       "p50": 0.6,
+       "p95": 1.2,
+       "p99": 1.6,
+       "sample": 100
+      },
+      {
+       "average": 0.8,
+       "p50": 0.7,
+       "p95": 1.9,
+       "p99": 3.3,
+       "sample": 100
+      },
+      {
+       "average": 1.0,
+       "p50": 0.8,
+       "p95": 2.0,
+       "p99": 4.3,
+       "sample": 100
+      },
+      {
+       "average": 0.9,
+       "p50": 0.7,
+       "p95": 1.7,
+       "p99": 6.2,
+       "sample": 100
+      },
+      {
+       "average": 0.7,
+       "p50": 0.6,
+       "p95": 1.6,
+       "p99": 3.7,
+       "sample": 100
+      },
+      {
+       "average": 0.6,
+       "p50": 0.5,
+       "p95": 1.1,
+       "p99": 2.7,
+       "sample": 100
+      },
+      {
+       "average": 0.6,
+       "p50": 0.6,
+       "p95": 1.2,
+       "p99": 2.1,
+       "sample": 100
+      }
+     ]
+    },
+    "phase_b": {
+     "windows": 10,
+     "ticks_approx": 1000,
+     "average": 2.0,
+     "p50": 1.63,
+     "p95": 3.96,
+     "p99": 9.1,
+     "worst_p99": 19.4,
+     "raw": [
+      {
+       "average": 1.8,
+       "p50": 1.7,
+       "p95": 2.6,
+       "p99": 5.2,
+       "sample": 100
+      },
+      {
+       "average": 1.5,
+       "p50": 1.4,
+       "p95": 2.5,
+       "p99": 3.1,
+       "sample": 100
+      },
+      {
+       "average": 2.6,
+       "p50": 1.9,
+       "p95": 6.7,
+       "p99": 15.9,
+       "sample": 100
+      },
+      {
+       "average": 3.9,
+       "p50": 2.4,
+       "p95": 10.4,
+       "p99": 19.4,
+       "sample": 100
+      },
+      {
+       "average": 2.3,
+       "p50": 1.9,
+       "p95": 3.4,
+       "p99": 13.9,
+       "sample": 100
+      },
+      {
+       "average": 1.9,
+       "p50": 1.7,
+       "p95": 3.2,
+       "p99": 8.9,
+       "sample": 100
+      },
+      {
+       "average": 1.6,
+       "p50": 1.4,
+       "p95": 3.5,
+       "p99": 6.5,
+       "sample": 100
+      },
+      {
+       "average": 1.5,
+       "p50": 1.3,
+       "p95": 2.9,
+       "p99": 7.2,
+       "sample": 100
+      },
+      {
+       "average": 1.6,
+       "p50": 1.4,
+       "p95": 2.5,
+       "p99": 8.5,
+       "sample": 100
+      },
+      {
+       "average": 1.3,
+       "p50": 1.2,
+       "p95": 1.9,
+       "p99": 2.4,
+       "sample": 100
+      }
+     ]
+    },
+    "forceload_chunks": 81,
+    "end_rss_mib": 3923.72,
+    "end_hwm_mib": 4131.07,
+    "paused_seen": false,
+    "exit": 0,
+    "wall_s": 186.41,
+    "mods_loaded": 368,
+    "oom_lines": [],
+    "services_audit": {
+     "engine": "vanilla",
+     "ok": true,
+     "match_count": 29,
+     "blocked_count": 8,
+     "blocked_lines": [
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+      "[14:49:14] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "[14:49:14] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable",
+      "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+      "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com"
+     ],
+     "suspicious_lines": []
+    },
+    "load1": 11.39
+   }
+  ]
+ },
+ "sunrise_0mod": [
+  {
+   "done": {
+    "ms": 3007.6,
+    "server_s": 1.043
+   },
+   "done_1s": {
+    "engine_pid": 462200,
+    "rss_mib": 399.87,
+    "hwm_mib": 428.89,
+    "pss_mib": 396.4,
+    "pss_anon_mib": 327.3,
+    "supervisor_rss_mib": 6.48
+   },
+   "idle_60s": {
+    "engine_pid": 462200,
+    "rss_mib": 400.22,
+    "hwm_mib": 428.89,
+    "pss_mib": 396.75,
+    "pss_anon_mib": 327.18,
+    "supervisor_rss_mib": 6.41,
+    "at_s": 60.1
+   },
+   "phase_a": {
+    "windows": 10,
+    "ticks_approx": 1000,
+    "average": 0.41,
+    "p50": 0.4,
+    "p95": 0.48,
+    "p99": 0.65,
+    "worst_p99": 1.5,
+    "raw": [
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.5,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.4,
+      "p99": 0.5,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.5,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.5,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.4,
+      "p99": 0.5,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.7,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.5,
+      "sample": 100
+     },
+     {
+      "average": 0.5,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 1.5,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.5,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.8,
+      "sample": 100
+     }
+    ]
+   },
+   "phase_b": {
+    "windows": 10,
+    "ticks_approx": 1000,
+    "average": 0.52,
+    "p50": 0.5,
+    "p95": 0.63,
+    "p99": 0.83,
+    "worst_p99": 1.1,
+    "raw": [
+     {
+      "average": 0.6,
+      "p50": 0.5,
+      "p95": 0.7,
+      "p99": 0.9,
+      "sample": 100
+     },
+     {
+      "average": 0.5,
+      "p50": 0.5,
+      "p95": 0.6,
+      "p99": 1.1,
+      "sample": 100
+     },
+     {
+      "average": 0.6,
+      "p50": 0.5,
+      "p95": 0.7,
+      "p99": 1.0,
+      "sample": 100
+     },
+     {
+      "average": 0.5,
+      "p50": 0.5,
+      "p95": 0.7,
+      "p99": 1.0,
+      "sample": 100
+     },
+     {
+      "average": 0.5,
+      "p50": 0.5,
+      "p95": 0.6,
+      "p99": 0.7,
+      "sample": 100
+     },
+     {
+      "average": 0.5,
+      "p50": 0.5,
+      "p95": 0.6,
+      "p99": 0.7,
+      "sample": 100
+     },
+     {
+      "average": 0.5,
+      "p50": 0.5,
+      "p95": 0.6,
+      "p99": 0.7,
+      "sample": 100
+     },
+     {
+      "average": 0.5,
+      "p50": 0.5,
+      "p95": 0.6,
+      "p99": 0.7,
+      "sample": 100
+     },
+     {
+      "average": 0.5,
+      "p50": 0.5,
+      "p95": 0.6,
+      "p99": 0.8,
+      "sample": 100
+     },
+     {
+      "average": 0.5,
+      "p50": 0.5,
+      "p95": 0.6,
+      "p99": 0.7,
+      "sample": 100
+     }
+    ]
+   },
+   "status_a": {
+    "tps": 19.99978791740049,
+    "mspt": {
+     "average": 0.413095,
+     "p50": 0.404221,
+     "p95": 0.4822,
+     "p99": 0.537205
+    },
+    "chunks": 0,
+    "paused": false,
+    "levels": [
+     {
+      "chunks": 0,
+      "dimension": "minecraft:overworld",
+      "entities": 0
+     }
+    ]
+   },
+   "status_b": {
+    "tps": 20.000160925294836,
+    "mspt": {
+     "average": 0.533395,
+     "p50": 0.528598,
+     "p95": 0.626835,
+     "p99": 0.672623
+    },
+    "chunks": 169,
+    "paused": false,
+    "levels": [
+     {
+      "chunks": 169,
+      "dimension": "minecraft:overworld",
+      "entities": 7
+     }
+    ]
+   },
+   "forceload_chunks": 81,
+   "end_engine": {
+    "engine_pid": 462200,
+    "rss_mib": 464.8,
+    "hwm_mib": 491.21,
+    "pss_mib": 461.33,
+    "pss_anon_mib": 389.65,
+    "supervisor_rss_mib": 7.11
+   },
+   "paused_seen": false,
+   "exit": 0,
+   "wall_s": 143.95,
+   "services_audit": {
+    "engine": "sunrise-0mod",
+    "ok": true,
+    "match_count": 1,
+    "blocked_count": 1,
+    "blocked_lines": [
+     "Failed to request Minecraft Services public key"
+    ],
+    "suspicious_lines": []
+   },
+   "load1": 2.49
+  },
+  {
+   "done": {
+    "ms": 3065.9,
+    "server_s": 1.011
+   },
+   "done_1s": {
+    "engine_pid": 752657,
+    "rss_mib": 397.48,
+    "hwm_mib": 427.46,
+    "pss_mib": 393.97,
+    "pss_anon_mib": 325.27,
+    "supervisor_rss_mib": 6.11
+   },
+   "idle_60s": {
+    "engine_pid": 752657,
+    "rss_mib": 397.88,
+    "hwm_mib": 427.46,
+    "pss_mib": 394.35,
+    "pss_anon_mib": 325.16,
+    "supervisor_rss_mib": 6.39,
+    "at_s": 60.1
+   },
+   "phase_a": {
+    "windows": 10,
+    "ticks_approx": 1000,
+    "average": 0.46,
+    "p50": 0.45,
+    "p95": 0.69,
+    "p99": 1.5,
+    "worst_p99": 6.4,
+    "raw": [
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.5,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.6,
+      "p99": 0.8,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.6,
+      "p99": 1.0,
+      "sample": 100
+     },
+     {
+      "average": 0.5,
+      "p50": 0.5,
+      "p95": 0.7,
+      "p99": 1.9,
+      "sample": 100
+     },
+     {
+      "average": 0.7,
+      "p50": 0.6,
+      "p95": 1.7,
+      "p99": 6.4,
+      "sample": 100
+     },
+     {
+      "average": 0.5,
+      "p50": 0.5,
+      "p95": 0.7,
+      "p99": 0.9,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.6,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.5,
+      "sample": 100
+     },
+     {
+      "average": 0.5,
+      "p50": 0.5,
+      "p95": 0.6,
+      "p99": 1.7,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.7,
+      "sample": 100
+     }
+    ]
+   },
+   "phase_b": {
+    "windows": 10,
+    "ticks_approx": 1000,
+    "average": 0.67,
+    "p50": 0.64,
+    "p95": 0.9,
+    "p99": 1.41,
+    "worst_p99": 3.7,
+    "raw": [
+     {
+      "average": 0.9,
+      "p50": 0.8,
+      "p95": 1.2,
+      "p99": 3.7,
+      "sample": 100
+     },
+     {
+      "average": 0.9,
+      "p50": 0.8,
+      "p95": 1.6,
+      "p99": 2.6,
+      "sample": 100
+     },
+     {
+      "average": 0.6,
+      "p50": 0.6,
+      "p95": 0.8,
+      "p99": 0.9,
+      "sample": 100
+     },
+     {
+      "average": 0.6,
+      "p50": 0.6,
+      "p95": 0.7,
+      "p99": 0.8,
+      "sample": 100
+     },
+     {
+      "average": 0.6,
+      "p50": 0.6,
+      "p95": 0.7,
+      "p99": 0.9,
+      "sample": 100
+     },
+     {
+      "average": 0.6,
+      "p50": 0.6,
+      "p95": 0.8,
+      "p99": 0.9,
+      "sample": 100
+     },
+     {
+      "average": 0.7,
+      "p50": 0.6,
+      "p95": 0.9,
+      "p99": 1.1,
+      "sample": 100
+     },
+     {
+      "average": 0.6,
+      "p50": 0.6,
+      "p95": 0.8,
+      "p99": 0.9,
+      "sample": 100
+     },
+     {
+      "average": 0.6,
+      "p50": 0.6,
+      "p95": 0.7,
+      "p99": 0.7,
+      "sample": 100
+     },
+     {
+      "average": 0.6,
+      "p50": 0.6,
+      "p95": 0.8,
+      "p99": 1.6,
+      "sample": 100
+     }
+    ]
+   },
+   "status_a": {
+    "tps": 20.000526037835424,
+    "mspt": {
+     "average": 0.408166,
+     "p50": 0.375998,
+     "p95": 0.531526,
+     "p99": 0.66978
+    },
+    "chunks": 0,
+    "paused": false,
+    "levels": [
+     {
+      "chunks": 0,
+      "dimension": "minecraft:overworld",
+      "entities": 0
+     }
+    ]
+   },
+   "status_b": {
+    "tps": 20.000037765727875,
+    "mspt": {
+     "average": 0.625093,
+     "p50": 0.588264,
+     "p95": 0.79034,
+     "p99": 1.646856
+    },
+    "chunks": 169,
+    "paused": false,
+    "levels": [
+     {
+      "chunks": 169,
+      "dimension": "minecraft:overworld",
+      "entities": 7
+     }
+    ]
+   },
+   "forceload_chunks": 81,
+   "end_engine": {
+    "engine_pid": 752657,
+    "rss_mib": 460.69,
+    "hwm_mib": 487.6,
+    "pss_mib": 457.16,
+    "pss_anon_mib": 385.7,
+    "supervisor_rss_mib": 7.09
+   },
+   "paused_seen": false,
+   "exit": 0,
+   "wall_s": 144.05,
+   "services_audit": {
+    "engine": "sunrise-0mod",
+    "ok": true,
+    "match_count": 1,
+    "blocked_count": 1,
+    "blocked_lines": [
+     "Failed to request Minecraft Services public key"
+    ],
+    "suspicious_lines": []
+   },
+   "load1": 7.04
+  },
+  {
+   "done": {
+    "ms": 3179.2,
+    "server_s": 1.061
+   },
+   "done_1s": {
+    "engine_pid": 1066297,
+    "rss_mib": 399.89,
+    "hwm_mib": 430.41,
+    "pss_mib": 396.37,
+    "pss_anon_mib": 327.27,
+    "supervisor_rss_mib": 6.55
+   },
+   "idle_60s": {
+    "engine_pid": 1066297,
+    "rss_mib": 400.12,
+    "hwm_mib": 430.41,
+    "pss_mib": 396.57,
+    "pss_anon_mib": 327.16,
+    "supervisor_rss_mib": 6.69,
+    "at_s": 60.0
+   },
+   "phase_a": {
+    "windows": 10,
+    "ticks_approx": 1000,
+    "average": 0.4,
+    "p50": 0.4,
+    "p95": 0.5,
+    "p99": 0.62,
+    "worst_p99": 0.9,
+    "raw": [
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.7,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.6,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.5,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.5,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.6,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.9,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.6,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.6,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.6,
+      "sample": 100
+     },
+     {
+      "average": 0.4,
+      "p50": 0.4,
+      "p95": 0.5,
+      "p99": 0.6,
+      "sample": 100
+     }
+    ]
+   },
+   "phase_b": {
+    "windows": 10,
+    "ticks_approx": 1000,
+    "average": 0.6,
+    "p50": 0.6,
+    "p95": 0.76,
+    "p99": 1.04,
+    "worst_p99": 1.4,
+    "raw": [
+     {
+      "average": 0.6,
+      "p50": 0.6,
+      "p95": 0.8,
+      "p99": 1.2,
+      "sample": 100
+     },
+     {
+      "average": 0.6,
+      "p50": 0.6,
+      "p95": 0.7,
+      "p99": 1.2,
+      "sample": 100
+     },
+     {
+      "average": 0.6,
+      "p50": 0.6,
+      "p95": 0.8,
+      "p99": 1.4,
+      "sample": 100
+     },
+     {
+      "average": 0.6,
+      "p50": 0.6,
+      "p95": 0.8,
+      "p99": 0.8,
+      "sample": 100
+     },
+     {
+      "average": 0.6,
+      "p50": 0.6,
+      "p95": 0.7,
+      "p99": 0.8,
+      "sample": 100
+     },
+     {
+      "average": 0.6,
+      "p50": 0.6,
+      "p95": 0.7,
+      "p99": 0.8,
+      "sample": 100
+     },
+     {
+      "average": 0.6,
+      "p50": 0.6,
+      "p95": 0.8,
+      "p99": 1.3,
+      "sample": 100
+     },
+     {
+      "average": 0.6,
+      "p50": 0.6,
+      "p95": 0.8,
+      "p99": 1.0,
+      "sample": 100
+     },
+     {
+      "average": 0.6,
+      "p50": 0.6,
+      "p95": 0.8,
+      "p99": 1.1,
+      "sample": 100
+     },
+     {
+      "average": 0.6,
+      "p50": 0.6,
+      "p95": 0.7,
+      "p99": 0.8,
+      "sample": 100
+     }
+    ]
+   },
+   "status_a": {
+    "tps": 20.000171141464456,
+    "mspt": {
+     "average": 0.417082,
+     "p50": 0.409762,
+     "p95": 0.498982,
+     "p99": 0.570158
+    },
+    "chunks": 0,
+    "paused": false,
+    "levels": [
+     {
+      "chunks": 0,
+      "dimension": "minecraft:overworld",
+      "entities": 0
+     }
+    ]
+   },
+   "status_b": {
+    "tps": 20.000615626949244,
+    "mspt": {
+     "average": 0.567865,
+     "p50": 0.562534,
+     "p95": 0.668626,
+     "p99": 0.767354
+    },
+    "chunks": 169,
+    "paused": false,
+    "levels": [
+     {
+      "chunks": 169,
+      "dimension": "minecraft:overworld",
+      "entities": 7
+     }
+    ]
+   },
+   "forceload_chunks": 81,
+   "end_engine": {
+    "engine_pid": 1066297,
+    "rss_mib": 462.89,
+    "hwm_mib": 488.34,
+    "pss_mib": 459.35,
+    "pss_anon_mib": 387.33,
+    "supervisor_rss_mib": 7.29
+   },
+   "paused_seen": false,
+   "exit": 0,
+   "wall_s": 144.13,
+   "services_audit": {
+    "engine": "sunrise-0mod",
+    "ok": true,
+    "match_count": 1,
+    "blocked_count": 1,
+    "blocked_lines": [
+     "Failed to request Minecraft Services public key"
+    ],
+    "suspicious_lines": []
+   },
+   "load1": 7.21
+  }
+ ],
+ "integrated_sunrise_decaf": null,
+ "decaf": {
+  "fabric-api/cold": [
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "entrypoints": 19,
+    "failed": 1,
+    "counted": 42,
+    "refusals": 0,
+    "registrations": 0,
+    "mixin_woven": 0,
+    "total_ms": 1045.6234339999999,
+    "resolve_ms": 97.849705,
+    "jvm_create_ms": 38.792637,
+    "open_ms": 370.81692300000003,
+    "entry_ms": 202.050233,
+    "loader_ms": 43.649802,
+    "mixin_select_ms": 178.17134900000002,
+    "shim_parent_ms": 12.201543,
+    "missing_ms": 0.0,
+    "lookup_ms": 1.332839,
+    "weave_ms": 0.425037,
+    "rewrite_ms": 102.186245,
+    "define_ms": 1.117543,
+    "run_ms": 84.787026,
+    "parent_loads": 92,
+    "mod_defines": 11,
+    "classes_loaded": 4581,
+    "cache_hits": 0,
+    "classes_transformed": 8,
+    "rss_after_vm_mib": 42.28515625,
+    "rss_after_entry_mib": 134.12109375,
+    "peak_rss_mib": 135.63671875,
+    "rss_before_vm_mib": 4.71484375,
+    "heap_after_gc_mib": 10.793708801269531,
+    "heap_committed_mib": 28.15234375,
+    "malloc_mib": 18.139175415039062,
+    "rss_after_gc_mib": 121.21484375,
+    "metaspace_mib": 15.203598022460938,
+    "class_space_mib": 3.5012435913085938,
+    "code_cache_mib": 6.5263671875,
+    "wall_s": 1.0997577731031924,
+    "archive_ok": true,
+    "gc_count": 15,
+    "gc_full_count": 0,
+    "gc_total_ms": 33.869,
+    "gc_max_ms": 3.473,
+    "trim_ms": 15.742,
+    "committed_after_trim_mib": 22,
+    "load1": 2.49169921875,
+    "error": null,
+    "stage": null,
+    "booted": true
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "entrypoints": 19,
+    "failed": 1,
+    "counted": 42,
+    "refusals": 0,
+    "registrations": 0,
+    "mixin_woven": 0,
+    "total_ms": 1075.907896,
+    "resolve_ms": 102.727007,
+    "jvm_create_ms": 30.455759,
+    "open_ms": 400.01534100000003,
+    "entry_ms": 207.57702999999992,
+    "loader_ms": 50.829298,
+    "mixin_select_ms": 191.746869,
+    "shim_parent_ms": 12.475581,
+    "missing_ms": 0.0,
+    "lookup_ms": 3.689822,
+    "weave_ms": 0.472012,
+    "rewrite_ms": 100.706939,
+    "define_ms": 1.252933,
+    "run_ms": 88.97974299999991,
+    "parent_loads": 92,
+    "mod_defines": 11,
+    "classes_loaded": 4579,
+    "cache_hits": 0,
+    "classes_transformed": 8,
+    "rss_after_vm_mib": 40.58984375,
+    "rss_after_entry_mib": 133.203125,
+    "peak_rss_mib": 134.4453125,
+    "rss_before_vm_mib": 4.68359375,
+    "heap_after_gc_mib": 10.25286865234375,
+    "heap_committed_mib": 28.28125,
+    "malloc_mib": 18.426177978515625,
+    "rss_after_gc_mib": 119.44140625,
+    "metaspace_mib": 15.200881958007812,
+    "class_space_mib": 3.4992599487304688,
+    "code_cache_mib": 5.9755859375,
+    "wall_s": 1.1320114089176059,
+    "archive_ok": true,
+    "gc_count": 15,
+    "gc_full_count": 0,
+    "gc_total_ms": 34.803,
+    "gc_max_ms": 3.814,
+    "trim_ms": 16.672,
+    "committed_after_trim_mib": 21,
+    "load1": 7.03564453125,
+    "error": null,
+    "stage": null,
+    "booted": true
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "entrypoints": 19,
+    "failed": 1,
+    "counted": 42,
+    "refusals": 0,
+    "registrations": 0,
+    "mixin_woven": 0,
+    "total_ms": 1189.9048599999999,
+    "resolve_ms": 109.819272,
+    "jvm_create_ms": 26.403104,
+    "open_ms": 434.151521,
+    "entry_ms": 220.93167300000005,
+    "loader_ms": 52.664747,
+    "mixin_select_ms": 201.465917,
+    "shim_parent_ms": 8.509952,
+    "missing_ms": 0.0,
+    "lookup_ms": 1.479378,
+    "weave_ms": 0.446042,
+    "rewrite_ms": 111.582379,
+    "define_ms": 1.25815,
+    "run_ms": 97.65577200000004,
+    "parent_loads": 92,
+    "mod_defines": 11,
+    "classes_loaded": 4580,
+    "cache_hits": 0,
+    "classes_transformed": 8,
+    "rss_after_vm_mib": 40.640625,
+    "rss_after_entry_mib": 132.953125,
+    "peak_rss_mib": 134.22265625,
+    "rss_before_vm_mib": 4.72265625,
+    "heap_after_gc_mib": 10.254508972167969,
+    "heap_committed_mib": 28.3359375,
+    "malloc_mib": 18.340347290039062,
+    "rss_after_gc_mib": 119.12890625,
+    "metaspace_mib": 15.202613830566406,
+    "class_space_mib": 3.5007400512695312,
+    "code_cache_mib": 6.53173828125,
+    "wall_s": 1.2533030698541552,
+    "archive_ok": true,
+    "gc_count": 15,
+    "gc_full_count": 0,
+    "gc_total_ms": 39.754,
+    "gc_max_ms": 4.134,
+    "trim_ms": 17.244,
+    "committed_after_trim_mib": 21,
+    "load1": 7.2060546875,
+    "error": null,
+    "stage": null,
+    "booted": true
+   }
+  ],
+  "fabric-api/warm": [
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "entrypoints": 19,
+    "failed": 1,
+    "counted": 42,
+    "refusals": 0,
+    "registrations": 0,
+    "mixin_woven": 0,
+    "total_ms": 1036.353584,
+    "resolve_ms": 95.884497,
+    "jvm_create_ms": 16.472016999999997,
+    "open_ms": 400.917102,
+    "entry_ms": 210.13144499999999,
+    "loader_ms": 36.373183,
+    "mixin_select_ms": 212.314188,
+    "shim_parent_ms": 12.800717,
+    "missing_ms": 0.0,
+    "lookup_ms": 1.5363,
+    "weave_ms": 0.439738,
+    "rewrite_ms": 95.295573,
+    "define_ms": 1.33866,
+    "run_ms": 98.72045699999998,
+    "parent_loads": 92,
+    "mod_defines": 11,
+    "classes_loaded": 4579,
+    "cache_hits": 0,
+    "classes_transformed": 8,
+    "rss_after_vm_mib": 42.35546875,
+    "rss_after_entry_mib": 134.82421875,
+    "peak_rss_mib": 136.01171875,
+    "rss_before_vm_mib": 4.73828125,
+    "heap_after_gc_mib": 10.253875732421875,
+    "heap_committed_mib": 28.2734375,
+    "malloc_mib": 18.38043212890625,
+    "rss_after_gc_mib": 121.046875,
+    "metaspace_mib": 15.200775146484375,
+    "class_space_mib": 3.4992599487304688,
+    "code_cache_mib": 7.085205078125,
+    "wall_s": 1.0906311250291765,
+    "archive_ok": true,
+    "gc_count": 15,
+    "gc_full_count": 0,
+    "gc_total_ms": 39.749,
+    "gc_max_ms": 4.049,
+    "trim_ms": 23.077,
+    "committed_after_trim_mib": 21,
+    "load1": 2.93310546875,
+    "error": null,
+    "stage": null,
+    "booted": true
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "entrypoints": 19,
+    "failed": 1,
+    "counted": 42,
+    "refusals": 0,
+    "registrations": 0,
+    "mixin_woven": 0,
+    "total_ms": 1060.373947,
+    "resolve_ms": 99.29834799999999,
+    "jvm_create_ms": 19.825651999999998,
+    "open_ms": 400.852188,
+    "entry_ms": 195.67898099999996,
+    "loader_ms": 39.986144,
+    "mixin_select_ms": 195.46769600000002,
+    "shim_parent_ms": 8.134088,
+    "missing_ms": 0.0,
+    "lookup_ms": 1.4489079999999999,
+    "weave_ms": 0.458587,
+    "rewrite_ms": 90.480623,
+    "define_ms": 1.141067,
+    "run_ms": 94.01570799999998,
+    "parent_loads": 92,
+    "mod_defines": 11,
+    "classes_loaded": 4581,
+    "cache_hits": 0,
+    "classes_transformed": 8,
+    "rss_after_vm_mib": 40.6875,
+    "rss_after_entry_mib": 132.87890625,
+    "peak_rss_mib": 133.90234375,
+    "rss_before_vm_mib": 4.66015625,
+    "heap_after_gc_mib": 10.25341796875,
+    "heap_committed_mib": 28.109375,
+    "malloc_mib": 18.511138916015625,
+    "rss_after_gc_mib": 119.28125,
+    "metaspace_mib": 15.203704833984375,
+    "class_space_mib": 3.5012435913085938,
+    "code_cache_mib": 7.0885009765625,
+    "wall_s": 1.1112221609801054,
+    "archive_ok": true,
+    "gc_count": 15,
+    "gc_full_count": 0,
+    "gc_total_ms": 38.705,
+    "gc_max_ms": 3.95,
+    "trim_ms": 17.937,
+    "committed_after_trim_mib": 21,
+    "load1": 7.03564453125,
+    "error": null,
+    "stage": null,
+    "booted": true
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "entrypoints": 19,
+    "failed": 1,
+    "counted": 42,
+    "refusals": 0,
+    "registrations": 0,
+    "mixin_woven": 0,
+    "total_ms": 960.657297,
+    "resolve_ms": 90.699287,
+    "jvm_create_ms": 17.855974,
+    "open_ms": 361.699785,
+    "entry_ms": 187.35245600000007,
+    "loader_ms": 34.548687,
+    "mixin_select_ms": 183.626957,
+    "shim_parent_ms": 11.501504,
+    "missing_ms": 0.0,
+    "lookup_ms": 3.687322,
+    "weave_ms": 0.504974,
+    "rewrite_ms": 85.481459,
+    "define_ms": 1.350772,
+    "run_ms": 84.82642500000007,
+    "parent_loads": 92,
+    "mod_defines": 11,
+    "classes_loaded": 4581,
+    "cache_hits": 0,
+    "classes_transformed": 8,
+    "rss_after_vm_mib": 40.55859375,
+    "rss_after_entry_mib": 133.0625,
+    "peak_rss_mib": 134.67578125,
+    "rss_before_vm_mib": 4.68359375,
+    "heap_after_gc_mib": 10.2547607421875,
+    "heap_committed_mib": 28.125,
+    "malloc_mib": 18.517578125,
+    "rss_after_gc_mib": 119.34765625,
+    "metaspace_mib": 15.203773498535156,
+    "class_space_mib": 3.5012435913085938,
+    "code_cache_mib": 5.9735107421875,
+    "wall_s": 1.0096951839514077,
+    "archive_ok": true,
+    "gc_count": 15,
+    "gc_full_count": 0,
+    "gc_total_ms": 38.277,
+    "gc_max_ms": 4.332,
+    "trim_ms": 17.275,
+    "committed_after_trim_mib": 21,
+    "load1": 7.2060546875,
+    "error": null,
+    "stage": null,
+    "booted": true
+   }
+  ],
+  "settled-186/cold": [
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "entrypoints": 194,
+    "failed": 110,
+    "counted": 997,
+    "refusals": 40,
+    "registrations": 9,
+    "mixin_woven": 0,
+    "total_ms": 9921.279043,
+    "resolve_ms": 3459.231166,
+    "jvm_create_ms": 19.005429,
+    "open_ms": 1386.907981,
+    "entry_ms": 4529.689109999999,
+    "loader_ms": 220.123332,
+    "mixin_select_ms": 794.6699160000001,
+    "shim_parent_ms": 95.869974,
+    "missing_ms": 0.609198,
+    "lookup_ms": 199.96077300000002,
+    "weave_ms": 104.238572,
+    "rewrite_ms": 2426.768469,
+    "define_ms": 431.455037,
+    "run_ms": 1270.7870869999992,
+    "parent_loads": 927,
+    "mod_defines": 3650,
+    "classes_loaded": 12373,
+    "cache_hits": 2,
+    "classes_transformed": 2316,
+    "rss_after_vm_mib": 42.49609375,
+    "rss_after_entry_mib": 408.5234375,
+    "peak_rss_mib": 413.671875,
+    "rss_before_vm_mib": 4.81640625,
+    "heap_after_gc_mib": 26.178749084472656,
+    "heap_committed_mib": 131.53515625,
+    "malloc_mib": 97.6090087890625,
+    "rss_after_gc_mib": 312.59375,
+    "metaspace_mib": 48.571998596191406,
+    "class_space_mib": 11.544990539550781,
+    "code_cache_mib": 10.95947265625,
+    "wall_s": 10.072211939841509,
+    "archive_ok": true,
+    "gc_count": 230,
+    "gc_full_count": 3,
+    "gc_total_ms": 667.264,
+    "gc_max_ms": 78.162,
+    "trim_ms": 75.226,
+    "committed_after_trim_mib": 44,
+    "load1": 2.86962890625,
+    "error": null,
+    "stage": null,
+    "booted": true
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "entrypoints": 194,
+    "failed": 110,
+    "counted": 997,
+    "refusals": 40,
+    "registrations": 9,
+    "mixin_woven": 0,
+    "total_ms": 15900.985776000001,
+    "resolve_ms": 3892.8717260000003,
+    "jvm_create_ms": 17.757492,
+    "open_ms": 1602.0607579999999,
+    "entry_ms": 9867.470473,
+    "loader_ms": 247.242346,
+    "mixin_select_ms": 872.202226,
+    "shim_parent_ms": 179.226573,
+    "missing_ms": 1.155953,
+    "lookup_ms": 471.81333100000006,
+    "weave_ms": 402.222407,
+    "rewrite_ms": 4944.261108,
+    "define_ms": 937.104952,
+    "run_ms": 2931.686149,
+    "parent_loads": 927,
+    "mod_defines": 3650,
+    "classes_loaded": 12318,
+    "cache_hits": 2,
+    "classes_transformed": 2316,
+    "rss_after_vm_mib": 40.8984375,
+    "rss_after_entry_mib": 365.69140625,
+    "peak_rss_mib": 382.6953125,
+    "rss_before_vm_mib": 4.75,
+    "heap_after_gc_mib": 25.775405883789062,
+    "heap_committed_mib": 122.96875,
+    "malloc_mib": 88.57723999023438,
+    "rss_after_gc_mib": 277.7109375,
+    "metaspace_mib": 48.41358184814453,
+    "class_space_mib": 11.518272399902344,
+    "code_cache_mib": 10.4375,
+    "wall_s": 16.092680453089997,
+    "archive_ok": true,
+    "gc_count": 230,
+    "gc_full_count": 3,
+    "gc_total_ms": 1219.08,
+    "gc_max_ms": 186.627,
+    "trim_ms": 98.13,
+    "committed_after_trim_mib": 43,
+    "load1": 9.689453125,
+    "error": null,
+    "stage": null,
+    "booted": true
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "entrypoints": 194,
+    "failed": 110,
+    "counted": 997,
+    "refusals": 40,
+    "registrations": 9,
+    "mixin_woven": 0,
+    "total_ms": 10896.563485,
+    "resolve_ms": 3673.8384690000003,
+    "jvm_create_ms": 16.209992999999997,
+    "open_ms": 1599.752389,
+    "entry_ms": 5008.007669,
+    "loader_ms": 265.832896,
+    "mixin_select_ms": 892.700658,
+    "shim_parent_ms": 111.952048,
+    "missing_ms": 0.725367,
+    "lookup_ms": 215.76019300000002,
+    "weave_ms": 124.468718,
+    "rewrite_ms": 2679.482864,
+    "define_ms": 345.964728,
+    "run_ms": 1529.6537509999994,
+    "parent_loads": 927,
+    "mod_defines": 3650,
+    "classes_loaded": 12368,
+    "cache_hits": 2,
+    "classes_transformed": 2316,
+    "rss_after_vm_mib": 40.75,
+    "rss_after_entry_mib": 376.0078125,
+    "peak_rss_mib": 387.984375,
+    "rss_before_vm_mib": 4.6484375,
+    "heap_after_gc_mib": 26.176834106445312,
+    "heap_committed_mib": 122.60546875,
+    "malloc_mib": 88.5987548828125,
+    "rss_after_gc_mib": 289.015625,
+    "metaspace_mib": 48.56629943847656,
+    "class_space_mib": 11.541999816894531,
+    "code_cache_mib": 10.4156494140625,
+    "wall_s": 11.04582631518133,
+    "archive_ok": true,
+    "gc_count": 231,
+    "gc_full_count": 3,
+    "gc_total_ms": 707.656,
+    "gc_max_ms": 91.84,
+    "trim_ms": 73.851,
+    "committed_after_trim_mib": 44,
+    "load1": 8.13232421875,
+    "error": null,
+    "stage": null,
+    "booted": true
+   }
+  ],
+  "settled-186/warm": [
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "entrypoints": 194,
+    "failed": 110,
+    "counted": 997,
+    "refusals": 40,
+    "registrations": 9,
+    "mixin_woven": 0,
+    "total_ms": 9704.743406,
+    "resolve_ms": 3246.9606350000004,
+    "jvm_create_ms": 18.31961,
+    "open_ms": 1427.224232,
+    "entry_ms": 4527.457666999999,
+    "loader_ms": 245.980868,
+    "mixin_select_ms": 762.772841,
+    "shim_parent_ms": 90.741219,
+    "missing_ms": 0.655158,
+    "lookup_ms": 204.284983,
+    "weave_ms": 105.282001,
+    "rewrite_ms": 2428.147815,
+    "define_ms": 340.284025,
+    "run_ms": 1358.062465999999,
+    "parent_loads": 927,
+    "mod_defines": 3650,
+    "classes_loaded": 12354,
+    "cache_hits": 2,
+    "classes_transformed": 2316,
+    "rss_after_vm_mib": 40.65234375,
+    "rss_after_entry_mib": 387.5546875,
+    "peak_rss_mib": 390.328125,
+    "rss_before_vm_mib": 4.75390625,
+    "heap_after_gc_mib": 26.179550170898438,
+    "heap_committed_mib": 122.30078125,
+    "malloc_mib": 99.64981079101562,
+    "rss_after_gc_mib": 300.86328125,
+    "metaspace_mib": 48.47583770751953,
+    "class_space_mib": 11.537376403808594,
+    "code_cache_mib": 12.05078125,
+    "wall_s": 9.84697868512012,
+    "archive_ok": true,
+    "gc_count": 231,
+    "gc_full_count": 3,
+    "gc_total_ms": 666.253,
+    "gc_max_ms": 94.398,
+    "trim_ms": 69.057,
+    "committed_after_trim_mib": 44,
+    "load1": 3.27783203125,
+    "error": null,
+    "stage": null,
+    "booted": true
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "entrypoints": 194,
+    "failed": 110,
+    "counted": 997,
+    "refusals": 40,
+    "registrations": 9,
+    "mixin_woven": 0,
+    "total_ms": 11964.444949,
+    "resolve_ms": 4376.891097,
+    "jvm_create_ms": 19.355543,
+    "open_ms": 1790.4330710000002,
+    "entry_ms": 5119.697986,
+    "loader_ms": 276.026521,
+    "mixin_select_ms": 986.826926,
+    "shim_parent_ms": 148.631616,
+    "missing_ms": 0.740281,
+    "lookup_ms": 230.052553,
+    "weave_ms": 212.870267,
+    "rewrite_ms": 2804.599951,
+    "define_ms": 358.11924,
+    "run_ms": 1364.6840779999998,
+    "parent_loads": 927,
+    "mod_defines": 3650,
+    "classes_loaded": 12362,
+    "cache_hits": 2,
+    "classes_transformed": 2316,
+    "rss_after_vm_mib": 40.78125,
+    "rss_after_entry_mib": 373.4375,
+    "peak_rss_mib": 384.1328125,
+    "rss_before_vm_mib": 4.87890625,
+    "heap_after_gc_mib": 26.193634033203125,
+    "heap_committed_mib": 123.08984375,
+    "malloc_mib": 88.64089965820312,
+    "rss_after_gc_mib": 286.046875,
+    "metaspace_mib": 48.55445098876953,
+    "class_space_mib": 11.541404724121094,
+    "code_cache_mib": 11.53564453125,
+    "wall_s": 12.11825263616629,
+    "archive_ok": true,
+    "gc_count": 231,
+    "gc_full_count": 3,
+    "gc_total_ms": 701.823,
+    "gc_max_ms": 80.952,
+    "trim_ms": 78.552,
+    "committed_after_trim_mib": 44,
+    "load1": 10.14697265625,
+    "error": null,
+    "stage": null,
+    "booted": true
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "entrypoints": 194,
+    "failed": 110,
+    "counted": 997,
+    "refusals": 40,
+    "registrations": 9,
+    "mixin_woven": 0,
+    "total_ms": 10308.112297,
+    "resolve_ms": 3364.3343250000003,
+    "jvm_create_ms": 17.014818,
+    "open_ms": 1475.439183,
+    "entry_ms": 4921.91706,
+    "loader_ms": 232.121245,
+    "mixin_select_ms": 851.6533099999999,
+    "shim_parent_ms": 97.053574,
+    "missing_ms": 0.727732,
+    "lookup_ms": 238.174795,
+    "weave_ms": 121.171771,
+    "rewrite_ms": 2587.396123,
+    "define_ms": 342.703198,
+    "run_ms": 1534.6898669999996,
+    "parent_loads": 927,
+    "mod_defines": 3650,
+    "classes_loaded": 12370,
+    "cache_hits": 2,
+    "classes_transformed": 2316,
+    "rss_after_vm_mib": 42.43359375,
+    "rss_after_entry_mib": 381.5546875,
+    "peak_rss_mib": 398.109375,
+    "rss_before_vm_mib": 4.8046875,
+    "heap_after_gc_mib": 26.178665161132812,
+    "heap_committed_mib": 122.7421875,
+    "malloc_mib": 83.84323120117188,
+    "rss_after_gc_mib": 294.4609375,
+    "metaspace_mib": 48.57530975341797,
+    "class_space_mib": 11.541053771972656,
+    "code_cache_mib": 10.4208984375,
+    "wall_s": 10.455666697118431,
+    "archive_ok": true,
+    "gc_count": 232,
+    "gc_full_count": 3,
+    "gc_total_ms": 690.938,
+    "gc_max_ms": 87.674,
+    "trim_ms": 72.495,
+    "committed_after_trim_mib": 44,
+    "load1": 9.0830078125,
+    "error": null,
+    "stage": null,
+    "booted": true
+   }
+  ],
+  "greedy-188/cold": [
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "entrypoints": 197,
+    "failed": 112,
+    "counted": 1000,
+    "refusals": 41,
+    "registrations": 9,
+    "mixin_woven": 0,
+    "total_ms": 9959.087658,
+    "resolve_ms": 3084.74822,
+    "jvm_create_ms": 17.055079,
+    "open_ms": 1540.715927,
+    "entry_ms": 4809.206354999999,
+    "loader_ms": 265.825537,
+    "mixin_select_ms": 840.218708,
+    "shim_parent_ms": 99.843229,
+    "missing_ms": 0.644646,
+    "lookup_ms": 216.972368,
+    "weave_ms": 110.285007,
+    "rewrite_ms": 2591.657792,
+    "define_ms": 413.899925,
+    "run_ms": 1375.9033879999993,
+    "parent_loads": 927,
+    "mod_defines": 3656,
+    "classes_loaded": 12374,
+    "cache_hits": 2,
+    "classes_transformed": 2319,
+    "rss_after_vm_mib": 42.34375,
+    "rss_after_entry_mib": 397.1875,
+    "peak_rss_mib": 400.4453125,
+    "rss_before_vm_mib": 4.73046875,
+    "heap_after_gc_mib": 26.2156982421875,
+    "heap_committed_mib": 122.80078125,
+    "malloc_mib": 98.791015625,
+    "rss_after_gc_mib": 310.01953125,
+    "metaspace_mib": 48.581871032714844,
+    "class_space_mib": 11.564933776855469,
+    "code_cache_mib": 10.962646484375,
+    "wall_s": 10.142977453069761,
+    "archive_ok": true,
+    "gc_count": 231,
+    "gc_full_count": 3,
+    "gc_total_ms": 683.377,
+    "gc_max_ms": 95.078,
+    "trim_ms": 92.62,
+    "committed_after_trim_mib": 44,
+    "load1": 3.38916015625,
+    "error": null,
+    "stage": null,
+    "booted": true
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "entrypoints": 197,
+    "failed": 112,
+    "counted": 1000,
+    "refusals": 41,
+    "registrations": 9,
+    "mixin_woven": 0,
+    "total_ms": 10843.07335,
+    "resolve_ms": 3768.697731,
+    "jvm_create_ms": 17.587145,
+    "open_ms": 1503.072883,
+    "entry_ms": 5003.699837,
+    "loader_ms": 234.835639,
+    "mixin_select_ms": 867.748441,
+    "shim_parent_ms": 139.652104,
+    "missing_ms": 0.659336,
+    "lookup_ms": 236.255459,
+    "weave_ms": 125.926781,
+    "rewrite_ms": 2653.338779,
+    "define_ms": 437.900929,
+    "run_ms": 1409.966449,
+    "parent_loads": 927,
+    "mod_defines": 3656,
+    "classes_loaded": 12357,
+    "cache_hits": 2,
+    "classes_transformed": 2319,
+    "rss_after_vm_mib": 40.6640625,
+    "rss_after_entry_mib": 385.0078125,
+    "peak_rss_mib": 397.0703125,
+    "rss_before_vm_mib": 4.71484375,
+    "heap_after_gc_mib": 26.227867126464844,
+    "heap_committed_mib": 122.41796875,
+    "malloc_mib": 88.85580444335938,
+    "rss_after_gc_mib": 298.32421875,
+    "metaspace_mib": 48.55017852783203,
+    "class_space_mib": 11.544181823730469,
+    "code_cache_mib": 10.4390869140625,
+    "wall_s": 10.994449486024678,
+    "archive_ok": true,
+    "gc_count": 232,
+    "gc_full_count": 3,
+    "gc_total_ms": 677.138,
+    "gc_max_ms": 89.182,
+    "trim_ms": 73.581,
+    "committed_after_trim_mib": 44,
+    "load1": 9.65625,
+    "error": null,
+    "stage": null,
+    "booted": true
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "entrypoints": 197,
+    "failed": 112,
+    "counted": 1000,
+    "refusals": 41,
+    "registrations": 9,
+    "mixin_woven": 0,
+    "total_ms": 11500.219903,
+    "resolve_ms": 3556.4574119999997,
+    "jvm_create_ms": 21.77381,
+    "open_ms": 1599.8897699999998,
+    "entry_ms": 5812.400312000001,
+    "loader_ms": 240.855972,
+    "mixin_select_ms": 908.6709599999999,
+    "shim_parent_ms": 110.60169,
+    "missing_ms": 0.722873,
+    "lookup_ms": 274.480448,
+    "weave_ms": 161.398613,
+    "rewrite_ms": 3069.685389,
+    "define_ms": 467.691129,
+    "run_ms": 1727.8201700000004,
+    "parent_loads": 927,
+    "mod_defines": 3656,
+    "classes_loaded": 12356,
+    "cache_hits": 2,
+    "classes_transformed": 2319,
+    "rss_after_vm_mib": 42.3515625,
+    "rss_after_entry_mib": 387.5390625,
+    "peak_rss_mib": 398.5703125,
+    "rss_before_vm_mib": 4.84765625,
+    "heap_after_gc_mib": 26.187950134277344,
+    "heap_committed_mib": 122.5703125,
+    "malloc_mib": 89.01943969726562,
+    "rss_after_gc_mib": 300.5859375,
+    "metaspace_mib": 48.50152587890625,
+    "class_space_mib": 11.549034118652344,
+    "code_cache_mib": 10.4010009765625,
+    "wall_s": 11.6608510769438,
+    "archive_ok": true,
+    "gc_count": 231,
+    "gc_full_count": 3,
+    "gc_total_ms": 799.665,
+    "gc_max_ms": 111.905,
+    "trim_ms": 76.26,
+    "committed_after_trim_mib": 44,
+    "load1": 10.15576171875,
+    "error": null,
+    "stage": null,
+    "booted": true
+   }
+  ],
+  "greedy-188/warm": [
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "entrypoints": 197,
+    "failed": 112,
+    "counted": 1000,
+    "refusals": 41,
+    "registrations": 9,
+    "mixin_woven": 0,
+    "total_ms": 10329.657371,
+    "resolve_ms": 3485.47436,
+    "jvm_create_ms": 28.048014,
+    "open_ms": 1502.0634440000001,
+    "entry_ms": 4795.972616,
+    "loader_ms": 214.810307,
+    "mixin_select_ms": 879.050105,
+    "shim_parent_ms": 139.17819,
+    "missing_ms": 0.698181,
+    "lookup_ms": 220.794683,
+    "weave_ms": 202.24924,
+    "rewrite_ms": 2574.645299,
+    "define_ms": 322.06388,
+    "run_ms": 1336.343143,
+    "parent_loads": 927,
+    "mod_defines": 3656,
+    "classes_loaded": 12358,
+    "cache_hits": 2,
+    "classes_transformed": 2319,
+    "rss_after_vm_mib": 40.75,
+    "rss_after_entry_mib": 383.1640625,
+    "peak_rss_mib": 402.81640625,
+    "rss_before_vm_mib": 4.73046875,
+    "heap_after_gc_mib": 26.2286376953125,
+    "heap_committed_mib": 122.78515625,
+    "malloc_mib": 84.13409423828125,
+    "rss_after_gc_mib": 296.16796875,
+    "metaspace_mib": 48.56474304199219,
+    "class_space_mib": 11.543205261230469,
+    "code_cache_mib": 10.9990234375,
+    "wall_s": 10.479772236896679,
+    "archive_ok": true,
+    "gc_count": 230,
+    "gc_full_count": 3,
+    "gc_total_ms": 676.016,
+    "gc_max_ms": 90.243,
+    "trim_ms": 67.593,
+    "committed_after_trim_mib": 44,
+    "load1": 3.17529296875,
+    "error": null,
+    "stage": null,
+    "booted": true
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "entrypoints": 197,
+    "failed": 112,
+    "counted": 1000,
+    "refusals": 41,
+    "registrations": 9,
+    "mixin_woven": 0,
+    "total_ms": 11078.583618,
+    "resolve_ms": 3478.175742,
+    "jvm_create_ms": 16.490138,
+    "open_ms": 1492.4585450000002,
+    "entry_ms": 5583.262181,
+    "loader_ms": 234.218139,
+    "mixin_select_ms": 849.73827,
+    "shim_parent_ms": 118.811237,
+    "missing_ms": 0.762237,
+    "lookup_ms": 258.291766,
+    "weave_ms": 161.898821,
+    "rewrite_ms": 2944.113253,
+    "define_ms": 496.431664,
+    "run_ms": 1602.953203,
+    "parent_loads": 927,
+    "mod_defines": 3656,
+    "classes_loaded": 12374,
+    "cache_hits": 2,
+    "classes_transformed": 2319,
+    "rss_after_vm_mib": 40.65625,
+    "rss_after_entry_mib": 382.04296875,
+    "peak_rss_mib": 391.54296875,
+    "rss_before_vm_mib": 4.69140625,
+    "heap_after_gc_mib": 26.211509704589844,
+    "heap_committed_mib": 122.44921875,
+    "malloc_mib": 88.85758972167969,
+    "rss_after_gc_mib": 295.23046875,
+    "metaspace_mib": 48.57684326171875,
+    "class_space_mib": 11.557121276855469,
+    "code_cache_mib": 10.454345703125,
+    "wall_s": 11.24976625898853,
+    "archive_ok": true,
+    "gc_count": 231,
+    "gc_full_count": 3,
+    "gc_total_ms": 732.862,
+    "gc_max_ms": 101.876,
+    "trim_ms": 85.034,
+    "committed_after_trim_mib": 44,
+    "load1": 9.30224609375,
+    "error": null,
+    "stage": null,
+    "booted": true
+   },
+   {
+    "status": "ok",
+    "verdict": "ran-partial",
+    "entrypoints": 197,
+    "failed": 112,
+    "counted": 1000,
+    "refusals": 41,
+    "registrations": 9,
+    "mixin_woven": 0,
+    "total_ms": 11201.82287,
+    "resolve_ms": 4019.435413,
+    "jvm_create_ms": 17.576199,
+    "open_ms": 1653.2324350000001,
+    "entry_ms": 4961.610500000001,
+    "loader_ms": 265.586733,
+    "mixin_select_ms": 941.846007,
+    "shim_parent_ms": 140.351695,
+    "missing_ms": 0.672627,
+    "lookup_ms": 234.571191,
+    "weave_ms": 215.889261,
+    "rewrite_ms": 2625.127414,
+    "define_ms": 342.822366,
+    "run_ms": 1402.1759460000007,
+    "parent_loads": 927,
+    "mod_defines": 3656,
+    "classes_loaded": 12358,
+    "cache_hits": 2,
+    "classes_transformed": 2319,
+    "rss_after_vm_mib": 40.86328125,
+    "rss_after_entry_mib": 377.97265625,
+    "peak_rss_mib": 390.703125,
+    "rss_before_vm_mib": 4.82421875,
+    "heap_after_gc_mib": 26.22906494140625,
+    "heap_committed_mib": 122.08984375,
+    "malloc_mib": 88.90138244628906,
+    "rss_after_gc_mib": 291.671875,
+    "metaspace_mib": 48.56487274169922,
+    "class_space_mib": 11.543205261230469,
+    "code_cache_mib": 10.9925537109375,
+    "wall_s": 11.357676855986938,
+    "archive_ok": true,
+    "gc_count": 232,
+    "gc_full_count": 3,
+    "gc_total_ms": 698.244,
+    "gc_max_ms": 93.652,
+    "trim_ms": 74.659,
+    "committed_after_trim_mib": 44,
+    "load1": 10.724609375,
+    "error": null,
+    "stage": null,
+    "booted": true
+   }
+  ],
+  "settled-198/cold": [
+   {
+    "status": "ok",
+    "verdict": "refused",
+    "entrypoints": 229,
+    "failed": 2,
+    "counted": 56,
+    "refusals": 2,
+    "registrations": 1,
+    "mixin_woven": 0,
+    "total_ms": 6736.859219,
+    "resolve_ms": 4811.4473960000005,
+    "jvm_create_ms": 17.611228999999998,
+    "open_ms": 1257.792595,
+    "entry_ms": 5.721843000000263,
+    "loader_ms": 307.576896,
+    "mixin_select_ms": 627.250393,
+    "shim_parent_ms": 2.63545,
+    "missing_ms": 2.451704,
+    "lookup_ms": 8.251068,
+    "weave_ms": 0.161541,
+    "rewrite_ms": 144.419535,
+    "define_ms": 11.282292,
+    "run_ms": -163.47974699999975,
+    "parent_loads": 131,
+    "mod_defines": 151,
+    "classes_loaded": 4412,
+    "cache_hits": 0,
+    "classes_transformed": 96,
+    "rss_after_vm_mib": 40.6328125,
+    "rss_after_entry_mib": 286.21875,
+    "peak_rss_mib": 450.546875,
+    "rss_before_vm_mib": 4.703125,
+    "heap_after_gc_mib": 16.4346923828125,
+    "heap_committed_mib": 77.578125,
+    "malloc_mib": 64.61607360839844,
+    "rss_after_gc_mib": 233.07421875,
+    "metaspace_mib": 13.733917236328125,
+    "class_space_mib": 3.2086944580078125,
+    "code_cache_mib": 7.1024169921875,
+    "wall_s": 6.838622868061066,
+    "archive_ok": true,
+    "gc_count": 85,
+    "gc_full_count": 1,
+    "gc_total_ms": 209.113,
+    "gc_max_ms": 41.651,
+    "trim_ms": 31.227,
+    "committed_after_trim_mib": 30,
+    "load1": 3.1611328125,
+    "error": null,
+    "stage": null,
+    "booted": false
+   },
+   {
+    "status": "ok",
+    "verdict": "refused",
+    "entrypoints": 229,
+    "failed": 2,
+    "counted": 56,
+    "refusals": 2,
+    "registrations": 1,
+    "mixin_woven": 0,
+    "total_ms": 7512.921939,
+    "resolve_ms": 5522.422596,
+    "jvm_create_ms": 20.254688,
+    "open_ms": 1283.361534,
+    "entry_ms": 4.605216000000155,
+    "loader_ms": 310.05603,
+    "mixin_select_ms": 636.982246,
+    "shim_parent_ms": 2.962556,
+    "missing_ms": 0.090935,
+    "lookup_ms": 9.282057,
+    "weave_ms": 0.193481,
+    "rewrite_ms": 148.669347,
+    "define_ms": 12.21124,
+    "run_ms": -168.80439999999984,
+    "parent_loads": 131,
+    "mod_defines": 151,
+    "classes_loaded": 4405,
+    "cache_hits": 0,
+    "classes_transformed": 96,
+    "rss_after_vm_mib": 40.87109375,
+    "rss_after_entry_mib": 268.64453125,
+    "peak_rss_mib": 452.55859375,
+    "rss_before_vm_mib": 4.71484375,
+    "heap_after_gc_mib": 16.846214294433594,
+    "heap_committed_mib": 54.234375,
+    "malloc_mib": 64.42547607421875,
+    "rss_after_gc_mib": 239.78125,
+    "metaspace_mib": 13.742050170898438,
+    "class_space_mib": 3.205169677734375,
+    "code_cache_mib": 8.7919921875,
+    "wall_s": 7.608153884997591,
+    "archive_ok": true,
+    "gc_count": 86,
+    "gc_full_count": 1,
+    "gc_total_ms": 199.899,
+    "gc_max_ms": 27.083,
+    "trim_ms": 26.507,
+    "committed_after_trim_mib": 31,
+    "load1": 9.09521484375,
+    "error": null,
+    "stage": null,
+    "booted": false
+   },
+   {
+    "status": "ok",
+    "verdict": "refused",
+    "entrypoints": 229,
+    "failed": 2,
+    "counted": 56,
+    "refusals": 2,
+    "registrations": 1,
+    "mixin_woven": 0,
+    "total_ms": 7090.909680000001,
+    "resolve_ms": 4970.67528,
+    "jvm_create_ms": 22.124258,
+    "open_ms": 1389.976444,
+    "entry_ms": 4.913986999999906,
+    "loader_ms": 293.214813,
+    "mixin_select_ms": 728.466406,
+    "shim_parent_ms": 3.607773,
+    "missing_ms": 0.096095,
+    "lookup_ms": 11.925558,
+    "weave_ms": 0.227739,
+    "rewrite_ms": 172.533801,
+    "define_ms": 15.270538,
+    "run_ms": -198.7475170000001,
+    "parent_loads": 131,
+    "mod_defines": 151,
+    "classes_loaded": 4412,
+    "cache_hits": 0,
+    "classes_transformed": 96,
+    "rss_after_vm_mib": 40.8046875,
+    "rss_after_entry_mib": 273.73046875,
+    "peak_rss_mib": 454.02734375,
+    "rss_before_vm_mib": 4.81640625,
+    "heap_after_gc_mib": 16.72602081298828,
+    "heap_committed_mib": 58.23046875,
+    "malloc_mib": 64.34925842285156,
+    "rss_after_gc_mib": 240.484375,
+    "metaspace_mib": 13.747993469238281,
+    "class_space_mib": 3.2116241455078125,
+    "code_cache_mib": 8.2291259765625,
+    "wall_s": 7.18633161787875,
+    "archive_ok": true,
+    "gc_count": 85,
+    "gc_full_count": 1,
+    "gc_total_ms": 208.728,
+    "gc_max_ms": 36.754,
+    "trim_ms": 27.676,
+    "committed_after_trim_mib": 30,
+    "load1": 10.10595703125,
+    "error": null,
+    "stage": null,
+    "booted": false
+   }
+  ],
+  "settled-198/warm": [
+   {
+    "status": "ok",
+    "verdict": "refused",
+    "entrypoints": 229,
+    "failed": 2,
+    "counted": 56,
+    "refusals": 2,
+    "registrations": 1,
+    "mixin_woven": 0,
+    "total_ms": 6536.461413,
+    "resolve_ms": 4646.005292,
+    "jvm_create_ms": 15.753616000000001,
+    "open_ms": 1265.505885,
+    "entry_ms": 4.8744369999999435,
+    "loader_ms": 317.764387,
+    "mixin_select_ms": 629.595406,
+    "shim_parent_ms": 2.605276,
+    "missing_ms": 0.083118,
+    "lookup_ms": 8.319929,
+    "weave_ms": 0.16925,
+    "rewrite_ms": 142.029235,
+    "define_ms": 11.016977,
+    "run_ms": -159.34934800000005,
+    "parent_loads": 131,
+    "mod_defines": 151,
+    "classes_loaded": 4412,
+    "cache_hits": 0,
+    "classes_transformed": 96,
+    "rss_after_vm_mib": 40.59765625,
+    "rss_after_entry_mib": 279.4140625,
+    "peak_rss_mib": 454.828125,
+    "rss_before_vm_mib": 4.6796875,
+    "heap_after_gc_mib": 18.064285278320312,
+    "heap_committed_mib": 76.15234375,
+    "malloc_mib": 64.45217895507812,
+    "rss_after_gc_mib": 230.09765625,
+    "metaspace_mib": 13.744644165039062,
+    "class_space_mib": 3.2106475830078125,
+    "code_cache_mib": 7.668212890625,
+    "wall_s": 6.621385724982247,
+    "archive_ok": true,
+    "gc_count": 85,
+    "gc_full_count": 1,
+    "gc_total_ms": 204.394,
+    "gc_max_ms": 36.037,
+    "trim_ms": 24.812,
+    "committed_after_trim_mib": 32,
+    "load1": 4.029296875,
+    "error": null,
+    "stage": null,
+    "booted": false
+   },
+   {
+    "status": "ok",
+    "verdict": "refused",
+    "entrypoints": 229,
+    "failed": 2,
+    "counted": 56,
+    "refusals": 2,
+    "registrations": 1,
+    "mixin_woven": 0,
+    "total_ms": 7580.050577,
+    "resolve_ms": 5605.807143,
+    "jvm_create_ms": 17.072389,
+    "open_ms": 1324.587027,
+    "entry_ms": 4.567825000000084,
+    "loader_ms": 282.160441,
+    "mixin_select_ms": 691.0334720000001,
+    "shim_parent_ms": 2.7919,
+    "missing_ms": 0.097015,
+    "lookup_ms": 12.276755,
+    "weave_ms": 0.17432,
+    "rewrite_ms": 166.893004,
+    "define_ms": 12.290618,
+    "run_ms": -189.9557869999999,
+    "parent_loads": 131,
+    "mod_defines": 151,
+    "classes_loaded": 4412,
+    "cache_hits": 0,
+    "classes_transformed": 96,
+    "rss_after_vm_mib": 40.66015625,
+    "rss_after_entry_mib": 281.265625,
+    "peak_rss_mib": 450.60546875,
+    "rss_before_vm_mib": 4.7109375,
+    "heap_after_gc_mib": 17.437644958496094,
+    "heap_committed_mib": 76.80859375,
+    "malloc_mib": 64.45549011230469,
+    "rss_after_gc_mib": 230.28515625,
+    "metaspace_mib": 13.73291015625,
+    "class_space_mib": 3.2067413330078125,
+    "code_cache_mib": 7.088623046875,
+    "wall_s": 7.672558557940647,
+    "archive_ok": true,
+    "gc_count": 86,
+    "gc_full_count": 1,
+    "gc_total_ms": 221.939,
+    "gc_max_ms": 52.609,
+    "trim_ms": 27.293,
+    "committed_after_trim_mib": 31,
+    "load1": 9.4560546875,
+    "error": null,
+    "stage": null,
+    "booted": false
+   },
+   {
+    "status": "ok",
+    "verdict": "refused",
+    "entrypoints": 229,
+    "failed": 2,
+    "counted": 56,
+    "refusals": 2,
+    "registrations": 1,
+    "mixin_woven": 0,
+    "total_ms": 7462.923836,
+    "resolve_ms": 5201.692824000001,
+    "jvm_create_ms": 24.131118,
+    "open_ms": 1534.200164,
+    "entry_ms": 5.622980000000098,
+    "loader_ms": 298.089444,
+    "mixin_select_ms": 789.7008410000001,
+    "shim_parent_ms": 3.238391,
+    "missing_ms": 0.111544,
+    "lookup_ms": 13.187232999999999,
+    "weave_ms": 0.237313,
+    "rewrite_ms": 196.266708,
+    "define_ms": 66.406457,
+    "run_ms": -273.8246659999999,
+    "parent_loads": 131,
+    "mod_defines": 151,
+    "classes_loaded": 4413,
+    "cache_hits": 0,
+    "classes_transformed": 96,
+    "rss_after_vm_mib": 40.8359375,
+    "rss_after_entry_mib": 273.3203125,
+    "peak_rss_mib": 446.78515625,
+    "rss_before_vm_mib": 4.84765625,
+    "heap_after_gc_mib": 16.17450714111328,
+    "heap_committed_mib": 75.8984375,
+    "malloc_mib": 64.37608337402344,
+    "rss_after_gc_mib": 221.51953125,
+    "metaspace_mib": 13.735023498535156,
+    "class_space_mib": 3.210174560546875,
+    "code_cache_mib": 7.083251953125,
+    "wall_s": 7.569476392120123,
+    "archive_ok": true,
+    "gc_count": 85,
+    "gc_full_count": 1,
+    "gc_total_ms": 225.873,
+    "gc_max_ms": 50.525,
+    "trim_ms": 34.84,
+    "committed_after_trim_mib": 30,
+    "load1": 9.240234375,
+    "error": null,
+    "stage": null,
+    "booted": false
+   }
+  ]
+ },
+ "decaf_tick_bench": [
+  {
+   "ok": true,
+   "status": "ok",
+   "verdict": "ran-partial",
+   "tick_bench": {
+    "listener": "StartLevelTick",
+    "listener_source": "registered_listener",
+    "level_clock": "event_facade",
+    "cold_ms_per_1000": 75.577966,
+    "warm_ns_per_call_median": 21003.42414,
+    "warm_ns_per_call_min_max": [
+     20286.52831,
+     21538.00573
+    ],
+    "host_calls_per_listener_call": 3.0000013315579226,
+    "unknown_calls_during_bench": 1502001,
+    "fired_from_rust_ns_per_call_median": 21568.50881,
+    "fired_from_rust_with_tick_boundary_ns_per_call": 23773.567,
+    "shim_static_call_2_strings_ns": 15777.372085,
+    "clock_call_ns": {
+     "through_the_adapter": 1246.158225,
+     "stub_called_directly": 1123.204425,
+     "native_with_cached_handle_declared_route": 220.739655,
+     "native_with_cached_handle_alias_route": 213.15058,
+     "boxed_native_with_a_cached_argument_array": 879.870625
+    },
+    "listener_last_link": "linked",
+    "clock_last_link": "linked",
+    "tick_loop": {
+     "epoch_ms": [
+      1796958816032,
+      1796958816052
+     ],
+     "ticks": 1000,
+     "listener_calls_per_tick": 1,
+     "garbage_kib_per_tick": 0,
+     "tick_ms_p50": 0.019988,
+     "tick_ms_p99": 0.028445,
+     "tick_ms_max": 0.179352
+    }
+   },
+   "stderr_tail": ""
+  },
+  {
+   "ok": true,
+   "status": "ok",
+   "verdict": "ran-partial",
+   "tick_bench": {
+    "listener": "StartLevelTick",
+    "listener_source": "registered_listener",
+    "level_clock": "event_facade",
+    "cold_ms_per_1000": 73.136511,
+    "warm_ns_per_call_median": 21735.60756,
+    "warm_ns_per_call_min_max": [
+     21601.2951,
+     26468.55743
+    ],
+    "host_calls_per_listener_call": 3.0000013315579226,
+    "unknown_calls_during_bench": 1502001,
+    "fired_from_rust_ns_per_call_median": 23852.41586,
+    "fired_from_rust_with_tick_boundary_ns_per_call": 25483.972,
+    "shim_static_call_2_strings_ns": 17383.8604,
+    "clock_call_ns": {
+     "through_the_adapter": 1364.229315,
+     "stub_called_directly": 1098.81767,
+     "native_with_cached_handle_declared_route": 219.952575,
+     "native_with_cached_handle_alias_route": 220.758465,
+     "boxed_native_with_a_cached_argument_array": 941.263315
+    },
+    "listener_last_link": "linked",
+    "clock_last_link": "linked",
+    "tick_loop": {
+     "epoch_ms": [
+      1796960046997,
+      1796960047020
+     ],
+     "ticks": 1000,
+     "listener_calls_per_tick": 1,
+     "garbage_kib_per_tick": 0,
+     "tick_ms_p50": 0.02078,
+     "tick_ms_p99": 0.038153,
+     "tick_ms_max": 0.178581
+    }
+   },
+   "stderr_tail": ""
+  },
+  {
+   "ok": true,
+   "status": "ok",
+   "verdict": "ran-partial",
+   "tick_bench": {
+    "listener": "StartLevelTick",
+    "listener_source": "registered_listener",
+    "level_clock": "event_facade",
+    "cold_ms_per_1000": 82.194987,
+    "warm_ns_per_call_median": 21812.15503,
+    "warm_ns_per_call_min_max": [
+     21307.91227,
+     23485.75733
+    ],
+    "host_calls_per_listener_call": 3.0000013315579226,
+    "unknown_calls_during_bench": 1502001,
+    "fired_from_rust_ns_per_call_median": 21659.34912,
+    "fired_from_rust_with_tick_boundary_ns_per_call": 25200.405,
+    "shim_static_call_2_strings_ns": 15550.37789,
+    "clock_call_ns": {
+     "through_the_adapter": 1299.673615,
+     "stub_called_directly": 1022.445755,
+     "native_with_cached_handle_declared_route": 222.982805,
+     "native_with_cached_handle_alias_route": 240.342975,
+     "boxed_native_with_a_cached_argument_array": 914.134875
+    },
+    "listener_last_link": "linked",
+    "clock_last_link": "linked",
+    "tick_loop": {
+     "epoch_ms": [
+      1796961355531,
+      1796961355554
+     ],
+     "ticks": 1000,
+     "listener_calls_per_tick": 1,
+     "garbage_kib_per_tick": 0,
+     "tick_ms_p50": 0.02095,
+     "tick_ms_p99": 0.03667,
+     "tick_ms_max": 0.238014
+    }
+   },
+   "stderr_tail": ""
+  }
+ ],
+ "services_audit_summary": {
+  "total_runs_checked": 28,
+  "all_ok": true,
+  "blocked_examples": {
+   "vanilla/floor/lowmem768": [
+    "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+    "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+    "[13:47:00] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys"
+   ],
+   "vanilla/floor/default": [
+    "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+    "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+    "[13:47:10] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys"
+   ],
+   "vanilla/settled-186/lowmem768": [
+    "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+    "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+    "[13:47:52] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys"
+   ],
+   "vanilla/settled-186/default": [
+    "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+    "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+    "[13:48:45] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys"
+   ],
+   "vanilla/settled-198/lowmem768": [
+    "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+    "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+    "[13:50:07] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys"
+   ],
+   "vanilla/settled-198/default": [
+    "com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com",
+    "Caused by: java.net.UnknownHostException: discovery.minecraftservices.com",
+    "[13:51:05] [Minecraft Services Discovery/WARN]: Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys"
+   ],
+   "sunrise-0mod": [
+    "Failed to request Minecraft Services public key"
+   ]
+  }
+ }
+}
