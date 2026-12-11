@@ -1170,17 +1170,16 @@ impl State {
         Ok(())
     }
 
-    /// `Object#hashCode` on a `ServerLevel` a dedicated server keeps for its whole run
-    /// (`StdHost::level_lives_for_the_run`): the identity hash of the one Java object
-    /// standing for that level, pinned for the session first, so the JVM keeps that
-    /// object, and its hash, for as long as the level lives. `ServerLevel` keeps
-    /// `Object.hashCode` (26.3), so this is an identity hash with every property Java
-    /// gives vanilla's: the same for the object all run, and agreeing with its identity
-    /// `equals` (one key, one pinned object). It is also what `System.identityHashCode`
-    /// gives on that object, which the sandbox lets through, as for the real level.
-    /// `None` for every other call and receiver, which the host model answers (an
-    /// identity hash it cannot give is counted there).
-    fn level_identity_hash(
+    /// `Object#hashCode` on a carrier that keeps `Object.hashCode` (26.3) and lives for the whole
+    /// run: either a dedicated server's vanilla `ServerLevel` (`StdHost::level_lives_for_the_run`)
+    /// or a canonical vanilla `GameRegistryObject` (`is_identity_hashed_registry_object`, e.g.
+    /// `Block`, `Item`, `EntityType`, `BlockEntityType`). Returns the identity hash of the one
+    /// Java object standing for that carrier, pinned for the session first, so the JVM keeps that
+    /// object, and its hash, for as long as the session lives. It is also what
+    /// `System.identityHashCode` gives on that object, which the sandbox lets through.
+    /// `None` for every other call and receiver, which the host model answers (an identity hash it
+    /// cannot give is counted there).
+    fn carrier_identity_hash(
         &mut self,
         env: &mut JNIEnv,
         route: &Route,
@@ -1197,11 +1196,13 @@ impl State {
         let Some(value) = receiver else {
             return Ok(None);
         };
-        if !self.backend.host().level_lives_for_the_run(value) {
+        let lives_for_run = self.backend.host().level_lives_for_the_run(value)
+            || matches!(value, Value::Host(h) if is_identity_hashed_registry_object(h));
+        if !lives_for_run {
             return Ok(None);
         }
         // Not pinned, the object could be collected and made again with another hash
-        // while the level lives on: no exact answer without the pin.
+        // while the carrier lives on: no exact answer without the pin.
         let Some(id) = self.handles.id(value) else {
             return Ok(None);
         };
@@ -1231,7 +1232,9 @@ impl State {
         let Value::Host(handle) = value else {
             return false;
         };
-        if session_pinned_kind(self.loader_exact, handle.kind()) {
+        if session_pinned_kind(self.loader_exact, handle.kind())
+            || is_identity_hashed_registry_object(handle)
+        {
             return true;
         }
         if let Some(exact) = handle.class()
@@ -3256,7 +3259,7 @@ impl State {
         {
             return Ok(Produced::Imc(read));
         }
-        if let Some(hash) = self.level_identity_hash(env, &route, receiver.as_ref(), recv)? {
+        if let Some(hash) = self.carrier_identity_hash(env, &route, receiver.as_ref(), recv)? {
             return Ok(Produced::Value(Value::Int(hash), Arc::clone(&route.result)));
         }
         let arrays = self.boxed_arrays(env, &route, &args)?;
@@ -4912,6 +4915,41 @@ fn session_pinned_kind(loader_exact: bool, kind: HostKind) -> bool {
             && (crate::loader::exact::is_loader_singleton_kind(kind)
                 || kind == HostKind::FabricExactCustomValues
                 || kind == HostKind::FabricExactProvides))
+}
+
+/// Verified Minecraft 26.3 `GameRegistryObject` families whose real classes (and every MC 26.3
+/// subclass/superclass verified from `facts.txt`) inherit `java.lang.Object#hashCode()` and
+/// `Object#equals(Object)` verbatim without overriding either:
+/// - `Block` / `BlockBehaviour` (299 subclasses: 0 overrides)
+/// - `Item` (68 subclasses: 0 overrides)
+/// - `EntityType`, `BlockEntityType` (2 subclasses), `MobEffect` (15 subclasses),
+///   `Attribute` (2 subclasses), `ParticleType` (6 subclasses), `MenuType` (2 subclasses),
+///   `GameRule` (0 overrides each).
+///
+/// Explicitly excluded (stay counted): `game/block-state/` and `game/default-block-state/`
+/// (`BlockState` inherits `StateHolder#hashCode()`/`equals()`), `game/registry/` (interface),
+/// `game/data-component-type/` (interface), and `client/effect-holder/` (`Holder$Direct` overrides
+/// `hashCode`/`equals`).
+fn is_identity_hashed_registry_object(handle: &HostRef) -> bool {
+    if handle.kind() != HostKind::GameRegistryObject || !handle.canonical() {
+        return false;
+    }
+    let key = handle.key();
+    [
+        "game/block/",
+        "client/block/",
+        "game/item/",
+        "client/item/",
+        "game/entity_type/",
+        "client/block-entity-type/",
+        "client/mob-effect/",
+        "client/attribute/",
+        "client/particle-type/",
+        "game/menu-type/",
+        "game-rule/",
+    ]
+    .iter()
+    .any(|prefix| key.starts_with(prefix))
 }
 
 /// Audited identity-`Object` exact shims whose real 26.3 / NeoForge 26.3.0.101 classes genuinely

@@ -2063,3 +2063,111 @@ public final class LibPropsProbe {
         );
     }
 }
+
+#[test]
+fn registry_object_identity_hash_code_answers_without_advancing_file_epoch_and_block_state_stays_counted()
+ {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = work("registry-hash");
+    let src = work.0.join("src/probe/HashProbe.java");
+    fs::create_dir_all(src.parent().unwrap()).unwrap();
+    fs::write(
+        &src,
+        r#"
+package probe;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Map;
+import net.fabricmc.api.ModInitializer;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+
+public class HashProbe implements ModInitializer {
+    @Override
+    public void onInitialize() {
+        // Collective's GlobalVariables.generateHashMaps() puts Blocks.CAMPFIRE and Blocks.OAK_SIGN
+        // into a HashMap, invoking Block$$Carrier.hashCode().
+        Block campfire = Blocks.CAMPFIRE;
+        Block oakSign = Blocks.OAK_SIGN;
+        Item diamond = Items.DIAMOND;
+        if (campfire.hashCode() != System.identityHashCode(campfire)) {
+            throw new AssertionError("campfire hashCode != identityHashCode");
+        }
+        if (oakSign.hashCode() != System.identityHashCode(oakSign)) {
+            throw new AssertionError("oakSign hashCode != identityHashCode");
+        }
+        if (diamond.hashCode() != System.identityHashCode(diamond)) {
+            throw new AssertionError("diamond hashCode != identityHashCode");
+        }
+        Map<Block, String> map = new HashMap<>();
+        map.put(campfire, "campfire");
+        map.put(oakSign, "oak_sign");
+        if (!"campfire".equals(map.get(Blocks.CAMPFIRE)) || !"oak_sign".equals(map.get(Blocks.OAK_SIGN))) {
+            throw new AssertionError("HashMap lookup mismatch: " + map);
+        }
+        // Must NOT advance the file epoch: a subsequent file-model stat answers cleanly uncounted.
+        if (Files.exists(Path.of("missing-serilum-config.json"))) {
+            throw new AssertionError("unexpected file");
+        }
+    }
+
+    public static void blockStateHashCodeStaysCounted() {
+        // BlockState inherits StateHolder#hashCode() (overrides Object#hashCode), so it MUST stay counted.
+        BlockState state = Blocks.CAMPFIRE.defaultBlockState();
+        int h = state.hashCode();
+        if (h == Integer.MIN_VALUE + 1234567) {
+            throw new AssertionError("impossible");
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let classes = work.0.join("classes");
+    fs::create_dir_all(&classes).unwrap();
+    let cp = format!("{}:{}", inputs.cp, inputs.loader.display());
+    javac(&["-cp", &cp], &[src], &classes);
+    let probe_bytes = fs::read(classes.join("probe/HashProbe.class")).unwrap();
+
+    let block_jar = work.0.join("hash-block.jar");
+    fs::write(
+        &block_jar,
+        jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"hash_block","version":"1.0.0","entrypoints":{"main":["probe.HashProbe"]}}"#.to_vec(),
+            ),
+            ("probe/HashProbe.class", probe_bytes.clone()),
+        ]),
+    )
+    .unwrap();
+    let rep = launch(&inputs, "main", &[block_jar]);
+    assert_eq!(rep["verdict"], "ran-clean", "{rep}");
+    assert_eq!(counted(&rep), BTreeMap::new(), "{rep}");
+
+    let state_jar = work.0.join("hash-state.jar");
+    fs::write(
+        &state_jar,
+        jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"hash_state","version":"1.0.0","entrypoints":{"main":["probe.HashProbe::blockStateHashCodeStaysCounted"]}}"#.to_vec(),
+            ),
+            ("probe/HashProbe.class", probe_bytes),
+        ]),
+    )
+    .unwrap();
+    let state_rep = launch(&inputs, "main", &[state_jar]);
+    assert!(
+        counted(&state_rep).contains_key("java/lang/Object#hashCode()I"),
+        "BlockState#hashCode() must stay counted (StateHolder overrides Object#hashCode): {state_rep}"
+    );
+}
