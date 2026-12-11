@@ -244,10 +244,20 @@ pub fn record_loads(env: &mut JNIEnv) -> Result<(), String> {
     }
     crate::bridge::with(|s| {
         for name in names {
-            let call = MethodRef {
-                owner: name.replace('.', "/"),
-                name: "<load>".into(),
-                descriptor: "()V".into(),
+            let call = if let Some((owner, rest)) = name.split_once('#')
+                && let Some(paren) = rest.find('(')
+            {
+                MethodRef {
+                    owner: owner.to_owned(),
+                    name: rest[..paren].to_owned(),
+                    descriptor: rest[paren..].to_owned(),
+                }
+            } else {
+                MethodRef {
+                    owner: name.replace('.', "/"),
+                    name: "<load>".into(),
+                    descriptor: "()V".into(),
+                }
             };
             s.backend
                 .host()

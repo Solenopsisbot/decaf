@@ -2905,6 +2905,108 @@ throwaway merge with realpack-r5 alone):
   `LogManager#getContext(Z)`. In the greedy pack it stops earlier, on a counted `CustomValue#getType` (Fabric Loader
   API). Neither is fileio.
 
+### counted-members
+
+*Measured on `hotspot` at `213e34230` (2026-12-11, agentbox `standard-4`, pinned 200-mod Modrinth 26.3 pack and 198-mod settled subset, production shims `70d9b323f/fabric.tgz`, Fabric Loader `0.20.1`). Every mod was launched alone with its dependency closure, and both the 200-mod pack and 198-mod settled pack were run through the greedy bootable subset search plus a full launch of the kept subset.*
+
+#### Baseline totals on `213e34230`
+
+| Metric | 200-mod pack | 198-mod settled |
+|---|---:|---:|
+| Per-mod `ran-clean` | 24 | 24 |
+| Per-mod `ran-hollow` | 26 | 26 |
+| Per-mod `ran-partial` | 100 | 98 |
+| Per-mod `refused` | 28 | 28 |
+| Per-mod `no-entrypoint` | 22 | 22 |
+| **Greedy kept** | **188 / 200** | **186 / 198** |
+| Greedy dropped | 12 | 12 |
+| Kept launch entrypoints / failed | 197 / 112 | 194 / 110 |
+| Kept launch total counted calls | 1000 | 997 |
+| Kept launch bridge refusals | 41 | 40 |
+
+The two mods omitted by `settle.json` (`justenoughbreeding`, `krypton`) are both `ran-partial` and kept in the 200-mod greedy pack, so both packs drop the exact same 12 mods: `c2me-fabric`, `distanthorizons`, `servercore`, `vmp-fabric`, `betterend`, `axiom`, `betternether`, `subtle-effects`, `do-a-barrel-roll`, `zfastnoise`, `bclib`, `worldweaver`.
+
+#### Ranked counted and refused members: JDK-library & Fabric-loader-API lane
+
+Ranked by how many mods each member stops as the **first failure or refusal** (alone or in the greedy pack), then by greedy kept-launch hits and hollow counts:
+
+| Rank | Member / stop | Stops (alone / greedy) | Greedy kept hits | Mod(s) | Decision |
+|---:|---|---:|---:|---|---|
+| 1 | `net/fabricmc/loader/impl/discovery/BuiltinMetadataWrapper#getVersion()Lnet/fabricmc/loader/api/Version;` | 2 / 0 | 2 | `carpet`, `rei` | **Model exactly**: pass `selection.builtins` (`minecraft` `26.3`, `java` `25`) into exact Fabric state (`SemanticVersionImpl`, `getType` `"builtin"`, `getDescription` `""`, `getEnvironment` `UNIVERSAL`, `getName` `"Minecraft"` for `minecraft`; `java` `getName` stays counted because `ModDiscoverer.createJavaMod` reads host `java.vm.name`). |
+| 2 | `java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;` | 2 / 0 | 2 | `fancymenu`, `krypton` (+1 counted in `c2me-fabric`) | **Leave counted**: mutates JVM-global system properties (`fancymenu.afma.temp_dir`, `io.netty.allocator.maxOrder`); `REFUSED_AT_RETURN` pins refusal at return (`parity.md`). |
+| 3 | `java/lang/invoke/MethodHandles#privateLookupIn(Ljava/lang/Class;Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/invoke/MethodHandles$Lookup;` | 2 / 2 | 0 (dropped) | `axiom`, `subtle-effects` | **Pass through (exact-class & exact-member `GUARD`)**: allowed only on the four real parent-loaded `sponge-mixin` classes (`Extensions`, `TargetClassContext`, `MixinInfo`, `MixinInfo$State`, pinned by `MixinBootstrap`'s `CodeSource`), with subsequent `Lookup` operations gated to exact listed members (`sandbox.md`, "Reflection and module reads"); shims, stand-ins, JDK, and `decaf.rt` stay refused. |
+| 4 | `java/lang/reflect/Field#setAccessible(Z)V` | 2 / 1 | 0 (dropped) | `c2me-fabric`, `do-a-barrel-roll` | **Pass through (exact-member `GUARD`)**: allowed only on exact listed fields/methods of the four real parent-loaded `sponge-mixin` classes (read-only except `Extensions#activeExtensions`, pinned by `CodeSource`; `sandbox.md`, "Reflection and module reads"); every other member, shim, stand-in, JDK, and `decaf.rt` stays refused. |
+| 5 | `net/fabricmc/loader/impl/metadata/AbstractModMetadata#getCustomValue(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue;` (`CustomValue#getType` et al.) | 0 / 1 | 0 (dropped) | `vmp-fabric` (greedy drop) | **Model exactly**: all six `CustomValueImpl$*` final classes are in `shims.jar`; model all 6 types, singletons (`BOOLEAN_TRUE`, `BOOLEAN_FALSE`, `NULL`), exact `ClassCastException` / `IndexOutOfBoundsException`, real JDK unmodifiable `Map` (`getCustomValues()`) and unmodifiable iterators (`CvObject`/`CvArray`). |
+| 6 | `net/fabricmc/loader/api/FabricLoader#getRawGameVersion()Ljava/lang/String;` | 1 / 0 | 1 | `veinminer` | **Model exactly**: `MinecraftGameProvider.getRawGameVersion()` returns `"26.3"` (both `api/FabricLoader` and legacy `FabricLoader`). |
+| 7 | `net/fabricmc/loader/api/FabricLoader#invokeEntrypoints(Ljava/lang/String;Ljava/lang/Class;Ljava/util/function/Consumer;)V` | 1 (hollow) / 0 | 1 | `mru` | **Model exactly**: rewrite both API and legacy owners to `Entrypoints.invokeEntrypoints`, matching 0.20.1 `FabricLoaderImpl.invokeEntrypoints` bytecode (early return if absent, `getEntrypointContainers`, `ExceptionUtil.gatherExceptions` wrapping). |
+| 8 | `DefaultLanguageAdapter` static-field entrypoint (`Class::FIELD`) | 1 / 0 | 0 | `cardinal-components-api` (`StaticItemComponentPlugin::INSTANCE`) | **Model exactly**: match 0.20.1 `DefaultLanguageAdapter.create` bytecode for static fields (non-static / ambiguous / unassignable / inaccessible checks). |
+| 9 | `java/nio/charset/CharsetDecoder#onMalformedInput(Ljava/nio/charset/CodingErrorAction;)Ljava/nio/charset/CharsetDecoder;` (and `CharsetDecoder` transcoding/config) | 1 / 0 | 0 (2 per-mod) | `travelersbackpack`, `open-parties-and-claims` | **Pass through (guarded)**: pure JDK `CharsetDecoder` methods on boot-loader receiver (`receiver.getClass().getClassLoader() == null`); `<init>` stays `REFUSE`, mod subclasses stay counted. |
+| 10 | `com/google/common/util/concurrent/ThreadFactoryBuilder#<init>()V` (and builder methods) | 1 / 0 | 1 refusal | `cicada` | **Pass through (exact-class allow-list)**: `public final` Guava builder; `<init>`, `setNameFormat` (`Locale.ROOT`), `setDaemon`, `setPriority`, `setUncaughtExceptionHandler`, `setThreadFactory`, `build()` start zero threads. Returned `ThreadFactory#newThread` stays `GUARD` (counted on direct call); `Executors.newFixedThreadPool` stays `MODEL` (`InlineExecutor`). |
+| 11 | Pre-Java-7 (`major=50`) classfile rewritten with `invokedynamic` (`ClassFormatError: constant tag 15`) | 1 / 0 | 0 | `glitchcore` (`typetools-0.6.3.jar` `TypeResolver`) | **Fix in `ModClassLoader.rewriteClass`**: bump `majorVersion < 51` to `51, 0` and regenerate stack maps for all code-bearing methods when transforming (verified `typetools` has zero `jsr`/`ret`). |
+| 12 | `java/lang/Module#addReads(Ljava/lang/Module;)Ljava/lang/Module;` | 1 / 1 | 0 (dropped) | `servercore` | **Pass through (exact-module `GUARD`)**: allowed only when both receiver and argument are the mod loader's own unnamed module (a no-op in JDK 25 matching Fabric Knot; `sandbox.md`, "Reflection and module reads"); named modules, shims, parent/JDK modules, and `addOpens`/`addExports` stay refused. |
+| 13 | `org/apache/logging/log4j/LogManager#getContext(Z)Lorg/apache/logging/log4j/spi/LoggerContext;` | 1 / 0 | 0 (dropped) | `vmp-fabric` (alone) | **Leave counted**: `AsyncAppenderBootstrap.boot()` casts to `log4j.core.LoggerContext`, reads `AbstractConfiguration`, and rewrites root appenders into background `AsyncAppender` threads (`log4j-core` is `COUNT`). |
+| 14 | `java/lang/invoke/LambdaMetafactory#metafactory(...)` | 1 / 0 | 1 refusal | `worldedit` | **Leave refused**: synthesizes hidden classes bypassing `ModClassLoader`/`Rewrite`. |
+| 15 | `java/net/ServerSocket#<init>(I)V` | 1 / 0 | 1 refusal | `libjf` | **Leave refused**: opens a host listening socket. |
+| 16 | `java/net/URL#openConnection()Ljava/net/URLConnection;` | 1 / 0 | 1 | `collective` | **Leave counted**: opens a host network connection. |
+| 17 | `java/time/LocalTime#now()Ljava/time/LocalTime;` | 1 / 0 | 1 | `controlify` | **Leave counted**: reads ambient host wall clock and timezone. |
+| 18 | `java/util/concurrent/CompletableFuture#runAsync(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;` | 1 / 0 | 1 | `prickle` | **Leave counted**: spawns async background work (HTTP update check). |
+| 19 | `java/util/concurrent/CompletableFuture#supplyAsync(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;` | 1 / 0 | 1 | `better-stats` | **Leave counted**: spawns async background work (HTTP API check). |
+| 20 | `java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V` (and `Writer` overload) | 1 (hollow) / 0 | 3 | `scalablelux`, `packet-fixer`, `naturalist` (+`vmp-fabric`) | **Leave counted**: writes `#` + `new Date().toString()` (host wall clock & timezone). |
+| 21 | `java/util/concurrent/ThreadPoolExecutor#execute(Ljava/lang/Runnable;)V` | 0 / 1 (epoch cascade) | 0 (dropped) | `distanthorizons` (`DhLogger.<clinit>`) | **Leave counted (design report below; not built this round)**: submits infinite ticker `runTickerLoop()`. |
+| 22 | `java/util/concurrent/ScheduledThreadPoolExecutor#setExecuteExistingDelayedTasksAfterShutdownPolicy(Z)V` & `#setRemoveOnCancelPolicy(Z)V` | 0 / 0 | 2 | `jei` | **Pass through (exact-class `GUARD`)**: pure volatile boolean policy accessors on exact `ScheduledThreadPoolExecutor.class` (start zero threads; mod subclasses stay counted). |
+| 23 | `net/fabricmc/loader/api/FabricLoader#getLaunchArguments(Z)[Ljava/lang/String;` | 0 / 0 | 1 | `carpet` | **Leave counted**: depends on user/launcher CLI flags. |
+| 24 | `net/fabricmc/loader/impl/FabricLoaderImpl#INSTANCE` | 0 / 0 | 1 | kept launch | **Leave counted**: `FabricLoaderImpl` is `final`, so the host loader handle cannot cross as it. |
+| 25 | Interpreter shadow-run-only counts (`Map#computeIfAbsent` 55, `org/objectweb/asm/Type#getDescriptor` 10, `EnumMap#<init>/put/get` 8, `ImmutableMap$Builder` 4, `JsonParser`/`JsonReader` 4, `Object#hashCode` 2, `FastSortedEntrySet#iterator` 2, `Long2ByteMaps#unmodifiable` 1, `net/fabricmc/loader/FabricLoader#isDevelopmentEnvironment` 1, `Properties#load/getProperty` 2, `Logger#getMessageFactory` 16) | 2 (hollow) / 0 | 89 (kept) | `debugify`, `modernfix-mvus`, `advanced-netherite`, `lithium`, `snow-real-magic`, `supermartijn642s-core-lib`, `collective`, `distanthorizons` | **Out of scope (frozen interpreter)**: HotSpot already passes/models all of these; the counts come from the interpreter's Mixin/model shadow run, which is frozen. |
+
+#### Out-of-lane stops (for coordinator routing)
+
+| Lane | First-stop member / cause | Mods stopped (alone) | Greedy drops / kept hits |
+|---|---|---:|---|
+| Registries & item/block builders | `net/minecraft/core/Registry#register` (2 overloads) & `#registerForHolder` | 15 (`macaws-*`, `justenoughbreeding`, `smartbrainlib`, `geckolib`, `immersive-melodies`, `xaeros-*`, `adorabuild-structures`, `moogs-structure-lib`) | 95 kept hits |
+| Registries & item/block builders | `Registry#key`, `#getValue`, `#stream`, `BuiltInRegistries#*`, `StateDefinition#any`, `ArmorMaterial#<init>`, `BlockStateProperties.*` / `FeatureFlagSet` / `BlockItemId` / `Style` missing shims, `BaseItem` final `getDescriptionId` override (`rechiseled`) | 16 | 112+ kept hits |
+| File I/O & VFS / epoch | `Files#readString` (10), `FileWriter#<init>` (4 hollow), `Files#createDirectories` (4 hollow), `File#listFiles` (2), `File#exists` (1 hollow), `Files#newInputStream`/`InputStream#read` (1 alone, 3 greedy drops), `Files#newOutputStream`/`OutputStream#write` (1), `Files#walk` (1) | 24 | 3 greedy drops (`distanthorizons` via epoch, `do-a-barrel-roll`, `zfastnoise`); 376+ kept hits |
+| Game codecs & DFU | `Codec#fieldOf` (3), `Codec#listOf` (2), `Codec#xmap` (2), `Codec#dispatch` (1), `StreamCodec#apply` (2), `CodecOperation#apply` (2), `StreamCodec#cast` (1), `DataComponentType$Builder#networkSynchronized` (1), `IntProviders#codec` (4 greedy drops), `StructureSettings#CODEC` (1), `TagEntry#CODEC` (1) | 20 | 4 greedy drops (`betterend`, `betternether`, `bclib`, `worldweaver`) |
+| Game shims / bridge | `FabricCommonProxy#9` (`JarObject` missing shim, 11 PuzzlesLib mods), `FabricModPlatform#6` (1), `Comment#value()` inside `Optionull#mapOrDefault` (3), `WorldVersion` null NPE (`cristel-lib`, `modernfix-mvus`), `Component#getString` (`jei`), `Minecraft#getInstance` (`open-parties-and-claims`), `MapDecorationTypes#DESERT_VILLAGE`, `BlockApiLookup#registerFallback` (`balm`), `LifecycleEventsImpl` (1 hollow), `NecPlatform.instance()` null (`notenoughcrashes`), `NoClassDefFoundError: autoconfig` (`ct-overhaul-village`), `Zstd#native` (`distanthorizons`) | 26 | — |
+| Mixin lane | `ITargetClassContext#getClassNode()` (3 kept refusals: `glitchcore`, `shatterbyte-lib`), `MixinEnvironment#getActiveTransformer` (1 hollow: `spark`), `MixinService#getService` (1 hollow: `fusion-connected-textures`; 25 kept hits), `#<load>()` H5a/plugin-state guards (5 hollow) | 8 (hollow) | 3 kept refusals, 28+ kept hits |
+| Mod-set / side resolution | `no fabric entrypoint` (12), `Fabric Loader 0.20.1 refuses the mod set` (3), `no Fabric mod for this side` (3) | 18 | — |
+
+#### Design report: `distanthorizons` `ThreadPoolExecutor#execute` (not built this round)
+
+**What happens in bytecode.** During Mixin config selection, `AbstractDhMixinPlugin.<clinit>` calls `new DhLoggerBuilder().build()`, which initializes `com.seibel.distanthorizons.core.logging.DhLogger.<clinit>`. That `<clinit>` creates `TICKER_THREAD = ThreadUtil.makeSingleDaemonThreadPool("DH-Logger-Ticker")` (a `java.util.concurrent.ThreadPoolExecutor`) and calls `TICKER_THREAD.execute(DhLogger::runTickerLoop)`. `runTickerLoop()` is an infinite loop (`while (true) { Thread.sleep(1000L); LOGGER_REF_LIST.removeIf(...); LOGGER_REF_LIST.forEach(DhLogger::tick); }`) catching `Throwable`. In Decaf, `ThreadPoolExecutor#execute` is `Action.COUNT` at tier `OTHER`, so counting it sets the file epoch (`unknown-file-epoch`) during Mixin selection before `ferrite-core`'s config plugin reads `ferritecore.mixin.properties` via `Files.newInputStream`, causing `ferrite-core` (and therefore the greedy pack with `distanthorizons`) to refuse.
+
+**Why naive fixes violate honesty or termination:**
+1. *Running on a real background thread* breaks every single-threaded determinism and honesty invariant: `StdHost` and the JNI bridge are single-threaded and locked around sequential calls; concurrent mod code can race on the file epoch, console output, counted-call totals, and `WeakReference` GC-timing (`DhLogger` logs warnings when GC clears a `WeakReference`), and a daemon thread could stay alive past session teardown or observe post-reset state.
+2. *Running inline (like `InlineExecutor`)* hangs forever because `runTickerLoop()` never returns (and catches `Throwable`, so even a thrown `Refused` inside `Thread.sleep` would loop infinitely unless uncaught or specifically intercepted).
+3. *Allowing `ThreadPoolExecutor#execute` to stay counted without setting the file epoch* would violate the file-epoch honesty rule in general, because an arbitrary `Runnable` submitted to a `ThreadPoolExecutor` in real Java might write or delete files on disk before later mods read them (so claiming "file absent" after a skipped `execute` would be a false answer).
+
+**Safe design options for a future round:**
+- **Option A — Static/bytecode purity proof on the submitted `Runnable` (narrow, honest epoch exemption).** Inspect the submitted task's reachable call graph (bounded fixed-point over rewritten mod classes) or run a deterministic single-step dry probe: if the `Runnable` cannot reach any file-I/O, reflection, or unknown host sink before hitting `Thread.sleep` / blocking, keep `ThreadPoolExecutor#execute` counted (so the run is never reported `ran-clean`) while tagging its count as *file-epoch-preserving* (no filesystem mutation possible before the first sleep/block). Still honest: any task that could touch files sets the epoch as today.
+- **Option B — Cooperative single-threaded task scheduler with step/sleep yield.** Queue submitted `Runnable`s instead of executing them immediately; run them only at defined yield points or bounded cooperative slices on the main thread, suspending on `Thread.sleep`/`Object.wait`/`BlockingQueue.take` rather than looping. Because `DhLogger.runTickerLoop()` immediately calls `Thread.sleep(1000L)` as its first instruction, a cooperative scheduler can prove it performs zero effects before `t = 1000 ms` (well past Mixin selection) without spawning any OS thread. Needs careful design for virtual-clock advancement, exception isolation, and ensuring tasks submitted during `<clinit>` cannot deadlock on class initialization locks.
+
+Both options cross the file-epoch and concurrency-scheduler boundaries, so `ThreadPoolExecutor#execute` remains counted (and epoch-setting) in this round.
+
+#### After-results on `hotspot-calls-r1` (`settled-198` boot blockers)
+
+| Metric | Baseline `213e34230` (198 / 200) | After `hotspot-calls-r1` (198 / 200) | Delta |
+|---|---:|---:|---:|
+| **Greedy kept** | **186 / 198** (`188 / 200`) | **188 / 198** (`190 / 200`) | **+2 (`axiom`, `subtle-effects`)** |
+| Greedy dropped | 12 (`12`) | 10 (`10`) | −2 |
+| Kept launch entrypoints / failed | 194 / 110 (`197 / 112`) | 196 / 111 (`199 / 113`) | +2 / +1 (`+2 / +1`) |
+| Kept launch total counted calls | 997 (`1000`) | 999 (`1002`) | +2 (`+2`, from 2 newly kept mods) |
+| Kept launch bridge refusals | 40 (`41`) | 42 (`43`) | +2 (`+2`, from 2 newly kept mods) |
+
+Status of all five `settled-198` boot blockers in this lane after each fix:
+
+| Blocker | Previous greedy stop | Fix | Result in `settled-198` greedy | Next stop (if dropped) |
+|---|---|---|---|---|
+| `vmp-fabric` | `CustomValue#getType` on counted `AbstractModMetadata#getCustomValue` | Exact Fabric Loader 0.20.1 `CustomValueImpl$*` + `getCustomValues` (`f48670a5d`) | Dropped (next stop) | Settled pack: `Files#newOutputStream` (file-I/O lane); alone: `LogManager#getContext(Z)` (intentionally counted per `sandbox.md`, "Game logging") |
+| `servercore` | `java/lang/Module#addReads` (`dazzleconf`) | Guarded `Module#addReads` on own `ModClassLoader` unnamed module (`322f4894c`) | Dropped (next stop) | `java/nio/channels/FileChannel#open` (file-I/O lane) |
+| `c2me-fabric` | `java/lang/reflect/Field#setAccessible(Z)` (`mixinsquared`) | Exact-member `setAccessible` allow-list on real parent-loaded `sponge-mixin` classes (`112844ae1`) | Dropped (next stop) | `java/lang/System#setProperty` (intentionally counted / refused at return) and `java/io/File#listFiles(FileFilter)` (file-I/O lane) |
+| `axiom` | `MethodHandles#privateLookupIn` (`mixinconstraints`) | Exact-member `privateLookupIn` / `Lookup.find*` allow-list on real parent-loaded `sponge-mixin` classes (`71456a144`) | **KEPT (boots in 188/198)** | — |
+| `subtle-effects` | `MethodHandles#privateLookupIn` (`mixinconstraints`) | Same (`71456a144`) | **KEPT (boots in 188/198)** | — |
+
+The remaining 10 drops in `settled-198` are: 4 codec/wover (`betterend`, `betternether`, `bclib`, `worldweaver`), 5 file-I/O (`distanthorizons`, `do-a-barrel-roll`, `zfastnoise`, `servercore`, `vmp-fabric`), and 1 `System#setProperty` + file-I/O (`c2me-fabric`).
+
 ### Reproduce
 
 ```bash

@@ -131,8 +131,10 @@ final class LibraryPolicy {
             }
             case REFUSE -> Action.REFUSE;
             case PASS -> Action.PASS;
-            // LogUtils.getLogger() answers exactly from the call site (MojangLogging).
-            case COUNT -> MojangLogging.modeled(owner, name, type) ? Action.MODEL : counted(name);
+            // LogUtils.getLogger() answers exactly from the call site (MojangLogging); Guava's
+            // final ThreadFactoryBuilder builds an inert ThreadFactory without creating threads.
+            case COUNT -> MojangLogging.modeled(owner, name, type) ? Action.MODEL
+                    : threadFactoryBuilderPass(owner, name, type) ? Action.PASS : counted(name);
             case TAINT -> {
                 if (gameLoggingState(owner, name)) yield counted(name);
                 // A marker lookup by name counts for the names the game links (GameMarkers).
@@ -252,6 +254,30 @@ final class LibraryPolicy {
         return name.equals("<init>") ? Action.REFUSE : Action.COUNT;
     }
 
+    /**
+     * Exact-class allow-list for Guava's {@code public final ThreadFactoryBuilder}. Verified from
+     * guava-33.6.0-jre bytecode: validates arguments ({@code setNameFormat} uses
+     * {@code Locale.ROOT}), stores builder fields, and {@code build()} returns a
+     * {@code ThreadFactoryBuilder$1} without creating or starting any thread (calling
+     * {@code ThreadFactory#newThread} on the built factory stays {@code GUARD} -> counted).
+     */
+    private static boolean threadFactoryBuilderPass(String owner, String name, String type) {
+        if (!owner.equals("com/google/common/util/concurrent/ThreadFactoryBuilder")) return false;
+        return switch (name) {
+            case "<init>" -> type.equals("()V");
+            case "setNameFormat" ->
+                    type.equals("(Ljava/lang/String;)Lcom/google/common/util/concurrent/ThreadFactoryBuilder;");
+            case "setDaemon" -> type.equals("(Z)Lcom/google/common/util/concurrent/ThreadFactoryBuilder;");
+            case "setPriority" -> type.equals("(I)Lcom/google/common/util/concurrent/ThreadFactoryBuilder;");
+            case "setUncaughtExceptionHandler" ->
+                    type.equals("(Ljava/lang/Thread$UncaughtExceptionHandler;)Lcom/google/common/util/concurrent/ThreadFactoryBuilder;");
+            case "setThreadFactory" ->
+                    type.equals("(Ljava/util/concurrent/ThreadFactory;)Lcom/google/common/util/concurrent/ThreadFactoryBuilder;");
+            case "build" -> type.equals("()Ljava/util/concurrent/ThreadFactory;");
+            default -> false;
+        };
+    }
+
     private static Action asm(String owner, String name, String type) {
         if (owner.equals("org/objectweb/asm/ClassReader") && name.equals("<init>") &&
                 type.equals("(Ljava/lang/String;)V")) return Action.REFUSE;
@@ -305,7 +331,16 @@ final class LibraryPolicy {
                     ? Action.PASS : Action.COUNT;
         }
         if (rest.equals("mixin/transformer/ext/Extensions")) {
-            return name.equals("add") && type.equals("(Lorg/spongepowered/asm/mixin/transformer/ext/IExtension;)V")
+            return (name.equals("add") && type.equals("(Lorg/spongepowered/asm/mixin/transformer/ext/IExtension;)V")
+                    || name.equals("getActiveExtensions") && type.equals("()Ljava/util/List;"))
+                    ? Action.PASS : Action.COUNT;
+        }
+        // Real sponge-mixin state queries used by mixinsquared / mixinconstraints extensions
+        // (docs/hotspot/sandbox.md, "Reflection and module reads"): pure field/refmap reads on
+        // Decaf's real MixinInfo instances.
+        if (rest.equals("mixin/transformer/MixinInfo")) {
+            return (name.equals("getState") && type.equals("()Lorg/spongepowered/asm/mixin/transformer/MixinInfo$State;")
+                    || name.equals("remapClassName") && type.equals("(Ljava/lang/String;)Ljava/lang/String;"))
                     ? Action.PASS : Action.COUNT;
         }
         if (rest.startsWith("mixin/MixinEnvironment$")) return Action.PASS;
