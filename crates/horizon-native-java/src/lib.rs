@@ -24676,17 +24676,94 @@ impl LinkedClassTable {
             self.link_services(jar);
             return Ok(0);
         }
+        let configs = jar.mixin_configs();
+        let has_configs = !configs.is_empty();
         // lazyparse: the jar's slots, shared, so linking parses nothing.
-        let added = self.link_slots(
-            id.clone(),
-            jar.classes
-                .slots()
-                .map(|(name, class)| (Arc::clone(name), class.clone())),
-        )?;
+        // Fast single-pass insert when `jar.classes` fits comfortably under `MAX_CLASSES`
+        // (unique keys from `jar.classes` avoid building a temporary Vec + FxHashMap and
+        // fold `in_mixin_config_jar` + `@Mixin` collection into the same BTreeMap lookup).
+        let (added, mixin_classes) = if self.class_count() + jar.classes.len() <= Self::MAX_CLASSES
+            && self.compact_classes.is_none()
+        {
+            if self.jars.contains(&id) {
+                return Err(NativeError::Metadata(format!(
+                    "linked jar {id} is already registered; register each jar once"
+                )));
+            }
+            if self.jars.len() + 1 > Self::MAX_JARS {
+                return Err(NativeError::Metadata(format!(
+                    "linked class table cannot hold more than {} jars",
+                    Self::MAX_JARS
+                )));
+            }
+            let mut added = 0usize;
+            let mut mixin_classes = BTreeSet::new();
+            for (name, class) in jar.classes.slots() {
+                if is_platform_class(name) {
+                    if has_configs {
+                        self.platform_mixin_config_classes.insert(name.to_string());
+                    }
+                    continue;
+                }
+                let entry = self.classes.entry(Arc::clone(name));
+                let linked = match entry {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        added += 1;
+                        let mut linked = LinkedClass::new(class.clone());
+                        linked.in_mixin_config_jar = has_configs;
+                        slot.insert(linked)
+                    }
+                    std::collections::btree_map::Entry::Occupied(slot) => {
+                        let linked = slot.into_mut();
+                        if has_configs {
+                            linked.in_mixin_config_jar = true;
+                        }
+                        linked
+                    }
+                };
+                if has_configs && linked.class.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR) {
+                    mixin_classes.insert(Arc::clone(name));
+                }
+            }
+            self.jars.insert(id.clone());
+            self.bump_cache_id();
+            (added, mixin_classes)
+        } else {
+            let added = self.link_slots(
+                id.clone(),
+                jar.classes
+                    .slots()
+                    .map(|(name, class)| (Arc::clone(name), class.clone())),
+            )?;
+            let mut mixin_classes = BTreeSet::new();
+            if has_configs {
+                for name in jar.classes.keys() {
+                    if let Some(entry) = self.classes.get_mut(&**name) {
+                        entry.in_mixin_config_jar = true;
+                        if entry.class.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR) {
+                            mixin_classes.insert(Arc::clone(name));
+                        }
+                    } else if self
+                        .compact_classes
+                        .as_mut()
+                        .is_some_and(|compact| compact.mark_in_mixin_config_jar(name))
+                    {
+                        if self
+                            .slot(name)
+                            .is_some_and(|slot| slot.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR))
+                        {
+                            mixin_classes.insert(Arc::clone(name));
+                        }
+                    } else {
+                        self.platform_mixin_config_classes.insert(name.to_string());
+                    }
+                }
+            }
+            (added, mixin_classes)
+        };
         self.link_resources_with_markers(&id, jar, use_jar_markers);
         self.link_services(jar);
-        let configs = jar.mixin_configs();
-        if !configs.is_empty() {
+        if has_configs {
             let has_plugins = configs.iter().any(|c| c.plugin.is_some());
             let (server_plugins, client_plugins) = if has_plugins {
                 (
@@ -24699,33 +24776,6 @@ impl LinkedClassTable {
                     mixin_plugins::ConfigPlugins::default(),
                 )
             };
-            for name in jar.classes.keys() {
-                if let Some(entry) = self.classes.get_mut(&**name) {
-                    entry.in_mixin_config_jar = true;
-                } else if self
-                    .compact_classes
-                    .as_mut()
-                    .is_some_and(|compact| compact.mark_in_mixin_config_jar(name))
-                {
-                    // Updated in-place on the compact table.
-                } else {
-                    self.platform_mixin_config_classes.insert(name.to_string());
-                }
-            }
-            // `LinkedMixinIndex::build` only consults `set.classes` for names that carry
-            // `@Mixin` on the winning (first-wins) class in this table. Because `link_slots`
-            // already locked in the winning class for every non-platform name in `jar`, keeping
-            // only those `@Mixin` names here is exact while avoiding a ~55k-entry BTreeSet at
-            // 200 mods.
-            let mixin_classes: BTreeSet<Arc<str>> = jar
-                .classes
-                .keys()
-                .filter(|name| {
-                    self.slot(name)
-                        .is_some_and(|slot| slot.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR))
-                })
-                .cloned()
-                .collect();
             self.mixin_configs.push(LinkedMixinConfigSet {
                 configs,
                 config_sides: jar.mixin_config_sides(),
@@ -24747,11 +24797,10 @@ impl LinkedClassTable {
         // Only service files are read: a jar keeps most payloads deflated
         // until first read (`jar_bytes`), and `link_service_file` ignores
         // every other name, so touching them would only inflate them.
-        for name in jar
-            .resources
-            .keys()
-            .filter(|name| name.starts_with("META-INF/services/"))
-        {
+        for (name, _) in jar.resources.range::<str, _>((
+            std::ops::Bound::Included("META-INF/services/"),
+            std::ops::Bound::Excluded("META-INF/services0"),
+        )) {
             if let Some(bytes) = jar.resource_bytes.get(name) {
                 self.link_service_file(name, bytes);
             }

@@ -14,6 +14,7 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 static VFS: OnceLock<NativeJar> = OnceLock::new();
+static EMPTY_JAR: OnceLock<NativeJar> = OnceLock::new();
 const VFS_CLASS: &str = "decaf/rt/sandbox/VfsCalls";
 
 pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
@@ -1072,7 +1073,7 @@ fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<An
         Some(Value::Ref(Some(path))) => Value::Host(HostRef::new(HostKind::Path, path)),
         _ => Value::Ref(None),
     };
-    let runtime = NativeJar::default();
+    let runtime = EMPTY_JAR.get_or_init(NativeJar::default);
     let invoke_path = |name, desc, host: &mut StdHost| {
         let options = Value::Host(HostRef::new(
             HostKind::UnknownArray,
