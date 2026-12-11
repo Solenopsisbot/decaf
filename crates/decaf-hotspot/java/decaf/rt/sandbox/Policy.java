@@ -335,7 +335,13 @@ final class Policy {
                             : CHARSET_DECODER_GUARDED.contains(name + type) ? Action.GUARD
                             : other(owner, name, type);
             // Pure immutable JDK value types returned by / passed to CharsetDecoder.
-            case "java/nio/charset/CoderResult", "java/nio/charset/CodingErrorAction" -> Action.PASS;
+            // CoderResult#throwException stays counted (PolicyProbe.charsets).
+            case "java/nio/charset/CoderResult" -> switch (name) {
+                case "isUnderflow", "isOverflow", "isError", "isMalformed", "isUnmappable",
+                        "length", "toString" -> Action.PASS;
+                default -> other(owner, name, type);
+            };
+            case "java/nio/charset/CodingErrorAction" -> Action.PASS;
             case "java/lang/reflect/Proxy" ->
                     name.equals("getInvocationHandler") ? Action.COUNT : Action.PASS;
             case "java/lang/reflect/Method", "java/lang/reflect/Constructor", "java/lang/reflect/Field",

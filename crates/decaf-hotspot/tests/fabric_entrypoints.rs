@@ -1499,6 +1499,8 @@ public class Decodes {
     );
     javac(&["--release", "25"], &[decodes], &rt.fixture);
     let oracle = Command::new("java")
+        .env("LC_ALL", "C.UTF-8")
+        .args(["-Dfile.encoding=UTF-8", "-Dsun.stdout.encoding=UTF-8"])
         .arg("-cp")
         .arg(&rt.fixture)
         .arg("n.Decodes")

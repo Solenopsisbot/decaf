@@ -2985,6 +2985,28 @@ Ranked by how many mods each member stops as the **first failure or refusal** (a
 
 Both options cross the file-epoch and concurrency-scheduler boundaries, so `ThreadPoolExecutor#execute` remains counted (and epoch-setting) in this round.
 
+#### After-results on `hotspot-calls-r1` (`settled-198` boot blockers)
+
+| Metric | Baseline `213e34230` (198 / 200) | After `hotspot-calls-r1` (198 / 200) | Delta |
+|---|---:|---:|---:|
+| **Greedy kept** | **186 / 198** (`188 / 200`) | **188 / 198** (`190 / 200`) | **+2 (`axiom`, `subtle-effects`)** |
+| Greedy dropped | 12 (`12`) | 10 (`10`) | −2 |
+| Kept launch entrypoints / failed | 194 / 110 (`197 / 112`) | 196 / 111 (`199 / 113`) | +2 / +1 (`+2 / +1`) |
+| Kept launch total counted calls | 997 (`1000`) | 999 (`1002`) | +2 (`+2`, from 2 newly kept mods) |
+| Kept launch bridge refusals | 40 (`41`) | 42 (`43`) | +2 (`+2`, from 2 newly kept mods) |
+
+Status of all five `settled-198` boot blockers in this lane after each fix:
+
+| Blocker | Previous greedy stop | Fix | Result in `settled-198` greedy | Next stop (if dropped) |
+|---|---|---|---|---|
+| `vmp-fabric` | `CustomValue#getType` on counted `AbstractModMetadata#getCustomValue` | Exact Fabric Loader 0.20.1 `CustomValueImpl$*` + `getCustomValues` (`f48670a5d`) | Dropped (next stop) | Settled pack: `Files#newOutputStream` (file-I/O lane); alone: `LogManager#getContext(Z)` (intentionally counted per `sandbox.md`, "Game logging") |
+| `servercore` | `java/lang/Module#addReads` (`dazzleconf`) | Guarded `Module#addReads` on own `ModClassLoader` unnamed module (`322f4894c`) | Dropped (next stop) | `java/nio/channels/FileChannel#open` (file-I/O lane) |
+| `c2me-fabric` | `java/lang/reflect/Field#setAccessible(Z)` (`mixinsquared`) | Exact-member `setAccessible` allow-list on real parent-loaded `sponge-mixin` classes (`112844ae1`) | Dropped (next stop) | `java/lang/System#setProperty` (intentionally counted / refused at return) and `java/io/File#listFiles(FileFilter)` (file-I/O lane) |
+| `axiom` | `MethodHandles#privateLookupIn` (`mixinconstraints`) | Exact-member `privateLookupIn` / `Lookup.find*` allow-list on real parent-loaded `sponge-mixin` classes (`71456a144`) | **KEPT (boots in 188/198)** | — |
+| `subtle-effects` | `MethodHandles#privateLookupIn` (`mixinconstraints`) | Same (`71456a144`) | **KEPT (boots in 188/198)** | — |
+
+The remaining 10 drops in `settled-198` are: 4 codec/wover (`betterend`, `betternether`, `bclib`, `worldweaver`), 5 file-I/O (`distanthorizons`, `do-a-barrel-roll`, `zfastnoise`, `servercore`, `vmp-fabric`), and 1 `System#setProperty` + file-I/O (`c2me-fabric`).
+
 ### Reproduce
 
 ```bash

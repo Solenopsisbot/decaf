@@ -3690,6 +3690,8 @@ mod tests {
             "fabric_exact",
             // realpack-r7: the serial of the last exact `findPath`/`getPath` answer.
             "fabric_exact_paths",
+            // Exact built-in mod versions (`minecraft`, `java`), plain strings with no heap keys.
+            "fabric_exact_builtins",
             "fabric_resolution_errors",
             "real_fabric_selection",
             "loaded_nested_hashes",
