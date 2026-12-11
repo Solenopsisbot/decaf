@@ -55,6 +55,11 @@ pub(crate) enum Parsed {
     /// bracket read as Gson reads it: the reader's `MalformedJsonException`
     /// message.
     TooDeep(String),
+    /// Strict-mode syntax error that Gson 2.14's `StrictJsonParser` rejects
+    /// with `JsonSyntaxException` (for example a number token rejected by
+    /// `JsonReader.peekNumber()` due to the 1024-char buffer limit or 64-bit
+    /// integer accumulator zero-wrap).
+    StrictSyntaxError,
     /// A form this parser does not reproduce, or a malformed document.
     Unsupported,
 }
@@ -79,12 +84,16 @@ pub(crate) struct Parser<'a> {
     duplicate: bool,
     allow_special_floats: bool,
     /// When true, reject Gson's lenient forms (comments, `\'` escape, unescaped
-    /// control characters, leading BOM) so parsing matches `StrictJsonParser`.
+    /// control characters) so parsing matches `StrictJsonParser`. Both strict
+    /// and lenient `JsonReader` skip one leading byte order mark (`U+FEFF`).
     strict: bool,
     /// The containers open at the current position.
     path: Vec<PathPart>,
     /// The nesting-limit message, once the 256th bracket is reached.
     too_deep: Option<String>,
+    /// True when strict mode rejected a token that Gson 2.14's `StrictJsonParser`
+    /// always rejects with `JsonSyntaxException`.
+    strict_syntax_error: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -123,17 +132,14 @@ impl<'a> Parser<'a> {
         let mut parser = Parser {
             bytes: text.as_bytes(),
             text,
-            // `JsonReader`'s first fill skips one byte order mark in lenient mode.
-            pos: if !strict && text.starts_with('\u{feff}') {
-                3
-            } else {
-                0
-            },
+            // `JsonReader`'s first fill skips one byte order mark in both strict and lenient mode.
+            pos: if text.starts_with('\u{feff}') { 3 } else { 0 },
             duplicate: false,
             allow_special_floats,
             strict,
             path: Vec::new(),
             too_deep: None,
+            strict_syntax_error: false,
         };
         let parsed = (|| {
             parser.skip_space()?;
@@ -144,10 +150,11 @@ impl<'a> Parser<'a> {
             parser.skip_space()?;
             (parser.pos == parser.bytes.len()).then_some(Parsed::Value(value))
         })();
-        let parsed = match (parsed, parser.too_deep) {
-            (Some(parsed), _) => parsed,
-            (None, Some(message)) => Parsed::TooDeep(message),
-            (None, None) => Parsed::Unsupported,
+        let parsed = match (parsed, parser.too_deep, parser.strict_syntax_error) {
+            (Some(parsed), _, _) => parsed,
+            (None, Some(message), _) => Parsed::TooDeep(message),
+            (None, None, true) => Parsed::StrictSyntaxError,
+            (None, None, false) => Parsed::Unsupported,
         };
         (parsed, parser.duplicate)
     }
@@ -334,8 +341,24 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                 }
                 let text = &self.text[start..self.pos];
-                (json_number(text).is_some() && self.at_delimiter())
-                    .then(|| Tree::Num(text.to_owned()))
+                if !self.at_delimiter() {
+                    return None;
+                }
+                let Some(int_digits) = rfc8259_number_int_digits(text) else {
+                    return None;
+                };
+                if gson_peek_number_accepts(text, int_digits) {
+                    json_number(text).map(|_| Tree::Num(text.to_owned()))
+                } else if !self.strict {
+                    // Gson 2.14 lenient mode (`JsonReader.doPeek`): `peekNumber()`
+                    // returned `PEEKED_NONE` on a >= 1024-char token or a 64-bit
+                    // accumulator zero-wrap followed by another integer digit, so
+                    // `JsonReader` falls back to `PEEKED_UNQUOTED` (a JSON string).
+                    Some(Tree::Str(text.to_owned()))
+                } else {
+                    self.strict_syntax_error = true;
+                    None
+                }
             }
             _ => None,
         }
@@ -480,7 +503,9 @@ impl<H: Host> Runtime<'_, H> {
             Parsed::Value(tree) => self.materialize(tree).map(Some),
             // `JsonParser.parseReader` wraps the reader's exception.
             Parsed::TooDeep(message) => Err(self.json_syntax_exception(message)),
-            Parsed::Unsupported => self.count_tree_call(r, receiver, args).map(Some),
+            Parsed::StrictSyntaxError | Parsed::Unsupported => {
+                self.count_tree_call(r, receiver, args).map(Some)
+            }
         }
     }
 
@@ -538,7 +563,7 @@ impl<H: Host> Runtime<'_, H> {
             // class is checked, so the reader's exception comes first;
             // `Gson.fromJson` wraps it.
             Parsed::TooDeep(message) => return Err(self.json_syntax_exception(message)),
-            Parsed::Unsupported => {
+            Parsed::StrictSyntaxError | Parsed::Unsupported => {
                 return self
                     .count_tree_call(r, Some(&receiver_value), args)
                     .map(Some);
@@ -587,11 +612,13 @@ fn parse_text_with_options<H: Host>(
     match parsed {
         Parsed::Empty => Ok(super::null_instance()),
         Parsed::Value(tree) => runtime.materialize(tree),
-        Parsed::TooDeep(_) | Parsed::Unsupported => Err(NativeError::UnknownHostCall(MethodRef {
-            owner: JSON_PARSER.into(),
-            name: "parseString".into(),
-            descriptor: "(Ljava/lang/String;)Lcom/google/gson/JsonElement;".into(),
-        })),
+        Parsed::TooDeep(_) | Parsed::StrictSyntaxError | Parsed::Unsupported => {
+            Err(NativeError::UnknownHostCall(MethodRef {
+                owner: JSON_PARSER.into(),
+                name: "parseString".into(),
+                descriptor: "(Ljava/lang/String;)Lcom/google/gson/JsonElement;".into(),
+            }))
+        }
     }
 }
 
@@ -614,6 +641,80 @@ impl<H: Host> Runtime<'_, H> {
 /// Whether `r` is a `JsonParser` call.
 pub(super) fn is_parser(r: &MethodRef) -> bool {
     r.owner == JSON_PARSER
+}
+
+/// If `text` matches RFC 8259 JSON number syntax (without bounding the
+/// exponent to `i64`), returns its integer-digit slice (without any leading
+/// `-`).
+fn rfc8259_number_int_digits(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut pos = usize::from(bytes.first() == Some(&b'-'));
+    let int_start = pos;
+    match bytes.get(pos) {
+        Some(b'0') => pos += 1,
+        Some(b'1'..=b'9') => {
+            while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+                pos += 1;
+            }
+        }
+        _ => return None,
+    }
+    let int_digits = &text[int_start..pos];
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac_start = pos;
+        while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        }
+        if pos == frac_start {
+            return None;
+        }
+    }
+    if matches!(bytes.get(pos), Some(b'e' | b'E')) {
+        pos += 1;
+        if matches!(bytes.get(pos), Some(b'-' | b'+')) {
+            pos += 1;
+        }
+        let exp_start = pos;
+        while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        }
+        if pos == exp_start {
+            return None;
+        }
+    }
+    (pos == bytes.len()).then_some(int_digits)
+}
+
+/// Whether Gson 2.14.0's `JsonReader.peekNumber()` accepts an RFC 8259 number
+/// token `text` (with integer digits `int_digits`) as a JSON number rather than
+/// returning `PEEKED_NONE`.
+///
+/// Matches two Gson `JsonReader.peekNumber()` quirks beyond RFC 8259:
+/// 1. `buffer` is 1024 chars and `if (i == buffer.length) return PEEKED_NONE`,
+///    so any token of length >= 1024 is rejected.
+/// 2. Integer digits accumulate into a negated `i64` (`value = value * 10 - d`)
+///    and `if (value == 0) return PEEKED_NONE` before reading each subsequent
+///    integer digit, so a 64-bit two's-complement wrap to zero (for example
+///    `18446744073709551616` = `2^64` or `1` followed by 64 zeros) rejects the
+///    token as soon as another integer digit follows (`184467440737095516160`,
+///    `1` + 65 zeros).
+fn gson_peek_number_accepts(text: &str, int_digits: &str) -> bool {
+    if text.len() >= 1024 {
+        return false;
+    }
+    let mut bytes = int_digits.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    let mut value = -((first - b'0') as i64);
+    for b in bytes {
+        if value == 0 {
+            return false;
+        }
+        value = value.wrapping_mul(10).wrapping_sub((b - b'0') as i64);
+    }
+    true
 }
 
 #[cfg(test)]
@@ -650,10 +751,61 @@ mod tests {
             );
         }
         // `JsonReader`'s first fill skips one leading byte order mark
-        // (gson-2.14.0 reads `\u{feff}{}` as `{}`).
+        // in both lenient and strict mode (gson-2.14.0 reads `\u{feff}{}` as `{}`).
         assert!(matches!(
             Parser::parse("\u{feff}{}"),
             Parsed::Value(Tree::Object(_))
+        ));
+        assert!(matches!(
+            Parser::parse_strict("\u{feff}{}"),
+            Parsed::Value(Tree::Object(_))
+        ));
+        assert!(matches!(
+            Parser::parse_strict("{}\u{feff}"),
+            Parsed::Unsupported
+        ));
+        // Gson 2.14 `JsonReader.peekNumber()` 1024-char buffer limit and 64-bit
+        // zero-wrap quirks: lenient reads as unquoted string, strict rejects.
+        let ones_1023 = "1".repeat(1023);
+        let ones_1024 = "1".repeat(1024);
+        assert!(matches!(
+            Parser::parse(&ones_1023),
+            Parsed::Value(Tree::Num(_))
+        ));
+        assert!(matches!(
+            Parser::parse_strict(&ones_1023),
+            Parsed::Value(Tree::Num(_))
+        ));
+        assert!(matches!(
+            Parser::parse(&ones_1024),
+            Parsed::Value(Tree::Str(ref s)) if s == &ones_1024
+        ));
+        assert!(matches!(
+            Parser::parse_strict(&ones_1024),
+            Parsed::StrictSyntaxError
+        ));
+        assert!(matches!(
+            Parser::parse("18446744073709551616"),
+            Parsed::Value(Tree::Num(_))
+        ));
+        assert!(matches!(
+            Parser::parse("184467440737095516160"),
+            Parsed::Value(Tree::Str(ref s)) if s == "184467440737095516160"
+        ));
+        assert!(matches!(
+            Parser::parse_strict("184467440737095516160"),
+            Parsed::StrictSyntaxError
+        ));
+        let pow64 = format!("1{}", "0".repeat(64));
+        let pow65 = format!("1{}", "0".repeat(65));
+        assert!(matches!(Parser::parse(&pow64), Parsed::Value(Tree::Num(_))));
+        assert!(matches!(
+            Parser::parse(&pow65),
+            Parsed::Value(Tree::Str(ref s)) if s == &pow65
+        ));
+        assert!(matches!(
+            Parser::parse_strict(&pow65),
+            Parsed::StrictSyntaxError
         ));
         // gson-2.14.0 parses this to `JsonNull`.
         assert!(matches!(

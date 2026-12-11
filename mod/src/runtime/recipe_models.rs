@@ -3453,20 +3453,28 @@ pub(crate) fn ensure_recipes_loaded<H: Host>(
 
     for (recipe_id, (source_pack, bytes)) in recipe_entries {
         let parsed = match std::str::from_utf8(&bytes)
-            .ok()
-            .and_then(crate::runtime::dfu_codec::DfuInput::parse_strict_json_str)
+            .map(crate::runtime::dfu_codec::DfuInput::parse_strict_json_str)
         {
-            Some(input) => input,
-            None => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                Ok(v) => crate::runtime::dfu_codec::DfuInput::from_serde(&v),
-                Err(err) => {
-                    errors.push((
-                        recipe_id,
-                        format!("[{source_pack}] invalid recipe JSON: {err}"),
-                    ));
-                    continue;
+            Ok(crate::runtime::dfu_codec::StrictJsonParse::Value(input)) => input,
+            Ok(crate::runtime::dfu_codec::StrictJsonParse::SyntaxError(err)) => {
+                errors.push((
+                    recipe_id,
+                    format!("[{source_pack}] invalid recipe JSON: {err}"),
+                ));
+                continue;
+            }
+            Ok(crate::runtime::dfu_codec::StrictJsonParse::Unsupported) | Err(_) => {
+                match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    Ok(v) => crate::runtime::dfu_codec::DfuInput::from_serde(&v),
+                    Err(err) => {
+                        errors.push((
+                            recipe_id,
+                            format!("[{source_pack}] invalid recipe JSON: {err}"),
+                        ));
+                        continue;
+                    }
                 }
-            },
+            }
         };
         let Some(obj) = parsed.as_object() else {
             errors.push((

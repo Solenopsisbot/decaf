@@ -364,6 +364,86 @@ fn json_str_decode_matches_real_dfu_jsonops_oracle() {
         }
     );
 
+    // Exact Gson 2.14.0 `JsonReader.peekNumber()` quirks (Oracle7 & Oracle8):
+    // 1. 1024-char buffer limit: len <= 1023 is a number, len >= 1024 becomes an
+    //    unquoted string (DataResult::Error("Not a number: ...") in lenient JsonOps).
+    // 2. Negated-i64 accumulator wrap to 0 followed by another integer digit
+    //    (184467440737095516160, 1 + 65 zeros, etc.) becomes an unquoted string.
+    let ones_1022 = "1".repeat(1022);
+    let ones_1023 = "1".repeat(1023);
+    let ones_1024 = "1".repeat(1024);
+    let frac_1023 = format!("1.{}", "0".repeat(1021));
+    let frac_1024 = format!("1.{}", "0".repeat(1022));
+    let pow63 = format!("1{}", "0".repeat(63));
+    let pow64 = format!("1{}", "0".repeat(64));
+    let pow65 = format!("1{}", "0".repeat(65));
+    let neg_pow65 = format!("-1{}", "0".repeat(65));
+    let pow66_frac = format!("1{}.5", "0".repeat(66));
+    let pow66_exp = format!("1{}e1", "0".repeat(66));
+
+    for (raw, expected_long, expected_int) in [
+        (
+            ones_1022.as_str(),
+            8_198_552_921_648_689_607_i64,
+            -954_437_177_i32,
+        ),
+        (
+            ones_1023.as_str(),
+            8_198_552_921_648_689_607_i64,
+            -954_437_177_i32,
+        ),
+        (frac_1023.as_str(), 1_i64, 1_i32),
+        (pow63.as_str(), i64::MIN, 0_i32),
+        (pow64.as_str(), 0_i64, 0_i32),
+        ("18446744073709551616", 0_i64, 0_i32),
+    ] {
+        assert_eq!(
+            fixture
+                .jar
+                .decode_dfu_codec_json_str(&c_long, raw, &mut host)
+                .unwrap(),
+            DfuCodecResult::Ok(Value::Long(expected_long)),
+            "Codec.LONG({raw})"
+        );
+        assert_eq!(
+            fixture
+                .jar
+                .decode_dfu_codec_json_str(&c_int, raw, &mut host)
+                .unwrap(),
+            DfuCodecResult::Ok(Value::Boxed(Boxed::Integer(expected_int))),
+            "Codec.INT({raw})"
+        );
+    }
+
+    for rejected in [
+        ones_1024.as_str(),
+        frac_1024.as_str(),
+        pow65.as_str(),
+        neg_pow65.as_str(),
+        pow66_frac.as_str(),
+        pow66_exp.as_str(),
+        "184467440737095516160",
+        "184467440737095516161",
+        "-184467440737095516160",
+        "368934881474191032320",
+    ] {
+        for (label, c) in [
+            ("LONG", &c_long),
+            ("INT", &c_int),
+            ("FLOAT", &c_float),
+            ("DOUBLE", &c_double),
+        ] {
+            let got = fixture
+                .jar
+                .decode_dfu_codec_json_str(c, rejected, &mut host)
+                .unwrap();
+            assert!(
+                matches!(got, DfuCodecResult::Error { .. }),
+                "Gson 2.14 peekNumber rejects {rejected} as unquoted string for Codec.{label}, got {got:?}"
+            );
+        }
+    }
+
     // Every case above matched real DFU with ZERO counted calls.
     assert!(
         host.unknown_host_calls().is_empty(),
@@ -624,6 +704,15 @@ public final class Probe implements ModInitializer {
 "#,
     ));
 
+    let long1023_json = format!(
+        r#"{{"type":"demo:num","f1":1.0,"f2":2.0,"n":{}}}"#,
+        "1".repeat(1023)
+    );
+    let long1024_json = format!(
+        r#"{{"type":"demo:num","f1":1.0,"f2":2.0,"n":{}}}"#,
+        "1".repeat(1024)
+    );
+    let bom_json = "\u{feff}{\"type\":\"demo:num\",\"f1\":1.0,\"f2\":2.0,\"n\":42}";
     let extra: &[(&str, &[u8])] = &[
         (
             "data/demo/recipe/exact.json",
@@ -633,6 +722,13 @@ public final class Probe implements ModInitializer {
             "data/demo/recipe/trunc.json",
             br#"{"type":"demo:num","f1":3.4028235677973367e38,"f2":7.006492321624086e-46,"n":0.99999999999999999}"#,
         ),
+        (
+            "data/demo/recipe/wrap.json",
+            br#"{"type":"demo:num","f1":1.0,"f2":2.0,"n":184467440737095516160}"#,
+        ),
+        ("data/demo/recipe/long1023.json", long1023_json.as_bytes()),
+        ("data/demo/recipe/long1024.json", long1024_json.as_bytes()),
+        ("data/demo/recipe/bom.json", bom_json.as_bytes()),
     ];
 
     let fixture = javac_fixture::Fixture::build_with_mod_json_and_extra(
@@ -679,6 +775,31 @@ public final class Probe implements ModInitializer {
         )
         .unwrap();
     assert_eq!(trunc, Value::Ref(Some("7f800000|1|0".into())));
+
+    // Strict recipe parse rejects 184467440737095516160 (64-bit zero-wrap + digit)
+    // and 1024-char numbers (Gson StrictJsonParser throws JsonSyntaxException ->
+    // recipe is absent, matching MC 26.3), accepts 1023-char numbers, and accepts
+    // a leading UTF-8 BOM (m3).
+    for (name, expected) in [
+        ("wrap", "EMPTY"),
+        ("long1024", "EMPTY"),
+        ("long1023", "3f800000|40000000|-954437177"),
+        ("bom", "3f800000|40000000|42"),
+    ] {
+        let got = fixture
+            .jar
+            .invoke_method_with_args(
+                "demo/Probe",
+                "read",
+                "(Lnet/minecraft/world/item/crafting/RecipeManager;Ljava/lang/String;)Ljava/lang/String;",
+                None,
+                &[mgr.clone(), Value::Ref(Some(name.into()))],
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(got, Value::Ref(Some(expected.into())), "recipe {name}");
+    }
+
     assert!(
         host.unknown_host_calls().is_empty(),
         "unexpected counts: {:?}",

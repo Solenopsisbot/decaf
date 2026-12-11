@@ -2130,6 +2130,12 @@ pub(crate) enum DfuInput {
     Object(DfuObject),
 }
 
+pub(crate) enum StrictJsonParse {
+    Value(DfuInput),
+    SyntaxError(String),
+    Unsupported,
+}
+
 impl DfuInput {
     pub(crate) fn from_serde(value: &serde_json::Value) -> Self {
         match value {
@@ -2172,10 +2178,19 @@ impl DfuInput {
     }
 
     /// Parse strict RFC 8259 JSON matching MC 26.3's `StrictJsonParser`, preserving raw number text.
-    pub(crate) fn parse_strict_json_str(text: &str) -> Option<Self> {
+    pub(crate) fn parse_strict_json_str(text: &str) -> StrictJsonParse {
         match crate::runtime::gson_tree::parse::Parser::parse_strict(text) {
-            crate::runtime::gson_tree::parse::Parsed::Value(tree) => Some(Self::from_gson_tree(tree)),
-            _ => None,
+            crate::runtime::gson_tree::parse::Parsed::Value(tree) => {
+                StrictJsonParse::Value(Self::from_gson_tree(tree))
+            }
+            crate::runtime::gson_tree::parse::Parsed::TooDeep(message) => {
+                StrictJsonParse::SyntaxError(message)
+            }
+            crate::runtime::gson_tree::parse::Parsed::StrictSyntaxError => StrictJsonParse::SyntaxError(
+                "strict Gson JsonReader rejected malformed number token".into(),
+            ),
+            crate::runtime::gson_tree::parse::Parsed::Empty
+            | crate::runtime::gson_tree::parse::Parsed::Unsupported => StrictJsonParse::Unsupported,
         }
     }
 
