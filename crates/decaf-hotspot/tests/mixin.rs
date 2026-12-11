@@ -3136,7 +3136,9 @@ fn mixin_api_for_mods_is_gated() {
     assert_eq!(observed(&report), "logger=mixinsquared,WARN", "{report}");
     assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
     assert!(
-        report.to_string().contains("[mixinsquared/WARN] ModApi warned"),
+        report
+            .to_string()
+            .contains("[mixinsquared/WARN] ModApi warned"),
         "{report}"
     );
 

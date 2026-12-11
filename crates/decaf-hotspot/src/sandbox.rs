@@ -802,7 +802,6 @@ fn stream_call(
             Some(path) => ctx.mark_file_unknown(path),
             None => ctx.note_counted_call(call, OperandTier::Other),
         }
-        drop(ctx);
         return s
             .host()
             .unknown_operand_call(call)
