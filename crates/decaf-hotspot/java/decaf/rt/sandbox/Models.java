@@ -409,6 +409,28 @@ final class Models {
         return path.toString();
     }
 
+    /**
+     * Realpack-r20: whether system property {@code key} is set in the launch's property state:
+     * the host's launch properties, or the copy any mod loader's {@code System.getProperties()}
+     * handed out (a mod can change that copy without a counted call). The host JVM's own
+     * properties are not the launch's.
+     */
+    static boolean propertyPresent(String key) {
+        Object host = Boundary.model("java/lang/System", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;",
+                new String[] {key});
+        if (host != null) return true;
+        List<SystemValues> systems;
+        synchronized (SYSTEM) {
+            systems = new java.util.ArrayList<>(SYSTEM.values());
+        }
+        for (SystemValues system : systems) {
+            synchronized (system) {
+                if (system.properties != null && system.properties.containsKey(key)) return true;
+            }
+        }
+        return false;
+    }
+
     private static Object system(ClassLoader loader, String owner, String name, String desc, Object[] args) {
         SystemValues system;
         synchronized (SYSTEM) {

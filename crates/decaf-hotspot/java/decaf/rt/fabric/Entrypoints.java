@@ -441,15 +441,17 @@ public final class Entrypoints {
 
     // Bind the optional H6 hook in the trusted runtime loader. Only its absence
     // disables it. A present but broken hook is an initialization failure.
-    private static final MethodHandle BEFORE, AFTER, COUNT, DRAIN;
+    private static final MethodHandle BEFORE, AFTER, COUNT, COUNT_AUDITED, DRAIN;
     static {
-        MethodHandle before = null, after = null, count = null, drain = null;
+        MethodHandle before = null, after = null, count = null, countAudited = null, drain = null;
         try {
             var boundary = Class.forName("decaf.rt.sandbox.Boundary", false, Entrypoints.class.getClassLoader());
             before = MethodHandles.publicLookup().findStatic(boundary, "refusalCount", MethodType.methodType(int.class));
             after = MethodHandles.publicLookup().findStatic(boundary, "refusalAt", MethodType.methodType(String.class,int.class));
             count = MethodHandles.publicLookup().findStatic(boundary, "countTrusted",
                     MethodType.methodType(void.class, String.class, String.class, String.class));
+            countAudited = MethodHandles.publicLookup().findStatic(boundary, "countAuditedTrusted",
+                    MethodType.methodType(String.class, String.class, String.class, String.class, String[].class));
             var asyncFiles = Class.forName("decaf.rt.sandbox.AsyncFiles", false, Entrypoints.class.getClassLoader());
             drain = MethodHandles.publicLookup().findStatic(asyncFiles, "drainAtStepEnd", MethodType.methodType(void.class));
         } catch (ClassNotFoundException absent) {
@@ -460,6 +462,7 @@ public final class Entrypoints {
         BEFORE = before;
         AFTER = after;
         COUNT = count;
+        COUNT_AUDITED = countAudited;
         DRAIN = drain;
     }
 
@@ -491,6 +494,34 @@ public final class Entrypoints {
         } catch (NoSuchMethodException e) {
             return false;
         }
+    }
+
+    /**
+     * Realpack-r20 measurement hook ({@code DECAF_FABRIC_API_AUDIT_LOG}): say why an audited
+     * entrypoint set the epoch, on stderr when the value is {@code 1}, else appended to the file
+     * it names (the bench keeps only a stderr tail). A failed write is ignored.
+     */
+    private static final String AUDIT_LOG = System.getenv("DECAF_FABRIC_API_AUDIT_LOG");
+
+    private static void auditLog(String line) {
+        if (AUDIT_LOG.equals("1")) {
+            System.err.println(line);
+            return;
+        }
+        try (var out = new java.io.FileWriter(AUDIT_LOG, true)) {
+            out.write(line + "\n");
+        } catch (java.io.IOException ignored) {
+            // measurement only
+        }
+    }
+
+    /**
+     * Realpack-r20: the launch's mixin rows for the audit ({@code Weaving.auditRows}): none when
+     * the launch has no Mixin config, null when they are not known.
+     */
+    private static String[] auditRows() {
+        if (!(Driver.loader instanceof FabricClassLoader fabric)) return null;
+        return fabric.weaving == null ? new String[0] : fabric.weaving.auditRows();
     }
 
     public static String invoke(String binaryName, String method, int slot) throws Throwable {
@@ -613,7 +644,14 @@ public final class Entrypoints {
                                 + (declarations[slot].method.isEmpty() ? "" : "::" + declarations[slot].method)
                                 + " fails in Fabric's DefaultLanguageAdapter: " + problem;
                     }
-                    COUNT.invokeExact(binaryName.replace('.', '/'), method, "()V");
+                    // Realpack-r20 (docs/hotspot/fabric-api-audit.md): the 17 audited members
+                    // count without setting the file epoch when every audit condition holds.
+                    String why = (String) COUNT_AUDITED.invokeExact(binaryName.replace('.', '/'), method, "()V",
+                            auditRows());
+                    if (why != null && AUDIT_LOG != null) {
+                        auditLog("[decaf] Fabric API entrypoint " + binaryName + "#" + method
+                                + " counted with the file epoch: " + why);
+                    }
                     return null;
                 }
                 return "entrypoint class outside the selected mod set: " + binaryName;

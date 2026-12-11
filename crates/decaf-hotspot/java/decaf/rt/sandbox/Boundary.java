@@ -217,6 +217,19 @@ public final class Boundary {
         count(owner, name, desc);
     }
 
+    /**
+     * Realpack-r20 (docs/hotspot/fabric-api-audit.md): count an audited Fabric API entrypoint
+     * the host serves. Counted either way; the file epoch is left alone only when every audit
+     * condition holds. {@code mixins}: the launch's {@code Weaving.auditRows}, or null when
+     * unknown. Null when the entry applied, else why not.
+     */
+    public static String countAuditedTrusted(String owner, String name, String desc, String[] mixins) {
+        boolean dump = Models.propertyPresent("fabric.event.dumpInvokers");
+        return countAudited(owner, name, desc, dump, mixins);
+    }
+
+    private static native String countAudited(String owner, String name, String desc, boolean propertySet, String[] mixins);
+
     private static native void writeConsole(String text);
 
     private static byte[] vfsClass() throws java.io.IOException {

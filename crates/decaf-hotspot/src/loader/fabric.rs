@@ -104,6 +104,9 @@ pub struct Plan {
     pub dormant: usize,
     /// Time spent initializing game logging (`install_game_logging`) inside [`Plan::open`].
     pub game_logging_ms: f64,
+    /// Realpack-r20: the audited Fabric API jars' pins and the jars the audit's mod scan reads
+    /// (`fabric_api_audit::pins`), installed in the session by [`Plan::open`].
+    audit: crate::fabric_api_audit::PlanAudit,
     _archives: std::sync::Arc<Archives>,
 }
 
@@ -138,6 +141,10 @@ impl Plan {
             steps: self.steps.rehome(),
             dormant: self.dormant,
             game_logging_ms: self.game_logging_ms,
+            audit: crate::fabric_api_audit::PlanAudit {
+                pins: self.audit.pins.clone(),
+                mod_jars: self.audit.mod_jars.to_vec(),
+            },
             _archives: self._archives,
         }
     }
@@ -170,6 +177,8 @@ impl Plan {
     /// entrypoints the same way (docs/hotspot/mixin.md, "For launchers").
     pub fn open(&mut self, env: &mut JNIEnv, facts: &JObject) -> Result<(), String> {
         crate::mixin::register(env)?;
+        // Realpack-r20: before any entrypoint can be counted.
+        let _ = crate::bridge::try_with(|s| s.fabric_api_audit.install(&self.audit));
         // Fabric leaves Log4j to Mojang's log4j2.xml on a server and the launcher's
         // client-1.21.2.xml on a client (docs/hotspot/sandbox.md, "Game logging").
         let logging = if self.side == "CLIENT" {
@@ -908,6 +917,15 @@ fn resolve(
     drop(selection);
     drop_colliding_nested(&mut exact_jars, root_paths.len());
     steps.mark("nested");
+    // Realpack-r20: hash the jars of Fabric API's audited modules (every launch jar, nested ones
+    // included, by its own `fabric.mod.json` id) before any mod code runs.
+    let audit = crate::fabric_api_audit::pins(
+        providers
+            .iter()
+            .zip(&urls)
+            .map(|(jar, url)| (jar.fabric_id.as_deref(), url.as_str())),
+    );
+    steps.mark("fabric_api_audit");
     let mut nodes = providers
         .iter()
         .enumerate()
@@ -1195,6 +1213,7 @@ fn resolve(
             steps,
             dormant,
             game_logging_ms: 0.0,
+            audit,
             _archives: archives,
         },
     ))

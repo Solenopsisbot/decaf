@@ -90,6 +90,14 @@ final class Configs {
      * the config files first; {@code MixinWeaver.start} replaces it with what Mixin selected.
      */
     final Map<String, java.util.TreeSet<String>> keptBy = new LinkedHashMap<>();
+    /**
+     * Realpack-r20 (docs/hotspot/fabric-api-audit.md): one row per mixin that applies on this
+     * side, kept or left out, by mixin class: its mod id and targets (internal names, null when
+     * unreadable). Real Fabric applies all of them, so the audited Fabric API entrypoints check
+     * every one ({@link #auditRow} reads the class only then). {@code MixinWeaver.readSelection}
+     * adds the ones a config plugin's {@code getMixins} lists.
+     */
+    final Map<String, Map.Entry<String, List<String>>> auditMixins = new LinkedHashMap<>();
     int woven;
     int excluded;
     /** Every selected config's {@code package} (without trailing dot), for O(depth) lookup. */
@@ -176,6 +184,11 @@ final class Configs {
                     continue;
                 }
                 String name = pkg.isEmpty() ? entry.getAsString() : pkg + "." + entry.getAsString();
+                if (applies && !auditMixins.containsKey(name)) {
+                    List<String> listed = targets(name);
+                    auditMixins.put(name, Map.entry(modId, listed == null ? List.of("?")
+                            : listed.stream().map(t -> t.replace('.', '/')).toList()));
+                }
                 // A config whose fabric-compat Decaf cannot compute exactly weaves nothing:
                 // the compatibility level changes how Mixin applies injectors.
                 if (compat >= 0 && weaves(name, applies)) {
@@ -293,6 +306,82 @@ final class Configs {
             if (name.startsWith(prefix)) return false;
         }
         return true;
+    }
+
+    /** Injector annotations (Mixin's and MixinExtras'): their {@code method} selects target methods. */
+    private static final Set<String> INJECTORS = Set.of(
+            "Lorg/spongepowered/asm/mixin/injection/Inject;",
+            "Lorg/spongepowered/asm/mixin/injection/Redirect;",
+            "Lorg/spongepowered/asm/mixin/injection/ModifyArg;",
+            "Lorg/spongepowered/asm/mixin/injection/ModifyArgs;",
+            "Lorg/spongepowered/asm/mixin/injection/ModifyVariable;",
+            "Lorg/spongepowered/asm/mixin/injection/ModifyConstant;");
+    private static final String SHADOW = "Lorg/spongepowered/asm/mixin/Shadow;";
+
+    /**
+     * Realpack-r20: the audit row ({@code modId \t mixin \t targets \t names}, lists
+     * comma-separated) of mixin class {@code mixin} of mod {@code modId} with {@code targets}
+     * (internal names; {@code ?} when unreadable). Its names are
+     * the target methods its injectors select (the name before {@code (} or {@code :}, owner
+     * prefix dropped; {@code *} for anything else: a wildcard, a regex, a {@code target = @Desc}
+     * selector) and the methods it declares (an added method or {@code @Overwrite}), less its
+     * {@code @Shadow} stubs. Unreadable bytes give {@code *}.
+     */
+    static String auditRow(String modId, String mixin, List<String> targets) {
+        Set<String> names = new java.util.TreeSet<>();
+        try {
+            ClassModel model = CLASS_FILE.parse(Service.classBytes(mixin));
+            for (var method : model.methods()) {
+                List<Annotation> annotations = new ArrayList<>();
+                method.findAttribute(Attributes.runtimeInvisibleAnnotations()).ifPresent(a -> annotations.addAll(a.annotations()));
+                method.findAttribute(Attributes.runtimeVisibleAnnotations()).ifPresent(a -> annotations.addAll(a.annotations()));
+                boolean injector = false, shadow = false;
+                for (Annotation annotation : annotations) {
+                    String type = annotation.className().stringValue();
+                    if (type.equals(SHADOW)) shadow = true;
+                    if (!INJECTORS.contains(type) && !type.startsWith("Lcom/llamalad7/mixinextras/injector/")) continue;
+                    injector = true;
+                    boolean named = false;
+                    for (var element : annotation.elements()) {
+                        if (!element.name().equalsString("method")) continue;
+                        List<AnnotationValue> values = element.value() instanceof AnnotationValue.OfArray array
+                                ? array.values() : List.of(element.value());
+                        for (AnnotationValue value : values) {
+                            named = true;
+                            names.add(value instanceof AnnotationValue.OfString text ? selectorName(text.stringValue()) : "*");
+                        }
+                    }
+                    if (!named) names.add("*");
+                }
+                if (!injector && !shadow) names.add(method.methodName().stringValue());
+            }
+        } catch (ClassNotFoundException | IOException | RuntimeException unreadable) {
+            // Unreadable here (a malformed class, or one Decaf refuses to read for a mod): it
+            // may touch anything. This never changes the launch; only the audit reads it.
+            names.add("*");
+        }
+        return modId + "\t" + mixin + "\t" + String.join(",", targets)
+                + "\t" + String.join(",", names);
+    }
+
+    /** A selector's method name, or {@code *} when it is not a plain name. */
+    private static String selectorName(String selector) {
+        String s = selector;
+        if (s.startsWith("L") && s.indexOf(';') > 0) s = s.substring(s.indexOf(';') + 1);
+        int end = s.length();
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) == '(' || s.charAt(i) == ':') {
+                end = i;
+                break;
+            }
+        }
+        String name = s.substring(0, end);
+        if (name.isEmpty()) return "*";
+        if (name.equals("<init>") || name.equals("<clinit>")) return name;
+        for (int i = 0; i < name.length(); i++) {
+            if (!Character.isJavaIdentifierPart(name.charAt(i))) return "*";
+        }
+        return name;
     }
 
     private final Map<String, List<String>> targetCache = new LinkedHashMap<>();

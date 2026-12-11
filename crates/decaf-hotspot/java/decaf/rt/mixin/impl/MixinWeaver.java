@@ -286,6 +286,13 @@ public final class MixinWeaver implements Weaving {
             }
             for (Object info : infos) {
                 var mixin = (org.spongepowered.asm.mixin.extensibility.IMixinInfo) info;
+                // Realpack-r20: a plugin's mixin is one Fabric applies too (Configs.auditMixins).
+                if (!configs.auditMixins.containsKey(mixin.getClassName())) {
+                    Object id = ((org.spongepowered.asm.mixin.extensibility.IMixinConfig) mixinConfig)
+                            .getDecoration(FabricUtil.KEY_MOD_ID);
+                    configs.auditMixins.put(mixin.getClassName(), Map.entry(
+                            id == null ? "?" : id.toString(), List.copyOf(mixin.getTargetClasses())));
+                }
                 List<String> modTargets = new ArrayList<>();
                 boolean partial = false;
                 for (String target : mixin.getTargetClasses()) {
@@ -439,6 +446,24 @@ public final class MixinWeaver implements Weaving {
         // may differ from Fabric's. loaded() counts this load and every later one.
         if (countedHere() != counted || (selectionCounted && out != bytes)) uncertain.add(name);
         return out;
+    }
+
+    private String[] auditRows;
+
+    /**
+     * Realpack-r20: {@link Configs#auditRow} for every mixin that applies on this side, listed
+     * or a plugin's, or null before selection succeeded. Read when an audited Fabric API
+     * entrypoint is counted; computed again only when a late selection added mixins.
+     */
+    @Override
+    public synchronized String[] auditRows() {
+        if (!started || failure != null) return null;
+        if (auditRows == null || auditRows.length != configs.auditMixins.size()) {
+            List<String> rows = new ArrayList<>(configs.auditMixins.size());
+            configs.auditMixins.forEach((mixin, row) -> rows.add(Configs.auditRow(row.getKey(), mixin, row.getValue())));
+            auditRows = rows.toArray(String[]::new);
+        }
+        return auditRows;
     }
 
     @Override

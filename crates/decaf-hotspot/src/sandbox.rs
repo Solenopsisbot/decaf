@@ -88,6 +88,11 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)I".into(),
                 fn_ptr: count as *mut c_void,
             },
+            NativeMethod {
+                name: "countAudited".into(),
+                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z[Ljava/lang/String;)Ljava/lang/String;".into(),
+                fn_ptr: count_audited as *mut c_void,
+            },
             // Review round 6: the shared JDK-data classes and option allow-list
             // (`horizon_native_java::io_epoch`), read by `Boundary.tierOf` and `optionsAllowed`.
             NativeMethod {
@@ -310,6 +315,8 @@ extern "system" fn count<'l>(
             // (`Boundary.operandTier`).
             s.model_context()
                 .note_counted_call(&call, OperandTier::from_wire(tier));
+            // Realpack-r20: a counted property writer disables the audited Fabric API entries.
+            s.fabric_api_audit.note_counted(&call.owner, &call.name);
             answer
         }) else {
             return 0;
@@ -342,6 +349,74 @@ extern "system" fn count<'l>(
         crate::scale::bridge_prof::record_sandbox_count(t0.elapsed().as_nanos() as u64);
     }
     out
+}
+
+/// Realpack-r20 (`fabric_api_audit.rs`, docs/hotspot/fabric-api-audit.md): count one audited
+/// Fabric API entrypoint. When every condition holds the call is counted without setting the
+/// file epoch, and the answer is null; otherwise it is counted exactly as [`count`] counts it,
+/// and the answer is the condition that failed. `property_set`: Java found the dump property
+/// in the launch's property state. `mixins`: `Weaving.auditRows`, or null when unknown.
+extern "system" fn count_audited<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    owner: JString<'l>,
+    name: JString<'l>,
+    desc: JString<'l>,
+    property_set: jni::sys::jboolean,
+    mixins: JObjectArray<'l>,
+) -> jni::sys::jstring {
+    native::boundary(&mut env, std::ptr::null_mut(), |env| {
+        let Ok(call) = member(env, owner, name, desc) else {
+            return std::ptr::null_mut();
+        };
+        let rows = if mixins.is_null() {
+            None
+        } else {
+            let mut rows = Vec::new();
+            let len = env.get_array_length(&mixins).unwrap_or(0);
+            for i in 0..len {
+                let Ok(row) = env.get_object_array_element(&mixins, i) else {
+                    return std::ptr::null_mut();
+                };
+                let row = JString::from(row);
+                let text: String = env.get_string(&row).map(Into::into).unwrap_or_default();
+                let _ = env.delete_local_ref(row);
+                rows.push(text);
+            }
+            Some(rows)
+        };
+        let Some((answer, verdict)) = with_model(env, |s| {
+            let digest = s.facts_digest().map(str::to_owned);
+            let verdict = crate::fabric_api_audit::decide(
+                &mut s.fabric_api_audit,
+                digest.as_deref(),
+                &call.owner,
+                &call.name,
+                &call.descriptor,
+                property_set != 0,
+                rows.as_deref(),
+            );
+            let answer = s.host().unknown_operand_call(&call);
+            if verdict.is_err() {
+                // Exactly `count`'s path: no Java operands (an entrypoint takes none).
+                s.model_context()
+                    .note_counted_call(&call, OperandTier::Other);
+            }
+            (answer, verdict)
+        }) else {
+            return std::ptr::null_mut();
+        };
+        if let Err(e) = answer {
+            raise(env, &call, e);
+        }
+        match verdict {
+            Ok(()) => std::ptr::null_mut(),
+            Err(reason) => env
+                .new_string(reason)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut()),
+        }
+    })
 }
 
 extern "system" fn model<'l>(
