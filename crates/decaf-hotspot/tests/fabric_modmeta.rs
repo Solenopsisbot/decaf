@@ -1891,17 +1891,42 @@ public final class LibPropsProbe {
         check(Objects.equals(javaVer, SystemUtils.JAVA_VERSION), "lang3 SystemUtils.JAVA_VERSION");
         check(Objects.equals(osArch, SystemProperties.getOsArch()), "lang3 SystemProperties.getOsArch");
         check(Objects.equals(osArch, PropertiesUtil.getProperties().getStringProperty("os.arch")), "log4j os.arch");
+        check(Objects.equals(osArch, SystemPropertyUtil.get("os.arch")), "netty os.arch");
+        check(Objects.equals(osArch, SystemPropertyUtil.get("os.arch", "")), "netty os.arch default");
 
-        // (c) Mod-owned write-through: visible immediately to Log4j PropertiesUtil and commons-lang3 SystemProperties.
+        // (c) Mod-owned write-through: visible immediately to Log4j PropertiesUtil,
+        // commons-lang3 SystemProperties, and Netty SystemPropertyUtil.
         System.setProperty("mymod.k", "v");
+        System.setProperty("mymod.flag", "yes");
+        System.setProperty("mymod.int", "42");
+        System.setProperty("mymod.long", "9876543210");
         check("v".equals(PropertiesUtil.getProperties().getStringProperty("mymod.k")), "log4j saw mymod.k");
         check(PropertiesUtil.getProperties().hasProperty("mymod.k"), "log4j hasProperty mymod.k");
         check("v".equals(SystemProperties.getProperty("mymod.k")), "lang3 saw mymod.k");
+        check(SystemPropertyUtil.contains("mymod.k"), "netty contains mymod.k");
+        check("v".equals(SystemPropertyUtil.get("mymod.k")), "netty get mymod.k");
+        check("v".equals(SystemPropertyUtil.get("mymod.k", "def")), "netty get default mymod.k");
+        check(SystemPropertyUtil.getBoolean("mymod.flag", false), "netty getBoolean yes");
+        check(SystemPropertyUtil.getInt("mymod.int", 0) == 42, "netty getInt 42");
+        check(SystemPropertyUtil.getLong("mymod.long", 0L) == 9876543210L, "netty getLong");
+        check("def".equals(SystemPropertyUtil.get("mymod.absent", "def")), "netty absent default");
+
+        // Netty SystemPropertyUtil null/empty key validation passes through unchanged.
+        boolean gotNpe = false;
+        try { SystemPropertyUtil.get(null, "d"); } catch (NullPointerException expected) { gotNpe = true; }
+        check(gotNpe, "netty null key NPE");
+        boolean gotIae = false;
+        try { SystemPropertyUtil.get("", "d"); } catch (IllegalArgumentException expected) { gotIae = true; }
+        check(gotIae, "netty empty key IAE");
 
         // Clearing removes from both overlay and host System.props; then set a sentinel to verify
         // cross-launch reset() cleans up host System.props at launch end.
         check("v".equals(System.clearProperty("mymod.k")), "clear mymod.k");
         check(PropertiesUtil.getProperties().getStringProperty("mymod.k") == null, "log4j cleared");
+        check(!SystemPropertyUtil.contains("mymod.k"), "netty cleared");
+        System.clearProperty("mymod.flag");
+        System.clearProperty("mymod.int");
+        System.clearProperty("mymod.long");
         System.setProperty("mymod.leaked_across_launch", "must-not-survive");
     }
 
@@ -1931,9 +1956,11 @@ public final class LibPropsProbe {
     public static void log4jUpperPrefixCounted() {
         kept = PropertiesUtil.getProperties().getStringProperty("Log4jDefaultStatusLevel");
     }
-    public static void nettyUtilCounted() {
-        System.setProperty("mymod.k", "v");
-        kept = SystemPropertyUtil.get("mymod.k");
+    public static void nettyMaxOrderCounted() {
+        kept = SystemPropertyUtil.get("io.netty.allocator.maxOrder", "9");
+    }
+    public static void nettyClassPathCounted() {
+        kept = SystemPropertyUtil.get("java.class.path");
     }
 }
 "#,
@@ -2018,7 +2045,11 @@ public final class LibPropsProbe {
             "org/apache/logging/log4j/util/PropertiesUtil#getStringProperty(Ljava/lang/String;)Ljava/lang/String;",
         ),
         (
-            "nettyUtilCounted",
+            "nettyMaxOrderCounted",
+            "io/netty/util/internal/SystemPropertyUtil#get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "nettyClassPathCounted",
             "io/netty/util/internal/SystemPropertyUtil#get(Ljava/lang/String;)Ljava/lang/String;",
         ),
     ] {

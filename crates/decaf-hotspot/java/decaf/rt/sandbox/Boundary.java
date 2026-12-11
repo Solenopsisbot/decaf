@@ -840,6 +840,16 @@ public final class Boundary {
                 if (!SystemProperties.canLibraryRead(loader, key)) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
+            } else if (owner.equals("io/netty/util/internal/SystemPropertyUtil")) {
+                Object rawKey = args.length > 0 ? args[0] : null;
+                if (decaf.rt.Placeholders.isPlaceholder(rawKey)) {
+                    decaf.rt.Placeholders.check(rawKey, owner + "#" + name + desc);
+                }
+                String key = (String) rawKey;
+                if (key != null && !key.isEmpty()
+                        && !SystemProperties.canLibraryRead(lookup.lookupClass().getClassLoader(), key)) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
             } else if (owner.equals("java/util/concurrent/ScheduledThreadPoolExecutor")) {
                 // Policy flag getters/setters only on the exact JDK class; mod subclasses stay counted.
                 if (receiver.getClass() != java.util.concurrent.ScheduledThreadPoolExecutor.class) {

@@ -132,9 +132,13 @@ final class LibraryPolicy {
             case REFUSE -> Action.REFUSE;
             case PASS -> Action.PASS;
             // LogUtils.getLogger() answers exactly from the call site (MojangLogging); Guava's
-            // final ThreadFactoryBuilder builds an inert ThreadFactory without creating threads.
+            // final ThreadFactoryBuilder builds an inert ThreadFactory without creating threads;
+            // Netty SystemPropertyUtil enforces the (a)/(b)/(c) property rule (LibraryPolicy).
             case COUNT -> MojangLogging.modeled(owner, name, type) ? Action.MODEL
-                    : threadFactoryBuilderPass(owner, name, type) ? Action.PASS : counted(name);
+                    : threadFactoryBuilderPass(owner, name, type) ? Action.PASS
+                    : nettySystemPropertyAction(owner, name, type) != null
+                            ? nettySystemPropertyAction(owner, name, type)
+                    : counted(name);
             case TAINT -> {
                 if (gameLoggingState(owner, name)) yield counted(name);
                 // A marker lookup by name counts for the names the game links (GameMarkers).
@@ -249,6 +253,26 @@ final class LibraryPolicy {
      */
     static boolean guarded(String owner) {
         return GAME_LOGGING_HANDLES.contains(owner) || owner.startsWith("org/apache/logging/log4j/core/");
+    }
+
+    /**
+     * calls-r4: {@code io.netty.util.internal.SystemPropertyUtil} reads {@code System.getProperty}
+     * without touching {@code PlatformDependent}, {@code Unsafe}, or host files (its {@code <clinit>}
+     * only acquires an {@code InternalLogger} bound to Decaf's SLF4J {@code GameLogging}). Route
+     * its 6 static readers to {@code Action.GUARD} so they enforce the exact same (a)/(b)/(c)
+     * property rule as direct {@code System.getProperty} and Log4j/commons-lang3 readers.
+     */
+    static Action nettySystemPropertyAction(String owner, String name, String type) {
+        if (!owner.equals("io/netty/util/internal/SystemPropertyUtil")) return null;
+        return switch (name + type) {
+            case "contains(Ljava/lang/String;)Z",
+                    "get(Ljava/lang/String;)Ljava/lang/String;",
+                    "get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                    "getBoolean(Ljava/lang/String;Z)Z",
+                    "getInt(Ljava/lang/String;I)I",
+                    "getLong(Ljava/lang/String;J)J" -> Action.GUARD;
+            default -> null;
+        };
     }
 
     /**
