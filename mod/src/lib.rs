@@ -75,7 +75,7 @@
 //! Jars are run one at a time, so a jar cannot link against its neighbours yet: cross-jar classes
 //! are a later milestone ([docs/mod-plan.md](../../docs/mod-plan.md)).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -395,6 +395,10 @@ pub struct HorizonJava {
     pub(crate) plan_bits: game_dispatch::PlanBits,
 }
 
+/// The count a respawn whose clone moment this mod did not hear leaves in every jar
+/// (`HorizonJava::respawned_life`).
+const CLONE_MISSED: &str = "sunrise#player_clone:missed_before_respawn";
+
 #[derive(Default)]
 struct State {
     /// Jars that ran, in file-name order, with the state their listeners need.
@@ -417,6 +421,11 @@ struct State {
     /// object by them (`FacadePlayer::session`/`life`, #156 P16b). A dimension change keeps the
     /// object, and the counts.
     lives: BTreeMap<u128, (u32, u32)>,
+    /// Players whose respawn's clone moment (`player_clone`, the new `ServerPlayer`'s
+    /// `restoreFrom`) was heard and whose `player_respawned` has not come yet. Sunrise fires the
+    /// two in that order on its one respawn path (`place_cloned_player`), so a respawn with no
+    /// clone before it is a new `ServerPlayer` the life count missed ([`State::respawned`]).
+    cloned: BTreeSet<u128>,
     /// Live non-player entity id → monotonic incarnation counter so a later entity reusing
     /// the same numeric id receives a fresh `game/entity/<id>/<incarnation>` key and never
     /// inherits a despawned entity's Mixin fields.
@@ -1349,6 +1358,7 @@ impl Hooks for HorizonJava {
     /// `PlayerRespawnEvent`): after a death or, since hook version 2 (d404b5f02f), after the End
     /// credits too, as `PlayerList.respawn` does both.
     fn player_respawned(&self, host: &mut dyn ServerHost, event: &mut PlayerRespawnedEvent<'_>) {
+        self.respawned_life(event.player);
         let context = player_respawn_context(event.player, event.end_conquered);
         self.fire_bridged(
             Some(&mut *host),
@@ -1418,7 +1428,7 @@ impl Hooks for HorizonJava {
             .map(|level| (level, event.original.position()));
         live_menu::close_for_removal(self, &mut *host, event.player, removal, original);
         // `PlayerList.respawn` built a new `ServerPlayer` with the old id: its life.
-        self.next_life(event.player, false);
+        self.cloned_life(event.player);
         // The old player is lent for this hook (`getOriginal()`); its reads need no host.
         let original = &mut event.original;
         // The old and the new `ServerPlayer` share one game profile, so one UUID and name.
@@ -2483,10 +2493,40 @@ impl HorizonJava {
         }
     }
 
+    /// The clone moment of a respawn (`player_clone`: a death's, or the End exit's that shows the
+    /// credits; Sunrise fires both, vanilla's `PlayerList.respawn` builds a new `ServerPlayer` at
+    /// both): count the new object's life, and remember it was heard for the `player_respawned`
+    /// that follows ([`Self::respawned_life`]).
+    fn cloned_life(&self, uuid: u128) {
+        self.next_life(uuid, false);
+        self.lock().cloned.insert(uuid);
+    }
+
+    /// A respawn finished (`player_respawned`). Every `PlayerList.respawn` built a new
+    /// `ServerPlayer`, and its clone moment counted the life ([`Self::cloned_life`]). One whose
+    /// clone this mod did not hear left the count on the previous object: count the life now,
+    /// so this firing and every later one hand out the new object, and count the miss in every
+    /// jar, so the firings between the two (which handed out the previous object for the new
+    /// one) are not silently exact.
+    fn respawned_life(&self, uuid: u128) {
+        if !self.lock().respawned(uuid) {
+            return;
+        }
+        self.next_life(uuid, false);
+        let mut state = self.lock();
+        for jar in &mut state.jars {
+            jar.host.note_unknown_game_hook(CLONE_MISSED);
+        }
+    }
+
     /// Count a new `ServerPlayer` for `uuid`: a login starts a session (`session`), a respawn a
     /// life in it. The façade's entries take the counts at once.
     fn next_life(&self, uuid: u128, session: bool) {
         let mut state = self.lock();
+        if session {
+            // A clone heard in an earlier session that never respawned is not this session's.
+            state.cloned.remove(&uuid);
+        }
         let entry = state.lives.entry(uuid).or_insert((0, 0));
         *entry = if session {
             (entry.0 + 1, 0)
@@ -3497,6 +3537,16 @@ impl State {
         self.leavers.retain(|left| left.uuid != uuid);
     }
 
+    /// Player `uuid` respawned (`player_respawned`): whether the life count missed it, because
+    /// no clone moment came first ([`Self::cloned`]). Sunrise fires `player_clone` for every
+    /// death respawn and every End exit that shows the credits, for every player, whenever a
+    /// mod listens (this one always does), and before `player_respawned`; it skips the clone
+    /// only on defensive early returns of `restore_cloned_player` (the guest's attachment map
+    /// or body gone mid-respawn). A respawn without one is such a skip.
+    fn respawned(&mut self, uuid: u128) -> bool {
+        !self.cloned.remove(&uuid)
+    }
+
     /// Assign a fresh non-reusable incarnation to a newly joined non-player entity `id`.
     fn begin_entity(&mut self, id: i32) -> u64 {
         self.next_entity_incarnation = self.next_entity_incarnation.wrapping_add(1);
@@ -4273,6 +4323,82 @@ mod tests {
         assert_eq!(row["client"]["stages"]["Enqueue IMC"]["failed"], 1);
         assert_eq!(row["client"]["stages"]["Enqueue IMC"]["disabled"], 1);
         assert!(row["host_calls"].as_u64().unwrap() > 0);
+    }
+
+    /// Gamemodels r22: one life per `ServerPlayer` vanilla makes. A login starts a session; each
+    /// `PlayerList.respawn` (a death, or the End exit that shows the credits, which Sunrise both
+    /// clone) is a life; a respawn whose clone moment was not heard still is one, and the miss
+    /// is counted in every jar. A dimension change goes through neither hook.
+    #[test]
+    fn every_respawn_is_one_new_life_even_when_its_clone_was_missed() {
+        use std::io::Write;
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut bytes);
+        zip.start_file("empty.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"").unwrap();
+        zip.finish().unwrap();
+        let jar = runtime::NativeJar::from_bytes(&bytes.into_inner()).unwrap();
+        let java = HorizonJava::default();
+        java.lock().jars.push(LoadedJar {
+            row: crate::JarRow::refused("empty.jar", "empty".to_owned(), String::new()),
+            jar: jar.into(),
+            host: runtime::StdHost::new(),
+            listeners: Vec::new(),
+            orderings: Vec::new(),
+            commands: Vec::new(),
+            native_commands: Vec::new(),
+            commands_registered: false,
+            stages_ran: 1,
+            failures: Vec::new(),
+            hooks: crate::runtime::GameHookRegistrations::default(),
+            hook_state: crate::runtime::GameHookState::default(),
+        });
+        let life = || java.lock().lives.get(&7).copied();
+        let missed = || {
+            java.lock().jars[0]
+                .host
+                .unknown_host_calls()
+                .iter()
+                .find(|(call, _)| call.contains(CLONE_MISSED))
+                .map_or(0, |(_, n)| *n)
+        };
+
+        java.next_life(7, true);
+        assert_eq!(life(), Some((1, 0)), "login");
+        // A death: the clone moment, then the respawn.
+        java.cloned_life(7);
+        java.respawned_life(7);
+        assert_eq!(life(), Some((1, 1)), "death respawn");
+        // The End exit that shows the credits: the same two hooks, the same new life.
+        java.cloned_life(7);
+        java.respawned_life(7);
+        assert_eq!(life(), Some((1, 2)), "End exit");
+        assert_eq!(missed(), 0);
+        // A respawn whose clone moment never came: still a new object, and counted.
+        java.respawned_life(7);
+        assert_eq!(
+            life(),
+            Some((1, 3)),
+            "a respawn without its clone kept the old life"
+        );
+        assert_eq!(missed(), 1, "a missed clone was not counted");
+        // Each respawn needs its own clone: the next one heard is clean again.
+        java.cloned_life(7);
+        java.respawned_life(7);
+        assert_eq!(life(), Some((1, 4)));
+        assert_eq!(missed(), 1);
+        // A clone heard before a disconnect does not vouch for the next session's respawn.
+        java.cloned_life(7);
+        java.next_life(7, true);
+        assert_eq!(life(), Some((2, 0)), "relog");
+        java.respawned_life(7);
+        assert_eq!(life(), Some((2, 1)));
+        assert_eq!(
+            missed(),
+            2,
+            "an earlier session's clone vouched for this respawn"
+        );
     }
 
     /// Two players leave in one poll: Horizon drops both before the first logout hook, so the

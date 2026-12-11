@@ -117,6 +117,14 @@ pub struct State {
     /// and Fabric's exact per-run container/metadata/origin objects), keyed by bridge handle ID.
     /// Released automatically when `State` drops at session end.
     session_pins: BTreeMap<i64, GlobalRef>,
+    /// The running server's player list's exact class, once an embedder said which server runs
+    /// ([`State::set_player_list_class`]): `None` until then, and the list crosses as before.
+    player_list_class: Option<&'static str>,
+    /// The Java object of each online player's current `ServerPlayer`, by UUID: the game holds
+    /// that object in `PlayerList.players` for as long as the life lasts, so the bridge holds it
+    /// too ([`State::pin_current_player`]). The next life's object, or the player leaving
+    /// ([`State::player_left`]), releases it, as vanilla drops the old object.
+    player_pins: BTreeMap<u128, PlayerPin>,
     /// Strong JVM roots for `HostKind::DeferredWork` `CompletableFuture`s and their JDK
     /// `AsyncRun`/`AsyncSupply` runners queued by `ParallelDispatchEvent#enqueueWork`, keyed by
     /// monotonic task serial, held until `loader::neoforge::run_work` drains them (matching
@@ -190,6 +198,20 @@ pub struct DeferredPin {
 struct ModelPin {
     value: Value,
     object: GlobalRef,
+}
+
+/// The `ServerPlayer` object a player's current life crossed as ([`State::player_pins`]).
+#[allow(
+    dead_code,
+    reason = "hand-off API (bridge.md, r22): the in-game embedder calls it; tests drive it here"
+)]
+struct PlayerPin {
+    /// The life's handle key, `game/player/<uuid>/<session>.<life>[/<id>]`.
+    key: String,
+    /// The key's (session, life): the newest this player had, which a pin never goes back from.
+    life: (u32, u32),
+    /// The object, until the player leaves ([`State::player_left`]).
+    object: Option<GlobalRef>,
 }
 
 /// A shim class and the JVM's handle for the class that carries its values.
@@ -843,6 +865,8 @@ impl State {
             model_pins: BTreeMap::new(),
             loader_exact,
             session_pins: BTreeMap::new(),
+            player_list_class: None,
+            player_pins: BTreeMap::new(),
             deferred_pins: BTreeMap::new(),
             initialized: HashSet::new(),
             carriers: HashMap::new(),
@@ -1141,6 +1165,140 @@ impl State {
         self.handles.id(value).and_then(|id| self.pinned_object(id))
     }
 
+    /// Say which server runs, so the server's player list (`game/player-list`, the object
+    /// `MinecraftServer#getPlayerList` answers) crosses as the exact class vanilla 26.3 makes:
+    /// `IntegratedPlayerList` in a single player game, `DedicatedPlayerList` on a dedicated
+    /// server. The server builds one in its constructor and keeps it in a final field for its
+    /// whole life, so the object is pinned for the session; neither class (nor `PlayerList`)
+    /// overrides `toString`, `equals` or `hashCode`, or implements an interface (javap, 26.3
+    /// server and client jars), so it has `Object`'s identity semantics.
+    ///
+    /// **Hand-off (gamemodels r22).** The in-game embedder says this once, before the first
+    /// firing, from the same fact that names the server (`EventFacade::dedicated`). Until it
+    /// does, the list crosses as it did before r22 (a carrier of `PlayerList`, whose
+    /// `getClass()` is counted). The class is fixed once said: one session never sees both
+    /// kinds of server, and an object must not change class, so saying the other is refused
+    /// with the reason and the class said first stays.
+    #[allow(
+        dead_code,
+        reason = "hand-off API (bridge.md, r22): the in-game embedder calls it; tests drive it here"
+    )]
+    pub fn set_player_list_class(&mut self, dedicated: bool) -> Result<(), String> {
+        let class = if dedicated {
+            DEDICATED_PLAYER_LIST
+        } else {
+            INTEGRATED_PLAYER_LIST
+        };
+        match self.player_list_class {
+            None => {
+                self.player_list_class = Some(class);
+                Ok(())
+            }
+            Some(said) if said == class => Ok(()),
+            Some(said) => Err(format!(
+                "the session's player list is a {said}; the server was named as a {class}"
+            )),
+        }
+    }
+
+    /// The exact class a game-model handle crosses as, when the handle says which object it is
+    /// and the facts hold the class as a concrete shim:
+    /// - the running server's player list, once [`Self::set_player_list_class`] said which;
+    /// - a server player of a known session and life (`game/player/<uuid>/<session>.<life>`,
+    ///   `HostRef::canonical`): a `ServerPlayer`. The façade lists only players the server's
+    ///   list holds, which vanilla builds as `ServerPlayer` itself (`PlayerList#placeNewPlayer`,
+    ///   `#respawn`). A player whose session is unknown (`game/player/<uuid>`) may be any of
+    ///   their objects, so it stays a carrier, its identity counted.
+    fn exact_game_class(&self, handle: &HostRef) -> Option<&'static str> {
+        let class = match handle.kind() {
+            HostKind::GameSingleton if handle.key() == PLAYER_LIST_KEY => self.player_list_class?,
+            HostKind::GameEntity
+                if handle.key().starts_with(PLAYER_PREFIX) && handle.canonical() =>
+            {
+                SERVER_PLAYER
+            }
+            _ => return None,
+        };
+        self.facts
+            .class(class)
+            .is_some_and(|shim| !shim.needs_adapter)
+            .then_some(class)
+    }
+
+    /// Hold the Java object of a player's current life for as long as the game would
+    /// ([`Self::player_pins`]): a `ServerPlayer` that crossed with a known life is in the
+    /// server's player list until its next life or its logout.
+    ///
+    /// Only a life newer than any this player had is pinned. A newer key for the same UUID (a
+    /// respawn's or End exit's new life, a relog's new session) replaces the pin, and the old
+    /// object is left to whoever still holds it, as Java leaves the old `ServerPlayer`. An older
+    /// life crossing again (the clone's `oldPlayer`, `game_object::previous_player_value`) is
+    /// not pinned: the game does not hold it. A dimension change keeps the key, so it keeps the
+    /// pin and the object. A player who left keeps their last life as the mark, so a late
+    /// crossing of it pins nothing. Any other value is left alone.
+    fn pin_current_player(
+        &mut self,
+        env: &mut JNIEnv,
+        value: &Value,
+        obj: &JObject,
+    ) -> Result<(), Fail> {
+        let Value::Host(handle) = value else {
+            return Ok(());
+        };
+        if handle.kind() != HostKind::GameEntity || !handle.canonical() {
+            return Ok(());
+        }
+        let Some((uuid, life)) = player_key_life(handle.key()) else {
+            return Ok(());
+        };
+        if self
+            .player_pins
+            .get(&uuid)
+            .is_some_and(|pin| pin.life >= life)
+        {
+            return Ok(());
+        }
+        let object = env.new_global_ref(obj)?;
+        // Dropping the replaced pin releases its global reference.
+        self.player_pins.insert(
+            uuid,
+            PlayerPin {
+                key: handle.key().to_owned(),
+                life,
+                object: Some(object),
+            },
+        );
+        Ok(())
+    }
+
+    /// **Hand-off (gamemodels r22).** The player `uuid` left the server (`PlayerList#remove`):
+    /// the game no longer holds their `ServerPlayer`, so the bridge lets go of it too. A mod
+    /// that kept it keeps it, as in Java. Says whether an object was held. The in-game embedder
+    /// calls this from its logout firing, after the listeners ran (they may still be handed the
+    /// leaving player, the same object).
+    #[allow(
+        dead_code,
+        reason = "hand-off API (bridge.md, r22): the in-game embedder calls it; tests drive it here"
+    )]
+    pub fn player_left(&mut self, uuid: u128) -> bool {
+        self.player_pins
+            .get_mut(&uuid)
+            .and_then(|pin| pin.object.take())
+            .is_some()
+    }
+
+    /// The key of the life whose object the bridge holds for player `uuid`, if it holds one.
+    #[allow(
+        dead_code,
+        reason = "hand-off API (bridge.md, r22): the in-game embedder calls it; tests drive it here"
+    )]
+    pub fn pinned_player_life(&self, uuid: u128) -> Option<&str> {
+        self.player_pins
+            .get(&uuid)
+            .filter(|pin| pin.object.is_some())
+            .map(|pin| pin.key.as_str())
+    }
+
     /// Strongly pin the canonical Java object for `id` in [`Self::session_pins`] for the
     /// lifetime of this session so GC cannot collect and re-mint it with a new identity.
     pub(crate) fn pin_for_session(
@@ -1217,6 +1375,12 @@ impl State {
             return false;
         };
         if session_pinned_kind(self.loader_exact, handle.kind()) {
+            return true;
+        }
+        // The server's player list: `EXACT_SHIM_IDENTITY_OBJECT`'s `PinPolicy::Always` for its
+        // class, which the handle itself does not name (`HostRef::class` is `None`). A player's
+        // object is held per life instead (`pin_current_player`), never for the session.
+        if handle.kind() == HostKind::GameSingleton && self.exact_game_class(handle).is_some() {
             return true;
         }
         if let Some(exact) = handle.class()
@@ -2186,6 +2350,7 @@ impl State {
                         "existing handle does not implement {ty}"
                     )));
                 }
+                self.pin_current_player(env, &value, &obj)?;
                 if self.should_session_pin(&value) {
                     self.pin_for_session(env, id, &obj)?;
                 }
@@ -2266,6 +2431,10 @@ impl State {
                         )));
                     }
                 }
+            } else if let Some(exact) = self.exact_game_class(handle) {
+                // The server's player list and a server player of a known life (r22): the exact
+                // shim, never a carrier of the abstract `PlayerList` or of `ServerPlayer`.
+                exact_concrete_shim = Some(exact);
             } else if let Some(exact) = handle.class()
                 && self.facts.class(exact).is_some_and(|s| s.is_enum)
             {
@@ -2392,6 +2561,7 @@ impl State {
             )));
         }
         let pin = self.should_session_pin(&value);
+        self.pin_current_player(env, &value, &obj)?;
         let id = self.adopt(env, &obj, value)?;
         if pin {
             self.pin_for_session(env, id, &obj)?;
@@ -4038,6 +4208,32 @@ enum Pending {
     },
 }
 
+/// The server's player list's handle key (`horizon_native_java::events`' `PLAYER_LIST`, a
+/// `HostKind::GameSingleton`).
+const PLAYER_LIST_KEY: &str = "game/player-list";
+/// The player list's exact class in a single player game (26.3 client jar).
+const INTEGRATED_PLAYER_LIST: &str = "net/minecraft/client/server/IntegratedPlayerList";
+/// The player list's exact class on a dedicated server (26.3 server jar).
+const DEDICATED_PLAYER_LIST: &str = "net/minecraft/server/dedicated/DedicatedPlayerList";
+/// A server player's handle keys: `game/player/<uuid>[/<session>.<life>[/<id>]]`
+/// (`horizon_native_java::game_object`).
+const PLAYER_PREFIX: &str = "game/player/";
+/// The class of every player the server's list holds.
+const SERVER_PLAYER: &str = "net/minecraft/server/level/ServerPlayer";
+
+/// The UUID, session and life a server player's key names
+/// (`game/player/<32 hex digits>/<session>.<life>[/<id>]`); `None` for any other key,
+/// including a player whose session is unknown (`game/player/<uuid>`).
+fn player_key_life(key: &str) -> Option<(u128, (u32, u32))> {
+    let mut parts = key.strip_prefix(PLAYER_PREFIX)?.split('/');
+    let hex = parts.next()?;
+    let uuid = (hex.len() == 32)
+        .then(|| u128::from_str_radix(hex, 16).ok())
+        .flatten()?;
+    let (session, life) = parts.next()?.split_once('.')?;
+    Some((uuid, (session.parse().ok()?, life.parse().ok()?)))
+}
+
 /// The package of the classes `decaf.rt.Placeholders` generates, as an internal name.
 const PLACEHOLDER_PACKAGE: &str = "decaf/rt/placeholder/";
 
@@ -4189,6 +4385,14 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
             "pinned iff SoundEvents.<NAME> static final singleton (#static key); dynamic createVariableRangeEvent/createFixedRangeEvent/new SoundEvent are unpinned",
         ),
         why: "final record, 0 interfaces; toString/equals/hashCode are shim bridge stubs in 70d9b323f/{fabric,neoforge} (not ObjectMethods)",
+    },
+    // A server player of a known life (`State::exact_game_class`), gamemodels r22.
+    ExactShimEntry {
+        class: SERVER_PLAYER,
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned per life, not for the session (State::player_pins): the game holds the current life's object in PlayerList.players until the next life (respawn, End exit) or the logout (State::player_left)",
+        ),
+        why: "javap 26.3 server jar: super=Player -> Avatar -> LivingEntity -> Entity -> Object, all shims; every interface in the closure is a game or Fabric-injected shim (ContainerUser, Attackable, WaypointTransmitter, Waypoint, Nameable, EntityAccess, UniquelyIdentifyable, ScoreHolder, SyncedDataHolder, DataComponentGetter, ItemOwner, SlotProvider, DebugValueSource, TypedInstance; AttachmentTarget, EntityLoadData, PermissionContextOwner, PacketContextProvider), 0 non-shim defaults; toString/equals/hashCode are Entity's shim bridge stubs, which the host's entity model answers (equals and hashCode by entity id)",
     },
 ];
 
@@ -4725,6 +4929,21 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
             "not pinned: freshly allocated per ByteBufCodecs.lenientJson(int) call",
         ),
         why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f; super=Object, 0 non-shim defaults",
+    },
+    // The running server's player list (`State::set_player_list_class`), gamemodels r22.
+    ExactShimEntry {
+        class: INTEGRATED_PLAYER_LIST,
+        pin: PinPolicy::Always(
+            "pinned: MinecraftServer.playerList is set once in the server's constructor and held for the server's life, and a session lasts one server",
+        ),
+        why: "javap 26.3 client jar: super=PlayerList -> Object, both shims; no interfaces anywhere; no toString/equals/hashCode on either",
+    },
+    ExactShimEntry {
+        class: DEDICATED_PLAYER_LIST,
+        pin: PinPolicy::Always(
+            "pinned: MinecraftServer.playerList is set once in the server's constructor and held for the server's life, and a session lasts one server",
+        ),
+        why: "javap 26.3 server jar: super=PlayerList -> Object, both shims; no interfaces anywhere; no toString/equals/hashCode on either",
     },
 ];
 
@@ -6455,6 +6674,8 @@ mod game_rule_tests;
 mod level_hash_tests;
 #[cfg(test)]
 mod list_tag_tests;
+#[cfg(test)]
+mod player_tests;
 #[cfg(test)]
 mod registry_tests;
 #[cfg(test)]
