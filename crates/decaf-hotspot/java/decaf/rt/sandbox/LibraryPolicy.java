@@ -310,9 +310,15 @@ final class LibraryPolicy {
         }
         if (rest.startsWith("mixin/MixinEnvironment$")) return Action.PASS;
         if (rest.equals("service/MixinService")) return name.equals("getService") ? Action.PASS : Action.COUNT;
+        // realpack-r18 (Do a Barrel Roll's MixinSquared): `getLogger(name)` answers Decaf's
+        // service's logger (decaf.rt.mixin.impl.Log), which writes warnings and errors to the
+        // host console sink and keeps the last few for the report; no file, no thread. What a
+        // plugin then does with it, every `ILogger` member and the `Level` it names, passes
+        // too. A mod's own `ILogger` is the mod's code and runs sandboxed as any other.
+        if (rest.equals("logging/ILogger") || rest.equals("logging/Level")) return Action.PASS;
         if (rest.equals("service/IMixinService")) {
             return switch (name) {
-                case "getBytecodeProvider", "getName", "getSideName", "isValid" -> Action.PASS;
+                case "getBytecodeProvider", "getName", "getSideName", "isValid", "getLogger" -> Action.PASS;
                 default -> Action.COUNT;
             };
         }

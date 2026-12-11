@@ -403,6 +403,12 @@ The one service use in the corpus is conditional-mixin's plugin (bundled in more
 `MixinService.getService().getBytecodeProvider().getClassNode(name)`. That chain passes and reads through Decaf's
 service, which refuses Decaf's names (below).
 
+Realpack-r18: MixinSquared (bundled in Do a Barrel Roll) takes `MixinService.getService().getLogger("mixinsquared")`
+in its registrars' static initialisers. Decaf's service answers its own console log (`decaf.rt.mixin.impl.Log`). That
+log writes warnings and errors to the host console sink and keeps the last few for the report; it opens no file and
+starts no thread. So `IMixinService#getLogger` passes, and so does every `ILogger` member and `Level`. Counted, the
+call set the file epoch, and the mod's own config read in selection was then counted and refused.
+
 Everything else counts:
 - `setOption` and every other `MixinEnvironment` write;
 - every other member of the transformer and of its extension registry, `add(IClassGenerator)` among them;

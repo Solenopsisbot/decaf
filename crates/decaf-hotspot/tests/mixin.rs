@@ -2998,6 +2998,13 @@ public class ModApi {
                 + new ArgsT().join("a", "b") + ",asm=" + (cw.toByteArray().length > 0) + ",node="
                 + MixinService.getService().getBytecodeProvider().getClassNode("demo.ModApi").name);
     }
+    public static void logger() {
+        var log = MixinService.getService().getLogger("mixinsquared");
+        log.info("hello {}", "x");
+        log.warn("{} warned", "ModApi");
+        log.debug("dropped");
+        out("logger=" + log.getId() + "," + org.spongepowered.asm.logging.Level.WARN);
+    }
     public static void provider() { out("provider=" + MixinService.getService().getClassProvider()); }
     public static void resource() {
         out("resource=" + MixinService.getService().getResourceAsStream("decaf/rt/Bridge.class"));
@@ -3030,6 +3037,7 @@ fn files_jar(rt: &Runtime, file: &str, config: &str) -> PathBuf {
         "debug",
         "option",
         "reads",
+        "logger",
         "provider",
         "resource",
         "transformer",
@@ -3120,6 +3128,17 @@ fn mixin_api_for_mods_is_gated() {
         "{report}"
     );
     assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+
+    // Realpack-r18 (Do a Barrel Roll's MixinSquared, whose registrars take
+    // `MixinService.getService().getLogger("mixinsquared")` in their static initialisers): the
+    // service's logger is Decaf's console log, and logging through it passes and counts nothing.
+    let report = rt.launch(&[&jar], "logger", true, "");
+    assert_eq!(observed(&report), "logger=mixinsquared,WARN", "{report}");
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    assert!(
+        report.to_string().contains("[mixinsquared/WARN] ModApi warned"),
+        "{report}"
+    );
 
     // A counted member that answers a reference: H2 hands back a placeholder of its
     // declared type (`IClassProvider` an interface, `InputStream` an abstract class with no

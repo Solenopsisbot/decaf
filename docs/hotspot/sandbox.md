@@ -459,6 +459,42 @@ one of the interpreter's own `File` objects (no stream, it holds nothing) and a 
 (it only ever counts more). The interpreter's bootstrap injectors run before the checks and keep
 their effects (the JVM does not rerun them). The shadow run's counted calls stay counted.
 
+### Properties.store (realpack-r18)
+
+`Properties.store(OutputStream, String)` is counted (fileio round 11b): JDK 25 writes `#` plus
+`new Date().toString()`, the host clock in the host's zone. Before r18 that count set the file epoch.
+packet-fixer's Mixin plugin saves `config/packetfixer.properties` this way in its `onLoad`, so every
+config read in selection after it was counted. That stopped zfastnoise (zconfig) and Do a Barrel Roll.
+
+On HotSpot (`FileStreams.storeIntoStandIn`/`store`, sandbox.rs `IO_SCOPED`), a store qualifies when the
+receiver is exactly `java.util.Properties` and `out` is a stand-in stream of the file model
+(`new FileOutputStream`, `Files.newOutputStream`). Then:
+- the JDK's own `store` runs, and every byte reaches the model through the stand-in's members, which
+  answer or count each write as they would for the mod;
+- the call is counted, and the stream's file, only it, becomes unknown; the epoch is not set;
+- the count is made whether `store` returned or threw, and the JDK's exception is the mod's.
+
+The clock reaches nothing but `out`: `store` wraps it in an `OutputStreamWriter` (ISO-8859-1) and a
+`BufferedWriter`, writes the comment, the date and the entries, and flushes. On an exact `Properties`
+nothing it calls is a mod's. A subclass could override `entrySet`, the iteration it reads.
+
+Every other store keeps the old rule (counted, epoch set):
+- a mod's or JDK wrapper stream;
+- a `ByteArrayOutputStream`, whose bytes the mod can read back;
+- a stream counted earlier;
+- a stream from another session;
+- a subclass receiver;
+- `store(Writer, ..)`.
+
+The interpreter, frozen, still sets the epoch for every store. Its plugin runs are rolled back
+before the JVM's (`restore_files`).
+
+`FileProbe.r18Store*` pins four cases on HotSpot, with JDK 25's answers in its comments:
+- **Scoped**: another file stays answered.
+- **Own file**: the stored file's own `exists` is counted.
+- **To memory**: the store sets the epoch.
+- **Subclass**: the store sets the epoch.
+
 ### Asynchronous file writes (realpack-r16)
 
 nightconfig 3.6's `WriteAsyncFileConfig`, the default `FileConfig` its builders make, saves through
