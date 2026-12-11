@@ -1204,7 +1204,7 @@ mod tests {
     fn a_mixin_into_another_jars_class_refuses_or_counts_the_whole_pack() {
         let mixin_stub = (
             "org/spongepowered/asm/mixin/Mixin.java",
-            "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target(ElementType.TYPE) public @interface Mixin { Class<?>[] value() default {}; }",
+            "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target(ElementType.TYPE) public @interface Mixin { Class<?>[] value() default {}; String[] targets() default {}; }",
         );
         let target = (
             "demo/lib/Target.java",
@@ -1227,13 +1227,16 @@ mod tests {
                 &format!("pack-mixins-b-{required}"),
                 &[
                     mixin_stub,
-                    target,
+                    (
+                        "demo/BMain.java",
+                        "package demo; public final class BMain { public void onInitialize() { } }",
+                    ),
                     (
                         "demo/mx/TMixin.java",
-                        "package demo.mx; @org.spongepowered.asm.mixin.Mixin(demo.lib.Target.class) public abstract class TMixin { }",
+                        "package demo.mx; @org.spongepowered.asm.mixin.Mixin(targets = \"demo.lib.Target\") public abstract class TMixin { }",
                     ),
                 ],
-                r#"{"schemaVersion":1,"id":"modb","version":"1","mixins":["b.mixins.json"]}"#,
+                r#"{"schemaVersion":1,"id":"modb","version":"1","entrypoints":{"main":["demo.BMain"]},"mixins":["b.mixins.json"]}"#,
                 &[(
                     "b.mixins.json",
                     &format!(
@@ -1241,8 +1244,6 @@ mod tests {
                     ),
                 )],
             );
-            // B packs its own copy of `demo/lib/Target` (every `demo/` class is packed); the
-            // target is a mod class either way.
             let mut state = State::default();
             state.ensure_loaded_with(
                 || {
