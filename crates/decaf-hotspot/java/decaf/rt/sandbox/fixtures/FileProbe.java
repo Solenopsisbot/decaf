@@ -1018,6 +1018,66 @@ public final class FileProbe {
     }
 
     /**
+     * Realpack-r18 (packet-fixer's config save): {@code store} on an exact {@code Properties}
+     * into {@code Files.newOutputStream} runs as the JDK's, is counted (the date line), and
+     * makes only its own file unknown, so another file of the game folder is still answered.
+     * JDK 25: "other|true".
+     */
+    public static String r18StoreScoped() throws Exception {
+        Path p = Path.of("config/h6-fs-r18-store.properties");
+        Path q = Path.of("config/h6-fs-r18-other.txt");
+        Files.writeString(q, "other");
+        var props = new java.util.Properties();
+        props.setProperty("k", "v");
+        OutputStream out = Files.newOutputStream(p);
+        props.store(out, "c");
+        return Files.readString(q) + "|" + Files.exists(q);
+    }
+
+    /**
+     * Realpack-r18: the stored file itself holds the host clock, so reading it back is counted
+     * (through {@code new FileOutputStream}, the other stand-in). JDK 25: "read".
+     */
+    public static String r18StoreFileUnknown() throws Exception {
+        Path p = Path.of("config/h6-fs-r18-own.properties");
+        var props = new java.util.Properties();
+        props.setProperty("k", "v");
+        OutputStream out = new java.io.FileOutputStream(p.toFile());
+        props.store(out, null);
+        Files.readString(p);
+        return "read";
+    }
+
+    /**
+     * Realpack-r18: into a {@code ByteArrayOutputStream} the clock reaches the mod's memory,
+     * so {@code store} is counted as before and sets the epoch: the next file call is counted.
+     * JDK 25: "true|true".
+     */
+    public static String r18StoreToMemory() throws Exception {
+        Path q = Path.of("config/h6-fs-r18-mem.txt");
+        Files.writeString(q, "x");
+        var props = new java.util.Properties();
+        props.setProperty("k", "v");
+        var bytes = new java.io.ByteArrayOutputStream();
+        props.store(bytes, null);
+        return "true|" + Files.exists(q);
+    }
+
+    /**
+     * Realpack-r18: a mod's subclass of {@code Properties} (its {@code entrySet} could be the
+     * mod's) keeps the old rule even into a stand-in stream. JDK 25: "true".
+     */
+    public static String r18StoreSubclass() throws Exception {
+        Path p = Path.of("config/h6-fs-r18-sub.properties");
+        Path q = Path.of("config/h6-fs-r18-sub.txt");
+        Files.writeString(q, "x");
+        var props = new java.util.Properties() {};
+        props.setProperty("k", "v");
+        props.store(Files.newOutputStream(p), null);
+        return "" + Files.exists(q);
+    }
+
+    /**
      * Fileio round 11b (B2): a null array written to a raw file stream is counted on both sides
      * (JDK 25: `NullPointerException: Cannot read the array length because "b" is null`).
      */

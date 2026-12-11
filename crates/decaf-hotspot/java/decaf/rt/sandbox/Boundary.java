@@ -590,7 +590,10 @@ public final class Boundary {
             }
             if (AsyncFiles.any()) AsyncFiles.drainIfFree();
             return switch (plan) {
-                case COUNT -> counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                // Realpack-r18: a store into a stand-in stream runs, and makes only that file unknown.
+                case COUNT -> FileStreams.storeIntoStandIn(owner, name, desc, args)
+                        ? FileStreams.store(args)
+                        : counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
                 case MODEL -> GameMarkers.lookup(owner, name)
                         ? GameMarkers.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args)

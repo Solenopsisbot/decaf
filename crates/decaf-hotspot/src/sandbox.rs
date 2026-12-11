@@ -482,6 +482,12 @@ const IO_VERDICT: i32 = 3;
 /// Review round 3: the stream was reached by reflection (a counted `Method.invoke` on a
 /// stand-in): every later call on it is counted, and its file's contents are unknown.
 const IO_POISON: i32 = 4;
+/// Realpack-r18 (`FileStreams.store`, docs/hotspot/sandbox.md, "Properties.store"): the JDK's
+/// `Properties.store` ran into this stream, its writes answered or counted by the stream's own
+/// members. It is counted (the date line is the host clock), and the clock reached only the
+/// stream's file, so that file becomes unknown and the epoch is not set. The member is the
+/// real `store`; its operands stay in Java (none cross).
+const IO_SCOPED: i32 = 5;
 
 /// One operand of a stream call, read from Java by the member's declared parameter type.
 enum Operand<'l> {
@@ -538,7 +544,11 @@ extern "system" fn io<'l>(
                     env.delete_local_ref(marker)?;
                 }
             }
-            let operands = match operands(env, &call, &args)? {
+            let operands = match if access == IO_SCOPED {
+                Ok(Vec::new())
+            } else {
+                operands(env, &call, &args)?
+            } {
                 Ok(operands) => operands,
                 Err(why) => {
                     raise(env, &call, NativeError::Metadata(why));
@@ -780,6 +790,24 @@ fn stream_call(
         Some(Value::Host(handle)) => Some(handle.key().to_owned()),
         _ => None,
     };
+    if access == IO_SCOPED {
+        // A counted stream (`poisoned`) had its writes counted already; its file is whatever
+        // that left. Otherwise the open stream's own file, and only it, is unknown. With no
+        // file to name, the store is counted as before: the epoch.
+        let file = match poisoned {
+            Some(_) => None,
+            None => table_key.as_deref().and_then(|key| ctx.stream_file_of(key)),
+        };
+        match &file {
+            Some(path) => ctx.mark_file_unknown(path),
+            None => ctx.note_counted_call(call, OperandTier::Other),
+        }
+        drop(ctx);
+        return s
+            .host()
+            .unknown_operand_call(call)
+            .map(|_| (IoAnswer::Null, Vec::new()));
+    }
     if access == IO_POISON {
         let file = poisoned
             .clone()
@@ -2485,6 +2513,63 @@ mod tests {
                     "java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V",
                     1,
                 )]),
+            ),
+            // Realpack-r18: a store into a stand-in stream makes only its file unknown (the
+            // interpreter, frozen, still sets the epoch, so its rows are not compared). Into
+            // memory, or from a mod's subclass, it is counted with the epoch as before.
+            (
+                "r18StoreScoped",
+                "other|true",
+                &[(
+                    "java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V",
+                    1,
+                )],
+                None,
+            ),
+            (
+                "r18StoreFileUnknown",
+                "read",
+                &[
+                    (
+                        "java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
+            (
+                "r18StoreToMemory",
+                "true|false",
+                &[
+                    (
+                        "java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                        1,
+                    ),
+                ],
+                None,
+            ),
+            (
+                "r18StoreSubclass",
+                "false",
+                &[
+                    (
+                        "java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                        1,
+                    ),
+                ],
+                None,
             ),
             ("r11bWriteLines", "a = 1|b|", &[], Some(&[])),
             (

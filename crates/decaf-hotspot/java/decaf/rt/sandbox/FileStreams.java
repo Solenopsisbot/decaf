@@ -66,6 +66,12 @@ public final class FileStreams {
     static final int VERDICT = 3;
     /** Review round 3: the stream was reached by reflection (sandbox.rs {@code IO_POISON}). */
     static final int POISON = 4;
+    /**
+     * Realpack-r18: a counted {@code Properties.store} ran into this stream, so its file holds
+     * the host clock (sandbox.rs {@code IO_SCOPED}). The file's contents are unknown; nothing
+     * else is.
+     */
+    static final int SCOPED = 5;
 
     private static final ReferenceQueue<Object> COLLECTED = new ReferenceQueue<>();
     private static final Set<Tracked> LIVE = ConcurrentHashMap.newKeySet();
@@ -168,6 +174,48 @@ public final class FileStreams {
         if (marker != null) {
             Boundary.io(POISON, "java/lang/Object", "poison", "()V", marker, new Object[0], collected());
         }
+    }
+
+    private static final String STORE_DESC = "(Ljava/io/OutputStream;Ljava/lang/String;)V";
+
+    /**
+     * Realpack-r18 (docs/hotspot/sandbox.md, "Properties.store"): whether a counted call is
+     * {@code Properties.store(OutputStream, String)} on an exact {@code java.util.Properties}
+     * into a stand-in output stream of the file model ({@code new FileOutputStream},
+     * {@code Files.newOutputStream}).
+     *
+     * <p>{@code store} is counted because JDK 25 writes {@code "#" + new Date().toString()},
+     * the host clock in the host's zone (Policy, fileio round 11b). That value goes nowhere
+     * but into {@code out}: {@code store} wraps {@code out} in an {@code OutputStreamWriter}
+     * (ISO-8859-1) and a {@code BufferedWriter}, writes the comment, the date and each entry,
+     * flushes, and returns. On an exact {@code Properties} nothing it calls is a mod's
+     * (a subclass could override {@code entrySet}, the iteration it reads). Into a stand-in,
+     * every byte reaches the model through the stand-in's own members, which answer or count
+     * each write as they would for the mod. So the clock can reach only that stream's file,
+     * and only that file needs to become unknown. Any other target (a mod's stream, a JDK
+     * wrapper, a {@code ByteArrayOutputStream} whose bytes the mod reads back) keeps the old
+     * rule: counted, and the file epoch is set.
+     */
+    static boolean storeIntoStandIn(String owner, String name, String desc, Object[] args) {
+        return owner.equals("java/util/Properties") && name.equals("store") && desc.equals(STORE_DESC)
+                && args.length == 3 && args[0] != null && args[0].getClass() == java.util.Properties.class
+                && (args[1] instanceof Output || args[1] instanceof ChannelOutput);
+    }
+
+    /**
+     * Realpack-r18: run the JDK's own {@code store} (its writes go through the stand-in), then
+     * count it with the stream's file, and only that file, made unknown ({@code SCOPED}). The
+     * count is made whether {@code store} returned or threw, and the JDK's exception is the
+     * mod's, as it would be.
+     */
+    static Object store(Object[] args) throws IOException {
+        String marker = args[1] instanceof Output s ? s.marker : ((ChannelOutput) args[1]).marker;
+        try {
+            ((java.util.Properties) args[0]).store((OutputStream) args[1], (String) args[2]);
+        } finally {
+            Boundary.io(SCOPED, "java/util/Properties", "store", STORE_DESC, marker, new Object[0], collected());
+        }
+        return null;
     }
 
     /**
