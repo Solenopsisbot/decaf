@@ -490,6 +490,9 @@ fn ticks(
         },
         "gaps": gaps,
         "start_shim_gaps": start_shim_gaps,
+        // Everything the start counted, by key (H10 in-game r4 B5: a test reads that a Mixin
+        // Fabric never applies left no count of its own).
+        "start_counted": &counted_start,
         "bridge_counts_drained": run.drained,
         "use_block": run.decided,
         "commands": commands.unwrap_or_else(|error| json!({"error": error})),

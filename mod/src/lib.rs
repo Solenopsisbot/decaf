@@ -962,6 +962,8 @@ impl Hooks for HorizonJava {
         // The server, its levels, players, mobs and connections are gone: the next world's
         // are new objects, whose Mixin state starts from their constructors.
         game_hooks::forget_world(&mut self.lock());
+        // On HotSpot too: the next world's server is a new Java object (H10 in-game r4 M2).
+        crate::engine::server_stopped(&mut self.lock().jars, event.dedicated);
         // A dedicated server's process ends with its server: stop the JVM, bounded.
         #[cfg(decaf_hotspot)]
         if event.dedicated {

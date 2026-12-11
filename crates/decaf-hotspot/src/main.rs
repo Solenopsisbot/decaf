@@ -29,6 +29,9 @@ mod facts;
 mod loader;
 /// The loader classes HotSpot hands out exactly, for `tests/fabric_modmeta.rs`.
 pub use loader::exact::{ExactShim, LOADER_EXACT_SHIMS};
+/// H10 in-game r4 B5: a dual-loader jar as a Fabric launch reads its Mixin configs, for the mod's
+/// pack check (`engine_hotspot::supported_pack`).
+pub use loader::fabric_view;
 /// H7: Mixin on HotSpot (docs/hotspot/mixin.md).
 mod mixin;
 #[path = "bin/parity.rs"]

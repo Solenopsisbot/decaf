@@ -284,12 +284,22 @@ fn parse_roots(paths: &[String]) -> Vec<Result<NativeJar, String>> {
         raise_open_file_limit();
     }
     let parse_one = |path: &str| {
-        if lazy {
+        // H10 in-game r4 B5: a dual-loader jar whose NeoForge or Forge metadata names Mixin
+        // configs is read from its Fabric view (`fabric_view`), in memory, so the model holds
+        // only the configs Fabric applies. The JVM still loads the jar at `path`.
+        let view = super::fabric_view::fabric_view_of_path(Path::new(path));
+        if let Ok(Some(view)) = &view {
+            return NativeJar::from_bytes(view).map_err(|e| format!("{path}: {e}"));
+        }
+        let jar = if lazy {
             NativeJar::from_path_lazy(Path::new(path))
         } else {
             NativeJar::from_path(Path::new(path))
         }
-        .map_err(|e| format!("{path}: {e}"))
+        .map_err(|e| format!("{path}: {e}"))?;
+        // A jar the view could not read refuses with the parse's own error when it has one,
+        // else with the view's: never a model that may hold another loader's configs.
+        view.map(|_| jar)
     };
     let workers = resolve_worker_count(paths.len());
     if workers <= 1 {
@@ -391,13 +401,20 @@ fn parse_nested(
         // lazyjars: the jar is read from the private copy so its entries stay on disk there;
         // the copy lives in `archives`, which the plan keeps through the last callback and the
         // jar's file source keeps until its last entry is dropped.
-        let jar = if lazy {
+        // H10 in-game r4 B5: as a root jar (`parse_roots`), a nested dual-loader jar's model is
+        // its Fabric view; `file`, which the JVM loads, keeps the bytes Fabric extracted.
+        let view = super::fabric_view::fabric_view(&bytes);
+        let jar = if let Ok(Some(view)) = &view {
+            NativeJar::from_bytes(view)
+        } else if lazy {
             let keep: std::sync::Arc<dyn std::any::Any + Send + Sync> = archives.clone();
             NativeJar::from_bytes_on_disk(&bytes, &file, Some(keep))
         } else {
             NativeJar::from_bytes(&bytes)
         }
         .map_err(|e| Refusal::at("load", format!("{}: {e}", item.origin)))?;
+        // As for a root: a view error refuses, after the parse's own error.
+        view.map_err(|e| Refusal::at("load", format!("{}: {e}", item.origin)))?;
         drop(bytes);
         same_mod(&jar, &item.id, &item.version, &item.origin)?;
         Ok((file, jar))

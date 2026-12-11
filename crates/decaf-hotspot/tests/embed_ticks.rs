@@ -762,6 +762,294 @@ fn listeners_run_in_phase_order_and_a_failure_names_its_class() {
     );
 }
 
+/// H10 in-game r4 B5: a dual-loader jar (`fabric.mod.json` beside `META-INF/neoforge.mods.toml`)
+/// with a Mixin config of each loader's. Fabric's `dual.fabric.mixins.json` (package
+/// `<package>.fmixin`) makes `Target.tag()` answer `FABRIC_MIXIN`; NeoForge's
+/// `dual.neoforge.mixins.json` (package `package`) makes `Target.side()` answer
+/// `NEOFORGE_MIXIN_RAN_ON_FABRIC`. Fabric never reads the second.
+const DUAL: &[(&str, &str)] = &[
+    (
+        "dual/Target",
+        r#"package dual;
+public class Target {
+    public static String side() { return "fabric"; }
+    public static String tag() { return "plain"; }
+}
+"#,
+    ),
+    (
+        "dual/FabricMain",
+        r#"package dual;
+import net.fabricmc.api.ModInitializer;
+public class FabricMain implements ModInitializer {
+    @Override public void onInitialize() {
+        System.out.println("DUAL_SIDE=" + Target.side() + " DUAL_TAG=" + Target.tag());
+    }
+}
+"#,
+    ),
+    (
+        "dual/fmixin/FabricMixin",
+        r#"package dual.fmixin;
+import dual.Target;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(value = Target.class, remap = false)
+public class FabricMixin {
+    @Inject(method = "tag", at = @At("HEAD"), cancellable = true, remap = false)
+    private static void tag(CallbackInfoReturnable<String> cir) {
+        cir.setReturnValue("FABRIC_MIXIN");
+    }
+}
+"#,
+    ),
+];
+
+/// [`DUAL`]'s NeoForge-only Mixin, in `package`.
+fn neoforge_mixin(package: &str) -> String {
+    format!(
+        r#"package {package};
+import dual.Target;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(value = Target.class, remap = false)
+public class NeoForgeOnlyMixin {{
+    @Inject(method = "side", at = @At("HEAD"), cancellable = true, remap = false)
+    private static void hijack(CallbackInfoReturnable<String> cir) {{
+        cir.setReturnValue("NEOFORGE_MIXIN_RAN_ON_FABRIC");
+    }}
+}}
+"#
+    )
+}
+
+/// [`DUAL`] as one jar under `work`, its NeoForge-only Mixin in `package`, declared by
+/// `META-INF/neoforge.mods.toml` (`[[mixins]]`) and, as Serilum's jars do, by the manifest's
+/// `MixinConfigs`.
+fn dual_jar(work: &Path, inputs: &Inputs, package: &str) -> PathBuf {
+    let stub_classes = stubs(work);
+    let classes = work.join("classes");
+    let neoforge = format!("{}/NeoForgeOnlyMixin", package.replace('.', "/"));
+    let mixin = neoforge_mixin(package);
+    let mut files = DUAL.to_vec();
+    files.push((neoforge.as_str(), mixin.as_str()));
+    // Sponge Mixin's annotations are on the inputs' class path.
+    javac(
+        &format!("{}:{}", stub_classes.display(), inputs.cp),
+        &sources(&work.join("src"), &files),
+        &classes,
+    );
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = SimpleFileOptions::default();
+    let mut put = |name: &str, bytes: &[u8]| {
+        zip.start_file(name, opts).unwrap();
+        zip.write_all(bytes).unwrap();
+    };
+    put(
+        "META-INF/MANIFEST.MF",
+        b"Manifest-Version: 1.0\r\nMixinConfigs: dual.neoforge.mixins.json\r\n\r\n",
+    );
+    put(
+        "fabric.mod.json",
+        json!({"schemaVersion": 1, "id": "dual_mod", "version": "1.0.0",
+               "entrypoints": {"main": ["dual.FabricMain"]},
+               "mixins": ["dual.fabric.mixins.json"]})
+        .to_string()
+        .as_bytes(),
+    );
+    put(
+        "META-INF/neoforge.mods.toml",
+        b"modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\nlicense=\"MIT\"\n[[mods]]\n\
+          modId=\"dual_mod\"\n[[mixins]]\nconfig=\"dual.neoforge.mixins.json\"\n",
+    );
+    for (config, package, mixin) in [
+        ("dual.fabric.mixins.json", "dual.fmixin", "FabricMixin"),
+        ("dual.neoforge.mixins.json", package, "NeoForgeOnlyMixin"),
+    ] {
+        put(
+            config,
+            json!({"required": true, "package": package, "compatibilityLevel": "JAVA_21",
+                   "mixins": [mixin]})
+            .to_string()
+            .as_bytes(),
+        );
+    }
+    for class in [
+        "dual/Target",
+        "dual/FabricMain",
+        "dual/fmixin/FabricMixin",
+        neoforge.as_str(),
+    ] {
+        put(
+            &format!("{class}.class"),
+            &fs::read(classes.join(format!("{class}.class"))).unwrap(),
+        );
+    }
+    let jar = work.join("dual-mod.jar");
+    fs::write(&jar, zip.finish().unwrap().into_inner()).unwrap();
+    jar
+}
+
+/// H10 in-game r4 B5: on a Fabric launch a dual-loader jar's Mixin configs are the ones its
+/// `fabric.mod.json` names, never those of its `neoforge.mods.toml` or manifest (real Fabric
+/// Loader reads only `fabric.mod.json`). Before the fix (the reviewer's `ri2`/`ri4` probes):
+/// - with the NeoForge Mixin in its own package, the start wove it on HotSpot
+///   (`DUAL_SIDE=NEOFORGE_MIXIN_RAN_ON_FABRIC`) and counted a load of `dual/Target`;
+/// - with it in the entrypoint's package (`dual`), the entrypoint failed to load
+///   (`IllegalClassLoadError: entrypoint dual.FabricMain is in a Mixin config's package`).
+///
+/// Fabric's own config still applies (`DUAL_TAG=FABRIC_MIXIN`), and nothing is counted for the
+/// NeoForge one.
+#[test]
+fn a_dual_loader_jar_on_fabric_weaves_only_its_fabric_mixins() {
+    let Some(inputs) = inputs() else { return };
+    let work = Work(std::env::temp_dir().join(format!("decaf-embed-dual-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&work.0);
+    fs::create_dir_all(&work.0).unwrap();
+    for package in ["dual.nfmixin", "dual"] {
+        let jar = dual_jar(&work.0.join(package), &inputs, package);
+        let report = ticks(&inputs, &[jar], 1, &[]);
+        eprintln!("{package}: {report}");
+        assert_eq!(report["start"]["ran"], 1, "{package}: {report}");
+        assert_eq!(report["start"]["failures"], 0, "{package}: {report}");
+        assert_eq!(
+            console_lines(&report, "DUAL_SIDE="),
+            ["DUAL_SIDE=fabric DUAL_TAG=FABRIC_MIXIN"],
+            "{package}: {report}"
+        );
+        let counted: Vec<&String> = report["start_counted"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|key| key.contains("dual"))
+            .collect();
+        assert!(counted.is_empty(), "{package}: {counted:?} {report}");
+    }
+}
+
+/// H10 in-game r4 M2: in a client process each single player world is a new `IntegratedServer`,
+/// and the JVM (and the bridge session) outlives the world. World 2's `SERVER_STOPPED` listener
+/// must be handed a new server object, not world 1's, which the session pinned for its whole life
+/// before the fix (the reviewer's `ri4/probe_two_worlds_same_server.sh`: `sameObj=true`).
+///
+/// The JVM runs in this test's process (`run_listeners` directly, as the mod's owner thread
+/// does): no other test of this file creates one in-process.
+#[test]
+fn a_second_single_player_world_gets_a_new_server_object() {
+    use decaf_hotspot::embed;
+    use decaf_hotspot::vm::{Vm, VmConfig};
+    use horizon_native_java::events::{EventContext, EventFacade, EventFiring, GameEvent};
+    use std::sync::Arc;
+
+    let Some(inputs) = inputs() else { return };
+    let work =
+        Work(std::env::temp_dir().join(format!("decaf-embed-worlds-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&work.0);
+    fs::create_dir_all(&work.0).unwrap();
+    let jar = fixture(
+        &work.0,
+        &[(
+            "w/TwoWorlds",
+            r#"package w;
+import java.lang.ref.WeakReference;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.minecraft.server.MinecraftServer;
+public class TwoWorlds implements ModInitializer {
+    static WeakReference<MinecraftServer> world1;
+    static int stops;
+    @Override public void onInitialize() {
+        ServerLifecycleEvents.SERVER_STOPPED.register(server -> {
+            stops++;
+            if (stops == 1) {
+                world1 = new WeakReference<>(server);
+                System.out.println("WORLD1 class=" + server.getClass().getName());
+            } else {
+                System.out.println("WORLD" + stops + " class=" + server.getClass().getName()
+                    + " sameObj=" + (world1.get() == server));
+            }
+        });
+    }
+}
+"#,
+        )],
+        "w",
+        "TwoWorlds",
+    );
+
+    let vm = Vm::create(&VmConfig::from_env(&inputs.cp).unwrap()).unwrap();
+    let mut att = vm.attach().unwrap();
+    let mut env = unsafe { att.raw_env() };
+    let resolver = std::env::var("DECAF_FABRIC_RESOLVER_CP").unwrap();
+    let jars = vec![jar.to_str().unwrap().to_owned()];
+    let launch = embed::FabricLaunch {
+        jars: &jars,
+        kind: "fabric",
+        facts: inputs.facts.to_str().unwrap(),
+        resolver: &resolver,
+        game_version: Some("26.3"),
+    };
+    let selection = embed::select_fabric(&mut env, &launch).unwrap();
+    att.detach().unwrap();
+    let prepared = embed::prepare_fabric(&launch, selection).unwrap();
+    let mut att = vm.attach().unwrap();
+    let mut env = unsafe { att.raw_env() };
+    let (start, mut session) = embed::start_prepared(&mut env, prepared, launch.facts).unwrap();
+    assert_eq!(start.ran, 1, "{:?}", start.failures);
+    let listeners = session
+        .with_host(|host| host.game_listeners_in_jvm(&start.jar, true))
+        .unwrap()
+        .listeners;
+    let stopped: Vec<_> = listeners
+        .iter()
+        .filter(|listener| listener.event == GameEvent::ServerStopped)
+        .collect();
+    assert_eq!(stopped.len(), 1);
+    // Three worlds, one after another, each stopping its integrated server.
+    for _ in 0..3 {
+        let facade = EventFacade {
+            dedicated: false,
+            ..Default::default()
+        };
+        let mut firing = EventFiring::new(
+            GameEvent::ServerStopped,
+            Arc::new(facade),
+            EventContext::default(),
+        );
+        let outcomes = embed::run_listeners(&mut env, stopped.iter().copied(), &mut firing);
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+    }
+    let (lines, counted) = session
+        .with_host(|host| {
+            let lines: Vec<String> = host.take_stdout().lines().map(str::to_owned).collect();
+            (lines, host.unknown_host_calls())
+        })
+        .unwrap();
+    session.close(&mut env);
+    att.detach().unwrap();
+    let _ = unsafe { vm.destroy() };
+
+    let integrated = "class=net.minecraft.client.server.IntegratedServer";
+    let worlds: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.starts_with("WORLD"))
+        .collect();
+    assert_eq!(
+        worlds,
+        [
+            &format!("WORLD1 {integrated}"),
+            &format!("WORLD2 {integrated} sameObj=false"),
+            &format!("WORLD3 {integrated} sameObj=false"),
+        ],
+        "{lines:?}"
+    );
+    assert!(counted.is_empty(), "{counted:?}");
+}
+
 /// Compile-only stand-ins for the command API (H10 in-game round 4), compiled against the real
 /// Brigadier jar of the class path: vanilla's `Commands` and what its factories take and answer,
 /// and Fabric's `CommandRegistrationCallback`. The descriptors are the game's (26.3 facts).

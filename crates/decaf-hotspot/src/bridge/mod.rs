@@ -1060,6 +1060,33 @@ impl State {
         }
     }
 
+    /// The running server stopped, and it is not the process's last (H10 in-game r4 M2): in a
+    /// client each single player world is a new `IntegratedServer` (`Minecraft.doWorldLoad`
+    /// constructs one per world), but the host names every one of them `game/server`. Its
+    /// handle goes, and its session pin with it ([`Self::should_session_pin`] pinned it "for
+    /// the server's whole life"), so the next server crosses as a new Java object, as in the
+    /// game, and never as the stopped world's. A mod that kept the stopped server (a
+    /// `WeakHashMap` key, a `lastServer` field) still holds that object; if it hands it back,
+    /// the bridge no longer knows it and refuses, counted, where vanilla would answer from a
+    /// stopped server. The class said ([`Self::set_server_class`]) stays: the next server is
+    /// one of the same kind. Answers how many handles went (0 when the server never crossed).
+    pub fn end_server(&mut self) -> usize {
+        let ids = self.handles.ids_where(|value| {
+            matches!(value, Value::Host(handle)
+                if handle.kind() == HostKind::GameSingleton && handle.key() == SERVER_KEY)
+        });
+        for &id in &ids {
+            // Dropping the `GlobalRef` deletes the JVM's strong root; the owner thread is
+            // attached here (`embed::run_listeners`).
+            self.session_pins.remove(&id);
+            if let Some(value) = self.handles.remove(id) {
+                self.backend.host().release(&value);
+                self.handle_released(id);
+            }
+        }
+        ids.len()
+    }
+
     /// The exact class `handle` crosses as when it is the running server's
     /// ([`Self::set_server_class`]).
     fn exact_server_class(&self, handle: &HostRef) -> Option<&'static str> {
@@ -5827,6 +5854,25 @@ mod server_class_tests {
             dedicated.exact_server_class(&server()),
             Some(DEDICATED_SERVER)
         );
+    }
+
+    /// H10 in-game r4 M2: a stopped integrated server's handle goes, so the next world's server
+    /// is minted as a new Java object; another singleton's handle stays, and so does the class.
+    #[test]
+    fn a_stopped_server_leaves_no_handle_for_the_next_world() {
+        let mut state = State::new(StdHost::new(), Facts::default());
+        state.set_server_class(false).unwrap();
+        let other = Value::Host(HostRef::new(HostKind::GameSingleton, "game/player-list"));
+        state.remember(7, Value::Host(server()), false);
+        state.remember(8, other.clone(), false);
+        assert_eq!(state.handles.id(&Value::Host(server())), Some(7));
+        assert_eq!(state.end_server(), 1);
+        assert_eq!(state.handles.id(&Value::Host(server())), None);
+        assert!(state.handles.get(7).is_none());
+        assert_eq!(state.handles.id(&other), Some(8));
+        assert_eq!(state.exact_server_class(&server()), Some(INTEGRATED_SERVER));
+        // Nothing left to end: a second stop (the mod's empty window) is a no-op.
+        assert_eq!(state.end_server(), 0);
     }
 
     #[test]

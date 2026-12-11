@@ -476,7 +476,9 @@ impl Pack {
 /// Loader then check the pack itself, in the JVM, before any of its code ([`Owner::launch`]).
 ///
 /// Each jar is read once here, before any Java runs: its id, and the game-class Mixins it
-/// declares (`game_hooks::register`), which the start counts as not bound.
+/// declares (`game_hooks::register`), which the start counts as not bound. A dual-loader jar is
+/// read as Fabric reads it (`fabric_view`, H10 in-game r4 B5): the Mixins its NeoForge or Forge
+/// metadata names never run on a Fabric launch, so they are no game hook of the pack.
 fn supported_pack(files: &[JarFile]) -> Result<Pack, String> {
     if files.is_empty() {
         return Err("the pack has no jar".into());
@@ -484,7 +486,14 @@ fn supported_pack(files: &[JarFile]) -> Result<Pack, String> {
     let mut members = Vec::with_capacity(files.len());
     let mut server_side = false;
     for (file, bytes) in files {
-        let jar = NativeJar::from_bytes(bytes).map_err(|e| format!("{file}: {e}"))?;
+        let view = crate::hotspot::fabric_view::fabric_view(bytes);
+        let read = match &view {
+            Ok(Some(view)) => view.as_slice(),
+            _ => bytes,
+        };
+        let jar = NativeJar::from_bytes(read).map_err(|e| format!("{file}: {e}"))?;
+        // A jar the view could not read is refused (after the parse's own error, if any).
+        view.map_err(|e| format!("{file}: {e}"))?;
         if !jar.has_fabric_metadata() {
             return Err(format!(
                 "{file}: not a Fabric jar; HotSpot runs a pack of Fabric jars only"
@@ -775,8 +784,22 @@ static CLIENT_INTERPRETED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new())
 /// jar HotSpot holds, started or starting; otherwise claimed, and a HotSpot start that would
 /// take it declines ([`reserve`]).
 pub(crate) fn client_claim(file: &str) -> bool {
+    client_claim_in(file, &|key| std::env::var_os(key))
+}
+
+/// [`client_claim`] over an injected environment, for the tests.
+///
+/// Under `DECAF_ENGINE=hotspot` (H10 in-game r4 M3) every jar of the pack is HotSpot's, started
+/// or refused ([`start_within`]'s `give_up` keeps a refused pack off the interpreter too), so the
+/// client pass refuses it whenever it runs: before the server's start as well as after. Without
+/// this, a client pass that ran first (a client-first hook order) claimed the jar, ran its
+/// `main` and `client` entrypoints on the interpreter, and the HotSpot start then refused the
+/// whole pack ([`reserve`]). Nothing is claimed, so that start still takes the pack. An unknown
+/// `DECAF_ENGINE` value makes the server's start decline to the interpreter, so here too it is
+/// not `hotspot`.
+fn client_claim_in(file: &str, env: Env<'_>) -> bool {
     let hotspot = not_interpreted();
-    if hotspot.contains(file) {
+    if hotspot.contains(file) || mode_in(env) == Ok(Mode::Required) {
         return false;
     }
     CLIENT_INTERPRETED
@@ -1057,6 +1080,40 @@ fn tick_ended_within(
             runtime::events::EventContext::default(),
         );
         window(loaded, &[], &mut firing, true, budget);
+    }
+}
+
+/// An integrated server stopped, after its `SERVER_STOPPED` listeners ran (H10 in-game r4 M2).
+/// A client hosts each single player world on a new `IntegratedServer`, and its JVM outlives the
+/// world ([`shutdown`] runs at the client's stop), so the bridge must let the stopped server's
+/// Java object go before the next world (`bridge::State::end_server`), or world 2's listeners
+/// would be handed world 1's object. `embed::run_listeners` does that after every integrated
+/// `SERVER_STOPPED` firing; a pack with no listener of it had no such window, so this one runs
+/// the firing with no listener. Once more after a window that had listeners is a no-op. A
+/// dedicated server ends its process ([`shutdown`]), so there is nothing to let go.
+pub(crate) fn server_stopped(loaded: &mut LoadedJar, dedicated: bool) {
+    server_stopped_within(loaded, dedicated, crate::JAR_BUDGET);
+}
+
+fn server_stopped_within(loaded: &mut LoadedJar, dedicated: bool, budget: Duration) {
+    if dedicated {
+        return;
+    }
+    let live = owner_slot()
+        .as_ref()
+        .is_some_and(|owner| owner.lost.is_none());
+    if live {
+        let mut firing = EventFiring::new(
+            GameEvent::ServerStopped,
+            Arc::new(runtime::events::EventFacade {
+                dedicated: false,
+                ..Default::default()
+            }),
+            runtime::events::EventContext::default(),
+        );
+        // No collection point: the `SERVER_STOPPED` window before it ran one (`Collect::after`),
+        // and a window of no listener leaves nothing to collect.
+        window(loaded, &[], &mut firing, false, budget);
     }
 }
 
@@ -3015,6 +3072,27 @@ mod tests {
         assert_eq!(tally.unbound, 3);
     }
 
+    /// H10 in-game r4 M2: an integrated server's stop always reaches the owner thread, as a
+    /// `SERVER_STOPPED` window, so the bridge lets that server's Java object go
+    /// (`embed::run_listeners` → `bridge::State::end_server`) even when the pack has no listener
+    /// of it. A dedicated server's stop sends none: its process ends.
+    #[test]
+    fn an_integrated_server_stop_always_reaches_the_owner_thread() {
+        let _serial = serial();
+        let log = install_mock(Vec::new(), true);
+        let mut jar = pack_jar("server-stopped.jar", Vec::new());
+        server_stopped_within(&mut jar, true, Duration::from_secs(5));
+        server_stopped_within(&mut jar, false, Duration::from_secs(5));
+        shutdown();
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["server_stopped [] collect=false", "shutdown"]
+        );
+        // No JVM: nothing to send, and nothing fails.
+        server_stopped_within(&mut jar, false, Duration::from_secs(5));
+        assert_eq!(jar.row.verdict, "ran-clean", "{}", jar.row);
+    }
+
     /// H10 in-game review M1: the client pass runs no Java of a jar HotSpot holds; it refuses it.
     #[test]
     fn the_client_pass_runs_no_java_of_a_pack_on_hotspot() {
@@ -3033,6 +3111,34 @@ mod tests {
             crate::client::CLIENT_ON_HOTSPOT,
             "{rows:?}"
         );
+    }
+
+    /// H10 in-game r4 M3: under `DECAF_ENGINE=hotspot` the client pass claims no jar, even when
+    /// it runs before the server's start (a client-first hook order): it refuses it as a jar of
+    /// a HotSpot pack, and the start that follows still takes the pack (nothing is reserved for
+    /// the interpreter). Under `auto` a client pass that runs first claims the jar, as before.
+    #[test]
+    fn under_decaf_engine_hotspot_a_client_pass_that_runs_first_claims_nothing() {
+        let _serial = serial();
+        let required = env_of(&[(ENGINE, "hotspot")]);
+        let required = |key: &str| required.get(key).cloned();
+        let files = vec![(
+            "client-first-required.jar".to_owned(),
+            fabric_jar(r#"{"main":["probe.Main"],"client":["probe.Client"]}"#),
+        )];
+        assert!(!client_claim_in("client-first-required.jar", &required));
+        assert!(runs_on_interpreter("client-first-required.jar"));
+        // Nothing claimed: the HotSpot start's reservation goes through.
+        assert_eq!(reserve(&files), Ok(()));
+        release(&files);
+        // `auto` (and an unknown value, which declines HotSpot) leaves the claim as it was.
+        for engine in ["auto", "nonsense"] {
+            let auto = env_of(&[(ENGINE, engine)]);
+            assert!(client_claim_in(
+                &format!("client-first-{engine}.jar"),
+                &|key| auto.get(key).cloned()
+            ));
+        }
     }
 
     /// H10 in-game review M1: a pack whose jar the client pass already ran on the interpreter is

@@ -773,7 +773,7 @@ pub fn run_listeners<'a>(
     let mut listeners = listeners.into_iter().peekable();
     let server = server_class(firing, listeners.peek().is_some());
     let mut stopped = false;
-    listeners
+    let outcomes = listeners
         .map(|listener| {
             if stopped {
                 return Ok(horizon_native_java::events::ListenerRun::default());
@@ -815,7 +815,16 @@ pub fn run_listeners<'a>(
             stopped = run.as_ref().is_ok_and(|run| run.stop);
             run
         })
-        .collect()
+        .collect();
+    // H10 in-game r4 M2: an integrated server's `SERVER_STOPPED` is its last firing. Its
+    // listeners have seen it; the next world's server is a new object (`State::end_server`).
+    // A dedicated server's process ends with it, and the session with the process. An embedder
+    // whose pack has no `SERVER_STOPPED` listener still runs this firing, with none, so the
+    // server goes (`engine_hotspot::server_stopped`).
+    if firing.event == GameEvent::ServerStopped && !firing.facade.dedicated {
+        let _ = bridge::try_with(|state| state.end_server());
+    }
+    outcomes
 }
 
 /// The firing says which server runs, so the server's handle crosses as the exact

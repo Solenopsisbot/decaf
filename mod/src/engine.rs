@@ -206,6 +206,22 @@ pub(crate) fn tick_ended(
     let _ = (jars, levels, facade);
 }
 
+/// A server stopped (`SERVER_STOPPED`, after its listeners ran): each jar another engine started
+/// lets that server go there when another may follow in this process
+/// (`engine_hotspot::server_stopped`: a client's next single player world is a new server
+/// object, H10 in-game r4 M2). `dedicated`: the stopped server was a dedicated server.
+pub(crate) fn server_stopped(jars: &mut [crate::LoadedJar], dedicated: bool) {
+    #[cfg(decaf_hotspot)]
+    for jar in jars
+        .iter_mut()
+        .filter(|jar| !runs_on_interpreter(&jar.row.file))
+    {
+        crate::engine_hotspot::server_stopped(jar, dedicated);
+    }
+    #[cfg(not(decaf_hotspot))]
+    let _ = (jars, dedicated);
+}
+
 /// What another engine's listener dispatch did this process, as one log line, if it did
 /// anything (`engine_hotspot::dispatch_summary`).
 pub(crate) fn dispatch_summary() -> Option<String> {
