@@ -3,6 +3,7 @@ package decaf.rt.fabric;
 import decaf.rt.Driver;
 import decaf.rt.Bridge;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -11,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.WeakHashMap;
+import java.util.function.Consumer;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -21,8 +23,9 @@ import java.lang.reflect.Modifier;
 public final class Entrypoints {
     private Entrypoints() {}
 
-    /** One entrypoint declaration: its key, value parts, adapter and the declaring mod's id. */
-    private record Declaration(String kind, String className, String method, String adapter, String provider) {}
+    /** One entrypoint declaration: its key, value parts, adapter, declaring mod's id and raw definition. */
+    private record Declaration(String kind, String className, String method, String adapter, String provider,
+            String definition) {}
     private static Declaration[] declarations;
     private static Object[] instances;
     /**
@@ -54,14 +57,14 @@ public final class Entrypoints {
     public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,
             String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows,
             String[] rows) throws Exception {
-        declarations = new Declaration[rows.length / 5];
+        declarations = new Declaration[rows.length / 6];
         instances = new Object[declarations.length];
         @SuppressWarnings("unchecked")
         Map<Class<?>, Object>[] maps = new Map[declarations.length];
         typed = maps;
         for (int i = 0; i < declarations.length; i++) {
-            int n = 5 * i;
-            declarations[i] = new Declaration(rows[n], rows[n + 1], rows[n + 2], rows[n + 3], rows[n + 4]);
+            int n = 6 * i;
+            declarations[i] = new Declaration(rows[n], rows[n + 1], rows[n + 2], rows[n + 3], rows[n + 4], rows[n + 5]);
         }
         resetLaunchState();
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
@@ -127,6 +130,54 @@ public final class Entrypoints {
         var result = new ArrayList<>(slots.size());
         for (int slot : slots) result.add(entrypoint(slot, type));
         return result;
+    }
+
+    /**
+     * {@code FabricLoader.invokeEntrypoints(name, type, invoker)} as a mod calls it
+     * ({@code FabricClassLoader} rewrites both API and legacy spellings here). Matches Fabric
+     * Loader 0.20.1 {@code FabricLoaderImpl.invokeEntrypoints} bytecode: returns immediately when
+     * no mod declares {@code name} (including {@code null}), otherwise iterates
+     * {@link #getEntrypointContainers}, passes each {@code getEntrypoint()} to {@code invoker},
+     * and collects non-refusal {@code Throwable}s into a single {@code RuntimeException}
+     * ({@code ExceptionUtil.gatherExceptions}). Sandbox {@link decaf.rt.Refused} exceptions are
+     * never swallowed or wrapped.
+     */
+    @SuppressWarnings("unchecked")
+    public static <T> void invokeEntrypoints(Object loader, String name, Class<T> type,
+            Consumer<? super T> invoker) throws Throwable {
+        if (!real(loader, "invokeEntrypoints",
+                "(Ljava/lang/String;Ljava/lang/Class;Ljava/util/function/Consumer;)V")) {
+            call(Class.forName(FABRIC_LOADER, false, Driver.loader)
+                    .getMethod("invokeEntrypoints", String.class, Class.class, Consumer.class),
+                    loader, name, type, invoker);
+            return;
+        }
+        if (name == null || slotsOf(name).isEmpty()) return;
+        List<?> cs = getEntrypointContainers(loader, name, type);
+        RuntimeException gathered = null;
+        for (Object c : cs) {
+            try {
+                invoker.accept((T) containerGetEntrypoint(c));
+            } catch (decaf.rt.Refused refused) {
+                throw refused;
+            } catch (Throwable t) {
+                if (gathered == null) {
+                    String providerId = (String) call(
+                            Class.forName("net.fabricmc.loader.api.metadata.ModMetadata", false, Driver.loader)
+                                    .getMethod("getId"),
+                            call(Class.forName("net.fabricmc.loader.api.ModContainer", false, Driver.loader)
+                                    .getMethod("getMetadata"), containerGetProvider(c)));
+                    String def = containerGetDefinition(c);
+                    gathered = new RuntimeException(
+                            String.format("Could not execute entrypoint stage '%s' due to errors, provided by '%s' at '%s'!",
+                                    name, providerId, def),
+                            t);
+                } else {
+                    gathered.addSuppressed(t);
+                }
+            }
+        }
+        if (gathered != null) throw gathered;
     }
 
     /** The declarations of {@code kind}, in storage order (none for a null kind). */
@@ -301,10 +352,13 @@ public final class Entrypoints {
      * receiver throws the original call's {@code NullPointerException}.
      */
     private static boolean real(Object loader, String name) throws Throwable {
+        return real(loader, name, "(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;");
+    }
+
+    private static boolean real(Object loader, String name, String desc) throws Throwable {
         Objects.requireNonNull(loader);
         if (decaf.rt.Placeholders.isPlaceholder(loader)) {
-            throw decaf.rt.Placeholders.used(loader,
-                    "net/fabricmc/loader/api/FabricLoader#" + name + "(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;");
+            throw decaf.rt.Placeholders.used(loader, "net/fabricmc/loader/api/FabricLoader#" + name + desc);
         }
         Object real = realLoader;
         if (real == null) {
@@ -351,10 +405,11 @@ public final class Entrypoints {
         return virtual("getProvider", own.host);
     }
 
-    /** {@link #containerGetEntrypoint}'s sibling for {@code getDefinition()}: the host container's. */
+    /** {@link #containerGetEntrypoint}'s sibling for {@code getDefinition()}: exact JSON value for own containers. */
     public static String containerGetDefinition(Object receiver) throws Throwable {
         Container own = own(receiver);
-        return (String) virtual("getDefinition", own == null ? receiver : own.host);
+        if (own != null) return declarations[own.slot].definition;
+        return (String) virtual("getDefinition", receiver);
     }
 
     /** {@code method} on {@code receiver}, with what it throws rethrown as itself. */
@@ -388,7 +443,6 @@ public final class Entrypoints {
         if (!defaultAdapter(row.adapter)) {
             throw Bridge.refuse(where + ": language adapter " + row.adapter);
         }
-        if (!row.method.isEmpty()) throw Bridge.refuse(where + ": a member value");
         if (type == null) throw Bridge.refuse(where + ": no requested type");
         boolean stage = type.getName().equals(stageInterface(row.kind));
         Object made = stage ? instances[slot] : typed[slot] == null ? null : typed[slot].get(type);
@@ -400,6 +454,29 @@ public final class Entrypoints {
         }
         if (cls.getClassLoader() != Driver.loader) {
             throw Bridge.refuse(where + ": entrypoint class outside the selected mod set");
+        }
+        if (!row.method.isEmpty()) {
+            Field field = findDeclaredField(cls, row.method);
+            if (field == null) {
+                throw Bridge.refuse(where + ": a member value");
+            }
+            String problem = fieldEntrypointProblem(cls, row.className + "::" + row.method, field, type);
+            if (problem != null) {
+                throw Bridge.refuse(where + ": " + problem);
+            }
+            if (made != null) return made;
+            try {
+                made = field.get(null);
+            } catch (Throwable t) {
+                throw Bridge.refuse(where + ": " + Driver.describe(t));
+            }
+            if (stage) {
+                instances[slot] = made;
+            } else {
+                if (typed[slot] == null) typed[slot] = new HashMap<>();
+                typed[slot].put(type, made);
+            }
+            return made;
         }
         if (!type.isAssignableFrom(cls)) {
             throw Bridge.refuse(where + ": Class " + cls.getName() + " cannot be cast to " + type.getName() + "!");
@@ -495,6 +572,48 @@ public final class Entrypoints {
             case "client" -> "net.fabricmc.api.ClientModInitializer";
             default -> null;
         };
+    }
+
+    /** The initializer method name on {@link #stageInterface(String)}, or null. */
+    private static String stageMethod(String kind) {
+        return switch (kind) {
+            case "main" -> "onInitialize";
+            case "server" -> "onInitializeServer";
+            case "client" -> "onInitializeClient";
+            default -> null;
+        };
+    }
+
+    private static Field findDeclaredField(Class<?> cls, String name) {
+        try {
+            return cls.getDeclaredField(name);
+        } catch (NoSuchFieldException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Exact {@code DefaultLanguageAdapter.create} validation for a {@code Class::FIELD} entry
+     * (Fabric Loader 0.20.1 bytecode): must be {@code static}, no declared method of the same
+     * name (ambiguous), {@code type.isAssignableFrom(field.getType())}, and accessible from an
+     * external package without {@code setAccessible}.
+     */
+    private static String fieldEntrypointProblem(Class<?> cls, String value, Field field, Class<?> type) {
+        if (!Modifier.isStatic(field.getModifiers())) {
+            return "Field " + value + " must be static!";
+        }
+        for (Method m : cls.getDeclaredMethods()) {
+            if (m.getName().equals(field.getName())) {
+                return "Ambiguous " + value + " - refers to both field and method!";
+            }
+        }
+        if (!type.isAssignableFrom(field.getType())) {
+            return "Field " + value + " cannot be cast to " + type.getName() + "!";
+        }
+        if (!field.canAccess(null)) {
+            return "Field " + value + " cannot be accessed!";
+        }
+        return null;
     }
 
     /**
@@ -602,6 +721,28 @@ public final class Entrypoints {
                     return null;
                 }
                 return "entrypoint class outside the selected mod set: " + binaryName;
+            }
+            var row = declarations[slot];
+            if (!row.method.isEmpty() && defaultAdapter(row.adapter)) {
+                Field field = findDeclaredField(cls, method);
+                if (field != null) {
+                    String iface = stageInterface(row.kind);
+                    String stageCall = stageMethod(row.kind);
+                    if (iface == null || stageCall == null) {
+                        return "entrypoint stage has no interface for field " + binaryName + "::" + method;
+                    }
+                    Class<?> stageType = Class.forName(iface, false, Driver.loader);
+                    String problem = fieldEntrypointProblem(cls, binaryName + "::" + method, field, stageType);
+                    if (problem != null) {
+                        return problem;
+                    }
+                    Object receiver = field.get(null);
+                    instances[slot] = receiver;
+                    MethodHandles.publicLookup()
+                            .findVirtual(stageType, stageCall, MethodType.methodType(void.class))
+                            .invoke(receiver);
+                    return null;
+                }
             }
             var lookup = MethodHandles.privateLookupIn(cls, MethodHandles.lookup());
             var type = MethodType.methodType(void.class);

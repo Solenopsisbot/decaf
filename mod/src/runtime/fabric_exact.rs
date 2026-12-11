@@ -137,6 +137,11 @@ const ORIGIN_OWNERS: &[&str] = &[
     "net/fabricmc/loader/api/metadata/ModOrigin",
     MOD_ORIGIN_IMPL,
 ];
+const LOADER_OWNERS: &[&str] = &[
+    "net/fabricmc/loader/api/FabricLoader",
+    "net/fabricmc/loader/FabricLoader",
+    "net/fabricmc/loader/impl/FabricLoaderImpl",
+];
 const CUSTOM_VALUE_OWNERS: &[&str] = &[
     "net/fabricmc/loader/api/metadata/CustomValue",
     "net/fabricmc/loader/api/metadata/CustomValue$CvObject",
@@ -788,6 +793,13 @@ impl StdHost {
         self.fabric_exact = Some(mods);
     }
 
+    /// Hand over HotSpot's `RealResolver`-verified builtin versions (`java` -> `"25"`,
+    /// `minecraft` -> `"26.3"`), enabling exact `BuiltinMetadataWrapper` metadata and
+    /// `FabricLoader#getRawGameVersion()` without touching game-side `game_version`.
+    pub fn set_exact_fabric_builtins(&mut self, builtins: BTreeMap<String, String>) {
+        self.fabric_exact_builtins = builtins;
+    }
+
     /// realpack-r9: paths of the presented install that hold files the file model does not
     /// (`docs/hotspot/fabric.md`, "The presented install"): the mod jars in `/horizon/game/mods` and
     /// Fabric's `/horizon/game/.fabric` tree, where the real loader keeps its extracted
@@ -818,6 +830,12 @@ impl StdHost {
         self.fabric_exact.as_ref().map(|mods| {
             mods.get(id)
                 .and_then(|exact| exact.document["version"].as_str())
+                .or_else(|| {
+                    BUILTIN_WRAPPED_IDS
+                        .contains(&id)
+                        .then(|| self.fabric_exact_builtins.get(id).map(String::as_str))
+                        .flatten()
+                })
                 .filter(|text| fabric_version_display_class(text).is_some())
                 .map(str::to_owned)
         })
@@ -843,6 +861,16 @@ impl StdHost {
         }
         if let Some(parts) = strings(receiver, HostKind::FabricExactCustomValue) {
             return Some(self.exact_custom_value_call(r, receiver, &parts, args));
+        }
+        if self.fabric_exact_mode()
+            && matches!(receiver, Value::Host(h) if h.kind() == HostKind::FabricLoaderInstance)
+            && LOADER_OWNERS.contains(&r.owner.as_str())
+            && r.name == "getRawGameVersion"
+            && r.descriptor == "()Ljava/lang/String;"
+            && args.is_empty()
+            && let Some(ver) = self.fabric_exact_builtins.get("minecraft").cloned()
+        {
+            return Some(Ok(text(&ver)));
         }
         if !self.fabric_exact_mode() || !CONTAINER_OWNERS.contains(&r.owner.as_str()) {
             return None;
@@ -946,10 +974,45 @@ impl StdHost {
         }
         let Some(document) = self.exact_mod(id).map(|exact| exact.document.clone()) else {
             // A container that is not exact: `getId` is its id (`V1ModMetadata.getId`, or the
-            // wrapped `BuiltinModMetadata`'s), and every other member is counted, but for a
-            // built-in's custom values, which are `BuiltinModMetadata` constants.
+            // wrapped `BuiltinModMetadata`'s); a built-in's custom values and `provides` are
+            // `BuiltinModMetadata` constants. When `set_exact_fabric_builtins` supplied the
+            // resolver's verified version for `java`/`minecraft`, its `BuiltinMetadataWrapper`
+            // answers the deterministic `BuiltinModMetadata` fields (`getVersion`, `getType`,
+            // `getDescription`, `getEnvironment`, `getSchemaVersion`, and `getName` for
+            // `minecraft` only; `java`'s `getName` reads `System.getProperty("java.vm.name")`
+            // and stays counted).
+            let builtin_ver = builtin
+                .then(|| self.fabric_exact_builtins.get(id).cloned())
+                .flatten();
             return match (r.name.as_str(), r.descriptor.as_str(), args) {
                 ("getId", "()Ljava/lang/String;", []) => Ok(text(id)),
+                ("getType", "()Ljava/lang/String;", []) if builtin_ver.is_some() => {
+                    Ok(text("builtin"))
+                }
+                ("getDescription", "()Ljava/lang/String;", []) if builtin_ver.is_some() => {
+                    Ok(text(""))
+                }
+                ("getName", "()Ljava/lang/String;", [])
+                    if builtin_ver.is_some() && id == "minecraft" =>
+                {
+                    Ok(text("Minecraft"))
+                }
+                ("getSchemaVersion", "()I", []) if builtin_ver.is_some() => {
+                    Ok(Value::Int(i32::MAX))
+                }
+                ("getEnvironment", "()Lnet/fabricmc/loader/api/metadata/ModEnvironment;", [])
+                    if builtin_ver.is_some() =>
+                {
+                    Ok(Value::Ref(Some(
+                        "enum/net/fabricmc/loader/api/metadata/ModEnvironment/UNIVERSAL".into(),
+                    )))
+                }
+                ("getVersion", "()Lnet/fabricmc/loader/api/Version;", []) => {
+                    match builtin_ver.as_deref().and_then(|v| exact_version(id, v)) {
+                        Some(version) => Ok(version),
+                        None => self.unknown_host_call(r),
+                    }
+                }
                 ("containsCustomValue" | "containsCustomElement", "(Ljava/lang/String;)Z", [_])
                     if builtin =>
                 {
@@ -1798,16 +1861,10 @@ mod tests {
             ),
             ("getLicense", "()Ljava/util/Collection;"),
             ("getDependencies", "()Ljava/util/Collection;"),
-            // `a` is in `modmeta_full`'s `custom`: a present value is counted.
-            (
-                "getCustomValue",
-                "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/CustomValue;",
-            ),
             ("getIconPath", "(I)Ljava/util/Optional;"),
         ] {
             let args: &[Value] = match descriptor {
                 "(I)Ljava/util/Optional;" => &[Value::Int(16)],
-                d if d.starts_with("(Ljava/lang/String;)") => &[Value::Ref(Some("a".into()))],
                 _ => &[],
             };
             expect_counted(&mut host, &m, call(V1_MOD_METADATA, name, descriptor), args);
@@ -2919,6 +2976,128 @@ mod tests {
             Some(FabricExactCustomIterEntries::Array(items)) if items.len() == 3
         ));
         assert_eq!(host.unknown_host_call_count(), 0);
+    }
+
+    #[test]
+    fn exact_builtins_answer_minecraft_java_and_raw_game_version() {
+        let mut host = StdHost::default();
+        host.set_exact_fabric_mods(BTreeMap::new());
+        host.set_exact_fabric_builtins(BTreeMap::from([
+            ("minecraft".to_owned(), "26.3".to_owned()),
+            ("java".to_owned(), "25".to_owned()),
+        ]));
+        let mc = metadata("minecraft", true);
+        let jv = metadata("java", true);
+        assert_eq!(
+            answer(
+                &mut host,
+                &mc,
+                call(BUILTIN_METADATA_WRAPPER, "getType", "()Ljava/lang/String;"),
+                &[]
+            ),
+            text("builtin")
+        );
+        assert_eq!(
+            answer(
+                &mut host,
+                &mc,
+                call(BUILTIN_METADATA_WRAPPER, "getName", "()Ljava/lang/String;"),
+                &[]
+            ),
+            text("Minecraft")
+        );
+        assert_eq!(
+            answer(
+                &mut host,
+                &mc,
+                call(
+                    BUILTIN_METADATA_WRAPPER,
+                    "getDescription",
+                    "()Ljava/lang/String;"
+                ),
+                &[]
+            ),
+            text("")
+        );
+        assert_eq!(
+            answer(
+                &mut host,
+                &mc,
+                call(BUILTIN_METADATA_WRAPPER, "getSchemaVersion", "()I"),
+                &[]
+            ),
+            Value::Int(i32::MAX)
+        );
+        assert_eq!(
+            answer(
+                &mut host,
+                &mc,
+                call(
+                    BUILTIN_METADATA_WRAPPER,
+                    "getEnvironment",
+                    "()Lnet/fabricmc/loader/api/metadata/ModEnvironment;"
+                ),
+                &[]
+            ),
+            Value::Ref(Some(
+                "enum/net/fabricmc/loader/api/metadata/ModEnvironment/UNIVERSAL".into()
+            ))
+        );
+        let mc_ver = answer(
+            &mut host,
+            &mc,
+            call(
+                BUILTIN_METADATA_WRAPPER,
+                "getVersion",
+                "()Lnet/fabricmc/loader/api/Version;",
+            ),
+            &[],
+        );
+        assert!(
+            matches!(mc_ver, Value::Host(ref h) if h.class() == Some("net/fabricmc/loader/impl/util/version/SemanticVersionImpl"))
+        );
+        let jv_ver = answer(
+            &mut host,
+            &jv,
+            call(
+                BUILTIN_METADATA_WRAPPER,
+                "getVersion",
+                "()Lnet/fabricmc/loader/api/Version;",
+            ),
+            &[],
+        );
+        assert!(
+            matches!(jv_ver, Value::Host(ref h) if h.class() == Some("net/fabricmc/loader/impl/util/version/SemanticVersionImpl"))
+        );
+        assert_eq!(
+            host.exact_container_version("minecraft"),
+            Some(Some("26.3".into()))
+        );
+        assert_eq!(
+            host.exact_container_version("java"),
+            Some(Some("25".into()))
+        );
+        // `FabricLoader#getRawGameVersion` answers on both API and legacy owners.
+        let fl = Value::Host(HostRef::new(HostKind::FabricLoaderInstance, ""));
+        for owner in LOADER_OWNERS {
+            assert_eq!(
+                answer(
+                    &mut host,
+                    &fl,
+                    call(owner, "getRawGameVersion", "()Ljava/lang/String;"),
+                    &[]
+                ),
+                text("26.3")
+            );
+        }
+        assert_eq!(host.unknown_host_call_count(), 0);
+        // `java` getName reads host `java.vm.name` and stays counted.
+        counted_once(
+            &mut host,
+            &jv,
+            call(BUILTIN_METADATA_WRAPPER, "getName", "()Ljava/lang/String;"),
+            &[],
+        );
     }
 
     struct Lines;

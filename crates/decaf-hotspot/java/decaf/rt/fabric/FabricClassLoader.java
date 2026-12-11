@@ -289,6 +289,8 @@ final class FabricClassLoader extends ModClassLoader {
     private static final ClassDesc ENTRYPOINTS = ClassDesc.of("decaf.rt.fabric.Entrypoints");
     private static final MethodTypeDesc GET_ENTRYPOINTS_DESC =
             MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;");
+    private static final MethodTypeDesc INVOKE_ENTRYPOINTS_DESC =
+            MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;Ljava/util/function/Consumer;)V");
 
     private static boolean entrypointQuery(CodeElement element) {
         return entrypointQuery(element, "getEntrypoints");
@@ -297,6 +299,18 @@ final class FabricClassLoader extends ModClassLoader {
     /** realpack-r5: a mod's {@code getEntrypointContainers(String, Class)}, answered by {@code Entrypoints}. */
     private static boolean containerQuery(CodeElement element) {
         return entrypointQuery(element, "getEntrypointContainers");
+    }
+
+    /** A mod's {@code invokeEntrypoints(String, Class, Consumer)}, answered by {@code Entrypoints}. */
+    private static boolean invokeEntrypointsQuery(CodeElement element) {
+        if (!(element instanceof InvokeInstruction call) || !call.name().equalsString("invokeEntrypoints")
+                || !call.type().equalsString("(Ljava/lang/String;Ljava/lang/Class;Ljava/util/function/Consumer;)V")) {
+            return false;
+        }
+        String owner = call.owner().asInternalName();
+        return call.opcode() == Opcode.INVOKEINTERFACE
+                ? owner.equals("net/fabricmc/loader/api/FabricLoader")
+                : call.opcode() == Opcode.INVOKEVIRTUAL && owner.equals("net/fabricmc/loader/FabricLoader");
     }
 
     /**
@@ -349,7 +363,8 @@ final class FabricClassLoader extends ModClassLoader {
     // ModClassLoader's single-pass scan to avoid scanning every method's bytecode twice.
     @Override
     protected boolean needsCustomRewrite(CodeElement element) {
-        return entrypointQuery(element) || containerQuery(element) || containerCall(element) != null;
+        return entrypointQuery(element) || containerQuery(element) || invokeEntrypointsQuery(element)
+                || containerCall(element) != null;
     }
 
     @Override
@@ -360,6 +375,8 @@ final class FabricClassLoader extends ModClassLoader {
             code.invokestatic(ENTRYPOINTS, "getEntrypoints", GET_ENTRYPOINTS_DESC);
         } else if (containerQuery(element)) {
             code.invokestatic(ENTRYPOINTS, "getEntrypointContainers", GET_ENTRYPOINTS_DESC);
+        } else if (invokeEntrypointsQuery(element)) {
+            code.invokestatic(ENTRYPOINTS, "invokeEntrypoints", INVOKE_ENTRYPOINTS_DESC);
         } else if ((container = containerCall(element)) != null) {
             switch (container) {
                 case "containerGetDefinition" -> code.invokestatic(ENTRYPOINTS, container,

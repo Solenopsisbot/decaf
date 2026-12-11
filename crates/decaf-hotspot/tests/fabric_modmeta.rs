@@ -1239,3 +1239,194 @@ fn the_version_classifier_agrees_with_fabrics_parser() {
     );
     assert!(lines.contains(&"[] throws"), "{out}");
 }
+
+#[test]
+fn builtins_raw_game_version_invoke_entrypoints_and_field_entrypoint() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = work("calls-r1-loader");
+    let loader = inputs.loader.to_str().unwrap();
+    let src = work.0.join("src/probe");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("FieldEntry.java"),
+        r#"package probe;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Supplier;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
+import net.fabricmc.loader.api.SemanticVersion;
+import net.fabricmc.loader.api.metadata.ModEnvironment;
+public class FieldEntry implements ModInitializer {
+    public static final FieldEntry INSTANCE = new FieldEntry();
+    public static final Supplier<String> SUPPLIER = () -> "field-supplier";
+    public static final List<String> LOG = new ArrayList<>();
+    public static Object kept;
+
+    @Override
+    public void onInitialize() {
+        LOG.add("field-init");
+        var fl = FabricLoader.getInstance();
+        // 1. BuiltinMetadataWrapper exact fields for minecraft & java.
+        var mcC = fl.getModContainer("minecraft").get();
+        var mc = mcC.getMetadata();
+        if (!mcC.toString().equals("minecraft 26.3"))
+            throw new AssertionError("mc container toString: " + mcC);
+        if (!(mc.getVersion() instanceof SemanticVersion sv)
+                || !sv.getFriendlyString().equals("26.3")
+                || !mc.getVersion().getClass().getName()
+                        .equals("net.fabricmc.loader.impl.util.version.SemanticVersionImpl"))
+            throw new AssertionError("mc version: " + mc.getVersion());
+        if (mc.getType() != "builtin" || mc.getName() != "Minecraft" || mc.getDescription() != ""
+                || mc.getEnvironment() != ModEnvironment.UNIVERSAL)
+            throw new AssertionError("mc meta fields");
+        var jvC = fl.getModContainer("java").get();
+        var jv = jvC.getMetadata();
+        if (!jvC.toString().equals("java 25") || !jv.getVersion().getFriendlyString().equals("25")
+                || jv.getType() != "builtin" || jv.getDescription() != ""
+                || jv.getEnvironment() != ModEnvironment.UNIVERSAL)
+            throw new AssertionError("java meta fields: " + jvC);
+
+        // 2. FabricLoader#getRawGameVersion (API + legacy).
+        @SuppressWarnings("deprecation")
+        net.fabricmc.loader.FabricLoader legacy = net.fabricmc.loader.FabricLoader.INSTANCE;
+        if (!"26.3".equals(fl.getRawGameVersion()) || !"26.3".equals(legacy.getRawGameVersion()))
+            throw new AssertionError("raw game version: " + fl.getRawGameVersion());
+
+        // 3. Static-field entrypoint instance identity through getEntrypoints / invokeEntrypoints.
+        var mains = fl.getEntrypoints("main", ModInitializer.class);
+        if (mains.size() != 1 || mains.get(0) != INSTANCE)
+            throw new AssertionError("main field entrypoint: " + mains);
+        fl.invokeEntrypoints("absent_stage", Runnable.class, r -> { throw new AssertionError("absent"); });
+        fl.invokeEntrypoints(null, Runnable.class, r -> { throw new AssertionError("null"); });
+        List<String> got = new ArrayList<>();
+        fl.invokeEntrypoints("custom_field", Supplier.class, s -> got.add((String) s.get()));
+        legacy.invokeEntrypoints("custom_field", Supplier.class, s -> got.add("legacy:" + s.get()));
+        if (!got.equals(List.of("field-supplier", "legacy:field-supplier")))
+            throw new AssertionError("invokeEntrypoints: " + got);
+
+        // 4. invokeEntrypoints gathers non-refusal exceptions matching 0.20.1 format.
+        try {
+            fl.invokeEntrypoints("failing_stage", Runnable.class, Runnable::run);
+            throw new AssertionError("failing_stage did not throw");
+        } catch (RuntimeException e) {
+            String msg = e.getMessage();
+            if (msg == null || !msg.equals(
+                    "Could not execute entrypoint stage 'failing_stage' due to errors, provided by 'calls_probe' at 'probe.BoomA'!"))
+                throw new AssertionError("unexpected message: " + msg);
+            if (!(e.getCause() instanceof IllegalStateException) || e.getSuppressed().length != 1)
+                throw new AssertionError("cause/suppressed: " + e.getCause() + " / " + e.getSuppressed().length);
+        }
+    }
+
+    public static void javaNameCounted() {
+        kept = FabricLoader.getInstance().getModContainer("java").get().getMetadata().getName();
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join("BoomA.java"),
+        "package probe;\npublic class BoomA implements Runnable { public void run() { throw new IllegalStateException(\"boom-a\"); } }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("BoomB.java"),
+        "package probe;\npublic class BoomB implements Runnable { public void run() { throw new IllegalArgumentException(\"boom-b\"); } }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("BadField.java"),
+        "package probe;\nimport net.fabricmc.api.ModInitializer;\npublic class BadField {\n    public ModInitializer nonStatic = () -> {};\n    public static final ModInitializer ambig = () -> {};\n    public static void ambig() {}\n}\n",
+    )
+    .unwrap();
+    let classes = work.0.join("classes");
+    javac(
+        &["-cp", loader],
+        &[
+            src.join("FieldEntry.java"),
+            src.join("BoomA.java"),
+            src.join("BoomB.java"),
+            src.join("BadField.java"),
+        ],
+        &classes,
+    );
+    let mods = work.0.join("mods");
+    fs::create_dir_all(&mods).unwrap();
+    let make_jar = |name: &str, json: &str| {
+        let p = mods.join(name);
+        fs::write(
+            &p,
+            jar(&[
+                ("fabric.mod.json", json.as_bytes().to_vec()),
+                (
+                    "probe/FieldEntry.class",
+                    fs::read(classes.join("probe/FieldEntry.class")).unwrap(),
+                ),
+                (
+                    "probe/BoomA.class",
+                    fs::read(classes.join("probe/BoomA.class")).unwrap(),
+                ),
+                (
+                    "probe/BoomB.class",
+                    fs::read(classes.join("probe/BoomB.class")).unwrap(),
+                ),
+                (
+                    "probe/BadField.class",
+                    fs::read(classes.join("probe/BadField.class")).unwrap(),
+                ),
+            ]),
+        )
+        .unwrap();
+        p
+    };
+    let ok_jar = make_jar(
+        "ok.jar",
+        r#"{"schemaVersion":1,"id":"calls_probe","version":"1.0.0","entrypoints":{"main":["probe.FieldEntry::INSTANCE"],"server":["probe.FieldEntry::javaNameCounted"],"custom_field":["probe.FieldEntry::SUPPLIER"],"failing_stage":["probe.BoomA","probe.BoomB"]}}"#,
+    );
+    let report = launch(&inputs, "main", std::slice::from_ref(&ok_jar));
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+
+    // `java` getName reads host `java.vm.name`, so it stays counted (and refuses at return on String).
+    let server_report = launch(&inputs, "server", std::slice::from_ref(&ok_jar));
+    assert_eq!(
+        counted(&server_report),
+        BTreeMap::from([(
+            "net/fabricmc/loader/impl/discovery/BuiltinMetadataWrapper#getName()Ljava/lang/String;"
+                .to_owned(),
+            1
+        )]),
+        "{server_report}"
+    );
+
+    // Invalid static-field entrypoints fail with Fabric 0.20.1's DefaultLanguageAdapter messages.
+    for (file, ep, expect) in [
+        (
+            "nonstatic.jar",
+            "probe.BadField::nonStatic",
+            "must be static!",
+        ),
+        (
+            "ambig.jar",
+            "probe.BadField::ambig",
+            "refers to both field and method!",
+        ),
+    ] {
+        let bad = make_jar(
+            file,
+            &format!(
+                r#"{{"schemaVersion":1,"id":"calls_bad","version":"1.0.0","entrypoints":{{"main":["{ep}"]}}}}"#
+            ),
+        );
+        let rep = launch(&inputs, "main", std::slice::from_ref(&bad));
+        assert_eq!(rep["verdict"], "refused", "{rep}");
+        assert!(
+            rep["failed"].to_string().contains(expect),
+            "expected {expect:?} in {rep}"
+        );
+    }
+}

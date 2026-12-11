@@ -877,6 +877,18 @@ const INTERNED_STRING_ACCESSORS: &[(&str, &str)] = &[
         "net/fabricmc/loader/impl/discovery/BuiltinMetadataWrapper",
         "getId",
     ),
+    (
+        "net/fabricmc/loader/impl/discovery/BuiltinMetadataWrapper",
+        "getType",
+    ),
+    (
+        "net/fabricmc/loader/impl/discovery/BuiltinMetadataWrapper",
+        "getDescription",
+    ),
+    (
+        "net/fabricmc/loader/impl/discovery/BuiltinMetadataWrapper",
+        "getName",
+    ),
 ];
 
 /// Whether a route's answer is an interned `String` constant (see `Route::interned_string`).
