@@ -14,7 +14,13 @@ final class BridgeLanes {
     private static final MethodTypeDesc HANDLE = MethodTypeDesc.of(CD_long, CD_Object);
     private static final ClassDesc REFERENCE = ClassDesc.of("java.lang.ref.Reference");
 
+    /** Whether generated stubs use the lanes. `build.py --abi boxed` sets
+     * `decaf.shimgen.abi=boxed` to keep every stub on the boxed `Bridge.call` ABI, the ABI
+     * of the pinned 70d9b323f release, even when this tree's Bridge has the lanes. */
+    static boolean enabled() { return AVAILABLE; }
+
     private static boolean available() {
+        if ("boxed".equals(System.getProperty("decaf.shimgen.abi"))) return false;
         try {
             Bridge.class.getMethod("linkHandle", Object.class);
             Bridge.class.getMethod("linkReceiver", Object.class);
