@@ -1044,54 +1044,109 @@ fn assert_counted_both(
 #[test]
 fn b1_wrap_as_holder_counts_unknown_and_answers_registered_on_both_runtimes() {
     let s = surface();
-    // R6 B3/B4: MappedRegistry and DefaultedMappedRegistry are off the exact-shim allow-list
-    // (their frozen 70d9b323f shims inherit unguarded Iterable#spliterator/forEach defaults),
-    // so BuiltInRegistries.* and NeoForgeRegistries.* cross as counted #705 placeholders on
-    // HotSpot while the interpreter models wrapAsHolder directly.
-    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
-        s,
-        "b1_unknown_neoforge",
-        "1.0.0",
-        r#"Holder<Object> h = NeoForgeRegistries.FLUID_TYPES.wrapAsHolder("dummy"); SINK = h;"#,
-        "NeoForgeRegistries#FLUID_TYPES",
-        true,
-        Some("wrapAsHolder"),
-    );
-    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
-        s,
-        "b1_unknown_neoforge_used",
-        "1.0.0",
-        r#"Holder<Object> h = NeoForgeRegistries.FLUID_TYPES.wrapAsHolder("dummy"); SINK = h.unwrapKey();"#,
-        "NeoForgeRegistries#FLUID_TYPES",
-        true,
-        Some("wrapAsHolder"),
-    );
-    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
-        s,
-        "b1_unknown_builtin",
-        "1.0.0",
-        r#"Holder<Object> h = BuiltInRegistries.ITEM.wrapAsHolder("dummy"); SINK = h;"#,
-        "BuiltInRegistries#ITEM",
-        true,
-        Some("wrapAsHolder"),
-    );
-    // Registered value answers Holder$Reference cleanly with 0 counts on the interpreter,
-    // and stays a counted #705 placeholder on HotSpot.
-    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
-        s,
-        "b1_registered_neoforge",
-        "1.0.0",
-        r#"
-        Object val = new Object();
-        Registry.register(NeoForgeRegistries.FLUID_TYPES, Identifier.fromNamespaceAndPath("demo", "oil"), val);
-        Holder<Object> h = NeoForgeRegistries.FLUID_TYPES.wrapAsHolder(val);
-        check(h instanceof Holder.Reference, "expected Holder.Reference");
-        check(h.isBound(), "expected bound");
-        check(h.unwrapKey().isPresent(), "expected key");
-        "#,
-        "NeoForgeRegistries#FLUID_TYPES",
-        true,
-        None,
+    // Gamemodels r21: MappedRegistry and DefaultedMappedRegistry are exact shims (their shims
+    // inherit Iterable#forEach and #spliterator from Iterable, as the real classes do), so
+    // NeoForgeRegistries.* and BuiltInRegistries.* cross as the registries themselves. Before
+    // r21 the registry read was the counted placeholder; now the count sits where the unknown
+    // is: `wrapAsHolder` of a value no registry holds, which the interpreter counts too.
+    let mut outcomes = Vec::new();
+    for (name, body, hs_count, hs_refuses, dc_count) in [
+        (
+            "b1_unknown_neoforge",
+            r#"Holder<Object> h = NeoForgeRegistries.FLUID_TYPES.wrapAsHolder("dummy"); SINK = h;"#,
+            Some("#wrapAsHolder("),
+            false,
+            Some("wrapAsHolder"),
+        ),
+        (
+            "b1_unknown_neoforge_used",
+            r#"Holder<Object> h = NeoForgeRegistries.FLUID_TYPES.wrapAsHolder("dummy"); SINK = h.unwrapKey();"#,
+            Some("#wrapAsHolder("),
+            true,
+            Some("wrapAsHolder"),
+        ),
+        (
+            "b1_unknown_builtin",
+            r#"Holder<Object> h = BuiltInRegistries.ITEM.wrapAsHolder("dummy"); SINK = h;"#,
+            Some("#wrapAsHolder("),
+            false,
+            Some("wrapAsHolder"),
+        ),
+        // A registered value answers a bound Holder$Reference on the interpreter, clean.
+        (
+            "b1_registered_neoforge",
+            r#"
+            Object val = new Object();
+            Registry.register(NeoForgeRegistries.FLUID_TYPES, Identifier.fromNamespaceAndPath("demo", "oil"), val);
+            Holder<Object> h = NeoForgeRegistries.FLUID_TYPES.wrapAsHolder(val);
+            check(h instanceof Holder.Reference, "expected Holder.Reference");
+            check(h.isBound(), "expected bound");
+            check(h.unwrapKey().isPresent(), "expected key");
+            "#,
+            None,
+            false,
+            None,
+        ),
+    ] {
+        outcomes.push(registry_outcome(
+            s, name, body, hs_count, hs_refuses, dc_count,
+        ));
+    }
+    assert_registry_outcomes(&outcomes);
+}
+
+/// One registry case's HotSpot and interpreter outcome against what it should be: `None` if
+/// it matches, else a line saying how it differs (all cases run before any assertion, so one
+/// run shows every difference).
+fn registry_outcome(
+    s: &Surface,
+    name: &str,
+    body: &str,
+    hs_count: Option<&str>,
+    hs_refuses: bool,
+    dc_count: Option<&str>,
+) -> Option<String> {
+    let jar = mod_jar(s, name, "1.0.0", body);
+    let (dc_res, dc_counts) = interpreter(&jar);
+    let hs = hotspot(s, &jar);
+    let hs_counts = hotspot_counts(&hs);
+    let refused = hs["failed"] != serde_json::json!([]);
+    let mut wrong = Vec::new();
+    match dc_count {
+        None if dc_res.is_err() || !dc_counts.is_empty() => {
+            wrong.push(format!("interpreter not clean: {dc_res:?} {dc_counts:?}"));
+        }
+        Some(frag) if dc_res.is_ok() && !dc_counts.iter().any(|(c, _)| c.contains(frag)) => {
+            wrong.push(format!("interpreter did not count {frag:?}: {dc_counts:?}"));
+        }
+        _ => {}
+    }
+    match hs_count {
+        None if !hs_counts.is_empty() => wrong.push(format!("hotspot counted {hs_counts:?}")),
+        Some(frag) if !hs_counts.iter().any(|(c, _)| c.contains(frag)) => {
+            wrong.push(format!("hotspot did not count {frag:?}: {hs_counts:?}"));
+        }
+        _ => {}
+    }
+    if refused != hs_refuses {
+        wrong.push(format!(
+            "hotspot failed={} (expected refusal: {hs_refuses}): {}",
+            hs["failed"], hs["verdict"]
+        ));
+    }
+    (!wrong.is_empty()).then(|| format!("{name}: {}", wrong.join("; ")))
+}
+
+fn assert_registry_outcomes(outcomes: &[Option<String>]) {
+    let wrong: Vec<&String> = outcomes.iter().flatten().collect();
+    assert!(
+        wrong.is_empty(),
+        "registry cases differ:\n{}",
+        wrong
+            .iter()
+            .map(|w| w.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 
@@ -1303,15 +1358,9 @@ fn b3_static_codecs_and_identifier_codec_are_placeholders_on_hotspot_and_exact_o
 #[test]
 fn b4_neoforge_and_builtin_registries_placeholders_and_zero_spliterator_or_foreach_leaks() {
     let s = surface();
-    // R6 B3/B4: MappedRegistry and DefaultedMappedRegistry are off the exact-shim allow-list
-    // (their frozen 70d9b323f shims inherit Iterable#spliterator and Iterable#forEach defaults),
-    // and the Rewrite.java spliterator intercept is deleted.
-    // On the interpreter, NeoForgeRegistries.* and BuiltInRegistries.* keep exact class/toString/equals;
-    // on HotSpot, they cross as counted #705 placeholders so EVERY dispatch path — direct calls,
-    // Iterable::spliterator method refs, library callers (StreamSupport.stream(it.spliterator())),
-    // reflection (Iterable.class.getMethod("forEach").invoke(reg, null)), and forEach(null) —
-    // refuses cleanly with the registry read counted (zero uncounted NPEs, zero leaked defaults).
-    assert_hotspot_placeholder_and_interpreter_exact_or_counted(
+    // Gamemodels r21: the registries cross as their exact classes, so the class, toString and
+    // equals checks hold on both runtimes with nothing counted.
+    assert_clean_both(
         s,
         "b4_exact_dc_placeholder_hs",
         "1.0.0",
@@ -1338,62 +1387,56 @@ fn b4_neoforge_and_builtin_registries_placeholders_and_zero_spliterator_or_forea
         check("Registry[ResourceKey[minecraft:root / minecraft:item] (Stable)]".equals(item.toString()),
             "ITEM toString: " + item.toString());
         "#,
-        "NeoForgeRegistries#FLUID_TYPES",
-        true,
-        None,
     );
-    // All dispatch paths for spliterator() and forEach() on NeoForgeRegistries / BuiltInRegistries:
-    // HotSpot refuses the placeholder (counting the producing registry read); zero uncounted NPEs.
-    for (name, body, expected_hs, expected_dc) in [
+    // Every dispatch path for spliterator() and forEach() now runs Iterable's own default on
+    // the registry, as the game does (bridge.md, "Registries (r21)"):
+    // - spliterator() is `Spliterators.spliteratorUnknownSize(iterator(), 0)`: the registry's
+    //   routed iterator() is what the host does not model, so that is the count;
+    // - forEach(null) is `Objects.requireNonNull(action)` first: the game's own NPE, before any
+    //   routed call, so nothing counts and the entrypoint fails as it does in the game.
+    let mut outcomes = Vec::new();
+    for (name, body, hs_count, hs_refuses, dc_count) in [
         (
             "b4_nf_spliterator_direct",
             "Spliterator<?> sp = NeoForgeRegistries.FLUID_TYPES.spliterator(); SINK = sp.estimateSize();",
-            "NeoForgeRegistries#FLUID_TYPES",
-            "spliterator",
+            Some("#iterator()"),
+            false,
+            Some("spliterator"),
         ),
         (
             "b4_nf_spliterator_method_ref",
             "Function<Iterable<?>, Spliterator<?>> f = Iterable::spliterator; SINK = f.apply(NeoForgeRegistries.FLUID_TYPES);",
-            "NeoForgeRegistries#FLUID_TYPES",
-            "spliterator",
+            Some("#iterator()"),
+            false,
+            Some("spliterator"),
         ),
         (
             "b4_nf_spliterator_library_style",
             "Iterable<?> it = NeoForgeRegistries.FLUID_TYPES; SINK = java.util.stream.StreamSupport.stream(it.spliterator(), false).count();",
-            "NeoForgeRegistries#FLUID_TYPES",
-            "spliterator",
+            Some("#iterator()"),
+            true,
+            Some("spliterator"),
         ),
         (
             "b4_nf_foreach_null",
             "NeoForgeRegistries.FLUID_TYPES.forEach(null);",
-            "NeoForgeRegistries#FLUID_TYPES",
-            "forEach",
+            None,
+            true,
+            Some("forEach"),
         ),
         (
             "b4_item_foreach_reflection_null",
             "Method m = Iterable.class.getMethod(\"forEach\", java.util.function.Consumer.class); m.invoke(BuiltInRegistries.ITEM, new Object[]{ null });",
-            "BuiltInRegistries#ITEM",
-            "Method#invoke",
+            None,
+            true,
+            Some("Method#invoke"),
         ),
     ] {
-        let jar = mod_jar(s, name, "1.0.0", body);
-        let hs = hotspot(s, &jar);
-        let hs_counts = hotspot_counts(&hs);
-        assert!(
-            hs_counts.iter().any(|(c, _)| c.contains(expected_hs)),
-            "{name} hotspot must count {expected_hs}: {hs_counts:?} (hs={hs})"
-        );
-        assert_ne!(
-            hs["failed"],
-            serde_json::json!([]),
-            "{name} hotspot must refuse placeholder use (never uncounted NPE or live Spliterator): {hs}"
-        );
-        let (dc_res, dc_counts) = interpreter(&jar);
-        assert!(
-            dc_res.is_err() || dc_counts.iter().any(|(c, _)| c.contains(expected_dc)),
-            "{name} interpreter must count or refuse {expected_dc}: res={dc_res:?} counts={dc_counts:?}"
-        );
+        outcomes.push(registry_outcome(
+            s, name, body, hs_count, hs_refuses, dc_count,
+        ));
     }
+    assert_registry_outcomes(&outcomes);
 
     // R6 B3 regression: deleting the Rewrite.java spliterator intercept restores Policy enforcement
     // on JDK DirectoryStream#spliterator() (it must be counted by Policy, never run clean with 0 counts).
