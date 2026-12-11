@@ -1868,19 +1868,45 @@ impl<H: Host> Runtime<'_, H> {
             }
             let mut table = self.take_table(marker, kind);
             let item = collection_item_marker(element);
-            let walked = match table.stored_hash(&item) {
-                Some(stored) => {
-                    self.table_lookup(&table, element, Some(hash_table::spread(stored)))
+
+            // HashMap.removeNode re-walks the bin, calling key.equals for each earlier node.
+            // We must use run_checked_callback so equals calls go through the callback mechanism.
+            let node = match table.stored_hash(&item) {
+                Some(stored_hash) => {
+                    let hash = hash_table::spread(stored_hash);
+                    // Walk the bin and check each node with matching hash using run_checked_callback.
+                    let mut found_node = None;
+                    for candidate in table.candidates(hash) {
+                        if object_methods::identical(&candidate, element) {
+                            found_node = Some(collection_item_marker(&candidate));
+                            break;
+                        }
+                        // Call equals through run_checked_callback to handle jar methods correctly.
+                        if *element != Value::Ref(None) {
+                            match self.run_checked_callback(
+                                "java/lang/Object",
+                                "equals",
+                                "(Ljava/lang/Object;)Z",
+                                element,
+                                std::slice::from_ref(&candidate),
+                            )? {
+                                crate::map_compute::CallbackOutcome::Exact(Value::Int(flag))
+                                    if flag != 0 =>
+                                {
+                                    found_node = Some(collection_item_marker(&candidate));
+                                    break;
+                                }
+                                crate::map_compute::CallbackOutcome::Exact(_) => {}
+                                crate::map_compute::CallbackOutcome::Counted => {
+                                    self.host.store_hash_table(marker, table);
+                                    return self.count_and_taint_collection(counted, receiver);
+                                }
+                            }
+                        }
+                    }
+                    found_node.unwrap_or_else(|| item.clone())
                 }
-                None => Ok(Lookup::Found(element.clone())),
-            };
-            let node = match walked {
-                Ok(Lookup::Found(node)) => collection_item_marker(&node),
-                Ok(_) => item.clone(),
-                Err(error) => {
-                    self.host.store_hash_table(marker, table);
-                    return Err(error);
-                }
+                None => collection_item_marker(element),
             };
             table.remove(&node);
             self.host.store_hash_table(marker, table);
@@ -1913,41 +1939,6 @@ impl<H: Host> Runtime<'_, H> {
             removed = true;
         }
         Ok(Value::Int(i32::from(removed)))
-    }
-
-    /// `Predicate.test(element)` for `hash_remove_if`, `None` when the run has no answer:
-    /// the predicate is not something it can run (a host handle, a lambda it cannot reach),
-    /// or running it counted a call (its result is then the host's neutral value, not
-    /// what the JDK computed). `collection_callback.rs`'s `predicate_holds` reads both as
-    /// `false`, which for `removeIf` would keep a key Java may have removed.
-    fn remove_if_test(
-        &mut self,
-        predicate: &Value,
-        element: &Value,
-    ) -> Result<Option<bool>, NativeError> {
-        let counted = self.host.counted_unknown_calls();
-        let arguments = std::slice::from_ref(element);
-        let mut answer = self.invoke_callback(predicate, arguments)?;
-        if answer.is_none() {
-            let call = MethodRef {
-                owner: "java/util/function/Predicate".into(),
-                name: "test".into(),
-                descriptor: "(Ljava/lang/Object;)Z".into(),
-            };
-            if let Some((owner, true)) = self.dispatch_owner(&call, 0xb9, Some(predicate)) {
-                answer = Some(self.invoke(
-                    &owner,
-                    &call.name,
-                    &call.descriptor,
-                    Some(predicate.clone()),
-                    arguments,
-                )?);
-            }
-        }
-        if self.host.counted_unknown_calls() > counted {
-            return Ok(None);
-        }
-        Ok(answer.map(|answer| matches!(answer, Value::Int(flag) if flag != 0)))
     }
 
     /// `HashMap.forEach`/`HashSet.forEach` (and the linked ones): every
