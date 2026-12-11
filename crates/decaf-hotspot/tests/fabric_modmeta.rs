@@ -1866,11 +1866,15 @@ fn parent_library_property_readers_follow_overlay_and_launch_key_policy() {
         r#"package libprops;
 
 import com.google.common.base.StandardSystemProperty;
+import com.google.gson.reflect.TypeToken;
 import io.netty.util.internal.SystemPropertyUtil;
+import java.util.List;
 import java.util.Objects;
 import org.apache.commons.lang3.SystemProperties;
 import org.apache.commons.lang3.SystemUtils;
+import org.apache.commons.lang3.time.DurationUtils;
 import org.apache.logging.log4j.util.PropertiesUtil;
+import org.slf4j.helpers.Util;
 
 public final class LibPropsProbe {
     public static Object kept;
@@ -1893,16 +1897,33 @@ public final class LibPropsProbe {
         check(Objects.equals(osArch, PropertiesUtil.getProperties().getStringProperty("os.arch")), "log4j os.arch");
         check(Objects.equals(osArch, SystemPropertyUtil.get("os.arch")), "netty os.arch");
         check(Objects.equals(osArch, SystemPropertyUtil.get("os.arch", "")), "netty os.arch default");
+        check(Objects.equals(osArch, Util.safeGetSystemProperty("os.arch")), "slf4j os.arch");
+        // Indirect toString/concat on (a) intrinsic StandardSystemProperty passes cleanly;
+        // .key() on a (b) constant is pure metadata and passes cleanly.
+        String expectedOsArchEntry = "os.arch=" + osArch;
+        check(expectedOsArchEntry.equals("" + StandardSystemProperty.OS_ARCH), "guava concat os.arch");
+        check(expectedOsArchEntry.equals(String.valueOf(StandardSystemProperty.OS_ARCH)), "guava valueOf os.arch");
+        check(expectedOsArchEntry.equals(new StringBuilder().append(StandardSystemProperty.OS_ARCH).toString()), "guava sb os.arch");
+        check(expectedOsArchEntry.equals(((Object) StandardSystemProperty.OS_ARCH).toString()), "guava obj toString os.arch");
+        check("user.dir".equals(StandardSystemProperty.USER_DIR.key()), "guava user.dir key");
+        // Gson TypeToken (fixed-literal (c) key gson.allowCapturingTypeVariables) stays uncounted.
+        check(new TypeToken<List<String>>() {}.getRawType() == List.class, "gson TypeToken");
 
         // (c) Mod-owned write-through: visible immediately to Log4j PropertiesUtil,
-        // commons-lang3 SystemProperties, and Netty SystemPropertyUtil.
+        // commons-lang3 SystemProperties, Netty SystemPropertyUtil, and SLF4J Util.
         System.setProperty("mymod.k", "v");
         System.setProperty("mymod.flag", "yes");
+        System.setProperty("mymod.bool", "true");
         System.setProperty("mymod.int", "42");
         System.setProperty("mymod.long", "9876543210");
         check("v".equals(PropertiesUtil.getProperties().getStringProperty("mymod.k")), "log4j saw mymod.k");
         check(PropertiesUtil.getProperties().hasProperty("mymod.k"), "log4j hasProperty mymod.k");
         check("v".equals(SystemProperties.getProperty("mymod.k")), "lang3 saw mymod.k");
+        check("v".equals(Util.safeGetSystemProperty("mymod.k")), "slf4j saw mymod.k");
+        check(Util.safeGetBooleanSystemProperty("mymod.bool"), "slf4j saw mymod.bool");
+        boolean gotSlf4jIae = false;
+        try { Util.safeGetSystemProperty(null); } catch (IllegalArgumentException expected) { gotSlf4jIae = true; }
+        check(gotSlf4jIae, "slf4j null key IAE");
         check(SystemPropertyUtil.contains("mymod.k"), "netty contains mymod.k");
         check("v".equals(SystemPropertyUtil.get("mymod.k")), "netty get mymod.k");
         check("v".equals(SystemPropertyUtil.get("mymod.k", "def")), "netty get default mymod.k");
@@ -1914,6 +1935,7 @@ public final class LibPropsProbe {
         check(SystemPropertyUtil.get("fabric-api.datagen") == null, "netty stock-unset datagen");
         check("false".equals(SystemPropertyUtil.get("fabric.development", "false")), "netty stock-unset fabric.dev");
         check(SystemProperties.getProperty("fabric-api.datagen") == null, "lang3 stock-unset datagen");
+        check(Util.safeGetSystemProperty("fabric-api.datagen") == null, "slf4j stock-unset datagen");
 
         // Netty SystemPropertyUtil null/empty key validation passes through unchanged.
         boolean gotNpe = false;
@@ -1928,7 +1950,9 @@ public final class LibPropsProbe {
         check("v".equals(System.clearProperty("mymod.k")), "clear mymod.k");
         check(PropertiesUtil.getProperties().getStringProperty("mymod.k") == null, "log4j cleared");
         check(!SystemPropertyUtil.contains("mymod.k"), "netty cleared");
+        check(Util.safeGetSystemProperty("mymod.k") == null, "slf4j cleared");
         System.clearProperty("mymod.flag");
+        System.clearProperty("mymod.bool");
         System.clearProperty("mymod.int");
         System.clearProperty("mymod.long");
         System.setProperty("mymod.leaked_across_launch", "must-not-survive");
@@ -1970,6 +1994,45 @@ public final class LibPropsProbe {
     }
     public static void nettyClassPathCounted() {
         kept = SystemPropertyUtil.get("java.class.path");
+    }
+    // calls-r3 re-review M2: SLF4J Util, Log4j env/tokenizer fallback, Guava indirect toString,
+    // and newly-counted LibraryGen wrappers.
+    public static void slf4jClassPathCounted() {
+        kept = Util.safeGetSystemProperty("java.class.path");
+    }
+    public static void slf4jUserDirCounted() {
+        kept = Util.safeGetSystemProperty("user.dir");
+    }
+    public static void slf4jHeadlessBoolCounted() {
+        kept = Util.safeGetBooleanSystemProperty("java.awt.headless");
+    }
+    public static void log4jHostEnvPathCounted() {
+        kept = PropertiesUtil.getProperties().getStringProperty("PATH");
+    }
+    public static void log4jAsyncLoggerTokenCounted() {
+        kept = PropertiesUtil.getProperties().getStringProperty("AsyncLogger.RingBufferSize");
+    }
+    public static void log4jLegacyTokenCounted() {
+        kept = PropertiesUtil.getProperties().getStringProperty("disableThreadContext");
+    }
+    public static void guavaConcatUserDirCounted() {
+        kept = "" + StandardSystemProperty.USER_DIR;
+    }
+    public static void guavaValueOfClassPathCounted() {
+        kept = String.valueOf(StandardSystemProperty.JAVA_CLASS_PATH);
+    }
+    public static void guavaStringBuilderUserDirCounted() {
+        kept = new StringBuilder().append(StandardSystemProperty.USER_DIR).toString();
+    }
+    public static void guavaObjectToStringUserDirCounted() {
+        Object o = StandardSystemProperty.USER_DIR;
+        kept = o.toString();
+    }
+    public static void guavaObjectsToStringClassPathCounted() {
+        kept = Objects.toString(StandardSystemProperty.JAVA_CLASS_PATH);
+    }
+    public static void lang3DurationUtilsPropCounted() {
+        kept = DurationUtils.getMillis("java.class.path", 0L);
     }
 }
 "#,
@@ -2081,6 +2144,50 @@ public final class LibPropsProbe {
             "nettyClassPathCounted",
             "io/netty/util/internal/SystemPropertyUtil#get(Ljava/lang/String;)Ljava/lang/String;",
         ),
+        (
+            "slf4jClassPathCounted",
+            "org/slf4j/helpers/Util#safeGetSystemProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "slf4jUserDirCounted",
+            "org/slf4j/helpers/Util#safeGetSystemProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "log4jHostEnvPathCounted",
+            "org/apache/logging/log4j/util/PropertiesUtil#getStringProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "log4jAsyncLoggerTokenCounted",
+            "org/apache/logging/log4j/util/PropertiesUtil#getStringProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "log4jLegacyTokenCounted",
+            "org/apache/logging/log4j/util/PropertiesUtil#getStringProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "guavaConcatUserDirCounted",
+            "com/google/common/base/StandardSystemProperty#toString()Ljava/lang/String;",
+        ),
+        (
+            "guavaValueOfClassPathCounted",
+            "com/google/common/base/StandardSystemProperty#toString()Ljava/lang/String;",
+        ),
+        (
+            "guavaStringBuilderUserDirCounted",
+            "com/google/common/base/StandardSystemProperty#toString()Ljava/lang/String;",
+        ),
+        (
+            "guavaObjectToStringUserDirCounted",
+            "com/google/common/base/StandardSystemProperty#toString()Ljava/lang/String;",
+        ),
+        (
+            "guavaObjectsToStringClassPathCounted",
+            "com/google/common/base/StandardSystemProperty#toString()Ljava/lang/String;",
+        ),
+        (
+            "lang3DurationUtilsPropCounted",
+            "org/apache/commons/lang3/time/DurationUtils#getMillis(Ljava/lang/String;J)Ljava/time/Duration;",
+        ),
     ] {
         let j = make_jar(entry);
         let rep = launch(&inputs, "main", &[j]);
@@ -2091,6 +2198,18 @@ public final class LibPropsProbe {
             counted(&rep)
         );
     }
+
+    // Primitive boolean return from SLF4J Util.safeGetBooleanSystemProperty counts (hollow).
+    let slf4j_bool = make_jar("slf4jHeadlessBoolCounted");
+    let slf4j_bool_rep = launch(&inputs, "main", &[slf4j_bool]);
+    assert_eq!(slf4j_bool_rep["verdict"], "hollow", "{slf4j_bool_rep}");
+    assert!(
+        counted(&slf4j_bool_rep).contains_key(
+            "org/slf4j/helpers/Util#safeGetBooleanSystemProperty(Ljava/lang/String;)Z"
+        ),
+        "slf4jHeadlessBoolCounted: {:?}",
+        counted(&slf4j_bool_rep)
+    );
 }
 
 #[test]

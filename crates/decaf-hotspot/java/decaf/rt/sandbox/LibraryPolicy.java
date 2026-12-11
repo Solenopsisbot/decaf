@@ -338,6 +338,10 @@ final class LibraryPolicy {
             };
             case "org/apache/logging/log4j/util/EnvironmentPropertySource" ->
                     name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+            case "org/slf4j/helpers/Util" -> switch (name) {
+                case "safeGetSystemProperty", "safeGetBooleanSystemProperty" -> Action.GUARD;
+                default -> null;
+            };
             default -> null;
         };
     }

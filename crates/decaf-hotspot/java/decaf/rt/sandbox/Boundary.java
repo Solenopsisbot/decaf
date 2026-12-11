@@ -840,6 +840,19 @@ public final class Boundary {
                 if (!SystemProperties.canLibraryRead(loader, key)) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
+            } else if (owner.equals("org/slf4j/helpers/Util")) {
+                // calls-r3 re-review (M2): slf4j Util.safeGetSystemProperty /
+                // safeGetBooleanSystemProperty read System.getProperty directly; enforce the
+                // exact (a)/(b)/(c) property rule (null/empty pass through to throw slf4j's IAE).
+                Object rawKey = args.length > 0 ? args[0] : null;
+                if (decaf.rt.Placeholders.isPlaceholder(rawKey)) {
+                    decaf.rt.Placeholders.check(rawKey, owner + "#" + name + desc);
+                }
+                String key = (String) rawKey;
+                if (key != null && !key.isEmpty()
+                        && !SystemProperties.canLibraryRead(lookup.lookupClass().getClassLoader(), key)) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
             } else if (owner.equals("io/netty/util/internal/SystemPropertyUtil")) {
                 Object rawKey = args.length > 0 ? args[0] : null;
                 if (decaf.rt.Placeholders.isPlaceholder(rawKey)) {
@@ -1225,15 +1238,56 @@ public final class Boundary {
         }
     }
 
+    private static volatile MethodHandle log4jTokenize;
+
+    private static boolean hasLog4jTokens(ClassLoader loader, String key) {
+        try {
+            MethodHandle mh = log4jTokenize;
+            if (mh == null) {
+                ClassLoader cl = loader != null ? loader : Boundary.class.getClassLoader();
+                Class<?> util = Class.forName("org.apache.logging.log4j.util.PropertySource$Util", false, cl);
+                mh = MethodHandles.publicLookup().findStatic(util, "tokenize",
+                        MethodType.methodType(java.util.List.class, CharSequence.class));
+                log4jTokenize = mh;
+            }
+            java.util.List<?> tokens = (java.util.List<?>) mh.invokeExact((CharSequence) key);
+            return tokens != null && !tokens.isEmpty();
+        } catch (Throwable e) {
+            // Fail closed if Log4j's tokenizer cannot be consulted.
+            return true;
+        }
+    }
+
     private static boolean canLog4jReadKey(ClassLoader loader, String key) {
         if (key == null) return true;
-        // Log4j PropertySource.Util.tokenize normalizes case-insensitive log4j/log4j2/
-        // org.apache.logging.log4j prefixes and also consults EnvironmentPropertySource (LOG4J_*).
+        // calls-r3 re-review (M2): Log4j PropertiesUtil$Environment consults
+        // EnvironmentPropertySource (System.getenv(key)) and PropertySource.Util.tokenize(key)
+        // (matching log4j*, org.apache.logging.log4j.*, AsyncLogger*, and legacy cached names).
+        // Count whenever the host environment defines key or Log4j tokenizes it.
+        if (java.lang.System.getenv().containsKey(key)) return false;
         if (key.regionMatches(true, 0, "log4j", 0, 5)
                 || key.regionMatches(true, 0, "org.apache.logging.", 0, 19)) {
             return false;
         }
+        if (hasLog4jTokens(loader, key)) return false;
         return SystemProperties.canLibraryRead(loader, key);
+    }
+
+    /**
+     * calls-r3 re-review (M2): Guava {@code StandardSystemProperty#toString()} returns
+     * {@code key() + "=" + value()}, reading real {@code System.getProperty}. When mod code
+     * triggers it indirectly ({@code Object#toString}, {@code String.valueOf},
+     * {@code Objects.toString}, {@code StringBuilder}/{@code StringBuffer#append}, or
+     * {@code StringConcatFactory}), enforce the same {@link SystemProperties#canLibraryRead} rule.
+     */
+    public static void checkStandardSystemPropertyToString(Object operand) {
+        if (!(operand instanceof Enum<?> e)) return;
+        if (!e.getClass().getName().equals("com.google.common.base.StandardSystemProperty")) return;
+        String key = e.name().toLowerCase(java.util.Locale.ROOT).replace('_', '.');
+        if (!SystemProperties.canLibraryRead(decaf.rt.Driver.loader, key)) {
+            counted("com/google/common/base/StandardSystemProperty", "toString",
+                    "()Ljava/lang/String;", String.class);
+        }
     }
 
     private static boolean log4jPropertyCallAllowed(ClassLoader loader, String methodName, Object[] args) {

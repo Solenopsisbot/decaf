@@ -306,10 +306,14 @@ public final class Placeholders {
      * H6's rewrite inserts this before mod code's {@code instanceof}, {@code checkcast},
      * {@code monitorenter}, {@code ifnull} and {@code ifnonnull} ({@code site} names the
      * instruction, and the type for a type check): the operand is handed back unless it is a
-     * placeholder, whose use is refused.
+     * placeholder, whose use is refused. Also guards {@code StringConcatFactory} operands
+     * against indirect {@code StandardSystemProperty#toString()} leaks (calls-r3 re-review M2).
      */
     public static Object checked(Object operand, String site) {
         if (isPlaceholder(operand)) throw used(operand, site);
+        if (operand instanceof Enum<?> && isToStringSite(site)) {
+            decaf.rt.sandbox.Boundary.checkStandardSystemPropertyToString(operand);
+        }
         return operand;
     }
 
@@ -319,10 +323,23 @@ public final class Placeholders {
      * {@code equals} through {@code Object} (a final shim placeholder inherits them, and no
      * placeholder can override {@code getClass}), {@code System.identityHashCode}, and the
      * {@code java.util.Objects} null checks, equality and hashes, which javac also inserts for
-     * a bound method reference.
+     * a bound method reference. Also guards indirect {@code StandardSystemProperty#toString()}
+     * sites (calls-r3 re-review M2).
      */
     public static void check(Object operand, String site) {
         if (isPlaceholder(operand)) throw used(operand, site);
+        if (operand instanceof Enum<?> && isToStringSite(site)) {
+            decaf.rt.sandbox.Boundary.checkStandardSystemPropertyToString(operand);
+        }
+    }
+
+    private static boolean isToStringSite(String site) {
+        return site.equals("concat")
+                || site.equals("java/lang/Object#toString()Ljava/lang/String;")
+                || site.equals("java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;")
+                || site.startsWith("java/util/Objects#toString(")
+                || site.equals("java/lang/StringBuilder#append(Ljava/lang/Object;)Ljava/lang/StringBuilder;")
+                || site.equals("java/lang/StringBuffer#append(Ljava/lang/Object;)Ljava/lang/StringBuffer;");
     }
 
     /**
