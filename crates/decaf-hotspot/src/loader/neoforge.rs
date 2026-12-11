@@ -19,6 +19,48 @@ const BUS: &str = "Lnet/neoforged/bus/api/IEventBus;";
 const CONTAINER: &str = "Lnet/neoforged/fml/ModContainer;";
 const DIST: &str = "Lnet/neoforged/api/distmarker/Dist;";
 
+/// NeoForge shim releases this runtime refuses to run, by the surface digest in their
+/// `facts.txt` header, with the release's name.
+///
+/// `70d9b323f` predates `4cb0b2114`: its stubs call `Bridge.refuse` and
+/// `Bridge.refuseConstructor` as returning `RuntimeException`, and the runtime's return
+/// `decaf.rt.Refused`. So every refuse site throws `NoSuchMethodError` instead of counting.
+/// Uncaught, that fails the stage; but a mod that catches `Throwable`, `Error` or
+/// `LinkageError` swallows it, the bridge never records the refusal, and the launch can end
+/// ran-clean on a call it never answered. A run on such a surface cannot be trusted, so it
+/// is refused before anything of the pack runs. Regenerating the release with
+/// `build.py --abi boxed` gives it a new digest (docs/hotspot/shims.md, "Pinned releases").
+const STALE_SURFACES: &[(&str, &str)] = &[(
+    "b8440b0423862e692c5784b8fa4811f7eeeaeee5658c04484d25a1314ba47b10",
+    "70d9b323f",
+)];
+
+/// The stale release `facts` was generated as, if it is one ([`STALE_SURFACES`]).
+fn stale_release(facts: &facts::Facts) -> Option<&'static str> {
+    let digest = facts.full_surface_digest()?;
+    STALE_SURFACES
+        .iter()
+        .find(|&&(stale, _)| stale == digest)
+        .map(|&(_, release)| release)
+}
+
+/// The census a load publishes when it refuses before the VM: a stage with nothing run,
+/// and why (`normalize` names the stop).
+fn refused_census(reason: &str, started: Instant) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": 2, "verdict": "refused", "reason": reason,
+        "phases": [], "registrations": [], "counted_calls": {},
+        "events": {"events": {}, "unsupported": {}},
+        "missing_phases": [
+            "bootstrap_mixins", "entrypoints", "inject_event_subscribers",
+            "lifecycle.Construct", "lifecycle.CommonSetup", "lifecycle.SidedSetup",
+            "lifecycle.EnqueueImc", "lifecycle.ProcessImc", "lifecycle.LoadComplete",
+            "lifecycle.NetworkSetup", "content_defaults",
+        ],
+        "timings_ms": {"wall": crate::ms(started)}, "peak_rss_kib": crate::rss().1,
+    })
+}
+
 /// One root jar per process, as the interpreter's NeoForge probe runs it. The root jar
 /// supplies the entrypoints; `--link` adds a sibling's metadata, resources and class path.
 pub fn run(
@@ -27,6 +69,19 @@ pub fn run(
 ) -> Result<serde_json::Value, String> {
     let started = Instant::now();
     let rss_start = crate::rss().0;
+    // The shim surface first: on a stale release nothing of the pack is opened, seeded or run.
+    let facts = facts::Facts::read(&args.facts)?;
+    if let Some(release) = stale_release(&facts) {
+        let reason = format!(
+            "stale NeoForge shim release {release}: its refuse sites throw NoSuchMethodError \
+             instead of counting; regenerate it with build.py --abi boxed \
+             (docs/hotspot/shims.md, \"Pinned releases\")"
+        );
+        if args.facts_json {
+            return Ok(refused_census(&reason, started));
+        }
+        return Err(format!("refused: {reason}"));
+    }
     let path = PathBuf::from(args.jars.first().ok_or("no jar")?);
     let server = !args.kind.contains("client");
     let side = if server { "SERVER" } else { "CLIENT" };
@@ -35,19 +90,8 @@ pub fn run(
     if entrypoints.is_empty() {
         if args.facts_json {
             // The same census a Fabric load publishes when it refuses before the VM:
-            // a discovered stage with nothing to run (`normalize` names the stop).
-            return Ok(serde_json::json!({
-                "schema_version": 2, "verdict": "refused", "reason": "no entrypoint",
-                "phases": [], "registrations": [], "counted_calls": {},
-                "events": {"events": {}, "unsupported": {}},
-                "missing_phases": [
-                    "bootstrap_mixins", "entrypoints", "inject_event_subscribers",
-                    "lifecycle.Construct", "lifecycle.CommonSetup", "lifecycle.SidedSetup",
-                    "lifecycle.EnqueueImc", "lifecycle.ProcessImc", "lifecycle.LoadComplete",
-                    "lifecycle.NetworkSetup", "content_defaults",
-                ],
-                "timings_ms": {"wall": crate::ms(started)}, "peak_rss_kib": crate::rss().1,
-            }));
+            // a discovered stage with nothing to run.
+            return Ok(refused_census("no entrypoint", started));
         }
         return Ok(serde_json::json!({
             "status": "error", "stage": "discover", "kind": args.kind, "error": "no entrypoint",
@@ -72,7 +116,6 @@ pub fn run(
     }
 
     let seed_ms = crate::ms(started);
-    let facts = facts::Facts::read(&args.facts)?;
     let rss_before_vm = crate::rss();
     let (vm, create_ms) = crate::create_vm(owner, &args.cp)?;
     let rss_after_vm = crate::rss();
@@ -601,5 +644,61 @@ impl ClassPath {
             self.paths.push(output.display().to_string());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod stale_surface_tests {
+    //! A NeoForge run on the stale `70d9b323f` shim surface is refused before anything of the
+    //! pack runs: the jar is never opened (it does not exist here) and no VM is created. A
+    //! surface with any other digest goes on to open the jar.
+
+    use super::{Args, run};
+
+    fn args(dir: &std::path::Path, digest: &str, facts_json: bool) -> Args {
+        let facts = dir.join(format!("facts-{digest}.txt"));
+        std::fs::write(&facts, format!("# decaf-shims 1 {digest}\n")).unwrap();
+        Args {
+            cmd: "run".into(),
+            report_file: None,
+            facts: facts.display().to_string(),
+            cp: String::new(),
+            kind: "neoforge".into(),
+            facts_json,
+            bench_listener: None,
+            crossings: false,
+            tick_loop: None,
+            n: 1,
+            jars: vec![dir.join("absent-mod.jar").display().to_string()],
+            links: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_neoforge_run_on_the_stale_70d9b323f_surface_is_refused_before_the_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = "b8440b0423862e692c5784b8fa4811f7eeeaeee5658c04484d25a1314ba47b10";
+        let mut owner = None;
+        let refused = run(&args(dir.path(), stale, false), &mut owner).unwrap_err();
+        assert!(
+            refused.starts_with("refused: stale NeoForge shim release 70d9b323f:"),
+            "{refused}"
+        );
+        assert!(owner.is_none(), "a VM was created");
+        let census = run(&args(dir.path(), stale, true), &mut owner).unwrap();
+        assert_eq!(census["verdict"], "refused");
+        assert!(
+            census["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("stale NeoForge shim release 70d9b323f:"),
+            "{census}"
+        );
+        assert!(owner.is_none(), "a VM was created");
+
+        // Any other surface is not refused here: it goes on to open the (absent) jar.
+        let other = "0".repeat(64);
+        let opened = run(&args(dir.path(), &other, false), &mut owner).unwrap_err();
+        assert!(opened.starts_with("load: "), "{opened}");
     }
 }
