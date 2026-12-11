@@ -1105,6 +1105,33 @@ Remaining gaps:
   `GatedMembers` selects `core/Logger#get()Ljava/lang/Object;`, so `Supplier#get` on it counts and its
   placeholder refuses on use.
 
+## Reflection and module reads
+
+Mods and their bundled Mixin libraries reflect into runtime objects and adjust module readability during Mixin config selection. Decaf's honesty rule for reflection and modules:
+
+- **Exact pass-through is allowed only when the target is real code whose state is real** — a mod jar class, a bundled library, real parent-loaded `sponge-mixin` classes backing Decaf's real Mixin transformer, or JDK classes over JDK-owned data where the real JVM allows it.
+- **Reflection into a Decaf shim, a `FileStreams` stand-in, or the `decaf.rt` runtime must stay refused.** A shim is not the real Minecraft class, so its fields and methods are not the real ones; a stand-in carries synthetic stream state; `decaf.rt` is the sandbox itself.
+- **Module mutations (`addReads`, `addExports`, `addOpens`, `addUses`)** are allowed only where the real Fabric launch (Knot) has the same module arrangement and would permit the exact same operation.
+
+### Settled-198 boot-blocker audit
+
+Inspecting the four reflection/module drops from the 198-mod settled greedy launch (`docs/hotspot/realpack-results/greedy-r14.json`):
+
+| Mod(s) | Call site (loader) | Target class & member(s) | Defining loader | Real state? | Policy |
+|---|---|---|---|---|---|
+| `servercore` | `space.arim.dazzleconf.internal.util.jdk11.Java11DefaultMethodProvider#getMethodHandle` (bundled `dazzleconf-core-1.3.0-M2.jar`, `FabricClassLoader`) | `Module#addReads(Module)` on `MethodUtil.class.getModule()` reading `declaringClass.getModule()` (`servercore` config interfaces), followed by `privateLookupIn` + `unreflectSpecial` on `declaringClass` | Both caller and target are in `FabricClassLoader`'s unnamed module (`!isNamed()`) | Yes: matches Fabric Knot (`KnotClassLoader` puts all mod/JiJ classes in one unnamed module). In JDK 25 `Module#addReads`, `!isNamed()` checks `Objects.requireNonNull(other)` and returns `this` as a pure no-op. | **Guard (`Action.GUARD`)**: pass only when receiver is the caller's own `ModClassLoader` unnamed module and `other` is `null` (throws JDK `NPE`), the same unnamed module, or a named module. Named receivers (`java.base`, etc.) and the parent loader's unnamed module (shims, stand-ins, `decaf.rt`) as either receiver or target stay **refused**. `addExports`, `addOpens`, `addUses`, `getResourceAsStream` stay **refused**. |
+| `c2me-fabric` | `com.bawnorton.mixinsquared.reflection.{FieldReference,MethodReference}` via `ExtensionsExtension`, `TargetClassContextExtension`, `MixinInfoExtension`, `StateExtension` (bundled `mixinsquared-fabric-0.3.7-beta.1.jar`, `FabricClassLoader`) | `org.spongepowered.asm.mixin.transformer.ext.Extensions`: fields `extensions`, `activeExtensions`, method `getActiveExtensions()`; `TargetClassContext`: field `mixins`; `MixinInfo`: methods `getState()`, `remapClassName(String)`; `MixinInfo$State`: field `classNode` | Parent `AppClassLoader` serving the real `sponge-mixin-0.17.5+mixin.0.8.7.jar` (Fabric Loader 0.20.1's exact Mixin build) | Yes: Decaf's real Mixin transformer (`Weaving`) creates and executes these real `sponge-mixin` instances; none is a shim, stand-in, or `decaf.rt` class. | **Exact allow-list**: `AccessibleObject#setAccessible` / `trySetAccessible` passes only for these exact 6 `(class, member)` pairs on parent-loaded non-shim `sponge-mixin` classes; `LibraryPolicy.mixin` passes `Extensions#getActiveExtensions()`, `MixinInfo#getState()`, and `MixinInfo#remapClassName(String)`. Every other Mixin class/member, every JDK class (e.g. `sun.misc.Unsafe#theUnsafe`), every shim, every stand-in, and every `decaf.rt` class stays **refused**. |
+| `axiom`, `subtle-effects` | `com.moulberry.mixinconstraints.util.MixinHacks#tryInit` (bundled `mixinconstraints-1.0.9.jar` / `1.1.0.jar`, `FabricClassLoader`) | `MethodHandles.privateLookupIn` + `Lookup.{findGetter,findSetter,findVirtual}` on the same four real `sponge-mixin` classes: `TargetClassContext#mixins` (`SortedSet`), `MixinInfo#getState()` (`MixinInfo$State`), `MixinInfo$State#classNode` (`ClassNode`), `Extensions#extensions` (`List`, get), `Extensions#activeExtensions` (`List`, get/set) | Parent `AppClassLoader` serving real `sponge-mixin-0.17.5+mixin.0.8.7.jar` | Yes: same real `sponge-mixin` transformer state as above. | **Exact allow-list**: `MethodHandles#privateLookupIn` passes for these exact 4 parent-loaded non-shim `sponge-mixin` classes, and `Lookup.{findGetter,findSetter,findVirtual}` passes only for the exact 6 `(owner, member, type)` combinations above. Every other lookup (e.g. `Extensions#generators`, `TargetClassContext#mixins` setter), every shim, every stand-in, every JDK class, and every `decaf.rt` class stays **refused**. |
+
+Note on `vmp-fabric`: `AbstractModMetadata#getCustomValue` / `getCustomValues` and all six `CustomValueImpl$*` final classes are modelled exactly against real Fabric Loader 0.20.1 (`fabric_exact.rs`, `CustomValues.java`, oracle-checked in `tests/fabric_modmeta.rs`). After passing `CustomValue#getType`, `vmp-fabric`'s next stop is `Files#newOutputStream` (settled pack, file-I/O lane) or `LogManager#getContext(false)` (alone, intentionally counted per "Game logging" above because `AsyncAppenderBootstrap` rewires root `log4j-core` appenders onto background threads).
+
+### Required refusal invariants
+
+Every allow-listed path above is paired with negative tests proving that:
+1. `Module#addReads` refuses a named JDK module (`java.base`), refuses when the receiver is a Decaf shim's or `decaf.rt` class's module (parent unnamed module), and refuses when the target `other` is a Decaf shim's or `FileStreams` stand-in's module.
+2. `Field#setAccessible` / `Method#setAccessible` / `trySetAccessible` refuse any Decaf shim, any `FileStreams` stand-in, any `decaf.rt` class, any JDK class (e.g. `String#value`), and any non-allow-listed `sponge-mixin` field/method (e.g. `Extensions#generators`, `MixinEnvironment#options`).
+3. `MethodHandles#privateLookupIn` and `Lookup#findGetter`/`findSetter`/`findVirtual` refuse any Decaf shim, any `FileStreams` stand-in, any `decaf.rt` class, any JDK class, and any non-allow-listed member or write (`findSetter` on `TargetClassContext#mixins`, `findGetter` on `Extensions#generators`) of the four allow-listed `sponge-mixin` classes.
+
 ## Scope and remaining gaps
 
 - The pass covers classes defined by `ModClassLoader`. Calls into parent-loaded libraries are gated
