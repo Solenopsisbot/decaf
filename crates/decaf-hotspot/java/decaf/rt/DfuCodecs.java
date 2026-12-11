@@ -15,7 +15,6 @@ import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Optional;
-import java.util.WeakHashMap;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.IntFunction;
@@ -34,13 +33,65 @@ import java.util.stream.IntStream;
  * to compile; when DFU or the target game shim is absent at runtime, {@link #isAvailable} /
  * {@link #isFactoryAvailable} returns {@code false} and the bridge falls back to the counted #705
  * placeholder.
- * <p>Identity rule: anything MC 26.3 creates once per JVM run (a static {@code final} base codec
- * such as {@code IntProviders.CODEC}, {@code Vec3i.CODEC}, {@code Identifier.CODEC}, or
- * {@code ExtraCodecs.NON_NEGATIVE_INT}, or a non-capturing method reference / lambda such as
- * {@code Weighted::new}) is created at most once per {@link ModClassLoader} session inside
- * {@link SessionState} and never cached across sessions. Every owner-named hidden lambda is
- * defined via {@code MethodHandles.privateLookupIn(ownerCls, MethodHandles.lookup())
+ * <p>Identity rule: anything MC 26.3 creates once per JVM run (a static {@code final} base codec,
+ * a non-capturing method reference / lambda such as {@code Weighted::new} or
+ * {@code ByteBufCodecs.list()}, or the hidden class backing a capturing {@code invokedynamic} call
+ * site such as {@code Registry.referenceHolderWithLifecycle} or {@code ByteBufCodecs.list(int)}) is
+ * created at most once per {@link ModClassLoader} session inside {@link SessionState} and never
+ * cached across sessions. Every owner-named hidden lambda is defined via
+ * {@code MethodHandles.privateLookupIn(ownerCls, MethodHandles.lookup())
  * .defineHiddenClass(bytes, false, ClassOption.NESTMATE)} with no synthetic named host class.
+ *
+ * <p>Per-codec session-identity audit (MC 26.3 oracle vs {@code DfuCodecs}):
+ * <ul>
+ *   <li>{@code IntProviders.CODEC}: static once; prints {@code Registry$$Lambda} (shared class via
+ *       {@code registryLifecycleFnCtor}, 1 instance x2) + DFU {@code Function$$Lambda} x2.</li>
+ *   <li>{@code IntProviders.NON_NEGATIVE_CODEC}, {@code POSITIVE_CODEC}: static once, wrap cached
+ *       {@code IntProviders.CODEC} (pinned in Rust {@code dfu_static_codecs}).</li>
+ *   <li>{@code IntProviders.codec(a,b)}: fresh per call over cached {@code IntProviders.CODEC}.</li>
+ *   <li>{@code IntProviders.validateCodec(a,b,c)}: fresh per call; no printed lambda identity.</li>
+ *   <li>{@code ItemStackTemplate.CODEC}: static once (Rust pin); prints {@code ItemStackTemplate$$Lambda}
+ *       ({@code itemStackTemplateFn3Ctor}), {@code Registry$$Lambda} (shared class via
+ *       {@code registryLifecycleFnCtor}, 1 instance x4), {@code DataComponentPatch$$Lambda}
+ *       ({@code dataComponentPatchFnCtor}).</li>
+ *   <li>{@code BlockPredicate.CODEC}: static once ({@code blockPredicateCodec} + Rust pin); prints
+ *       {@code Registry$$Lambda} (shared class via {@code registryLifecycleFnCtor}, 1 instance x2)
+ *       + DFU {@code Function$$Lambda} x2.</li>
+ *   <li>{@code Recipe$CommonInfo.MAP_CODEC}: static once (Rust pin); prints {@code CommonInfo$$Lambda}
+ *       ({@code commonInfoCtorFnCtor}).</li>
+ *   <li>{@code EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL}: static once (Rust pin); prints
+ *       {@code EnvironmentAttributeMap$$Lambda} ({@code envAttrMapSupplierCtor}).</li>
+ *   <li>{@code Weighted.codec(Codec|MapCodec)}: fresh codec per call; non-capturing
+ *       {@code Weighted::new} singleton cached once per session ({@code weightedMaker}).</li>
+ *   <li>{@code Identifier.CODEC}, {@code Vec3i.CODEC}, {@code ExtraCodecs.NON_NEGATIVE_INT}: static
+ *       once (Java-cached + Rust pin); no printed lambda identity.</li>
+ *   <li>{@code Vec3i.offsetCodec}, {@code ResourceKey.codec}: fresh per call over cached base.</li>
+ *   <li>{@code ExtraCodecs.intRange}, {@code nonEmptyList}, {@code idResolverCodec} x2: fresh per
+ *       call; no printed lambda identity.</li>
+ *   <li>{@code RegistryCodecs.holderSet}, {@code HolderSetCodec.create}: fresh bare shim per call
+ *       (object identity {@code toString}).</li>
+ *   <li>{@code Ingredient.CODEC}, {@code SpawnerData.CODEC}, {@code ComponentSerialization.CODEC},
+ *       {@code Decoration.CODEC}, {@code BlockPos.CODEC}, {@code ExtraCodecs.POSITIVE_INT}: static
+ *       once via Rust pin; never nested inside another modelled codec.</li>
+ *   <li>{@code StreamCodec#apply(CodecOperation)}: stateless virtual dispatch.</li>
+ *   <li>{@code ByteBufCodecs.list()}: non-capturing lambda; single {@code ByteBufCodecs$$Lambda}
+ *       instance per session ({@code byteBufListOp}).</li>
+ *   <li>{@code ByteBufCodecs.list(int)}, {@code collection(IntFunction[,int])},
+ *       {@code fixedSizeList(int)}, {@code fixedSizeCollection(IntFunction,int)}: capturing
+ *       lambdas; 1 hidden {@code ByteBufCodecs$$Lambda} class per callsite per session
+ *       ({@code byteBuf*Ctor}), fresh instance per call.</li>
+ *   <li>{@code SinglePoolElement.TEMPLATE_CODEC} / {@code templateCodec()}: static
+ *       {@code TEMPLATE_CODEC} cached once per session ({@code singlePoolElementTemplateCodec},
+ *       {@code singlePoolElementEncoderCtor}); fresh {@code RecordCodecBuilder} per call.</li>
+ *   <li>{@code StructureTemplatePool$Projection.CODEC} / {@code StructurePoolElement.projectionCodec()}:
+ *       static {@code EnumCodec} cached once per session ({@code projectionCodec}); fresh
+ *       {@code RecordCodecBuilder} per call.</li>
+ *   <li>{@code LiquidSettings.CODEC} / {@code SinglePoolElement.overrideLiquidSettingsCodec()}:
+ *       static {@code StringRepresentableCodec} cached once per session ({@code liquidSettingsCodec});
+ *       fresh {@code RecordCodecBuilder} per call.</li>
+ *   <li>{@code SinglePoolElement.processorsCodec()}: fresh {@code RecordCodecBuilder} per call over
+ *       lazy-refusing leaf (never invents {@code toString()}).</li>
+ * </ul>
  */
 public final class DfuCodecs {
     private static final String REGISTRY = "net/minecraft/core/Registry";
@@ -93,26 +144,52 @@ public final class DfuCodecs {
         MethodHandle byteBufCollectionBoundedOpCtor;
         MethodHandle byteBufFixedSizeListCtor;
         MethodHandle byteBufFixedSizeCollectionOpCtor;
+        MethodHandle registryLifecycleFnCtor;
+        MethodHandle dataComponentPatchFnCtor;
+        MethodHandle commonInfoCtorFnCtor;
+        MethodHandle envAttrMapSupplierCtor;
+        MethodHandle itemStackTemplateFn3Ctor;
+        MethodHandle singlePoolElementEncoderCtor;
     }
 
-    private static final WeakHashMap<ClassLoader, SessionState> SESSIONS = new WeakHashMap<>();
+    private record SessionSlot(ClassLoader loader, SessionState state) {}
+
+    /**
+     * Single-session cache for the active {@link Driver#loader}, cleared by {@link #resetSession()}
+     * at every {@code Driver.open} / {@code Entrypoints.open}. Today there is one JVM and one
+     * active {@code Driver.loader} at a time; if a second concurrent loader (such as a future H10
+     * client pass with its own loader alongside an integrated server) is introduced, key state per
+     * calling session instead of a single slot.
+     */
+    private static volatile SessionSlot activeSession;
+    private static final Object SESSION_LOCK = new Object();
 
     private DfuCodecs() {}
 
     /** Drop all per-session cached codecs and owner lambdas when a new launch opens. */
     public static void resetSession() {
-        synchronized (SESSIONS) {
-            SESSIONS.clear();
+        synchronized (SESSION_LOCK) {
+            activeSession = null;
         }
     }
 
     private static SessionState session() {
-        ClassLoader key = Driver.loader;
-        if (key == null) {
+        ClassLoader loader = Driver.loader;
+        if (loader == null) {
             return new SessionState();
         }
-        synchronized (SESSIONS) {
-            return SESSIONS.computeIfAbsent(key, ignored -> new SessionState());
+        SessionSlot slot = activeSession;
+        if (slot != null && slot.loader() == loader) {
+            return slot.state();
+        }
+        synchronized (SESSION_LOCK) {
+            slot = activeSession;
+            if (slot != null && slot.loader() == loader) {
+                return slot.state();
+            }
+            SessionState fresh = new SessionState();
+            activeSession = new SessionSlot(loader, fresh);
+            return fresh;
         }
     }
 
@@ -814,7 +891,7 @@ public final class DfuCodecs {
         Function<Object, Object> refuseEncode = raw -> {
             throw Bridge.countAndRefuse(owner, name, desc, "com/mojang/serialization/Encoder#encode");
         };
-        Function<Object, Object> regLc = ownerFunction("net/minecraft/core/Registry", refuseDecode);
+        Function<Object, Object> regLc = newRegistryLifecycleFunction(refuseDecode);
         InvocationHandler withLcHandler = (proxy, method, args) -> {
             String mn = method.getName();
             if ("toString".equals(mn) && method.getParameterCount() == 0) {
@@ -940,13 +1017,12 @@ public final class DfuCodecs {
 
         Object stringCodec = codecCls.getField("STRING").get(null);
         Object patchKeyCodec = invokeUnwrapped(flatXmap, stringCodec, refuseDecode, refuseEncode);
-        Function<Object, Object> valueCodecFn = ownerFunction(
-                "net/minecraft/core/component/DataComponentPatch", refuseDecode);
+        Function<Object, Object> valueCodecFn = newDataComponentPatchFunction(refuseDecode);
         Object rawPatchCodec = invokeUnwrapped(dispatchedMap, null, patchKeyCodec, valueCodecFn);
         Object patchCodec = invokeUnwrapped(xmap, rawPatchCodec, refuseDecode, refuseEncode);
         Object componentsField = invokeUnwrapped(optFieldOf, patchCodec, "components", new Object());
 
-        Object ctorFn3 = ownerFunction3(ITEM_STACK_TEMPLATE, () -> {
+        Object ctorFn3 = newItemStackTemplateFunction3(() -> {
             throw Bridge.countAndRefuse(
                     ITEM_STACK_TEMPLATE,
                     "CODEC",
@@ -1282,7 +1358,7 @@ public final class DfuCodecs {
 
         Object decoder = invokeUnwrapped(
                 codecMap, idCodec, (Function<Object, Object>) id -> invokeUnwrapped(eitherLeftStatic, null, id));
-        Object encoder = ownerEncoder(SINGLE_POOL_ELEMENT, args -> {
+        Object encoder = newSinglePoolElementEncoder(args -> {
             Optional<?> location = (Optional<?>) invokeUnwrapped(eitherLeftInst, eitherCls.cast(args[0]));
             if (location.isEmpty()) {
                 Supplier<String> msg = () -> "Can not serialize a runtime pool element";
@@ -1479,8 +1555,8 @@ public final class DfuCodecs {
 
         Object showNotifField = invokeUnwrapped(optFieldOf, boolCodec, "show_notification", Boolean.TRUE);
         Function<Object, Object> getter = raw -> invokeUnwrapped(showNotification, ciCls.cast(raw));
-        Function<Object, Object> maker = ownerFunction(
-                COMMON_INFO, raw -> newInstanceUnwrapped(ctor, ((Boolean) raw).booleanValue()));
+        Function<Object, Object> maker = newCommonInfoCtorFunction(
+                raw -> newInstanceUnwrapped(ctor, ((Boolean) raw).booleanValue()));
 
         Function<Object, Object> builder = instance -> {
             Object f1 = invokeUnwrapped(forGetter, showNotifField, getter);
@@ -1582,8 +1658,8 @@ public final class DfuCodecs {
         Method lazyInit = codecCls.getMethod("lazyInitialized", Supplier.class);
         Method validate = codecCls.getMethod("validate", Function.class);
         boolean[] closed = {false};
-        Supplier<Object> supplier = ownerSupplier(
-                owner, () -> lazyRefusingCodec(codecCls, owner, name, desc, closed));
+        Supplier<Object> supplier = newEnvAttrMapSupplier(
+                () -> lazyRefusingCodec(codecCls, owner, name, desc, closed));
         Object lazy = invokeUnwrapped(lazyInit, null, supplier);
         Function<Object, Object> refuse = raw -> {
             throw Bridge.countAndRefuse(owner, name, desc, "com/mojang/serialization/Codec#validate");
@@ -1751,8 +1827,85 @@ public final class DfuCodecs {
     }
 
     @SuppressWarnings("unchecked")
-    private static Function<Object, Object> ownerFunction(
-            String ownerInternal, Function<Object, Object> delegate) throws Throwable {
+    private static Function<Object, Object> newRegistryLifecycleFunction(
+            Function<Object, Object> delegate) throws Throwable {
+        MethodHandle ctor;
+        SessionState st = session();
+        synchronized (st) {
+            if (st.registryLifecycleFnCtor == null) {
+                st.registryLifecycleFnCtor = ownerFunctionCtor(REGISTRY);
+            }
+            ctor = st.registryLifecycleFnCtor;
+        }
+        return (Function<Object, Object>) ctor.invoke(delegate);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Function<Object, Object> newDataComponentPatchFunction(
+            Function<Object, Object> delegate) throws Throwable {
+        MethodHandle ctor;
+        SessionState st = session();
+        synchronized (st) {
+            if (st.dataComponentPatchFnCtor == null) {
+                st.dataComponentPatchFnCtor = ownerFunctionCtor(DATA_COMPONENT_PATCH);
+            }
+            ctor = st.dataComponentPatchFnCtor;
+        }
+        return (Function<Object, Object>) ctor.invoke(delegate);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Function<Object, Object> newCommonInfoCtorFunction(
+            Function<Object, Object> delegate) throws Throwable {
+        MethodHandle ctor;
+        SessionState st = session();
+        synchronized (st) {
+            if (st.commonInfoCtorFnCtor == null) {
+                st.commonInfoCtorFnCtor = ownerFunctionCtor(COMMON_INFO);
+            }
+            ctor = st.commonInfoCtorFnCtor;
+        }
+        return (Function<Object, Object>) ctor.invoke(delegate);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Supplier<Object> newEnvAttrMapSupplier(Supplier<Object> delegate) throws Throwable {
+        MethodHandle ctor;
+        SessionState st = session();
+        synchronized (st) {
+            if (st.envAttrMapSupplierCtor == null) {
+                st.envAttrMapSupplierCtor = ownerSupplierCtor(ENV_ATTR_MAP);
+            }
+            ctor = st.envAttrMapSupplierCtor;
+        }
+        return (Supplier<Object>) ctor.invoke(delegate);
+    }
+
+    private static Object newItemStackTemplateFunction3(Supplier<Object> body) throws Throwable {
+        MethodHandle ctor;
+        SessionState st = session();
+        synchronized (st) {
+            if (st.itemStackTemplateFn3Ctor == null) {
+                st.itemStackTemplateFn3Ctor = ownerFunction3Ctor(ITEM_STACK_TEMPLATE);
+            }
+            ctor = st.itemStackTemplateFn3Ctor;
+        }
+        return ctor.invoke(body);
+    }
+
+    private static Object newSinglePoolElementEncoder(Function<Object[], Object> delegate) throws Throwable {
+        MethodHandle ctor;
+        SessionState st = session();
+        synchronized (st) {
+            if (st.singlePoolElementEncoderCtor == null) {
+                st.singlePoolElementEncoderCtor = ownerEncoderCtor(SINGLE_POOL_ELEMENT);
+            }
+            ctor = st.singlePoolElementEncoderCtor;
+        }
+        return ctor.invoke(delegate);
+    }
+
+    private static MethodHandle ownerFunctionCtor(String ownerInternal) throws Throwable {
         MethodHandles.Lookup lookup = ownerLookup(ownerInternal);
         ClassDesc selfDesc = ClassDesc.ofInternalName(ownerInternal + "$$Lambda");
         ClassDesc fnDesc = ClassDesc.of("java.util.function.Function");
@@ -1778,8 +1931,7 @@ public final class DfuCodecs {
             });
         });
         MethodHandles.Lookup hidden = lookup.defineHiddenClass(bytes, false, MethodHandles.Lookup.ClassOption.NESTMATE);
-        MethodHandle ctor = hidden.findConstructor(hidden.lookupClass(), MethodType.methodType(void.class, Function.class));
-        return (Function<Object, Object>) ctor.invoke(delegate);
+        return hidden.findConstructor(hidden.lookupClass(), MethodType.methodType(void.class, Function.class));
     }
 
     @SuppressWarnings("unchecked")
@@ -1816,9 +1968,7 @@ public final class DfuCodecs {
         return (BiFunction<Object, Object, Object>) ctor.invoke(delegate);
     }
 
-    @SuppressWarnings("unchecked")
-    private static Supplier<Object> ownerSupplier(
-            String ownerInternal, Supplier<Object> delegate) throws Throwable {
+    private static MethodHandle ownerSupplierCtor(String ownerInternal) throws Throwable {
         MethodHandles.Lookup lookup = ownerLookup(ownerInternal);
         ClassDesc selfDesc = ClassDesc.ofInternalName(ownerInternal + "$$Lambda");
         ClassDesc supDesc = ClassDesc.of("java.util.function.Supplier");
@@ -1843,12 +1993,10 @@ public final class DfuCodecs {
             });
         });
         MethodHandles.Lookup hidden = lookup.defineHiddenClass(bytes, false, MethodHandles.Lookup.ClassOption.NESTMATE);
-        MethodHandle ctor = hidden.findConstructor(hidden.lookupClass(), MethodType.methodType(void.class, Supplier.class));
-        return (Supplier<Object>) ctor.invoke(delegate);
+        return hidden.findConstructor(hidden.lookupClass(), MethodType.methodType(void.class, Supplier.class));
     }
 
-    private static Object ownerFunction3(
-            String ownerInternal, Supplier<Object> body) throws Throwable {
+    private static MethodHandle ownerFunction3Ctor(String ownerInternal) throws Throwable {
         MethodHandles.Lookup lookup = ownerLookup(ownerInternal);
         ClassDesc selfDesc = ClassDesc.ofInternalName(ownerInternal + "$$Lambda");
         ClassDesc fn3Desc = ClassDesc.ofInternalName("com/mojang/datafixers/util/Function3");
@@ -1878,8 +2026,7 @@ public final class DfuCodecs {
                     });
         });
         MethodHandles.Lookup hidden = lookup.defineHiddenClass(bytes, false, MethodHandles.Lookup.ClassOption.NESTMATE);
-        MethodHandle ctor = hidden.findConstructor(hidden.lookupClass(), MethodType.methodType(void.class, Supplier.class));
-        return ctor.invoke(body);
+        return hidden.findConstructor(hidden.lookupClass(), MethodType.methodType(void.class, Supplier.class));
     }
 
     private static MethodHandle ownerCodecOperationCtor(String ownerInternal) throws Throwable {
@@ -1914,8 +2061,7 @@ public final class DfuCodecs {
         return hidden.findConstructor(hidden.lookupClass(), MethodType.methodType(void.class, Function.class));
     }
 
-    private static Object ownerEncoder(
-            String ownerInternal, Function<Object[], Object> delegate) throws Throwable {
+    private static MethodHandle ownerEncoderCtor(String ownerInternal) throws Throwable {
         MethodHandles.Lookup lookup = ownerLookup(ownerInternal);
         ClassDesc selfDesc = ClassDesc.ofInternalName(ownerInternal + "$$Lambda");
         ClassDesc encDesc = ClassDesc.ofInternalName("com/mojang/serialization/Encoder");
@@ -1962,8 +2108,7 @@ public final class DfuCodecs {
                     });
         });
         MethodHandles.Lookup hidden = lookup.defineHiddenClass(bytes, false, MethodHandles.Lookup.ClassOption.NESTMATE);
-        MethodHandle ctor = hidden.findConstructor(hidden.lookupClass(), MethodType.methodType(void.class, Function.class));
-        return ctor.invoke(delegate);
+        return hidden.findConstructor(hidden.lookupClass(), MethodType.methodType(void.class, Function.class));
     }
 
     // ---- Audited codec-shim verification and allocation -----------------------------------

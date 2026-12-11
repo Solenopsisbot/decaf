@@ -7653,6 +7653,49 @@ public abstract class StructurePoolElement {
                 .into(),
         ),
         (
+            "net/minecraft/core/component/DataComponentPatch.java".into(),
+            "package net.minecraft.core.component; public final class DataComponentPatch {} // end"
+                .into(),
+        ),
+        (
+            "net/minecraft/world/item/ItemStackTemplate.java".into(),
+            r#"package net.minecraft.world.item;
+import com.mojang.serialization.Codec;
+public final class ItemStackTemplate {
+    public static final Codec<ItemStackTemplate> CODEC = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/valueproviders/IntProvider.java".into(),
+            r#"package net.minecraft.util.valueproviders;
+public abstract class IntProvider {
+    public abstract int minInclusive();
+    public abstract int maxInclusive();
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/valueproviders/ConstantInt.java".into(),
+            r#"package net.minecraft.util.valueproviders;
+public final class ConstantInt extends IntProvider {
+    public static ConstantInt of(int value) { throw new AssertionError(); }
+    public int value() { throw new AssertionError(); }
+    @Override public int minInclusive() { throw new AssertionError(); }
+    @Override public int maxInclusive() { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/valueproviders/IntProviders.java".into(),
+            r#"package net.minecraft.util.valueproviders;
+import com.mojang.serialization.Codec;
+public class IntProviders {
+    public static final Codec<IntProvider> CODEC = null;
+} // end"#
+                .into(),
+        ),
+        (
             "net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement.java".into(),
             r#"package net.minecraft.world.level.levelgen.structure.pools;
 import com.mojang.datafixers.util.Either;
@@ -7702,8 +7745,13 @@ import com.mojang.serialization.MapCodec;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
 import java.util.List;
 import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import net.minecraft.resources.Identifier;
+import net.minecraft.util.valueproviders.IntProvider;
+import net.minecraft.util.valueproviders.IntProviders;
+import net.minecraft.world.item.ItemStackTemplate;
 import net.minecraft.world.level.levelgen.blockpredicates.BlockPredicate;
 import net.minecraft.world.level.levelgen.structure.pools.SinglePoolElement;
 import net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement;
@@ -7773,6 +7821,34 @@ public class BpPoolExact {
         DataResult<BlockPredicate> missingType = bp.parse(JsonOps.INSTANCE, new JsonObject());
         check(missingType.isError() && "No key type in MapLike[{}]".equals(missingType.error().orElseThrow().message()),
             "BlockPredicate.CODEC empty map error=" + missingType);
+
+        // m1'': Registry$$Lambda hidden class token must be IDENTICAL across BlockPredicate.CODEC,
+        // IntProviders.CODEC, and ItemStackTemplate.CODEC (single Registry.referenceHolderWithLifecycle
+        // indy site), while each codec gets its own distinct @hash instance token.
+        Codec<IntProvider> ip = IntProviders.CODEC;
+        Codec<ItemStackTemplate> ist = ItemStackTemplate.CODEC;
+        String ipStr = ip.toString();
+        String istStr = ist.toString();
+        checkNoDecaf("IntProviders.CODEC", ip);
+        checkNoDecaf("ItemStackTemplate.CODEC", ist);
+        Pattern sharedRegCls = Pattern.compile(
+            "WithLifecycle\\[(net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+)@([0-9a-f]+) \\1@\\2\\]"
+            + ".*\\n.*"
+            + "WithLifecycle\\[\\1@([0-9a-f]+) \\1@\\3\\]"
+            + ".*\\n.*"
+            + "WithLifecycle\\[\\1@([0-9a-f]+) \\1@\\4\\]"
+            + ".*"
+            + "WithLifecycle\\[\\1@\\4 \\1@\\4\\]"
+        );
+        Matcher regMatch = sharedRegCls.matcher(bpStr + "\n" + ipStr + "\n" + istStr);
+        check(regMatch.find(),
+            "m1'': BlockPredicate/IntProviders/ItemStackTemplate must share ONE Registry$$Lambda class token:\n  bp="
+                + bpStr + "\n  ip=" + ipStr + "\n  ist=" + istStr);
+        String bpHash = regMatch.group(2);
+        String ipHash = regMatch.group(3);
+        String istHash = regMatch.group(4);
+        check(!bpHash.equals(ipHash) && !bpHash.equals(istHash) && !ipHash.equals(istHash),
+            "m1'': distinct Registry$$Lambda instances per codec: bp=" + bpHash + " ip=" + ipHash + " ist=" + istHash);
 
         // 2. SinglePoolElement.TEMPLATE_CODEC & templateCodec(): fresh RecordCodecBuilder sharing ONE TEMPLATE_CODEC.
         Codec<Either<Identifier, Object>> tmpl = SinglePoolElement.TEMPLATE_CODEC;
