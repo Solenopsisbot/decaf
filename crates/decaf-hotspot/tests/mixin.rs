@@ -5341,7 +5341,16 @@ fn mixin_logger_counts_library_throwables() {
         );
     }
     rt.compile_with(
-        &[(
+        &[
+            (
+                "demo/LogT.java",
+                "package demo; public class LogT { public static int v() { return 1; } }",
+            ),
+            (
+                "demo/mixin/LogMixin.java",
+                "package demo.mixin; @org.spongepowered.asm.mixin.Mixin(demo.LogT.class) public abstract class LogMixin {}",
+            ),
+            (
             "demo/LogLibs.java",
             r#"package demo;
 import com.mojang.brigadier.Message;
@@ -5399,7 +5408,8 @@ public class LogLibs {
         out("logged");
     }
 }"#,
-        )],
+            ),
+        ],
         &extra,
     );
     let stages = [
@@ -5414,11 +5424,17 @@ public class LogLibs {
         .iter()
         .map(|s| (s.to_string(), json!([format!("demo.LogLibs::{s}")])))
         .collect();
+    // One empty mixin, so Mixin boots with Decaf's service (with no config at all, Mixin's
+    // service is never set, a separate gap).
     let jar = rt.jar(
         "loglibs.jar",
-        json!({"schemaVersion":1,"id":"loglibs","version":"1","entrypoints":entrypoints}),
-        &["demo/LogLibs"],
-        vec![],
+        json!({"schemaVersion":1,"id":"loglibs","version":"1","entrypoints":entrypoints,
+            "mixins":["loglibs.mixins.json"]}),
+        &["demo/LogLibs", "demo/LogT", "demo/mixin/LogMixin"],
+        vec![(
+            "loglibs.mixins.json",
+            br#"{"required":true,"package":"demo.mixin","mixins":["LogMixin"]}"#.to_vec(),
+        )],
     );
     let cwd = work.0.join("cwd");
     fs::create_dir_all(&cwd).unwrap();

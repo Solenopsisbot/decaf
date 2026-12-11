@@ -425,7 +425,8 @@ These are counted:
 - `getClass` on the logger. `FileStreams.jdkClass` counts it on the `decaf.rt.mixin.impl` classes only. Other
   `decaf.` classes a mod can reach (the bridge's `decaf.impl.carrier.*`, the JUL handler) are other lanes'
   documented residuals. The service is now Fabric's own class ("The service's class" below), and its `getClass`
-  passes;
+  passes. That holds through any Mixin type (Ksyxis calls it on `IClassBytecodeProvider`): `getClass` on a
+  `org.spongepowered.asm` owner is a pass site, so `jdkClass` decides;
 - a logged exception unless every throwable in its cause and suppressed graph is trusted (review r19 B2').
   Trusted means its whole class chain is the JDK's boot classes or Mixin's own `org.spongepowered.asm` classes (by
   package and defining loader). Fabric's Log4j renders a logged exception once per appender, three times under
