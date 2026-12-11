@@ -109,7 +109,14 @@ The jar's 2,677 `$$Impl` adapters also differ, with the same three kinds. The ru
 
 **Why the boxed ABI.** Today's generator emits the lane ABI (`Bridge.invokeN`/`objectN`) whenever the `Bridge` it compiles against has lanes. A default build would therefore move all 169,174 routes to a new call path at once, along with the fixes above. `--abi boxed` keeps the call path of every route as `70d9b323f` had it. The board and the packs can then measure the refusal and constructor fixes by themselves. Moving the releases to lanes is a separate, deliberate change, with its own board and pack runs.
 
-**NeoForge stays on `70d9b323f`.** The work is Fabric-only for now, so its release was not regenerated. Its refusals still link against the old `RuntimeException` signatures and throw `NoSuchMethodError` in the same way. Regenerate it with `--abi boxed` before relying on any NeoForge refusal count.
+> **Known issue: NeoForge launches on HotSpot cannot be trusted to count refusals.** The pinned NeoForge release, `70d9b323f`, was not regenerated: NeoForge is deprioritized and the current work is Fabric-only. Every refuse site in its stubs, refused methods and refused constructors alike, throws `NoSuchMethodError` instead of a counted `Refused`.
+>
+> That error never reaches the native `Bridge.refuse`, so nothing records it: not the verdict's refusals, and not the `raised` list that `Boundary.stageGuard` reads.
+>
+> * If a mod lets the error escape, it fails its stage as a JVM error, not as a refusal.
+> * If a mod catches it (`catch (Throwable)`, `Error` or `LinkageError`), the refusal disappears, and the launch can still end `ran-clean`.
+>
+> Regenerate the release with `--abi boxed` before relying on any NeoForge-on-HotSpot verdict.
 
 ## Verification
 
