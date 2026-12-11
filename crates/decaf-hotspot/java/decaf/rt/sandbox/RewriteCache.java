@@ -174,13 +174,13 @@ public final class RewriteCache {
             // in resolution order. URLClassLoader follows those links, so their bytes decide rewrites.
             var closure = new ArrayList<Path>();
             var scans = new LinkedHashMap<Path, Scan>();
-            var absent = new LinkedHashSet<Path>();
+            var absent = new LinkedHashSet<String>();
             if (!buildClosure(sources, closure, scans, absent, preScanned)) return;
             // Hierarchical two-level SHA-256 key: hash the ordered closure and absent entries once
             // into packDigest, then combine with JDK, transformer, loader, facts, weave context and
             // guard mode into versionDigest, so per-jar file names are O(N) instead of O(N^2).
             var closureHash = new Sha256();
-            closureHash.update("closure-v1\n");
+            closureHash.update("closure-v2\n");
             var fingerprints = new LinkedHashMap<Path, String>(closure.size() * 2);
             for (Path path : closure) {
                 String fingerprint = scans.get(path).fingerprint;
@@ -190,10 +190,12 @@ public final class RewriteCache {
                 closureHash.update("\n");
             }
             // H9: a Class-Path entry with no file supplies no classes, and the cache's name says
-            // so: once that file exists the version, and so every file name, changes.
-            for (Path missing : absent) {
+            // so: once that file exists it moves from absent into closure, changing every file name.
+            // Key by (declaring jar fingerprint, Class-Path entry) rather than the resolved absolute
+            // path so nested jars extracted into per-PID temp directories still hit the warm cache.
+            for (String missing : absent) {
                 closureHash.update("a:");
-                closureHash.update(missing.toString());
+                closureHash.update(missing);
                 closureHash.update("\n");
             }
             closureHash.update("n:");
@@ -324,7 +326,7 @@ public final class RewriteCache {
      * which is recorded in {@code absent} so the key changes if that file later appears.
      */
     private static boolean buildClosure(URL[] sources, List<Path> closure, Map<Path, Scan> scans,
-            Set<Path> absent, Map<Path, PreScan> preScanned) {
+            Set<String> absent, Map<Path, PreScan> preScanned) {
         var pending = new ArrayDeque<Path>(sources.length);
         for (URL source : sources) {
             if (!source.getProtocol().equals("file")) return false;
@@ -381,7 +383,7 @@ public final class RewriteCache {
                     return false;
                 }
                 if (Files.notExists(linked)) {
-                    absent.add(linked);
+                    absent.add(scan.fingerprint() + "\t" + entry);
                     continue;
                 }
                 // A Class-Path entry may name a directory, whose classes this cache cannot fingerprint.

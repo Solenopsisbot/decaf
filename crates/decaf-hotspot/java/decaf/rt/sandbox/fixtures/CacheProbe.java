@@ -166,6 +166,14 @@ public final class CacheProbe {
             if (!Arrays.equals(initial, transform(mod, facts, caller, 1))) {
                 throw new AssertionError("absent class-path entry must cache");
             }
+            // A nested jar extracted into a fresh per-launch temp directory with an absent
+            // Class-Path entry must still hit the warm cache across launches.
+            Path movedDir = Files.createDirectory(root.resolve("ephemeral-dir"));
+            Files.copy(dep, movedDir.resolve("dep.jar"));
+            Path movedMod = Files.copy(mod, movedDir.resolve("mod.jar"));
+            if (!Arrays.equals(initial, transform(movedMod, facts, caller, 1))) {
+                throw new AssertionError("absent class-path entry in new temp dir must hit warm cache");
+            }
             // Once that file exists, its bytes can decide a rewrite: the old entries no longer apply.
             byte[] unused = classFile.build(ClassDesc.of("cacheprobe.Unused"), cb -> {});
             makeJar(root.resolve("missing.jar"), null, "cacheprobe/Unused.class", unused);
