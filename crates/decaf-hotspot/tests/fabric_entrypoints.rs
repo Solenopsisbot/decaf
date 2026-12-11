@@ -3085,3 +3085,90 @@ public class ProxyProbe {
         );
     }
 }
+
+#[test]
+fn runtime_max_memory_passes_without_advancing_file_epoch_while_free_and_total_stay_counted() {
+    let work = work("runtime-max-memory");
+    let rt = runtime(&work);
+    let src_file = write(
+        &work.0.join("src/p/MemProbe.java"),
+        r#"
+package p;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+public class MemProbe {
+    public static void maxMemoryAndFileRead() {
+        long max = Runtime.getRuntime().maxMemory();
+        if (max <= 0L) {
+            throw new AssertionError("expected positive maxMemory(), got " + max);
+        }
+        // Must not advance the file epoch: a subsequent file-model stat answers cleanly uncounted.
+        if (Files.exists(Path.of("missing-after-max-memory.txt"))) {
+            throw new AssertionError("unexpected file");
+        }
+    }
+
+    public static void freeAndTotalCounted() {
+        long free = Runtime.getRuntime().freeMemory();
+        long total = Runtime.getRuntime().totalMemory();
+        if (free < 0L || total < 0L) {
+            throw new AssertionError("negative memory");
+        }
+    }
+}
+"#,
+    );
+    let classes = work.0.join("classes");
+    fs::create_dir_all(&classes).unwrap();
+    javac(&[], &[src_file], &classes);
+
+    let mod_jar = |file: &str, id: &str, entry: &str| {
+        let p = work.0.join(file);
+        let meta = json!({
+            "schemaVersion": 1,
+            "id": id,
+            "version": "1.0",
+            "entrypoints": { "main": [entry] }
+        });
+        let files = vec![("p/MemProbe.class", class(&classes, "p/MemProbe.class"))];
+        fs::write(&p, jar(meta, files)).unwrap();
+        p
+    };
+
+    let clean_jar = mod_jar(
+        "max-memory.jar",
+        "max_memory",
+        "p.MemProbe::maxMemoryAndFileRead",
+    );
+    let report = launch(&rt, &[&clean_jar], "main", true);
+    assert_eq!(report["verdict"], "ran-clean", "maxMemory: {report}");
+    assert_eq!(report["counted_calls"], json!({}), "maxMemory: {report}");
+
+    let counted_jar = mod_jar(
+        "free-total-memory.jar",
+        "free_total_memory",
+        "p.MemProbe::freeAndTotalCounted",
+    );
+    let report = launch(&rt, &[&counted_jar], "main", true);
+    assert_eq!(report["verdict"], "hollow", "free/totalMemory: {report}");
+    assert!(
+        report["counted_calls"]
+            .get("java/lang/Runtime#freeMemory()J")
+            .is_some(),
+        "expected freeMemory() counted: {report}"
+    );
+    assert!(
+        report["counted_calls"]
+            .get("java/lang/Runtime#totalMemory()J")
+            .is_some(),
+        "expected totalMemory() counted: {report}"
+    );
+    assert!(
+        report["counted_calls"]
+            .get("java/lang/Runtime#maxMemory()J")
+            .is_none(),
+        "maxMemory() must not be counted: {report}"
+    );
+}

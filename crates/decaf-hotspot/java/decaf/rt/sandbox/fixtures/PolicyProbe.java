@@ -170,6 +170,13 @@ public final class PolicyProbe {
                 "(Ljava/lang/Object;)Ljava/lang/reflect/InvocationHandler;") != Policy.Action.GUARD) {
             throw new AssertionError("Proxy#getInvocationHandler");
         }
+        if (Policy.direct("java/lang/Runtime", "maxMemory", "()J") != Policy.Action.PASS) {
+            throw new AssertionError("Runtime#maxMemory");
+        }
+        if (Policy.direct("java/lang/Runtime", "freeMemory", "()J") != Policy.Action.MODEL
+                || Policy.direct("java/lang/Runtime", "totalMemory", "()J") != Policy.Action.MODEL) {
+            throw new AssertionError("Runtime#freeMemory/totalMemory");
+        }
     }
 
     private static void counted(String owner, String name, String desc) {
