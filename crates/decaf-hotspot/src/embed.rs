@@ -626,6 +626,19 @@ impl Session {
     }
 }
 
+/// A session dropped without [`Session::close`] still drops what its commands hold (H10 in-game
+/// r4 review m1): the session's dispatcher and build context are statics, which a later session
+/// would otherwise find and hand its own listeners. Without a `JNIEnv` here the sandbox keeps
+/// naming the old dispatcher until the next one names its own
+/// (`commands::drop_references`).
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.installation.is_some() {
+            commands::drop_references();
+        }
+    }
+}
+
 /// What one listener did when [`run_listeners`] ran it: its run (it ran, or a cancellation it
 /// does not receive skipped it), or why it failed.
 pub type ListenerOutcome = Result<horizon_native_java::events::ListenerRun, String>;
@@ -757,16 +770,10 @@ pub fn run_listeners<'a>(
     listeners: impl IntoIterator<Item = &'a GameListener>,
     firing: &mut EventFiring,
 ) -> Vec<ListenerOutcome> {
-    // The firing says which server runs, so the server's handle crosses as the exact
-    // `IntegratedServer` or `DedicatedServer` (`State::set_server_class`). A session whose
-    // server changed kind runs nothing of this firing: the object it handed out is of the
-    // other class. Counted once.
-    let server = bridge::try_with(|state| state.set_server_class(firing.facade.dedicated))
-        .map_err(|fail| format!("bridge session: {fail:?}"))
-        .and_then(|said| said.map_err(count));
+    let mut listeners = listeners.into_iter().peekable();
+    let server = server_class(firing, listeners.peek().is_some());
     let mut stopped = false;
     listeners
-        .into_iter()
         .map(|listener| {
             if stopped {
                 return Ok(horizon_native_java::events::ListenerRun::default());
@@ -780,16 +787,53 @@ pub fn run_listeners<'a>(
                     listener.source
                 )));
             }
-            let run = run_one(listener, firing, |arguments| {
-                env.with_local_frame(16, |env| {
-                    Ok::<_, jni::errors::Error>(call_listener(env, listener, arguments))
+            // A panic in one listener's crossing fails that listener, counted, and the batch
+            // goes on: the listeners before it keep what they answered (H10 in-game r4 review
+            // m3; the embedder's own catch around the batch is the backstop). `Leave` has put
+            // the firing back by the time the panic is caught.
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_one(listener, firing, |arguments| {
+                    env.with_local_frame(16, |env| {
+                        Ok::<_, jni::errors::Error>(call_listener(env, listener, arguments))
+                    })
+                    .unwrap_or_else(|error| Err(format!("{error}: {}", crate::java_error(env))))
                 })
-                .unwrap_or_else(|error| Err(format!("{error}: {}", crate::java_error(env))))
+            }))
+            .unwrap_or_else(|payload| {
+                let why = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                    .unwrap_or_else(|| "a panic without a message".to_owned());
+                // Even dropping a panic payload may unwind.
+                crate::native::catch(|| drop(payload));
+                Err(count(format!(
+                    "listener for {} panicked in Decaf: {why}",
+                    listener.source
+                )))
             });
             stopped = run.as_ref().is_ok_and(|run| run.stop);
             run
         })
         .collect()
+}
+
+/// The firing says which server runs, so the server's handle crosses as the exact
+/// `IntegratedServer` or `DedicatedServer` (`State::set_server_class`). A session whose server
+/// changed kind runs nothing of the firing: the object it handed out is of the other class.
+/// Counted once.
+///
+/// A firing that runs no listener (`any` false: the mod's collect-only window at a tick's end,
+/// `engine_hotspot::tick_ended`) hands out no server, so it says nothing about the class (H10
+/// in-game r4 review B2: that window once named an `IntegratedServer` on a dedicated server
+/// and counted a conflict every tick).
+fn server_class(firing: &EventFiring, any: bool) -> Result<(), String> {
+    if !any {
+        return Ok(());
+    }
+    bridge::try_with(|state| state.set_server_class(firing.facade.dedicated))
+        .map_err(|fail| format!("bridge session: {fail:?}"))
+        .and_then(|said| said.map_err(count))
 }
 
 /// One listener of [`run_listeners`]: `GameListener::enter`, then `call` with its arguments,
@@ -1290,6 +1334,7 @@ mod tests {
     /// makes in the host's copy before it panics.
     #[test]
     fn a_listener_that_panics_still_leaves_the_host() {
+        let _installing = bridge::installing();
         let facts = crate::facts::Facts::read("facts/fabric.txt").unwrap();
         let state = bridge::State::try_new(StdHost::default(), facts).unwrap();
         let _installation = bridge::install(state);
@@ -1462,5 +1507,40 @@ mod tests {
             "a panic that is not a refusal goes on unwinding"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// H10 in-game r4 review B2: a firing that runs no listener says nothing about the
+    /// server's class. On a dedicated server the mod's collect-only window at a tick's end (no
+    /// listener of `END_SERVER_TICK`) once named an `IntegratedServer` and counted a conflict
+    /// every tick; it now names none, and a firing with a listener still checks.
+    #[test]
+    fn a_firing_with_no_listener_names_no_server_class() {
+        let _installing = bridge::installing();
+        let facts = crate::facts::Facts::read("facts/fabric.txt").unwrap();
+        let mut state = bridge::State::try_new(StdHost::default(), facts).unwrap();
+        // A START_LEVEL_TICK listener ran on the dedicated server.
+        state.set_server_class(true).unwrap();
+        let _installation = bridge::install(state);
+        let firing = |dedicated| {
+            EventFiring::new(
+                GameEvent::ServerTickEnd,
+                std::sync::Arc::new(horizon_native_java::events::EventFacade {
+                    dedicated,
+                    ..Default::default()
+                }),
+                horizon_native_java::events::EventContext::default(),
+            )
+        };
+        let counted =
+            || bridge::try_with(|state| state.backend.host().unknown_host_calls()).unwrap();
+        bridge::admitted(|| {
+            assert_eq!(server_class(&firing(false), false), Ok(()));
+            assert_eq!(counted(), [], "no listener, no class named");
+            assert_eq!(server_class(&firing(true), true), Ok(()));
+            assert_eq!(counted(), []);
+            // A listener of an integrated server's firing in a dedicated session: counted.
+            assert!(server_class(&firing(false), true).is_err());
+            assert_eq!(counted().len(), 1, "{:?}", counted());
+        });
     }
 }

@@ -424,6 +424,16 @@ fn with_thread<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Held by a unit test that opens a session with [`install`] and no JVM: the session is the
+/// process's one, so two such tests running at once would share it.
+#[cfg(test)]
+pub(crate) fn installing() -> std::sync::MutexGuard<'static, ()> {
+    static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    INSTALLING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// [`with_thread`] for a unit test that opens a session with [`install`] and no JVM: `f` runs
 /// with the calling thread admitted, as a session's thread is inside [`scope`].
 #[cfg(test)]
@@ -6032,6 +6042,7 @@ mod collection_point_tests {
 
     #[test]
     fn a_failed_collection_point_is_counted_in_the_host() {
+        let _installing = installing();
         let host = StdHost::default();
         let facts = crate::facts::Facts::read("facts/fabric.txt").unwrap();
         let mut state = State::try_new(host, facts).unwrap();

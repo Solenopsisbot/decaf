@@ -1145,8 +1145,13 @@ unshare -rn python3 tools/generate_vanilla_commands.py \
 
 - **Identity.** A redirect target or a shared child is one node: nodes are bucketed by
   `System.identityHashCode` and compared with `IsSameObject`.
-- **Node kinds.** The root, a literal (`getLiteral`) and an argument (`getName`, `getType`). A node of a
-  mod's own class is a counted gap.
+- **Node kinds, by exact class.** The root, a literal (`getLiteral`) and an argument (`getName`,
+  `getType`), each read only when its class is exactly Brigadier's (r5, review B3/M4).
+  `LiteralCommandNode` and `ArgumentCommandNode` aren't final, and a subclass can override `canUse`.
+  A child of any other class is counted as `a command node of a class Decaf can't read (<class>), left
+  out` and left out with its subtree. That covers a subclass, a `CommandNode` of the mod's own, or
+  another root. A node of such a class met only as a redirect's target is counted the same way. It's
+  held as a node no usage reaches: no children, no command, and a requirement Decaf can't evaluate.
 - **Structure, as Brigadier holds it.** Children in insertion order, the command, the redirect, and
   `isFork`. The modifier is read for every node but the root, whose modifier is Brigadier's own.
 - **Argument types.**
@@ -1156,7 +1161,11 @@ unshare -rn python3 tools/generate_vanilla_commands.py \
     interpreter's `ArgumentKind`.
   - Anything else is `Unmodelled` and a counted gap.
 - **`requires`.**
-  - Brigadier's default `s -> true` is no requirement.
+  - Brigadier's default `s -> true` is no requirement. It's recognised by its class object, which is
+    read from Brigadier itself (`ArgumentBuilder`'s default, `RootCommandNode`'s), not by a
+    `com.mojang.brigadier.` name prefix (r5, review m5).
+  - `requires(null)` is counted as `a node that requires(null), which no source can use` and held as a
+    predicate (r5, review B3). Brigadier takes the null, and `canUse` then throws for every source.
   - A host permission check (`Commands.hasPermission`) linked to a host value is its level.
   - Any other predicate is never assumed true. It's counted as `a requires predicate Decaf can't
     evaluate (<owner>)` and held as a predicate.
@@ -1176,19 +1185,41 @@ walks the tree into them:
 - **Op levels.**
   - A permission level raises the op level for the node and everything under it (`Command::op`), as
     vanilla's `requires` hides it from lower levels.
-- **Left out, each counted once as `hotspot: command usage left out: <why>`:**
+- **Left out with its subtree, each counted once as `hotspot: command usage left out: <why>`:**
+  - a permission level no source has (`NOBODY`, 5). In the game nobody may run it, and an op-4 usage
+    would let an owner (r5, review B4);
+  - a usage Sunrise's parser would refuse (r5, review B4; see below);
+  - a path deeper than 64 nodes. A cycle of children never ends (r5, review m5);
   - a node with a predicate Decaf can't evaluate, with its subtree. Vanilla sends a node only to sources
     that pass its predicate. Decaf can't evaluate one, so it sends the node to no one. That's stricter
     than vanilla, never looser;
   - a redirect, fork or modifier (`/da` → `/decafa`). Vanilla sends the redirect itself; a usage can't
     hold one;
-  - an argument whose type has no usage kind (`float`, a bounded `double`, an uncentred `vec3`,
+  - an argument whose type has no usage kind (`float`, a bounded `double`, a resource argument, `vec2`,
     `Unmodelled`).
 - **Usage kinds** (`usage_kind`) are the parsers vanilla sends:
   - `integer`/`long` carry their bounds, leaving out a bound at the type's extreme;
   - word → `word`, quoted → `string`, greedy → `text`, `bool` → `boolean`;
   - the entity arguments → `player`, `players`, `entity` or `entities`;
-  - `block_pos`, `vec3`, `id`, `item`, `resource:<reg>` and `resource_or_tag:<reg>`.
+  - `block_pos`, `vec3`, `vec3_uncentered`, `column_pos`, `dimension`, `game_profile`, `id` and `item`;
+  - none for vanilla's `ResourceArgument` and `ResourceOrTagArgument` (r5, review m6). They check the id
+    against the registry as they parse (`minecraft:resource`, `minecraft:resource_or_tag`). Sunrise's
+    `resource:` and `resource_or_tag:` are the unchecked key parsers (`minecraft:resource_key`,
+    `minecraft:resource_or_tag_key`);
+  - none for `vec2`. The interpreter's kind doesn't say whether it centres.
+- **Sunrise's grammar** (`engine_hotspot::grammar`). Sunrise drops a usage it can't parse with only a
+  warning in its log, so Decaf leaves each one out and counts it. The rules mirror `usage_nodes` in
+  `crates/sunrise-gameplay-common/src/game/modding/native_server.rs` at the pin 814d486, and
+  `command_word` in `native_server/argument_kinds.rs`:
+  - nothing after a `text` argument;
+  - a literal is `[a-z0-9_-]` only, with one leading `/` allowed on the first word. Brigadier's
+    literals can hold anything, for example greedy-188's `pingwheel:server`;
+  - a usage starts with a literal, so an argument directly under the root is refused;
+  - an argument name with `:` or whitespace in it would read as another kind or word.
+
+  A literal after a mandatory argument is *not* refused (`decafa <n:integer(0,9)> more`). The review
+  read the SDK's docs (`sunrise-mod-vocab/src/command/types.rs`), which put words first. The parser at
+  the pin refuses a literal only after an *optional* `[...]` argument, and Decaf never writes one.
 - **Suggestions.** Sunrise's usages carry no provider, so an argument completes as its kind does. The
   walk counted that already.
 - **Gaps.** Each of the walk's gaps is counted under `hotspot: command tree: <gap>`, once per

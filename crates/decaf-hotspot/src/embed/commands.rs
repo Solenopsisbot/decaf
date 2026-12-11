@@ -41,14 +41,21 @@
 //!   object), a vanilla factory's (`EntityArgument.player()`, a host value the bridge handed
 //!   out, read as the host reads it: `StdHost::command_argument_kind`), or
 //!   [`ArgumentKind::Unmodelled`] by its class;
-//! - a requirement: none for Brigadier's own `s -> true`, a level for a permission check the
-//!   host answered (`brigadier::requirement_of`), and otherwise a predicate the walk counts:
-//!   Decaf can't evaluate a mod's own predicate without a `CommandSourceStack` to hand it;
+//! - a node's class: exactly Brigadier's `LiteralCommandNode` or `ArgumentCommandNode`. A child
+//!   of any other class (a mod's subclass, which can override `canUse`; a `CommandNode` of its
+//!   own; another root) is counted and left out with its subtree; one met only as a redirect's
+//!   target is counted and held as a node no usage reaches;
+//! - a requirement: none for Brigadier's own `s -> true` (its two lambda classes, by identity),
+//!   a level for a permission check the host answered (`brigadier::requirement_of`), and
+//!   otherwise a predicate the walk counts: Decaf can't evaluate a mod's own predicate without
+//!   a `CommandSourceStack` to hand it. `requires(null)` is counted as one too: `canUse` throws
+//!   for every source in the game;
 //! - a redirect, its modifier and fork as Brigadier holds them;
 //! - a custom `SuggestionProvider`, kept and counted: Sunrise's usages carry no provider.
 //!
 //! A command's `Command` object is kept ([`JvmCommands::commands`]); the tree names it by its
-//! index (`Value::Int`).
+//! index (`Value::Int`). Those references are the owner thread's to drop
+//! ([`JvmCommands::into_read`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -64,9 +71,13 @@ use super::vanilla_commands;
 use crate::bridge;
 
 const DISPATCHER: &str = "com/mojang/brigadier/CommandDispatcher";
-const ROOT_NODE: &str = "com/mojang/brigadier/tree/RootCommandNode";
-const LITERAL_NODE: &str = "com/mojang/brigadier/tree/LiteralCommandNode";
-const ARGUMENT_NODE: &str = "com/mojang/brigadier/tree/ArgumentCommandNode";
+/// The node classes the walk reads, by `Class.getName()`: exactly Brigadier's own. A subclass
+/// (both are non-final, and `canUse`, `parse` and the rest can be overridden) answers what its
+/// overrides answer, which the walk can't read: it is counted and left out (H10 in-game r4
+/// review B3/M4), never read as the class it extends.
+const ROOT_NODE: &str = "com.mojang.brigadier.tree.RootCommandNode";
+const LITERAL_NODE: &str = "com.mojang.brigadier.tree.LiteralCommandNode";
+const ARGUMENT_NODE: &str = "com.mojang.brigadier.tree.ArgumentCommandNode";
 
 /// The session's one dispatcher, made by the first [`dispatcher`] call and dropped by
 /// [`forget`] (`Session::close`).
@@ -151,6 +162,20 @@ pub fn forget(env: &mut JNIEnv<'_>) {
     if made.is_some() && name_to_sandbox(env, &JObject::null(), &JObject::null()).is_err() {
         let _ = env.exception_clear();
     }
+    drop(made);
+    drop_references();
+}
+
+/// [`forget`] without a `JNIEnv`, for a session dropped unclosed (`Drop for Session`, H10
+/// in-game r4 review m1): the dispatcher and context are dropped, so a later session makes its
+/// own. The sandbox still names the old dispatcher and root (`GameCommands`, a Java static)
+/// until the next session's [`dispatcher`] names its own: they are no later session's objects,
+/// so a call on them runs as written there, as on any dispatcher of a mod's own.
+pub fn drop_references() {
+    SESSION_DISPATCHER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     SESSION_BUILD_CONTEXT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -172,7 +197,30 @@ pub struct JvmCommands {
     pub gaps: BTreeMap<String, usize>,
 }
 
+/// What [`JvmCommands`] read, without a Java reference: the tree and its gaps. A node's
+/// `command` index names an object [`JvmCommands::into_read`] dropped; the usages need only
+/// whether there is one.
+#[derive(Default)]
+pub struct CommandsRead {
+    pub tree: CommandTree,
+    pub gaps: BTreeMap<String, usize>,
+}
+
 impl JvmCommands {
+    /// The tree and gaps ([`CommandsRead`]), the `Command` objects dropped here. Call it on the
+    /// attached thread that walked: a `GlobalRef` dropped on a thread HotSpot doesn't know
+    /// attaches that thread for each one (H10 in-game r4 review M1: 154 attaches on the game
+    /// thread for greedy-188). What leaves the owner thread is a type with no reference in it.
+    pub fn into_read(self) -> CommandsRead {
+        let Self {
+            tree,
+            commands,
+            gaps,
+        } = self;
+        drop(commands);
+        CommandsRead { tree, gaps }
+    }
+
     fn gap(&mut self, what: String) {
         *self.gaps.entry(what).or_default() += 1;
     }
@@ -189,30 +237,72 @@ pub fn walk(env: &mut JNIEnv<'_>) -> Result<JvmCommands, String> {
     else {
         return Ok(JvmCommands::default());
     };
-    let mut walk = Walk::default();
     let root = call_object(
         env,
         dispatcher.as_obj(),
         "getRoot",
         "()Lcom/mojang/brigadier/tree/RootCommandNode;",
     )?;
+    let mut walk = Walk {
+        trivial: trivial_requirements(env, &root)?,
+        ..Walk::default()
+    };
     walk.id_of(env, &root)?;
     let mut at = 0;
     while at < walk.order.len() {
         let node = walk.order[at].clone();
-        // One frame per node: a large tree makes many local references.
-        env.push_local_frame(64).map_err(|e| e.to_string())?;
-        let read = walk.node(env, node.as_obj());
-        // SAFETY: no local reference made inside the frame is used after it is popped.
-        unsafe { env.pop_local_frame(&JObject::null()) }.map_err(|e| e.to_string())?;
+        // One frame per node: a large tree makes many local references. `with_local_frame`
+        // pops it even when the read unwinds (H10 in-game r4 review m6).
+        let read = env
+            .with_local_frame(64, |env| {
+                Ok::<_, jni::errors::Error>(walk.node(env, node.as_obj()))
+            })
+            .map_err(|e| e.to_string())?;
         walk.out.tree.nodes.push(read?);
         at += 1;
     }
     Ok(walk.out)
 }
 
+/// The classes of Brigadier's own `s -> true` requirements: `ArgumentBuilder`'s default (every
+/// builder's until `requires`) and `RootCommandNode`'s. Read from the objects themselves, not
+/// matched by name: a mod class named into `com.mojang.brigadier` is no requirement of
+/// Brigadier's (H10 in-game r4 review m5).
+fn trivial_requirements(
+    env: &mut JNIEnv<'_>,
+    root: &JObject<'_>,
+) -> Result<Vec<GlobalRef>, String> {
+    let name = env.new_string("decaf").map_err(|e| e.to_string())?;
+    let builder = env
+        .call_static_method(
+            "com/mojang/brigadier/builder/LiteralArgumentBuilder",
+            "literal",
+            "(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;",
+            &[JValue::Object(&name)],
+        )
+        .and_then(|v| v.l())
+        .map_err(|_| java_failure(env, "LiteralArgumentBuilder.literal"))?;
+    let mut classes = Vec::new();
+    for owner in [&builder, root] {
+        let predicate = call_object(
+            env,
+            owner,
+            "getRequirement",
+            "()Ljava/util/function/Predicate;",
+        )?;
+        if predicate.is_null() {
+            return Err("Brigadier's own requirement is null".into());
+        }
+        let class = call_object(env, &predicate, "getClass", "()Ljava/lang/Class;")?;
+        classes.push(env.new_global_ref(&class).map_err(|e| e.to_string())?);
+    }
+    Ok(classes)
+}
+
 #[derive(Default)]
 struct Walk {
+    /// [`trivial_requirements`].
+    trivial: Vec<GlobalRef>,
     /// Every node met, in the order they are numbered.
     order: Vec<GlobalRef>,
     /// `System.identityHashCode` → the node ids with that hash, to find a node met before.
@@ -254,11 +344,12 @@ impl Walk {
 
     /// One node as the tree holds it, numbering its children and redirect.
     fn node(&mut self, env: &mut JNIEnv<'_>, node: &JObject<'_>) -> Result<TreeNode, String> {
-        let kind = if is(env, node, ROOT_NODE)? {
+        let class = class_name(env, node)?;
+        let kind = if class == ROOT_NODE {
             NodeKind::Root
-        } else if is(env, node, LITERAL_NODE)? {
+        } else if class == LITERAL_NODE {
             NodeKind::Literal(call_string(env, node, "getLiteral")?)
-        } else if is(env, node, ARGUMENT_NODE)? {
+        } else if class == ARGUMENT_NODE {
             let name = call_string(env, node, "getName")?;
             let ty = call_object(
                 env,
@@ -269,12 +360,22 @@ impl Walk {
             let kind = self.argument_kind(env, &ty)?;
             NodeKind::Argument { name, kind }
         } else {
-            // A mod's own `CommandNode` subclass: Sunrise's usages can't hold it. Its name and
-            // children are still read, as a literal of its name, and the node is counted.
-            let class = class_name(env, node)?;
-            self.out
-                .gap(format!("a command node of the mod's own class {class}"));
-            NodeKind::Literal(call_string(env, node, "getName")?)
+            // A node of another class, met only as a redirect's target (the children loop
+            // below leaves every such child out, counted): counted, and held as a node no
+            // usage reaches, a literal of its name that requires what Decaf can't evaluate,
+            // without children or a command (H10 in-game r4 review M4). Usages refuse every
+            // redirect anyway.
+            self.out.gap(other_class(&class));
+            return Ok(TreeNode {
+                kind: NodeKind::Literal(call_string(env, node, "getName")?),
+                children: Vec::new(),
+                command: None,
+                requirement: Some(Requirement::Predicate(Value::Ref(Some(class)))),
+                redirect: None,
+                modifier: false,
+                fork: false,
+                suggests: None,
+            });
         };
         let mut children = Vec::new();
         let collection = call_object(env, node, "getChildren", "()Ljava/util/Collection;")?;
@@ -285,6 +386,15 @@ impl Walk {
             let child = env
                 .get_object_array_element(&array, index)
                 .map_err(|e| e.to_string())?;
+            // A child of a class other than Brigadier's literal or argument node (a mod's
+            // subclass, a `CommandNode` of its own, another root): left out, counted (H10
+            // in-game r4 review B3/M4). Its subtree is the mod's to answer.
+            let class = class_name(env, &child)?;
+            if class != LITERAL_NODE && class != ARGUMENT_NODE {
+                self.out.gap(other_class(&class));
+                let _ = env.delete_local_ref(child);
+                continue;
+            }
             // A root command with a vanilla command's name: vanilla merges it into its own node,
             // which this dispatcher doesn't hold (see the module docs). Left out, counted.
             if matches!(kind, NodeKind::Root) {
@@ -382,14 +492,26 @@ impl Walk {
             "getRequirement",
             "()Ljava/util/function/Predicate;",
         )?;
+        // `requires(null)`: Brigadier takes it, and `canUse` throws for every source, so no
+        // source can use the node in the game. Counted, and held as a requirement Decaf can't
+        // evaluate, which leaves its usages out (H10 in-game r4 review B3).
         if predicate.is_null() {
-            return Ok(None);
+            self.out
+                .gap("a node that requires(null), which no source can use".into());
+            return Ok(Some(Requirement::Predicate(Value::Ref(None))));
         }
-        let class = class_name(env, &predicate)?;
-        // Brigadier's own `s -> true` (`ArgumentBuilder`'s default, `RootCommandNode`'s).
-        if class.starts_with("com.mojang.brigadier.") {
-            return Ok(None);
+        // Brigadier's own `s -> true` (`ArgumentBuilder`'s default, `RootCommandNode`'s), by
+        // its class object ([`trivial_requirements`]).
+        let class_object = call_object(env, &predicate, "getClass", "()Ljava/lang/Class;")?;
+        for trivial in &self.trivial {
+            if env
+                .is_same_object(&class_object, trivial.as_obj())
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(None);
+            }
         }
+        let class = call_string(env, &class_object, "getName")?;
         if let Some(value) = bridge::linked_value(env, &predicate)?
             && let Requirement::Level(level) = requirement_of(&value)
         {
@@ -490,10 +612,9 @@ impl Walk {
     }
 }
 
-/// Whether `object` is an instance of `class`.
-fn is(env: &mut JNIEnv<'_>, object: &JObject<'_>, class: &str) -> Result<bool, String> {
-    env.is_instance_of(object, class)
-        .map_err(|_| java_failure(env, class))
+/// The gap a node of `class` is counted under: not Brigadier's literal or argument node.
+fn other_class(class: &str) -> String {
+    format!("a command node of a class Decaf can't read ({class}), left out")
 }
 
 /// `object.name()`, a `String` (null reads as empty).

@@ -1119,9 +1119,17 @@ impl Hooks for HorizonJava {
             // listeners ran this tick and `END_SERVER_TICK` ran none. Vanilla's tick body ticked
             // every level (`getAllLevels()`, the façade's list), where Sunrise fires the level
             // tick hooks only for the levels it doesn't leave idle: the engine counts the rest.
-            let levels: Option<Vec<String>> =
-                open.then(|| state.levels.iter().map(|level| level.id.clone()).collect());
-            crate::engine::tick_ended(&mut state.jars, levels.as_deref());
+            if crate::engine::any_elsewhere(&state.jars) {
+                let levels: Option<Vec<String>> =
+                    open.then(|| state.levels.iter().map(|level| level.id.clone()).collect());
+                // The tick's own façade, as `fire_bridged` builds it: a window the engine runs
+                // alone at the tick's end is a firing of this server (H10 in-game r4 review
+                // B2). Built only for a jar on another engine: it clones the players and levels.
+                let mut facade = state.facade();
+                facade.dedicated = dedicated;
+                let facade = Arc::new(facade);
+                crate::engine::tick_ended(&mut state.jars, levels.as_deref(), &facade);
+            }
         }
         if !open {
             return;

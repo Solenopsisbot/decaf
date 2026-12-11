@@ -824,6 +824,9 @@ fn owner_slot() -> MutexGuard<'static, Option<Owner>> {
 /// thread, then `Vm::destroy` with HotSpot's deadline. Never waits longer than [`SHUTDOWN_WAIT`],
 /// never kills the process, and is safe to call more than once.
 pub(crate) fn shutdown() {
+    // A tree no `commands` call took is this session's: dropped with it (H10 in-game r4
+    // review M1).
+    walked().take();
     let owner = owner_slot().take();
     let Some(owner) = owner else { return };
     if let Some(summary) = owner.stats.summary(owner.collect) {
@@ -1024,11 +1027,25 @@ fn run_listeners_within(
 /// The tick is over: when a firing of it ran listeners and its collection point has not run
 /// yet (no listener of `END_SERVER_TICK`), run it alone, on the owner thread. `lib.rs` calls it
 /// after each server tick's end for a jar [`runs_on_interpreter`] refuses.
-pub(crate) fn tick_ended(loaded: &mut LoadedJar, levels: Option<&[String]>) {
-    tick_ended_within(loaded, levels, crate::JAR_BUDGET);
+///
+/// `facade` is the tick's own (`lib.rs`'s, the server's kind with it): the window runs no
+/// listener, but it is a firing of this server's tick, never one of a made-up server (H10
+/// in-game r4 review B2: `EventFacade::default()` named an integrated server on a dedicated
+/// one).
+pub(crate) fn tick_ended(
+    loaded: &mut LoadedJar,
+    levels: Option<&[String]>,
+    facade: &Arc<runtime::events::EventFacade>,
+) {
+    tick_ended_within(loaded, levels, facade, crate::JAR_BUDGET);
 }
 
-fn tick_ended_within(loaded: &mut LoadedJar, levels: Option<&[String]>, budget: Duration) {
+fn tick_ended_within(
+    loaded: &mut LoadedJar,
+    levels: Option<&[String]>,
+    facade: &Arc<runtime::events::EventFacade>,
+    budget: Duration,
+) {
     count_idle_levels(loaded, levels);
     let pending = owner_slot()
         .as_ref()
@@ -1036,7 +1053,7 @@ fn tick_ended_within(loaded: &mut LoadedJar, levels: Option<&[String]>, budget: 
     if pending {
         let mut firing = EventFiring::new(
             GameEvent::ServerTickEnd,
-            Arc::default(),
+            Arc::clone(facade),
             runtime::events::EventContext::default(),
         );
         window(loaded, &[], &mut firing, true, budget);
@@ -1117,6 +1134,10 @@ fn window(
     // The firing travels; what stays here is an empty one of the same event, which a lost
     // window leaves behind.
     let stay = EventFiring::new(event, Arc::clone(&firing.facade), firing.context.clone());
+    // One instant starts both the round trip and the owner thread's `queued` leg, so the legs
+    // sum within the round trip: `queued` holds building the `Fire` and `jobs.send` (H10
+    // in-game r4 review m4).
+    let begun = Instant::now();
     let fire = Fire {
         host: std::mem::take(&mut loaded.host),
         listeners,
@@ -1124,9 +1145,8 @@ fn window(
         firing: std::mem::replace(firing, stay),
         collect,
         reply,
-        sent: Instant::now(),
+        sent: begun,
     };
-    let begun = Instant::now();
     if let Err(mpsc::SendError(job)) = jobs.send(Job::Fire(fire)) {
         if let Job::Fire(fire) = job {
             loaded.host = fire.host;
@@ -1225,6 +1245,11 @@ fn lose(
         // What the lost window itself did is gone with the host: one count per listener it
         // held, or one for a window of the collection point alone.
         count_not_dispatched(loaded, event, slots.len().max(1), LOST_IN_WINDOW);
+    } else {
+        // The window never left (the owner thread was gone before it was sent): the host is
+        // back, and the firing's listeners are counted in it, as every later firing's are (H10
+        // in-game r4 review m2).
+        count_not_dispatched(loaded, event, slots.len(), LOST);
     }
     failed_all(slots, &why)
 }
@@ -1727,9 +1752,14 @@ fn dispatch(
                 // is in the session: an argument type the bridge handed out is read as its
                 // host value (H10 in-game round 4).
                 if firing.event == GameEvent::RegisterCommands {
+                    // The `Command` objects are dropped here, on this attached thread: the game
+                    // thread that takes the tree ([`commands`]) is not HotSpot's, and dropping
+                    // a `GlobalRef` there attaches it once per command (H10 in-game r4 review
+                    // M1). The usages need only which nodes have one.
                     let read =
                         crate::caught("the HotSpot command tree", || embed::commands::walk(env))
-                            .and_then(|read| read);
+                            .and_then(|read| read)
+                            .map(embed::commands::JvmCommands::into_read);
                     *walked() = Some(read);
                 }
                 let ran = begun.elapsed();
@@ -1762,10 +1792,13 @@ fn dispatch(
     }
 }
 
-/// The tree the last registration window read ([`dispatch`]), until [`commands`] takes it.
-fn walked() -> std::sync::MutexGuard<'static, Option<Result<embed::commands::JvmCommands, String>>>
+/// The tree the last registration window read ([`dispatch`]), until [`commands`] takes it or
+/// [`shutdown`] drops it (a session's tree is never a later session's). It holds no Java
+/// reference (`CommandsRead`): [`dispatch`] drops the `Command` objects on the owner thread
+/// (H10 in-game r4 review M1).
+fn walked() -> std::sync::MutexGuard<'static, Option<Result<embed::commands::CommandsRead, String>>>
 {
-    static WALKED: Mutex<Option<Result<embed::commands::JvmCommands, String>>> = Mutex::new(None);
+    static WALKED: Mutex<Option<Result<embed::commands::CommandsRead, String>>> = Mutex::new(None);
     WALKED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1814,24 +1847,30 @@ pub(crate) fn commands(loaded: &mut LoadedJar) -> (Vec<crate::Command>, usize) {
 
 /// The usages a Brigadier tree executes at, as Sunrise registers them (`Command`): the words
 /// and `<name:kind>` arguments of the path to each node with a command, in the tree's order,
-/// with the highest operator level a node on the path requires. Left out, with why: a path
-/// through a redirect or a fork (Sunrise's usages have none), a requirement that is not a level,
-/// or an argument whose type has no usage kind of the same client parser ([`usage_kind`]).
+/// with the highest operator level a node on the path requires. Left out, with why, and the
+/// rest of the subtree with it: a path through a redirect or a fork (Sunrise's usages have
+/// none), a requirement that is not a level, a level no source has ([`runtime::brigadier::NOBODY`]), an
+/// argument whose type has no usage kind of the same client parser ([`usage_kind`]), a path
+/// deeper than [`MAX_USAGE_DEPTH`], and a usage Sunrise's parser would refuse ([`grammar`]).
 fn usages(tree: &CommandTree) -> (Vec<crate::Command>, Vec<(String, String)>) {
     struct Walk<'t> {
         tree: &'t CommandTree,
         usages: Vec<crate::Command>,
         refused: Vec<(String, String)>,
     }
+    /// What the path to a node holds that its children's words depend on.
+    #[derive(Clone, Copy)]
+    struct Reach {
+        level: u8,
+        depth: usize,
+        /// The path holds a `text` (greedy) argument: nothing may follow it.
+        greedy: bool,
+    }
     impl Walk<'_> {
-        fn node(&mut self, id: usize, words: &mut Vec<String>, level: u8, depth: usize) {
+        fn node(&mut self, id: usize, words: &mut Vec<String>, path: Reach) {
             let Some(node) = self.tree.nodes.get(id) else {
                 return;
             };
-            // A tree's depth is its registrations'; a cycle is a redirect, refused below.
-            if depth > 64 {
-                return;
-            }
             let shown = || {
                 let mut shown = words.join(" ");
                 if !node.kind.name().is_empty() {
@@ -1842,22 +1881,27 @@ fn usages(tree: &CommandTree) -> (Vec<crate::Command>, Vec<(String, String)>) {
                 }
                 shown
             };
-            let mut level = level;
+            let mut refuse = |why: String| self.refused.push((shown(), why));
+            // A tree's depth is its registrations'; a cycle of children (`addChild` on an
+            // ancestor) never ends. Counted, never cut off silently (H10 in-game r4 review m5).
+            if path.depth > MAX_USAGE_DEPTH {
+                return refuse(format!("a path deeper than {MAX_USAGE_DEPTH} nodes"));
+            }
+            let mut level = path.level;
             match &node.requirement {
                 None => {}
-                Some(Requirement::Level(at)) => level = level.max((*at).min(4)),
+                // A level no source has: in the game nobody may run it; a usage would let an
+                // owner (H10 in-game r4 review B4).
+                Some(Requirement::Level(at)) if *at >= runtime::brigadier::NOBODY => {
+                    return refuse("a permission level no source has (NOBODY)".into());
+                }
+                Some(Requirement::Level(at)) => level = level.max(*at),
                 Some(Requirement::Predicate(_)) => {
-                    self.refused
-                        .push((shown(), "a requires predicate Decaf can't evaluate".into()));
-                    return;
+                    return refuse("a requires predicate Decaf can't evaluate".into());
                 }
             }
             if node.redirect.is_some() || node.modifier || node.fork {
-                self.refused.push((
-                    shown(),
-                    "a redirect or fork, which a usage can't hold".into(),
-                ));
-                return;
+                return refuse("a redirect or fork, which a usage can't hold".into());
             }
             let word = match &node.kind {
                 NodeKind::Root => None,
@@ -1865,14 +1909,15 @@ fn usages(tree: &CommandTree) -> (Vec<crate::Command>, Vec<(String, String)>) {
                 NodeKind::Argument { name, kind } => match usage_kind(kind) {
                     Some(kind) => Some(format!("<{name}:{kind}>")),
                     None => {
-                        self.refused.push((
-                            shown(),
-                            format!("an argument of a type with no usage kind ({kind:?})"),
+                        return refuse(format!(
+                            "an argument of a type with no usage kind ({kind:?})"
                         ));
-                        return;
                     }
                 },
             };
+            if let Some(why) = grammar(&node.kind, words.is_empty(), path.greedy) {
+                return refuse(why);
+            }
             let pushed = word.is_some();
             if let Some(word) = word {
                 words.push(word);
@@ -1885,8 +1930,20 @@ fn usages(tree: &CommandTree) -> (Vec<crate::Command>, Vec<(String, String)>) {
                     crate::Command::op(&usage, level)
                 });
             }
+            let path = Reach {
+                level,
+                depth: path.depth + 1,
+                greedy: path.greedy
+                    || matches!(
+                        node.kind,
+                        NodeKind::Argument {
+                            kind: ArgumentKind::Greedy,
+                            ..
+                        }
+                    ),
+            };
             for &child in &node.children {
-                self.node(child, words, level, depth + 1);
+                self.node(child, words, path);
             }
             if pushed {
                 words.pop();
@@ -1899,9 +1956,76 @@ fn usages(tree: &CommandTree) -> (Vec<crate::Command>, Vec<(String, String)>) {
         refused: Vec::new(),
     };
     if !tree.nodes.is_empty() {
-        walk.node(0, &mut Vec::new(), 0, 0);
+        walk.node(
+            0,
+            &mut Vec::new(),
+            Reach {
+                level: 0,
+                depth: 0,
+                greedy: false,
+            },
+        );
     }
     (walk.usages, walk.refused)
+}
+
+/// How deep a path [`usages`] follows before it leaves the rest out, counted.
+const MAX_USAGE_DEPTH: usize = 64;
+
+/// Why Sunrise's parser of a usage would refuse the word `kind` adds, `None` if it takes it
+/// (H10 in-game r4 review B4). `first`: the word starts the usage; `after_text`: a `text`
+/// argument came before it.
+///
+/// Mirrors `usage_nodes` in `crates/sunrise-gameplay-common/src/game/modding/native_server.rs`
+/// at the SDK pin 814d486, which drops a usage it refuses with only a warning in the log
+/// (`command_tree_for`), so each is left out and counted here instead:
+///
+/// - nothing after a `text` argument ("a text argument must be last");
+/// - a literal must be a `command_word` (`native_server/argument_kinds.rs`): non-empty, of
+///   `[a-z0-9_-]` only, with one leading `/` allowed on the first word. Brigadier's literals
+///   (`pingwheel:server`, `Foo`) can hold anything;
+/// - a usage starts with a literal ("a command starts with its name"): an argument directly
+///   under the root is refused;
+/// - an argument's name is the text before `:` inside `<...>`, and the usage is split on
+///   whitespace: a name with `:` or whitespace in it would read as another kind or word;
+/// - a `resource:`/`resource_or_tag:` registry must be a `namespace:path` resource location
+///   (`resource_parser`); [`usage_kind`] makes neither today, so it is not checked here.
+///
+/// Not refused there, so not here: a literal after a mandatory argument. `usage_nodes` refuses a
+/// literal only after an *optional* (`[...]`) argument, which Decaf never writes; the SDK's
+/// docs (`sunrise-mod-vocab/src/command/types.rs`) say words come first, but the parser at the
+/// pin takes `decafa <n:integer(0,9)> more`.
+fn grammar(kind: &NodeKind, first: bool, after_text: bool) -> Option<String> {
+    let command_word = |word: &str| {
+        let word = if first {
+            word.strip_prefix('/').unwrap_or(word)
+        } else {
+            word
+        };
+        !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c))
+    };
+    match kind {
+        NodeKind::Root => None,
+        _ if after_text => Some("a word after a text argument, which must be last".into()),
+        NodeKind::Literal(word) if !command_word(word) => Some(format!(
+            "a literal Sunrise's usages can't spell (`{word}`: a-z, 0-9, _ and - only)"
+        )),
+        NodeKind::Literal(_) => None,
+        NodeKind::Argument { .. } if first => {
+            Some("an argument as the command's name (a usage starts with a literal)".into())
+        }
+        NodeKind::Argument { name, .. }
+            if name.is_empty() || name.contains(':') || name.contains(char::is_whitespace) =>
+        {
+            Some(format!(
+                "an argument name Sunrise's usages can't spell (`{name}`)"
+            ))
+        }
+        NodeKind::Argument { .. } => None,
+    }
 }
 
 /// The usage kind (`sunrise_mod_vocab::Command`) that parses an argument as vanilla's client
@@ -1950,16 +2074,21 @@ fn usage_kind(kind: &ArgumentKind) -> Option<String> {
             players: false,
         } => "entities".into(),
         ArgumentKind::BlockPos => "block_pos".into(),
-        // `vec3` is `Vec3Argument.vec3()`, which centres.
+        // `vec3` is `Vec3Argument.vec3()`, which centres; `vec3_uncentered` is `vec3(false)`,
+        // the same client parser.
         ArgumentKind::Vec3 { center: true } => "vec3".into(),
+        ArgumentKind::Vec3 { center: false } => "vec3_uncentered".into(),
+        ArgumentKind::GameProfile => "game_profile".into(),
+        ArgumentKind::ColumnPos => "column_pos".into(),
+        ArgumentKind::Dimension => "dimension".into(),
         ArgumentKind::Identifier => "id".into(),
         ArgumentKind::Item => "item".into(),
-        ArgumentKind::Resource { registry, tag } => {
-            format!(
-                "{}:{registry}",
-                if *tag { "resource_or_tag" } else { "resource" }
-            )
-        }
+        // Vanilla's `ResourceArgument` (`minecraft:resource`) and `ResourceOrTagArgument`
+        // (`minecraft:resource_or_tag`) check the id against the registry as they parse;
+        // Sunrise's `resource:` and `resource_or_tag:` are the unchecked key parsers
+        // (`minecraft:resource_key`, `minecraft:resource_or_tag_key`, `resource_parser` at the
+        // pin 814d486). Another parser: no kind (H10 in-game r4 review m6). `Vec2` is left out
+        // too: the interpreter's kind doesn't say whether it centres.
         _ => return None,
     })
 }
@@ -2453,11 +2582,17 @@ mod tests {
             while let Ok(job) = inbox.recv() {
                 match job {
                     Job::Fire(fire) => {
+                        // A dedicated server's firing says so (H10 in-game r4 review B2).
                         seen.lock().unwrap().push(format!(
-                            "{} {:?} collect={}",
+                            "{} {:?} collect={}{}",
                             fire.firing.event.name(),
                             fire.slots,
-                            fire.collect
+                            fire.collect,
+                            if fire.firing.facade.dedicated {
+                                " dedicated"
+                            } else {
+                                ""
+                            }
                         ));
                         if answers == 0 {
                             kept.push(fire);
@@ -2598,12 +2733,12 @@ mod tests {
         assert_eq!(jar.row.host_calls, 7);
         assert_eq!(tick.event, GameEvent::LevelTickStart);
         // No listener of END_SERVER_TICK ran: the tick's collection point runs alone.
-        tick_ended_within(&mut jar, None, Duration::from_secs(5));
+        tick_ended_within(&mut jar, None, &Arc::default(), Duration::from_secs(5));
         // Nothing ran since: no second one.
-        tick_ended_within(&mut jar, None, Duration::from_secs(5));
+        tick_ended_within(&mut jar, None, &Arc::default(), Duration::from_secs(5));
         let mut end = firing(GameEvent::ServerTickEnd, Some(true));
         run_listeners_within(&mut jar, &[1], &mut end, Duration::from_secs(5));
-        tick_ended_within(&mut jar, None, Duration::from_secs(5));
+        tick_ended_within(&mut jar, None, &Arc::default(), Duration::from_secs(5));
         assert_eq!(counted(&jar.host, key), 3);
         let stats = dispatch_stats().unwrap();
         assert_eq!((stats.windows, stats.dispatched, stats.failed), (3, 2, 0));
@@ -2616,6 +2751,42 @@ mod tests {
                 "level_tick_start [0] collect=false",
                 "server_tick_end [] collect=true",
                 "server_tick_end [1] collect=true",
+                "shutdown",
+            ]
+        );
+    }
+
+    /// H10 in-game r4 review B2: on a dedicated server, the collection point a tick's end runs
+    /// alone (no listener of `END_SERVER_TICK`) is a firing of that server: the window carries
+    /// the tick's facade, never `EventFacade::default()`'s integrated server, which
+    /// `embed::run_listeners` read as a change of server and counted every tick.
+    #[test]
+    fn a_dedicated_ticks_lone_collection_point_names_the_dedicated_server() {
+        let _serial = serial();
+        let listeners = vec![listener(GameEvent::LevelTickStart)];
+        let log = install_mock(listeners.clone(), true);
+        let mut jar = pack_jar("dedicated-tick.jar", listeners);
+        let facade = Arc::new(runtime::events::EventFacade {
+            dedicated: true,
+            ..runtime::events::EventFacade::default()
+        });
+        let mut tick = EventFiring::new(
+            GameEvent::LevelTickStart,
+            Arc::clone(&facade),
+            runtime::events::EventContext {
+                server_ticks: Some(true),
+                ..runtime::events::EventContext::default()
+            },
+        );
+        let outcomes = run_listeners_within(&mut jar, &[0], &mut tick, Duration::from_secs(5));
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        tick_ended_within(&mut jar, None, &facade, Duration::from_secs(5));
+        shutdown();
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "level_tick_start [0] collect=false dedicated",
+                "server_tick_end [] collect=true dedicated",
                 "shutdown",
             ]
         );
@@ -3028,7 +3199,7 @@ mod tests {
         fire(&mut jar, GameEvent::LevelTickStart, &[0, 1], &levels[0]);
         fire(&mut jar, GameEvent::LevelTickEnd, &[2], &levels[0]);
         fire(&mut jar, GameEvent::LevelTickStart, &[0, 1], &levels[2]);
-        tick_ended_within(&mut jar, Some(&levels), budget);
+        tick_ended_within(&mut jar, Some(&levels), &Arc::default(), budget);
         assert_eq!(counted(&jar.host, &key("level_tick_start", &levels[0])), 0);
         assert_eq!(counted(&jar.host, &key("level_tick_start", &levels[1])), 2);
         assert_eq!(counted(&jar.host, &key("level_tick_start", &levels[2])), 0);
@@ -3036,12 +3207,12 @@ mod tests {
         assert_eq!(counted(&jar.host, &key("level_tick_end", &levels[2])), 1);
         assert_eq!(dispatch_stats().unwrap().idle_levels, 4);
         // A tick vanilla doesn't run the body of counts nothing.
-        tick_ended_within(&mut jar, None, budget);
+        tick_ended_within(&mut jar, None, &Arc::default(), budget);
         assert_eq!(dispatch_stats().unwrap().idle_levels, 4);
         // The next tick starts over: what ticked last tick is no tick of this one.
         fire(&mut jar, GameEvent::LevelTickStart, &[0, 1], &levels[0]);
         fire(&mut jar, GameEvent::LevelTickEnd, &[2], &levels[0]);
-        tick_ended_within(&mut jar, Some(&levels), budget);
+        tick_ended_within(&mut jar, Some(&levels), &Arc::default(), budget);
         assert_eq!(counted(&jar.host, &key("level_tick_start", &levels[1])), 4);
         assert_eq!(counted(&jar.host, &key("level_tick_start", &levels[2])), 2);
         assert_eq!(counted(&jar.host, &key("level_tick_end", &levels[2])), 2);
@@ -3197,7 +3368,9 @@ mod tests {
         });
         assert_eq!(
             *log.lock().unwrap(),
-            ["server_stopped [0] collect=true", "shutdown"]
+            // A dedicated server's firing (`dispatch_server_stopped(_, true)`), as the mock
+            // logs one since r4 review B2.
+            ["server_stopped [0] collect=true dedicated", "shutdown"]
         );
         assert!(owner_slot().is_none());
     }
@@ -3418,7 +3591,7 @@ mod tests {
             fire(jar, GameEvent::LevelTickStart, Some(&levels[0]), Some(true));
             fire(jar, GameEvent::LevelTickEnd, Some(&levels[0]), Some(true));
             fire(jar, GameEvent::ServerTickEnd, None, Some(true));
-            tick_ended_within(jar, Some(&levels), budget);
+            tick_ended_within(jar, Some(&levels), &Arc::default(), budget);
         }
         let ticking = begun.elapsed();
         let stats = dispatch_stats().unwrap();
@@ -3607,6 +3780,107 @@ mod tests {
         );
     }
 
+    /// H10 in-game r4 review B4: a usage Sunrise would refuse or answer otherwise than vanilla
+    /// is left out, counted with why, never registered: a level no source has (`NOBODY`, never
+    /// an owner's 4), a literal Sunrise's parser can't spell (`usage_nodes`' `command_word`), a
+    /// word after a `text` argument, an argument as the command's name, an argument name with
+    /// `:`, and a path deeper than the walk follows (m5). A literal after a mandatory argument
+    /// is Sunrise's to take, so it is registered.
+    #[test]
+    fn a_usage_sunrise_would_refuse_is_left_out_and_counted() {
+        let mut nodes = vec![
+            node(NodeKind::Root, vec![1, 2, 3, 5, 6, 8, 9], false),
+            // 1: nobody may run it.
+            node(literal("forbidden"), vec![], true),
+            // 2, 3: literals Sunrise's usages can't spell.
+            node(literal("pingwheel:server"), vec![], true),
+            node(literal("Upper"), vec![4], true),
+            node(literal("sub"), vec![], true),
+            // 5: an argument as a command's name.
+            node(argument("x", ArgumentKind::Word), vec![], true),
+            // 6: a word after a text argument; the text's own usage stays.
+            node(literal("say"), vec![7], false),
+            node(
+                argument("message", ArgumentKind::Greedy),
+                vec![10, 11],
+                true,
+            ),
+            // 8: an argument name with `:`.
+            node(literal("named"), vec![12], false),
+            // 9: a chain deeper than the walk follows, ending in a cycle.
+            node(literal("deep"), vec![13], false),
+            node(literal("more"), vec![], true),
+            node(argument("n", ArgumentKind::Bool), vec![], true),
+            node(argument("a:b", ArgumentKind::Word), vec![], true),
+            node(literal("loop"), vec![13], true),
+        ];
+        nodes[1].requirement = Some(Requirement::Level(runtime::brigadier::NOBODY));
+        let (usages, refused) = usages(&CommandTree { nodes });
+        let mut usages: Vec<(String, u8)> = usages
+            .into_iter()
+            .map(|command| (command.usage, command.level))
+            .collect();
+        let deep = usages
+            .iter()
+            .filter(|(usage, _)| usage.starts_with("deep loop"))
+            .count();
+        usages.retain(|(usage, _)| !usage.starts_with("deep loop"));
+        assert_eq!(usages, [("say <message:text>".to_owned(), 0)]);
+        // `deep` at depth 1, each `loop` one deeper: those up to the limit are usages.
+        assert_eq!(
+            deep,
+            MAX_USAGE_DEPTH - 1,
+            "the cycle's usages up to the depth"
+        );
+        let refused: Vec<(&str, &str)> = refused
+            .iter()
+            .map(|(usage, why)| (usage.as_str(), why.as_str()))
+            .collect();
+        let deep_path = format!("deep{}", " loop".repeat(MAX_USAGE_DEPTH));
+        assert_eq!(
+            refused,
+            [
+                ("forbidden", "a permission level no source has (NOBODY)"),
+                (
+                    "pingwheel:server",
+                    "a literal Sunrise's usages can't spell (`pingwheel:server`: a-z, 0-9, _ and \
+                     - only)"
+                ),
+                (
+                    "Upper",
+                    "a literal Sunrise's usages can't spell (`Upper`: a-z, 0-9, _ and - only)"
+                ),
+                (
+                    "x",
+                    "an argument as the command's name (a usage starts with a literal)"
+                ),
+                (
+                    "say <message:text> more",
+                    "a word after a text argument, which must be last"
+                ),
+                (
+                    "say <message:text> n",
+                    "a word after a text argument, which must be last"
+                ),
+                (
+                    "named a:b",
+                    "an argument name Sunrise's usages can't spell (`a:b`)"
+                ),
+                (deep_path.as_str(), "a path deeper than 64 nodes"),
+            ]
+        );
+    }
+
+    /// H10 in-game r4 review M1: the tree a registration window read is the session's. A tree
+    /// no `commands` call took is dropped at shutdown, never a later session's.
+    #[test]
+    fn shutdown_drops_a_tree_nobody_took() {
+        let _serial = serial();
+        *walked() = Some(Ok(embed::commands::CommandsRead::default()));
+        shutdown();
+        assert!(walked().is_none());
+    }
+
     /// Each usage kind is the client parser vanilla sends for the node: bounds at a type's
     /// extremes are left out (as vanilla's argument info leaves them), a `double` is `number`
     /// only unbounded, and `vec3` only centred.
@@ -3641,16 +3915,27 @@ mod tests {
             }),
             None
         );
-        assert_eq!(kind(ArgumentKind::Vec3 { center: false }), None);
+        assert_eq!(
+            kind(ArgumentKind::Vec3 { center: false }),
+            Some("vec3_uncentered".into())
+        );
+        assert_eq!(kind(ArgumentKind::Vec2), None, "centred or not, unknown");
+        assert_eq!(kind(ArgumentKind::GameProfile), Some("game_profile".into()));
+        assert_eq!(kind(ArgumentKind::ColumnPos), Some("column_pos".into()));
+        assert_eq!(kind(ArgumentKind::Dimension), Some("dimension".into()));
         assert_eq!(kind(ArgumentKind::Greedy), Some("text".into()));
         assert_eq!(kind(ArgumentKind::Bool), Some("boolean".into()));
-        assert_eq!(
-            kind(ArgumentKind::Resource {
-                registry: "minecraft:worldgen/biome".into(),
-                tag: true
-            }),
-            Some("resource_or_tag:minecraft:worldgen/biome".into())
-        );
+        // H10 in-game r4 review m6: vanilla's resource arguments check the registry as they
+        // parse; Sunrise's resource kinds are the unchecked key parsers. No kind for either.
+        for tag in [false, true] {
+            assert_eq!(
+                kind(ArgumentKind::Resource {
+                    registry: "minecraft:worldgen/biome".into(),
+                    tag
+                }),
+                None
+            );
+        }
         assert_eq!(kind(ArgumentKind::Unmodelled("a/B".into())), None);
     }
 
@@ -3670,9 +3955,8 @@ mod tests {
             "cma.A$$Lambda".into(),
         ))));
         let gap = "a requires predicate Decaf can't evaluate (cma.A$$Lambda)";
-        *walked() = Some(Ok(embed::commands::JvmCommands {
+        *walked() = Some(Ok(embed::commands::CommandsRead {
             tree: CommandTree { nodes },
-            commands: Vec::new(),
             gaps: [(gap.to_owned(), 1)].into(),
         }));
         let (usages, refused) = commands(&mut jar);

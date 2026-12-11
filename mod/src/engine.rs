@@ -171,20 +171,39 @@ pub(crate) fn run_command(loaded: &mut crate::LoadedJar, usage: &str) -> Box<mod
     }
 }
 
+/// Whether a jar of `jars` runs on another engine than the interpreter (the HotSpot engine).
+pub(crate) fn any_elsewhere(jars: &[crate::LoadedJar]) -> bool {
+    #[cfg(decaf_hotspot)]
+    {
+        jars.iter().any(|jar| !runs_on_interpreter(&jar.row.file))
+    }
+    #[cfg(not(decaf_hotspot))]
+    {
+        let _ = jars;
+        false
+    }
+}
+
 /// A server tick ended: each jar another engine started finishes the tick there
 /// (`engine_hotspot::tick_ended`: the model session's collection point, and the count of level
 /// tick listeners Sunrise gave no hook for). `levels` is the server's levels when vanilla ran
-/// the tick's body, `None` when it didn't.
-pub(crate) fn tick_ended(jars: &mut [crate::LoadedJar], levels: Option<&[String]>) {
+/// the tick's body, `None` when it didn't. `facade` is the tick's façade (the server's kind
+/// with it), which a window the engine runs alone at the tick's end carries (H10 in-game r4
+/// review B2). `lib.rs` calls it only when [`any_elsewhere`].
+pub(crate) fn tick_ended(
+    jars: &mut [crate::LoadedJar],
+    levels: Option<&[String]>,
+    facade: &std::sync::Arc<crate::runtime::events::EventFacade>,
+) {
     #[cfg(decaf_hotspot)]
     for jar in jars
         .iter_mut()
         .filter(|jar| !runs_on_interpreter(&jar.row.file))
     {
-        crate::engine_hotspot::tick_ended(jar, levels);
+        crate::engine_hotspot::tick_ended(jar, levels, facade);
     }
     #[cfg(not(decaf_hotspot))]
-    let _ = (jars, levels);
+    let _ = (jars, levels, facade);
 }
 
 /// What another engine's listener dispatch did this process, as one log line, if it did

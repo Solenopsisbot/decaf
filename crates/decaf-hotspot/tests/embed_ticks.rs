@@ -884,9 +884,10 @@ public class B implements ModInitializer {
 /// its own, which runs as written, and registers `tp` (a vanilla command's name) and `decafc`; its
 /// second branches on the game tree's `teleport`, as a mod that registers its own when vanilla's
 /// is absent does.
-const COMMANDS_C: &[(&str, &str)] = &[(
-    "cmc/C",
-    r#"package cmc;
+const COMMANDS_C: &[(&str, &str)] = &[
+    (
+        "cmc/C",
+        r#"package cmc;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import net.fabricmc.api.ModInitializer;
@@ -911,10 +912,76 @@ public class C implements ModInitializer {
                 System.out.println("cmd-c found teleport");
             }
         });
+        // r4 review B1: a subcommand of vanilla's /time, and a command on /time itself (vanilla
+        // keeps its op-2 node; here it would be op 0): one root, left out, counted once.
+        CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) -> {
+            dispatcher.register(Commands.literal("time").then(Commands.literal("freeze").executes(c -> 12)));
+            dispatcher.register(Commands.literal("time").executes(c -> 13));
+            System.out.println("cmd-c time");
+        });
+        // r4 review B1: the reads that would see vanilla's commands, one listener each.
+        CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) ->
+            System.out.println("cmd-c children " + dispatcher.getRoot().getChildren().size()));
+        CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) ->
+            System.out.println("cmd-c usage " + dispatcher.getAllUsage(dispatcher.getRoot(), null, false).length));
+        CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) ->
+            System.out.println("cmd-c find " + (dispatcher.findNode(java.util.List.of("time")) == null)));
+        CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) ->
+            System.out.println("cmd-c parse " + dispatcher.parse("time set day", null).getReader().getCursor()));
+        // r4 review B3/M4: nodes whose answers the walk can't read, each counted and left out.
+        CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) -> {
+            dispatcher.register(Commands.literal("decafsub").executes(c -> 14).then(new Sub("secret")));
+            dispatcher.register(Commands.literal("decafto").redirect(new Sub("hidden")));
+            dispatcher.getRoot().addChild(new Own());
+            dispatcher.register(Commands.literal("decafnull").requires(null).executes(c -> 15));
+            System.out.println("cmd-c nodes");
+        });
     }
 }
 "#,
-)];
+    ),
+    (
+        "cmc/Sub",
+        r#"package cmc;
+import com.mojang.brigadier.tree.LiteralCommandNode;
+import net.minecraft.commands.CommandSourceStack;
+/** A literal only some may use: its own `canUse`, inheriting Brigadier's `s -> true`. */
+public class Sub extends LiteralCommandNode<CommandSourceStack> {
+    public Sub(String name) { super(name, c -> 16, s -> true, null, null, false); }
+    @Override public boolean canUse(CommandSourceStack source) { return false; }
+}
+"#,
+    ),
+    (
+        "cmc/Own",
+        r#"package cmc;
+import com.mojang.brigadier.StringReader;
+import com.mojang.brigadier.builder.ArgumentBuilder;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+import com.mojang.brigadier.context.CommandContext;
+import com.mojang.brigadier.context.CommandContextBuilder;
+import com.mojang.brigadier.suggestion.Suggestions;
+import com.mojang.brigadier.suggestion.SuggestionsBuilder;
+import com.mojang.brigadier.tree.CommandNode;
+import java.util.Collection;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import net.minecraft.commands.CommandSourceStack;
+/** A `CommandNode` of the mod's own, neither a literal nor an argument. */
+public class Own extends CommandNode<CommandSourceStack> {
+    public Own() { super(c -> 17, s -> true, null, null, false); }
+    @Override protected boolean isValidInput(String input) { return true; }
+    @Override public String getName() { return "decafown"; }
+    @Override public String getUsageText() { return "decafown"; }
+    @Override public void parse(StringReader reader, CommandContextBuilder<CommandSourceStack> builder) {}
+    @Override public CompletableFuture<Suggestions> listSuggestions(CommandContext<CommandSourceStack> context, SuggestionsBuilder builder) { return Suggestions.empty(); }
+    @Override public ArgumentBuilder<CommandSourceStack, ?> createBuilder() { return LiteralArgumentBuilder.literal("decafown"); }
+    @Override protected String getSortedKey() { return "decafown"; }
+    @Override public Collection<String> getExamples() { return List.of(); }
+}
+"#,
+    ),
+];
 
 /// One command fixture: [`COMMAND_API`] and [`API`] on the compile class path, with Brigadier.
 fn command_fixture(
@@ -1081,7 +1148,13 @@ fn command_listeners_build_the_real_brigadier_tree() {
 ///   failure and takes neither branch (it never registers a `teleport` of its own);
 /// - the same reads on a dispatcher the mod made itself run as written;
 /// - a root literal with a vanilla command's name (`tp`) is counted and its subtree left out of
-///   the tree, so it never reaches Sunrise; the mod's other command (`decafc`) is kept.
+///   the tree, so it never reaches Sunrise; the mod's other command (`decafc`) is kept;
+/// - (r4 review B1) `time`, extended with a subcommand and given a command of its own in two
+///   registrations, is one root left out, counted once; `getChildren`, `getAllUsage`,
+///   `findNode` and `parse` on the game's dispatcher are each counted;
+/// - (r4 review B3/M4) a `LiteralCommandNode` subclass overriding `canUse`, a `CommandNode` of
+///   the mod's own and `requires(null)` are each counted and left out: a subclass as a child
+///   with its subtree, one as a redirect's target as a node no usage reaches.
 #[test]
 fn the_empty_dispatcher_counts_what_vanilla_would_answer() {
     let Some(inputs) = inputs() else { return };
@@ -1099,7 +1172,12 @@ fn the_empty_dispatcher_counts_what_vanilla_would_answer() {
     eprintln!("{report}");
     assert_eq!(
         report["lifecycle"]["register_commands"],
-        json!({"dispatched": 2, "ok": 1, "failed": 1}),
+        json!({"dispatched": 8, "ok": 3, "failed": 5}),
+        "{report}"
+    );
+    assert!(!console_lines(&report, "cmd-c time").is_empty(), "{report}");
+    assert!(
+        !console_lines(&report, "cmd-c nodes").is_empty(),
         "{report}"
     );
     // A dispatcher of the mod's own: the calls ran as written.
@@ -1137,23 +1215,56 @@ fn the_empty_dispatcher_counts_what_vanilla_would_answer() {
         Some(&json!(1)),
         "{report}"
     );
-    assert_eq!(
-        gaps.keys().filter(|key| key.contains("brigadier")).count(),
-        2,
-        "{report}"
-    );
+    // r4 review B1: each read that would see vanilla's commands is counted.
+    for read in [
+        "com/mojang/brigadier/tree/CommandNode#getChildren()Ljava/util/Collection;",
+        "com/mojang/brigadier/CommandDispatcher#getAllUsage(Lcom/mojang/brigadier/tree/\
+         CommandNode;Ljava/lang/Object;Z)[Ljava/lang/String;",
+        "com/mojang/brigadier/CommandDispatcher#findNode(Ljava/util/Collection;)\
+         Lcom/mojang/brigadier/tree/CommandNode;",
+        "com/mojang/brigadier/CommandDispatcher#parse(Ljava/lang/String;Ljava/lang/Object;)\
+         Lcom/mojang/brigadier/ParseResults;",
+    ] {
+        assert_eq!(gaps.get(read), Some(&json!(1)), "{read}: {report}");
+    }
+    for line in ["cmd-c children", "cmd-c usage", "cmd-c find", "cmd-c parse"] {
+        assert!(console_lines(&report, line).is_empty(), "{line}: {report}");
+    }
     // `tp` is vanilla's name: counted, and its subtree is not in the tree.
     let commands = &report["commands"];
     assert_eq!(
         commands["gaps"],
         json!({
             "a root command with a vanilla command's name (/tp), which vanilla merges into its own": 1,
+            "a root command with a vanilla command's name (/time), which vanilla merges into its own": 1,
+            "a command node of a class Decaf can't read (cmc.Sub), left out": 2,
+            "a command node of a class Decaf can't read (cmc.Own), left out": 1,
+            "a node that requires(null), which no source can use": 1,
         }),
         "{report}"
     );
     let roots = commands["roots"].as_object().unwrap();
     assert!(roots.get("tp").is_none(), "{report}");
     assert!(roots.get("teleport").is_none(), "{report}");
+    assert!(roots.get("time").is_none(), "{report}");
+    assert!(roots.get("decafown").is_none(), "{report}");
+    // The subclass child is left out: `decafsub` is its own command alone.
+    assert_eq!(
+        roots["decafsub"],
+        json!({"nodes": 1, "commands": 1, "redirects": 0}),
+        "{report}"
+    );
+    // `requires(null)` is a requirement Decaf can't evaluate, never none.
+    assert!(
+        commands["detail"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line.as_str().unwrap().contains(
+                "Literal(\"decafnull\") children=[] command=true requirement=Some(Predicate(Ref(None)))"
+            )),
+        "{report}"
+    );
     assert_eq!(
         roots["decafc"],
         json!({"nodes": 1, "commands": 1, "redirects": 0}),
