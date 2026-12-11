@@ -302,6 +302,9 @@ fn copies(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, Stri
     with_bridge(vm, |env| {
         sandbox::register(env)?;
         let facts = facts::Facts::read(&args.facts)?;
+        if let Some(release) = facts.stale_release() {
+            return Err(format!("refused: {}", facts::stale_surface_reason(release)));
+        }
         let _session = bridge::install(bridge::State::try_new(
             StdHost::new().with_environment_type("SERVER"),
             facts,

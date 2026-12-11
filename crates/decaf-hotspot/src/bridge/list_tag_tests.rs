@@ -15,7 +15,9 @@
 //! * `equals` is `ListTag`'s, not `AbstractList`'s: a plain `ArrayList` with the same
 //!   elements is not equal;
 //! * `hashCode` is the list's;
-//! * an out-of-range `get` throws the list's own `IndexOutOfBoundsException`;
+//! * an out-of-range `get`, `set` or `remove` throws the list's own
+//!   `IndexOutOfBoundsException` (`set` and `remove`: r21 review F4, oracle
+//!   `hj-scratch/rv21/OracleListTag.java` on 26.3: `Index 0 out of bounds for length 0`);
 //! * an alias route, as `Bridge.alias` links one for another owner, is answered the same.
 //!
 //! Nothing above reaches the host. Then the `add(int, Object)` stub gets an argument that is
@@ -167,6 +169,25 @@ public final class Probe {
         } catch (IndexOutOfBoundsException e) {
             out.append("oob=").append(e.getMessage()).append('\n');
         }
+        // r21 review F4: `set` and `remove` past the end throw the list's own exception too.
+        out.append("oob_change=");
+        for (int i : new int[] { 5, -1 }) {
+            try {
+                t.set(i, z);
+                out.append("none");
+            } catch (IndexOutOfBoundsException e) {
+                out.append(e.getMessage());
+            }
+            out.append('|');
+            try {
+                t.remove(i);
+                out.append("none");
+            } catch (IndexOutOfBoundsException e) {
+                out.append(e.getMessage());
+            }
+            out.append('|');
+        }
+        out.append(t.size()).append('|').append(t.get(0) == y).append('\n');
         int alias = Bridge.alias(1, "net/minecraft/nbt/CollectionTag");
         out.append("alias=").append(alias != 1).append('|')
                 .append(Bridge.call(alias, u, new Object[0])).append('\n');
@@ -272,6 +293,8 @@ fn list_tag_runs_on_the_shims_own_list() {
              bridges=true|true|true|1\n\
              equals=true|true|false|true|false|false\n\
              oob=Index 5 out of bounds for length 1\n\
+             oob_change=Index 5 out of bounds for length 1|Index 5 out of bounds for length 1|\
+             Index -1 out of bounds for length 1|Index -1 out of bounds for length 1|1|true\n\
              alias=true|1\n\
              clear=0|[]\n",
         );

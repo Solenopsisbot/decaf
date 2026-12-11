@@ -181,6 +181,41 @@ fn a_dedicated_servers_vanilla_level_hashes_by_its_pinned_objects_identity() {
         let state = State::try_new(StdHost::with_counted_history(), facts)?;
         let session = install(state);
 
+        // Pinned when it crosses, before any `hashCode()` (r21 review F6.3): a mod that takes
+        // `System.identityHashCode(level)` and drops the level sees the same object, with the
+        // same hash, after a collection.
+        let crossed = |env: &mut JNIEnv| -> (i32, bool) {
+            let value = StdHost::server_level_handle("minecraft:overworld");
+            with(|s| s.backend.host().set_game_event_firing(Some(firing(true))));
+            let object = retrying(env, |s, env| s.encode_value(env, value.clone(), LEVEL))
+                .unwrap_or_else(|e| panic!("a level object: {e:?}"));
+            let identity = env
+                .call_static_method(
+                    "java/lang/System",
+                    "identityHashCode",
+                    "(Ljava/lang/Object;)I",
+                    &[JValue::Object(&object)],
+                )
+                .and_then(|v| v.i())
+                .unwrap();
+            let pinned = with(|s| {
+                s.handles
+                    .id(&value)
+                    .is_some_and(|id| s.session_pins.contains_key(&id))
+            });
+            env.delete_local_ref(object).unwrap();
+            with(|s| s.backend.host().set_game_event_firing(None));
+            (identity, pinned)
+        };
+        let (identity, pinned) = crossed(env);
+        assert!(pinned, "the overworld was not pinned when it crossed");
+        collect(env);
+        assert_eq!(
+            crossed(env).0,
+            identity,
+            "the overworld is a new object after a collection"
+        );
+
         // A dedicated server's vanilla levels: the object's own identity hash, nothing
         // counted, the object pinned; and the same hash after a collection, though the
         // test held the object nowhere.

@@ -37,7 +37,7 @@ use routes::{Keeps, Route, Routes};
 pub use routes::{RouteKind, RouteSpec};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// Why a call could not be answered.
@@ -393,27 +393,29 @@ static LIFECYCLE: AtomicU8 = AtomicU8::new(QUIESCED);
 static REENTRANT_REFUSALS: AtomicUsize = AtomicUsize::new(0);
 static OUTSIDE_CONTEXT: AtomicUsize = AtomicUsize::new(0);
 
-/// The route IDs of 26.3's two `Util.make` statics in the installed session's table (-1 when
-/// absent), which the `call` native runs as Java trampolines ([`util_make`]). Set by
-/// [`install`], cleared when the session closes.
-static UTIL_MAKE_SUPPLIER: AtomicI32 = AtomicI32::new(-1);
-static UTIL_MAKE_CONSUMER: AtomicI32 = AtomicI32::new(-1);
+/// Whether the installed session is poisoned ([`State::poisoned`]), for the `call` native's
+/// fast paths, which borrow no state. Set from the session's own poisoning, when a session is
+/// installed.
+static SESSION_POISONED: AtomicBool = AtomicBool::new(false);
 const UTIL: &str = "net/minecraft/util/Util";
 const MAKE_SUPPLIER: &str = "(Ljava/util/function/Supplier;)Ljava/lang/Object;";
 const MAKE_CONSUMER: &str = "(Ljava/lang/Object;Ljava/util/function/Consumer;)Ljava/lang/Object;";
 
-/// The static route `Util.make<descriptor>` in `routes`, or -1.
-fn util_make_route(routes: &Routes, descriptor: &str) -> i32 {
-    routes
-        .declared(UTIL, "make", descriptor)
-        .filter(|&id| routes.get(id).is_some_and(|r| r.kind == RouteKind::Static))
-        .unwrap_or(-1)
+/// A route the `call` native answers in Java, with no bridge state borrowed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fast {
+    /// 26.3's `Util.make(Supplier)` (`consumer: false`) or `Util.make(T, Consumer)`, run as
+    /// its Java trampoline ([`util_make`]).
+    UtilMake { consumer: bool },
+    /// A `ListTag` member run on the shim's own Java list ([`list_tag`]).
+    ListTag(ListOp),
 }
 
-/// The `ListTag` routes the `call` native answers on the shim's own Java list ([`list_tag`]):
-/// the declared rows [`install`] finds, and each alias [`alias`] links to one of them. Empty
-/// when no session is installed.
-static LIST_TAG_ROUTES: RwLock<Vec<(i32, ListOp)>> = RwLock::new(Vec::new());
+/// The routes the `call` native answers in Java ([`Fast`]): the declared rows [`install`]
+/// finds, and each alias [`alias`] links to one of them (a mod's subclass of the non-final
+/// `Util` calling `make` through its own name, r21 review F6.4, as `ListTag`'s
+/// `CollectionTag` aliases). Empty when no session is installed.
+static FAST_ROUTES: RwLock<Vec<(i32, Fast)>> = RwLock::new(Vec::new());
 const LIST_TAG: &str = "net/minecraft/nbt/ListTag";
 
 /// One `ListTag` member whose 26.3 body is a single call on its `private final List list`
@@ -491,25 +493,31 @@ const LIST_TAG_OPS: &[(&str, &str, ListOp)] = &[
     ("toString", "()Ljava/lang/String;", ListOp::ToString),
 ];
 
-/// The declared `ListTag` rows of [`LIST_TAG_OPS`] in `routes`.
-fn list_tag_routes(routes: &Routes) -> Vec<(i32, ListOp)> {
-    LIST_TAG_OPS
-        .iter()
-        .filter_map(|&(name, descriptor, op)| {
+/// The declared rows of 26.3's two `Util.make` statics and of [`LIST_TAG_OPS`] in `routes`.
+fn fast_routes(routes: &Routes) -> Vec<(i32, Fast)> {
+    let make = [(MAKE_SUPPLIER, false), (MAKE_CONSUMER, true)]
+        .into_iter()
+        .filter_map(|(descriptor, consumer)| {
             routes
-                .declared(LIST_TAG, name, descriptor)
-                .map(|id| (id, op))
-        })
-        .collect()
+                .declared(UTIL, "make", descriptor)
+                .filter(|&id| routes.get(id).is_some_and(|r| r.kind == RouteKind::Static))
+                .map(|id| (id, Fast::UtilMake { consumer }))
+        });
+    let list_tag = LIST_TAG_OPS.iter().filter_map(|&(name, descriptor, op)| {
+        routes
+            .declared(LIST_TAG, name, descriptor)
+            .map(|id| (id, Fast::ListTag(op)))
+    });
+    make.chain(list_tag).collect()
 }
 
-fn list_tag_op(id: i32) -> Option<ListOp> {
-    LIST_TAG_ROUTES
+fn fast_route(id: i32) -> Option<Fast> {
+    FAST_ROUTES
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .find(|&&(route, _)| route == id)
-        .map(|&(_, op)| op)
+        .map(|&(_, fast)| fast)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -570,15 +578,8 @@ pub fn install(state: State) -> Installation {
     reset_java_handles();
     *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&state.facts));
     FACTS_EPOCH.fetch_add(1, Ordering::AcqRel);
-    UTIL_MAKE_SUPPLIER.store(
-        util_make_route(&state.routes, MAKE_SUPPLIER),
-        Ordering::Release,
-    );
-    UTIL_MAKE_CONSUMER.store(
-        util_make_route(&state.routes, MAKE_CONSUMER),
-        Ordering::Release,
-    );
-    *LIST_TAG_ROUTES.write().unwrap_or_else(|e| e.into_inner()) = list_tag_routes(&state.routes);
+    *FAST_ROUTES.write().unwrap_or_else(|e| e.into_inner()) = fast_routes(&state.routes);
+    SESSION_POISONED.store(state.poisoned.is_some(), Ordering::Release);
     *STATE.lock().as_mut() = Some(state);
     REENTRANT_REFUSALS.store(0, Ordering::Relaxed);
     OUTSIDE_CONTEXT.store(0, Ordering::Relaxed);
@@ -594,9 +595,7 @@ impl Drop for Installation {
         // here as well as on `install` so sessions opened without `scope` never leak
         // stale `Bridge.IDS` entries into the next session; `scope` joins the reaper.
         LIFECYCLE.store(STARTING_OR_CLOSING, Ordering::Release);
-        UTIL_MAKE_SUPPLIER.store(-1, Ordering::Release);
-        UTIL_MAKE_CONSUMER.store(-1, Ordering::Release);
-        LIST_TAG_ROUTES
+        FAST_ROUTES
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -971,6 +970,13 @@ impl State {
         self.poisoned.as_deref()
     }
 
+    /// Poison the session with `text`, unless it already is: the first reason stays. The
+    /// `call` native's Java fast paths see it through [`SESSION_POISONED`], without the lock.
+    fn mark_poisoned(&mut self, text: &str) {
+        self.poisoned.get_or_insert_with(|| text.to_owned());
+        SESSION_POISONED.store(true, Ordering::Release);
+    }
+
     /// Mark the session poisoned by a panic that unwound out of a call into it (its payload),
     /// count the call, and give the refusal Java sees in its place. The model's state is
     /// whatever the unwind left: see the `poisoned` field.
@@ -989,7 +995,7 @@ impl State {
         decaf_hotspot::native::catch(|| drop(payload));
         *self.poison_counts.entry(key.to_owned()).or_default() += 1;
         let text = format!("{key}: {why}");
-        self.poisoned.get_or_insert_with(|| text.clone());
+        self.mark_poisoned(&text);
         Fail::Poisoned(text)
     }
 
@@ -1025,7 +1031,7 @@ impl State {
             .entry(POISONED_BY_JAR.to_owned())
             .or_insert(1);
         let text = format!("{POISONED_BY_JAR}: {why}");
-        self.poisoned.get_or_insert_with(|| text.clone());
+        self.mark_poisoned(&text);
         self.report_refused.get_or_insert_with(|| text.clone());
         Err(text)
     }
@@ -1042,7 +1048,7 @@ impl State {
                 .entry(POISONED_BY_FACTS.to_owned())
                 .or_insert(1);
             let text = format!("{POISONED_BY_FACTS}: {why}");
-            self.poisoned.get_or_insert_with(|| text.clone());
+            self.mark_poisoned(&text);
             self.report_refused.get_or_insert_with(|| text.clone());
             return Err(text);
         }
@@ -1058,7 +1064,7 @@ impl State {
             .entry(POISONED_BY_REWRITE_CACHE.to_owned())
             .or_insert(1);
         let text = format!("{POISONED_BY_REWRITE_CACHE}: {why}");
-        self.poisoned.get_or_insert_with(|| text.clone());
+        self.mark_poisoned(&text);
         self.report_refused.get_or_insert(text);
     }
 
@@ -1229,6 +1235,13 @@ impl State {
                 }
                 PinPolicy::ValueObject(_) => false,
             };
+        }
+        // A dedicated server's vanilla level lives for the run: its one Java object is pinned
+        // the moment it crosses, not at its first `hashCode()` (r21 review F6.3). A mod that
+        // took `System.identityHashCode(level)` first and then dropped the object would
+        // otherwise see another object, with another hash, for the same level after a GC.
+        if self.backend.host().level_lives_for_the_run(value) {
+            return true;
         }
         self.backend.host().is_strongly_reachable_handle(handle)
     }
@@ -4109,16 +4122,17 @@ pub(crate) struct ExactShimEntry {
 /// and the frozen `70d9b323f` shim packs (`javap` + live-JVM scan):
 /// - all-shim superclass chain up to `Object` (or `Record` with shim-declared bridge stubs for
 ///   `toString`/`equals`/`hashCode`, never javac `ObjectMethods`);
-/// - ZERO unguarded non-shim interface `default` methods (no exceptions: `MappedRegistry` and
-///   `DefaultedMappedRegistry` were removed because their frozen `70d9b323f` shims inherit
-///   `Iterable#spliterator` and `Iterable#forEach` defaults);
+/// - ZERO unguarded non-shim interface `default` methods, except the ones the real class
+///   inherits too ([`REAL_INHERITED_DEFAULTS`]): `MappedRegistry` and `DefaultedMappedRegistry`
+///   inherit `Iterable#forEach` and `Iterable#spliterator` from the JDK in 26.3 exactly as their
+///   shims do, so those two run the same JDK bodies on both (gamemodels r21);
 /// - exact `Object` method semantics (`toString`/`equals`/`hashCode` either all shim bridge stubs,
 ///   or verified on `javap` to genuinely inherit `Object`'s identity semantics in the real game)
 ///   paired with an explicit [`PinPolicy`].
 ///
-/// Any class not listed here (including `MappedRegistry`, `DefaultedMappedRegistry`,
-/// `StringRepresentable$EnumCodec`, unverified `Record` shims, and every `ClassRule::Unknown`
-/// kind) is NEVER bare-allocated.
+/// Any class not listed here (including `StringRepresentable$EnumCodec`, unverified `Record`
+/// shims, and every `ClassRule::Unknown` kind) is NEVER bare-allocated. The registries are on
+/// [`EXACT_SHIM_IDENTITY_OBJECT`].
 pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: "net/minecraft/resources/Identifier",
@@ -4733,22 +4747,24 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
 /// real game too, so running it on the shim (where it calls the shim's routed methods, as it
 /// calls the real class's) is what the game runs. Each row was checked by reflection over the
 /// real 26.3 server jar and NeoForge 26.3.0.101's patched one (`Class#getMethod` resolving to
-/// the interface). `B4B5Scanner.auditAllowlist` refuses every other non-shim default.
+/// the interface). `B4B5Scanner.auditAllowlist` refuses every other non-shim default. A row
+/// names the method with its descriptor, so an overload of an exempt default is still refused
+/// (r21 review F6.5).
 // Only the audits read it (B4B5Scanner.auditAllowlist and the lock tests); nothing at run time.
 #[cfg(test)]
 pub(crate) const REAL_INHERITED_DEFAULTS: &[(&str, &[&str])] = &[
     (
         "net/minecraft/core/MappedRegistry",
         &[
-            "java/lang/Iterable#forEach",
-            "java/lang/Iterable#spliterator",
+            "java/lang/Iterable#forEach(Ljava/util/function/Consumer;)V",
+            "java/lang/Iterable#spliterator()Ljava/util/Spliterator;",
         ],
     ),
     (
         "net/minecraft/core/DefaultedMappedRegistry",
         &[
-            "java/lang/Iterable#forEach",
-            "java/lang/Iterable#spliterator",
+            "java/lang/Iterable#forEach(Ljava/util/function/Consumer;)V",
+            "java/lang/Iterable#spliterator()Ljava/util/Spliterator;",
         ],
     ),
 ];
@@ -4903,19 +4919,25 @@ extern "system" fn call<'l>(
 ) -> jobject {
     // 26.3's `Util.make` only runs the mod's own lambda. Run it here, in Java, with no
     // bridge state borrowed, instead of handing the lambda to the host's model.
-    if id >= 0 && THREAD_CONTEXT.get() == ThreadContext::Ready {
-        if id == UTIL_MAKE_SUPPLIER.load(Ordering::Acquire) {
-            return util_make(&mut env, &args, false);
-        }
-        if id == UTIL_MAKE_CONSUMER.load(Ordering::Acquire) {
-            return util_make(&mut env, &args, true);
-        }
-        // A `ListTag` member whose body is one call on its list runs that call on the
-        // shim's own list, unless it hands the call back to the route.
-        if let Some(op) = list_tag_op(id)
-            && let ListTagAnswer::Answered(answer) = list_tag(&mut env, op, &recv, &args)
-        {
-            return answer;
+    //
+    // Only in an active, unpoisoned session (r21 review F6.4): a session that is closing, or
+    // that a panic poisoned, refuses every call, counted, and these must not answer past it.
+    // Falling through, the call meets the same refusal as any other native.
+    if id >= 0
+        && THREAD_CONTEXT.get() == ThreadContext::Ready
+        && LIFECYCLE.load(Ordering::Acquire) == ACTIVE
+        && !SESSION_POISONED.load(Ordering::Acquire)
+    {
+        match fast_route(id) {
+            Some(Fast::UtilMake { consumer }) => return util_make(&mut env, &args, consumer),
+            // A `ListTag` member whose body is one call on its list runs that call on the
+            // shim's own list, unless it hands the call back to the route.
+            Some(Fast::ListTag(op)) => {
+                if let ListTagAnswer::Answered(answer) = list_tag(&mut env, op, &recv, &args) {
+                    return answer;
+                }
+            }
+            None => {}
         }
     }
     native_object(
@@ -5082,6 +5104,58 @@ fn list_tag_body<'l>(
             }
         };
     }
+    // `set` and `remove`: the element at `i`, looked at before the list changes, since the
+    // real body casts it to `Tag` after the change and a failed cast must change nothing (the
+    // call takes its route then). `true` when there is one to look at.
+    //
+    // An index the list has no element at is the real body's own exception: `List.set` and
+    // `List.remove` run first in 26.3's `ListTag` (`javap -c`), so an `ArrayList` throws
+    // `IndexOutOfBoundsException: Index 0 out of bounds for length 0` and the mod sees it, as
+    // `get`, `add` and `setTag` here already let it (r21 review F4: it was counted). So when the
+    // look-ahead throws `IndexOutOfBoundsException`, the real call runs anyway and throws its
+    // own; `false`.
+    macro_rules! look_ahead {
+        ($list:expr, $i:expr, $tag:expr) => {{
+            match env
+                .call_method($list, "get", GET, &[JValue::Int($i)])
+                .and_then(|v| v.l())
+            {
+                Ok(old) => {
+                    if !pre!(env.is_instance_of(&old, $tag)) {
+                        return Err(ListTagAnswer::Route);
+                    }
+                    true
+                }
+                Err(jni::errors::Error::JavaException) if pre!(take_index_out_of_bounds(env)) => {
+                    false
+                }
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    return Err(ListTagAnswer::Route);
+                }
+            }
+        }};
+    }
+    // After a real call whose index `get` refused: the list's `set`/`remove` did not throw
+    // (a `List` whose `get` and `set` disagree), so the list changed. The real body's cast of
+    // what it returned is a `checkcast` whose JVM message the bridge cannot spell, so a
+    // non-`Tag` there is refused, never answered.
+    macro_rules! cast_after {
+        ($old:expr, $tag:expr, $member:literal) => {{
+            if !act!(env.is_instance_of(&$old, $tag)) {
+                let _ = env.throw_new(
+                    "decaf/rt/Refused",
+                    concat!(
+                        "ListTag#",
+                        $member,
+                        ": the list changed at an index its get refused, and the element it \
+                         returned is no Tag"
+                    ),
+                );
+                return Err(ListTagAnswer::Answered(std::ptr::null_mut()));
+            }
+        }};
+    }
     let route = Err(ListTagAnswer::Route);
     if op == ListOp::Init {
         let list = pre!(env.get_object_array_element(args, 0));
@@ -5128,15 +5202,10 @@ fn list_tag_body<'l>(
             if checked && !pre!(env.is_instance_of(&element, &tag)) {
                 return route;
             }
-            // The real method casts the old element after the set: look at it first.
-            let old = pre!(
-                env.call_method(&list, "get", GET, &[JValue::Int(i)])
-                    .and_then(|v| v.l())
-            );
-            if !pre!(env.is_instance_of(&old, &tag)) {
-                return route;
-            }
-            act!(
+            // The real method casts the old element after the set: look at it first, unless
+            // there is none (below).
+            let in_bounds = look_ahead!(&list, i, &tag);
+            let old = act!(
                 env.call_method(
                     &list,
                     "set",
@@ -5144,7 +5213,11 @@ fn list_tag_body<'l>(
                     &[JValue::Int(i), JValue::Object(&element)],
                 )
                 .and_then(|v| v.l())
-            )
+            );
+            if !in_bounds {
+                cast_after!(old, &tag, "set");
+            }
+            old
         }
         ListOp::Add { .. } | ListOp::AddTag => {
             let checked = op == ListOp::Add { checked: true };
@@ -5183,17 +5256,15 @@ fn list_tag_body<'l>(
             let i = pre!(list_tag_index(env, args));
             let tag = pre!(nbt_tag_class(env, recv));
             // As `set`: the real method casts the removed element, so look at it first.
-            let old = pre!(
-                env.call_method(&list, "get", GET, &[JValue::Int(i)])
-                    .and_then(|v| v.l())
-            );
-            if !pre!(env.is_instance_of(&old, &tag)) {
-                return route;
-            }
-            act!(
+            let in_bounds = look_ahead!(&list, i, &tag);
+            let old = act!(
                 env.call_method(&list, "remove", GET, &[JValue::Int(i)])
                     .and_then(|v| v.l())
-            )
+            );
+            if !in_bounds {
+                cast_after!(old, &tag, "remove");
+            }
+            old
         }
         ListOp::Clear => {
             act!(env.call_method(&list, "clear", "()V", &[]));
@@ -5298,6 +5369,18 @@ fn boxed_bool<'l>(env: &mut JNIEnv<'l>, b: bool) -> jni::errors::Result<JObject<
 
 /// The list's own exception is pending: the member throws it. Any other JNI failure throws
 /// the bridge's usual `IllegalStateException`.
+/// Whether the exception pending on `env` is an `IndexOutOfBoundsException`; cleared either way.
+fn take_index_out_of_bounds(env: &mut JNIEnv) -> jni::errors::Result<bool> {
+    let thrown = env.exception_occurred()?;
+    env.exception_clear()?;
+    if thrown.is_null() {
+        return Ok(false);
+    }
+    let out_of_bounds = env.is_instance_of(&thrown, "java/lang/IndexOutOfBoundsException")?;
+    env.delete_local_ref(thrown)?;
+    Ok(out_of_bounds)
+}
+
 fn list_tag_thrown(env: &mut JNIEnv, e: jni::errors::Error) -> ListTagAnswer {
     if !matches!(e, jni::errors::Error::JavaException) && !env.exception_check().unwrap_or(true) {
         let _ = env.throw_new(
@@ -5542,11 +5625,11 @@ extern "system" fn alias(
                 },
             };
             let id = s.routes.link(spec).map_err(Fail::Refuse)?;
-            // An alias of a `ListTag` row is answered as its declaration is.
-            if let Some(op) = list_tag_op(declaration) {
-                let mut routes = LIST_TAG_ROUTES.write().unwrap_or_else(|e| e.into_inner());
+            // An alias of a `Util.make` or `ListTag` row is answered as its declaration is.
+            if let Some(fast) = fast_route(declaration) {
+                let mut routes = FAST_ROUTES.write().unwrap_or_else(|e| e.into_inner());
                 if !routes.iter().any(|&(route, _)| route == id) {
-                    routes.push((id, op));
+                    routes.push((id, fast));
                 }
             }
             Ok(id)
@@ -6250,8 +6333,8 @@ mod lock_tests {
                 listed,
                 Some(
                     &[
-                        "java/lang/Iterable#forEach",
-                        "java/lang/Iterable#spliterator"
+                        "java/lang/Iterable#forEach(Ljava/util/function/Consumer;)V",
+                        "java/lang/Iterable#spliterator()Ljava/util/Spliterator;"
                     ][..]
                 ),
                 "{registry}: its inherited defaults"
