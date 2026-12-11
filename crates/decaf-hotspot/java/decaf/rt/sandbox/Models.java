@@ -88,6 +88,9 @@ final class Models {
         }
         if (owner.equals("java/lang/Class") && name.equals("forName")) {
             if (!(args[0] instanceof String binaryName)) return Boundary.counted(owner, name, desc, Class.class);
+            // Re-review 2 B3: Decaf's runtime is parent-first in every loader a mod reaches, so a
+            // `decaf.` name, an array of one included, would answer a class Knot does not have.
+            if (DecafNames.isDecafName(binaryName)) throw Bridge.refuse(owner + "#" + name + desc + " " + binaryName);
             ClassLoader requested = args.length == 1 ? loader : (ClassLoader) args[2];
             Class<?> type = Class.forName(binaryName, false, requested);
             if ((args.length == 1 || (boolean) args[1]) && type.getClassLoader() == loader) {

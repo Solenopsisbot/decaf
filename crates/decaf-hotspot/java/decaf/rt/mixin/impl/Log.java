@@ -48,8 +48,9 @@ import org.spongepowered.asm.logging.LoggerAdapterAbstract;
  * exceptions through each of the three appenders of Mojang's {@code log4j2.xml}, whose
  * {@code AppenderControl} swallows what a callback throws) can run a mod's code. Review r19 B2':
  * so a logged exception is written only when every throwable in its cause and suppressed graph
- * is trusted ({@link #trustedClass}: its whole class chain is the JDK's boot classes or Mixin's own
- * {@code org.spongepowered.asm} classes), and counted otherwise. A game library's exception
+ * is trusted, and counted otherwise. A class is trusted ({@link #trustedClass}) when its whole
+ * class chain is Mixin's own {@code org.spongepowered.asm} classes, or {@code java.base} classes
+ * that hold nothing a mod could supply (re-review 2 B1: being boot-loaded is not enough). A game library's exception
  * (Brigadier's {@code CommandSyntaxException} renders a mod's {@code Message}, Commons Lang's
  * {@code ContextedRuntimeException} a mod's context value) is not trusted. A null throwable to
  * {@code catching} or {@code throwing} is counted too (the JDK's NullPointerException text names
@@ -187,15 +188,75 @@ final class Log extends LoggerAdapterAbstract {
 
     /**
      * Review r19 B2': whether rendering an instance of {@code type} runs only code Decaf trusts
-     * not to reach a mod: every class from {@code type} up to {@code Throwable} is either the
-     * JDK's own (the boot loader's) or Mixin's ({@code org.spongepowered.asm.}, defined by the
-     * loader that defined Mixin). Anything else, a game library's or a mod's, is not.
+     * not to reach a mod. Every class from {@code type} up to {@code Throwable} must be one of:
+     * <ul>
+     * <li>Mixin's ({@code org.spongepowered.asm.}, defined by the loader that defined Mixin). All
+     *     42 of sponge-mixin 0.17.5's throwables render from their own strings: only
+     *     {@code MixinException} overrides {@code getMessage}, and it appends a string it built
+     *     in its constructor.</li>
+     * <li>Re-review 2 B1: a {@code java.base} class ({@link #renderOnly}) that holds nothing a
+     *     mod supplied. Being boot-loaded is not enough. {@code java.management}'s
+     *     {@code BadBinaryOpValueExpException} is boot-loaded, keeps the mod's {@code ValueExp}
+     *     and calls its {@code toString} on every {@code toString} of its own.</li>
+     * </ul>
+     * A game library's or a mod's class is never trusted. Nor is any JDK class outside those
+     * rules ({@code java.xml}'s {@code TransformerException} holds a {@code SourceLocator}).
+     * Logging an untrusted throwable is counted.
      */
     static boolean trustedClass(Class<?> type) {
         for (Class<?> c = type; c != null; c = c.getSuperclass()) {
             ClassLoader loader = c.getClassLoader();
-            if (loader == null) continue;
+            if (loader == null) {
+                if (!RENDER_ONLY.get(c)) return false;
+                continue;
+            }
             if (loader == MIXIN && c.getName().startsWith("org.spongepowered.asm.")) continue;
+            return false;
+        }
+        return true;
+    }
+
+    private static final ClassValue<Boolean> RENDER_ONLY = new ClassValue<>() {
+        @Override protected Boolean computeValue(Class<?> type) { return renderOnly(type); }
+    };
+
+    /**
+     * Re-review 2 B1, the structural rule: {@code type} is in {@code java.base}, and each instance
+     * field it declares is a primitive, a {@code String}, a primitive array or a {@code Class}.
+     * Rendering such a class reads only values that run no mod code. {@code Class#getName} is
+     * final, and the JDK computes it.
+     *
+     * <p>{@code Throwable}'s own fields are not judged here. {@link #bootChain} walks its cause
+     * and suppressed list, and its message is a {@code String}. Two {@code java.base} classes keep
+     * their cause in a field of their own, and {@code getCause} returns that field, so
+     * {@link #bootChain} walks it too:
+     * <ul>
+     * <li>{@code InvocationTargetException#target};</li>
+     * <li>{@code WriteAbortedException#detail}, whose {@code getMessage} renders it.</li>
+     * </ul>
+     * The other {@code java.base} throwables that hold an object do not pass, even where the JDK
+     * would not render it today:
+     * <ul>
+     * <li>{@code UnsupportedCallbackException}, a {@code Callback};</li>
+     * <li>{@code AccessControlException}, a {@code Permission};</li>
+     * <li>{@code CertPathValidatorException}, a {@code CertPath};</li>
+     * <li>{@code CertificateRevokedException}, a {@code Map}, a {@code Date} and a principal;</li>
+     * <li>{@code AnnotationTypeMismatchException}, a {@code Method}.</li>
+     * </ul>
+     * The rule is a field check, not a list of names, so a JDK update that adds an object field
+     * to a throwable stops trusting it.
+     */
+    static boolean renderOnly(Class<?> type) {
+        if (type == Throwable.class) return true;
+        if (type.getModule() != Throwable.class.getModule()) return false;
+        for (var f : type.getDeclaredFields()) {
+            if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+            Class<?> t = f.getType();
+            if (t.isPrimitive() || t == String.class || t == Class.class
+                    || t.isArray() && t.getComponentType().isPrimitive()) continue;
+            String key = type.getName() + "#" + f.getName();
+            if (key.equals("java.lang.reflect.InvocationTargetException#target")
+                    || key.equals("java.io.WriteAbortedException#detail")) continue;
             return false;
         }
         return true;

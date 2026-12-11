@@ -776,6 +776,12 @@ public class ModClassLoader extends URLClassLoader {
         });
     }
 
+    /**
+     * Whether internal name {@code name} is a class of the shim surface. Re-review 2 B2: unlike
+     * the runtime identity checks ({@code DecafNames.element}), an array name is never a shim. An
+     * array class has only the JVM's own members ({@code clone}, {@code length}), never answers
+     * the host gives.
+     */
     public boolean isShim(String name) {
         return fullFields != null ? fullFields.isShim(name) : shims.containsKey(name);
     }

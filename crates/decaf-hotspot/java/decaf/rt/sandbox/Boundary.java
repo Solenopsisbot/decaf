@@ -423,7 +423,10 @@ public final class Boundary {
      * loader defines it (by name and loader, so the sandbox never loads Mixin to ask).
      */
     static boolean isMixinServiceClass(Object type) {
-        return type instanceof Class<?> c && c.getClassLoader() == Boundary.class.getClassLoader()
+        // Re-review 2 B2: an array of it (`arrayType()`, `MixinServiceKnot[].class`,
+        // `Array.newInstance(...).getClass()`) shares its loader, module and resources.
+        return type instanceof Class<?> array && DecafNames.element(array) instanceof Class<?> c
+                && c.getClassLoader() == Boundary.class.getClassLoader()
                 && c.getName().equals(MIXIN_SERVICE_NAME);
     }
 
@@ -435,6 +438,7 @@ public final class Boundary {
 
     /** Whether the runtime declares {@code type}: {@code decaf/...}, or the Mixin service under Fabric's name. */
     private static boolean runtimeDeclared(Class<?> type) {
+        type = DecafNames.element(type);
         String name = internal(type);
         return name.startsWith("decaf/") || name.equals(Policy.MIXIN_SERVICE) && isMixinServiceClass(type);
     }
@@ -681,7 +685,12 @@ public final class Boundary {
                     }
                 }
             } else if (receiver instanceof MethodHandles.Lookup lk) {
-                boolean mixinLookup = internal(lk.lookupClass()).startsWith("org/spongepowered/asm/mixin/");
+                boolean mixinLookup = internal(DecafNames.element(lk.lookupClass())).startsWith("org/spongepowered/asm/mixin/");
+                // Re-review 2 B3: `findClass` resolves a name in the lookup class's loader, where
+                // Decaf's runtime is parent-first: by any spelling, refused.
+                if (name.equals("findClass") && args[1] instanceof String className && DecafNames.isDecafName(className)) {
+                    throw Bridge.refuse(owner + "#" + name + desc + " " + className);
+                }
                 if (args[1] instanceof Member target) {
                     // Review round 3: `unreflect(Object.class.getMethod("getClass"))` is the
                     // handle `findVirtual` counts below: it would see a stand-in's own class.
@@ -719,7 +728,7 @@ public final class Boundary {
                                     ? owner + "#" + name + desc
                                     : internal(target) + "#" + member + type);
                         }
-                    } else if (internal(target).startsWith("org/spongepowered/asm/mixin/")) {
+                    } else if (internal(DecafNames.element(target)).startsWith("org/spongepowered/asm/mixin/")) {
                         boolean allowed = realMixinLookupAllowed(name, target, member, type, args)
                                 || ((name.equals("findVirtual") || name.equals("findStatic"))
                                         && action(target, member, type) == Action.PASS && !shim(target));
@@ -756,6 +765,30 @@ public final class Boundary {
                 // Realpack-r20: what reflection sees of the Mixin service's class beyond its
                 // name and shape (Policy.serviceClassExact) is Decaf's: counted.
                 return counted(owner, name, desc, result);
+            } else if (name.equals("loadClass") && owner.endsWith("ClassLoader")) {
+                // Re-review 2 B3: every loader a mod reaches delegates `decaf.` names to Decaf's
+                // runtime (parent-first, FabricClassLoader), arrays through their element. Knot
+                // has no such class.
+                if (args[1] instanceof String className && DecafNames.isDecafName(className)) {
+                    throw Bridge.refuse(owner + "#" + name + desc + " " + className);
+                }
+            } else if (owner.equals("java/lang/invoke/MethodType")) {
+                if (args[0] instanceof String descriptor && DecafNames.descriptorNamesDecaf(descriptor)) {
+                    throw Bridge.refuse(owner + "#" + name + desc + " " + descriptor);
+                }
+            } else if (name.equals("resolveConstantDesc") && owner.startsWith("java/lang/constant/")) {
+                // A class or method type descriptor resolves every class it names; the other
+                // constant descriptors' owners are refused (Policy), so one reached through
+                // `ConstantDesc` is too.
+                String descriptor = receiver instanceof java.lang.constant.ClassDesc cd ? cd.descriptorString()
+                        : receiver instanceof java.lang.constant.MethodTypeDesc md ? md.descriptorString() : null;
+                if (descriptor == null && receiver instanceof java.lang.constant.ConstantDesc
+                        && !(receiver instanceof String || receiver instanceof Number)) {
+                    throw Bridge.refuse(owner + "#" + name + desc);
+                }
+                if (descriptor != null && DecafNames.descriptorNamesDecaf(descriptor)) {
+                    throw Bridge.refuse(owner + "#" + name + desc + " " + descriptor);
+                }
             } else if (receiver instanceof Class<?> target && name.equals("newInstance")) {
                 if (action(target, "<init>", "()V") != Action.PASS || shim(target)) {
                     throw Bridge.refuse(internal(target) + "#<init>()V");
@@ -906,6 +939,7 @@ public final class Boundary {
         }
 
         private void requireLocal(Class<?> target) {
+            target = DecafNames.element(target);
             if (target.getClassLoader() != lookup.lookupClass().getClassLoader() ||
                     Policy.direct(internal(target), "", "") != Action.PASS) {
                 throw Bridge.refuse(owner + "#" + name + desc);
@@ -919,6 +953,8 @@ public final class Boundary {
          * jar location).
          */
         private boolean isRealParentMixinClass(Class<?> target) {
+            // Re-review 2 B2: an array class is never one (`privateLookupIn` rejects it).
+            if (target.isArray()) return false;
             ClassLoader modLoader = lookup.lookupClass().getClassLoader();
             ClassLoader targetLoader = target.getClassLoader();
             if (modLoader == null || targetLoader == null || targetLoader != modLoader.getParent()
