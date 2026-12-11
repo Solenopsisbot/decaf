@@ -38,7 +38,7 @@ pub use routes::{RouteKind, RouteSpec};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
 
 /// Why a call could not be answered.
 #[derive(Debug)]
@@ -392,6 +392,23 @@ const ACTIVE: u8 = 2;
 static LIFECYCLE: AtomicU8 = AtomicU8::new(QUIESCED);
 static REENTRANT_REFUSALS: AtomicUsize = AtomicUsize::new(0);
 static OUTSIDE_CONTEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// The route IDs of 26.3's two `Util.make` statics in the installed session's table (-1 when
+/// absent), which the `call` native runs as Java trampolines ([`util_make`]). Set by
+/// [`install`], cleared when the session closes.
+static UTIL_MAKE_SUPPLIER: AtomicI32 = AtomicI32::new(-1);
+static UTIL_MAKE_CONSUMER: AtomicI32 = AtomicI32::new(-1);
+const UTIL: &str = "net/minecraft/util/Util";
+const MAKE_SUPPLIER: &str = "(Ljava/util/function/Supplier;)Ljava/lang/Object;";
+const MAKE_CONSUMER: &str = "(Ljava/lang/Object;Ljava/util/function/Consumer;)Ljava/lang/Object;";
+
+/// The static route `Util.make<descriptor>` in `routes`, or -1.
+fn util_make_route(routes: &Routes, descriptor: &str) -> i32 {
+    routes
+        .declared(UTIL, "make", descriptor)
+        .filter(|&id| routes.get(id).is_some_and(|r| r.kind == RouteKind::Static))
+        .unwrap_or(-1)
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ThreadContext {
     Outside,
@@ -450,6 +467,14 @@ pub fn install(state: State) -> Installation {
     reset_java_handles();
     *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&state.facts));
     FACTS_EPOCH.fetch_add(1, Ordering::AcqRel);
+    UTIL_MAKE_SUPPLIER.store(
+        util_make_route(&state.routes, MAKE_SUPPLIER),
+        Ordering::Release,
+    );
+    UTIL_MAKE_CONSUMER.store(
+        util_make_route(&state.routes, MAKE_CONSUMER),
+        Ordering::Release,
+    );
     *STATE.lock().as_mut() = Some(state);
     REENTRANT_REFUSALS.store(0, Ordering::Relaxed);
     OUTSIDE_CONTEXT.store(0, Ordering::Relaxed);
@@ -465,6 +490,8 @@ impl Drop for Installation {
         // here as well as on `install` so sessions opened without `scope` never leak
         // stale `Bridge.IDS` entries into the next session; `scope` joins the reaper.
         LIFECYCLE.store(STARTING_OR_CLOSING, Ordering::Release);
+        UTIL_MAKE_SUPPLIER.store(-1, Ordering::Release);
+        UTIL_MAKE_CONSUMER.store(-1, Ordering::Release);
         *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         FACTS_EPOCH.fetch_add(1, Ordering::AcqRel);
         if let Some(mut state) = STATE.lock().as_mut().take() {
@@ -4692,11 +4719,97 @@ extern "system" fn call<'l>(
     recv: JObject<'l>,
     args: JObjectArray<'l>,
 ) -> jobject {
+    // 26.3's `Util.make` only runs the mod's own lambda. Run it here, in Java, with no
+    // bridge state borrowed, instead of handing the lambda to the host's model.
+    if id >= 0 && THREAD_CONTEXT.get() == ThreadContext::Ready {
+        if id == UTIL_MAKE_SUPPLIER.load(Ordering::Acquire) {
+            return util_make(&mut env, &args, false);
+        }
+        if id == UTIL_MAKE_CONSUMER.load(Ordering::Acquire) {
+            return util_make(&mut env, &args, true);
+        }
+    }
     native_object(
         &mut env,
         |s| s.member_text(id),
         |s, env| s.boxed_answer(env, id, None, &recv, Some(&args)),
     )
+}
+
+/// `Util.make(Supplier)` and `Util.make(T, Consumer)` as 26.3 runs them:
+///
+/// ```text
+/// static <T> T make(Supplier<T> factory) { return factory.get(); }
+/// static <T> T make(T t, Consumer<? super T> consumer) { consumer.accept(t); return t; }
+/// ```
+///
+/// The host models neither. Its model cannot run a Java lambda: there is no trampoline from
+/// the model into Java (docs/hotspot/bridge.md, "Callbacks"). So the lambda went to the
+/// interpreter's callback path, which ran the mod's own lambda body itself and answered
+/// with an object of its own heap, one the JVM cannot hold. puzzleslib's
+/// `ProxyImpl.<clinit>` (`Util.make(() -> ServiceProviderHelper.load(...))`) failed this
+/// way for every puzzleslib mod.
+///
+/// The lambda runs here, on the calling thread, with no bridge state borrowed. Its own
+/// shim calls re-enter the bridge as any Java code's do. An exception it throws propagates
+/// unchanged. A null lambda throws the NullPointerException 26.3's own method throws: the
+/// helpful message names the parameter, from the server jar's LocalVariableTable.
+///
+/// Only the boxed ABI's `Bridge.call` comes here. A lane-ABI release (`Bridge.objectN`)
+/// would still take its `Util.make` calls to the host.
+fn util_make<'l>(env: &mut JNIEnv<'l>, args: &JObjectArray<'l>, consumer: bool) -> jobject {
+    decaf_hotspot::native::boundary(env, std::ptr::null_mut(), |env| {
+        let made = (|| -> jni::errors::Result<Option<JObject<'l>>> {
+            if consumer {
+                let value = env.get_object_array_element(args, 0)?;
+                let action = env.get_object_array_element(args, 1)?;
+                if action.is_null() {
+                    env.throw_new(
+                        "java/lang/NullPointerException",
+                        "Cannot invoke \"java.util.function.Consumer.accept(Object)\" because \"consumer\" is null",
+                    )?;
+                    return Ok(None);
+                }
+                env.call_method(
+                    &action,
+                    "accept",
+                    "(Ljava/lang/Object;)V",
+                    &[JValue::Object(&value)],
+                )?;
+                env.delete_local_ref(action)?;
+                Ok(Some(value))
+            } else {
+                let factory = env.get_object_array_element(args, 0)?;
+                if factory.is_null() {
+                    env.throw_new(
+                        "java/lang/NullPointerException",
+                        "Cannot invoke \"java.util.function.Supplier.get()\" because \"factory\" is null",
+                    )?;
+                    return Ok(None);
+                }
+                let made = env
+                    .call_method(&factory, "get", "()Ljava/lang/Object;", &[])?
+                    .l()?;
+                env.delete_local_ref(factory)?;
+                Ok(Some(made))
+            }
+        })();
+        match made {
+            Ok(Some(object)) => object.into_raw(),
+            // The lambda's own exception (or the NullPointerException) is pending: Java
+            // sees it when the native returns.
+            Ok(None) | Err(jni::errors::Error::JavaException) => std::ptr::null_mut(),
+            Err(_) => {
+                if !env.exception_check().unwrap_or(true) {
+                    let _ = env.throw_new(
+                        "java/lang/IllegalStateException",
+                        "bridge JNI operation failed",
+                    );
+                }
+                std::ptr::null_mut()
+            }
+        }
+    })
 }
 
 extern "system" fn link_virtual<'l>(
@@ -5810,6 +5923,8 @@ mod door_host_epoch_tests {
 
 #[cfg(test)]
 mod game_rule_tests;
+#[cfg(test)]
+mod util_make_tests;
 #[cfg(test)]
 mod level_hash_tests;
 
