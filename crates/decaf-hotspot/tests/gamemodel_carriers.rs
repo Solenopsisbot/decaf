@@ -8444,42 +8444,47 @@ public interface StreamCodec<B, V> {
         ),
     ];
 
+    // Build TWO surfaces:
+    //  - prod_surface: includes ShimGen-compiled `net.minecraft.IdentifierException` (matching
+    //    fdcd7c055's exact `super(StringEscapeUtils.escapeJava(msg)[, cause])` prologue + Marker
+    //    ctor), proving B1″(a) runs the exact verified `[String, IdentifierException]` shape on
+    //    the production shim surface (with 0 counts on FieldUtils/Gson).
+    //  - noidex_surface: omits `IdentifierException` so `newIdentifierReadErr` takes the
+    //    unverified `[String, String]` fallback, proving B1″(b) counts direct Class reflection
+    //    AND unrewritten parent-library reflection (`FieldUtils.getAllFields`, `new Gson().toJson`).
+    let mut prod_api_files = api_files.clone();
+    prod_api_files.push((
+        "net/minecraft/IdentifierException.java".into(),
+        r#"package net.minecraft;
+import org.apache.commons.lang3.StringEscapeUtils;
+public class IdentifierException extends RuntimeException {
+    public IdentifierException(String msg) { super(StringEscapeUtils.escapeJava(msg)); }
+    public IdentifierException(String msg, Throwable cause) { super(StringEscapeUtils.escapeJava(msg), cause); }
+} // end"#
+            .into(),
+    ));
+    let (prod_api_classes, prod_shims_jar, prod_facts) =
+        build_full_shim_surface(s, "codecs-r4-b12-prod", &dfu_cp, &prod_api_files);
     let (api_classes, shims_jar, facts) =
         build_full_shim_surface(s, "codecs-r4-b12", &dfu_cp, &api_files);
 
-    // Compile a real (non-shim) `net.minecraft.IdentifierException` into a separate dir so we can
-    // test BOTH:
-    //  - run_cp_with_idex: exact verified [String, IdentifierException] shape matching oracle;
-    //  - run_cp_no_idex: fallback shape with verifiedShape=false, proving B1 safety net counts
-    //    getDeclared* / getRecordComponents / getNestMembers.
-    let idex_dir = s.dir.join("codecs-r4-b12/idex-classes");
-    let idex_src = s
-        .dir
-        .join("codecs-r4-b12/idex-src/net/minecraft/IdentifierException.java");
-    fs::create_dir_all(idex_src.parent().unwrap()).unwrap();
-    fs::create_dir_all(&idex_dir).unwrap();
-    fs::write(
-        &idex_src,
-        "package net.minecraft; public class IdentifierException extends RuntimeException { public IdentifierException(String msg) { super(msg); } } // end",
-    )
-    .unwrap();
-    run(Command::new("javac")
-        .args(["-d", idex_dir.to_str().unwrap()])
-        .arg(&idex_src));
-
+    let mut prod_mod_cp = vec![prod_api_classes];
+    prod_mod_cp.extend(dfu_cp.iter().cloned());
     let mut mod_cp = vec![api_classes];
     mod_cp.extend(dfu_cp.iter().cloned());
-    let mut run_cp_no_idex = vec![s.dir.join("runtime"), logging_rt, shims_jar];
+    let mut run_cp_no_idex = vec![s.dir.join("runtime"), logging_rt.clone(), shims_jar];
     run_cp_no_idex.extend(dfu_cp.iter().cloned());
-    let mut run_cp_with_idex = vec![idex_dir];
-    run_cp_with_idex.extend(run_cp_no_idex.iter().cloned());
+    let mut run_cp_with_idex = vec![s.dir.join("runtime"), logging_rt, prod_shims_jar];
+    run_cp_with_idex.extend(dfu_cp.iter().cloned());
 
     // 1. B1 (exact reflection shape vs checked-in MC 26.3 oracle) + B2 (all 15 error suppliers)
     //    + M1 (exact TEMPLATE_CODEC NPE & HotSpot CCE).
     let probe_src = format!(
         r#"package probe;
+import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonIOException;
 import com.google.gson.JsonPrimitive;
 import com.mojang.datafixers.util.Either;
 import com.mojang.serialization.Codec;
@@ -8495,6 +8500,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
+import net.minecraft.IdentifierException;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Vec3i;
 import net.minecraft.network.codec.ByteBufCodecs;
@@ -8503,6 +8509,7 @@ import net.minecraft.util.ExtraCodecs;
 import net.minecraft.util.valueproviders.IntProvider;
 import net.minecraft.util.valueproviders.IntProviders;
 import net.minecraft.world.level.levelgen.structure.pools.SinglePoolElement;
+import org.apache.commons.lang3.reflect.FieldUtils;
 
 public class B12M1Probe {{
     static void check(boolean ok, String msg) {{
@@ -8630,10 +8637,51 @@ public class B12M1Probe {{
         check(sVec3iSize.getClass() == sBlockPosSize.getClass(), "Vec3i.CODEC and BlockPos.CODEC must share Util$$Lambda class");
         check("Input is not a list of 3 ints".equals(sVec3iSize.get()), "Util.fixedSize msg");
 
-        // 15: Identifier.CODEC invalid input (exact [String, IdentifierException] shape).
+        // 15: Identifier.CODEC invalid input on the PRODUCTION shim surface (ShimGen-compiled
+        // IdentifierException with Marker ctor + StringEscapeUtils.escapeJava prologue).
+        boolean hasMarkerCtor = false;
+        for (Constructor<?> ct : IdentifierException.class.getDeclaredConstructors()) {{
+            if (ct.getParameterCount() == 1 && ct.getParameterTypes()[0].getName().equals("decaf.rt.Marker")) {{
+                hasMarkerCtor = true;
+            }}
+        }}
+        check(hasMarkerCtor, "IdentifierException must be a ShimGen production shim with Marker ctor");
+        IdentifierException directIdex = new IdentifierException("BAD\n:ID");
+        check("BAD\\n:ID".equals(directIdex.getMessage()), "IdentifierException(String) must escapeJava: " + directIdex.getMessage());
+        Throwable cause = new IllegalStateException("root");
+        IdentifierException causedIdex = new IdentifierException("BAD\t:ID", cause);
+        check("BAD\\t:ID".equals(causedIdex.getMessage()) && causedIdex.getCause() == cause,
+            "IdentifierException(String, Throwable) mismatch");
+
         Supplier<String> sIdErr = Identifier.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive("BAD:ID")).error().orElseThrow().messageSupplier();
         checkShape(expected, "Identifier.CODEC", sIdErr);
-        check(sIdErr.get().startsWith("Not a valid resource location: BAD:ID "), "Identifier.CODEC err msg=" + sIdErr.get());
+        check("Not a valid resource location: BAD:ID Non [a-z0-9_.-] character in namespace of identifier: BAD:ID".equals(sIdErr.get()),
+            "Identifier.CODEC err msg=" + sIdErr.get());
+
+        // Verify no double-escaping on newline input (matches local MC 26.3 oracle verbatim).
+        Supplier<String> sIdNl = Identifier.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive("BAD\n:ID")).error().orElseThrow().messageSupplier();
+        checkShape(expected, "Identifier.CODEC", sIdNl);
+        check("Not a valid resource location: BAD\n:ID Non [a-z0-9_.-] character in namespace of identifier: BAD\\n:ID".equals(sIdNl.get()),
+            "Identifier.CODEC newline err msg=" + sIdNl.get());
+
+        // Production shim surface: FieldUtils and Gson see the exact MC 26.3 shape with 0 counts.
+        Field[] fuFields = FieldUtils.getAllFields(sIdErr.getClass());
+        check(fuFields.length == 2
+                && fuFields[0].getType() == String.class
+                && fuFields[1].getType() == IdentifierException.class,
+            "FieldUtils.getAllFields mismatch: " + Arrays.toString(fuFields));
+        List<Field> fuList = FieldUtils.getAllFieldsList(sIdErr.getClass());
+        check(fuList.size() == 2 && fuList.get(1).getType() == IdentifierException.class,
+            "FieldUtils.getAllFieldsList mismatch: " + fuList);
+        boolean gotGsonIoEx = false;
+        try {{
+            new Gson().toJson(sIdErr);
+        }} catch (JsonIOException expectedGson) {{
+            gotGsonIoEx = expectedGson.getMessage() != null
+                && expectedGson.getMessage().contains("java.lang.Throwable#detailMessage");
+            check(gotGsonIoEx, "Gson.toJson(sup) unexpected JsonIOException: " + expectedGson.getMessage());
+        }}
+        check(gotGsonIoEx, "Gson.toJson(sup) must throw JsonIOException matching MC 26.3");
 
         // M1: SinglePoolElement.TEMPLATE_CODEC encode exceptions match real HotSpot bytecode.
         boolean gotTmplNpe = false;
@@ -8683,7 +8731,7 @@ public class B12M1Probe {{
     let probe_jar = build_mod_jar_with_cp(
         &s.dir.join("codecs-r4-b12"),
         "codecs_r4_b12_m1_exact",
-        &mod_cp,
+        &prod_mod_cp,
         "fabric",
         "probe/B12M1Probe.java",
         &probe_src,
@@ -8691,7 +8739,7 @@ public class B12M1Probe {{
     let hs = run_hotspot_full(
         s,
         "main",
-        &facts,
+        &prod_facts,
         &run_cp_with_idex,
         "-Ddecaf.rewrite.cache=off",
         &probe_jar,
@@ -8787,7 +8835,7 @@ public class B12ValProbe {{
     let hs_val = run_hotspot_full(
         s,
         "main",
-        &facts,
+        &prod_facts,
         &run_cp_with_idex,
         "-Ddecaf.rewrite.cache=off",
         &val_shape_jar,
@@ -8816,16 +8864,21 @@ public class B12ValProbe {{
         "fabric",
         "probe/B1SafetyClean.java",
         r#"package probe;
+import com.google.gson.Gson;
 import com.google.gson.JsonPrimitive;
 import com.mojang.serialization.JsonOps;
+import java.util.Map;
 import java.util.function.Supplier;
 import net.minecraft.network.codec.ByteBufCodecs;
 import net.minecraft.resources.Identifier;
+import org.apache.commons.lang3.reflect.FieldUtils;
 public class B1SafetyClean {
     public void onInitialize() {
-        // Normal class and verified-shape hidden lambda pass getDeclared* with 0 counts.
+        // Normal class and verified-shape hidden lambda pass direct and library reflection with 0 counts.
         if (String.class.getDeclaredFields().length == 0) throw new IllegalStateException("String fields");
         if (ByteBufCodecs.list().getClass().getDeclaredFields().length != 0) throw new IllegalStateException("bb.list() fields");
+        if (FieldUtils.getAllFields(ByteBufCodecs.list().getClass()).length != 0) throw new IllegalStateException("FieldUtils bb.list()");
+        if (!"{\"a\":1}".equals(new Gson().toJson(Map.of("a", 1)))) throw new IllegalStateException("Gson normal DTO");
         // Unverified hidden class: message() and getName() still pass with 0 counts and no decaf.
         Supplier<String> sup = Identifier.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive("BAD:ID")).error().orElseThrow().messageSupplier();
         if (!sup.getClass().getName().startsWith("net.minecraft.resources.Identifier$$Lambda/0x")) {
@@ -8834,6 +8887,8 @@ public class B1SafetyClean {
         if (sup.getClass().getName().contains("decaf.") || !sup.get().startsWith("Not a valid resource location: BAD:ID ")) {
             throw new IllegalStateException("unexpected supplier: " + sup + " / " + sup.get());
         }
+        // Normal DTO still passes Gson even after an unverified hidden class exists in the session.
+        if (!"{\"b\":2}".equals(new Gson().toJson(Map.of("b", 2)))) throw new IllegalStateException("Gson normal DTO after unverified");
     }
 } // end"#,
     );
@@ -8881,6 +8936,26 @@ public class B1SafetyClean {
             "b1_safety_reflective_declared_fields",
             "java/lang/reflect/Method#invoke",
             "Class.class.getMethod(\"getDeclaredFields\").invoke(sup.getClass());",
+        ),
+        (
+            "b1_safety_fieldutils_get_all_fields",
+            "org/apache/commons/lang3/reflect/FieldUtils#getAllFields",
+            "org.apache.commons.lang3.reflect.FieldUtils.getAllFields(sup.getClass());",
+        ),
+        (
+            "b1_safety_fieldutils_get_all_fields_list",
+            "org/apache/commons/lang3/reflect/FieldUtils#getAllFieldsList",
+            "org.apache.commons.lang3.reflect.FieldUtils.getAllFieldsList(sup.getClass());",
+        ),
+        (
+            "b1_safety_gson_to_json",
+            "com/google/gson/Gson#toJson",
+            "new com.google.gson.Gson().toJson(sup);",
+        ),
+        (
+            "b1_safety_gson_to_json_nested",
+            "com/google/gson/Gson#toJson",
+            "new com.google.gson.Gson().toJson(java.util.List.of(sup));",
         ),
     ] {
         let jar = build_mod_jar_with_cp(

@@ -252,6 +252,11 @@ public final class DfuCodecs {
         }
     }
 
+    /** Fast check for {@code Boundary}: whether any unverified hidden class exists in this session. */
+    public static boolean hasUnverifiedHiddenClasses() {
+        return hasUnverifiedHidden;
+    }
+
     private static final class OpsClassLoader extends ClassLoader {
         OpsClassLoader(ClassLoader parent) {
             super(parent);
@@ -363,6 +368,10 @@ public final class DfuCodecs {
     public static void resetSession() {
         synchronized (SESSION_LOCK) {
             activeSession = null;
+        }
+        synchronized (HIDDEN_TRACK_LOCK) {
+            UNVERIFIED_HIDDEN_CLASSES.clear();
+            hasUnverifiedHidden = false;
         }
     }
 
@@ -4241,20 +4250,28 @@ public final class DfuCodecs {
     }
 
     @SuppressWarnings("unchecked")
-    private static Supplier<String> newIdentifierReadErr(String input, String escapedErr) {
+    private static Supplier<String> newIdentifierReadErr(String input, String rawErr) {
         try {
             SessionState st = session();
+            String expectedEscaped = escapeJava(rawErr);
             Class<?> idExCls = Driver.classFor(IDENTIFIER_EXCEPTION);
-            Constructor<?> idExCtor = null;
-            if (idExCls != null && !hasMarkerConstructor(idExCls)) {
+            Object ex = null;
+            if (idExCls != null) {
                 try {
-                    idExCtor = idExCls.getConstructor(String.class);
-                } catch (NoSuchMethodException ignored) {
-                    idExCtor = null;
+                    Constructor<?> idExCtor = idExCls.getConstructor(String.class);
+                    // Both real MC 26.3 and fdcd7c055 ShimGen-generated shims replay
+                    // `super(StringEscapeUtils.escapeJava(msg))` and route `<init>` as an exact
+                    // no-op, so constructing `IdentifierException(rawErr)` produces the exact
+                    // MC 26.3 exception with zero counts and no double-escaping.
+                    Object candidate = idExCtor.newInstance(rawErr);
+                    if (candidate instanceof Throwable t && expectedEscaped.equals(t.getMessage())) {
+                        ex = candidate;
+                    }
+                } catch (NoSuchMethodException | InvocationTargetException ignored) {
+                    ex = null;
                 }
             }
-            if (idExCtor != null) {
-                Object ex = idExCtor.newInstance(escapedErr);
+            if (ex != null) {
                 MethodHandle ctor;
                 synchronized (st) {
                     if (st.identifierReadErrExactCtor == null) {
@@ -4287,9 +4304,10 @@ public final class DfuCodecs {
             MethodHandle ctor;
             synchronized (st) {
                 if (st.identifierReadErrFallbackCtor == null) {
-                    // When IdentifierException is absent or a bridge-stubbed shim whose ctor would
-                    // count, keep the exact Identifier$$Lambda owner name (no decaf. leak) and mark
-                    // verifiedShape=false so Boundary's B1 safety net counts getDeclared* on it.
+                    // When IdentifierException is absent (e.g. stripped test surface), keep the
+                    // exact Identifier$$Lambda owner name (no decaf. leak) and mark
+                    // verifiedShape=false so Boundary's B1 safety net counts Class metadata reads
+                    // and parent-library reflection readers on it.
                     st.identifierReadErrFallbackCtor = defineExactLambda(
                             IDENTIFIER,
                             SUP_DESC,
@@ -4315,7 +4333,7 @@ public final class DfuCodecs {
                 }
                 ctor = st.identifierReadErrFallbackCtor;
             }
-            return (Supplier<String>) ctor.invoke(input, escapedErr);
+            return (Supplier<String>) ctor.invoke(input, expectedEscaped);
         } catch (Throwable t) {
             throw sneakyThrow(t);
         }
@@ -4463,9 +4481,9 @@ public final class DfuCodecs {
             if (s == null) {
                 invokeOp(getOpIdentifierIndexOf(), (Object) null);
             }
-            String err = validateIdentifier(s);
-            if (err != null) {
-                Supplier<String> msg = newIdentifierReadErr(s, err);
+            String rawErr = validateIdentifierRaw(s);
+            if (rawErr != null) {
+                Supplier<String> msg = newIdentifierReadErr(s, rawErr);
                 return invokeUnwrapped(drError, null, msg);
             }
             Object id = invokeUnwrapped(parse, null, s);
@@ -4521,10 +4539,10 @@ public final class DfuCodecs {
 
     /**
      * Exact MC 26.3 {@code Identifier.bySeparator(input, ':')} + {@code assertValidNamespace} +
-     * {@code assertValidPath} + {@code IdentifierException} {@code StringEscapeUtils.escapeJava}.
-     * Returns {@code null} when valid, or the exact escaped exception message when invalid.
+     * {@code assertValidPath}. Returns {@code null} when valid, or the raw (unescaped) message
+     * passed to {@code IdentifierException(String)} (which applies {@code escapeJava}).
      */
-    private static String validateIdentifier(String input) {
+    private static String validateIdentifierRaw(String input) {
         int sep = input.indexOf(':');
         String ns;
         String path;
@@ -4536,10 +4554,10 @@ public final class DfuCodecs {
             path = input;
         }
         if (!isValidNamespace(ns)) {
-            return escapeJava("Non [a-z0-9_.-] character in namespace of identifier: " + ns + ":" + path);
+            return "Non [a-z0-9_.-] character in namespace of identifier: " + ns + ":" + path;
         }
         if (!isValidPath(path)) {
-            return escapeJava("Non [a-z0-9/._-] character in path of location: " + ns + ":" + path);
+            return "Non [a-z0-9/._-] character in path of location: " + ns + ":" + path;
         }
         return null;
     }

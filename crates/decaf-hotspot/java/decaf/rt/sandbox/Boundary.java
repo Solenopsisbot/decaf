@@ -24,7 +24,9 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -45,6 +47,7 @@ public final class Boundary {
         static final MethodHandle RECEIVER_TARGET;
         static final MethodHandle REFLECTION_PASSES;
         static final MethodHandle CLASS_REFLECTION_PASSES;
+        static final MethodHandle NO_UNVERIFIED_HIDDEN;
         static final MethodHandle RUNS_DIRECT;
 
         static {
@@ -60,6 +63,8 @@ public final class Boundary {
                         MethodType.methodType(boolean.class, Member.class, Object.class));
                 CLASS_REFLECTION_PASSES = lookup.findStatic(Boundary.class, "classReflectionPasses",
                         MethodType.methodType(boolean.class, Class.class));
+                NO_UNVERIFIED_HIDDEN = lookup.findStatic(Boundary.class, "noUnverifiedHidden",
+                        MethodType.methodType(boolean.class));
                 RUNS_DIRECT = lookup.findVirtual(Site.class, "runsDirect",
                         MethodType.methodType(boolean.class, Object.class));
             } catch (ReflectiveOperationException e) {
@@ -403,6 +408,96 @@ public final class Boundary {
         return target == null || !target.isHidden() || !decaf.rt.DfuCodecs.isUnverifiedHiddenClass(target);
     }
 
+    private static boolean noUnverifiedHidden() {
+        return !decaf.rt.DfuCodecs.hasUnverifiedHiddenClasses();
+    }
+
+    /**
+     * B1″(b): whether any argument (starting at {@code fromIndex}) directly or transitively
+     * references an unverified Decaf hidden class (either as a {@link Class} or an instance).
+     * Only invoked when {@link decaf.rt.DfuCodecs#hasUnverifiedHiddenClasses()} is {@code true}.
+     */
+    private static boolean argsContainUnverifiedHidden(Object[] args, int fromIndex) {
+        if (!decaf.rt.DfuCodecs.hasUnverifiedHiddenClasses() || args == null) return false;
+        IdentityHashMap<Object, Boolean> seen = new IdentityHashMap<>();
+        for (int i = fromIndex; i < args.length; i++) {
+            if (containsUnverifiedHidden(args[i], seen, 0)) return true;
+        }
+        return false;
+    }
+
+    private static boolean containsUnverifiedHidden(Object obj, IdentityHashMap<Object, Boolean> seen, int depth) {
+        if (obj == null || depth > 8 || seen.size() > 256) return false;
+        if (obj instanceof Class<?> cls) {
+            return cls.isHidden() && decaf.rt.DfuCodecs.isUnverifiedHiddenClass(cls);
+        }
+        Class<?> cls = obj.getClass();
+        if (cls.isHidden() && decaf.rt.DfuCodecs.isUnverifiedHiddenClass(cls)) {
+            return true;
+        }
+        if (obj instanceof String || obj instanceof Number || obj instanceof Boolean
+                || obj instanceof Character || cls.isEnum()) {
+            return false;
+        }
+        if (seen.put(obj, Boolean.TRUE) != null) return false;
+        if (obj instanceof java.lang.reflect.ParameterizedType pt) {
+            if (containsUnverifiedHidden(pt.getRawType(), seen, depth + 1)
+                    || containsUnverifiedHidden(pt.getOwnerType(), seen, depth + 1)) {
+                return true;
+            }
+            for (var arg : pt.getActualTypeArguments()) {
+                if (containsUnverifiedHidden(arg, seen, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (obj instanceof java.lang.reflect.GenericArrayType gat) {
+            return containsUnverifiedHidden(gat.getGenericComponentType(), seen, depth + 1);
+        }
+        if (obj instanceof java.lang.reflect.WildcardType wt) {
+            for (var b : wt.getUpperBounds()) {
+                if (containsUnverifiedHidden(b, seen, depth + 1)) return true;
+            }
+            for (var b : wt.getLowerBounds()) {
+                if (containsUnverifiedHidden(b, seen, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (obj instanceof Object[] arr) {
+            for (Object elem : arr) {
+                if (containsUnverifiedHidden(elem, seen, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (obj instanceof Iterable<?> it) {
+            for (Object elem : it) {
+                if (containsUnverifiedHidden(elem, seen, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (obj instanceof Map<?, ?> map) {
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                if (containsUnverifiedHidden(entry.getKey(), seen, depth + 1)
+                        || containsUnverifiedHidden(entry.getValue(), seen, depth + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (cls.isArray()) return false;
+        for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            if (cur.getClassLoader() == null) break;
+            for (Field f : cur.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) continue;
+                if (!f.trySetAccessible()) continue;
+                try {
+                    if (containsUnverifiedHidden(f.get(obj), seen, depth + 1)) return true;
+                } catch (IllegalAccessException ignored) {
+                }
+            }
+        }
+        return false;
+    }
+
     private static final class Site {
         final MethodHandles.Lookup lookup;
         final String owner, name, desc;
@@ -481,6 +576,10 @@ public final class Boundary {
             } else if (plan == Action.GUARD && owner.equals("java/lang/Class") && !name.equals("newInstance")) {
                 MethodHandle test = Handles.CLASS_REFLECTION_PASSES
                         .asType(MethodType.methodType(boolean.class, type.parameterType(0)));
+                callSite = new ConstantCallSite(MethodHandles.guardWithTest(test, original.asType(type), slow));
+            } else if (plan == Action.GUARD && LibraryPolicy.unverifiedHiddenClassReader(owner, name)
+                    && (isStatic || Modifier.isFinal(type.parameterType(0).getModifiers()))) {
+                MethodHandle test = MethodHandles.dropArguments(Handles.NO_UNVERIFIED_HIDDEN, 0, type.parameterList());
                 callSite = new ConstantCallSite(MethodHandles.guardWithTest(test, original.asType(type), slow));
             } else {
                 callSite = new ConstantCallSite(slow);
@@ -618,6 +717,12 @@ public final class Boundary {
                             if (!(targetCls instanceof Class<?> c) || classReflectionPasses(c)) {
                                 // Guarded Class reflection passes on normal and verified hidden classes.
                             } else {
+                                return counted(owner, name, desc, result);
+                            }
+                        } else if (decision.action == Action.GUARD
+                                && LibraryPolicy.unverifiedHiddenClassReader(
+                                        internal(member.getDeclaringClass()), member.getName())) {
+                            if (argsContainUnverifiedHidden(args, 1)) {
                                 return counted(owner, name, desc, result);
                             }
                         } else {
@@ -764,6 +869,10 @@ public final class Boundary {
                     args[0] = InlineExecutor.forPool((ThreadPoolExecutor) receiver);
                 } else if (!Models.isLocalModel(receiver)) {
                     return counted(owner, name, desc, result);
+                }
+            } else if (LibraryPolicy.unverifiedHiddenClassReader(owner, name)) {
+                if (argsContainUnverifiedHidden(args, 0)) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
             }
             return (Object) originalArray.invokeExact(args);

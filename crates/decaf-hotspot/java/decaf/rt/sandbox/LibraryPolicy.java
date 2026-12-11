@@ -141,7 +141,9 @@ final class LibraryPolicy {
                 if (GameMarkers.lookup(owner, name)) yield Action.MODEL;
                 int slash = owner.lastIndexOf('/');
                 if (!LibraryMembers.analysed(owner.substring(0, Math.max(slash, 0)))) yield counted(name);
-                yield LibraryMembers.action(owner, name, type);
+                Action action = LibraryMembers.action(owner, name, type);
+                if (action == Action.PASS && unverifiedHiddenClassReader(owner, name)) yield Action.GUARD;
+                yield action;
             }
         };
     }
@@ -247,6 +249,39 @@ final class LibraryPolicy {
      */
     static boolean guarded(String owner) {
         return GAME_LOGGING_HANDLES.contains(owner) || owner.startsWith("org/apache/logging/log4j/core/");
+    }
+
+    /**
+     * B1″(b): parent-library classes that inspect {@code Class} reflection metadata (exempted in
+     * {@code LibraryGen.harmless} so normal DTO serialisation is not statically tainted). Upgrading
+     * their {@code PASS} members to {@code GUARD} lets {@code Boundary} pass normal classes and
+     * oracle-verified hidden classes at zero count while still counting any read of an unverified
+     * Decaf hidden class (e.g. {@code FieldUtils.getAllFields} or {@code new Gson().toJson(sup)}).
+     */
+    static boolean unverifiedHiddenClassReader(String owner, String name) {
+        if (name.equals("<init>")) return false;
+        return switch (owner) {
+            case "org/apache/commons/lang3/reflect/FieldUtils",
+                    "org/apache/commons/lang3/reflect/MethodUtils",
+                    "org/apache/commons/lang3/reflect/ConstructorUtils",
+                    "org/apache/commons/lang3/ClassUtils",
+                    "org/apache/commons/lang3/builder/ReflectionToStringBuilder",
+                    "org/apache/commons/lang3/builder/ToStringBuilder",
+                    "org/apache/commons/lang3/builder/EqualsBuilder",
+                    "org/apache/commons/lang3/builder/HashCodeBuilder",
+                    "org/apache/commons/lang3/builder/CompareToBuilder",
+                    "org/apache/commons/lang3/builder/ReflectionDiffBuilder",
+                    "com/google/gson/Gson",
+                    "com/google/gson/reflect/TypeToken",
+                    "com/google/gson/internal/bind/ReflectiveTypeAdapterFactory",
+                    "com/google/common/reflect/TypeToken",
+                    "com/google/common/reflect/Invokable",
+                    "com/google/common/reflect/TypeResolver",
+                    "com/electronwill/nightconfig/core/conversion/ObjectConverter",
+                    "com/electronwill/nightconfig/core/serde/ObjectSerializer",
+                    "com/electronwill/nightconfig/core/serde/ObjectDeserializer" -> true;
+            default -> false;
+        };
     }
 
     /** A counted member; a constructor has no value to count, so it refuses. */
