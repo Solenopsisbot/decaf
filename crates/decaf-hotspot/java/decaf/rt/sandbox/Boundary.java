@@ -612,7 +612,8 @@ public final class Boundary {
                         if (!realMixinAccessibleMember(member)) requireLocal(member.getDeclaringClass());
                     }
                 }
-            } else if (receiver instanceof MethodHandles.Lookup) {
+            } else if (receiver instanceof MethodHandles.Lookup lk) {
+                boolean mixinLookup = internal(lk.lookupClass()).startsWith("org/spongepowered/asm/mixin/");
                 if (args[1] instanceof Member target) {
                     // Review round 3: `unreflect(Object.class.getMethod("getClass"))` is the
                     // handle `findVirtual` counts below: it would see a stand-in's own class.
@@ -620,7 +621,11 @@ public final class Boundary {
                             && method.getParameterCount() == 0) {
                         return counted(owner, name, desc, result);
                     }
-                    if (memberAction(target) != Action.PASS || shim(target.getDeclaringClass())) {
+                    if (mixinLookup || internal(target.getDeclaringClass()).startsWith("org/spongepowered/asm/mixin/")) {
+                        if (!realMixinUnreflectAllowed(name, target)) {
+                            throw Bridge.refuse(memberKey(target));
+                        }
+                    } else if (memberAction(target) != Action.PASS || shim(target.getDeclaringClass())) {
                         throw Bridge.refuse(memberKey(target));
                     }
                 } else {
@@ -636,13 +641,31 @@ public final class Boundary {
                     if (member.equals("getClass") && type.equals("()Ljava/lang/Class;")) {
                         return counted(owner, name, desc, result);
                     }
-                    // realpack-r10 (F1): a handle to a JDK member that does not pass is refused,
-                    // like every other lookup here. `findVirtual` and `findStatic` used to throw
-                    // `NoSuchMethodException` (the interpreter's answer for `Runtime#exec`), which
-                    // real Java never throws for a member that exists: a mod that caught it ran
-                    // on a wrong answer.
-                    if (!realMixinLookupAllowed(name, target, member, type, args)
-                            && (action(target, member, type) != Action.PASS || shim(target))) {
+                    // M1 (calls-r1 review): a Lookup obtained via privateLookupIn on one of the
+                    // four real sponge-mixin classes may perform ONLY the exact allow-listed
+                    // findGetter/findSetter/findVirtual operations — never in/bind/accessClass/
+                    // findClass/findVarHandle or any non-listed member.
+                    if (mixinLookup) {
+                        if (!realMixinLookupAllowed(name, target, member, type, args)) {
+                            throw Bridge.refuse(member.isEmpty()
+                                    ? owner + "#" + name + desc
+                                    : internal(target) + "#" + member + type);
+                        }
+                    } else if (internal(target).startsWith("org/spongepowered/asm/mixin/")) {
+                        boolean allowed = realMixinLookupAllowed(name, target, member, type, args)
+                                || ((name.equals("findVirtual") || name.equals("findStatic"))
+                                        && action(target, member, type) == Action.PASS && !shim(target));
+                        if (!allowed) {
+                            throw Bridge.refuse(member.isEmpty()
+                                    ? owner + "#" + name + desc
+                                    : internal(target) + "#" + member + type);
+                        }
+                    } else if (action(target, member, type) != Action.PASS || shim(target)) {
+                        // realpack-r10 (F1): a handle to a JDK member that does not pass is refused,
+                        // like every other lookup here. `findVirtual` and `findStatic` used to throw
+                        // `NoSuchMethodException` (the interpreter's answer for `Runtime#exec`), which
+                        // real Java never throws for a member that exists: a mod that caught it ran
+                        // on a wrong answer.
                         throw Bridge.refuse(internal(target) + "#" + member + type);
                     }
                 }
@@ -743,8 +766,14 @@ public final class Boundary {
             // class's ConstantValue, exactly as the real class would. Any other member of a
             // shim is answered by the host, which reflection would bypass.
             boolean constant = shim && member instanceof Field field && isConstant(field);
+            // M1 (calls-r1 review): reflective Field#get/set on sponge-mixin classes must obey
+            // the exact read/write allow-list (both fast-path reflectionPasses and slow path),
+            // so `Field#set` on read-only fields like `TargetClassContext#mixins` is refused.
+            boolean mixinFieldDenied = member instanceof Field field
+                    && internal(owner).startsWith("org/spongepowered/asm/mixin/")
+                    && !realMixinFieldAllowed(field, name.startsWith("set"));
             return new MemberDecision(member, memberAction(member),
-                    (shim && !constant) || Policy.internal(internal(owner)));
+                    mixinFieldDenied || (shim && !constant) || Policy.internal(internal(owner)));
         }
 
         /** Whether a static field of `type` carries a constant value, read from the class file. */
@@ -805,13 +834,71 @@ public final class Boundary {
 
         /**
          * Whether {@code target} is a real parent-loaded {@code sponge-mixin} class backing Decaf's
-         * Mixin transformer (never a Decaf shim, stand-in, {@code decaf.rt.*}, or JDK boot class).
+         * Mixin transformer (never a Decaf shim, stand-in, {@code decaf.rt.*}, JDK boot class, or
+         * shaded/non-sponge-mixin copy — pinned to {@code MixinBootstrap}'s {@code CodeSource}
+         * jar location).
          */
         private boolean isRealParentMixinClass(Class<?> target) {
             ClassLoader modLoader = lookup.lookupClass().getClassLoader();
             ClassLoader targetLoader = target.getClassLoader();
-            return modLoader != null && targetLoader != null && targetLoader == modLoader.getParent()
-                    && !shim(target) && !Policy.internal(internal(target));
+            if (modLoader == null || targetLoader == null || targetLoader != modLoader.getParent()
+                    || shim(target) || Policy.internal(internal(target))) {
+                return false;
+            }
+            java.net.URL mixinLocation = spongeMixinLocation(targetLoader);
+            if (mixinLocation == null) return false;
+            var pd = target.getProtectionDomain();
+            var cs = pd == null ? null : pd.getCodeSource();
+            var targetLocation = cs == null ? null : cs.getLocation();
+            return targetLocation != null && mixinLocation.equals(targetLocation);
+        }
+
+        /**
+         * Exact-member read/write allow-list for fields on real parent-loaded {@code sponge-mixin}
+         * classes (docs/hotspot/sandbox.md, "Reflection and module reads").
+         * Read-only: {@code Extensions#extensions}, {@code TargetClassContext#mixins},
+         * {@code MixinInfo$State#classNode}. Read/write: {@code Extensions#activeExtensions}.
+         */
+        private boolean realMixinFieldAllowed(Field field, boolean write) {
+            Class<?> declaring = field.getDeclaringClass();
+            if (!isRealParentMixinClass(declaring)) return false;
+            String cls = internal(declaring);
+            String m = field.getName();
+            String ft = internal(field.getType());
+            if (write) {
+                return cls.equals("org/spongepowered/asm/mixin/transformer/ext/Extensions")
+                        && m.equals("activeExtensions") && ft.equals("java/util/List");
+            }
+            return isAllowListedMixinField(cls, m, ft);
+        }
+
+        /** Exact-member allow-list for reflective method access on real {@code sponge-mixin}. */
+        private boolean realMixinMethodAllowed(Method method) {
+            Class<?> declaring = method.getDeclaringClass();
+            if (!isRealParentMixinClass(declaring)) return false;
+            if (!internal(declaring).equals("org/spongepowered/asm/mixin/transformer/MixinInfo")) return false;
+            String m = method.getName();
+            String d = descriptor(method);
+            return m.equals("getState") && d.equals("()Lorg/spongepowered/asm/mixin/transformer/MixinInfo$State;")
+                    || m.equals("remapClassName") && d.equals("(Ljava/lang/String;)Ljava/lang/String;");
+        }
+
+        /**
+         * Exact-member allow-list for {@code Lookup.unreflect*} on a Mixin lookup or Mixin member.
+         * {@code unreflectVarHandle}, {@code unreflectSpecial}, and {@code unreflectConstructor}
+         * stay refused.
+         */
+        private boolean realMixinUnreflectAllowed(String lookupMethod, Member target) {
+            if (lookupMethod.equals("unreflectGetter") && target instanceof Field f) {
+                return realMixinFieldAllowed(f, false);
+            }
+            if (lookupMethod.equals("unreflectSetter") && target instanceof Field f) {
+                return realMixinFieldAllowed(f, true);
+            }
+            if (lookupMethod.equals("unreflect") && target instanceof Method m) {
+                return realMixinMethodAllowed(m);
+            }
+            return false;
         }
 
         /**
@@ -821,33 +908,16 @@ public final class Boundary {
          * member stays refused.
          */
         private boolean realMixinAccessibleMember(Member member) {
-            Class<?> declaring = member.getDeclaringClass();
-            if (!isRealParentMixinClass(declaring)) return false;
-            String cls = internal(declaring);
-            String m = member.getName();
-            if (member instanceof Field) {
-                return switch (cls) {
-                    case "org/spongepowered/asm/mixin/transformer/ext/Extensions" ->
-                            m.equals("extensions") || m.equals("activeExtensions");
-                    case "org/spongepowered/asm/mixin/transformer/TargetClassContext" ->
-                            m.equals("mixins");
-                    case "org/spongepowered/asm/mixin/transformer/MixinInfo$State" ->
-                            m.equals("classNode");
-                    default -> false;
-                };
-            }
-            if (member instanceof Method method && cls.equals("org/spongepowered/asm/mixin/transformer/MixinInfo")) {
-                String d = descriptor(method);
-                return m.equals("getState") && d.equals("()Lorg/spongepowered/asm/mixin/transformer/MixinInfo$State;")
-                        || m.equals("remapClassName") && d.equals("(Ljava/lang/String;)Ljava/lang/String;");
-            }
+            if (member instanceof Field field) return realMixinFieldAllowed(field, false);
+            if (member instanceof Method method) return realMixinMethodAllowed(method);
             return false;
         }
 
         /**
          * Exact-class allow-list for {@code MethodHandles#privateLookupIn} into real parent-loaded
          * {@code sponge-mixin} classes (docs/hotspot/sandbox.md, "Reflection and module reads").
-         * Every subsequent {@code Lookup.find*} call is checked by {@link #realMixinLookupAllowed}.
+         * Every subsequent {@code Lookup} call is gated by {@link #realMixinLookupAllowed} /
+         * {@link #realMixinUnreflectAllowed}.
          */
         private boolean isRealMixinLookupTarget(Class<?> target) {
             if (!isRealParentMixinClass(target)) return false;
@@ -870,17 +940,7 @@ public final class Boundary {
             if (!isRealMixinLookupTarget(target)) return false;
             String cls = internal(target);
             if (lookupMethod.equals("findGetter") && args.length == 4 && args[3] instanceof Class<?> fieldType) {
-                String ft = internal(fieldType);
-                return switch (cls) {
-                    case "org/spongepowered/asm/mixin/transformer/ext/Extensions" ->
-                            (member.equals("extensions") || member.equals("activeExtensions"))
-                                    && ft.equals("java/util/List");
-                    case "org/spongepowered/asm/mixin/transformer/TargetClassContext" ->
-                            member.equals("mixins") && ft.equals("java/util/SortedSet");
-                    case "org/spongepowered/asm/mixin/transformer/MixinInfo$State" ->
-                            member.equals("classNode") && ft.equals("org/objectweb/asm/tree/ClassNode");
-                    default -> false;
-                };
+                return isAllowListedMixinField(cls, member, internal(fieldType));
             }
             if (lookupMethod.equals("findSetter") && args.length == 4 && args[3] instanceof Class<?> fieldType) {
                 return cls.equals("org/spongepowered/asm/mixin/transformer/ext/Extensions")
@@ -896,12 +956,55 @@ public final class Boundary {
         }
     }
 
+    private static volatile ClassLoader mixinCodeSourceLoader;
+    private static volatile java.net.URL mixinCodeSourceLocation;
+
+    private static java.net.URL spongeMixinLocation(ClassLoader parent) {
+        if (parent == null) return null;
+        if (mixinCodeSourceLoader == parent && mixinCodeSourceLocation != null) return mixinCodeSourceLocation;
+        try {
+            Class<?> boot = Class.forName("org.spongepowered.asm.launch.MixinBootstrap", false, parent);
+            if (boot.getClassLoader() != parent) return null;
+            var pd = boot.getProtectionDomain();
+            var cs = pd == null ? null : pd.getCodeSource();
+            var loc = cs == null ? null : cs.getLocation();
+            if (loc != null) {
+                mixinCodeSourceLoader = parent;
+                mixinCodeSourceLocation = loc;
+            }
+            return loc;
+        } catch (ClassNotFoundException | SecurityException e) {
+            return null;
+        }
+    }
+
+    private static boolean isAllowListedMixinField(String cls, String fieldName, String fieldTypeInternal) {
+        return switch (cls) {
+            case "org/spongepowered/asm/mixin/transformer/ext/Extensions" ->
+                    (fieldName.equals("extensions") || fieldName.equals("activeExtensions"))
+                            && fieldTypeInternal.equals("java/util/List");
+            case "org/spongepowered/asm/mixin/transformer/TargetClassContext" ->
+                    fieldName.equals("mixins") && fieldTypeInternal.equals("java/util/SortedSet");
+            case "org/spongepowered/asm/mixin/transformer/MixinInfo$State" ->
+                    fieldName.equals("classNode") && fieldTypeInternal.equals("org/objectweb/asm/tree/ClassNode");
+            default -> false;
+        };
+    }
+
     private static Action memberAction(Member m) {
         String name = m instanceof Constructor<?> ? "<init>" : m.getName();
         Class<?> owner = m.getDeclaringClass();
-        if (m instanceof Field && !Policy.internal(internal(owner)) &&
-                !(owner == System.class && consoleField(name))) return Action.PASS;
-        return Policy.direct(internal(owner), name, descriptor(m));
+        String ownerName = internal(owner);
+        if (m instanceof Field field) {
+            if (ownerName.startsWith("org/spongepowered/asm/mixin/")) {
+                return isAllowListedMixinField(ownerName, name, internal(field.getType()))
+                        ? Action.PASS : Action.REFUSE;
+            }
+            if (!Policy.internal(ownerName) && !(owner == System.class && consoleField(name))) {
+                return Action.PASS;
+            }
+        }
+        return Policy.direct(ownerName, name, descriptor(m));
     }
 
     private static boolean consoleField(String name) {

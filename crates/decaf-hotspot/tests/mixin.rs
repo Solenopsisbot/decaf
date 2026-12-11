@@ -5057,6 +5057,19 @@ public class Main {
         f.setAccessible(true);
         kept = f;
     }
+    public static void setReadOnlyMixinsField() throws Exception {
+        Field f = Class.forName("org.spongepowered.asm.mixin.transformer.TargetClassContext")
+                .getDeclaredField("mixins");
+        f.setAccessible(true);
+        f.set(null, null);
+    }
+    public static void setReadOnlyExtensionsField() throws Exception {
+        Extensions ext = (Extensions) ((IMixinTransformer) MixinEnvironment.getDefaultEnvironment()
+                .getActiveTransformer()).getExtensions();
+        Field f = Extensions.class.getDeclaredField("extensions");
+        f.setAccessible(true);
+        f.set(ext, f.get(ext));
+    }
 }"#,
         ),
     ]);
@@ -5078,20 +5091,44 @@ public class Main {
     assert_eq!(report["verdict"], "ran-clean", "{report}");
     assert_eq!(report["unknown_host_call_count"], 0, "{report}");
 
-    for (jar_name, entry) in [
-        ("sa-other-mixin.jar", "sa.Main::otherMixinField"),
-        ("sa-shim.jar", "sa.Main::shimField"),
-        ("sa-standin.jar", "sa.Main::standInOrJdkField"),
-        ("sa-jdk.jar", "sa.Main::otherJdkField"),
+    for (jar_name, entry, expected) in [
+        (
+            "sa-other-mixin.jar",
+            "sa.Main::otherMixinField",
+            "java/lang/reflect/Field#setAccessible(Z)V",
+        ),
+        (
+            "sa-shim.jar",
+            "sa.Main::shimField",
+            "java/lang/reflect/Field#setAccessible(Z)V",
+        ),
+        (
+            "sa-standin.jar",
+            "sa.Main::standInOrJdkField",
+            "java/lang/reflect/Field#setAccessible(Z)V",
+        ),
+        (
+            "sa-jdk.jar",
+            "sa.Main::otherJdkField",
+            "java/lang/reflect/Field#setAccessible(Z)V",
+        ),
+        (
+            "sa-set-mixins.jar",
+            "sa.Main::setReadOnlyMixinsField",
+            "org/spongepowered/asm/mixin/transformer/TargetClassContext#mixins",
+        ),
+        (
+            "sa-set-extensions.jar",
+            "sa.Main::setReadOnlyExtensionsField",
+            "org/spongepowered/asm/mixin/transformer/ext/Extensions#extensions",
+        ),
     ] {
         let bad = make_jar(jar_name, entry);
         let report = rt.launch(&[&bad], "main", true, "");
         assert_eq!(report["verdict"], "refused", "{jar_name}: {report}");
         assert!(
-            report["bridge_refusals"]
-                .to_string()
-                .contains("java/lang/reflect/Field#setAccessible(Z)V"),
-            "{jar_name}: {report}"
+            report["bridge_refusals"].to_string().contains(expected),
+            "{jar_name}: expected {expected} in {report}"
         );
     }
 }
@@ -5185,6 +5222,47 @@ public class Main {
         kept = MethodHandles.privateLookupIn(tcc, MethodHandles.lookup())
                 .findSetter(tcc, "mixins", SortedSet.class);
     }
+    public static void unreflectGetterGenerators() throws Throwable {
+        MethodHandles.Lookup extLookup = MethodHandles.privateLookupIn(Extensions.class, MethodHandles.lookup());
+        kept = extLookup.unreflectGetter(Extensions.class.getDeclaredField("generators"));
+    }
+    public static void unreflectGetterClassNode() throws Throwable {
+        Class<?> tcc = Class.forName("org.spongepowered.asm.mixin.transformer.TargetClassContext");
+        MethodHandles.Lookup tccLookup = MethodHandles.privateLookupIn(tcc, MethodHandles.lookup());
+        kept = tccLookup.unreflectGetter(tcc.getDeclaredField("classNode"));
+    }
+    public static void unreflectSetterMixins() throws Throwable {
+        Class<?> tcc = Class.forName("org.spongepowered.asm.mixin.transformer.TargetClassContext");
+        MethodHandles.Lookup tccLookup = MethodHandles.privateLookupIn(tcc, MethodHandles.lookup());
+        kept = tccLookup.unreflectSetter(tcc.getDeclaredField("mixins"));
+    }
+    public static void unreflectVarHandleMixins() throws Throwable {
+        Class<?> tcc = Class.forName("org.spongepowered.asm.mixin.transformer.TargetClassContext");
+        MethodHandles.Lookup tccLookup = MethodHandles.privateLookupIn(tcc, MethodHandles.lookup());
+        kept = tccLookup.unreflectVarHandle(tcc.getDeclaredField("mixins"));
+    }
+    public static void unreflectVarHandleActiveExtensions() throws Throwable {
+        MethodHandles.Lookup extLookup = MethodHandles.privateLookupIn(Extensions.class, MethodHandles.lookup());
+        kept = extLookup.unreflectVarHandle(Extensions.class.getDeclaredField("activeExtensions"));
+    }
+    public static void lookupInEscape() throws Throwable {
+        MethodHandles.Lookup extLookup = MethodHandles.privateLookupIn(Extensions.class, MethodHandles.lookup());
+        kept = extLookup.in(MixinEnvironment.class);
+    }
+    public static void lookupFindClassEscape() throws Throwable {
+        MethodHandles.Lookup extLookup = MethodHandles.privateLookupIn(Extensions.class, MethodHandles.lookup());
+        kept = extLookup.findClass("org.spongepowered.asm.mixin.transformer.MixinProcessor");
+    }
+    public static void lookupAccessClassEscape() throws Throwable {
+        MethodHandles.Lookup extLookup = MethodHandles.privateLookupIn(Extensions.class, MethodHandles.lookup());
+        kept = extLookup.accessClass(MixinEnvironment.class);
+    }
+    public static void lookupBindEscape() throws Throwable {
+        Extensions ext = (Extensions) ((IMixinTransformer) MixinEnvironment.getDefaultEnvironment()
+                .getActiveTransformer()).getExtensions();
+        MethodHandles.Lookup extLookup = MethodHandles.privateLookupIn(Extensions.class, MethodHandles.lookup());
+        kept = extLookup.bind(ext, "getActiveExtensions", MethodType.methodType(List.class));
+    }
 }"#,
         ),
     ]);
@@ -5231,6 +5309,51 @@ public class Main {
             "pl-disallowed-setter.jar",
             "pl.Main::disallowedMixinSetter",
             "org/spongepowered/asm/mixin/transformer/TargetClassContext#mixins",
+        ),
+        (
+            "pl-unreflect-generators.jar",
+            "pl.Main::unreflectGetterGenerators",
+            "org/spongepowered/asm/mixin/transformer/ext/Extensions#generators",
+        ),
+        (
+            "pl-unreflect-classnode.jar",
+            "pl.Main::unreflectGetterClassNode",
+            "org/spongepowered/asm/mixin/transformer/TargetClassContext#classNode",
+        ),
+        (
+            "pl-unreflect-setter-mixins.jar",
+            "pl.Main::unreflectSetterMixins",
+            "org/spongepowered/asm/mixin/transformer/TargetClassContext#mixins",
+        ),
+        (
+            "pl-unreflect-vh-mixins.jar",
+            "pl.Main::unreflectVarHandleMixins",
+            "org/spongepowered/asm/mixin/transformer/TargetClassContext#mixins",
+        ),
+        (
+            "pl-unreflect-vh-active.jar",
+            "pl.Main::unreflectVarHandleActiveExtensions",
+            "org/spongepowered/asm/mixin/transformer/ext/Extensions#activeExtensions",
+        ),
+        (
+            "pl-lookup-in.jar",
+            "pl.Main::lookupInEscape",
+            "java/lang/invoke/MethodHandles$Lookup#in(",
+        ),
+        (
+            "pl-lookup-findclass.jar",
+            "pl.Main::lookupFindClassEscape",
+            "java/lang/invoke/MethodHandles$Lookup#findClass(",
+        ),
+        (
+            "pl-lookup-accessclass.jar",
+            "pl.Main::lookupAccessClassEscape",
+            "java/lang/invoke/MethodHandles$Lookup#accessClass(",
+        ),
+        (
+            "pl-lookup-bind.jar",
+            "pl.Main::lookupBindEscape",
+            "org/spongepowered/asm/mixin/transformer/ext/Extensions#getActiveExtensions",
         ),
     ] {
         let bad = make_jar(jar_name, entry);
