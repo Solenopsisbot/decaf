@@ -15,7 +15,7 @@
 use super::*;
 use crate::hash_collections::TableKind;
 use crate::mod_count::ModVerdict;
-use crate::object_methods::{self, Equality};
+use crate::object_methods::Equality;
 
 const FUNCTION_IFACE: &str = "java/util/function/Function";
 const FUNCTION_DESC: &str = "(Ljava/lang/Object;)Ljava/lang/Object;";

@@ -416,6 +416,30 @@ impl<H: Host> Runtime<'_, H> {
         Ok(())
     }
 
+    /// `HashMap.removeNode(hash(key), key)`'s search: the bin is walked in order and
+    /// `key.equals(k)` runs for every earlier node of equal hash, so a jar key's `equals` is
+    /// called as the JDK calls it (`table_lookup`). `Ok(None)` when running those `equals`
+    /// counted a call: the walk's answer is then not Java's.
+    pub(crate) fn remove_node_walk(
+        &mut self,
+        table: &HashTable,
+        key: &Value,
+    ) -> Result<Option<String>, NativeError> {
+        let item = collection_item_marker(key);
+        let Some(stored) = table.stored_hash(&item) else {
+            return Ok(Some(item));
+        };
+        let counted = self.host.counted_unknown_calls();
+        let walked = self.table_lookup(table, key, Some(hash_table::spread(stored)))?;
+        if self.host.counted_unknown_calls() > counted {
+            return Ok(None);
+        }
+        Ok(Some(match walked {
+            Lookup::Found(node) => collection_item_marker(&node),
+            _ => item,
+        }))
+    }
+
     /// `HashMap.getNode`'s search for `key`, whose `hashCode()` is `hash`,
     /// calling `key.equals(k)` for each same-hash node of its bin in order.
     pub(crate) fn table_lookup(
@@ -1867,46 +1891,16 @@ impl<H: Host> Runtime<'_, H> {
                 }
             }
             let mut table = self.take_table(marker, kind);
-            let item = collection_item_marker(element);
-
-            // HashMap.removeNode re-walks the bin, calling key.equals for each earlier node.
-            // We must use run_checked_callback so equals calls go through the callback mechanism.
-            let node = match table.stored_hash(&item) {
-                Some(stored_hash) => {
-                    let hash = hash_table::spread(stored_hash);
-                    // Walk the bin and check each node with matching hash using run_checked_callback.
-                    let mut found_node = None;
-                    for candidate in table.candidates(hash) {
-                        if object_methods::identical(&candidate, element) {
-                            found_node = Some(collection_item_marker(&candidate));
-                            break;
-                        }
-                        // Call equals through run_checked_callback to handle jar methods correctly.
-                        if *element != Value::Ref(None) {
-                            match self.run_checked_callback(
-                                "java/lang/Object",
-                                "equals",
-                                "(Ljava/lang/Object;)Z",
-                                element,
-                                std::slice::from_ref(&candidate),
-                            )? {
-                                crate::map_compute::CallbackOutcome::Exact(Value::Int(flag))
-                                    if flag != 0 =>
-                                {
-                                    found_node = Some(collection_item_marker(&candidate));
-                                    break;
-                                }
-                                crate::map_compute::CallbackOutcome::Exact(_) => {}
-                                crate::map_compute::CallbackOutcome::Counted => {
-                                    self.host.store_hash_table(marker, table);
-                                    return self.count_and_taint_collection(counted, receiver);
-                                }
-                            }
-                        }
-                    }
-                    found_node.unwrap_or_else(|| item.clone())
+            let node = match self.remove_node_walk(&table, element) {
+                Ok(Some(node)) => node,
+                Ok(None) => {
+                    self.host.store_hash_table(marker, table);
+                    return self.count_and_taint_collection(counted, receiver);
                 }
-                None => collection_item_marker(element),
+                Err(error) => {
+                    self.host.store_hash_table(marker, table);
+                    return Err(error);
+                }
             };
             table.remove(&node);
             self.host.store_hash_table(marker, table);

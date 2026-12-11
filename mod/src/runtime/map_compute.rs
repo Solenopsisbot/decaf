@@ -1049,16 +1049,35 @@ impl<H: Host> Runtime<'_, H> {
             }
             // Remove `key` from backing map and keep secondary structures in sync.
             let mut live = self.collection_elements(&map)?;
+
+            // For HashMap/LinkedHashMap, use bin-walking logic like HashMap.removeNode.
+            // For other map types, use simple position-based removal.
+            let node_marker = if is_hash {
+                match self.host.take_hash_table(source_marker) {
+                    Some(table) => {
+                        let walked = self.remove_node_walk(&table, key);
+                        self.host.store_hash_table(source_marker, table);
+                        match walked? {
+                            Some(node) => node,
+                            None => return self.count_and_taint_collection(r, &map),
+                        }
+                    }
+                    None => item_marker.clone(),
+                }
+            } else {
+                item_marker.clone()
+            };
+
             if let Some(pos) = live
                 .chunks(2)
-                .position(|pair| collection_item_marker(&pair[0]) == item_marker)
+                .position(|pair| collection_item_marker(&pair[0]) == node_marker)
             {
                 self.host
                     .entries_before_call(source_marker, "removeIf", &[]);
                 live.drain(pos * 2..pos * 2 + 2);
                 self.host.replace_mutable_collection(&map, live);
                 if is_hash && let Some(mut table) = self.host.take_hash_table(source_marker) {
-                    table.remove(&item_marker);
+                    table.remove(&node_marker);
                     table.synced = None;
                     table.positions = None;
                     self.host.store_hash_table(source_marker, table);

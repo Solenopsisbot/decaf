@@ -41,25 +41,23 @@ fn every_row() {
     assert_eq!((rows.as_str(), unknown.as_str()), (ORACLE, "[]"));
 }
 
-/// Cases the oracle does not show: a `TreeMap`'s key set, a hash map whose key order is unknown
-/// (identity hashes), and an access-ordered `LinkedHashMap`. The call is counted, not answered.
+/// Cases the oracle does not show: a hash map whose key order is unknown (identity hashes) and an
+/// access-ordered `LinkedHashMap`. The call is counted, not answered. (A `TreeMap`'s key set is
+/// answered exactly: `tree_map_key_set_remove_if_is_exact`.)
 const COUNTED: &str = r#"package demo;
 import java.util.*;
 public class Probe {
-  public static String treeMap() {
-    Map<String, Integer> m = new TreeMap<>();
-    m.put("a", 1); m.put("b", 2);
-    return String.valueOf(m.keySet().removeIf(k -> k.equals("a")));
-  }
   public static String identityKeys() {
     Map<Object, Integer> m = new HashMap<>();
     m.put(new Object(), 1); m.put(new Object(), 2);
-    return String.valueOf(m.keySet().removeIf(k -> true));
+    m.keySet().removeIf(k -> true);
+    return "ran";
   }
   public static String accessOrder() {
     Map<String, Integer> m = new LinkedHashMap<>(16, 0.75f, true);
     m.put("a", 1); m.put("b", 2);
-    return String.valueOf(m.keySet().removeIf(k -> k.equals("a")));
+    m.keySet().removeIf(k -> k.equals("a"));
+    return "ran";
   }
 }
 "#;
@@ -70,9 +68,10 @@ fn counted_key_sets_stay_counted() {
         "hash-keyset-remove-if-counted",
         &[("demo/Probe.java", COUNTED)],
     );
-    for method in ["treeMap", "identityKeys", "accessOrder"] {
+    // The probe does not use the counted result (a run that does stops with `UnknownValueUsed`).
+    for method in ["identityKeys", "accessOrder"] {
         let mut host = fixture.jar.seed_host(StdHost::new());
-        fixture.text_on(&mut host, method);
+        assert_eq!(fixture.text_on(&mut host, method), "ran", "{method}");
         let counted = host.unknown_host_calls();
         assert!(
             counted.iter().any(|(call, n)| call
@@ -83,12 +82,60 @@ fn counted_key_sets_stay_counted() {
     }
 }
 
+/// A `TreeMap`'s key set is answered exactly (upstream's `map_view_remove_if`): the predicate runs
+/// in key order, each removal is the map's, and a predicate that changes the map makes the next
+/// step throw. Each row is what Java 25 prints.
+const TREE: &str = r#"package demo;
+import java.util.*;
+public class Probe {
+  public static String treeMap() {
+    Map<String, Integer> m = new TreeMap<>();
+    m.put("a", 1); m.put("b", 2);
+    return String.valueOf(m.keySet().removeIf(k -> k.equals("a")));
+  }
+  public static String treeMapState() {
+    Map<String, Integer> m = new TreeMap<>();
+    for (int i = 5; i >= 0; i--) m.put("k" + i, i);
+    StringBuilder seen = new StringBuilder();
+    boolean r = m.keySet().removeIf(k -> { seen.append(k).append(' '); return m.get(k) % 2 == 1; });
+    return r + "|" + m + "|" + seen;
+  }
+  public static String treeMapChanged() {
+    Map<String, Integer> m = new TreeMap<>();
+    for (int i = 0; i < 4; i++) m.put("k" + i, i);
+    StringBuilder seen = new StringBuilder();
+    try {
+      m.keySet().removeIf(k -> { seen.append(k).append(' '); m.put("zz", 1); return false; });
+      return "no throw";
+    } catch (ConcurrentModificationException e) {
+      return "CME|" + m + "|" + seen;
+    }
+  }
+}
+"#;
+
+#[test]
+fn tree_map_key_set_remove_if_is_exact() {
+    let fixture = Fixture::build("hash-keyset-remove-if-tree", &[("demo/Probe.java", TREE)]);
+    let cases = [
+        ("treeMap", "true"),
+        ("treeMapState", "true|{k0=0, k2=2, k4=4}|k0 k1 k2 k3 k4 k5 "),
+        ("treeMapChanged", "CME|{k0=0, k1=1, k2=2, k3=3, zz=1}|k0 "),
+    ];
+    for (method, want) in cases {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        assert_eq!(fixture.text_on(&mut host, method), want, "{method}");
+        assert!(host.unknown_host_calls().is_empty(), "{method}");
+    }
+}
+
 /// A `Predicate.test` the run cannot answer (its body calls `Thread.holdsLock`, which the host
 /// counts and answers `false`) is not "false": Java may have removed that key and the later ones.
 /// The whole `removeIf` is counted and the walk stops at the test: no later key is tested
 /// (`calls`), and what was removed before it stays removed (each of those tests was exact), so
 /// the rows below are the run's state at the stop, not Java's: Java would run on. The map is
-/// unknown to the run after a counted `removeIf`.
+/// unknown to the run after a counted `removeIf`. The probes do not use the counted `removeIf`
+/// result (a run that does stops with `UnknownValueUsed`), only state that is still known.
 const COUNTED_TESTS: &str = r#"package demo;
 import java.util.*;
 public class Probe {
@@ -97,39 +144,39 @@ public class Probe {
     Map<String, Integer> m = new HashMap<>();
     m.put("k0", 0); m.put("k1", 1); m.put("k2", 2);
     int[] calls = {0};
-    boolean r = m.keySet().removeIf(k -> { calls[0]++; return Thread.holdsLock(k) || true; });
-    return r + "|" + m + "|" + calls[0];
+    m.keySet().removeIf(k -> { calls[0]++; return Thread.holdsLock(k) || true; });
+    return m + "|" + calls[0];
   }
   /// `k0` is selected exactly (removed), then `k1`'s test is counted: `k2` is never tested.
   public static String afterRemoval() {
     Map<String, Integer> m = new HashMap<>();
     m.put("k0", 0); m.put("k1", 1); m.put("k2", 2);
     int[] calls = {0};
-    boolean r = m.keySet().removeIf(k -> {
+    m.keySet().removeIf(k -> {
       calls[0]++;
       return k.equals("k0") || Thread.holdsLock(k) || true;
     });
-    return r + "|" + m + "|" + calls[0];
+    return m + "|" + calls[0];
   }
   public static String linkedMap() {
     Map<String, Integer> m = new LinkedHashMap<>();
     m.put("k0", 0); m.put("k1", 1); m.put("k2", 2);
     int[] calls = {0};
-    boolean r = m.keySet().removeIf(k -> {
+    m.keySet().removeIf(k -> {
       calls[0]++;
       return k.equals("k0") || Thread.holdsLock(k) || true;
     });
-    return r + "|" + m + "|" + calls[0];
+    return m + "|" + calls[0];
   }
   public static String hashSet() {
     Set<String> s = new HashSet<>();
     s.add("k0"); s.add("k1"); s.add("k2");
     int[] calls = {0};
-    boolean r = s.removeIf(k -> {
+    s.removeIf(k -> {
       calls[0]++;
       return k.equals("k0") || Thread.holdsLock(k) || true;
     });
-    return r + "|" + s + "|" + calls[0];
+    return s + "|" + calls[0];
   }
   /// A predicate that never reaches a counted call is still exact.
   public static String answered() {
@@ -151,10 +198,10 @@ fn counted_predicate_tests_count_the_remove_if() {
     let owner = "java/util/Set#removeIf(Ljava/util/function/Predicate;)Z";
     let set = "java/util/Collection#removeIf(Ljava/util/function/Predicate;)Z";
     let cases = [
-        ("firstTest", "false|{k0=0, k1=1, k2=2}|1", Some(owner)),
-        ("afterRemoval", "true|{k1=1, k2=2}|2", Some(owner)),
-        ("linkedMap", "true|{k1=1, k2=2}|2", Some(owner)),
-        ("hashSet", "true|[k1, k2]|2", Some(set)),
+        ("firstTest", "{k0=0, k1=1, k2=2}|1", Some(owner)),
+        ("afterRemoval", "{k1=1, k2=2}|2", Some(owner)),
+        ("linkedMap", "{k1=1, k2=2}|2", Some(owner)),
+        ("hashSet", "[k1, k2]|2", Some(set)),
         ("answered", "true|{k0=0, k2=2}|3", None),
     ];
     for (method, rows, counted_removal) in cases {
