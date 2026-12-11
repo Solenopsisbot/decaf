@@ -64,8 +64,22 @@ fn counted_key_sets_stay_counted() {
         &[("demo/Probe.java", COUNTED)],
     );
     let mut host = fixture.jar.seed_host(StdHost::new());
-    // The probe does not use the counted result, so the run ends; what it counted is the point.
-    assert_eq!(fixture.text_on(&mut host, "identityKeys"), "ran");
+    let error = fixture
+        .jar
+        .invoke_method_with_args(
+            "demo/Probe",
+            "identityKeys",
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        )
+        .expect_err("the removeIf used a counted key set")
+        .to_string();
+    assert!(
+        error.contains("unknown value from counted host call java/util/Map#keySet()"),
+        "{error}"
+    );
     let counted = host.unknown_host_calls();
     assert!(
         counted
@@ -302,7 +316,7 @@ fn counted_remove_if_leaves_the_map_unknown() {
         &[("demo/Probe.java", COUNTED_TESTS)],
     );
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let error = fixture
+    let answer = fixture
         .jar
         .invoke_method_with_args(
             "demo/Probe",
@@ -312,10 +326,11 @@ fn counted_remove_if_leaves_the_map_unknown() {
             &[],
             &mut host,
         )
-        .expect_err("the unknown map was used")
-        .to_string();
+        .expect("the run ends with the unknown value");
+    // Not the text `{k0=0, k1=1}` (or Java's `{}`): the host's marker for the counted call.
+    let answer = format!("{answer:?}");
     assert!(
-        error.contains("unknown value from counted host call java/lang/String#valueOf"),
-        "{error}"
+        answer.contains("UnknownValue") && answer.contains("valueOf"),
+        "{answer}"
     );
 }
