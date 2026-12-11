@@ -1,0 +1,2 @@
+10000/For input string: "bad-config"
+java.lang.IllegalStateException: outer/true/java.lang.NumberFormatException: For input string: "bad-config"/true/observe

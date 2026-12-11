@@ -34,13 +34,23 @@
 //! that merely spells a live marker keeps that object alive; that is the only
 //! imprecision, and it errs on the side of keeping.
 //!
+//! The recipe model's rows (stacks, templates, component patches: `recipe_models.rs`) are
+//! host state an embedder may hold, so they are roots, except the ones made inside a transient
+//! scope ([`StdHost::begin_transient_rows`]: a client draw, a server item hook), which are
+//! objects like any other once the scope closes.
+//!
+//! Collection is linear in what it traces: each object's fields are a range of the sorted
+//! field table, and the Kotlin lazy states a text keeps are found with one automaton pass over
+//! the text ([`LazyHolders`]), not a walk of every field per text (#609 round 4 bug 1).
+//!
 //! The heap is bounded after collection ([`MAX_RESIDENT_FIELDS`],
 //! [`MAX_RESIDENT_ARRAYS`], [`MAX_RESIDENT_BYTES`]); a store over a bound is
 //! refused with an error that names it, so the callback that grew it fails
 //! instead of the server running out of memory.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::fx_hash::{FxHashMap, FxHashSet};
 use crate::{Host, NativeError, Runtime, StdHost, Value, game_hooks::GAME_OBJECT_PREFIX};
 
 /// Instance fields one jar's resident heap may keep after collection.
@@ -54,6 +64,13 @@ pub(crate) const MAX_RESIDENT_BYTES: usize = 32 << 20;
 /// the next store collects it. Small heaps collect rarely; a large one at most
 /// every time it doubles, so a store costs amortised O(1) per entry.
 const COLLECT_SLACK: usize = 1024;
+
+/// Bitmask flags persisted on [`JavaHeap`] so hot-path guards skip `BTreeMap`
+/// lookups when a feature has never been constructed on this heap.
+pub(crate) const HEAP_FLAG_GUAVA_MULTIMAP: u8 = 1 << 0;
+pub(crate) const HEAP_FLAG_GUAVA_BIMAP: u8 = 1 << 1;
+pub(crate) const HEAP_FLAG_GUAVA_TYPE_TOKEN: u8 = 1 << 2;
+pub(crate) const HEAP_FLAG_UNCERTAIN_COLLECTION: u8 = 1 << 3;
 
 /// The instance state a jar's invocations built, kept between them.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -73,9 +90,15 @@ pub struct JavaHeap {
     pub(crate) next_array: usize,
     /// Entries the last collection kept, the baseline of the next trigger.
     live: usize,
+    /// Collections this host's heap has had ([`StdHost::collection_count`]).
+    collections: usize,
+    /// What the last collection walked and kept ([`StdHost::last_collection`]).
+    last: Option<CollectionStats>,
     /// Texts the storing caller holds outside the host (the game-hook tier's
     /// fields on game objects), roots of this store's collection only.
     roots: Vec<String>,
+    /// Feature-presence flags (`HEAP_FLAG_*`) accumulated on this heap.
+    pub(crate) heap_flags: u8,
 }
 
 impl JavaHeap {
@@ -102,6 +125,30 @@ impl JavaHeap {
     }
 }
 
+/// What one collection walked and kept ([`StdHost::last_collection`]): a diagnostic for
+/// embedders and probes. Nothing reads it to decide anything.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CollectionStats {
+    /// Entries ([`StdHost::heap_entry_counts`] summed) when the collection started.
+    pub entries_before: usize,
+    /// Entries it kept.
+    pub entries_after: usize,
+    /// Root texts the trace started from.
+    pub roots: usize,
+    /// Collectable markers it indexed (every object it could free).
+    pub markers: usize,
+    /// Wall time the collection took.
+    pub elapsed: std::time::Duration,
+}
+
+/// An open transient scope of recipe-model rows ([`StdHost::begin_transient_rows`]); close it with
+/// [`StdHost::end_transient_rows`].
+#[must_use = "a transient scope seals its rows only when it is closed"]
+#[derive(Debug)]
+pub struct TransientRows {
+    depth: usize,
+}
+
 /// A position in a host's call log ([`StdHost::invocations`] and its method
 /// list, posted events), to roll back what one callback logged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +156,7 @@ pub struct CallLogMark {
     calls: usize,
     invocations: usize,
     posted_events: usize,
+    last_method: Option<usize>,
 }
 
 impl StdHost {
@@ -123,6 +171,7 @@ impl StdHost {
             calls: self.calls.len(),
             invocations: self.invocations.len(),
             posted_events: self.posted_events.len(),
+            last_method: self.call_context.as_ref().and_then(|context| context.last),
         }
     }
 
@@ -130,6 +179,11 @@ impl StdHost {
     /// callbacks every tick; their calls are not registrations, and keeping
     /// them would grow the log (and the heap's roots) without bound.
     pub fn rewind_call_log(&mut self, mark: CallLogMark) {
+        if mark.calls <= self.calls.len()
+            && let Some(context) = &mut self.call_context
+        {
+            context.last = mark.last_method.filter(|_| mark.calls != 0);
+        }
         self.calls.truncate(mark.calls);
         self.invocations.truncate(mark.invocations);
         self.posted_events.truncate(mark.posted_events);
@@ -190,6 +244,12 @@ impl StdHost {
         self.cached_collections.len()
     }
 
+    /// How many sub-lists the host keeps a class for (`List.subList`'s `getClass`): each as long
+    /// as its list, so this follows the live sub-lists, not how many a jar made.
+    pub fn sub_list_class_count(&self) -> usize {
+        self.sub_list_class_names.len()
+    }
+
     /// How many `Map.Entry` objects the host keeps (`host_map_entry.rs`): each as long as
     /// something reaches it, so this follows the live entries, not how many a jar walked.
     pub fn map_entry_count(&self) -> usize {
@@ -215,11 +275,79 @@ impl StdHost {
         self.block_states.len()
     }
 
+    /// Open a transient scope: every stack, template, component patch and other recipe-model row
+    /// made from now until the scope closes ([`Self::end_transient_rows`]), by the embedder's
+    /// calls or by the jar's code, becomes an ordinary object of the heap collector when the
+    /// outermost scope closes, kept only while something reaches it, rather than a root for the
+    /// host's life.
+    ///
+    /// While a scope is open its rows are roots, as every row was before scopes: the embedder
+    /// can hold any value it was handed between its calls inside the scope, and a collection
+    /// in between (every call's store may collect) frees none of them. The embedder promises
+    /// not to hold one after the scope closes, except through [`Self::retain`] (or the jar's own
+    /// roots, which the collector sees). That holds for a call whose answer the embedder turns
+    /// into its own data before it returns: a client draw (a model property's number, an item
+    /// bar, a tooltip image's draws) and a server click, use or destroy, whose stacks become
+    /// game stacks. Rows made outside any scope stay roots.
+    ///
+    /// Scopes nest; only the outermost close seals. A scope that is never closed (an embedder
+    /// that unwound past it) leaves its rows roots: as before scopes, never a missed root.
+    pub fn begin_transient_rows(&mut self) -> TransientRows {
+        TransientRows {
+            depth: self.recipes.enter_transient(),
+        }
+    }
+
+    /// Close the scope `scope` opened ([`Self::begin_transient_rows`]).
+    pub fn end_transient_rows(&mut self, scope: TransientRows) {
+        self.recipes.leave_transient(scope.depth);
+    }
+
+    /// Run `body` in a transient scope ([`Self::begin_transient_rows`]), closed however `body`
+    /// ends, a panic included.
+    pub fn with_transient_rows<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+        let scope = self.begin_transient_rows();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(self)));
+        self.end_transient_rows(scope);
+        match result {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    /// How many recipe-model rows (stacks, templates, patches, ...) the host keeps, and how
+    /// many of them are collectable ([`Self::with_transient_rows`]).
+    pub fn recipe_row_counts(&self) -> (usize, usize) {
+        (
+            self.recipes.entry_count(),
+            self.recipes.collectable_rows.len(),
+        )
+    }
+
     pub(crate) fn take_resident_heap(&mut self) -> JavaHeap {
-        let live = self.heap.live;
+        let (live, collections) = (self.heap.live, self.heap.collections);
+        let last = self.heap.last.take();
         let heap = std::mem::take(&mut self.heap);
         self.heap.live = live;
+        self.heap.collections = collections;
+        self.heap.last = last;
         heap
+    }
+
+    /// What the last collection walked and kept, if one ran.
+    pub fn last_collection(&self) -> Option<&CollectionStats> {
+        self.heap.last.as_ref()
+    }
+
+    /// Each table the collection trigger counts ([`heap_entries`]), by name, as it stands now.
+    pub fn heap_entry_counts(&self) -> Vec<(&'static str, usize)> {
+        heap_entry_counts(&self.heap, self).to_vec()
+    }
+
+    /// How many collections this host's resident heap has had: what a test checks to know the
+    /// collector ran, rather than how long something took.
+    pub fn collection_count(&self) -> usize {
+        self.heap.collections
     }
 
     /// Keep `heap` as this host's resident heap, collecting it first when it
@@ -228,6 +356,8 @@ impl StdHost {
     /// fails the callback that grew it.
     pub(crate) fn store_resident_heap(&mut self, mut heap: JavaHeap) -> Result<(), NativeError> {
         heap.live = self.heap.live;
+        heap.collections = self.heap.collections;
+        heap.last = self.heap.last.take();
         let roots = std::mem::take(&mut heap.roots);
         let entries = heap_entries(&heap, self);
         // Collect once the heap doubled past what the last collection kept
@@ -240,8 +370,17 @@ impl StdHost {
             && (entries > heap.live.saturating_mul(2).saturating_add(COLLECT_SLACK)
                 || over_count_guard(&heap))
         {
-            collect(&mut heap, self, &roots);
+            let started = std::time::Instant::now();
+            let (root_count, markers) = collect(&mut heap, self, &roots);
+            heap.collections += 1;
             heap.live = heap_entries(&heap, self);
+            heap.last = Some(CollectionStats {
+                entries_before: entries,
+                entries_after: heap.live,
+                roots: root_count,
+                markers,
+                elapsed: started.elapsed(),
+            });
             let bytes = heap_bytes(&heap, self);
             self.heap = heap;
             if bytes > MAX_RESIDENT_BYTES {
@@ -269,7 +408,7 @@ impl StdHost {
     /// is listed, including bootstrap-only ones.
     fn root_texts<'a>(&'a self, out: &mut Vec<&'a str>) {
         fn value<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
-            out.extend(value_texts(value));
+            visit_value_texts(value, |t| out.push(t));
         }
         for field in self.persistent_static_fields.values() {
             value(field, out);
@@ -285,7 +424,7 @@ impl StdHost {
         // what any call left with the host lives in a table listed here (or
         // keyed by its object, `keyed_texts`). Rooting the whole log kept
         // every object a jar ever made alive (#197).
-        for invocation in &self.invocations {
+        for invocation in self.invocations.run_values() {
             if !crate::events::read_back_call(&invocation.method) {
                 continue;
             }
@@ -316,7 +455,7 @@ impl StdHost {
             values.iter().for_each(|item| value(item, out));
         }
         self.posted_events
-            .iter()
+            .run_values()
             .for_each(|event| value(event, out));
         for registration in &self.payload_registrations {
             value(&registration.mod_id, out);
@@ -344,6 +483,16 @@ impl StdHost {
         out.extend(self.payload_bytes.keys().map(String::as_str));
         out.extend(self.packet_types.keys().map(String::as_str));
         out.extend(self.item_property_builders.keys().map(String::as_str));
+        // The data component values a builder holds (`component:<type>` settings, the
+        // `ItemLore` of `Item.Properties.component(LORE, ..)`): a builder keeps what it was
+        // given, as `Item.Properties`' component map does, until its item is declared.
+        out.extend(
+            self.item_property_builders
+                .values()
+                .flat_map(|builder| builder.iter())
+                .filter(|(key, value)| key.starts_with("component:") && !value.is_empty())
+                .map(|(_, value)| value.as_str()),
+        );
         // Per-block metadata (`block_property_builders`, `block_copied_properties`,
         // `block_state_properties`, `state_definition_builders`, `block_default_states`,
         // `unknown_block_state_definitions`) and canonical `block_states` are traced and
@@ -378,6 +527,7 @@ impl StdHost {
         // a `DeferredRegister`'s values) and the JDK's shared empties.
         self.constructed_entrypoints
             .values()
+            .flat_map(BTreeMap::values)
             .for_each(|held| value(held, out));
         for (key, held) in &self.deferred_registers {
             out.push(key);
@@ -393,26 +543,49 @@ impl StdHost {
         self.recipes.root_texts(out);
         // Active block-use state and open-menu effects.
         self.block_use.root_texts(out);
+        // Game constants the models made as jar objects (`Vec2.ZERO`, `MobCategory.CREATURE`):
+        // static finals, never unreachable, so their heap numbers are never freed (#669).
+        self.vec2.root_texts(out);
+        self.tool_material.root_texts(out);
+        self.entity_registration.root_texts(out);
         // Seeded `Level.random` handles kept per dimension (`level_sound.rs`).
         for held in self.level_sound.level_random_handles.values() {
             value(held, out);
         }
+        // Host subsystems whose values and object keys are walked directly rather
+        // than `Debug`-formatted into temporary strings.
+        self.neoforge_bus.root_texts(out);
+        self.threads.root_texts(out);
+        for req in &self.capability_requests {
+            out.push(req.owner.as_str());
+            out.push(req.capability.as_str());
+            if let Some(pos) = &req.position {
+                out.push(pos.as_str());
+            }
+            if let Some(side) = &req.side {
+                out.push(side.as_str());
+            }
+        }
+        self.client.root_texts(out);
+        if let Some(firing) = &self.game_event {
+            firing.root_texts(out);
+        }
+        for container in &self.fabric_entrypoint_containers {
+            out.push(container.class.as_str());
+        }
+        self.content_builders.root_texts(out);
+        for row in &self.holder_rows {
+            out.push(row.register.as_str());
+            if let Some((registry, _)) = &row.id {
+                value(registry, out);
+            }
+        }
     }
 
-    /// The host's own state that may name a jar object without a table this
-    /// module reads field by field: each one's whole `Debug` text, scanned
-    /// for markers as a root (keeping too much, never too little).
+    /// Root texts that live behind interior mutability (`ImcHandle`'s shared bus)
+    /// and must be copied out as owned strings while tracing.
     fn opaque_root_texts(&self, out: &mut Vec<String>) {
-        out.push(format!("{:?}", self.neoforge_bus));
-        out.push(format!("{:?}", self.imc));
-        out.push(format!("{:?}", self.threads));
-        out.push(format!("{:?}", self.levels));
-        out.push(format!("{:?}", self.capability_requests));
-        out.push(format!("{:?}", self.client));
-        out.push(format!("{:?}", self.game_event));
-        out.push(format!("{:?}", self.fabric_entrypoint_containers));
-        out.push(format!("{:?}", self.content_builders));
-        out.push(format!("{:?}", self.holder_rows));
+        self.imc.root_texts_owned(out);
     }
 
     /// What the host keeps for the object `marker` in a table keyed by it: a
@@ -420,55 +593,98 @@ impl StdHost {
     /// guard, a comparator, a reference's referent, a throwable's cause, a
     /// collection's layout. Edges from `marker` when it is collectable,
     /// roots when not.
-    fn keyed_texts(&self, marker: &str, out: &mut Vec<String>) {
-        fn push(entry: Option<&impl std::fmt::Debug>, out: &mut Vec<String>) {
-            if let Some(entry) = entry {
-                out.push(format!("{entry:?}"));
+    fn keyed_root_texts<'a>(&'a self, marker: &str, out: &mut Vec<&'a str>) {
+        fn push_val<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+            visit_value_texts(value, |t| out.push(t));
+        }
+        if let Some(s) = self.io_paths.get(marker) {
+            out.push(s.as_str());
+        }
+        if let Some(s) = self.set_from_map_views.get(marker) {
+            out.push(s.as_str());
+        }
+        if let Some(Some(s)) = self.unmodifiable_collections.get(marker) {
+            out.push(s.as_str());
+        }
+        if let Some((s, _)) = self.reversed_views.get(marker) {
+            out.push(s.as_str());
+        }
+        if let Some(v) = self.synchronized_views.get(marker) {
+            push_val(v, out);
+        }
+        if let Some(s) = self.view_copies.get(marker) {
+            out.push(s.as_str());
+        }
+        if let Some(link) = self.sub_lists.get(marker) {
+            out.push(link.parent());
+        }
+        if let Some(s) = self.iterator_sources.get(marker) {
+            out.push(s.as_str());
+        }
+        if let Some(v) = self.iterator_last.get(marker) {
+            push_val(v, out);
+        }
+        if let Some(iter) = self.list_iterators.get(marker) {
+            push_val(iter.source(), out);
+            for v in iter.snapshot_values() {
+                push_val(v, out);
             }
         }
-        push(self.io_paths.get(marker), out);
-        push(self.set_from_map_views.get(marker), out);
-        push(self.unmodifiable_collections.get(marker), out);
-        push(self.reversed_views.get(marker), out);
-        push(self.synchronized_views.get(marker), out);
-        push(self.view_copies.get(marker), out);
-        push(self.sub_lists.get(marker), out);
-        push(self.iterator_sources.get(marker), out);
-        push(self.iterator_last.get(marker), out);
-        push(self.list_iterators.get(marker), out);
-        push(self.iterator_guards.get(marker), out);
-        push(self.collection_comparators.get(marker), out);
-        push(self.references.get(marker), out);
-        if self.random_sources.contains_key(marker) {
-            out.push(format!("{:?}", self.random_sources.get(marker)));
+        if let Some(guard) = self.iterator_guards.get(marker) {
+            guard.root_texts(out);
         }
-        push(self.throwable_causes.get(marker), out);
-        push(self.throwable_suppressed.get(marker), out);
-        push(self.hash_tables.get(marker), out);
-        push(self.red_black_trees.get(marker), out);
-        push(self.probe_tables.get(marker), out);
-        push(self.block_items.get(marker), out);
-        push(self.state_definition_builders.get(marker), out);
-        // An `Arrays.asList` view's array, which its `get`/`set` work on, and
-        // the view an iterator over one follows.
-        push(self.array_view_array(marker), out);
-        push(self.array_view_of_iterator(marker), out);
-        if self.render_objects.contains_key(marker) {
-            out.push(marker.to_owned());
+        if let Some(v) = self.collection_comparators.get(marker) {
+            push_val(v, out);
         }
-        push(self.ranged_attributes.get(marker), out);
-        if let Some(text) = crate::menu_models::keyed_text(&self.menu_states, marker) {
-            out.push(text);
+        if let Some(v) = self.references.get(marker) {
+            push_val(v, out);
         }
-        if let Some(text) = self.block_use.keyed_text(marker) {
-            out.push(text);
+        if let Some(Some(v)) = self.throwable_causes.get(marker) {
+            push_val(v, out);
         }
-        if let Some(lines) = self.tooltip_sinks.get(marker) {
-            out.push(marker.to_owned());
+        if let Some(list) = self.throwable_suppressed.get(marker) {
+            for v in list {
+                push_val(v, out);
+            }
+        }
+        if let Some(table) = self.hash_tables.get(marker) {
+            table.root_texts(out);
+        }
+        if let Some(tree) = self.red_black_trees.get(marker) {
+            tree.root_texts(out);
+        }
+        if let Some(table) = self.probe_tables.get(marker) {
+            table.root_texts(out);
+        }
+        if let Some(v) = self.block_items.get(marker) {
+            push_val(v, out);
+        }
+        if let Some(v) = self.item_lores.get(marker) {
+            push_val(v, out);
+        }
+        if let Some(s) = self.state_definition_builders.get(marker) {
+            out.push(s.as_str());
+        }
+        if let Some(s) = self.array_view_array(marker) {
+            out.push(s);
+        }
+        if let Some(s) = self.array_view_of_iterator(marker) {
+            out.push(s);
+        }
+        if let Some((key, _)) = self.render_objects.get_key_value(marker) {
+            out.push(key.as_str());
+        }
+        if let Some(attr) = self.ranged_attributes.get(marker)
+            && let Some(desc) = &attr.description_id
+        {
+            out.push(desc.as_str());
+        }
+        crate::menu_models::keyed_root_texts(&self.menu_states, marker, out);
+        self.block_use.keyed_root_texts(marker, out);
+        if let Some((key, lines)) = self.tooltip_sinks.get_key_value(marker) {
+            out.push(key.as_str());
             for line in lines {
-                for text in value_texts(line) {
-                    out.push(text.to_owned());
-                }
+                push_val(line, out);
             }
         }
     }
@@ -499,6 +715,7 @@ impl StdHost {
             .chain(self.constructed_items.iter())
             .chain(self.constructed_blocks.iter())
             .chain(self.block_items.keys())
+            .chain(self.item_lores.keys())
             .chain(self.item_required_features.keys())
             .chain(self.block_property_builders.keys())
             .chain(self.block_state_properties.keys())
@@ -529,6 +746,10 @@ impl StdHost {
         self.view_kinds.retain(|key, _| keep(key));
         self.sub_lists.retain(|key, _| keep(key));
         self.detached_sub_lists.retain(|key| keep(key));
+        // The class a sub-list reports (`getClass`), keyed by the list's own collection: it goes
+        // with the list. Unpruned, every `subList` a draw made stayed here for good (#609 round 5:
+        // a pouch tooltip's `subList` per make).
+        self.sub_list_class_names.retain(|key, _| keep(key));
         self.iterator_sources.retain(|key, _| keep(key));
         self.iterator_last.retain(|key, _| keep(key));
         self.list_iterators.retain(|key, _| keep(key));
@@ -553,8 +774,10 @@ impl StdHost {
         self.constructed_items.retain(|key| keep(key));
         self.constructed_blocks.retain(|key| keep(key));
         self.block_items.retain(|key, _| keep(key));
+        self.item_lores.retain(|key, _| keep(key));
         self.item_required_features.retain(|key, _| keep(key));
         self.mod_stamps.retain(|key, _| keep(key));
+        self.uncertain_collections.retain(|key| keep(key));
         self.deque_layouts.retain(|key, _| keep(key));
         self.empty_collections.retain(|key| keep(key));
         self.ranged_attributes.retain(|key, _| keep(key));
@@ -616,6 +839,8 @@ fn collectable(marker: &str) -> bool {
             .or_else(|| serial.strip_prefix("menu"))
             .or_else(|| serial.strip_prefix("ir"))
             .or_else(|| serial.strip_prefix("hit"))
+            // A `RandomSource` handle (`random_source.rs`): `<class>#random<n>`.
+            .or_else(|| serial.strip_prefix("random"))
     {
         return !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
     }
@@ -649,26 +874,40 @@ fn kotlin_lazy_field_handle(key: &str) -> Option<&str> {
     key.strip_prefix(KOTLIN_LAZY_FIELD_PREFIX)
 }
 
+/// The entries the collection trigger counts: run on every store, so it allocates nothing.
 fn heap_entries(heap: &JavaHeap, host: &StdHost) -> usize {
-    heap.fields.len()
-        + heap.arrays.len()
-        + heap.string_builders.len()
-        + heap.enum_constants.len()
-        + host.mutable_collections.len()
-        + host.repeated_collections.len()
-        + host.set_from_map_views.len()
-        + host.random_sources.len()
-        + host.iterators.len()
-        + host.component_states.len()
-        + host.ranged_attributes.len()
-        + host.voxel_shapes.len()
-        + host.block_states.len()
-        + host.entity_registration.entry_count()
-        + host.tool_material.entry_count()
-        + host.vec2.entry_count()
-        + host.guava_tables.entry_count()
-        + host.recipes.entry_count()
-        + host.block_use.entry_count()
+    heap_entry_counts(heap, host).iter().map(|(_, n)| n).sum()
+}
+
+/// The tables [`heap_entries`] counts, by name.
+fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize); 22] {
+    [
+        ("fields", heap.fields.len()),
+        ("arrays", heap.arrays.len()),
+        ("string_builders", heap.string_builders.len()),
+        ("enum_constants", heap.enum_constants.len()),
+        ("mutable_collections", host.mutable_collections.len()),
+        ("repeated_collections", host.repeated_collections.len()),
+        ("set_from_map_views", host.set_from_map_views.len()),
+        ("random_sources", host.random_sources.len()),
+        ("iterators", host.iterators.len()),
+        ("throwable_messages", host.throwable_messages.len()),
+        ("throwable_causes", host.throwable_causes.len()),
+        ("throwable_suppressed", host.throwable_suppressed.len()),
+        ("component_states", host.component_states.len()),
+        ("ranged_attributes", host.ranged_attributes.len()),
+        ("voxel_shapes", host.voxel_shapes.len()),
+        ("block_states", host.block_states.len()),
+        (
+            "entity_registration",
+            host.entity_registration.entry_count(),
+        ),
+        ("tool_material", host.tool_material.entry_count()),
+        ("vec2", host.vec2.entry_count()),
+        ("guava_tables", host.guava_tables.entry_count()),
+        ("recipes", host.recipes.entry_count()),
+        ("block_use", host.block_use.entry_count()),
+    ]
 }
 
 fn over_count_bound(heap: &JavaHeap) -> bool {
@@ -778,27 +1017,51 @@ fn value_bytes(value: &Value) -> usize {
 /// top. It is a loop over a worklist, so a chain 200,000 deep takes no native
 /// stack, and it visits each shared row or held list once, so a chain that
 /// holds one operand twice per link (`p = p.or(p)`) is not walked 2^n times.
+/// Visit every text `value` names other objects through without allocating for
+/// plain references, primitives, or bare handles (no row / held list).
+pub(crate) fn visit_value_texts<'a>(value: &'a Value, mut visit: impl FnMut(&'a str)) {
+    match value {
+        Value::Ref(Some(text)) => visit(text),
+        Value::Host(handle) => {
+            visit(handle.key());
+            if handle.row().is_none() && handle.held().is_empty() {
+                return;
+            }
+            let mut seen: FxHashSet<*const u8> = FxHashSet::default();
+            let mut pending: Vec<&'a Value> = Vec::new();
+            if let Some(row) = handle.row() {
+                seen.insert(std::ptr::from_ref(row).cast::<u8>());
+                pending.extend(row.values());
+            }
+            let held = handle.held();
+            if !held.is_empty() && seen.insert(held.as_ptr().cast::<u8>()) {
+                pending.extend(held);
+            }
+            while let Some(current) = pending.pop() {
+                if let Some(text) = value_text(current) {
+                    visit(text);
+                }
+                let Value::Host(h) = current else {
+                    continue;
+                };
+                if let Some(row) = h.row()
+                    && seen.insert(std::ptr::from_ref(row).cast::<u8>())
+                {
+                    pending.extend(row.values());
+                }
+                let held = h.held();
+                if !held.is_empty() && seen.insert(held.as_ptr().cast::<u8>()) {
+                    pending.extend(held);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn value_texts(value: &Value) -> Vec<&str> {
     let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut pending = vec![value];
-    while let Some(value) = pending.pop() {
-        if let Some(text) = value_text(value) {
-            out.push(text);
-        }
-        let Value::Host(handle) = value else {
-            continue;
-        };
-        if let Some(row) = handle.row()
-            && seen.insert(std::ptr::from_ref(row).cast::<u8>())
-        {
-            pending.extend(row.values());
-        }
-        let held = handle.held();
-        if !held.is_empty() && seen.insert(held.as_ptr().cast::<u8>()) {
-            pending.extend(held);
-        }
-    }
+    visit_value_texts(value, |t| out.push(t));
     out
 }
 
@@ -888,132 +1151,565 @@ fn cache_owner(identity: &str) -> Option<String> {
     collectable(&key).then_some(key)
 }
 
-/// Note the allocation number of every `#<digits>` in `text` (`class#n`
-/// keys, embedded ones included): over-reading only keeps a number out of
-/// the freed set, which costs a diagnostic, never an answer.
-fn note_numbers(text: &str, out: &mut Vec<usize>) {
-    let bytes = text.as_bytes();
-    let mut at = 0;
-    while let Some(offset) = bytes[at..].iter().position(|&b| b == b'#') {
-        let start = at + offset + 1;
-        let end = start
-            + bytes[start..]
-                .iter()
-                .take_while(|b| b.is_ascii_digit())
-                .count();
-        if end > start
-            && let Ok(number) = text[start..end].parse()
-        {
-            out.push(number);
+enum TailEntry {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl TailEntry {
+    fn push(&mut self, idx: u32) {
+        match self {
+            TailEntry::One(first) => {
+                let a = *first;
+                *self = TailEntry::Many(vec![a, idx]);
+            }
+            TailEntry::Many(list) => list.push(idx),
         }
-        at = end.max(start);
     }
 }
 
-/// Note the allocation number of every `#menu<digits>` in `text` so live
-/// host-synthesized menu objects stay out of `freed_menu_objects`.
-fn note_menu_numbers(text: &str, out: &mut Vec<usize>) {
-    let bytes = text.as_bytes();
-    let mut at = 0;
-    while let Some(offset) = bytes[at..].windows(5).position(|w| w == b"#menu") {
-        let start = at + offset + 5;
-        let end = start
-            + bytes[start..]
-                .iter()
-                .take_while(|b| b.is_ascii_digit())
-                .count();
-        if end > start
-            && let Ok(number) = text[start..end].parse()
-        {
-            out.push(number);
-        }
-        at = end.max(start);
+/// Parse an ASCII digit slice as a canonical `u64` (no leading zeros except `"0"` itself).
+fn parse_canonical_u64(digits: &[u8]) -> Option<u64> {
+    if digits.is_empty() || (digits.len() > 1 && digits[0] == b'0') {
+        return None;
     }
+    let mut value = 0u64;
+    for &b in digits {
+        value = value.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(value)
 }
 
-/// The collectable markers of a heap and the distinct lengths they come in,
-/// which is what [`scan`] tries at each digit-run end.
-struct Collectable {
-    markers: HashSet<String>,
-    lengths: Vec<usize>,
+const SRC_FIELDS: u16 = 1 << 0;
+const SRC_ARRAYS: u16 = 1 << 1;
+const SRC_COLLECTIONS: u16 = 1 << 2;
+const SRC_REPEATED: u16 = 1 << 3;
+const SRC_ITERATORS: u16 = 1 << 4;
+const SRC_ITER_LAST: u16 = 1 << 5;
+const SRC_ENUMS: u16 = 1 << 6;
+const SRC_COMPONENTS: u16 = 1 << 7;
+const SRC_MAP_ENTRIES: u16 = 1 << 8;
+const SRC_RECIPES: u16 = 1 << 9;
+const SRC_KEYED: u16 = 1 << 10;
+
+/// The collectable markers of a heap, borrowed for the trace and indexed by
+/// their trailing maximal ASCII digit run so [`scan_text`] tests only the 1-2
+/// markers sharing each digit run instead of every marker length.
+///
+/// Each marker also records which tables contain it (`sources` bitmask) and,
+/// for `heap.fields`, its contiguous slice in `field_values`, eliminating
+/// per-node `BTreeMap` lookups during the BFS trace.
+struct Collectable<'a> {
+    markers: Vec<&'a str>,
+    sources: Vec<u16>,
+    /// Contiguous slice `(start, end)` inside `field_values` for each marker.
+    field_spans: Vec<(u32, u32)>,
+    field_values: Vec<&'a Value>,
+    /// Values from non-collectable receivers in `heap.fields` (roots), collected
+    /// during the same linear pass so `heap.fields` is scanned only once.
+    root_field_values: Vec<&'a Value>,
+    index: FxHashMap<&'a str, u32>,
+    by_num: FxHashMap<u64, TailEntry>,
+    by_tail: FxHashMap<&'a str, TailEntry>,
+    all_digits: Vec<u32>,
 }
 
-impl Collectable {
-    fn new(heap: &JavaHeap, host: &StdHost) -> Self {
-        // Field keys are sorted, so an object's fields are adjacent: each
-        // receiver is checked once.
-        let mut previous = "";
-        let markers: HashSet<String> = heap
-            .fields
-            .keys()
-            .map(|key| field_receiver(key))
-            .filter(move |receiver| std::mem::replace(&mut previous, receiver) != *receiver)
-            .chain(heap.arrays.keys().map(String::as_str))
-            .chain(heap.string_builders.keys().map(String::as_str))
-            .chain(heap.enum_constants.keys().map(String::as_str))
-            .chain(host.mutable_collections.keys().map(String::as_str))
-            .chain(host.repeated_collections.keys().map(String::as_str))
-            .chain(host.set_from_map_views.keys().map(String::as_str))
-            .chain(host.random_sources.keys().map(String::as_str))
-            .chain(host.iterators.keys().map(String::as_str))
-            .chain(host.enumerations.keys().map(String::as_str))
-            .chain(host.component_states.keys().map(String::as_str))
-            .chain(host.map_entries.keys().map(String::as_str))
-            .chain(host.block_states.values().map(|(block, _)| block.as_str()))
-            .chain(host.keyed_table_keys())
-            .filter(|marker| collectable(marker))
-            .map(str::to_owned)
-            .collect();
-        let lengths: BTreeSet<usize> = markers.iter().map(String::len).collect();
-        Self {
-            markers,
-            lengths: lengths.into_iter().collect(),
+impl<'a> Collectable<'a> {
+    #[inline]
+    fn register(&mut self, marker: &'a str, src_bit: u16) -> u32 {
+        use std::collections::hash_map::Entry;
+        match self.index.entry(marker) {
+            Entry::Occupied(occ) => {
+                let idx = *occ.get();
+                self.sources[idx as usize] |= src_bit;
+                idx
+            }
+            Entry::Vacant(vac) => {
+                let idx = self.markers.len() as u32;
+                vac.insert(idx);
+                self.markers.push(marker);
+                self.sources.push(src_bit);
+                self.field_spans.push((0, 0));
+                let bytes = marker.as_bytes();
+                let mut digit_start = bytes.len();
+                while digit_start > 0 && bytes[digit_start - 1].is_ascii_digit() {
+                    digit_start -= 1;
+                }
+                if digit_start == 0 {
+                    self.all_digits.push(idx);
+                } else if digit_start < bytes.len() {
+                    let tail_bytes = &bytes[digit_start..];
+                    if let Some(num) = parse_canonical_u64(tail_bytes) {
+                        self.by_num
+                            .entry(num)
+                            .and_modify(|e| e.push(idx))
+                            .or_insert(TailEntry::One(idx));
+                    } else {
+                        let tail = &marker[digit_start..];
+                        self.by_tail
+                            .entry(tail)
+                            .and_modify(|e| e.push(idx))
+                            .or_insert(TailEntry::One(idx));
+                    }
+                }
+                idx
+            }
         }
     }
 
-    /// Every collectable marker `text` names, itself or embedded: each one
-    /// ends where a run of digits ends.
-    fn scan(&self, text: &str, out: &mut Vec<String>) {
+    fn new(heap: &'a JavaHeap, host: &'a StdHost) -> Self {
+        let est = (heap.fields.len() / 2)
+            .saturating_add(heap.arrays.len())
+            .saturating_add(host.mutable_collections.len())
+            .saturating_add(host.recipes.collectable_rows.len())
+            .saturating_add(256);
+        let mut out = Self {
+            markers: Vec::with_capacity(est),
+            sources: Vec::with_capacity(est),
+            field_spans: Vec::with_capacity(est),
+            field_values: Vec::with_capacity(heap.fields.len()),
+            root_field_values: Vec::new(),
+            index: FxHashMap::with_capacity_and_hasher(est, Default::default()),
+            by_num: FxHashMap::with_capacity_and_hasher(est, Default::default()),
+            by_tail: FxHashMap::default(),
+            all_digits: Vec::new(),
+        };
+
+        // Single linear pass over `heap.fields`. Because `field_receiver(key)`
+        // splits at the first `|`, all entries for a given receiver form one
+        // contiguous run in `BTreeMap` order.
+        let mut cur_recv = "";
+        let mut cur_idx: Option<u32> = None;
+        let mut cur_start: u32 = 0;
+        for (key, value) in &heap.fields {
+            let recv = field_receiver(key);
+            if recv != cur_recv {
+                if let Some(idx) = cur_idx {
+                    out.field_spans[idx as usize] = (cur_start, out.field_values.len() as u32);
+                }
+                cur_recv = recv;
+                if collectable(recv) {
+                    let idx = out.register(recv, SRC_FIELDS);
+                    cur_idx = Some(idx);
+                    cur_start = out.field_values.len() as u32;
+                } else {
+                    cur_idx = None;
+                }
+            }
+            if cur_idx.is_some() {
+                out.field_values.push(value);
+            } else {
+                out.root_field_values.push(value);
+            }
+        }
+        if let Some(idx) = cur_idx {
+            out.field_spans[idx as usize] = (cur_start, out.field_values.len() as u32);
+        }
+
+        for marker in heap.arrays.keys().map(String::as_str) {
+            if collectable(marker) {
+                out.register(marker, SRC_ARRAYS);
+            }
+        }
+        for marker in heap.string_builders.keys().map(String::as_str) {
+            if collectable(marker) {
+                out.register(marker, 0);
+            }
+        }
+        for marker in heap.enum_constants.keys().map(String::as_str) {
+            if collectable(marker) {
+                out.register(marker, 0);
+            }
+        }
+        for marker in host.mutable_collections.keys().map(String::as_str) {
+            if collectable(marker) {
+                out.register(marker, SRC_COLLECTIONS);
+            }
+        }
+        for marker in host.repeated_collections.keys().map(String::as_str) {
+            if collectable(marker) {
+                out.register(marker, SRC_REPEATED);
+            }
+        }
+        for marker in host.set_from_map_views.keys().map(String::as_str) {
+            if collectable(marker) {
+                out.register(marker, SRC_KEYED);
+            }
+        }
+        for marker in host.random_sources.keys().map(String::as_str) {
+            if collectable(marker) {
+                out.register(marker, 0);
+            }
+        }
+        for marker in host.iterators.keys().map(String::as_str) {
+            if collectable(marker) {
+                out.register(marker, SRC_ITERATORS);
+            }
+        }
+        for marker in host.iterator_last.keys().map(String::as_str) {
+            if collectable(marker) {
+                out.register(marker, SRC_ITER_LAST);
+            }
+        }
+        for marker in host.enumerations.keys().map(String::as_str) {
+            if collectable(marker) {
+                out.register(marker, SRC_ENUMS);
+            }
+        }
+        for marker in host.component_states.keys().map(String::as_str) {
+            if collectable(marker) {
+                out.register(marker, SRC_COMPONENTS);
+            }
+        }
+        for marker in host.map_entries.keys().map(String::as_str) {
+            if collectable(marker) {
+                out.register(marker, SRC_MAP_ENTRIES);
+            }
+        }
+        for (block, _) in host.block_states.values() {
+            if collectable(block.as_str()) {
+                out.register(block.as_str(), 0);
+            }
+        }
+        for marker in host.keyed_table_keys() {
+            if collectable(marker) {
+                out.register(marker, SRC_KEYED);
+            }
+        }
+        // The recipe rows a transient scope minted (`recipe_models::RecipeState::
+        // collectable_rows`): `recipe-stack/<n>` and the like, which end in their serial
+        // as every marker here does, so `scan_text` finds them where a text names them.
+        for marker in host.recipes.collectable_rows.iter().map(String::as_str) {
+            out.register(marker, SRC_RECIPES);
+        }
+        out
+    }
+
+    #[inline]
+    fn contains(&self, marker: &str) -> bool {
+        self.index.contains_key(marker)
+    }
+
+    #[inline]
+    fn check_entry(
+        &self,
+        prefix: &[u8],
+        entry: &TailEntry,
+        reached: &mut [bool],
+        pending: &mut Vec<u32>,
+    ) {
+        match entry {
+            TailEntry::One(idx) => {
+                let i = *idx as usize;
+                if !reached[i] && prefix.ends_with(self.markers[i].as_bytes()) {
+                    reached[i] = true;
+                    pending.push(*idx);
+                }
+            }
+            TailEntry::Many(list) => {
+                for &idx in list {
+                    let i = idx as usize;
+                    if !reached[i] && prefix.ends_with(self.markers[i].as_bytes()) {
+                        reached[i] = true;
+                        pending.push(idx);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mark every collectable marker `text` names (itself or embedded) and push
+    /// newly reached indices onto `pending`.
+    fn scan(&self, text: &str, reached: &mut [bool], pending: &mut Vec<u32>) {
         let bytes = text.as_bytes();
-        for end in 1..=bytes.len() {
-            if !bytes[end - 1].is_ascii_digit() || bytes.get(end).is_some_and(u8::is_ascii_digit) {
+        let len = bytes.len();
+        let mut i = 0;
+        while i < len {
+            if !bytes[i].is_ascii_digit() {
+                i += 1;
                 continue;
             }
-            for &length in &self.lengths {
-                let Some(start) = end.checked_sub(length) else {
-                    break;
-                };
-                if let Some(candidate) = text.get(start..end)
-                    && self.markers.contains(candidate)
-                {
-                    out.push(candidate.to_owned());
+            let start = i;
+            let mut canonical = bytes[start] != b'0';
+            let mut num = u64::from(bytes[start] - b'0');
+            i += 1;
+            while i < len && bytes[i].is_ascii_digit() {
+                if canonical {
+                    match num
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add(u64::from(bytes[i] - b'0')))
+                    {
+                        Some(next) => num = next,
+                        None => canonical = false,
+                    }
+                }
+                i += 1;
+            }
+            let end = i;
+            let prefix = &bytes[..end];
+            if canonical || end - start == 1 {
+                if let Some(entry) = self.by_num.get(&num) {
+                    self.check_entry(prefix, entry, reached, pending);
+                }
+            } else if let Some(entry) = self.by_tail.get(&text[start..end]) {
+                self.check_entry(prefix, entry, reached, pending);
+            }
+            if !self.all_digits.is_empty() {
+                for &idx in &self.all_digits {
+                    let j = idx as usize;
+                    if !reached[j] && prefix.ends_with(self.markers[j].as_bytes()) {
+                        reached[j] = true;
+                        pending.push(idx);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Single-pass trace of `text`: marks collectable markers, notes `#<digits>`
+    /// allocation numbers into `live`, and notes `#menu<digits>` numbers into `live_menu`.
+    #[inline]
+    fn scan_text(
+        &self,
+        text: &str,
+        reached: &mut [bool],
+        pending: &mut Vec<u32>,
+        live: &mut Vec<usize>,
+        live_menu: &mut Vec<usize>,
+    ) {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut i = 0;
+        while i < len {
+            if !bytes[i].is_ascii_digit() {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let mut canonical = bytes[start] != b'0';
+            let mut num = u64::from(bytes[start] - b'0');
+            i += 1;
+            while i < len && bytes[i].is_ascii_digit() {
+                if canonical {
+                    match num
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add(u64::from(bytes[i] - b'0')))
+                    {
+                        Some(next) => num = next,
+                        None => canonical = false,
+                    }
+                }
+                i += 1;
+            }
+            let end = i;
+            let prefix = &bytes[..end];
+            let is_u64 = canonical || end - start == 1;
+            if is_u64 {
+                if let Some(entry) = self.by_num.get(&num) {
+                    self.check_entry(prefix, entry, reached, pending);
+                }
+            } else if let Some(entry) = self.by_tail.get(&text[start..end]) {
+                self.check_entry(prefix, entry, reached, pending);
+            }
+            if !self.all_digits.is_empty() {
+                for &idx in &self.all_digits {
+                    let j = idx as usize;
+                    if !reached[j] && prefix.ends_with(self.markers[j].as_bytes()) {
+                        reached[j] = true;
+                        pending.push(idx);
+                    }
+                }
+            }
+            if start > 0 && bytes[start - 1] == b'#' {
+                if is_u64 {
+                    if let Ok(n) = usize::try_from(num) {
+                        live.push(n);
+                    }
+                } else if let Ok(n) = text[start..end].parse::<usize>() {
+                    live.push(n);
+                }
+            } else if start >= 5 && &bytes[start - 5..start] == b"#menu" {
+                if is_u64 {
+                    if let Ok(n) = usize::try_from(num) {
+                        live_menu.push(n);
+                    }
+                } else if let Ok(n) = text[start..end].parse::<usize>() {
+                    live_menu.push(n);
                 }
             }
         }
     }
 }
 
-fn mark_kotlin_lazy_states(
-    heap: &JavaHeap,
-    text: &str,
-    reached: &mut HashSet<String>,
-    pending: &mut Vec<String>,
-    collectable: &Collectable,
-) {
-    for (field, value) in &heap.fields {
-        let Some(holder) = kotlin_lazy_field_handle(field) else {
-            continue;
+/// Every Kotlin lazy state of a heap (`kotlin-lazy|<holder>` fields), and an automaton that
+/// finds, in one pass over a text, every holder the text contains (Aho-Corasick over the
+/// holders' bytes).
+///
+/// A lazy state lives while some traced text contains its holder (`text.contains(holder)`,
+/// the holder being a `KotlinLazy` handle's key, which a value embeds wherever it sits, #301).
+/// Testing each holder against each text walked every heap field once per traced text, which
+/// made a collection O(texts x fields): with a pouch drawn every frame the heap grew until one
+/// collection took minutes (#609 round 4 bug 1). This answers the same `contains` for all
+/// holders at once in O(text + matches).
+struct LazyHolders<'h> {
+    /// Holder and value of each lazy state, in field order.
+    holders: Vec<(&'h str, &'h Value)>,
+    /// Trie edges per node, sorted by byte; node 0 is the root.
+    next: Vec<Vec<(u8, u32)>>,
+    /// The longest proper suffix of a node's path that is also a trie path.
+    fail: Vec<u32>,
+    /// The holders that end exactly at a node.
+    own: Vec<Vec<u32>>,
+    /// The nearest node on the fail chain (the node itself excluded) with holders of its own.
+    dict: Vec<u32>,
+    /// Holders of length 0, which every text contains.
+    empty: Vec<u32>,
+}
+
+const NO_NODE: u32 = u32::MAX;
+
+impl<'h> LazyHolders<'h> {
+    fn new(heap: &'h JavaHeap) -> Self {
+        let holders: Vec<(&str, &Value)> = heap
+            .fields
+            .iter()
+            .filter_map(|(key, value)| kotlin_lazy_field_handle(key).map(|holder| (holder, value)))
+            .collect();
+        let mut out = Self {
+            holders,
+            next: vec![Vec::new()],
+            fail: vec![0],
+            own: vec![Vec::new()],
+            dict: vec![NO_NODE],
+            empty: Vec::new(),
         };
-        if holder != text && !text.contains(holder) {
-            continue;
+        for index in 0..out.holders.len() {
+            let holder = out.holders[index].0;
+            let index = index as u32;
+            if holder.is_empty() {
+                out.empty.push(index);
+                continue;
+            }
+            let mut node = 0u32;
+            for &byte in holder.as_bytes() {
+                node = match out.child(node, byte) {
+                    Some(child) => child,
+                    None => {
+                        let child = out.next.len() as u32;
+                        out.next.push(Vec::new());
+                        out.fail.push(0);
+                        out.own.push(Vec::new());
+                        out.dict.push(NO_NODE);
+                        let edges = &mut out.next[node as usize];
+                        let at = edges.partition_point(|&(b, _)| b < byte);
+                        edges.insert(at, (byte, child));
+                        child
+                    }
+                };
+            }
+            out.own[node as usize].push(index);
         }
-        if !reached.insert(holder.to_owned()) {
-            continue;
+        // Fail and dictionary links, breadth first (a node's fail target is shallower).
+        let mut queue = std::collections::VecDeque::new();
+        for &(_, child) in &out.next[0] {
+            queue.push_back(child);
         }
-        if let Some(value) = value_text(value) {
-            collectable.scan(value, pending);
-            mark_kotlin_lazy_states(heap, value, reached, pending, collectable);
+        while let Some(node) = queue.pop_front() {
+            for at in 0..out.next[node as usize].len() {
+                let (byte, child) = out.next[node as usize][at];
+                let mut fallback = out.fail[node as usize];
+                let target = loop {
+                    if let Some(target) = out.child(fallback, byte) {
+                        break target;
+                    }
+                    if fallback == 0 {
+                        break 0;
+                    }
+                    fallback = out.fail[fallback as usize];
+                };
+                out.fail[child as usize] = target;
+                out.dict[child as usize] = if out.own[target as usize].is_empty() {
+                    out.dict[target as usize]
+                } else {
+                    target
+                };
+                queue.push_back(child);
+            }
         }
+        out
+    }
+
+    fn is_empty(&self) -> bool {
+        self.holders.is_empty()
+    }
+
+    fn child(&self, node: u32, byte: u8) -> Option<u32> {
+        let edges = &self.next[node as usize];
+        edges
+            .binary_search_by_key(&byte, |&(b, _)| b)
+            .ok()
+            .map(|at| edges[at].1)
+    }
+
+    /// Call `each` with the index of every holder `text` contains (a holder found at several
+    /// places is reported at each).
+    fn matches(&self, text: &str, mut each: impl FnMut(usize)) {
+        for &index in &self.empty {
+            each(index as usize);
+        }
+        if self.next[0].is_empty() {
+            return;
+        }
+        let mut node = 0u32;
+        for &byte in text.as_bytes() {
+            loop {
+                if let Some(child) = self.child(node, byte) {
+                    node = child;
+                    break;
+                }
+                if node == 0 {
+                    break;
+                }
+                node = self.fail[node as usize];
+            }
+            let mut out = node;
+            while out != NO_NODE {
+                for &index in &self.own[out as usize] {
+                    each(index as usize);
+                }
+                out = self.dict[out as usize];
+            }
+        }
+    }
+}
+
+/// Mark every lazy state whose holder `text` contains, then those its value's text contains,
+/// and so on; the collectable markers their values name go to `pending`. The same closure the
+/// field-by-field walk reached (the order differs, which nothing reads).
+fn mark_kotlin_lazy_states<'t>(
+    lazy: &LazyHolders<'t>,
+    text: &'t str,
+    reached_lazy: &mut FxHashSet<String>,
+    reached_markers: &mut [bool],
+    pending: &mut Vec<u32>,
+    collectable: &Collectable<'_>,
+) {
+    if lazy.is_empty() {
+        return;
+    }
+    let mut texts = vec![text];
+    while let Some(text) = texts.pop() {
+        lazy.matches(text, |index| {
+            let (holder, value) = lazy.holders[index];
+            if reached_lazy.contains(holder) {
+                return;
+            }
+            reached_lazy.insert(holder.to_owned());
+            if let Some(value) = value_text(value) {
+                collectable.scan(value, reached_markers, pending);
+                texts.push(value);
+            }
+        });
     }
 }
 
@@ -1024,7 +1720,7 @@ fn text_has_shape_probe(text: &str) -> bool {
 }
 
 fn value_has_shape_probe(value: &Value) -> bool {
-    let mut seen = HashSet::new();
+    let mut seen: FxHashSet<*const u8> = FxHashSet::default();
     let mut pending = vec![value];
     while let Some(current) = pending.pop() {
         match current {
@@ -1107,6 +1803,13 @@ fn has_live_shape_probe(heap: &JavaHeap, host: &StdHost, extra: &[String]) -> bo
             .keys()
             .flat_map(|key| host.map_entries.held(key))
             .any(value_has_shape_probe)
+        // Collectable recipe rows are not roots (`root_texts` skips them).
+        || host
+            .recipes
+            .collectable_rows
+            .iter()
+            .flat_map(|key| host.recipes.row_values(key))
+            .any(value_has_shape_probe)
     {
         return true;
     }
@@ -1122,12 +1825,93 @@ fn has_live_shape_probe(heap: &JavaHeap, host: &StdHost, extra: &[String]) -> bo
     let mut keyed = Vec::new();
     for key in host.keyed_table_keys() {
         keyed.clear();
-        host.keyed_texts(key, &mut keyed);
+        host.keyed_root_texts(key, &mut keyed);
         if keyed.iter().any(|text| text_has_shape_probe(text)) {
             return true;
         }
     }
     false
+}
+
+/// Compact owned set of dead markers backed by one contiguous `String` arena
+/// indexed by trailing canonical `u64` digit run, eliminating per-dead-marker
+/// heap allocations and full-string hashing during sweep.
+struct DeadSet {
+    arena: String,
+    spans: Vec<(u32, u32)>,
+    by_num: FxHashMap<u64, TailEntry>,
+    other: FxHashSet<String>,
+    count: usize,
+}
+
+impl DeadSet {
+    fn with_capacity(est: usize) -> Self {
+        Self {
+            arena: String::with_capacity(est.saturating_mul(36)),
+            spans: Vec::with_capacity(est),
+            by_num: FxHashMap::with_capacity_and_hasher(est, Default::default()),
+            other: FxHashSet::default(),
+            count: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    fn trailing_u64(bytes: &[u8]) -> Option<u64> {
+        let mut start = bytes.len();
+        while start > 0 && bytes[start - 1].is_ascii_digit() {
+            start -= 1;
+        }
+        if start == bytes.len() {
+            return None;
+        }
+        parse_canonical_u64(&bytes[start..])
+    }
+
+    #[inline]
+    fn insert(&mut self, marker: &str) {
+        self.count += 1;
+        let bytes = marker.as_bytes();
+        if let Some(num) = Self::trailing_u64(bytes) {
+            let start = self.arena.len() as u32;
+            self.arena.push_str(marker);
+            let end = self.arena.len() as u32;
+            let idx = self.spans.len() as u32;
+            self.spans.push((start, end));
+            self.by_num
+                .entry(num)
+                .and_modify(|e| e.push(idx))
+                .or_insert(TailEntry::One(idx));
+        } else {
+            self.other.insert(marker.to_owned());
+        }
+    }
+
+    #[inline]
+    fn contains(&self, marker: &str) -> bool {
+        let bytes = marker.as_bytes();
+        if let Some(num) = Self::trailing_u64(bytes) {
+            let Some(entry) = self.by_num.get(&num) else {
+                return false;
+            };
+            let arena = self.arena.as_bytes();
+            return match entry {
+                TailEntry::One(idx) => {
+                    let (s, e) = self.spans[*idx as usize];
+                    &arena[s as usize..e as usize] == bytes
+                }
+                TailEntry::Many(list) => list.iter().any(|&idx| {
+                    let (s, e) = self.spans[idx as usize];
+                    &arena[s as usize..e as usize] == bytes
+                }),
+            };
+        }
+        !self.other.is_empty() && self.other.contains(marker)
+    }
 }
 
 /// Drop every collectable object of `heap` (and every collectable collection
@@ -1137,211 +1921,289 @@ fn has_live_shape_probe(heap: &JavaHeap, host: &StdHost, extra: &[String]) -> bo
 /// caller's `extra` texts, and the contents of every object that is not
 /// collectable. Edges: an object's instance fields, array elements,
 /// collection elements and iterator snapshot.
-pub(crate) fn collect(heap: &mut JavaHeap, host: &mut StdHost, extra: &[String]) {
-    let collectable = Collectable::new(heap, host);
-    let mut render_roots = Vec::new();
-    host.root_texts(&mut render_roots);
-    render_roots.extend(extra.iter().map(String::as_str));
-    let render_live = crate::render_math::reachable_keys(&host.render_objects, render_roots);
-    if collectable.markers.is_empty() {
-        host.render_objects
-            .retain(|key, _| render_live.contains(key));
-        host.render_handles.retain(|key| render_live.contains(key));
-        if host.retained_shape_probes {
-            host.retained_shape_probes = has_live_shape_probe(heap, host, extra);
+///
+/// Answers how many root texts the trace started from and how many collectable markers it
+/// indexed ([`CollectionStats`]).
+pub(crate) fn collect(heap: &mut JavaHeap, host: &mut StdHost, extra: &[String]) -> (usize, usize) {
+    let render_live = if host.render_objects.is_empty() {
+        BTreeSet::new()
+    } else {
+        let mut render_roots = Vec::new();
+        host.root_texts(&mut render_roots);
+        render_roots.extend(extra.iter().map(String::as_str));
+        crate::render_math::reachable_keys(&host.render_objects, render_roots)
+    };
+    let (dead, reached_kotlin_lazy, limit, live, live_menu, root_count, marker_count) = {
+        let collectable = Collectable::new(heap, host);
+        if collectable.markers.is_empty() {
+            drop(collectable);
+            host.render_objects
+                .retain(|key, _| render_live.contains(key));
+            host.render_handles.retain(|key| render_live.contains(key));
+            if host.retained_shape_probes {
+                host.retained_shape_probes = has_live_shape_probe(heap, host, extra);
+            }
+            return (0, 0);
         }
-        return;
-    }
-    let mut pending = Vec::new();
-    let mut reached_kotlin_lazy = HashSet::new();
-    // Every allocation number a text the trace reaches names: the objects
-    // found live, those without a row of their own included (`FreedObjects`).
-    let mut live = Vec::new();
-    let mut live_menu = Vec::new();
-    {
-        let mut roots: Vec<&str> = extra.iter().map(String::as_str).collect();
-        host.root_texts(&mut roots);
-        // Opaque state, and what the per-object tables keep for an object
-        // that is never collected, are roots too.
-        let mut owned = Vec::new();
-        host.opaque_root_texts(&mut owned);
-        for key in host.keyed_table_keys() {
-            if !collectable.markers.contains(key) {
-                host.keyed_texts(key, &mut owned);
+        let marker_count = collectable.markers.len();
+        let root_count;
+        let mut reached = vec![false; collectable.markers.len()];
+        let mut pending: Vec<u32> = Vec::with_capacity(collectable.markers.len() / 2);
+        let mut reached_kotlin_lazy: FxHashSet<String> = FxHashSet::default();
+        // Built once per collection; borrows the heap only while the trace reads it.
+        let lazy = LazyHolders::new(heap);
+        let has_lazy = !lazy.is_empty();
+        // Every allocation number a text the trace reaches names: the objects
+        // found live, those without a row of their own included (`FreedObjects`).
+        let mut live = Vec::with_capacity(collectable.markers.len());
+        let mut live_menu = Vec::new();
+        {
+            let mut roots: Vec<&str> = extra.iter().map(String::as_str).collect();
+            host.root_texts(&mut roots);
+            // Opaque state, and what the per-object tables keep for an object
+            // that is never collected, are roots too.
+            let mut owned = Vec::new();
+            host.opaque_root_texts(&mut owned);
+            for key in host.keyed_table_keys() {
+                if !collectable.contains(key) {
+                    host.keyed_root_texts(key, &mut roots);
+                }
+            }
+            // A collection cached for something that is never collected
+            // (`System.getProperties()`, a mod container's root paths) is a root.
+            for ((identity, _), cached) in &host.cached_collections {
+                if !cache_owner(identity).is_some_and(|owner| collectable.contains(owner.as_str()))
+                {
+                    roots.push(cached.as_str());
+                }
+            }
+            roots.extend(owned.iter().map(String::as_str));
+            for value in &collectable.root_field_values {
+                visit_value_texts(value, |t| roots.push(t));
+            }
+            for (key, elements) in host.mutable_collections.iter() {
+                if !collectable.contains(key.as_str()) {
+                    for value in elements {
+                        visit_value_texts(value, |t| roots.push(t));
+                    }
+                }
+            }
+            for (key, entry) in &host.iterators {
+                if !collectable.contains(key.as_str()) {
+                    for value in entry.values.iter().chain(entry.origin.iter()) {
+                        visit_value_texts(value, |t| roots.push(t));
+                    }
+                }
+            }
+            root_count = roots.len();
+            for text in roots {
+                if has_lazy {
+                    mark_kotlin_lazy_states(
+                        &lazy,
+                        text,
+                        &mut reached_kotlin_lazy,
+                        &mut reached,
+                        &mut pending,
+                        &collectable,
+                    );
+                }
+                collectable.scan_text(text, &mut reached, &mut pending, &mut live, &mut live_menu);
             }
         }
-        // A collection cached for something that is never collected
-        // (`System.getProperties()`, a mod container's root paths) is a root.
+        // The collections cached for an object (a map's `keySet()`/`values()`/
+        // `entrySet()`, #233): edges from it, so each lives as long as its map.
+        let mut cached_for: FxHashMap<u32, Vec<&str>> = FxHashMap::default();
         for ((identity, _), cached) in &host.cached_collections {
-            if !cache_owner(identity).is_some_and(|owner| collectable.markers.contains(&owner)) {
-                owned.push(cached.clone());
+            if let Some(owner) = cache_owner(identity)
+                && let Some(&idx) = collectable.index.get(owner.as_str())
+            {
+                cached_for.entry(idx).or_default().push(cached.as_str());
             }
         }
-        roots.extend(owned.iter().map(String::as_str));
-        let kept_values = heap
-            .fields
-            .iter()
-            .filter(|(key, _)| !collectable.markers.contains(field_receiver(key)))
-            .map(|(_, value)| value)
-            .chain(
-                host.mutable_collections
-                    .iter()
-                    .filter(|(key, _)| !collectable.markers.contains(key.as_str()))
-                    .flat_map(|(_, elements)| elements),
-            )
-            .chain(
-                host.iterators
-                    .iter()
-                    .filter(|(key, _)| !collectable.markers.contains(key.as_str()))
-                    .flat_map(|(_, entry)| entry.values.iter().chain(entry.origin.iter())),
-            );
-        for value in kept_values {
-            roots.extend(value_texts(value));
-        }
-        for text in roots {
-            mark_kotlin_lazy_states(
-                heap,
-                text,
-                &mut reached_kotlin_lazy,
-                &mut pending,
-                &collectable,
-            );
-            collectable.scan(text, &mut pending);
-            note_numbers(text, &mut live);
-            note_menu_numbers(text, &mut live_menu);
-        }
-    }
-    // The objects any per-object table keeps a row for: only these need
-    // `keyed_texts`'s lookups as the trace reaches them.
-    let keyed_keys: HashSet<String> = host.keyed_table_keys().map(str::to_owned).collect();
-    // The collections cached for an object (a map's `keySet()`/`values()`/
-    // `entrySet()`, #233): edges from it, so each lives as long as its map.
-    let mut cached_for: HashMap<String, Vec<&str>> = HashMap::new();
-    for ((identity, _), cached) in &host.cached_collections {
-        if let Some(owner) = cache_owner(identity)
-            && collectable.markers.contains(&owner)
-        {
-            cached_for.entry(owner).or_default().push(cached);
-        }
-    }
-    let mut reached = BTreeSet::new();
-    let mut found = Vec::new();
-    while let Some(marker) = pending.pop() {
-        if !reached.insert(marker.clone()) {
-            continue;
-        }
-        let prefix = format!("{marker}|");
-        let fields = heap
-            .fields
-            .range(prefix.clone()..)
-            .take_while(|(key, _)| key.starts_with(&prefix))
-            .map(|(_, value)| value);
-        // A typed array holds no references (`array_data.rs`): nothing to trace.
-        let arrays = heap
-            .arrays
-            .get(&marker)
-            .into_iter()
-            .flat_map(crate::array_data::ArrayData::references);
-        let collections = host.mutable_collections.get(&marker).into_iter().flatten();
-        let repeated = host
-            .repeated_collections
-            .get(&marker)
-            .into_iter()
-            .map(|(_, value)| value);
-        let iterators = host
-            .iterators
-            .get(&marker)
-            .into_iter()
-            .flat_map(|entry| entry.values.iter().chain(entry.origin.iter()));
-        let iterator_last = host.iterator_last.get(&marker);
-        // An enumeration's iterator or vector (`host_iterator.rs`).
-        let enumerations = host
-            .enumerations
-            .get(&marker)
-            .map(crate::host_iterator::EnumerationOver::held);
-        // A changed chat component's appended siblings and component
-        // arguments (`host_component.rs`).
-        let components = host
-            .component_states
-            .get(&marker)
-            .into_iter()
-            .flat_map(|state| state.siblings.iter().chain(state.args.iter().flatten()));
-        // A map entry's key and value, and a node's map (`host_map_entry.rs`).
-        let entries = host.map_entries.held(&marker);
-        if let Some(map) = host.map_entries.map_of(&marker) {
-            collectable.scan(map, &mut found);
-        }
-        for value in fields
-            .chain(arrays)
-            .chain(collections)
-            .chain(repeated)
-            .chain(iterators)
-            .chain(iterator_last)
-            .chain(enumerations)
-            .chain(components)
-            .chain(entries)
-        {
-            for text in value_texts(value) {
-                mark_kotlin_lazy_states(
-                    heap,
-                    text,
-                    &mut reached_kotlin_lazy,
-                    &mut found,
-                    &collectable,
-                );
-                collectable.scan(text, &mut found);
-                note_numbers(text, &mut live);
-                note_menu_numbers(text, &mut live_menu);
+        let has_cached = !cached_for.is_empty();
+        let mut keyed_buf: Vec<&str> = Vec::new();
+        while let Some(idx) = pending.pop() {
+            let i = idx as usize;
+            let marker = collectable.markers[i];
+            let src = collectable.sources[i];
+
+            let mut trace_value = |value: &Value| {
+                visit_value_texts(value, |text| {
+                    if has_lazy {
+                        mark_kotlin_lazy_states(
+                            &lazy,
+                            text,
+                            &mut reached_kotlin_lazy,
+                            &mut reached,
+                            &mut pending,
+                            &collectable,
+                        );
+                    }
+                    collectable.scan_text(
+                        text,
+                        &mut reached,
+                        &mut pending,
+                        &mut live,
+                        &mut live_menu,
+                    );
+                });
+            };
+
+            if src & SRC_FIELDS != 0 {
+                let (start, end) = collectable.field_spans[i];
+                for value in &collectable.field_values[start as usize..end as usize] {
+                    trace_value(value);
+                }
+            }
+            if src & SRC_ARRAYS != 0
+                && let Some(array) = heap.arrays.get(marker)
+            {
+                for value in array.references() {
+                    trace_value(value);
+                }
+            }
+            if src & SRC_COLLECTIONS != 0
+                && let Some(elements) = host.mutable_collections.get(marker)
+            {
+                for value in elements {
+                    trace_value(value);
+                }
+            }
+            if src & SRC_REPEATED != 0
+                && let Some((_, value)) = host.repeated_collections.get(marker)
+            {
+                trace_value(value);
+            }
+            if src & SRC_ITERATORS != 0
+                && let Some(entry) = host.iterators.get(marker)
+            {
+                for value in &entry.values {
+                    trace_value(value);
+                }
+                if let Some(origin) = &entry.origin {
+                    trace_value(origin);
+                }
+            }
+            if src & SRC_ITER_LAST != 0
+                && let Some(value) = host.iterator_last.get(marker)
+            {
+                trace_value(value);
+            }
+            if src & SRC_ENUMS != 0
+                && let Some(enumeration) = host.enumerations.get(marker)
+            {
+                trace_value(enumeration.held());
+            }
+            if src & SRC_COMPONENTS != 0
+                && let Some(state) = host.component_states.get(marker)
+            {
+                for value in &state.siblings {
+                    trace_value(value);
+                }
+                if let Some(args) = &state.args {
+                    for value in args {
+                        trace_value(value);
+                    }
+                }
+            }
+            if src & SRC_MAP_ENTRIES != 0 {
+                for value in host.map_entries.held(marker) {
+                    trace_value(value);
+                }
+            }
+            if src & SRC_RECIPES != 0 {
+                host.recipes.visit_row_values(marker, &mut trace_value);
+            }
+            if src & SRC_MAP_ENTRIES != 0
+                && let Some(map) = host.map_entries.map_of(marker)
+            {
+                collectable.scan(map, &mut reached, &mut pending);
+            }
+            if has_cached && let Some(cached_list) = cached_for.get(&idx) {
+                for cached in cached_list {
+                    collectable.scan_text(
+                        cached,
+                        &mut reached,
+                        &mut pending,
+                        &mut live,
+                        &mut live_menu,
+                    );
+                }
+            }
+            // What the host keeps for this object in a table keyed by it.
+            if src & SRC_KEYED != 0 {
+                keyed_buf.clear();
+                host.keyed_root_texts(marker, &mut keyed_buf);
+                for &text in &keyed_buf {
+                    if has_lazy {
+                        mark_kotlin_lazy_states(
+                            &lazy,
+                            text,
+                            &mut reached_kotlin_lazy,
+                            &mut reached,
+                            &mut pending,
+                            &collectable,
+                        );
+                    }
+                    collectable.scan_text(
+                        text,
+                        &mut reached,
+                        &mut pending,
+                        &mut live,
+                        &mut live_menu,
+                    );
+                }
             }
         }
-        for cached in cached_for.get(&marker).into_iter().flatten() {
-            collectable.scan(cached, &mut found);
-            note_numbers(cached, &mut live);
-            note_menu_numbers(cached, &mut live_menu);
-        }
-        // What the host keeps for this object in a table keyed by it.
-        if keyed_keys.contains(&marker) {
-            let mut keyed = Vec::new();
-            host.keyed_texts(&marker, &mut keyed);
-            for text in &keyed {
-                mark_kotlin_lazy_states(
-                    heap,
-                    text,
-                    &mut reached_kotlin_lazy,
-                    &mut found,
-                    &collectable,
-                );
-                collectable.scan(text, &mut found);
-                note_numbers(text, &mut live);
-                note_menu_numbers(text, &mut live_menu);
+        drop(lazy);
+        // Every number below the heap's next one that was not found live is
+        // freed, so a later read of its fields is refused by name rather than
+        // answered with defaults. A number with no row that nothing reached is
+        // freed too: that keeps the ranges as few as the live numbers between
+        // them (#226 re-check 3), and an object with no row has nothing a stale
+        // handle could misread.
+        let mut limit = heap.next_object;
+        let reached_count = reached.iter().filter(|&&r| r).count();
+        let dead_est = collectable.markers.len().saturating_sub(reached_count);
+        let mut dead = DeadSet::with_capacity(dead_est);
+        for (i, &marker) in collectable.markers.iter().enumerate() {
+            let is_reached = reached[i];
+            if !is_reached {
+                dead.insert(marker);
+            }
+            if let Some((_, number)) = crate::jar_object::parse_key(marker)
+                && let Ok(number) = number.parse::<usize>()
+            {
+                if is_reached {
+                    live.push(number);
+                }
+                limit = limit.max(number.saturating_add(1));
+            } else if is_reached
+                && let Some((_, number)) = crate::jar_object::menu_object_key(marker)
+                && let Ok(number) = number.parse::<usize>()
+            {
+                live_menu.push(number);
             }
         }
-        pending.extend(found.drain(..).filter(|next| !reached.contains(next)));
-    }
-    let keep = |marker: &str| !collectable.markers.contains(marker) || reached.contains(marker);
-    // Every number below the heap's next one that was not found live is
-    // freed, so a later read of its fields is refused by name rather than
-    // answered with defaults. A number with no row that nothing reached is
-    // freed too: that keeps the ranges as few as the live numbers between
-    // them (#226 re-check 3), and an object with no row has nothing a stale
-    // handle could misread.
-    let mut limit = heap.next_object;
-    for marker in &collectable.markers {
-        if let Some((_, number)) = crate::jar_object::parse_key(marker)
-            && let Ok(number) = number.parse::<usize>()
-        {
-            if reached.contains(marker) {
-                live.push(number);
-            }
-            limit = limit.max(number.saturating_add(1));
-        } else if let Some((_, number)) = crate::jar_object::menu_object_key(marker)
-            && let Ok(number) = number.parse::<usize>()
-            && reached.contains(marker)
-        {
-            live_menu.push(number);
-        }
-    }
+        (
+            dead,
+            reached_kotlin_lazy,
+            limit,
+            live,
+            live_menu,
+            root_count,
+            marker_count,
+        )
+    };
+    let keep = |marker: &str| !dead.contains(marker);
     host.freed_objects.rebuild(limit, live);
+    // Every number below `limit` is now freed or live, so the heap's next object starts at
+    // `limit` at the earliest: a number this collection freed is never handed out again,
+    // whatever named it. A host key that spells an allocation key (`<text>#<n>`) with a number
+    // of its own counter raises `limit` past the heap's next object; without this, each object
+    // the heap then allocated read as collected on its first unwritten field (#609, Runes
+    // round 2 bug 1). Numbers are no answer Java sees (`identityHashCode` is counted).
+    heap.next_object = heap.next_object.max(limit);
     host.freed_menu_objects
         .rebuild(host.next_menu_object as usize, live_menu);
     // What the host keeps for an object with no row of its own (a
@@ -1366,30 +2228,45 @@ pub(crate) fn collect(heap: &mut JavaHeap, host: &mut StdHost, extra: &[String])
         keep(cached)
             && cache_owner(identity).is_none_or(|owner| keep(&owner) && !freed.holds_key(&owner))
     });
-    heap.fields.retain(|key, _| {
-        if let Some(holder) = kotlin_lazy_field_handle(key) {
-            reached_kotlin_lazy.contains(holder)
-        } else {
-            keep(field_receiver(key))
-        }
-    });
-    heap.arrays.retain(|key, _| keep(key));
-    heap.string_builders.retain(|key, _| keep(key));
-    heap.enum_constants.retain(|key, _| keep(key));
-    host.mutable_collections.retain_markers(|key| keep(key));
-    host.repeated_collections.retain(|key, _| keep(key));
-    host.iterators.retain(|key, _| keep(key));
-    host.iterator_last.retain(|key, _| keep(key));
-    host.enumerations.retain(|key, _| keep(key));
-    host.component_states.retain(|key, _| keep(key));
-    host.map_entries.retain(keep);
-    host.entity_registration.retain_keys(keep);
-    host.tool_material.retain_keys(keep);
-    host.vec2.retain_keys(keep);
-    host.prune_keyed_tables(keep);
-    host.render_objects
-        .retain(|key, _| render_live.contains(key));
-    host.render_handles.retain(|key| render_live.contains(key));
+    if !dead.is_empty() || !reached_kotlin_lazy.is_empty() {
+        let mut last_recv = String::new();
+        let mut last_keep = true;
+        heap.fields.retain(|key, _| {
+            if let Some(holder) = kotlin_lazy_field_handle(key) {
+                reached_kotlin_lazy.contains(holder)
+            } else {
+                let recv = field_receiver(key);
+                if recv != last_recv.as_str() {
+                    last_recv.clear();
+                    last_recv.push_str(recv);
+                    last_keep = keep(recv);
+                }
+                last_keep
+            }
+        });
+    }
+    if !dead.is_empty() {
+        heap.arrays.retain(|key, _| keep(key));
+        heap.string_builders.retain(|key, _| keep(key));
+        heap.enum_constants.retain(|key, _| keep(key));
+        host.mutable_collections.retain_markers(|key| keep(key));
+        host.repeated_collections.retain(|key, _| keep(key));
+        host.iterators.retain(|key, _| keep(key));
+        host.iterator_last.retain(|key, _| keep(key));
+        host.enumerations.retain(|key, _| keep(key));
+        host.component_states.retain(|key, _| keep(key));
+        host.map_entries.retain(keep);
+        host.entity_registration.retain_keys(keep);
+        host.tool_material.retain_keys(keep);
+        host.vec2.retain_keys(keep);
+        host.prune_keyed_tables(keep);
+        host.recipes.prune_rows(keep);
+    }
+    if !host.render_objects.is_empty() {
+        host.render_objects
+            .retain(|key, _| render_live.contains(key));
+        host.render_handles.retain(|key| render_live.contains(key));
+    }
     // A collected `Arrays.asList` view mirrors nothing any more.
     host.prune_array_views();
     // Disarm the per-opcode shape-probe check once GC confirms no live
@@ -1397,6 +2274,7 @@ pub(crate) fn collect(heap: &mut JavaHeap, host: &mut StdHost, extra: &[String])
     if host.retained_shape_probes {
         host.retained_shape_probes = has_live_shape_probe(heap, host, extra);
     }
+    (root_count, marker_count)
 }
 
 impl<H: Host> Runtime<'_, H> {
@@ -1421,6 +2299,7 @@ impl<H: Host> Runtime<'_, H> {
         self.enum_constants = heap.enum_constants;
         self.next_object = self.next_object.max(heap.next_object);
         self.next_array = self.next_array.max(heap.next_array);
+        self.heap_flags |= heap.heap_flags;
         true
     }
 
@@ -1463,7 +2342,10 @@ impl<H: Host> Runtime<'_, H> {
             next_object: self.next_object,
             next_array: self.next_array,
             live: 0,
+            collections: 0,
+            last: None,
             roots,
+            heap_flags: self.heap_flags,
         };
         self.host.store_persistent_heap(heap)
     }
@@ -1485,7 +2367,7 @@ mod tests {
     /// `root → a → b`, an orphan `c → d` and an array only `b` names.
     fn graph(root: &str) -> (StdHost, JavaHeap) {
         let mut host = StdHost::new();
-        host.persistent_static_fields
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields)
             .insert("demo/Mod#ROOTLjava/lang/Object;".into(), text(root));
         let mut heap = JavaHeap::default();
         heap.fields
@@ -1512,6 +2394,231 @@ mod tests {
         out
     }
 
+    /// The holder matcher answers `text.contains(holder)` for every holder at once: holders that
+    /// nest, overlap, share prefixes or suffixes, repeat in the text, are empty, or hold
+    /// multi-byte characters, and a generated set besides.
+    #[test]
+    fn the_lazy_holder_matcher_answers_contains_for_every_holder() {
+        fn check(holders: &[String], texts: &[String]) {
+            let mut heap = JavaHeap::default();
+            for (index, holder) in holders.iter().enumerate() {
+                heap.fields.insert(
+                    format!("{KOTLIN_LAZY_FIELD_PREFIX}{holder}"),
+                    Value::Int(index as i32),
+                );
+            }
+            let lazy = LazyHolders::new(&heap);
+            for text in texts {
+                let mut found = BTreeSet::new();
+                lazy.matches(text, |index| {
+                    found.insert(lazy.holders[index].0);
+                });
+                let expected: BTreeSet<&str> = holders
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|holder| text.contains(holder))
+                    .collect();
+                assert_eq!(found, expected, "{text:?}");
+            }
+        }
+        let strings = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        check(
+            &strings(&[
+                "",
+                "a",
+                "ab",
+                "abc",
+                "bc",
+                "c",
+                "abab",
+                "ba",
+                "J:7",
+                "J:71",
+                "\u{e9}",
+                "a\u{e9}",
+                "s:SYNCHRONIZED,J:7,@indy:demo/Mod#1",
+            ]),
+            &strings(&[
+                "",
+                "a",
+                "abab",
+                "xabcx",
+                "cba",
+                "bbbbc",
+                "J:7",
+                "J:1",
+                "\u{e9}a\u{e9}",
+                "[s:SYNCHRONIZED,J:71,@indy:demo/Mod#1]",
+                "[s:SYNCHRONIZED,J:7,@indy:demo/Mod#1]",
+            ]),
+        );
+        // Generated over a small alphabet, so holders overlap in every way.
+        let mut seed = 0x2545_f491_u64;
+        let mut next = move |bound: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % bound
+        };
+        let mut word = |max: u64| {
+            (0..next(max))
+                .map(|_| ["a", "b", "#", "1"][next(4) as usize])
+                .collect::<String>()
+        };
+        let holders: Vec<String> = (0..200).map(|_| word(7)).collect();
+        let texts: Vec<String> = (0..400).map(|_| word(40)).collect();
+        check(&holders, &texts);
+    }
+
+    /// A lazy state lives while a traced text contains its holder, and what its value names lives
+    /// with it, transitively; one nothing reaches goes. Same closure as before #609 round 4.
+    #[test]
+    fn lazy_states_live_while_a_traced_text_contains_their_holder() {
+        let (mut host, mut heap) = graph("demo/Mod#unused");
+        // A static embeds holder `L1`; L1's value embeds holder `L2` and names node 3; L2's value
+        // names node 1. `L3` is reached by nothing.
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields).insert(
+            "demo/Mod#LAZYLjava/lang/Object;".into(),
+            text("@lazy[L1,J:7]"),
+        );
+        heap.fields.insert(
+            format!("{KOTLIN_LAZY_FIELD_PREFIX}L1,J:7"),
+            text("[L2,J:8|demo/Node#3]"),
+        );
+        heap.fields.insert(
+            format!("{KOTLIN_LAZY_FIELD_PREFIX}L2,J:8"),
+            text("demo/Node#1"),
+        );
+        heap.fields.insert(
+            format!("{KOTLIN_LAZY_FIELD_PREFIX}L3,J:9"),
+            text("demo/Node#1"),
+        );
+        collect(&mut heap, &mut host, &[]);
+        let lazy: Vec<&str> = heap
+            .fields
+            .keys()
+            .filter_map(|key| kotlin_lazy_field_handle(key))
+            .collect();
+        assert_eq!(lazy, ["L1,J:7", "L2,J:8"]);
+        assert_eq!(
+            objects(&heap)
+                .into_iter()
+                .filter(|object| object.starts_with("demo/"))
+                .collect::<Vec<_>>(),
+            ["demo/Node#1", "demo/Node#2", "demo/Node#3", "demo/Node#4"]
+        );
+    }
+
+    fn stack_holding(host: &mut StdHost, value: Value) -> Value {
+        let mut patch = crate::recipe_models::ComponentPatch::default();
+        patch.entries.insert("demo:held".into(), Some(value));
+        host.recipes
+            .alloc_stack(crate::recipe_models::LiveStack::from_item_id(
+                "minecraft:stone".into(),
+                1,
+                patch,
+            ))
+    }
+
+    fn key(value: &Value) -> String {
+        value_text(value).unwrap().to_owned()
+    }
+
+    /// A row made in a transient scope is an object: kept while something reaches it, its values
+    /// edges, dropped once nothing does. A row made outside one is a root, as before.
+    #[test]
+    fn rows_made_in_a_transient_scope_live_only_while_reached() {
+        let (mut host, mut heap) = graph("demo/Mod#unused");
+        let (reached, unreached) = host.with_transient_rows(|host| {
+            (
+                stack_holding(host, text("demo/Node#1")),
+                stack_holding(host, text("demo/Node#3")),
+            )
+        });
+        let rooted = stack_holding(&mut host, text("[Ldemo/Node;#1"));
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields)
+            .insert("demo/Mod#HELDLjava/lang/Object;".into(), reached.clone());
+        collect(&mut heap, &mut host, &[]);
+        let stacks: Vec<&String> = host.recipes.stacks.keys().collect();
+        assert_eq!(stacks, [&key(&reached), &key(&rooted)]);
+        assert_eq!(
+            host.recipes.collectable_rows.iter().collect::<Vec<_>>(),
+            [&key(&reached)]
+        );
+        // Node 1 lives through the reached row, the array through the root row; node 3 went
+        // with the row nothing reached.
+        assert_eq!(
+            objects(&heap),
+            [
+                "demo/Node#1",
+                "demo/Node#2",
+                "[Ldemo/Node;#0",
+                "[Ldemo/Node;#1"
+            ]
+        );
+        // The static lets go: the row and what only it reached go too.
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields)
+            .insert("demo/Mod#HELDLjava/lang/Object;".into(), Value::Ref(None));
+        collect(&mut heap, &mut host, &[]);
+        assert_eq!(
+            host.recipes.stacks.keys().collect::<Vec<_>>(),
+            [&key(&rooted)]
+        );
+        assert!(host.recipes.collectable_rows.is_empty());
+        assert_eq!(objects(&heap), ["[Ldemo/Node;#1"]);
+        let _ = unreached;
+    }
+
+    /// While a scope is open its rows are roots: an embedder holds what it was handed between its
+    /// calls, and any call's store may collect. Only the outermost close makes them collectable.
+    #[test]
+    fn rows_of_an_open_scope_survive_collections_until_it_closes() {
+        let (mut host, mut heap) = graph("demo/Mod#unused");
+        let outer = host.begin_transient_rows();
+        let held = stack_holding(&mut host, text("demo/Node#1"));
+        let inner = host.begin_transient_rows();
+        let inner_held = stack_holding(&mut host, text("demo/Node#3"));
+        host.end_transient_rows(inner);
+        // Inner closed, outer open: nothing is collectable yet.
+        collect(&mut heap, &mut host, &[]);
+        assert!(host.recipes.collectable_rows.is_empty());
+        assert_eq!(
+            host.recipes.stacks.keys().collect::<Vec<_>>(),
+            [&key(&held), &key(&inner_held)]
+        );
+        assert!(objects(&heap).contains(&"demo/Node#1"));
+        assert!(objects(&heap).contains(&"demo/Node#3"));
+        host.end_transient_rows(outer);
+        collect(&mut heap, &mut host, &[]);
+        assert!(host.recipes.stacks.is_empty());
+        assert!(!objects(&heap).contains(&"demo/Node#1"));
+    }
+
+    /// A scope never closed leaves its rows roots, as rows were before scopes.
+    #[test]
+    fn an_unclosed_scope_leaves_its_rows_roots() {
+        let (mut host, mut heap) = graph("demo/Mod#unused");
+        let scope = host.begin_transient_rows();
+        let held = stack_holding(&mut host, text("demo/Node#1"));
+        drop(scope); // never handed to `end_transient_rows`
+        collect(&mut heap, &mut host, &[]);
+        assert_eq!(
+            host.recipes.stacks.keys().collect::<Vec<_>>(),
+            [&key(&held)]
+        );
+        assert!(objects(&heap).contains(&"demo/Node#1"));
+    }
+
+    /// The scope's depth is restored however its body ends.
+    #[test]
+    fn a_transient_scope_closes_on_unwind() {
+        let mut host = StdHost::new();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            host.with_transient_rows(|_| panic!("body failed"))
+        }));
+        assert!(caught.is_err());
+        let stack = stack_holding(&mut host, Value::Int(1));
+        assert!(host.recipes.collectable_rows.is_empty(), "{stack:?}");
+    }
+
     #[test]
     fn collection_keeps_what_the_statics_reach_and_drops_the_rest() {
         let (mut host, mut heap) = graph("demo/Node#1");
@@ -1527,7 +2634,7 @@ mod tests {
         // A static lambda capturing node 3, and node 1 only as a map entry's
         // value inside a list the host keeps for a static.
         let (mut host, mut heap) = graph("demo/Mod#unused");
-        host.persistent_static_fields.insert(
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields).insert(
             "demo/Mod#ROOTLjava/lang/Object;".into(),
             crate::callback_marker::lambda_from_text(
                 "demo/Mod#init",
@@ -1537,7 +2644,7 @@ mod tests {
                 "rdemo/Node#3",
             ),
         );
-        host.persistent_static_fields.insert(
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields).insert(
             "demo/Mod#MAPLjava/util/List;".into(),
             text("java/util/ArrayList#7"),
         );
@@ -1574,7 +2681,7 @@ mod tests {
         // A static `Optional` holding node 3: the optional is a host handle,
         // whose key names the node (#156); scanning only references dropped it.
         let (mut host, mut heap) = graph("demo/Node#1");
-        host.persistent_static_fields.insert(
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields).insert(
             "demo/Mod#HELDLjava/util/Optional;".into(),
             crate::optional_wrap(text("demo/Node#3")),
         );
@@ -1674,20 +2781,23 @@ mod tests {
     #[test]
     fn only_a_registration_in_the_call_log_keeps_its_objects() {
         let (mut host, mut heap) = graph("demo/Elsewhere");
-        host.invocations.push(logged(
-            "java/util/ArrayList",
-            "add",
-            "(Ljava/lang/Object;)Z",
-            vec![text("demo/Node#1")],
-        ));
-        host.invocations
-            .push(logged("java/lang/Object", "<init>", "()V", vec![]));
-        host.invocations.push(logged(
-            "net/neoforged/bus/api/IEventBus",
-            "register",
-            "(Ljava/lang/Object;)V",
-            vec![text("demo/Node#3")],
-        ));
+        for call in [
+            logged(
+                "java/util/ArrayList",
+                "add",
+                "(Ljava/lang/Object;)Z",
+                vec![text("demo/Node#1")],
+            ),
+            logged("java/lang/Object", "<init>", "()V", vec![]),
+            logged(
+                "net/neoforged/bus/api/IEventBus",
+                "register",
+                "(Ljava/lang/Object;)V",
+                vec![text("demo/Node#3")],
+            ),
+        ] {
+            host.record(&call.method, call.receiver.as_ref(), &call.args);
+        }
         collect(&mut heap, &mut host, &[]);
         assert_eq!(objects(&heap), ["demo/Node#3", "demo/Node#4"]);
     }
@@ -1710,7 +2820,7 @@ mod tests {
                 .contains_key("java/util/ArrayList#5")
         );
 
-        host.persistent_static_fields.clear();
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields).clear();
         collect(&mut heap, &mut host, &[]);
         assert_eq!(objects(&heap), Vec::<&str>::new());
         assert!(
@@ -1748,11 +2858,11 @@ mod tests {
     #[test]
     fn a_rewound_call_log_drops_only_what_came_after_the_mark() {
         let mut host = StdHost::new();
-        host.posted_events.push(Value::Int(1));
+        host.posted_events.record_value(&Value::Int(1));
         let mark = host.call_log_mark();
-        host.posted_events.push(Value::Int(2));
+        host.posted_events.record_value(&Value::Int(2));
         host.rewind_call_log(mark);
-        assert_eq!(host.posted_events, [Value::Int(1)]);
+        assert_eq!(host.posted_events(), [Value::Int(1)]);
     }
 
     /// One live object between every two dead ones, whether or not the dead
@@ -1778,17 +2888,108 @@ mod tests {
         assert_eq!(freed.ranges(), 2);
     }
 
+    /// A collectable key numbered past the heap's next object (a host key that spells an
+    /// allocation key with a counter of its own) raises the collection's limit; the heap's next
+    /// object follows it, so a number the collection freed is never handed out again (#609,
+    /// Runes round 2 bug 1: every object built after it read as collected).
+    #[test]
+    fn the_next_object_never_starts_inside_the_freed_numbers() {
+        let mut host = StdHost::new();
+        let mut heap = JavaHeap {
+            next_object: 3,
+            ..Default::default()
+        };
+        heap.fields.insert(field("demo/Item#1", "x"), Value::Int(1));
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields)
+            .insert("demo/Mod#ITEMLdemo/Item;".into(), text("demo/Item#1"));
+        // Unreached, numbered by something other than this heap.
+        heap.fields
+            .insert(field("demo/Elsewhere#50", "x"), Value::Int(2));
+        collect(&mut heap, &mut host, &[]);
+        assert!(host.freed_objects.holds_key("demo/Elsewhere#50"));
+        assert!(!host.freed_objects.holds_key("demo/Item#1"));
+        assert_eq!(heap.next_object, 51);
+        let next = format!("demo/Screen#{}", heap.next_object);
+        assert!(!host.freed_objects.holds_key(&next), "{next} is born freed");
+    }
+
+    /// A key numbered at the top moves the heap's next number to `usize::MAX`, the exhausted
+    /// mark the allocator never hands out (`Runtime::new_object_key`): the next call refuses
+    /// instead of numbering two objects alike.
+    #[test]
+    fn a_key_at_the_top_exhausts_the_heap_instead_of_wrapping() {
+        let mut host = StdHost::new();
+        let mut heap = JavaHeap::default();
+        heap.fields.insert(
+            field(&format!("demo/Top#{}", usize::MAX - 1), "x"),
+            Value::Int(1),
+        );
+        collect(&mut heap, &mut host, &[]);
+        assert_eq!(heap.next_object, usize::MAX);
+    }
+
+    /// A tooltip sink is no allocation key: live during its `appendHoverText`'s store, its
+    /// serial (one per tooltip frame, process-wide) never moves the heap's limit, and the lines
+    /// it holds are roots.
+    #[test]
+    fn a_live_tooltip_sink_neither_moves_the_limit_nor_loses_its_lines() {
+        let (mut host, mut heap) = graph("demo/Node#1");
+        heap.next_object = 5;
+        // A line object the sink holds and nothing else reaches.
+        heap.fields
+            .insert(field("demo/Line#4", "text"), text("hint"));
+        let sink = host.tooltip_sink();
+        let Value::Host(handle) = &sink else {
+            panic!("{sink:?}")
+        };
+        assert!(
+            crate::jar_object::parse_key(handle.key()).is_none(),
+            "{} spells an allocation key",
+            handle.key()
+        );
+        host.tooltip_sinks
+            .get_mut(handle.key())
+            .unwrap()
+            .push(crate::jar_object::handle("demo/Line#4".into()));
+        collect(&mut heap, &mut host, &[]);
+        assert_eq!(heap.next_object, 5);
+        assert!(!host.freed_objects.holds_key("demo/Line#4"));
+        assert!(heap.fields.contains_key(&field("demo/Line#4", "text")));
+        assert_eq!(host.take_tooltip_sink(&sink).len(), 1);
+    }
+
     /// Every `#<digits>` a text holds, embedded keys included.
     #[test]
     fn numbers_are_read_from_every_key_a_text_names() {
+        let heap = JavaHeap::default();
+        let host = StdHost::new();
+        let collectable = Collectable::new(&heap, &host);
+        let mut reached = Vec::new();
+        let mut pending = Vec::new();
         let mut out = Vec::new();
-        note_numbers("demo/Lock#5", &mut out);
-        let callback = crate::callback_marker::test_token("demo/Main#lambda|demo/Cell#12|x#|#");
-        note_numbers(
-            crate::callback_marker::callback_text(&callback).unwrap(),
+        let mut out_menu = Vec::new();
+        collectable.scan_text(
+            "demo/Lock#5",
+            &mut reached,
+            &mut pending,
             &mut out,
+            &mut out_menu,
         );
-        note_numbers("HostRef { key: \"demo/A#7\" } #neutral3", &mut out);
+        let callback = crate::callback_marker::test_token("demo/Main#lambda|demo/Cell#12|x#|#");
+        collectable.scan_text(
+            crate::callback_marker::callback_text(&callback).unwrap(),
+            &mut reached,
+            &mut pending,
+            &mut out,
+            &mut out_menu,
+        );
+        collectable.scan_text(
+            "HostRef { key: \"demo/A#7\" } #neutral3",
+            &mut reached,
+            &mut pending,
+            &mut out,
+            &mut out_menu,
+        );
         assert_eq!(out, [5, 12, 7]);
     }
 
@@ -1799,7 +3000,7 @@ mod tests {
     #[test]
     fn an_object_without_rows_is_live_while_named() {
         let (mut host, mut heap) = graph("demo/Node#1");
-        host.persistent_static_fields.insert(
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields).insert(
             "demo/Mod#LOCKLjava/lang/Object;".into(),
             text("java/lang/Object#9"),
         );
@@ -1807,7 +3008,7 @@ mod tests {
             .insert("java/util/UUID#10".into(), (1, 2));
         host.constructed_uuids
             .insert("java/util/UUID#11".into(), (3, 4));
-        host.persistent_static_fields.insert(
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields).insert(
             "demo/Mod#IDLjava/util/UUID;".into(),
             text("java/util/UUID#11"),
         );
@@ -1872,7 +3073,7 @@ mod tests {
         .unwrap()
         .unwrap();
         host.render_handles.extend(diag.render_handles);
-        host.persistent_static_fields.insert(
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields).insert(
             "demo/Render#STACKLcom/mojang/blaze3d/vertex/PoseStack;".into(),
             stack.clone(),
         );
@@ -1886,7 +3087,7 @@ mod tests {
             host.render_objects
                 .contains_key("com/mojang/blaze3d/vertex/PoseStack#10/pose/0/matrix4")
         );
-        host.persistent_static_fields.clear();
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields).clear();
         host.release(&matrix);
         collect(&mut heap, &mut host, &[]);
         assert!(host.render_objects.is_empty());
@@ -1896,7 +3097,16 @@ mod tests {
     fn entity_registration_handles_follow_callback_collection_roots() {
         let mut host = StdHost::new();
         let mut heap = JavaHeap::default();
-        let category = crate::entity_registration::category_constant("CREATURE").unwrap();
+        // The models number their objects with the heap's allocator (#669).
+        let mut next = heap.next_object;
+        let mut numbers = crate::jar_object::Numbers::new(&mut next);
+        let category = crate::entity_registration::category_constant(
+            &mut host.entity_registration,
+            Some(&mut numbers),
+            "CREATURE",
+        )
+        .unwrap()
+        .unwrap();
         let builder = crate::entity_registration::static_call(
             &mut host.entity_registration,
             &crate::MethodRef {
@@ -1905,6 +3115,7 @@ mod tests {
                 descriptor: "()".into(),
             },
             &[Value::Ref(Some("factory".into())), category],
+            Some(&mut numbers),
         )
         .unwrap()
         .unwrap();
@@ -1917,15 +3128,22 @@ mod tests {
             },
             &builder,
             &[Value::Ref(Some("minecraft:probe".into()))],
+            Some(&mut numbers),
         )
         .unwrap()
         .unwrap();
         let accessor = crate::entity_registration::define_id(
             &mut host.entity_registration,
             "net/minecraft/world/entity/Entity",
+            Some(&mut numbers),
         )
         .unwrap()
         .unwrap();
+        heap.next_object = next;
+        assert_eq!(
+            crate::entity_registration::accessor_id(&host.entity_registration, &accessor),
+            Some(8)
+        );
         let entity_key = crate::jar_object::instance_key(&entity).unwrap().to_owned();
         let accessor_key = crate::jar_object::instance_key(&accessor)
             .unwrap()
@@ -1938,17 +3156,32 @@ mod tests {
             "java/util/ArrayList#neutral0".into(),
             vec![entity.clone(), accessor.clone()],
         );
-        host.persistent_static_fields.insert(
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields).insert(
             "demo/Mod#ROOTLjava/util/List;".into(),
             text("java/util/ArrayList#neutral0"),
         );
         collect(&mut heap, &mut host, &[]);
-        assert_eq!(host.entity_registration.entry_count(), 1);
-        host.persistent_static_fields.clear();
+        // The built entity type and the accessor's id row, both reached from the root list.
+        assert_eq!(host.entity_registration.entry_count(), 2);
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields).clear();
         collect(&mut heap, &mut host, &[]);
         assert_eq!(host.entity_registration.entry_count(), 0);
         assert!(heap.fields.is_empty());
-        assert_eq!(crate::entity_registration::accessor_id(&accessor), Some(8));
+        // The category constant is a root: its number is never freed.
+        assert!(
+            !host.freed_objects.holds_key(
+                crate::jar_object::object_key(
+                    &crate::entity_registration::category_constant(
+                        &mut host.entity_registration,
+                        None,
+                        "CREATURE"
+                    )
+                    .unwrap()
+                    .unwrap()
+                )
+                .unwrap()
+            )
+        );
     }
 
     /// A placement snapshot whose hand item is the jar object `item`.
@@ -2047,6 +3280,7 @@ mod tests {
             "constructed_items",
             "constructed_blocks",
             "block_items",
+            "item_lores",
             "item_required_features",
             "payload_registrations",
             "payload_bytes",
@@ -2055,6 +3289,8 @@ mod tests {
             "packet_types",
             "identifier_objects",
             "deferred_registers",
+            "deferred_bus_registered",
+            "deferred_bus_unknown",
             "saved_data",
             "neoforge_attachments",
             "neoforge_bus",
@@ -2095,6 +3331,7 @@ mod tests {
             "enumerations",
             "iterator_guards",
             "mod_stamps",
+            "uncertain_collections",
             "sub_lists",
             "sub_list_class_names",
             "detached_sub_lists",
@@ -2135,12 +3372,25 @@ mod tests {
             "level_sound",
         ];
         const HOLDS_NO_OBJECT: &[&str] = &[
+            // The collection-store generation already covered by saturation.
+            "saturated_generation",
+            // A dimension name and a lend id (`level_random.rs`).
+            "level_random_lend",
+            // Stream names (`level_random.rs`).
+            "level_random_unknown",
+            // Handle keys, numbered once and never reused (`random_source.rs`).
+            "random_derived_unknown",
+            // A key counter (`random_source.rs`).
+            "next_random_source",
+            // Counts of entrypoint declarations the runner reached (`lib.rs`).
+            "entrypoint_declarations_run",
             "next_unmodifiable_collection",
             "next_reversed_view",
             "next_ranged_attribute",
             "next_voxel_shape",
             "next_shape_extraction",
             "next_menu_object",
+            "next_random_source",
             "next_placement_handle",
             "properties",
             "environment",
@@ -2192,6 +3442,9 @@ mod tests {
             "unknown_host_calls",
             "nondeterministic",
             "strict_unknown_host_calls",
+            "emit_unknown_value_markers",
+            "last_unknown_reference_call",
+            "has_unknown_values",
             "next_lazy_optional",
             "next_fabric_event",
             "next_iterator",
@@ -2205,6 +3458,13 @@ mod tests {
             "random_time_origin",
             "fired_creative_tab_registrations",
             "peak_identity_tokens",
+            // Whether the bootstrap Mixin callbacks ran (`bootstrap_mixins.rs`): a flag.
+            "bootstrap_injectors_ran",
+            // A count of registrations handled (`jar_components.rs`).
+            "component_defaults_declared",
+            // Active depth of ephemeral call-log scopes (`rewind_call_log` at exit).
+            "suppress_call_log_depth",
+            "call_context",
         ];
         let debug = format!("{:#?}", StdHost::new());
         let fields: BTreeSet<&str> = debug
@@ -2486,7 +3746,7 @@ mod tests {
 
         // Block #0 is held directly in a static field: all of its canonical states stay alive.
         let live_block = "demo/LiveBlock#0";
-        host.persistent_static_fields.insert(
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields).insert(
             "demo/Mod#LIVE_BLOCKLnet/minecraft/world/level/block/Block;".into(),
             crate::jar_object::handle(live_block.into()),
         );
@@ -2505,7 +3765,7 @@ mod tests {
             state_only_block,
             BTreeMap::from([("facing".into(), "east".into())]),
         );
-        host.persistent_static_fields.insert(
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields).insert(
             "demo/Mod#SAVED_STATELnet/minecraft/world/level/block/state/BlockState;".into(),
             state_only_east.clone(),
         );
@@ -2577,7 +3837,7 @@ mod tests {
         // Simulate a leaky extraction arming `retained_shape_probes` and storing the probe
         // in a static field, an instance field, an array, and a list.
         host.retained_shape_probes = true;
-        host.persistent_static_fields.insert(
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields).insert(
             "demo/Leak#SAVEDLnet/minecraft/world/level/BlockGetter;".into(),
             probe.clone(),
         );
@@ -2585,22 +3845,22 @@ mod tests {
             .insert(field("demo/Holder#1", "saved"), probe.clone());
         heap.arrays.insert(
             "[Ljava/lang/Object;#2".into(),
-            crate::array_data::ArrayData::Ref(vec![probe.clone()]),
+            crate::array_data::ArrayData::from(vec![probe.clone()]),
         );
         host.mutable_collections
             .insert("java/util/ArrayList#neutral3".into(), vec![probe]);
-        host.persistent_static_fields.insert(
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields).insert(
             "demo/Leak#HOLDERLdemo/Holder;".into(),
             crate::jar_object::handle("demo/Holder#1".into()),
         );
-        host.persistent_static_fields.insert(
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields).insert(
             "demo/Leak#ARRLjava/lang/Object;".into(),
             Value::Host(crate::host_ref::HostRef::new(
                 crate::host_ref::HostKind::Array,
                 "[Ljava/lang/Object;#2",
             )),
         );
-        host.persistent_static_fields.insert(
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields).insert(
             "demo/Leak#LISTLjava/util/List;".into(),
             text("java/util/ArrayList#neutral3"),
         );
@@ -2611,21 +3871,21 @@ mod tests {
         assert!(host.has_retained_shape_probes());
 
         // Drop the static probe; instance field, array, and list still hold it.
-        host.persistent_static_fields
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields)
             .remove("demo/Leak#SAVEDLnet/minecraft/world/level/BlockGetter;");
         collect(&mut heap, &mut host, &[]);
         assert!(host.has_retained_shape_probes());
 
         // Drop holder and array; list still holds it.
-        host.persistent_static_fields
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields)
             .remove("demo/Leak#HOLDERLdemo/Holder;");
-        host.persistent_static_fields
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields)
             .remove("demo/Leak#ARRLjava/lang/Object;");
         collect(&mut heap, &mut host, &[]);
         assert!(host.has_retained_shape_probes());
 
         // Drop the list too: GC sweeps the list and disarms `retained_shape_probes`.
-        host.persistent_static_fields
+        std::sync::Arc::make_mut(&mut host.persistent_static_fields)
             .remove("demo/Leak#LISTLjava/util/List;");
         collect(&mut heap, &mut host, &[]);
         assert!(!host.has_retained_shape_probes());

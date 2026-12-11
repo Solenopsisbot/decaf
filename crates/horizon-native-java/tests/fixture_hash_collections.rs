@@ -16,7 +16,7 @@
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 
-use horizon_native_java::StdHost;
+use horizon_native_java::{HostKind, NativeError, StdHost, Value};
 use javac_fixture::Fixture;
 
 const PROBE: &str = r#"package demo;
@@ -675,6 +675,7 @@ fn hash_collections_answer_the_reviewers_programs_like_jdk_25() {
             ("hashSetStrings", "apple,a,pear,b"),
             ("hashMapInts", "[17, 5, 300]"),
             ("hashMapRecords", "1,20,4,"),
+            ("accessOrder", "[b, a]"),
         ],
     );
 }
@@ -772,8 +773,8 @@ fn random_hash_programs_match_jdk_25() {
 
 /// What no run can reproduce is counted, under the call that shows it: a
 /// lookup by a key whose class keeps `Object.hashCode` but has its own
-/// `equals`, the order of enum (identity-hashed) keys, of a tree bin and of
-/// an access-order `LinkedHashMap`, and a removal through `keySet()`, which
+/// `equals`, the order of enum (identity-hashed) keys, of a tree bin, and a
+/// removal through `keySet()`, which
 /// the host answers with a copy. (OpenJDK 25.0.5 printed `[A, B]` and
 /// `[B, A]` for the enum keys, `201345678` and `012345678` for the tree bin,
 /// on two runs.)
@@ -784,7 +785,6 @@ fn identity_hashes_tree_bins_and_view_copies_are_counted() {
         (
             "noHash",
             &[
-                ("java/util/Map#containsKey(Ljava/lang/Object;)Z", 2),
                 ("java/util/Map#get(Ljava/lang/Object;)Ljava/lang/Object;", 1),
                 ("java/util/Set#add(Ljava/lang/Object;)Z", 1),
             ],
@@ -798,19 +798,48 @@ fn identity_hashes_tree_bins_and_view_copies_are_counted() {
             &[("java/util/Map#keySet()Ljava/util/Set;", 1)],
         ),
         ("treeBin", &[("java/util/Map#keySet()Ljava/util/Set;", 1)]),
-        (
-            "accessOrder",
-            &[("java/util/Map#keySet()Ljava/util/Set;", 1)],
-        ),
     ];
     for (method, expected) in cases {
         let mut host = fixture.jar.seed_host(StdHost::new());
-        fixture.text_on(&mut host, method);
+        let result = fixture.jar.invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        if *method == "noHash" {
+            assert!(
+                matches!(result, Err(NativeError::UnknownValueUsed { ref call }) if call.name == "get"),
+                "{result:?}"
+            );
+            // The checkcast of get's opaque result stops before containsKey.
+            assert!(
+                !host
+                    .unknown_host_calls()
+                    .iter()
+                    .any(|(call, _)| call.starts_with("java/util/Map#containsKey"))
+            );
+        } else {
+            assert!(
+                matches!(result, Ok(Value::Ref(Some(_))))
+                    || matches!(result, Ok(Value::Host(ref handle)) if handle.kind() == HostKind::UnknownValue)
+                    || matches!(result, Err(NativeError::UnknownValueUsed { .. })),
+                "{method}: {result:?}"
+            );
+        }
         let counted = host.unknown_host_calls();
         for (call, count) in *expected {
             assert!(
                 counted.iter().any(|(c, n)| c == call && n == count),
                 "{method}: {counted:?}"
+            );
+        }
+        if matches!(*method, "enumKeysIterated" | "accessOrder") {
+            assert!(
+                counted.iter().any(|(call, _)| call
+                    == "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;"),
+                "{method}: rendering the uncertain view must count: {counted:?}"
             );
         }
     }

@@ -7,11 +7,11 @@
 //! is too late for that, so the jars run here instead: once per process, in this module, and the
 //! remaining hooks fire the listeners they registered.
 //!
-//! Reading the jars needs the game's `config/` folder, and the scoped config service
-//! (`Host::config_files`) first exists in the Config phase. This module reads
-//! `config/horizon_java/java-mods` with `std::fs` instead: the game folder is the process's working
-//! directory (`--game-dir` is a `set_current_dir`), and native mods are trusted code. The report
-//! still goes through the config service, where it exists.
+//! Reading the jars needs the game's `config/` folder, and registration has no host
+//! (`Host::config_dir`) yet. This module reads `config/horizon_java/java-mods` with `std::fs`
+//! instead: the game folder is the process's working directory (`--game-dir` is a
+//! `set_current_dir`), and native mods are trusted code. The report is written under
+//! `Host::config_dir` (with `std::fs` too: the SDK has no config-file service any more).
 //!
 //! Transcription is deliberately narrow. `runtime::content` maps a typed
 //! `RegistryDeclaration::{Block, Item}` into the content vocabulary (the template and the property
@@ -23,10 +23,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use mod_api::{BlocksEvent, ItemsEvent, PackageKind, Registrar, RegistrationContext};
+use mod_api::{
+    BlocksEvent, ComponentTypesEvent, ItemsEvent, PackageKind, Registrar, RegistrationContext,
+};
 
 use crate::runtime;
-use crate::{JARS, JarRow, LOG, LoadedJar, State, jar_id, load_jar};
+use crate::{
+    JARS, JarRow, LOG, LoadedJar, State, bootstrap_jars, jar_id, prepare_jar, run_prepared,
+};
 
 /// Run a registered jar block's vanilla placement override. The game hook
 /// supplies a resolved Sunrise placement snapshot; the runtime owns the
@@ -57,8 +61,13 @@ pub(crate) enum PlacementContentOutcome {
     State(String, BTreeMap<String, String>),
     /// Java returned a non-null state whose block could not be decoded (e.g. unregistered).
     UnknownState,
-    /// One or more unmodelled / unknown-placer calls were hit during execution.
+    /// One or more unmodelled / unknown-placer calls were hit during execution. This wins over
+    /// every other outcome: a counted call's placeholder answer may have steered the result.
     CountedUnknown(usize),
+    /// Java threw out of `getStateForPlacement` (the thrown class's binary name) with no counted
+    /// call: a real Java throw, such as the NullPointerException a `DirectionalPlaceContext`'s
+    /// `getNearestLookingVerticalDirection` raises because it has no player.
+    Threw(String),
 }
 
 pub(crate) fn state_for_placement_content(
@@ -73,10 +82,16 @@ pub(crate) fn state_for_placement_content(
         .unknown_host_call_count()
         .saturating_sub(unknown_before);
     jar.row.callback_unknown_host_calls += unknown_delta;
-    let state = result?;
     if unknown_delta > 0 {
         return Ok(PlacementContentOutcome::CountedUnknown(unknown_delta));
     }
+    let state = match result {
+        Ok(state) => state,
+        Err(runtime::NativeError::UncaughtException { class, .. }) => {
+            return Ok(PlacementContentOutcome::Threw(class));
+        }
+        Err(error) => return Err(error),
+    };
     let Some(state) = state else {
         return Ok(PlacementContentOutcome::Refused);
     };
@@ -90,6 +105,10 @@ pub(crate) fn state_for_placement_content(
 /// declaration fence checks.
 pub(crate) const MOD_ID: &str = "horizon_java";
 
+/// Attaches [`crate::JavaPlacementPart`] (the jar block's `getStateForPlacement`) to every jar
+/// block a part may be attached to ([`attachable_registrations`]): exactly the blocks
+/// [`register_block_parts`] gives a block-use part, so a block of a baked content package (Runes'
+/// altar, in the `runes` package) gets its placement as it gets its block use.
 pub(crate) fn register_placement_parts(
     state: &mut State,
     context: &RegistrationContext,
@@ -97,23 +116,14 @@ pub(crate) fn register_placement_parts(
     shared: Arc<Mutex<State>>,
 ) {
     state.ensure_loaded(context, registration_game_version(context));
-    let owned = owned_namespaces(context);
-    for jar in &state.jars {
-        for declaration in runtime::content::declarations(jar.host.registrations()) {
-            let runtime::content::ContentDeclaration::Block(block) = declaration else {
-                continue;
-            };
-            if !usable_id(&block.id) || !owns(&owned, &block.id) {
-                continue;
-            }
-            let key = registrar.block_key(&block.id);
-            registrar.block_part(
-                key,
-                crate::JavaPlacementPart {
-                    state: Arc::clone(&shared),
-                },
-            );
-        }
+    for id in attachable_registrations(&state.jars, context, "minecraft:block") {
+        let key = registrar.block_key(&id);
+        registrar.block_part(
+            key,
+            crate::JavaPlacementPart {
+                state: Arc::clone(&shared),
+            },
+        );
     }
 }
 
@@ -207,6 +217,7 @@ impl State {
                 imc.add_mods(&parsed[index].1);
             }
         }
+        let mut prepared = Vec::new();
         for &index in &plan.order {
             let (file, jar) = parsed[index].clone();
             if let Some(missing) = plan.missing.get(&index) {
@@ -227,7 +238,24 @@ impl State {
                     (file.clone(), Arc::clone(jar))
                 })
                 .collect();
-            match load_jar(file, jar, &links, &imc, game_version) {
+            match prepare_jar(file, jar, &links, &imc, game_version) {
+                Ok(jar) => prepared.push(jar),
+                Err(row) => {
+                    log::info!("{LOG}: {row}");
+                    self.refused.push(row);
+                }
+            }
+        }
+        // The game bootstraps once, before any mod's entrypoint: every jar's Mixin callbacks
+        // into game classes' static initializers run in one pass, in the game's order
+        // (`runtime::bootstrap_mixins`). One that throws means the game does not start, and every
+        // jar is refused with it.
+        let boot = bootstrap_jars(&mut prepared);
+        if let Some(failure) = &boot {
+            log::warn!("{LOG}: the game's bootstrap failed in a jar's Mixin callback: {failure}");
+        }
+        for jar in prepared {
+            match run_prepared(jar, boot.as_deref()) {
                 Ok(loaded) => {
                     log::info!("{LOG}: {}", loaded.row);
                     self.jars.push(loaded);
@@ -280,6 +308,11 @@ impl State {
         }
         for jar in &mut self.jars {
             jar.finish_loading();
+        }
+        // The items' default components of the jars' own types, encoded with each type's codec
+        // now that every stage has registered what it will (`runtime::jar_components`).
+        for jar in &mut self.jars {
+            jar.jar.declare_jar_component_defaults(&mut jar.host);
         }
         for jar in &mut self.jars {
             let declarations = runtime::content::declarations(jar.host.registrations());
@@ -371,6 +404,108 @@ fn unowned_counts<'a>(
         }
     }
     counts
+}
+
+/// Registers, as Sunrise NBT component types, the data component types the jars built and
+/// registered into `minecraft:data_component_type` with a persistent codec
+/// (`StdHost::jar_component_types`), each id once. A type is this mod's to register when its
+/// namespace is one this mod owns ([`owned_namespaces`]) or one a content package serves through it
+/// ([`served_namespace`]: the bake writes `served_by = "horizon_java"` into a jar's packages for
+/// that). A transient type (no codec) is no NBT type and is left out; Sunrise refuses a repeated
+/// id at start, so a second jar's registration of an id is logged and left out.
+pub(crate) fn declare_component_types(
+    state: &mut State,
+    context: &RegistrationContext,
+    event: &mut ComponentTypesEvent<'_>,
+) {
+    state.ensure_loaded(context, registration_game_version(context));
+    let owned = owned_namespaces(context);
+    let mut declared = BTreeSet::new();
+    for jar in &state.jars {
+        for kind in jar.host.jar_component_types() {
+            if !kind.persistent {
+                continue;
+            }
+            if !usable_id(&kind.id) {
+                log::warn!(
+                    "{LOG}: {}: component type {} is not an id this mod can register; left out",
+                    jar.row.id,
+                    kind.id
+                );
+                continue;
+            }
+            if !owns(&owned, &kind.id) && !served_namespace(context, &kind.id) {
+                log::info!(
+                    "{LOG}: {}: component type {} not registered: its namespace is neither owned \
+                     nor served by {MOD_ID}; run tools/bake.py",
+                    jar.row.id,
+                    kind.id
+                );
+                continue;
+            }
+            if !declared.insert(kind.id.clone()) {
+                log::warn!(
+                    "{LOG}: {}: component type {} is registered by another jar too; only the \
+                     first is used",
+                    jar.row.id,
+                    kind.id
+                );
+                continue;
+            }
+            // `ComponentType` v5: a jar's `DataComponentType` has no per-stack instance
+            // identity (vanilla has no such flag), so none is asked for.
+            event.register(mod_api::ComponentType::new(kind.id));
+        }
+    }
+    if !declared.is_empty() {
+        log::info!("{LOG}: content: {} component type(s)", declared.len());
+    }
+}
+
+/// Declare the game attachment type of each Java attachment type the jars registered
+/// (`attachments::register_keys`), in `Hooks::register` once the jars ran. Only an id the game
+/// lets this mod declare is declared: a usable id in a namespace this mod owns or an installed
+/// content package serves through it, as for component types.
+pub(crate) fn register_attachment_keys(
+    state: &State,
+    registrar: &mut dyn Registrar,
+    context: &RegistrationContext,
+) {
+    let owned = owned_namespaces(context);
+    let types: Vec<(
+        &str,
+        Vec<crate::runtime::neoforge_attachments::AttachmentStoreType>,
+    )> = state
+        .jars
+        .iter()
+        .map(|jar| (jar.row.id.as_str(), jar.host.attachment_store_types()))
+        .collect();
+    crate::attachments::register_keys(
+        registrar,
+        types.iter().flat_map(|(jar, types)| {
+            types.iter().map(|kind| crate::attachments::KeySpec {
+                jar,
+                id: &kind.id,
+                serializable: kind.serializable,
+                copy_on_death: kind.copy_on_death,
+            })
+        }),
+        |id| usable_id(id) && (owns(&owned, id) || served_namespace(context, id)),
+    );
+}
+
+/// Whether an installed content package that names this mod in `served_by` owns the id's
+/// namespace: the game's namespace authority then gives it to this mod
+/// (`sunrise-mod-vocab/src/parts/owned_namespaces.rs` `NamespaceAuthority::from_packages`).
+fn served_namespace(context: &RegistrationContext, id: &str) -> bool {
+    let Some((namespace, _)) = id.split_once(':') else {
+        return false;
+    };
+    context.mods().iter().any(|package| {
+        package.kind() == PackageKind::Content
+            && package.served_by() == Some(MOD_ID)
+            && package.namespaces().any(|owned| owned == namespace)
+    })
 }
 
 /// Pushes one `content::Block` per typed block declaration. A block keeps the runtime's inferred
@@ -496,36 +631,22 @@ pub(crate) fn declare_items(
 /// key validation always succeeds).
 pub(crate) fn register_block_parts(
     state: &Arc<Mutex<State>>,
+    handle: &crate::game_dispatch::StateHandle,
     registrar: &mut dyn Registrar,
     context: &RegistrationContext,
+    client: &Arc<Mutex<crate::client::State>>,
 ) {
-    let owned = owned_namespaces(context);
-    let mut attached = BTreeSet::new();
     let mut guard = state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.ensure_loaded(context, registration_game_version(context));
-    for jar in &guard.jars {
-        for entry in jar.host.registrations() {
-            if entry.registry != "minecraft:block" {
-                continue;
-            }
-            let id = entry.id.as_str();
-            if !usable_id(id) {
-                continue;
-            }
-            if !owns(&owned, id) && !owns_assets(context, id) {
-                continue;
-            }
-            if !attached.insert(id.to_owned()) {
-                continue;
-            }
-            let key = registrar.block_key(id);
-            registrar.block_part(
-                key,
-                crate::block_use::JavaBlockUsePart::new(Arc::clone(state), id.to_owned()),
-            );
-        }
+    let attached = attachable_registrations(&guard.jars, context, "minecraft:block");
+    for id in &attached {
+        let key = registrar.block_key(id);
+        registrar.block_part(
+            key,
+            crate::block_use::JavaBlockUsePart::new(Arc::clone(state), id.clone()),
+        );
     }
     if !attached.is_empty() {
         log::info!(
@@ -533,6 +654,111 @@ pub(crate) fn register_block_parts(
             attached.len()
         );
     }
+    // Each menu type a jar registered: its clicks run the Java menu (`live_menu.rs`). The bake
+    // declares the Sunrise menu type from the same registration; a type Sunrise doesn't know is
+    // never opened, so its part is never asked.
+    let menus = attachable_registrations(&guard.jars, context, "minecraft:menu");
+    for id in &menus {
+        registrar.menu_part(id, crate::live_menu::JavaMenuPart::new(handle.clone()));
+        // Its client screen: the one the jar registers with `MenuScreens.register`, found
+        // when the client opens the menu (client entrypoints run later, at client setup).
+        // A menu type no jar gave a screen opens none, as vanilla's `MenuScreens.create`.
+        crate::client::menu_screen::register_screen(registrar, id, client);
+    }
+    if !menus.is_empty() {
+        log::info!(
+            "{LOG}: attached the Java live-menu part to {} menu type(s)",
+            menus.len()
+        );
+    }
+}
+
+/// Attaches a generic [`crate::item_parts::JavaItemPart`] to every registered Java mod item
+/// (owned as [`attachable_registrations`] decides) whose class chain declares an override the
+/// part runs: `overrideStackedOnOther`, `overrideOtherStackedOnMe`, `use`, the bar methods,
+/// `onDestroyed` or `getTooltipImage`. An item a jar built as a plain `new Item(..)` gets none.
+pub(crate) fn register_item_parts(
+    state: &Arc<Mutex<State>>,
+    registrar: &mut dyn Registrar,
+    context: &RegistrationContext,
+    client: &Arc<Mutex<crate::client::State>>,
+) {
+    use runtime::ItemHook;
+    let mut guard = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.ensure_loaded(context, registration_game_version(context));
+    let items = attachable_registrations(&guard.jars, context, "minecraft:item");
+    let mut attached = 0usize;
+    for id in &items {
+        let overrides = guard.jars.iter().find_map(|jar| {
+            let entry = jar
+                .host
+                .registrations()
+                .iter()
+                .find(|entry| entry.registry == "minecraft:item" && entry.id == *id)?;
+            Some(jar.jar.item_overrides(&entry.value, &jar.host))
+        });
+        let runs_a_hook = overrides.is_some_and(|overrides| {
+            [
+                ItemHook::StackedOnOther,
+                ItemHook::OtherStackedOnMe,
+                ItemHook::Use,
+                ItemHook::BarVisible,
+                ItemHook::BarWidth,
+                ItemHook::BarColor,
+                ItemHook::Destroyed,
+                ItemHook::TooltipImage,
+            ]
+            .into_iter()
+            .any(|hook| overrides.overrides(hook))
+        });
+        if !runs_a_hook {
+            continue;
+        }
+        let key = registrar.item_key(id);
+        registrar.item_part(
+            key,
+            crate::item_parts::JavaItemPart::new(Arc::clone(state), Arc::clone(client), id.clone()),
+        );
+        attached += 1;
+    }
+    if attached > 0 {
+        log::info!("{LOG}: attached Java item part(s) to {attached} item(s)");
+    }
+}
+
+/// The ids every jar registered in `registry` (`minecraft:block`, `minecraft:menu`) that this
+/// mod attaches its Sunrise parts to, each once, in jar then registration order. An id qualifies
+/// when it is usable and its namespace is one this mod owns ([`owned_namespaces`]) or one an
+/// installed content package owns ([`owns_assets`]: a baked jar package such as `runes`, whose
+/// content the package declares and this mod runs), so Sunrise's key validation succeeds.
+///
+/// Every part registration (placement, block use, menus) takes its ids from here, so two parts
+/// can't disagree about which blocks are the jar's: #659's placement part once read the typed
+/// declarations and checked this mod's own namespaces alone, so a baked package's block got its
+/// block use but never its placement (BUGS-3d34 #1).
+fn attachable_registrations(
+    jars: &[LoadedJar],
+    context: &RegistrationContext,
+    registry: &str,
+) -> Vec<String> {
+    let owned = owned_namespaces(context);
+    let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    for jar in jars {
+        for entry in jar.host.registrations() {
+            let id = entry.id.as_str();
+            if entry.registry == registry
+                && usable_id(id)
+                && (owns(&owned, id) || owns_assets(context, id))
+                && seen.insert(id.to_owned())
+            {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    ids
 }
 
 /// Whether an installed content package owns the id's namespace, and so supplies that content's
@@ -745,6 +971,8 @@ impl LoadedJar {
         self.row.verdict = verdict;
         self.row.unknown_host_calls = unknown;
         self.row.reason = reason;
+        // The loading stages were the last of the jar's start.
+        self.row.start_counting(&self.host);
         if changed {
             log::info!("{LOG}: after the loading stages: {}", self.row);
         }
@@ -754,6 +982,261 @@ impl LoadedJar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A jar built by `javac` from `sources` with `main` as its Fabric `main` entrypoint, its
+    /// `demo/` classes packed. The game classes stay stubs, so every call reaches the runtime.
+    fn javac_jar(test: &str, sources: &[(&str, &str)], main: &str) -> runtime::NativeJar {
+        let mod_json =
+            format!(r#"{{"id":"typesdemo","version":"1","entrypoints":{{"main":["{main}"]}}}}"#);
+        runtime::NativeJar::from_bytes(&javac_jar_bytes(test, sources, &mod_json, &[])).unwrap()
+    }
+
+    /// [`javac_jar`]'s bytes, with `mod_json` as `fabric.mod.json`, `extra` `(entry, text)` files,
+    /// and every class under `demo/` (sub-packages included) packed.
+    fn javac_jar_bytes(
+        test: &str,
+        sources: &[(&str, &str)],
+        mod_json: &str,
+        extra: &[(&str, &str)],
+    ) -> Vec<u8> {
+        use std::io::Write;
+        use std::path::PathBuf;
+        let root = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("horizon-java-mod-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (src, classes) = (root.join("src"), root.join("classes"));
+        let mut paths = Vec::new();
+        for (path, body) in sources {
+            let file = src.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, body).unwrap();
+            paths.push(file);
+        }
+        std::fs::create_dir_all(&classes).unwrap();
+        let javac = std::env::var_os("JAVA_HOME")
+            .map(|home| PathBuf::from(home).join("bin/javac"))
+            .unwrap_or_else(|| "javac".into());
+        let status = std::process::Command::new(javac)
+            .args(["--release", "17", "-nowarn", "-d"])
+            .arg(&classes)
+            .args(&paths)
+            .status()
+            .expect("javac runs");
+        assert!(status.success(), "javac failed");
+        let mut bytes = Vec::new();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("fabric.mod.json", options).unwrap();
+        zip.write_all(mod_json.as_bytes()).unwrap();
+        for (entry, text) in extra {
+            zip.start_file(*entry, options).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        let mut folders = vec![classes.join("demo")];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                let name = path.strip_prefix(&classes).unwrap().to_string_lossy();
+                zip.start_file(name.replace('\\', "/"), options).unwrap();
+                zip.write_all(&std::fs::read(&path).unwrap()).unwrap();
+            }
+        }
+        zip.finish().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        bytes
+    }
+
+    /// Review of #609 steps 1-2: the game bootstraps once, before any jar's entrypoint, so the
+    /// content phase seeds every jar, runs every jar's bootstrap Mixin callbacks in one pass, and
+    /// only then their entrypoints. A callback that throws (here the second jar's) is the game not
+    /// starting: neither jar runs an entrypoint, and both are refused with that reason, the first
+    /// jar (which loads first and has no callback of its own) included.
+    #[test]
+    fn a_bootstrap_callback_that_throws_refuses_every_jar() {
+        let stubs: &[(&str, &str)] = &[
+            (
+                "net/minecraft/core/component/DataComponents.java",
+                "package net.minecraft.core.component; public final class DataComponents {}",
+            ),
+            (
+                "org/spongepowered/asm/mixin/Mixin.java",
+                "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target(ElementType.TYPE) public @interface Mixin { Class<?>[] value() default {}; }",
+            ),
+            (
+                "org/spongepowered/asm/mixin/injection/At.java",
+                "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @Target({}) public @interface At { String value() default \"\"; }",
+            ),
+            (
+                "org/spongepowered/asm/mixin/injection/Inject.java",
+                "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD) public @interface Inject { String[] method(); At[] at(); boolean cancellable() default false; }",
+            ),
+            (
+                "org/spongepowered/asm/mixin/injection/callback/CallbackInfo.java",
+                "package org.spongepowered.asm.mixin.injection.callback; public class CallbackInfo {}",
+            ),
+        ];
+        let main = (
+            "demo/Main.java",
+            "package demo; public final class Main { public void onInitialize() { System.out.println(\"entrypoint ran\"); } }",
+        );
+        let mut plain = stubs.to_vec();
+        plain.push(main);
+        let first = javac_jar_bytes(
+            "bootstrap-plain",
+            &plain,
+            r#"{"id":"plain","version":"1","entrypoints":{"main":["demo.Main"]}}"#,
+            &[],
+        );
+        let mut throwing = plain.clone();
+        throwing.push((
+            "demo/mixin/Refuse.java",
+            "package demo.mixin; import net.minecraft.core.component.DataComponents; import org.spongepowered.asm.mixin.Mixin; import org.spongepowered.asm.mixin.injection.*; import org.spongepowered.asm.mixin.injection.callback.CallbackInfo; @Mixin(DataComponents.class) public class Refuse { @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void tail(CallbackInfo ci) { if (true) throw new IllegalStateException(\"no\"); } }",
+        ));
+        let second = javac_jar_bytes(
+            "bootstrap-throwing",
+            &throwing,
+            r#"{"id":"throwing","version":"1","entrypoints":{"main":["demo.Main"]},"mixins":["throwing.mixins.json"]}"#,
+            &[(
+                "throwing.mixins.json",
+                r#"{"required":true,"package":"demo.mixin","mixins":["Refuse"]}"#,
+            )],
+        );
+        let mut state = State::default();
+        state.ensure_loaded_with(
+            || {
+                vec![
+                    ("a-plain.jar".to_owned(), first),
+                    ("b-throwing.jar".to_owned(), second),
+                ]
+            },
+            &[],
+            None,
+        );
+        assert!(state.jars.is_empty(), "no jar runs");
+        let reasons: Vec<(&str, &str)> = state
+            .refused
+            .iter()
+            .map(|row| (row.file.as_str(), row.reason.as_deref().unwrap_or("")))
+            .collect();
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        for (file, reason) in &reasons {
+            assert!(
+                reason.starts_with(
+                    "the game did not start: demo/mixin/Refuse#tail at the end of \
+                     net/minecraft/core/component/DataComponents.<clinit>"
+                ),
+                "{file}: {reason}"
+            );
+        }
+    }
+
+    /// docs/java-item-parts.md step 1: `Hooks::component_types` registers every data component
+    /// type the jars registered with a persistent codec, when its namespace is this mod's own or
+    /// one a content package serves through it (`served_by = "horizon_java"`, as the bake writes
+    /// it). A transient type, a type of a namespace a package owns without naming this mod, and a
+    /// repeated id are left out (Sunrise stops at a repeated or unowned one).
+    #[test]
+    fn component_types_registers_the_jars_persistent_types_in_owned_and_served_namespaces() {
+        use mod_api::{ModEntry, PackageInfo, Side};
+        let sources: &[(&str, &str)] = &[
+            (
+                "com/mojang/serialization/Codec.java",
+                "package com.mojang.serialization; public interface Codec<A> { Codec<Integer> INT = null; }",
+            ),
+            (
+                "net/minecraft/resources/Identifier.java",
+                "package net.minecraft.resources; public final class Identifier { public static Identifier fromNamespaceAndPath(String n, String p) { return null; } }",
+            ),
+            (
+                "net/minecraft/core/Registry.java",
+                "package net.minecraft.core; import net.minecraft.resources.Identifier; public interface Registry<T> { static <V, T extends V> T register(Registry<V> r, Identifier id, T v) { return v; } }",
+            ),
+            (
+                "net/minecraft/core/registries/BuiltInRegistries.java",
+                "package net.minecraft.core.registries; import net.minecraft.core.Registry; import net.minecraft.core.component.DataComponentType; public final class BuiltInRegistries { public static final Registry<DataComponentType<?>> DATA_COMPONENT_TYPE = null; }",
+            ),
+            (
+                "net/minecraft/core/component/DataComponentType.java",
+                "package net.minecraft.core.component; import com.mojang.serialization.Codec; public interface DataComponentType<T> { static <T> Builder<T> builder() { return null; } class Builder<T> { public Builder<T> persistent(Codec<T> codec) { return this; } public DataComponentType<T> build() { return null; } } }",
+            ),
+            (
+                "demo/Main.java",
+                r#"package demo;
+import com.mojang.serialization.Codec;
+import net.minecraft.core.Registry;
+import net.minecraft.core.component.DataComponentType;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
+public final class Main {
+  static void type(String namespace, String path, boolean persistent) {
+    DataComponentType.Builder<Integer> builder = DataComponentType.<Integer>builder();
+    if (persistent) builder = builder.persistent(Codec.INT);
+    Registry.register(BuiltInRegistries.DATA_COMPONENT_TYPE,
+        Identifier.fromNamespaceAndPath(namespace, path), builder.build());
+  }
+  public void onInitialize() {
+    type("served_api", "pouch", true);
+    type("horizon_java", "own", true);
+    type("served_api", "charge", false);
+    type("plain_api", "thing", true);
+    type("minecraft", "stolen", true);
+  }
+}
+"#,
+            ),
+        ];
+        let jar = javac_jar("component-types", sources, "demo.Main");
+        let imc = runtime::neoforge_imc::ImcBus::new();
+        let loaded = crate::load_jar("types.jar".into(), Arc::new(jar), &[], &imc, None)
+            .unwrap_or_else(|row| panic!("{row}"));
+        let package = |id: &str, kind: PackageKind, served_by: Option<&str>| {
+            PackageInfo::new(
+                id.to_owned(),
+                "1".to_owned(),
+                kind,
+                Side::Both,
+                vec![id.to_owned()],
+                vec![],
+            )
+            .with_served_by(served_by.map(str::to_owned))
+        };
+        let java = crate::HorizonJava::default();
+        {
+            let mut guard = java.state.lock().unwrap();
+            guard.jars = vec![loaded];
+            // The jars ran at the content phase already; the hook reads no folder.
+            guard.loaded = true;
+        }
+        let mods: mod_api::Mods = vec![ModEntry::new(MOD_ID, Box::new(java))].into();
+        let types = mod_api::__private::with_test_package_inventory(
+            vec![
+                package(MOD_ID, PackageKind::Code, None),
+                package("served_api", PackageKind::Content, Some(MOD_ID)),
+                package("plain_api", PackageKind::Content, None),
+            ],
+            || {
+                mod_api::testing::with_mods(mods.clone(), || {
+                    use mod_api::__private::game::RegistrationContextNew;
+                    let mut types = Vec::new();
+                    mod_api::dispatch_component_types(&RegistrationContext::new(), &mut types);
+                    types
+                })
+            },
+        );
+        let ids: Vec<&str> = types.iter().map(|kind| kind.answer.id.as_str()).collect();
+        assert_eq!(ids, ["served_api:pouch", "horizon_java:own"]);
+        assert!(
+            types
+                .iter()
+                .all(|kind| !kind.answer.per_stack_instance_identity)
+        );
+    }
 
     /// The game asks for blocks and items in two hook calls. Each jar's entrypoints must run once:
     /// a second run would register every listener and command twice and load the jar's classes
@@ -841,14 +1324,37 @@ mod tests {
             "R value hello",
             "R again 20",
             "R then sender deferred from-work",
-            "R left minecraft late",
+            "R left sender object",
         ] {
             assert!(
                 received.lines().any(|out| out == line),
                 "{line}: {received}"
             );
         }
-        assert!(state.jars.iter().all(|jar| jar.failures.is_empty()));
+        // Since #705 the `object` message's counted cross-jar `get()` is opaque, so the
+        // receiver's `instanceof String` refuses before printing it or reading the late
+        // `minecraft` message, and that refusal is the receiver's one failure (as in the
+        // runtime's own neoforge_imc_tests.rs, which truncates its oracle at the same line).
+        assert!(!received.contains("R object-is-string"), "{received}");
+        assert!(!received.contains("R left minecraft late"), "{received}");
+        assert!(
+            state.jars[0].failures.is_empty(),
+            "{:?}",
+            state.jars[0].failures
+        );
+        assert_eq!(
+            state.jars[1].failures.len(),
+            1,
+            "{:?}",
+            state.jars[1].failures
+        );
+        assert!(
+            state.jars[1].failures[0].contains(
+                "unknown value from counted host call java/util/function/Supplier#get()Ljava/lang/Object;"
+            ),
+            "{:?}",
+            state.jars[1].failures
+        );
     }
 
     /// A NeoForge jar's loading stages run in the content pass, after every jar's constructors:
@@ -1000,6 +1506,7 @@ mod tests {
             max_stack_size: Some(1),
             rarity: Some(runtime::content::Rarity::Rare),
             crafting_remainder: None,
+            components: Default::default(),
         };
         let item = item_entry(&declaration, &declaration.id, true);
         assert_eq!(item.id, "horizon_java:proof_block");

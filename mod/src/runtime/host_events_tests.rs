@@ -180,10 +180,10 @@ fn p8_host_objects_answer_as_java_25_or_count() {
         ("fabricOtherInterface", vec![], Counted),
         // A Mixin accessor on `ArrayBackedEvent` (c2me's `IArrayBackedEvent`) is part of every
         // Fabric event: `instanceof` and the cast hold. Expected from Mixin's contract (the
-        // interface joins the target's), not a JVM run: no Mixin applies on a plain JVM. One named
-        // by text only, which the runtime's Mixin scan does not read, is counted.
+        // interface joins the target's), not a JVM run: no Mixin applies on a plain JVM. Both the
+        // class-literal `value = ...` and text-named `targets = "..."` forms resolve the same way.
         ("demo/HostEventsMixin.accessor", vec![], Exact("truetrue")),
-        ("demo/HostEventsMixin.namedAccessor", vec![], Counted),
+        ("demo/HostEventsMixin.namedAccessor", vec![], Exact("true")),
         // `register` builds a new invoker (`ArrayBackedEvent.update`): two reads may be two
         // objects (Java: `true|falsefalse`), so `==` and `equals` on them are counted ...
         ("fabricInvoker", vec![], Counted),

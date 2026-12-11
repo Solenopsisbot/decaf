@@ -97,8 +97,13 @@ with each mod beside its declared dependencies. Definitions: [docs/unmodelled-ca
 - Run the most common Mixins through Sunrise's named hooks instead of weaving them. Most of the
   top targets are library mods re-firing their own events.
 - Finish one mod's blocks and screens in game: block state properties from the mod's own
-  `createBlockStateDefinition` (#581, makes Runes' altar render), its item-combiner menu run by the
-  interpreter (#584), then a generic Java-menu to Sunrise-menu bridge and the recipe types it needs.
+  `createBlockStateDefinition` (#581, makes Runes' altar render) and its item-combiner menu run by
+  the interpreter (#584, #652) are in, and so is the server half of the Java-menu to Sunrise-menu
+  bridge (`mod/src/live_menu.rs`: the menu type declared by the bake, opens, clicks, ticks and
+  closes run by the Java menu and mirrored on Sunrise), and its client half: the screen a jar
+  registers with `MenuScreens.register` opens on the Sunrise window and draws its own background
+  (`mod/src/menu_screen.rs`), while Sunrise's container screen draws the slots and labels and
+  takes the input.
 - Drive one mod set (the RPG series) end to end in a real game.
 
 The tables are rewritten after every merge batch from that batch's census
@@ -139,7 +144,7 @@ Minecraft/loader install skip when the corresponding files or environment variab
 `mod/` is a Horizon **native mod** (`docs/mod-plan.md`): the first way this runtime runs inside the
 game instead of in the probe. It implements the game's typed `Hooks` from the mod API on
 [sunrise-org/sunrise](https://github.com/sunrise-org/sunrise) (crate `sunrise-mod-api`, library
-`mod_api`), pinned to build `d404b5f02f69f4684f6b4d4fbb8cea6a98565b91` (the newest build with a
+`mod_api`), pinned to build `814d486a73389a36d02a4e5b1e04e43edd13a439` (a build with a
 published SDK) in `mod/sunrise-mod.toml`; `cargo sunrise-mod` fetches that build's signed SDK into `mod/.sunrise/sdk/`.
 
 What it does today:
@@ -157,8 +162,12 @@ What it does today:
   `ServerStartingEvent`/`ServerStartedEvent`/`ServerStoppingEvent` listeners the entrypoints
   registered. Java commands from Fabric's `CommandRegistrationCallback` (NeoForge's
   `RegisterCommandsEvent`) become typed mod API commands; running one calls its Java
-  `Command.run` and sends the reply through the mod API's command-source feedback. Literal,
-  `word`/`text` and `integer` nodes only: anything else is refused by name and logged.
+  `Command.run` and sends its `sendSuccess` lines through the mod API's command-source feedback
+  (with the same broadcast-to-admins flag) and its `sendFailure` lines as the source's red
+  failure lines. A `source.sendSystemMessage` reaches the player a command block executes as,
+  is dropped inside a function (vanilla's silent stack), and is counted where the bridge can't
+  tell whether the source is silent. Literal, `word`/`text` and `integer` nodes only: anything
+  else is refused by name and logged.
 
 A native mod is one flat crate, so the runtime is copied into `mod/src/runtime/` by
 `tools/vendor.py` (which rewrites `crate::` to `crate::runtime::`). A Sunrise package carries only

@@ -1,0 +1,9 @@
+slotAll=8
+slotComplement=7
+slotRange=3
+slotMapOrder={HEAD=h, BODY=b, SADDLE=s}|b|3
+slotAddAll=true|[MAINHAND, HEAD, BODY, SADDLE]
+fmlSingle={MODSDIR=1}|1|1
+fmlOrder={GAMEDIR=2, MODSDIR=1}|1|2
+fmlCopies={MODSDIR=1}|{MODSDIR=1}|1|1
+fmlPutAllOrder={GAMEDIR=2, MODSDIR=1, CONFIGDIR=3}|3

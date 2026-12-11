@@ -20,5 +20,11 @@ capabilities = ["registries"]
 # The launcher rebuilds the game at this commit. The runtime in `src/runtime/` is
 # horizon-java's own, vendored by `tools/vendor.py` on the same commit.
 game = "26.3"
-sunrise = "d404b5f02f69f4684f6b4d4fbb8cea6a98565b91"
+sunrise = "814d486a73389a36d02a4e5b1e04e43edd13a439"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+# Every content package `tools/bake.py` writes names this mod in `served_by`, so the game's
+# namespace authority gives the jars' namespaces to this mod (`Hooks::component_types`, the
+# jar's item parts, its attachment types) and makes it the owner of their menus
+# (`MenuPart::menu_removed`). Sunrise accepts `served_by` only for a host that opts in here
+# (sunrise-mod-package `dependencies::validate_served_by`).
+serves_content = true

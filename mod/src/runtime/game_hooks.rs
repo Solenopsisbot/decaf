@@ -38,7 +38,7 @@ pub const GAME_OBJECT_PREFIX: &str = "game/";
 
 /// Jar objects a hook callback builds are numbered from here, so they cannot
 /// collide with the `class#n` markers an entrypoint run handed out before.
-const GAME_HOOK_OBJECT_BASE: usize = 1 << 40;
+pub(crate) const GAME_HOOK_OBJECT_BASE: usize = 1 << 40;
 
 /// Instance fields and arrays one jar's hook callbacks may keep alive between
 /// firings. A callback that would exceed either fails instead of growing
@@ -416,6 +416,35 @@ pub enum GameHookEffect {
     /// `Level.playSound` / `playSeededSound` / `Entity.playSound`: a sound
     /// effect requested during the hook firing.
     PlaySound(crate::runtime::level_sound::LevelSoundEffect),
+    /// A server `Level.playSound` drew `dimension`'s seed, deferred to the
+    /// live host, and then played nothing
+    /// ([`crate::runtime::level_sound::SoundRecord::SeedDrawn`]): the host still draws it.
+    SoundSeedDrawn { dimension: String },
+}
+
+impl GameHookEffect {
+    /// The effect a recorded sound log entry asks for.
+    pub fn from_sound_record(record: crate::runtime::level_sound::SoundRecord) -> Self {
+        match record {
+            crate::runtime::level_sound::SoundRecord::Play(effect) => Self::PlaySound(effect),
+            crate::runtime::level_sound::SoundRecord::SeedDrawn { dimension } => {
+                Self::SoundSeedDrawn { dimension }
+            }
+        }
+    }
+
+    /// The sound log entry this effect is, if it is one.
+    pub fn sound_record(&self) -> Option<crate::runtime::level_sound::SoundRecord> {
+        match self {
+            Self::PlaySound(effect) => Some(crate::runtime::level_sound::SoundRecord::Play(effect.clone())),
+            Self::SoundSeedDrawn { dimension } => {
+                Some(crate::runtime::level_sound::SoundRecord::SeedDrawn {
+                    dimension: dimension.clone(),
+                })
+            }
+            Self::SystemMessage { .. } => None,
+        }
+    }
 }
 
 /// The game objects of one firing, and what the callbacks asked of them.
@@ -763,17 +792,17 @@ pub(crate) fn member_annotations(
 pub(crate) fn member_annotation_values(
     class: &ClassFile,
 ) -> Result<(MemberAnnotationValues, MemberAnnotationValues), NativeError> {
-    let mut r = Reader::new(&class.raw);
-    if r.u4()? != 0xCAFE_BABE {
-        return Err(NativeError::InvalidClass("bad magic"));
-    }
-    r.skip(4)?;
-    let pool = read_pool(&mut r)?;
+    let mut r = match class.reader_after_pool() {
+        Some(r) => r,
+        None if class.raw.is_empty() => return Err(NativeError::Truncated),
+        None => return Err(NativeError::InvalidClass("bad magic")),
+    };
+    let pool = &class.pool;
     r.skip(6)?; // access, this, super
     let interfaces = r.u2()? as usize;
     r.skip(interfaces * 2)?;
-    let fields = read_member_annotations(&mut r, &pool)?;
-    let methods = read_member_annotations(&mut r, &pool)?;
+    let fields = read_member_annotations(&mut r, pool)?;
+    let methods = read_member_annotations(&mut r, pool)?;
     Ok((fields, methods))
 }
 
@@ -1268,7 +1297,7 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         &mut self,
     ) -> Option<(
         &mut neoforge_attachments::AttachmentState,
-        &mut BTreeMap<String, usize>,
+        &mut CountedCalls,
     )> {
         self.inner.neoforge_attachments()
     }
@@ -1288,15 +1317,11 @@ impl<H: Host> Host for GameHookHost<'_, H> {
             .immutable_collection_from(owner, name, kind, values)
     }
 
-    fn neoforge_bus(
-        &mut self,
-    ) -> Option<(&mut neoforge_bus::BusState, &mut BTreeMap<String, usize>)> {
+    fn neoforge_bus(&mut self) -> Option<(&mut neoforge_bus::BusState, &mut CountedCalls)> {
         self.inner.neoforge_bus()
     }
 
-    fn neoforge_imc(
-        &mut self,
-    ) -> Option<(&mut neoforge_imc::ImcHandle, &mut BTreeMap<String, usize>)> {
+    fn neoforge_imc(&mut self) -> Option<(&mut neoforge_imc::ImcHandle, &mut CountedCalls)> {
         self.inner.neoforge_imc()
     }
 
@@ -1460,6 +1485,50 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.store_mod_stamp(marker, stamp)
     }
 
+    fn has_uncertain_collections(&self) -> bool {
+        self.inner.has_uncertain_collections()
+    }
+
+    fn is_host_collection_uncertain(&self, marker: &str) -> bool {
+        self.inner.is_host_collection_uncertain(marker)
+    }
+
+    fn mark_host_collection_uncertain(&mut self, marker: &str) {
+        self.inner.mark_host_collection_uncertain(marker)
+    }
+
+    fn mark_all_host_collections_uncertain(&mut self) {
+        self.inner.mark_all_host_collections_uncertain()
+    }
+
+    fn reachability_epoch(&self) -> u64 {
+        self.inner.reachability_epoch()
+    }
+
+    fn reachable_host_edges(
+        &self,
+        value: &Value,
+        contents: bool,
+        visit: &mut dyn FnMut(&Value) -> bool,
+    ) -> bool {
+        self.inner.reachable_host_edges(value, contents, visit)
+    }
+    fn collection_contents_fixed(&self, marker: &str) -> bool {
+        self.inner.collection_contents_fixed(marker)
+    }
+
+    fn counted_unknown_method_calls(&self, r: &MethodRef) -> usize {
+        self.inner.counted_unknown_method_calls(r)
+    }
+
+    fn sub_list_class(&self, value: &Value) -> Option<Option<String>> {
+        self.inner.sub_list_class(value)
+    }
+
+    fn store_sub_list_class(&mut self, marker: &str, class: String) {
+        self.inner.store_sub_list_class(marker, class);
+    }
+
     fn sub_list_link(&self, marker: &str) -> Option<mod_count::SubListLink> {
         self.inner.sub_list_link(marker)
     }
@@ -1508,8 +1577,16 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.host_iterator(marker)
     }
 
+    fn host_iterator_source(&self, marker: &str) -> Option<&str> {
+        self.inner.host_iterator_source(marker)
+    }
+
     fn host_iterator_next(&mut self, marker: &str) -> Result<Value, NativeError> {
         self.inner.host_iterator_next(marker)
+    }
+
+    fn host_iterator_can_remove(&self, marker: &str) -> Option<bool> {
+        self.inner.host_iterator_can_remove(marker)
     }
 
     fn set_host_iterator_cursor(&mut self, marker: &str, cursor: usize) {
@@ -1685,9 +1762,23 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.send_feedback(r, component, broadcast)
     }
 
-    fn note_entrypoint_constructed(&mut self, kind: &str, class: &str, instance: &Value) {
+    fn note_entrypoint_constructed(
+        &mut self,
+        kind: &str,
+        class: &str,
+        declaration: usize,
+        instance: &Value,
+    ) {
         self.inner
-            .note_entrypoint_constructed(kind, class, instance);
+            .note_entrypoint_constructed(kind, class, declaration, instance);
+    }
+
+    fn entrypoint_instance(&self, kind: &str, class: &str, declaration: usize) -> Option<Value> {
+        self.inner.entrypoint_instance(kind, class, declaration)
+    }
+
+    fn claim_entrypoint_declaration(&mut self, kind: &str, class: &str) -> usize {
+        self.inner.claim_entrypoint_declaration(kind, class)
     }
 
     fn fabric_entrypoints(&self, kind: &str) -> Vec<(String, String)> {
@@ -1884,6 +1975,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.models_class(name)
     }
 
+    fn class_precedence_key(&self) -> Option<crate::runtime::class_precedence::HostClassPrecedence> {
+        self.inner.class_precedence_key()
+    }
+
     fn throwable_message(&self, marker: &str) -> Option<Option<String>> {
         self.inner.throwable_message(marker)
     }
@@ -1901,6 +1996,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
 
     fn level_random_handle(&mut self, level_marker: &str) -> Option<Value> {
         self.inner.level_random_handle(level_marker)
+    }
+
+    fn lent_level_random_handle(&mut self, dimension: &str) -> Option<Value> {
+        self.inner.lent_level_random_handle(dimension)
     }
 
     fn draw_level_sound_seed(
@@ -1964,12 +2063,27 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.persistent_class_state()
     }
 
+    fn persistent_class_state_shared(
+        &self,
+    ) -> (Arc<BTreeMap<String, Value>>, Arc<BTreeSet<String>>) {
+        self.inner.persistent_class_state_shared()
+    }
+
     fn store_persistent_class_state(
         &mut self,
         fields: BTreeMap<String, Value>,
         initialized: BTreeSet<String>,
     ) -> Result<(), NativeError> {
         self.inner.store_persistent_class_state(fields, initialized)
+    }
+
+    fn store_persistent_class_state_shared(
+        &mut self,
+        fields: Arc<BTreeMap<String, Value>>,
+        initialized: Arc<BTreeSet<String>>,
+    ) -> Result<(), NativeError> {
+        self.inner
+            .store_persistent_class_state_shared(fields, initialized)
     }
 
     fn persistent_io_state(
@@ -2004,6 +2118,58 @@ impl<H: Host> Host for GameHookHost<'_, H> {
 
     fn object_collected(&self, key: &str) -> bool {
         self.inner.object_collected(key)
+    }
+
+    fn note_allocation_numbers_exhausted(&mut self, class: &str) {
+        self.inner.note_allocation_numbers_exhausted(class);
+    }
+
+    /// A callback's `new` of a class the bootstrap host models (`java.util.Random`, a
+    /// `RandomSource`, an `ItemStack`, …) is that host's object, as an entrypoint's is. Not
+    /// forwarding it made each one a plain object whose calls answered neutral values (#669: a
+    /// seeded `Random` drew `0`s). A model keyed as a jar object numbers it with `next_object`,
+    /// this firing's allocator, which starts past every number the resident heap handed out
+    /// (`adopt_resident_heap` takes the larger), so no key is taken twice.
+    fn random_new(&mut self, class: &str, next_object: &mut usize) -> Option<Value> {
+        self.inner.random_new(class, next_object)
+    }
+
+    /// The bootstrap host's models that hand out new jar objects (an `EntityType` builder, an
+    /// `EntityDataAccessor`), numbered by this firing's allocator (#669). They answer only their
+    /// own classes and objects, never a game object's call, which [`Self::invoke_instance`]'s
+    /// rules keep.
+    fn allocating_call(
+        &mut self,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+        next_object: &mut usize,
+    ) -> Option<Result<Value, NativeError>> {
+        self.inner.allocating_call(r, receiver, args, next_object)
+    }
+
+    fn allocating_static_field(
+        &mut self,
+        r: &MethodRef,
+        next_object: &mut usize,
+    ) -> Option<Result<Value, NativeError>> {
+        // A `@Shadow` field is the game object's own: `get_static` refuses it.
+        if self
+            .model
+            .shadow_fields
+            .contains(&format!("{}#{}{}", r.owner, r.name, r.descriptor))
+        {
+            return None;
+        }
+        self.inner.allocating_static_field(r, next_object)
+    }
+
+    fn allocating_enum_values(
+        &mut self,
+        owner: &str,
+        next_object: &mut usize,
+    ) -> Option<Result<Vec<Value>, NativeError>> {
+        self.inner.allocating_enum_values(owner, next_object)
     }
 
     fn pause_collections(&mut self, paused: bool) {
@@ -2066,6 +2232,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
 
     fn counted_unknown_calls(&self) -> usize {
         self.inner.counted_unknown_calls()
+    }
+
+    fn counted_reference_call_since(&self, before: usize) -> Option<MethodRef> {
+        self.inner.counted_reference_call_since(before)
     }
 
     fn supports_recipe_sync(&self) -> bool {
@@ -2132,13 +2302,13 @@ impl<H: Host> Host for GameHookHost<'_, H> {
                             .shadow_renames
                             .get(&shadow_key)
                             .cloned()
-                            .unwrap_or_else(|| method.name.clone()),
-                        descriptor: method.descriptor.clone(),
+                            .unwrap_or_else(|| method.name.to_string()),
+                        descriptor: method.descriptor.to_string(),
                     })),
                     None => Some(JarCallRedirect::Ambiguous(MethodRef {
                         owner: class.to_owned(),
-                        name: method.name.clone(),
-                        descriptor: method.descriptor.clone(),
+                        name: method.name.to_string(),
+                        descriptor: method.descriptor.to_string(),
                     })),
                 };
             }
@@ -2167,15 +2337,15 @@ impl<H: Host> Host for GameHookHost<'_, H> {
             {
                 return Some(JarCallRedirect::Jar(MethodRef {
                     owner: mixin.clone(),
-                    name: method.name.clone(),
-                    descriptor: method.descriptor.clone(),
+                    name: method.name.to_string(),
+                    descriptor: method.descriptor.to_string(),
                 }));
             }
         }
         Some(JarCallRedirect::Host(MethodRef {
             owner: class.to_owned(),
-            name: method.name.clone(),
-            descriptor: method.descriptor.clone(),
+            name: method.name.to_string(),
+            descriptor: method.descriptor.to_string(),
         }))
     }
 
@@ -2195,6 +2365,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
                     .get(mixin)
                     .is_some_and(|interfaces| interfaces.iter().any(|i| i == wanted))
         })
+    }
+
+    fn replace_unknown_value_markers(&mut self, enabled: bool) -> Option<bool> {
+        self.inner.replace_unknown_value_markers(enabled)
     }
 }
 
@@ -2322,7 +2496,7 @@ impl NativeJar {
             }
         };
         let (persistent_static_fields, persistent_initialized_classes) =
-            host.persistent_class_state();
+            host.persistent_class_state_shared();
         let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state();
         let mut initialized = state.initialized.clone();
         if let Some(host_initialized) = host.initialized_game_mixins() {
@@ -2346,9 +2520,12 @@ impl NativeJar {
             };
             let linked = wrapped.linked_class_table().cloned().unwrap_or_default();
             let mut callback_infos = CallbackInfos::new();
+            let unknown_value_markers = wrapped.replace_unknown_value_markers(true);
             let mut runtime = Runtime {
                 classes: &self.classes,
-                mixin_index: crate::runtime::interface_mixins::RuntimeMixinState::from_jar_side(self, side),
+                mixin_index: crate::runtime::interface_mixins::RuntimeMixinState::from_jar_side_host(
+                    self, side, &wrapped,
+                ),
                 linked,
                 host: &mut wrapped,
                 calls: 0,
@@ -2401,7 +2578,9 @@ impl NativeJar {
                 next_frame_id: 0,
                 shape_extraction: None,
                 check_shape_probes: false,
+                heap_flags: 0,
                 budget,
+                unknown_value_markers,
             };
             // `game_hook_callback_values` answers whether the callback is an
             // instance method: only those receive the game object as `this`.
@@ -2764,6 +2943,8 @@ mod tests {
             max_stack: 0,
             max_locals: 0,
             annotations: Vec::new(),
+
+            exceptions: Vec::new(),
         };
 
         assert_eq!(

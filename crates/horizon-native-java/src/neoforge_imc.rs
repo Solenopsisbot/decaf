@@ -35,7 +35,8 @@
 //! jar hands back a supplier marker: its `get()` runs the sender's supplier in the sender's
 //! runtime, with the sender's host, at that moment (as the JVM runs it, lazily). That needs the
 //! sender's host, which the game lends to the bus while the loading stages run
-//! ([`ImcBus::lend`]). Named limits, each counted as an unknown host call and answered `null`:
+//! ([`ImcBus::lend`]). Named limits, each counted as an unknown host call with an opaque
+//! reference result: observing it refuses before it can become a catchable Java exception:
 //!
 //! * the sending jar's host is not lent (after the loading stages, or the sender is itself waiting
 //!   on this call further up);
@@ -49,8 +50,8 @@
 //!   the stream reaches it. The two agree for a stream that is consumed to its end with a predicate
 //!   that has no side effects; a message sent to the same mod while the stream is consumed is not
 //!   part of it here (the JDK's weakly consistent iterator may see it).
-//! * **I2** a `null` predicate is counted and answers an empty stream (FML throws on the first
-//!   message the stream reaches).
+//! * **I2** a `null` predicate is counted and answers an opaque stream (FML throws on the first
+//!   message the stream reaches); observing that stream refuses.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -59,8 +60,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::events::ListenerCallback;
 use crate::host_events::key_of;
 use crate::{
-    ExecutionBudget, Host, HostKind, MethodRef, NativeError, NativeJar, Runtime, StdHost, Value,
-    expect_ref,
+    CountedCalls, ExecutionBudget, Host, HostKind, MethodRef, NativeError, NativeJar, Runtime,
+    StdHost, Value, expect_ref,
 };
 
 const COMMS: &str = "net/neoforged/fml/InterModComms";
@@ -111,6 +112,15 @@ impl std::fmt::Debug for ImcState {
 pub struct ImcHandle {
     bus: Arc<Mutex<ImcState>>,
     jar: String,
+}
+
+impl ImcHandle {
+    pub(crate) fn root_texts_owned(&self, out: &mut Vec<String>) {
+        let state = lock(&self.bus);
+        for message in &state.messages {
+            crate::heap::visit_value_texts(&message.supplier, |t| out.push(t.to_owned()));
+        }
+    }
 }
 
 thread_local! {
@@ -178,8 +188,19 @@ pub(crate) fn active_id(_handle: &ImcHandle) -> Option<String> {
     ACTIVE_CONTAINER.with(|active| active.borrow().clone())
 }
 
-fn count(unknown: &mut BTreeMap<String, usize>, call: &str, why: &str) {
-    *unknown.entry(format!("{call} ({why})")).or_default() += 1;
+fn count(unknown: &mut CountedCalls, call: &str, why: &str) {
+    unknown.count(format!("{call} ({why})"));
+}
+
+/// The counted cross-jar supplier has no knowable Java reference result.
+#[inline(never)]
+#[cold]
+fn unknown_supplier_result() -> Value {
+    crate::unknown_value(&MethodRef {
+        owner: "java/util/function/Supplier".into(),
+        name: "get".into(),
+        descriptor: "()Ljava/lang/Object;".into(),
+    })
 }
 
 fn text(value: &Value) -> Option<String> {
@@ -344,7 +365,11 @@ impl<H: Host> Runtime<'_, H> {
                 &format!("{COMMS}#getMessages{READ_FILTERED}"),
                 "a null predicate",
             );
-            return Ok(self.new_stream(class, method, Vec::new()));
+            return Ok(crate::unknown_value(&MethodRef {
+                owner: COMMS.into(),
+                name: "getMessages".into(),
+                descriptor: READ_FILTERED.into(),
+            }));
         }
         // A copy of the queue: the predicate is jar code, and may send.
         let queued: Vec<(usize, Option<String>)> = {
@@ -442,7 +467,7 @@ impl<H: Host> Runtime<'_, H> {
                     "an IMC message of a jar that is not reachable here",
                 );
             }
-            return Ok(Value::Ref(None));
+            return Ok(unknown_supplier_result());
         };
         let result = run_supplier(&jar, &supplier, &mut host, self.budget);
         lock(&bus).peers.insert(origin, (jar, host));
@@ -452,7 +477,7 @@ impl<H: Host> Runtime<'_, H> {
                 if let Some((_, unknown)) = self.host.neoforge_imc() {
                     count(unknown, SUPPLIER_GET, "an IMC supplier its jar cannot run");
                 }
-                return Ok(Value::Ref(None));
+                return Ok(unknown_supplier_result());
             }
         };
         if crosses_jars(&value) {
@@ -465,7 +490,7 @@ impl<H: Host> Runtime<'_, H> {
                 "an IMC value that only exists in the sending jar",
             );
         }
-        Ok(Value::Ref(None))
+        Ok(unknown_supplier_result())
     }
 }
 

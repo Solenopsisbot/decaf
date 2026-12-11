@@ -20,6 +20,7 @@ impl LinkedClassTable {
     /// Keep `jar`'s resources whose names no earlier jar in the table took (for classpath lookup),
     /// and record `jar`'s `data/` resources with its Fabric metadata for pack-ordered recipe/tag loading.
     pub(crate) fn link_resources(&mut self, id: &str, jar: &NativeJar) {
+        self.bump_cache_id();
         let mut data_layer = BTreeMap::new();
         for (name, bytes) in &jar.resource_bytes {
             if name.ends_with(".class") {
@@ -70,6 +71,11 @@ impl LinkedClassTable {
         self.resources
             .get(name)
             .map(|(marker, bytes)| (marker.as_str(), bytes.as_slice()))
+    }
+
+    /// The shared payload of a resource a linked jar holds.
+    pub(crate) fn resource_payload(&self, name: &str) -> Option<&ResourceBytes> {
+        self.resources.get(name).map(|(_, bytes)| bytes)
     }
 
     /// Per-jar `data/` resource layers across all linked/nested jars.

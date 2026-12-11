@@ -53,7 +53,13 @@ fn read(fixture: &Fixture, method: &str) -> (String, Vec<(String, usize)>) {
         )
         .unwrap_or_else(|error| panic!("{method} failed: {error}"));
     host.end_client_frame();
-    (format!("{value:?}"), host.unknown_host_calls())
+    let text = if matches!(&value, horizon_native_java::Value::Host(handle) if handle.kind() == horizon_native_java::HostKind::UnknownValue)
+    {
+        "opaque".into()
+    } else {
+        format!("{value:?}")
+    };
+    (text, host.unknown_host_calls())
 }
 
 #[test]
@@ -76,7 +82,7 @@ fn items_constants_answer_their_captured_ids() {
 fn a_field_26_3_lacks_is_counted() {
     assert!(CAPTURE.lines().all(|line| !line.starts_with("CHAIN|")));
     let (value, unknown) = read(&fixture(), "chain");
-    assert_eq!(value, "Ref(None)");
+    assert_eq!(value, "opaque");
     assert_eq!(
         unknown,
         vec![(

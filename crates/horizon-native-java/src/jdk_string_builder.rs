@@ -847,7 +847,7 @@ impl<H: Host> Runtime<'_, H> {
                         let Some(array) = args.get(2).and_then(host_array::array_key) else {
                             return Ok(None);
                         };
-                        let Some(elements) = self.arrays.get_mut(array) else {
+                        let Some(elements) = self.array_data_mut(array) else {
                             return Ok(None);
                         };
                         for (offset, unit) in units.into_iter().enumerate() {

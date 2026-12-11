@@ -14,6 +14,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs::File,
+    ops::Deref,
     path::Path,
     sync::{Arc, OnceLock},
     time::Instant,
@@ -32,9 +33,19 @@ mod annotation_values;
 mod array_copy;
 mod array_data;
 mod array_deque;
+mod class_bytes;
+mod interner;
+mod jar_bytes;
+use jar_bytes::JarBytes;
+mod pool_text;
+mod resource_bytes;
+pub use class_bytes::Bytecode;
+pub use pool_text::PoolText;
+pub use resource_bytes::ResourceBytes;
 mod array_store;
 mod array_views;
 mod attachment_codec;
+mod base64_codec;
 mod bigdecimal_slice;
 mod block_entity_types;
 mod block_item_id;
@@ -44,8 +55,11 @@ pub use block_use::{
     InteractionItemContext, InteractionResultValue, MenuCloseOutcome, MenuEffect, OpenMenuEffect,
     PlayerContainer, SwingSource,
 };
+mod bootstrap_mixins;
+pub use bootstrap_mixins::{BootstrapUnit, run_bootstrap_injectors};
 mod boxed;
 pub mod brigadier;
+mod call_log;
 mod callback_marker;
 mod charset_decoder;
 mod checkcast;
@@ -74,6 +88,8 @@ mod dfu_pair;
 mod dfu_pair_ops;
 mod entity_registration;
 mod entrypoint_role;
+mod enum_collections;
+mod enum_universes_263;
 mod enum_value_of;
 pub mod events;
 mod executors;
@@ -85,6 +101,7 @@ mod fabric_creative_tab;
 mod fabric_mods;
 mod fabric_registry;
 mod fabric_resource_conditions;
+mod fabric_version;
 mod facade_saved_data;
 mod facade_server;
 mod facade_text;
@@ -123,6 +140,7 @@ pub use interface_mixins::MixinInterfacePlan;
 mod host_array;
 mod host_attachment;
 mod host_brigadier;
+mod host_call_site;
 mod host_class;
 mod host_codec;
 mod host_collector;
@@ -170,6 +188,7 @@ mod http_client;
 mod immutable_collections;
 mod iteration_guard;
 mod jar_compare;
+mod jar_components;
 mod jar_object;
 mod jar_operands;
 mod jar_server_values;
@@ -180,10 +199,12 @@ mod java_format_args;
 mod java_identifier;
 mod java_immutable;
 mod java_math;
+pub use jar_components::{JarComponentType, content_json};
 mod java_nbt;
 mod java_numbers;
 mod java_regex;
 mod java_tostring;
+mod jdk_base64;
 mod jdk_call;
 mod jdk_character;
 mod jdk_character_table;
@@ -205,6 +226,25 @@ mod jdk_text_oracle;
 mod jvm_dispatch;
 mod kotlin_stdlib;
 mod lambda_boxing;
+mod level_random;
+#[cfg(test)]
+#[path = "level_random_tests.rs"]
+mod level_random_tests;
+pub use level_random::{
+    DRAW_AFTER_DEFERRED_EFFECT, LEVEL_STREAM_UNKNOWN, LevelRandomStream,
+    is_counted_level_stream_draw,
+};
+mod client_item_parts;
+pub use client_item_parts::{
+    ClientItemOutcome, ItemModelHolder, TooltipComponentSize, TooltipImage,
+};
+mod item_parts;
+pub use item_parts::ItemStackRequest;
+pub use item_parts::{
+    CountedDrawStop, GAME_PROTOTYPE_COMPONENTS, ItemBarOutcome, ItemCallReport, ItemClick,
+    ItemClickDirection, ItemClickOutcome, ItemDestroyed, ItemDestroyedOutcome, ItemHook,
+    ItemOverrides, ItemUse, ItemUseOutcome, PlayerDropPlan, player_drop_plan,
+};
 pub mod level_sound;
 mod library_dispatch;
 mod linked_resources;
@@ -212,8 +252,10 @@ mod list_equality;
 mod live_menu;
 mod map_compute;
 mod menu_models;
+mod menu_structure;
 pub use live_menu::{
-    ContainerInput, LiveMenuEffect, LiveMenuOutcome, MenuClick, MenuPlayerFacts, Prediction,
+    ContainerInput, LiveMenuEffect, LiveMenuOutcome, MenuClick, MenuLayout, MenuPlayerFacts,
+    MenuSlotRole, MenuTypeDeclaration, Prediction,
 };
 mod method_handles;
 mod mixin_class_loading;
@@ -246,11 +288,14 @@ mod optionull;
 mod owned_class;
 mod pack_order;
 mod parked_threads;
+mod pure_jdk;
+mod reachable_taint;
 mod recipe_serializer;
 mod scanner_model;
 pub mod screen_models;
 mod server_values;
 mod tool_material;
+mod unknown_observation;
 mod vanilla_entity_data_pool;
 mod vanilla_registry_captures;
 mod vec2;
@@ -261,6 +306,16 @@ pub use callback_marker::test_token as callback_test_token;
 mod sound_event;
 mod unmodifiable_sublist;
 pub use parked_threads::ParkedThread;
+#[cfg(test)]
+#[path = "allocation_numbers_tests.rs"]
+mod allocation_numbers_tests;
+mod fx_hash;
+#[cfg(test)]
+#[path = "host_minted_keys_tests.rs"]
+mod host_minted_keys_tests;
+#[cfg(test)]
+#[path = "memo_cache_tests.rs"]
+mod memo_cache_tests;
 mod priority_queue;
 mod pure_helpers;
 mod random_source;
@@ -290,6 +345,7 @@ mod stream_codec_tests;
 mod stream_pipeline;
 mod string_code_points;
 mod string_constructors;
+mod string_ignore_case;
 mod synchronized_views;
 mod thread_local;
 mod tim_sort;
@@ -339,7 +395,7 @@ use array_data::ArrayData;
 pub use boxed::Boxed;
 pub use class_precedence::RunLoader;
 pub use declarations_content::{ATTACHMENT_REGISTRY, ContentBuilderEvent, ContentBuilderKind};
-pub use heap::{CallLogMark, JavaHeap};
+pub use heap::{CallLogMark, CollectionStats, JavaHeap, TransientRows};
 pub use host_events::posted_event;
 pub use host_neoforge_loader::neoforge_mod_container;
 pub(crate) use host_optional::{
@@ -351,8 +407,8 @@ pub(crate) use host_path::{path_text, path_value, unix_normal};
 pub use host_ref::{HostKind, HostRef};
 pub use java_nbt::{MAX_DEPTH as NBT_MAX_DEPTH, Nbt, NbtCompound};
 pub use level_sound::{
-    EntitySoundFacts, LevelSoundEffect, SoundHolderKind, SoundSeed, SoundSide, SoundSource,
-    SoundTarget,
+    EntitySoundFacts, LevelSoundEffect, SoundHolderKind, SoundRecord, SoundSeed, SoundSide,
+    SoundSource, SoundTarget,
 };
 pub use mixin_extras::{GameHookShape, MixinExtrasKind, MixinExtrasPlan};
 pub use mixin_plugins::ConfigPluginReport;
@@ -402,6 +458,84 @@ pub enum Value {
     Void,
 }
 
+/// The producing call travels in an opaque handle, including across persistent
+/// fields, array slots and callback captures. A separate host kind prevents a
+/// Java string from forging provenance and leaves shape extraction independent.
+#[inline(never)]
+#[cold]
+fn unknown_value_call(value: &Value) -> Option<MethodRef> {
+    let Value::Host(handle) = value else {
+        return None;
+    };
+    if handle.kind() != HostKind::UnknownValue {
+        return None;
+    }
+    let [owner, name, descriptor]: [String; 3] =
+        serde_json::from_str(handle.key()).expect("runtime unknown-value provenance");
+    Some(MethodRef {
+        owner,
+        name,
+        descriptor,
+    })
+}
+
+#[inline(never)]
+#[cold]
+fn is_unknown_value(value: &Value) -> bool {
+    matches!(value, Value::Host(handle) if handle.kind() == HostKind::UnknownValue)
+}
+
+/// `refuse_unknown_value(&value)?` for `Runtime::invoke_frame`'s instruction arms: the same
+/// refusal, as a `bool` test whose `Err` is built out of line straight into the frame's
+/// return slot. Every `?` leaves its own `Result`/residual temporaries in the instruction
+/// loop's frame, which each nested jar frame reserves in full (a debug build keeps every
+/// arm's temporaries apart): #705's dozen operand refusals written with `?` grew that frame
+/// by ~4.5 KiB.
+macro_rules! refuse_unknown_operand {
+    ($value:expr) => {
+        if is_unknown_value(&$value) {
+            return unknown_operand_refusal(&$value);
+        }
+    };
+}
+
+/// `invoke_frame`'s answer for an operand `is_unknown_value` holds for: the error
+/// `refuse_unknown_value` gives (`unknown_value_call` reads every such value).
+#[inline(never)]
+#[cold]
+fn unknown_operand_refusal(value: &Value) -> Result<Value, NativeError> {
+    Err(refuse_unknown_value(value).expect_err("an unknown value is refused"))
+}
+
+#[inline(never)]
+#[cold]
+fn unknown_value(r: &MethodRef) -> Value {
+    Value::Host(HostRef::new(
+        HostKind::UnknownValue,
+        serde_json::to_string(&[&r.owner, &r.name, &r.descriptor])
+            .expect("encode unknown-value provenance"),
+    ))
+}
+
+#[inline(never)]
+#[cold]
+fn unknown_handle_error(handle: &HostRef) -> NativeError {
+    NativeError::UnknownValueUsed {
+        call: unknown_value_call(&Value::Host(handle.clone())).expect("unknown-value handle"),
+    }
+}
+
+/// Implicit observations inside host models must propagate the same refusal
+/// as a jar's explicit invoke opcode.
+const UNKNOWN_VALUE_METHODS: host_ref::Methods = host_ref::Methods {
+    to_string: |handle, _| Err(unknown_handle_error(handle)),
+    hash_code: |handle, _| Err(unknown_handle_error(handle)),
+    equals: |handle, _, _| Err(unknown_handle_error(handle)),
+    compare_to: Some(|handle, _, _| Err(unknown_handle_error(handle))),
+    instance_of: |_, _, _| None,
+    crosses_jars: |_, _| true,
+};
+
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (&*boxed::canonical(self), &*boxed::canonical(other)) {
@@ -445,7 +579,7 @@ impl Value {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MethodRef {
     pub owner: String,
     pub name: String,
@@ -465,6 +599,10 @@ pub struct MethodRef {
 pub struct Annotation {
     pub descriptor: String,
     pub values: BTreeMap<String, AnnotationValue>,
+    /// The element names in the order the class file lists them, which
+    /// `values` (sorted by name) does not keep. Reflection prints explicit
+    /// elements in this order; a hand-built annotation may leave it empty.
+    pub order: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -769,7 +907,7 @@ impl MixinDiscoveryReport {
 /// its mixins agree on where they run. Real Mixin follows the physical side, but
 /// Horizon's integrated server is its own host that runs `server` entrypoints
 /// and reports `SERVER`, so it takes [`Self::Server`] here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MixinSide {
     Client,
     Server,
@@ -1784,6 +1922,29 @@ impl CallbackInfos {
             .unwrap_or(Value::Ref(None)))
     }
 
+    /// What a target a callback cancelled returns: the `setReturnValue` value in the target's
+    /// declared shape (sponge-mixin 0.17.5's woven `HEAD` returns `cir.getReturnValue()`), with
+    /// `true`; the descriptor's default when no callback set one, with `false`.
+    fn cancelled_result(
+        &self,
+        marker: &str,
+        target_descriptor: &str,
+    ) -> Result<(Value, bool), NativeError> {
+        // `setReturnValue(null)` on a primitive target: the woven return unboxes through
+        // `getReturnValueI()` and its siblings, which answer 0 for `null`.
+        let primitive = !matches!(
+            return_desc(target_descriptor).as_bytes().first(),
+            Some(b'L' | b'[')
+        );
+        if primitive && matches!(self.state(marker)?.returned, Some(Value::Ref(None))) {
+            return Ok((Value::default_for(target_descriptor), true));
+        }
+        Ok(match self.take_override(marker, target_descriptor)? {
+            Some(value) => (value, true),
+            None => (Value::default_for(target_descriptor), false),
+        })
+    }
+
     /// The override in the target's declared shape, or `None` when no callback
     /// replaced the value.
     fn take_override(
@@ -1944,6 +2105,59 @@ enum AnchorOutcome {
     Suppress,
     /// A `@Redirect` callback produced this value in place of the operation.
     Replace(Value),
+}
+
+struct PendingJarInvoke {
+    method: MethodRef,
+    // Taint policy belongs to the symbolic call site, not the resolved owner.
+    call_site: MethodRef,
+    receiver: Option<Value>,
+    args: Vec<Value>,
+    taint_receiver: Option<Value>,
+    unknown_before: usize,
+}
+
+/// A call to a callback (a lambda, method reference or composite of them) behind a
+/// `java.util.function` interface or a library's own functional interface, decided by
+/// `invoke_method_instruction` and run by `invoke_pending_callback` once that large
+/// dispatcher has returned.
+///
+/// The callback runs a jar body, so before this was deferred every callback hop kept the
+/// dispatcher's whole frame (~170 KiB in a debug build) live beneath the nested jar frame:
+/// `fixture_callbacks_review`'s `andThen`/`compose` chains then overflowed the 2 MiB test
+/// thread. It carries everything the dispatcher's post-call steps
+/// (`finish_invoke_dispatch`) need, so the answer goes through the same steps it did inline.
+struct PendingCallbackInvoke {
+    /// The resolved interface method: boxes the callback's answer and is the host's call
+    /// when the runtime cannot run the callback.
+    method: MethodRef,
+    /// The symbolic call site, for the post-call taint and answer steps.
+    call_site: MethodRef,
+    receiver: Value,
+    args: Vec<Value>,
+    taint_receiver: Option<Value>,
+    unknown_before: usize,
+    method_unknown_before: usize,
+    opcode: u8,
+    jar_body: bool,
+    mod_token: Option<mod_count::ModToken>,
+    sync_sub_list_tag: u8,
+}
+
+/// A call `invoke_method_instruction` decided on but left to its caller, so the nested
+/// jar frame it starts does not sit on top of the dispatcher's frame.
+enum PendingInvoke {
+    Jar(PendingJarInvoke),
+    // Boxed: `InvokeFrameStep` is returned through every `invoke*` instruction, and an
+    // unboxed callback would widen each of those `Result` temporaries.
+    Callback(Box<PendingCallbackInvoke>),
+}
+
+/// The result of an outlined bytecode operation.
+enum InvokeFrameStep {
+    Continue,
+    Next,
+    Invoke(PendingInvoke),
 }
 
 /// Bounded anchor table for one woven method.
@@ -2488,6 +2702,9 @@ pub trait Host {
 
     fn set_menu_screen_initialized(&mut self, _screen: &Value, _initialized: bool) {}
 
+    /// `Screen.extractBackground`'s own body ran (the backdrop), for the screen bridge.
+    fn note_screen_backdrop(&mut self) {}
+
     fn menu_screen_is_container(&self, _screen: &Value) -> bool {
         false
     }
@@ -2621,7 +2838,7 @@ pub trait Host {
         &mut self,
     ) -> Option<(
         &mut neoforge_attachments::AttachmentState,
-        &mut BTreeMap<String, usize>,
+        &mut CountedCalls,
     )> {
         None
     }
@@ -2634,16 +2851,12 @@ pub trait Host {
     /// The listeners NeoForge's buses hold and the unknown-call table registrations are counted
     /// in (`neoforge_bus.rs`). A host that keeps neither answers `None`, and `addListener` stays
     /// unmodelled.
-    fn neoforge_bus(
-        &mut self,
-    ) -> Option<(&mut neoforge_bus::BusState, &mut BTreeMap<String, usize>)> {
+    fn neoforge_bus(&mut self) -> Option<(&mut neoforge_bus::BusState, &mut CountedCalls)> {
         None
     }
     /// The `InterModComms` queues this host reads and sends to, and the unknown-call table
     /// (`neoforge_imc.rs`). A host that keeps none answers `None`, and IMC stays unmodelled.
-    fn neoforge_imc(
-        &mut self,
-    ) -> Option<(&mut neoforge_imc::ImcHandle, &mut BTreeMap<String, usize>)> {
+    fn neoforge_imc(&mut self) -> Option<(&mut neoforge_imc::ImcHandle, &mut CountedCalls)> {
         None
     }
     /// An instance field the interpreter does not hold, read with its
@@ -2784,7 +2997,63 @@ pub trait Host {
     /// leave it as a no-op while the call remains counted by the runtime.
     fn dfu_codec_refused(&mut self, _reason: String) {}
 
-    fn random_new(&mut self, _class: &str) -> Option<Value> {
+    /// The host's own object for a `new` of `class` (a seeded `java.util.Random`, a modelled
+    /// stack), or `None` to let the runtime allocate a plain jar object. A host that keys its
+    /// object as a jar object (`class#n`) takes `n` from `next_object`, the running heap's
+    /// allocator, and advances it: one counter numbers every allocation key, so a host object
+    /// and a jar object never share one (#667 review). `usize::MAX` there means the numbers
+    /// are exhausted: take none.
+    fn random_new(&mut self, _class: &str, _next_object: &mut usize) -> Option<Value> {
+        None
+    }
+
+    /// The running heap has no allocation number left for an object of `class`: the allocation
+    /// is refused and the call fails ([`Runtime::refuse_exhausted_allocations`]). A host that
+    /// counts calls counts this one.
+    fn note_allocation_numbers_exhausted(&mut self, _class: &str) {}
+
+    /// A host model's static (`receiver` `None`) or instance call that may hand the jar a new
+    /// object keyed as a jar object (`class#n`: an `EntityType` builder, an
+    /// `EntityDataAccessor`), with `next_object`, the running heap's allocator, to number it:
+    /// `n` is taken from it and it advances, as for [`Self::random_new`], so no host object and
+    /// jar object share a number (#669: the models minted keys from counters of their own,
+    /// whose numbers the heap also handed out, and freed). `None` when the model has no answer;
+    /// the runtime then makes the plain [`Self::invoke`] / [`Self::invoke_instance`] call, where
+    /// such a model answers only what needs no new object.
+    ///
+    /// The runtime asks this first wherever it hands a call to the host's models (an
+    /// `invokestatic`/`invokevirtual` of a class the jar does not hold); a call that reaches
+    /// the host another way (reflection, a method handle) has no allocator, and the models
+    /// leave it unanswered.
+    fn allocating_call(
+        &mut self,
+        _r: &MethodRef,
+        _receiver: Option<&Value>,
+        _args: &[Value],
+        _next_object: &mut usize,
+    ) -> Option<Result<Value, NativeError>> {
+        None
+    }
+
+    /// [`Self::allocating_call`] for a `getstatic` of a constant a host model makes on first
+    /// read (`Vec2.ZERO`, `EntityDataSerializers.INT`): one object for the run, numbered by
+    /// `next_object` once.
+    fn allocating_static_field(
+        &mut self,
+        _r: &MethodRef,
+        _next_object: &mut usize,
+    ) -> Option<Result<Value, NativeError>> {
+        None
+    }
+
+    /// The constants of a game enum a host model makes as jar objects (`MobCategory`), for its
+    /// `values()`: the same objects its `getstatic`s answer, numbered by `next_object` on first
+    /// use.
+    fn allocating_enum_values(
+        &mut self,
+        _owner: &str,
+        _next_object: &mut usize,
+    ) -> Option<Result<Vec<Value>, NativeError>> {
         None
     }
 
@@ -2796,6 +3065,14 @@ pub trait Host {
     #[doc(hidden)]
     fn as_std_host_mut(&mut self) -> Option<&mut StdHost> {
         None
+    }
+
+    /// Enable reference provenance for an interpreter scope, returning the
+    /// previous mode so wrappers and nested runtimes can restore it.
+    #[doc(hidden)]
+    fn replace_unknown_value_markers(&mut self, enabled: bool) -> Option<bool> {
+        self.as_std_host_mut()
+            .map(|host| std::mem::replace(&mut host.emit_unknown_value_markers, enabled))
     }
 
     /// Count `r` as an unknown host call and answer its neutral default:
@@ -2947,11 +3224,37 @@ pub trait Host {
         None
     }
 
+    /// Conservative fast-path gate for scans of stored opaque references.
+    fn has_unknown_values(&self) -> bool {
+        true
+    }
+
+    /// Per-holder conservative provenance; false proves that no stored
+    /// element needs the opaque-reference walk. Custom hosts may opt out.
+    fn may_contain_unknown_values(&self, _value: &Value) -> bool {
+        true
+    }
+
+    /// A marker may arrive from another interpreter sharing this host.
+    fn note_unknown_values(&mut self) {}
+
+    /// Whether any element (a map's keys and values alike) satisfies `test`,
+    /// without copying the elements where the host can read them in place.
+    fn collection_any(&self, value: &Value, test: &mut dyn FnMut(&Value) -> bool) -> Option<bool> {
+        Some(self.mutable_collection_values(value)?.iter().any(test))
+    }
+
     /// The concrete class recorded for a sub-list, or `Some(None)` when the
     /// parent list's class was unknown and only the list interfaces are known.
     fn sub_list_class(&self, _value: &Value) -> Option<Option<String>> {
         None
     }
+
+    /// Override the concrete class recorded for a sub-list (used when a
+    /// `Collections.synchronizedList` wrapper unwraps to its backing list for
+    /// `subList` while keeping `Collections$Synchronized*List` as the view's
+    /// runtime class).
+    fn store_sub_list_class(&mut self, _marker: &str, _class: String) {}
 
     fn guava_table_store(&mut self) -> Option<&mut guava_table::Store> {
         None
@@ -3195,6 +3498,44 @@ pub trait Host {
 
     fn store_mod_stamp(&mut self, _marker: &str, _stamp: mod_count::ModStamp) {}
 
+    /// Whether the host has marked any collection uncertain via a counted fallback.
+    fn has_uncertain_collections(&self) -> bool {
+        false
+    }
+
+    /// Whether `marker` was marked uncertain by a host fallback.
+    fn is_host_collection_uncertain(&self, _marker: &str) -> bool {
+        false
+    }
+
+    /// Mark one host collection uncertain after a counted call may have reached
+    /// it through an enclosing value.
+    fn mark_host_collection_uncertain(&mut self, _marker: &str) {}
+
+    /// Conservatively mark every host collection when a bounded reachability
+    /// walk cannot prove that the remaining graph is unreachable.
+    fn mark_all_host_collections_uncertain(&mut self) {}
+    fn reachability_epoch(&self) -> u64 {
+        0
+    }
+
+    /// Visit stored links without materializing collection views. Return true
+    /// as soon as the visitor requests a stop.
+    fn reachable_host_edges(
+        &self,
+        value: &Value,
+        contents: bool,
+        visit: &mut dyn FnMut(&Value) -> bool,
+    ) -> bool {
+        contents && self.collection_any(value, visit) == Some(true)
+    }
+
+    /// A collection whose own contents cannot change (its elements may still
+    /// hold mutable objects). Views with a mutable backing source are false.
+    fn collection_contents_fixed(&self, _marker: &str) -> bool {
+        false
+    }
+
     /// Where a `subList` copy sits in its parent (`mod_count.rs`).
     fn sub_list_link(&self, _marker: &str) -> Option<mod_count::SubListLink> {
         None
@@ -3279,11 +3620,22 @@ pub trait Host {
         None
     }
 
+    /// Borrowed source tag for a host iterator without cloning its element list or source string.
+    fn host_iterator_source(&self, _marker: &str) -> Option<&str> {
+        None
+    }
+
     /// `next()` on a host iterator.
     fn host_iterator_next(&mut self, marker: &str) -> Result<Value, NativeError> {
         Err(NativeError::Metadata(format!(
             "unknown java/util/Iterator {marker}"
         )))
+    }
+
+    /// Whether a host iterator has a current element that its `remove()` may
+    /// remove. `None` leaves the iterator on the ordinary host path.
+    fn host_iterator_can_remove(&self, _marker: &str) -> Option<bool> {
+        None
     }
 
     /// Move a host iterator's cursor (where a JDK iterator's
@@ -3359,13 +3711,33 @@ pub trait Host {
     /// no declaration table ignores it.
     fn note_content_builder(&mut self, _event: ContentBuilderEvent) {}
 
-    /// The runtime constructed `instance`, the object of the entrypoint
-    /// `kind` (`main`, `client`...) whose class is `class` (internal name),
-    /// and runs its method on it: the object a loader's own `getEntrypoints`
-    /// answers for that entry (`host_fabric_runtime.rs`). Fabric makes one
-    /// object per entrypoint key, so a class that is both `main` and `client`
-    /// has two.
-    fn note_entrypoint_constructed(&mut self, _kind: &str, _class: &str, _instance: &Value) {}
+    /// The runtime constructed `instance`, the object of declaration `declaration` (0 for the
+    /// first, counting only `class`'s own declarations of `kind`) of the entrypoint `kind`
+    /// (`main`, `client`...) whose class is `class` (internal name): the object a loader's own
+    /// `getEntrypoints` answers for that entry (`host_fabric_runtime.rs`), and the one the
+    /// runner calls `onInitialize*` on. Fabric makes one object per declaration (a `NewEntry`
+    /// each), so a class that is both `main` and `client`, or declared twice, has two.
+    fn note_entrypoint_constructed(
+        &mut self,
+        _kind: &str,
+        _class: &str,
+        _declaration: usize,
+        _instance: &Value,
+    ) {
+    }
+
+    /// The instance already built for declaration `declaration` of `class` (internal name) in
+    /// `kind`, if one was: by the runner, or by a `getEntrypoints` that reached it first.
+    fn entrypoint_instance(&self, _kind: &str, _class: &str, _declaration: usize) -> Option<Value> {
+        None
+    }
+
+    /// The runner reached the next declaration of `class` in `kind`: its index (0 for the
+    /// first), counted from the runner's own visits, so the runner runs each declaration's own
+    /// instance in declaration order.
+    fn claim_entrypoint_declaration(&mut self, _kind: &str, _class: &str) -> usize {
+        0
+    }
 
     /// The Fabric entrypoint rows the loader host declared for `kind`, in the
     /// loader's invocation order.  A host that does not own loader state
@@ -3411,6 +3783,12 @@ pub trait Host {
         false
     }
 
+    /// Cache key describing how [`Self::models_class`] answers for linked classes.
+    /// `None` disables cross-runtime class-hierarchy caching for custom hosts.
+    fn class_precedence_key(&self) -> Option<class_precedence::HostClassPrecedence> {
+        None
+    }
+
     /// Whether `Class.forName` finds a platform class (a loader or loader
     /// API class) the running jar's loader provides. Multi-loader mods probe
     /// `Class.forName("net.fabricmc.loader.api.FabricLoader")` to pick their
@@ -3453,8 +3831,15 @@ pub trait Host {
         None
     }
 
+    /// `Level.getRandom()` of the server level of `dimension` while the
+    /// embedder lends its live stream (`level_random.rs`); `None` otherwise.
+    fn lent_level_random_handle(&mut self, _dimension: &str) -> Option<Value> {
+        None
+    }
+
     /// Draw `Level.soundSeedGenerator.nextLong()` for `level_marker` (or return
-    /// [`level_sound::SoundSeed::HostDeferred`] when a live host owns the seed stream).
+    /// [`level_sound::SoundSeed::HostDeferred`] when a live host owns the seed stream and
+    /// replays the draw, in call order, from the recorded [`level_sound::SoundRecord`]s).
     fn draw_level_sound_seed(
         &mut self,
         _level_marker: &str,
@@ -3525,6 +3910,19 @@ pub trait Host {
         (BTreeMap::new(), std::collections::BTreeSet::new())
     }
 
+    /// Return a shared handle to jar-owned class state for a persistent invocation,
+    /// avoiding cloning all static fields and initialized classes on read-only calls
+    /// while preserving the host's pre-call snapshot during execution.
+    fn persistent_class_state_shared(
+        &self,
+    ) -> (
+        Arc<BTreeMap<String, Value>>,
+        Arc<std::collections::BTreeSet<String>>,
+    ) {
+        let (fields, initialized) = self.persistent_class_state();
+        (Arc::new(fields), Arc::new(initialized))
+    }
+
     /// Store jar-owned static fields and initialized-class markers after an
     /// invocation. The bounded host rejects a state set that exceeds its
     /// resident-instance cap rather than silently dropping fields.
@@ -3534,6 +3932,18 @@ pub trait Host {
         _initialized: std::collections::BTreeSet<String>,
     ) -> Result<(), NativeError> {
         Ok(())
+    }
+
+    /// Store shared jar-owned class state after an invocation, avoiding cloning
+    /// when the host retains `Arc`-wrapped maps directly.
+    fn store_persistent_class_state_shared(
+        &mut self,
+        fields: Arc<BTreeMap<String, Value>>,
+        initialized: Arc<std::collections::BTreeSet<String>>,
+    ) -> Result<(), NativeError> {
+        let fields = Arc::try_unwrap(fields).unwrap_or_else(|arc| (*arc).clone());
+        let initialized = Arc::try_unwrap(initialized).unwrap_or_else(|arc| (*arc).clone());
+        self.store_persistent_class_state(fields, initialized)
     }
 
     /// The per-jar virtual file namespace. A resident host owns these tables
@@ -3719,6 +4129,19 @@ pub trait Host {
         0
     }
 
+    /// The latest reference-producing counted call after `before` total calls,
+    /// for a runtime model that builds its own neutral reference result.
+    #[doc(hidden)]
+    fn counted_reference_call_since(&self, _before: usize) -> Option<MethodRef> {
+        None
+    }
+
+    /// Count for this call site only, so a modelled caller is not mistaken
+    /// for an opaque boundary merely because one nested call counted.
+    fn counted_unknown_method_calls(&self, _r: &MethodRef) -> usize {
+        self.counted_unknown_calls()
+    }
+
     /// Whether this host models Fabric's `RecipeSynchronization.synchronizeRecipeSerializer`.
     fn supports_recipe_sync(&self) -> bool {
         false
@@ -3798,7 +4221,11 @@ pub trait Host {
 
 #[derive(Debug, Default)]
 pub struct NullHost;
-impl Host for NullHost {}
+impl Host for NullHost {
+    fn class_precedence_key(&self) -> Option<class_precedence::HostClassPrecedence> {
+        Some(class_precedence::HostClassPrecedence::None)
+    }
+}
 
 /// The `Item.Properties` builder mods chain before `new Item(properties)`.
 /// `java.lang.reflect.Type[]`, the class of the generic reflection arrays.
@@ -3897,6 +4324,51 @@ const MAX_PERSISTENT_INITIALIZED_CLASSES: usize = 1 << 20;
 const MAX_PERSISTENT_IO_ENTRIES: usize = 4096;
 const MAX_PERSISTENT_IO_BYTES: usize = 16 * 1024 * 1024;
 
+/// The counted-call table and its running total.
+///
+/// [`StdHost::unknown_host_call_count`] sits on every host call's hot path, and
+/// every direct host-session call reads it at least twice (`hotspot_api.rs`):
+/// summing the map there made a host call cost O(distinct counted keys). Every
+/// mutation goes through [`Self::count`] (or replaces the whole table through
+/// [`StdHost::rewind_unknown_calls`]), so [`Self::total`] is O(1) and always
+/// equals the sum of the map's values.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CountedCalls {
+    calls: BTreeMap<String, usize>,
+    total: usize,
+}
+
+impl CountedCalls {
+    /// Count one call under `key`, keeping the running total in step.
+    pub(crate) fn count(&mut self, key: impl Into<String>) {
+        *self.calls.entry(key.into()).or_default() += 1;
+        self.total += 1;
+        debug_assert_eq!(self.total, self.calls.values().sum::<usize>());
+    }
+
+    /// The sum of every counted call, without walking the table.
+    pub fn total(&self) -> usize {
+        self.total
+    }
+}
+
+impl Deref for CountedCalls {
+    type Target = BTreeMap<String, usize>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.calls
+    }
+}
+
+/// A copy of a host's counted-call record, and of the classes it holds as erroneous
+/// ([`StdHost::unknown_calls_mark`]).
+#[derive(Clone, Debug)]
+pub struct UnknownCallsMark {
+    counted: CountedCalls,
+    last_counted: Option<(MethodRef, usize)>,
+    erroneous: std::collections::BTreeSet<String>,
+}
+
 /// Deterministic, game-independent mappings for the small standard-library
 /// surface commonly reached during mod bootstrap.
 #[derive(Debug, Clone)]
@@ -3911,16 +4383,16 @@ pub struct StdHost {
     resources: BTreeMap<String, String>,
     /// Bounded bytes for resources explicitly supplied by a loaded jar or
     /// adapter. Marker-only resources keep an empty stream.
-    resource_bytes: BTreeMap<String, Vec<u8>>,
+    resource_bytes: BTreeMap<String, ResourceBytes>,
     /// `data/` resources seeded directly on this host (`seed_host` / `with_resource_bytes`),
     /// kept separate from `resource_bytes` (which also merges linked-jar classpath resources
     /// first-wins for `ClassLoader.getResourceAsStream`).
-    primary_data_layer: BTreeMap<String, Vec<u8>>,
+    primary_data_layer: BTreeMap<String, ResourceBytes>,
     /// Scanner tracking `data/` namespaces (and malformed/conflicting entries) on the primary
     /// seeded jar or direct `with_resource_bytes` entries.
     primary_data_scanner: pack_order::DataNamespaceScanner,
     /// Ordered explicit datapack layers stacked above all loaded jars (lowest -> highest).
-    data_pack_layers: Vec<(String, BTreeMap<String, Vec<u8>>)>,
+    data_pack_layers: Vec<(String, BTreeMap<String, ResourceBytes>)>,
     /// Monotonic counter bumped whenever resources, linked jars, or datapack layers change.
     resource_generation: u64,
     /// Per-call container stack clamp resolved virtually for `SimpleContainer.setItem`.
@@ -3950,7 +4422,8 @@ pub struct StdHost {
     /// a key handed out again after a release would make a context the jar
     /// kept answer for a different placement.
     next_placement_handle: u64,
-    resource_streams: BTreeMap<String, (Vec<u8>, usize)>,
+    /// Open resource streams: the shared payload and the read position.
+    resource_streams: BTreeMap<String, (ResourceBytes, usize)>,
     resource_marks: BTreeMap<String, usize>,
     /// Explicitly seeded class names exposed through `ClassLoader.loadClass`.
     /// Values are class markers, and no host classpath or filesystem lookup is
@@ -3972,6 +4445,10 @@ pub struct StdHost {
     /// included), so `asItem()` answers only blocks it knows.
     constructed_blocks: BTreeSet<String>,
     block_items: BTreeMap<String, Value>,
+    /// `new ItemLore(List<Component>)` objects: each one's `lines` list (26.3 `ItemLore` is a
+    /// record whose one-list constructor keeps the list it is given). Traced and pruned with the
+    /// lore object (`heap.rs`), so a lore an `Item.Properties` builder holds keeps its lines.
+    item_lores: BTreeMap<String, Value>,
     /// `requiredFeatures` bitmask (`None` = unknown, so `isEnabled` is counted) tracked on
     /// `Item.Properties` builders and propagated to constructed `Item` / `BlockItem` instances.
     item_required_features: BTreeMap<String, Option<u64>>,
@@ -4021,12 +4498,13 @@ pub struct StdHost {
     /// `None` keeps both questions unanswered instead of inventing a release.
     game_version: Option<String>,
     development_environment: bool,
-    calls: Vec<MethodRef>,
+    calls: call_log::Log<MethodRef>,
+    call_context: Option<call_log::MethodContext>,
     /// A one-shot raw-bit conversion may consume only the immediately
     /// preceding seeded RandomSource draw; it is cleared by every other call.
     random_bit_scope: Option<MethodRef>,
-    invocations: Vec<HostInvocation>,
-    posted_events: Vec<Value>,
+    invocations: call_log::Log<HostInvocation>,
+    posted_events: call_log::Log<Value>,
     /// Text the jar wrote to `System.out`, kept for callers that show it (the game's mod). The
     /// interpreter's own `io_writers` sink lives for one invocation; this one outlives them.
     console_out: String,
@@ -4044,6 +4522,12 @@ pub struct StdHost {
     /// The data-component and attachment builder steps the interpreter
     /// reported (`declarations_content`), so a registration can be typed.
     content_builders: declarations_content::ContentBuilders,
+    /// Whether the Mixin callbacks into game classes' static initializers ran on this host
+    /// (`bootstrap_mixins.rs`): they run once, before the first entrypoint.
+    bootstrap_injectors_ran: bool,
+    /// How many registrations `NativeJar::declare_jar_component_defaults` has handled
+    /// (`jar_components.rs`): registrations only append, so each pass takes the ones after.
+    component_defaults_declared: usize,
     /// Registry keys the jar's own `META-INF/horizon-native.json` declares.
     /// Those rows are recorded opaque so the metadata merge stays the one
     /// authority for them, exactly as before inference existed.
@@ -4084,10 +4568,14 @@ pub struct StdHost {
     /// Entries are seeded by the loaded jar, so this query never scans a host
     /// classpath or invents providers.
     fabric_entrypoint_containers: Vec<FabricEntrypointContainer>,
-    /// The entrypoint classes (internal names) the runtime constructed: their
-    /// instances are the run's own entrypoint objects.
-    /// The entrypoint objects the runtime built, by class (internal name).
-    constructed_entrypoints: BTreeMap<(String, String), Value>,
+    /// The entrypoint objects the runtime built, by kind and class (internal name), in the
+    /// order it built them: one per declaration it ran, so a class declared twice has two
+    /// (Fabric's `EntrypointStorage.add` makes a `NewEntry`, with its own cached instance, per
+    /// declaration).
+    constructed_entrypoints: BTreeMap<(String, String), BTreeMap<usize, Value>>,
+    /// How many declarations of each (kind, class) the entrypoint runner has reached
+    /// (`Host::claim_entrypoint_declaration`).
+    entrypoint_declarations_run: BTreeMap<(String, String), usize>,
     /// Identifiers retained by `CustomPacketPayload.Type` values created by
     /// the bounded networking façade.
     packet_types: BTreeMap<String, String>,
@@ -4099,6 +4587,14 @@ pub struct StdHost {
     /// namespace), by the register handle's key; `None` when the namespace
     /// was not text (`host_ids.rs`).
     deferred_registers: BTreeMap<String, Option<(Value, String)>>,
+    /// The `DeferredRegister`s whose `register(IEventBus)` the host saw: only
+    /// their entries join the registry at the `RegisterEvent`
+    /// (`host_registry.rs`, #721 review).
+    deferred_bus_registered: BTreeSet<String>,
+    /// A `DeferredRegister` handed to a `register(IEventBus)` the host could
+    /// not model (an opaque bus): whether its entries join the registry is
+    /// unknown, so membership for its ids is counted.
+    deferred_bus_unknown: BTreeSet<String>,
     /// The registries this jar built and registered itself
     /// (`FabricRegistryBuilder.buildAndRegister`), by id: the only ones whose
     /// every entry the host saw registered (`registry_contents.rs`).
@@ -4124,7 +4620,8 @@ pub struct StdHost {
     /// (`collection_store.rs`).
     mutable_collections: collection_store::CollectionStore,
     /// Opaque `Consumer<Component>` sinks while an item's own `appendHoverText`
-    /// runs, keyed by `HostKind::TooltipConsumer` handle key.
+    /// runs, keyed by `HostKind::TooltipConsumer` handle key (`tooltip-consumer/<n>`:
+    /// never an allocation key, see [`Self::tooltip_sink`]).
     tooltip_sinks: BTreeMap<String, Vec<Value>>,
     guava_tables: guava_table::Store,
     pub(crate) recipes: recipe_models::RecipeState,
@@ -4151,6 +4648,9 @@ pub struct StdHost {
     shared_empties: BTreeMap<&'static str, String>,
     /// Explicitly seeded Minecraft RandomSource state, keyed by its host handle.
     random_sources: BTreeMap<String, random_source::State>,
+    /// The next random source's number (`random_source.rs`): only ever grows, so a source
+    /// made after another was collected or forgotten never takes a live one's key.
+    next_random_source: u64,
     random_seed_uniquifier: u64,
     random_time_origin: std::time::Instant,
     /// The collections Java hands out as the same object on every call (a
@@ -4216,6 +4716,10 @@ pub struct StdHost {
     iterator_guards: BTreeMap<String, iteration_guard::IteratorGuard>,
     /// Each tracked collection's `modCount` (`mod_count.rs`).
     mod_stamps: BTreeMap<String, mod_count::ModStamp>,
+    /// Collections tainted by a counted host fallback (`#598`), checked on
+    /// every subsequent host or runtime read.
+    uncertain_collections: BTreeSet<String>,
+    saturated_generation: Option<u64>,
     /// `subList` copies and where they sit in their parents.
     sub_lists: BTreeMap<String, mod_count::SubListLink>,
     /// `listIterator()`s over host lists (`host_list_iterator.rs`).
@@ -4241,12 +4745,12 @@ pub struct StdHost {
     throwable_suppressed: BTreeMap<String, Vec<Value>>,
     /// Jar-owned static fields retained across entrypoint/event invocations.
     /// The runtime still owns the map; the host only provides the lifetime.
-    persistent_static_fields: BTreeMap<String, Value>,
+    persistent_static_fields: Arc<BTreeMap<String, Value>>,
     /// Per-jar DFU construction budget, retained across callbacks.
     dfu_codec_nodes: usize,
     dfu_codec_callback_roots: BTreeSet<String>,
     dfu_codec_refusals: Vec<String>,
-    persistent_initialized_classes: std::collections::BTreeSet<String>,
+    persistent_initialized_classes: Arc<std::collections::BTreeSet<String>>,
     /// `mixin|game_object_key` pairs whose interface-injection Mixin `<init>()V`
     /// field initialiser has already run on this host (`interface_mixins.rs`).
     initialized_game_mixins: BTreeSet<String>,
@@ -4265,13 +4769,21 @@ pub struct StdHost {
     /// No collection runs (`Host::pause_collections`): a run that may be
     /// rolled back is in progress.
     collections_paused: bool,
+    /// Active count of ephemeral call-log scopes (`rewind_call_log` at exit):
+    /// skips logging non-event calls in [`Self::record`] that would only be truncated.
+    suppress_call_log_depth: usize,
     /// Bounded diagnostics for calls outside the modeled host surface.
-    unknown_host_calls: BTreeMap<String, usize>,
+    unknown_host_calls: CountedCalls,
     /// Runtime outcomes whose Java answer is inherently per-process or order-dependent.
     nondeterministic: BTreeSet<String>,
     /// The threads the jar made and started (`parked_threads.rs`).
     threads: parked_threads::ThreadTable,
     strict_unknown_host_calls: bool,
+    /// Interpreter calls preserve provenance on reference placeholders. Direct
+    /// host callers keep the neutral answer used by existing model callers.
+    emit_unknown_value_markers: bool,
+    last_unknown_reference_call: Option<(MethodRef, usize)>,
+    has_unknown_values: bool,
     next_lazy_optional: usize,
     next_fabric_event: usize,
     next_iterator: usize,
@@ -4327,6 +4839,15 @@ pub struct StdHost {
     freed_menu_objects: heap::FreedObjects,
     block_use: block_use::BlockUseHostState,
     pub(crate) level_sound: level_sound::LevelSoundState,
+    /// The server level whose live `Level.random` the embedder lent for the
+    /// running call (`level_random.rs`), if any.
+    level_random_lend: Option<level_random::Lend>,
+    /// The level streams whose position is no longer vanilla's, by
+    /// `<instance>/<dimension>` (`level_random.rs`): their draws count.
+    level_random_unknown: BTreeSet<String>,
+    /// Random source handles forked from a level stream whose position wasn't vanilla's, and
+    /// what they handed out (`random_source.rs`): their calls count.
+    random_derived_unknown: BTreeSet<String>,
 }
 
 /// Who placed the block for a [`BlockPlaceContextData`] snapshot.
@@ -4494,6 +5015,7 @@ impl StdHost {
             constructed_items: BTreeSet::new(),
             constructed_blocks: BTreeSet::new(),
             block_items: BTreeMap::new(),
+            item_lores: BTreeMap::new(),
             item_required_features: BTreeMap::new(),
             fired_creative_tab_registrations: BTreeSet::new(),
             service_providers: BTreeMap::new(),
@@ -4512,10 +5034,11 @@ impl StdHost {
             environment_type: "CLIENT".into(),
             game_version: None,
             development_environment: false,
-            calls: Vec::new(),
+            calls: Default::default(),
+            call_context: None,
             random_bit_scope: None,
-            invocations: Vec::new(),
-            posted_events: Vec::new(),
+            invocations: Default::default(),
+            posted_events: Default::default(),
             console_out: String::new(),
             io_paths: BTreeMap::new(),
             io_files: BTreeMap::new(),
@@ -4524,6 +5047,8 @@ impl StdHost {
             registrations: Vec::new(),
             inferred_declarations: BTreeSet::new(),
             content_builders: Default::default(),
+            bootstrap_injectors_ran: false,
+            component_defaults_declared: 0,
             declared_registrations: BTreeSet::new(),
             item_property_builders: BTreeMap::new(),
             block_property_builders: BTreeMap::new(),
@@ -4542,9 +5067,12 @@ impl StdHost {
             payload_bytes: BTreeMap::new(),
             fabric_entrypoint_containers: Vec::new(),
             constructed_entrypoints: BTreeMap::new(),
+            entrypoint_declarations_run: BTreeMap::new(),
             packet_types: BTreeMap::new(),
             identifier_objects: BTreeMap::new(),
             deferred_registers: BTreeMap::new(),
+            deferred_bus_registered: BTreeSet::new(),
+            deferred_bus_unknown: BTreeSet::new(),
             jar_registries: BTreeSet::new(),
             registry_lifecycles: BTreeMap::new(),
             level_resources: BTreeMap::new(),
@@ -4566,6 +5094,7 @@ impl StdHost {
             component_states: BTreeMap::new(),
             unmodifiable_collections: BTreeMap::new(),
             random_sources: BTreeMap::new(),
+            next_random_source: 0,
             random_seed_uniquifier: 8_682_522_807_148_012,
             random_time_origin: std::time::Instant::now(),
             empty_collections: std::collections::BTreeSet::new(),
@@ -4595,6 +5124,8 @@ impl StdHost {
             enumerations: BTreeMap::new(),
             iterator_guards: BTreeMap::new(),
             mod_stamps: BTreeMap::new(),
+            uncertain_collections: BTreeSet::new(),
+            saturated_generation: None,
             sub_lists: BTreeMap::new(),
             list_iterators: BTreeMap::new(),
             deque_layouts: BTreeMap::new(),
@@ -4606,21 +5137,25 @@ impl StdHost {
             throwable_messages: BTreeMap::new(),
             throwable_causes: BTreeMap::new(),
             throwable_suppressed: BTreeMap::new(),
-            persistent_static_fields: BTreeMap::new(),
+            persistent_static_fields: Arc::default(),
             dfu_codec_nodes: 0,
             dfu_codec_callback_roots: BTreeSet::new(),
             dfu_codec_refusals: Vec::new(),
-            persistent_initialized_classes: std::collections::BTreeSet::new(),
+            persistent_initialized_classes: Arc::default(),
             initialized_game_mixins: BTreeSet::new(),
             heap: heap::JavaHeap::default(),
             log4j_levels: crate::runtime::host_log4j_level::CustomLevels::new(),
             retained: BTreeMap::new(),
             freed_objects: heap::FreedObjects::default(),
             collections_paused: false,
-            unknown_host_calls: BTreeMap::new(),
+            suppress_call_log_depth: 0,
+            unknown_host_calls: CountedCalls::default(),
             nondeterministic: BTreeSet::new(),
             threads: parked_threads::ThreadTable::default(),
             strict_unknown_host_calls: false,
+            emit_unknown_value_markers: false,
+            last_unknown_reference_call: None,
+            has_unknown_values: false,
             next_lazy_optional: 0,
             next_fabric_event: 0,
             next_iterator: 0,
@@ -4650,6 +5185,9 @@ impl StdHost {
             freed_menu_objects: heap::FreedObjects::default(),
             block_use: block_use::BlockUseHostState::default(),
             level_sound: level_sound::LevelSoundState::default(),
+            level_random_lend: None,
+            level_random_unknown: BTreeSet::new(),
+            random_derived_unknown: BTreeSet::new(),
         }
     }
 
@@ -4695,6 +5233,9 @@ impl StdHost {
             !receiver.starts_with("game/") && !receiver.starts_with("client/")
         });
         self.initialized_game_mixins.clear();
+        // A client screen belongs to the world it opened in: never carry it into the next.
+        let _ = self.take_client_active_screen();
+        self.clear_client_screen_menus();
     }
 
     /// Make an unmodeled host call fail instead of returning its neutral Java
@@ -4730,7 +5271,68 @@ impl StdHost {
     }
 
     pub fn unknown_host_call_count(&self) -> usize {
-        self.unknown_host_calls.values().sum()
+        self.unknown_host_calls.total()
+    }
+
+    /// The counted-call record as it stands, for an embedder that runs a call once to learn
+    /// what it asks (a tooltip component's font questions, `client_font.rs`) and then runs it
+    /// again with the answers: [`Self::rewind_unknown_calls`] drops what the discarded probe
+    /// counted, so only the run whose result is used counts. The probe's own result must be
+    /// thrown away, the call must be one the game itself repeats (a tooltip component's
+    /// `getHeight` / `extractImage`, which vanilla runs every frame), and what the probe counted
+    /// must be only what the answers remove ([`Self::unknown_calls_since`]).
+    pub fn unknown_calls_mark(&self) -> UnknownCallsMark {
+        UnknownCallsMark {
+            counted: self.unknown_host_calls.clone(),
+            last_counted: self.last_unknown_reference_call.clone(),
+            erroneous: self.erroneous_class_records(),
+        }
+    }
+
+    /// Put the counted-call record back to `mark` ([`Self::unknown_calls_mark`]).
+    pub fn rewind_unknown_calls(&mut self, mark: UnknownCallsMark) {
+        self.unknown_host_calls = mark.counted;
+        debug_assert_eq!(
+            self.unknown_host_calls.total(),
+            self.unknown_host_calls.values().sum::<usize>()
+        );
+        self.last_unknown_reference_call = mark.last_counted;
+    }
+
+    /// The persistent runtime's erroneous-class records (`class_init.rs`): a class whose
+    /// `<clinit>` failed, which every later use refuses (`NoClassDefFoundError`, or the runtime's
+    /// "failed to initialize earlier").
+    fn erroneous_class_records(&self) -> std::collections::BTreeSet<String> {
+        self.persistent_initialized_classes
+            .iter()
+            .filter(|entry| class_init::is_erroneous_record(entry))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether a class became erroneous since `mark`. A run that did is no probe to throw away:
+    /// the failure outlives it (a font refusal inside a `<clinit>` leaves the class erroneous, and
+    /// the next run's use of it fails with nothing counted and nothing asked), so its counts
+    /// must stand.
+    pub fn classes_failed_since(&self, mark: &UnknownCallsMark) -> bool {
+        self.erroneous_class_records()
+            .iter()
+            .any(|entry| !mark.erroneous.contains(entry))
+    }
+
+    /// What was counted since `mark`, by key: the record a rewind to `mark` would drop. An
+    /// embedder rewinds only when this is exactly what it means to drop (a tooltip run's font
+    /// refusals, `ClientFrameOutput::font_refusals`); anything else the run counted may have
+    /// been kept by the jar (a counted call's placeholder stored in a static during a class's
+    /// first `<clinit>`, which the next run doesn't repeat), so it must stand.
+    pub fn unknown_calls_since(&self, mark: &UnknownCallsMark) -> BTreeMap<String, usize> {
+        self.unknown_host_calls
+            .iter()
+            .filter_map(|(key, &count)| {
+                let before = mark.counted.get(key).copied().unwrap_or(0);
+                (count > before).then(|| (key.clone(), count - before))
+            })
+            .collect()
     }
 
     /// Serializer object identities registered for client recipe synchronization.
@@ -4738,12 +5340,12 @@ impl StdHost {
         self.recipe_sync_serializers.keys().cloned().collect()
     }
 
-    /// Count a bridge-level refusal that has no Java MethodRef to pass through the normal host path.
+    /// Count a bridge-level refusal that has no Java MethodRef to pass through the normal host
+    /// path, under `bridge: <tag>`. Every embedder bridge counts its own tags here (a menu
+    /// screen Sunrise cannot draw, a tooltip line it refuses, a game hook re-entered during a
+    /// dispatch): the tag says which, the prefix only that a bridge counted it.
     pub fn note_unknown_game_hook(&mut self, method: &str) {
-        *self
-            .unknown_host_calls
-            .entry(format!("game-hook re-entry: {method}"))
-            .or_default() += 1;
+        self.unknown_host_calls.count(format!("bridge: {method}"));
     }
 
     pub(crate) fn mark_nondeterministic(&mut self, marker: &str) {
@@ -4828,7 +5430,7 @@ impl StdHost {
     ) {
         let normalized = resources
             .into_iter()
-            .map(|(k, v)| (k.trim_start_matches('/').to_owned(), v))
+            .map(|(k, v)| (k.trim_start_matches('/').to_owned(), ResourceBytes::from(v)))
             .collect();
         self.data_pack_layers.push((id.into(), normalized));
         self.resource_generation = self.resource_generation.wrapping_add(1);
@@ -4888,7 +5490,7 @@ impl StdHost {
         )
     }
 
-    pub(crate) fn ordered_data_layers(&self) -> Vec<(&str, &BTreeMap<String, Vec<u8>>)> {
+    pub(crate) fn ordered_data_layers(&self) -> Vec<(&str, &BTreeMap<String, ResourceBytes>)> {
         self.ordered_data_packs().layers
     }
 
@@ -4906,15 +5508,61 @@ impl StdHost {
         std::mem::take(&mut self.console_out)
     }
 
-    pub(crate) fn unknown_host_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
+    #[inline(never)]
+    #[cold]
+    pub(crate) fn mark_host_collection_uncertain(&mut self, marker: &str) {
+        let target = self.synchronized_target(marker).to_owned();
+        self.uncertain_collections.insert(target.clone());
+        if let Some(array) = self.array_view_array(&target).cloned() {
+            self.uncertain_collections.insert(array);
+        }
+        let stamp = Host::mod_stamp(self, &target).bumped_unknown_contents();
+        Host::store_mod_stamp(self, &target, stamp);
+        if let Some(src) = Host::view_copy_source(self, &target) {
+            let src_target = self.synchronized_target(&src).to_owned();
+            self.uncertain_collections.insert(src_target.clone());
+            let src_stamp = Host::mod_stamp(self, &src_target).bumped_unknown_contents();
+            Host::store_mod_stamp(self, &src_target, src_stamp);
+        }
+    }
+
+    #[inline(never)]
+    #[cold]
+    fn count_and_taint_host_collection(
+        &mut self,
+        r: &MethodRef,
+        marker: &str,
+    ) -> Result<Value, NativeError> {
+        self.mark_host_collection_uncertain(marker);
+        self.unknown_host_call(r)
+    }
+
+    #[inline(never)]
+    #[cold]
+    fn record_counted_host_call(&mut self, r: &MethodRef) {
         // Every call is counted. The table is bounded by the distinct method
         // references in the jars' constant pools, so it needs no cap; a cap
         // (it was 64 keys) silently dropped every later new method from
         // `unknown_host_call_count()` and the per-phase deltas taken from it.
         let key = format!("{}#{}{}", r.owner, r.name, r.descriptor);
-        *self.unknown_host_calls.entry(key).or_default() += 1;
+        self.unknown_host_calls.count(key);
+        if result_descriptor(&r.descriptor).starts_with(['L', '[']) {
+            self.has_unknown_values = true;
+            self.last_unknown_reference_call = Some((r.clone(), self.unknown_host_call_count()));
+        }
+    }
+
+    pub(crate) fn unknown_host_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
+        self.record_counted_host_call(r);
         if self.strict_unknown_host_calls {
             Err(NativeError::UnknownHostCall(r.clone()))
+        } else if self.emit_unknown_value_markers
+            && matches!(
+                result_descriptor(&r.descriptor).as_bytes().first(),
+                Some(b'L' | b'[')
+            )
+        {
+            Ok(unknown_value(r))
         } else if let Some(value) = game_builder_value(r) {
             Ok(value)
         } else {
@@ -4922,16 +5570,20 @@ impl StdHost {
         }
     }
 
-    /// The neutral answer an unmodelled call gives for its declared result.
+    /// A neutral value for host-model callers outside an interpreter scope.
     ///
-    /// Java never returns null from a method declared to return a collection or
-    /// an array, and the caller's very next `iterator()`/`arraylength` fails on
-    /// a null. Both answer an empty modelled value instead, so the call chain
-    /// stays on the bounded path; every other type keeps the neutral default
-    /// (null, 0, false) a handler can observe.
+    /// Collections and arrays get empty stand-ins; other types get their
+    /// descriptor defaults. These are not known Java answers. Interpreter
+    /// scopes emit opaque reference markers before reaching this fallback.
     fn neutral_unmodelled_result(&mut self, descriptor: &str) -> Value {
         if let Some(kind) = empty_collection_kind(result_descriptor(descriptor)) {
-            return self.empty_collection(kind);
+            let value = self.empty_collection(kind);
+            if descriptor.starts_with('(')
+                && let Some(marker) = expect_ref(&value)
+            {
+                self.mark_host_collection_uncertain(marker);
+            }
+            return value;
         }
         if result_descriptor(descriptor).starts_with('[') {
             return host_array::shared_empty(result_descriptor(descriptor));
@@ -5001,26 +5653,25 @@ impl StdHost {
         if requested != host_fabric_runtime::invocation_type(kind) {
             return None;
         }
-        // One object per entrypoint key (Fabric Loader 0.19.5's
-        // `EntrypointStorage.add`: a new `NewEntry`, with its own instance
-        // map, per key).
-        let object = self
-            .constructed_entrypoints
-            .get(&(kind.to_owned(), internal.clone()))
-            .cloned()?;
-        if ordinal == 0 {
-            Some(object)
-        } else {
-            // Fabric's storage creates a distinct Entry (and therefore a
-            // distinct cached instance) for every duplicate declaration. The
-            // native entrypoint runner has one constructed object for the
-            // class, so give later duplicate rows distinct handles while
-            // retaining the normal object for the first row.
-            Some(jar_object::handle(format!(
-                "{internal}#{}",
-                1_000_000 + ordinal
-            )))
-        }
+        // One object per declaration (Fabric Loader 0.19.5, javap: `EntrypointStorage.add`
+        // makes a new `NewEntry` per declaration, and `NewEntry.getOrCreate` caches one
+        // instance per requested type in its own `instanceMap`): the `n`th declaration of
+        // `class` in storage order is the `n`th instance the runtime built for it, the one the
+        // loader's `invokeEntrypoints` ran. `ordinal` counts every entry of the kind, so it is
+        // turned into `class`'s own declaration index first.
+        //
+        // #669 review: a later declaration answered a stand-in `<class>#(1_000_000 + ordinal)`,
+        // a number the heap also hands out (so the next jar object could take its key), whose
+        // constructor never ran, and `ordinal` was the kind-wide index, so a second *distinct*
+        // entry class got a stand-in instead of its own instance. A declaration the runtime did
+        // not build has no instance: `None`, counted by the caller. A `getEntrypoints` builds a
+        // missing one first, as `getOrCreate` does (`Runtime::prepare_fabric_entrypoints`).
+        let declaration =
+            host_fabric_runtime::declaration_index(&self.fabric_entrypoints(kind), class, ordinal);
+        self.constructed_entrypoints
+            .get(&(kind.to_owned(), internal))?
+            .get(&declaration)
+            .cloned()
     }
 
     fn empty_collection(&mut self, kind: &str) -> Value {
@@ -5099,8 +5750,11 @@ impl StdHost {
         // table of its own (`hash_collections.rs`).
         if let Some(marker) = expect_ref(&made) {
             let marker = marker.clone();
-            if self.is_unmodifiable_collection(&source) {
+            if self.unmodifiable_collections.contains_key(&source) {
                 self.mark_unmodifiable_collection(&marker);
+                if self.empty_collections.contains(&source) {
+                    self.empty_collections.insert(marker.clone());
+                }
             }
             self.note_view_copy(&marker, &source);
             self.note_view_kind(&marker, view);
@@ -5166,7 +5820,13 @@ impl StdHost {
         static NEXT_TOOLTIP_SINK: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
         let serial = NEXT_TOOLTIP_SINK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let key = format!("tooltip-consumer#{serial}");
+        // `/`, not `#`: a `<text>#<digits>` key reads as a jar object's allocation key, and
+        // the collector took this counter's number (one per tooltip frame, nothing to do with
+        // the heap's) as the heap's limit, freeing the numbers the heap was about to hand out:
+        // after enough hovers every new object read as "collected while still reachable"
+        // (#609, Runes round 2 bug 1). The sink is no collectable object; while it is in
+        // `tooltip_sinks` (only during its `appendHoverText`) the lines it holds are roots.
+        let key = format!("tooltip-consumer/{serial}");
         self.tooltip_sinks.insert(key.clone(), Vec::new());
         Value::Host(HostRef::new(HostKind::TooltipConsumer, key))
     }
@@ -5286,13 +5946,24 @@ impl StdHost {
         self.resources.insert(name, marker.clone());
         self.resource_streams
             .entry(marker)
-            .or_insert((Vec::new(), 0));
+            .or_insert((ResourceBytes::from(Vec::new()), 0));
         self
     }
 
     /// Seed bounded bytes for an explicitly supplied resource. This never
     /// opens a host path or consults a process classpath.
-    pub fn with_resource_bytes(mut self, name: impl Into<String>, bytes: Vec<u8>) -> Self {
+    pub fn with_resource_bytes(self, name: impl Into<String>, bytes: Vec<u8>) -> Self {
+        self.with_shared_resource_bytes(name, ResourceBytes::from(bytes))
+    }
+
+    /// [`Self::with_resource_bytes`] for a payload a jar already holds: the
+    /// host, its data layer and the resource's stream share it instead of
+    /// each copying it.
+    pub(crate) fn with_shared_resource_bytes(
+        mut self,
+        name: impl Into<String>,
+        bytes: ResourceBytes,
+    ) -> Self {
         let raw_name = name.into();
         self.primary_data_scanner.record_entry(&raw_name);
         let name = raw_name.trim_start_matches('/').to_owned();
@@ -5346,11 +6017,7 @@ impl StdHost {
         };
         let bytes = self.resource_bytes.get(name).cloned().or_else(|| {
             (!self.resources.contains_key(name))
-                .then(|| {
-                    self.linked_classes
-                        .resource(name)
-                        .map(|(_, bytes)| bytes.to_vec())
-                })
+                .then(|| self.linked_classes.resource_payload(name).cloned())
                 .flatten()
         });
         if let Some(bytes) = bytes {
@@ -5358,7 +6025,7 @@ impl StdHost {
         } else {
             self.resource_streams
                 .entry(marker.clone())
-                .or_insert((Vec::new(), 0));
+                .or_insert((ResourceBytes::from(Vec::new()), 0));
         }
         Value::Ref(Some(marker))
     }
@@ -5700,15 +6367,21 @@ impl StdHost {
     }
 
     fn mutable_values(&self, receiver: &Value) -> Option<Vec<Value>> {
+        self.collection_contents(receiver)
+            .map(std::borrow::Cow::into_owned)
+    }
+
+    fn collection_contents(&self, receiver: &Value) -> Option<std::borrow::Cow<'_, [Value]>> {
+        use std::borrow::Cow;
         if let Some(values) = self.guava_tables.collection_values(receiver) {
-            return Some(values);
+            return Some(Cow::Owned(values));
         }
         // A typed SetFromMap handle reads its backing map's keys.
         if let Value::Host(handle) = receiver
             && handle.kind() == HostKind::Collection
             && let Some(values) = self.set_from_map_values(handle.key())
         {
-            return Some(values);
+            return Some(Cow::Owned(values));
         }
         // A `String` is no collection, whatever it spells (`jar_object.rs`).
         if jar_object::spells_key(receiver) {
@@ -5721,12 +6394,12 @@ impl StdHost {
             // indexed and size operations use the logical count directly.
             const MAX_MATERIALIZED_ELEMENTS: usize = 1_000_000;
             return (count <= MAX_MATERIALIZED_ELEMENTS)
-                .then(|| std::iter::repeat_n(value, count).collect());
+                .then(|| Cow::Owned(std::iter::repeat_n(value, count).collect()));
         }
         // A view (synchronized, unmodifiable, reversed) reads the collection it wraps, which
         // may be another view, as deep as a jar nests them: followed in a loop, never by
         // recursion (#250).
-        let mut marker = expect_ref(receiver)?.clone();
+        let mut marker = expect_ref(receiver)?.as_str();
         let mut reversed = false;
         // Each hop follows one row of the view tables, so their rows bound any chain: a chain
         // of any length a jar builds is read (#260 review); only a cycle, which no jar can
@@ -5736,27 +6409,35 @@ impl StdHost {
             + self.reversed_views.len()
             + 1;
         for _ in 0..hops_bound {
-            let target = self.synchronized_target(&marker).to_owned();
-            let next = if let Some(Some(source)) = self.unmodifiable_collections.get(&target) {
-                source.clone()
-            } else if let Some((base, _)) = self.reversed_views.get(&target) {
+            let target = self.synchronized_target(marker);
+            let next = if let Some(Some(source)) = self.unmodifiable_collections.get(target) {
+                source.as_str()
+            } else if let Some((base, _)) = self.reversed_views.get(target) {
                 reversed = !reversed;
-                base.clone()
+                base.as_str()
             } else {
                 // A collection is a handle with a row (#156 P14d2). SetFromMap
                 // is a live view over its backing map row.
-                let mut values = match self.set_from_map_values(&target) {
-                    Some(values) => values,
-                    None => self.mutable_collections.get(&target)?.clone(),
+                let mut values = match self.set_from_map_values(target) {
+                    Some(values) => Cow::Owned(values),
+                    None => Cow::Borrowed(self.mutable_collections.get(target)?.as_slice()),
                 };
                 if reversed {
-                    values.reverse();
+                    values.to_mut().reverse();
                 }
                 return Some(values);
             };
             marker = next;
         }
         None
+    }
+
+    fn checked_collection_contents(
+        &self,
+        receiver: &Value,
+    ) -> Result<std::borrow::Cow<'_, [Value]>, NativeError> {
+        self.collection_contents(receiver)
+            .ok_or_else(|| host_call_context(self, not_a_collection(receiver)))
     }
 
     /// The defaults object chained from a `Properties` receiver, if any.
@@ -5983,8 +6664,23 @@ impl StdHost {
         self.lazy_optionals.get(marker).cloned()
     }
 
+    /// A long-lived host that counts ordinary host calls and retains the event
+    /// registrations that the runtime reads back. `calls()` and `invocations()`
+    /// expose those registrations. Use `new()` for the complete operand trace.
+    pub fn with_counted_history() -> Self {
+        Self {
+            call_context: Some(call_log::MethodContext::default()),
+            ..Self::new()
+        }
+    }
+
+    /// Number of recorded calls, including repeated invocations.
+    pub fn recorded_call_count(&self) -> usize {
+        self.calls.len()
+    }
+
     pub fn calls(&self) -> &[MethodRef] {
-        &self.calls
+        self.calls.as_slice()
     }
 
     /// Register a vanilla-shaped `BlockPlaceContext` snapshot for a virtual
@@ -6305,7 +7001,7 @@ impl StdHost {
     }
 
     pub fn invocations(&self) -> &[HostInvocation] {
-        &self.invocations
+        self.invocations.as_slice()
     }
 
     /// Create the output collector used when a Fabric creative-tab callback fires.
@@ -6759,11 +7455,15 @@ impl StdHost {
     }
 
     /// Events posted through the bounded NeoForge event-bus contract, in
-    /// invocation order.  The native host does not model the full event
-    /// inheritance/cancellation graph; callers can inspect these values and
-    /// route them through an explicitly supported Horizon hook.
+    /// invocation order.
+    pub fn posted_event_count(&self) -> usize {
+        self.posted_events.len()
+    }
+
+    /// Posted event operands in invocation order, for adapters that route them
+    /// through a supported Horizon hook.
     pub fn posted_events(&self) -> &[Value] {
-        &self.posted_events
+        self.posted_events.as_slice()
     }
 
     pub fn registrations(&self) -> &[RegistryEntry] {
@@ -7244,19 +7944,26 @@ impl StdHost {
             .collect()
     }
 
-    fn post_event(&mut self, event: Value) -> bool {
-        let cancelled = event_is_cancelled(&event);
-        self.posted_events.push(event);
+    fn post_event(&mut self, event: &Value) -> bool {
+        let cancelled = event_is_cancelled(event);
+        self.posted_events.record_value(event);
         cancelled
     }
 
     fn record(&mut self, r: &MethodRef, receiver: Option<&Value>, args: &[Value]) {
-        self.calls.push(r.clone());
-        self.invocations.push(HostInvocation {
-            method: r.clone(),
-            receiver: receiver.cloned(),
-            args: args.to_vec(),
-        });
+        if self.suppress_call_log_depth > 0 && !crate::runtime::events::read_back_call(r) {
+            return;
+        }
+        if let Some(context) = &mut self.call_context {
+            context.note(r);
+            if !crate::runtime::events::read_back_call(r) {
+                self.calls.skip();
+                self.invocations.skip();
+                return;
+            }
+        }
+        let method_hash = self.calls.record(r);
+        self.invocations.record(method_hash, r, receiver, args);
     }
 
     fn argument<'a>(
@@ -7485,6 +8192,9 @@ impl StdHost {
         if declaration.is_some() {
             self.inferred_declarations.insert(key);
         }
+        if registry == "minecraft:item" {
+            self.count_unencoded_lore(&value, declaration.as_ref());
+        }
         self.registrations.push(RegistryEntry {
             registry: registry.to_owned(),
             id: id.clone(),
@@ -7509,12 +8219,19 @@ impl StdHost {
         let marker = expect_ref(value)?;
         match registry {
             "minecraft:item" => {
-                self.item_property_builders
-                    .get(marker)
-                    .map(|builder| RegistryDeclaration::Item {
+                self.item_property_builders.get(marker).map(|builder| {
+                    let mut properties = item_declaration_properties(builder);
+                    // A data component the builder set, as the content vocabulary's component
+                    // patch (`components`, keyed `component:<type>`): only those the host can
+                    // write exactly as the game's codec does.
+                    if let Some(lore) = self.recorded_lore_json(builder) {
+                        properties.insert("component:minecraft:lore".to_owned(), lore);
+                    }
+                    RegistryDeclaration::Item {
                         template: INFERRED_ITEM_TEMPLATE.to_owned(),
-                        properties: item_declaration_properties(builder),
-                    })
+                        properties,
+                    }
+                })
             }
             "minecraft:data_component_type" => self.content_builders.component_declaration(marker),
             "minecraft:block" => {
@@ -7723,6 +8440,71 @@ impl StdHost {
             ("isOpaque", "()Z") => Value::Int(i32::from(parts.opaque)),
             _ => return None,
         })
+    }
+
+    /// 26.3 `ItemLore.<init>(List)` on the object a `new ItemLore` made: it stores the list as
+    /// the record's `lines` (and `Lists.transform`'s lazily styled view of it), with no other
+    /// effect. Answered only for a list the host holds of at most 256 lines; a `null` (an NPE in
+    /// `Lists.transform`), an opaque list, or a longer one (the canonical constructor's
+    /// `IllegalArgumentException`) keeps the call as it was.
+    fn item_lore_init(&mut self, r: &MethodRef, receiver: &Value, args: &[Value]) -> Option<Value> {
+        if r.owner != ITEM_LORE_CLASS || r.name != "<init>" || r.descriptor != "(Ljava/util/List;)V"
+        {
+            return None;
+        }
+        let marker = jar_object::instance_key(receiver)?;
+        if jar_object::key_class(marker) != Some(ITEM_LORE_CLASS) {
+            return None;
+        }
+        let lines = args.first()?;
+        if self.mutable_collection_values(lines)?.len() > 256 {
+            return None;
+        }
+        self.item_lores.insert(marker.to_owned(), lines.clone());
+        Some(Value::Void)
+    }
+
+    /// The `minecraft:lore` component an item's builder recorded (`Item.Properties.component(
+    /// DataComponents.LORE, lore)`), as `ItemLore.CODEC` writes it to JSON: its lines, each through
+    /// `ComponentSerialization.CODEC`, as they are when the item is registered. `None` when the
+    /// lore is not one [`Self::item_lore_init`] answered, a line is not a component the host can
+    /// encode, or there are more lines than the codec's 256 (`sizeLimitedListOf(256)` fails).
+    fn recorded_lore_json(&self, builder: &BTreeMap<String, String>) -> Option<String> {
+        let lore = builder.get(LORE_SETTING)?;
+        let lines = self.item_lores.get(lore)?;
+        let lines = self.mutable_collection_values(lines)?;
+        if lines.len() > 256 {
+            return None;
+        }
+        let encoded = lines
+            .iter()
+            .map(|line| self.component_json(line))
+            .collect::<Option<Vec<_>>>()?;
+        Some(format!("[{}]", encoded.join(",")))
+    }
+
+    /// Counts a registered item whose builder set a lore its declaration does not carry: the
+    /// value was not an `ItemLore` the host built, the lore's list fell through its constructor
+    /// model (opaque, or over 256 lines), or a line holds content `ComponentSerialization.CODEC`
+    /// is not modelled for ([`Self::recorded_lore_json`] answered `None`). The declaration then
+    /// has no `minecraft:lore`, so the run must not read as clean (#668 review).
+    /// Only an item declared from its builder is asked: one with no inferred declaration (an
+    /// id the jar's metadata adapts, or one the host could not name) declares no components.
+    fn count_unencoded_lore(&mut self, item: &Value, declaration: Option<&RegistryDeclaration>) {
+        let Some(RegistryDeclaration::Item { properties, .. }) = declaration else {
+            return;
+        };
+        let Some(builder) =
+            expect_ref(item).and_then(|marker| self.item_property_builders.get(marker))
+        else {
+            return;
+        };
+        if builder.get(LORE_SETTING).is_none_or(String::is_empty) {
+            return;
+        }
+        if !properties.contains_key(LORE_SETTING) {
+            self.unknown_host_calls.count(LORE_UNENCODED);
+        }
     }
 
     fn property_builder_call(
@@ -8210,6 +8992,14 @@ impl StdHost {
                 for (key, value) in settings {
                     record_inferred_property(builders, marker, key, Some(value));
                 }
+                // `component(type, value)` with a type the jar built: its value, encoded with the
+                // type's own codec once the type is registered (`jar_components.rs`).
+                if item
+                    && let Some((key, value)) =
+                        jar_components::component_setting(&r.name, &r.descriptor, args)
+                {
+                    record_inferred_property(builders, marker, &key, Some(value));
+                }
                 if !item && r.name == "noCollision" {
                     self.block_copied_properties.remove(marker);
                 }
@@ -8448,6 +9238,9 @@ impl Host for StdHost {
         if jar_object::spells_key(receiver) {
             return None;
         }
+        if let Some(value) = live_menu::player_field(self, receiver, r) {
+            return Some(value);
+        }
         menu_models::field(&self.menu_states, receiver, r)
     }
 
@@ -8465,6 +9258,10 @@ impl Host for StdHost {
 
     fn menu_screen_initialized(&self, screen: &Value) -> Option<bool> {
         menu_models::screen_initialized(&self.menu_states, screen)
+    }
+
+    fn note_screen_backdrop(&mut self) {
+        self.client.screen_backdrop = true;
     }
 
     fn set_menu_screen_initialized(&mut self, screen: &Value, initialized: bool) {
@@ -8596,10 +9393,8 @@ impl Host for StdHost {
     }
 
     fn block_placement_unknown(&mut self) {
-        *self
-            .unknown_host_calls
-            .entry("Block#getStateForPlacement (placement hook)".into())
-            .or_default() += 1;
+        self.unknown_host_calls
+            .count("Block#getStateForPlacement (placement hook)");
     }
 
     fn voxel_shape_or_array(
@@ -8658,18 +9453,14 @@ impl Host for StdHost {
         };
         let Some(field) = property.strip_prefix("property/BlockStateProperties.") else {
             self.unknown_block_state_definitions.insert(block.clone());
-            *self
-                .unknown_host_calls
-                .entry("BlockStateProperties custom Property".into())
-                .or_default() += 1;
+            self.unknown_host_calls
+                .count("BlockStateProperties custom Property");
             return Ok(());
         };
         let Some(info) = Self::captured_property(field) else {
             self.unknown_block_state_definitions.insert(block.clone());
-            *self
-                .unknown_host_calls
-                .entry(format!("unknown BlockStateProperties.{field}"))
-                .or_default() += 1;
+            self.unknown_host_calls
+                .count(format!("unknown BlockStateProperties.{field}"));
             return Ok(());
         };
         let name = crate::runtime::vanilla_block_state_properties::TABLE
@@ -8691,12 +9482,9 @@ impl Host for StdHost {
                 // this host cannot spell. The duplicate is counted instead, and the block's state
                 // set is left undeclared rather than declared with one copy.
                 self.unknown_block_state_definitions.insert(block.clone());
-                *self
-                    .unknown_host_calls
-                    .entry(format!(
-                        "net/minecraft/world/level/block/state/StateDefinition$Builder#validateProperty duplicate {name}"
-                    ))
-                    .or_default() += 1;
+                self.unknown_host_calls.count(format!(
+                    "net/minecraft/world/level/block/state/StateDefinition$Builder#validateProperty duplicate {name}"
+                ));
                 return Ok(());
             }
             self.block_state_properties
@@ -8712,13 +9500,10 @@ impl Host for StdHost {
             self.unknown_block_state_definitions
                 .insert(block.to_owned());
         }
-        *self
-            .unknown_host_calls
-            .entry(format!(
-                "{}#{}{}",
-                method.owner, method.name, method.descriptor
-            ))
-            .or_default() += 1;
+        self.unknown_host_calls.count(format!(
+            "{}#{}{}",
+            method.owner, method.name, method.descriptor
+        ));
     }
 
     fn finish_block_state_definition(&mut self, block: &Value, builder: &Value) {
@@ -8772,6 +9557,20 @@ impl Host for StdHost {
         self.unknown_host_call_count()
     }
 
+    fn counted_reference_call_since(&self, before: usize) -> Option<MethodRef> {
+        self.last_unknown_reference_call
+            .as_ref()
+            .and_then(|(call, ordinal)| (*ordinal > before).then(|| call.clone()))
+    }
+
+    fn counted_unknown_method_calls(&self, r: &MethodRef) -> usize {
+        if self.unknown_host_calls.is_empty() {
+            return 0;
+        }
+        let key = format!("{}#{}{}", r.owner, r.name, r.descriptor);
+        self.unknown_host_calls.get(&key).copied().unwrap_or(0)
+    }
+
     fn supports_recipe_sync(&self) -> bool {
         true
     }
@@ -8792,7 +9591,7 @@ impl Host for StdHost {
         &mut self,
     ) -> Option<(
         &mut neoforge_attachments::AttachmentState,
-        &mut BTreeMap<String, usize>,
+        &mut CountedCalls,
     )> {
         Some((&mut self.neoforge_attachments, &mut self.unknown_host_calls))
     }
@@ -8800,14 +9599,10 @@ impl Host for StdHost {
         let firing = self.game_event.as_deref()?;
         events::is_clone_original(firing, text).then_some(firing.context.original.as_ref()?.uuid)
     }
-    fn neoforge_bus(
-        &mut self,
-    ) -> Option<(&mut neoforge_bus::BusState, &mut BTreeMap<String, usize>)> {
+    fn neoforge_bus(&mut self) -> Option<(&mut neoforge_bus::BusState, &mut CountedCalls)> {
         Some((&mut self.neoforge_bus, &mut self.unknown_host_calls))
     }
-    fn neoforge_imc(
-        &mut self,
-    ) -> Option<(&mut neoforge_imc::ImcHandle, &mut BTreeMap<String, usize>)> {
+    fn neoforge_imc(&mut self) -> Option<(&mut neoforge_imc::ImcHandle, &mut CountedCalls)> {
         Some((&mut self.imc, &mut self.unknown_host_calls))
     }
     fn write_console(&mut self, text: &str) {
@@ -8890,9 +9685,34 @@ impl Host for StdHost {
         self.get_static(r)
     }
 
-    fn note_entrypoint_constructed(&mut self, kind: &str, class: &str, instance: &Value) {
+    fn note_entrypoint_constructed(
+        &mut self,
+        kind: &str,
+        class: &str,
+        declaration: usize,
+        instance: &Value,
+    ) {
         self.constructed_entrypoints
-            .insert((kind.to_owned(), class.to_owned()), instance.clone());
+            .entry((kind.to_owned(), class.to_owned()))
+            .or_default()
+            .insert(declaration, instance.clone());
+    }
+
+    fn entrypoint_instance(&self, kind: &str, class: &str, declaration: usize) -> Option<Value> {
+        self.constructed_entrypoints
+            .get(&(kind.to_owned(), class.to_owned()))?
+            .get(&declaration)
+            .cloned()
+    }
+
+    fn claim_entrypoint_declaration(&mut self, kind: &str, class: &str) -> usize {
+        let reached = self
+            .entrypoint_declarations_run
+            .entry((kind.to_owned(), class.to_owned()))
+            .or_default();
+        let declaration = *reached;
+        *reached += 1;
+        declaration
     }
 
     fn fabric_entrypoints(&self, kind: &str) -> Vec<(String, String)> {
@@ -8965,6 +9785,55 @@ impl Host for StdHost {
         self.mutable_values(value)
     }
 
+    fn may_contain_unknown_values(&self, value: &Value) -> bool {
+        let Value::Host(handle) = value else {
+            return false;
+        };
+        let marker = handle.key();
+        // Views must use their backing row. Derived families have their own
+        // state, so only the plain-row case is classified by CollectionStore.
+        if !jar_object::spells_key(value)
+            && self.synchronized_target(marker) == marker
+            && !self.unmodifiable_collections.contains_key(marker)
+            && !self.reversed_views.contains_key(marker)
+            && !self.set_from_map_views.contains_key(marker)
+            && let Some(unknown) = self.mutable_collections.may_contain_unknown(marker)
+        {
+            return unknown;
+        }
+        unknown_observation::may_need_walk(value)
+    }
+
+    fn has_unknown_values(&self) -> bool {
+        self.has_unknown_values
+    }
+
+    fn note_unknown_values(&mut self) {
+        self.has_unknown_values = true;
+    }
+
+    fn collection_any(&self, value: &Value, test: &mut dyn FnMut(&Value) -> bool) -> Option<bool> {
+        // A collection's own row, read in place: no view over it and no row of the derived
+        // kinds `mutable_values` tries first (a Guava table's, a `SetFromMap`'s, a repeated
+        // value's). Anything else reads as `mutable_values` does.
+        if let Some(marker) = expect_ref(value)
+            && !jar_object::spells_key(value)
+            && let Some(values) = self.mutable_collections.get(marker)
+            && self.synchronized_target(marker) == marker
+            && self
+                .unmodifiable_collections
+                .get(marker)
+                .is_none_or(Option::is_none)
+            && !self.reversed_views.contains_key(marker)
+            && self.set_from_map_values(marker).is_none()
+            && self.repeated_collection(value).is_none()
+            && self.guava_tables.collection_values(value).is_none()
+        {
+            return Some(values.iter().any(test));
+        }
+        Some(self.mutable_values(value)?.iter().any(test))
+    }
+
     fn mixin_side(&self) -> MixinSide {
         if self.environment_type.eq_ignore_ascii_case("CLIENT") {
             MixinSide::Client
@@ -9003,6 +9872,10 @@ impl Host for StdHost {
         self.sub_list_class_names
             .get(marker)
             .map(|class| (!class.is_empty()).then(|| class.clone()))
+    }
+
+    fn store_sub_list_class(&mut self, marker: &str, class: String) {
+        self.sub_list_class_names.insert(marker.to_owned(), class);
     }
 
     fn repeated_collection(&self, value: &Value) -> Option<(usize, Value)> {
@@ -9293,6 +10166,86 @@ impl Host for StdHost {
         self.mod_stamps.insert(marker, stamp);
     }
 
+    fn has_uncertain_collections(&self) -> bool {
+        !self.uncertain_collections.is_empty()
+    }
+
+    fn is_host_collection_uncertain(&self, marker: &str) -> bool {
+        if self.uncertain_collections.is_empty() {
+            return false;
+        }
+        let target = self.synchronized_target(marker);
+        self.uncertain_collections.contains(target)
+            || self.view_copy_source(target).is_some_and(|src| {
+                self.uncertain_collections
+                    .contains(self.synchronized_target(&src))
+            })
+    }
+
+    fn mark_host_collection_uncertain(&mut self, marker: &str) {
+        StdHost::mark_host_collection_uncertain(self, marker);
+    }
+
+    fn mark_all_host_collections_uncertain(&mut self) {
+        let generation = self.mutable_collections.mutation_epoch();
+        if self.saturated_generation == Some(generation) {
+            return;
+        }
+        let markers = self
+            .mutable_collections
+            .keys()
+            .chain(self.repeated_collections.keys())
+            .filter(|marker| !self.collection_contents_fixed(marker))
+            .cloned()
+            .collect::<Vec<_>>();
+        for marker in markers {
+            StdHost::mark_host_collection_uncertain(self, &marker);
+        }
+        self.saturated_generation = Some(generation);
+    }
+
+    fn reachability_epoch(&self) -> u64 {
+        self.mutable_collections.mutation_epoch()
+    }
+
+    fn reachable_host_edges(
+        &self,
+        value: &Value,
+        contents: bool,
+        visit: &mut dyn FnMut(&Value) -> bool,
+    ) -> bool {
+        if self.guava_tables.reachable_edges(value, visit) {
+            return true;
+        }
+        let Some(marker) = jar_object::object_key(value) else {
+            return false;
+        };
+        if self.references.get(marker).is_some_and(&mut *visit) {
+            return true;
+        }
+        // All cached owner->collection links, including Properties.defaults.
+        for ((owner, _), target) in self
+            .cached_collections
+            .range((marker.to_owned(), String::new())..)
+        {
+            if owner != marker {
+                break;
+            }
+            if visit(&jar_object::stored(target)) {
+                return true;
+            }
+        }
+        if contents && let Some(values) = self.mutable_collections.get(marker) {
+            return values.iter().any(visit);
+        }
+        false
+    }
+
+    fn collection_contents_fixed(&self, marker: &str) -> bool {
+        matches!(self.unmodifiable_collections.get(marker), Some(None))
+            || self.repeated_collections.contains_key(marker)
+    }
+
     fn sub_list_link(&self, marker: &str) -> Option<mod_count::SubListLink> {
         if self.sub_lists.is_empty() {
             return None;
@@ -9407,6 +10360,10 @@ impl Host for StdHost {
         ))
     }
 
+    fn host_iterator_source(&self, marker: &str) -> Option<&str> {
+        self.iterator_sources.get(marker).map(String::as_str)
+    }
+
     fn host_iterator_next(&mut self, marker: &str) -> Result<Value, NativeError> {
         let entry = self
             .iterators
@@ -9421,6 +10378,10 @@ impl Host for StdHost {
         })?;
         entry.index += 1;
         Ok(value)
+    }
+
+    fn host_iterator_can_remove(&self, marker: &str) -> Option<bool> {
+        Some(self.iterator_last.contains_key(marker))
     }
 
     fn set_host_iterator_cursor(&mut self, marker: &str, cursor: usize) {
@@ -9616,6 +10577,10 @@ impl Host for StdHost {
         host_models_class(name) && !self.runs_jar_copy(name)
     }
 
+    fn class_precedence_key(&self) -> Option<class_precedence::HostClassPrecedence> {
+        Some(class_precedence::HostClassPrecedence::Std(self.run_loader))
+    }
+
     /// A jar seeded with Fabric entrypoints runs on Fabric Loader, whose
     /// classes (and the Fabric API this host models) are on its class path.
     fn platform_class_present(&self, name: &str) -> bool {
@@ -9718,6 +10683,10 @@ impl Host for StdHost {
         self.level_random_handle_impl(level_marker)
     }
 
+    fn lent_level_random_handle(&mut self, dimension: &str) -> Option<Value> {
+        self.lent_level_random_handle_impl(dimension)
+    }
+
     fn draw_level_sound_seed(
         &mut self,
         level_marker: &str,
@@ -9739,7 +10708,9 @@ impl Host for StdHost {
         // `null`), except the initializer error that wraps the `<clinit>`
         // throw, whose cause this host never held: left unrecorded, counted.
         if !marker.starts_with("java/lang/ExceptionInInitializerError#") {
-            self.throwable_causes.insert(marker.to_owned(), None);
+            // The message row alone establishes that default; only an
+            // explicit cause needs another copy of the allocation key.
+            self.throwable_causes.remove(marker);
         }
         self.throwable_messages.insert(marker.to_owned(), message);
     }
@@ -9818,13 +10789,17 @@ impl Host for StdHost {
         {
             return Ok(Value::Ref(Some("container-level-access/null".into())));
         }
-        if let Some(value) = tool_material::static_field(&mut self.tool_material, r) {
+        if let Some(value) = tool_material::static_field(&mut self.tool_material, r, None) {
             return value;
         }
-        if let Some(value) = vec2::static_field(&mut self.vec2, r) {
+        // The constants already made; a first read needs the heap's allocator
+        // (`Host::allocating_static_field`), so without it they are unanswered here.
+        if let Some(value) = vec2::static_field(&mut self.vec2, r, None) {
             return value;
         }
-        if let Some(value) = entity_registration::static_field(&mut self.entity_registration, r) {
+        if let Some(value) =
+            entity_registration::static_field(&mut self.entity_registration, r, None)
+        {
             return value;
         }
         self.record(r, None, &[]);
@@ -9872,6 +10847,13 @@ impl Host for StdHost {
         if let Some(value) = jdk_character::unicode_block_static(r) {
             return Ok(value);
         }
+        // `String.CASE_INSENSITIVE_ORDER`, one comparator object (`string_ignore_case.rs`).
+        if r.owner == "java/lang/String"
+            && r.name == "CASE_INSENSITIVE_ORDER"
+            && r.descriptor == "Ljava/util/Comparator;"
+        {
+            return Ok(jdk_stream::case_insensitive_order());
+        }
         // `CompoundTag.CODEC`, the root of a modelled attachment codec (`attachment_codec.rs`).
         if let Some(value) = commons_lang::static_field(r) {
             return Ok(value);
@@ -9880,6 +10862,14 @@ impl Host for StdHost {
             return Ok(value);
         }
         if let Some(value) = recipe_models::static_field(r) {
+            return Ok(value);
+        }
+        // `SoundEvents.<NAME>`, the variable-range vanilla events (`sound_event.rs`).
+        if let Some(value) = sound_event::vanilla_static(r) {
+            return Ok(value);
+        }
+        // `Stats.ITEM_*` (`item_parts.rs`).
+        if let Some(value) = item_parts::static_field(r) {
             return Ok(value);
         }
         if let Some(value) = attachment_codec::codec_static(r) {
@@ -10142,11 +11132,86 @@ impl Host for StdHost {
         }
     }
 
-    fn random_new(&mut self, class: &str) -> Option<Value> {
+    fn random_new(&mut self, class: &str, next_object: &mut usize) -> Option<Value> {
         recipe_models::random_new(self, class)
             .or_else(|| vanilla_values::random_new(self, class))
             .or_else(|| block_use::random_new(self, class))
-            .or_else(|| StdHost::random_new(self, class))
+            .or_else(|| StdHost::random_new(self, class, next_object))
+    }
+
+    fn note_allocation_numbers_exhausted(&mut self, class: &str) {
+        let _ = self.unknown_host_call(&MethodRef {
+            owner: class.to_owned(),
+            name: "<new>".into(),
+            descriptor: ": allocation numbers exhausted".into(),
+        });
+    }
+
+    fn allocating_call(
+        &mut self,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+        next_object: &mut usize,
+    ) -> Option<Result<Value, NativeError>> {
+        let mut numbers = jar_object::Numbers::new(next_object);
+        let answer = match receiver {
+            None => entity_registration::static_call(
+                &mut self.entity_registration,
+                r,
+                args,
+                Some(&mut numbers),
+            ),
+            Some(receiver) => entity_registration::instance_call(
+                &mut self.entity_registration,
+                r,
+                receiver,
+                args,
+                Some(&mut numbers),
+            ),
+        };
+        if let Some(class) = numbers.take_exhausted() {
+            self.note_allocation_numbers_exhausted(&class);
+        }
+        answer
+    }
+
+    fn allocating_static_field(
+        &mut self,
+        r: &MethodRef,
+        next_object: &mut usize,
+    ) -> Option<Result<Value, NativeError>> {
+        let mut numbers = jar_object::Numbers::new(next_object);
+        let answer = vec2::static_field(&mut self.vec2, r, Some(&mut numbers))
+            .or_else(|| tool_material::static_field(&mut self.tool_material, r, Some(&mut numbers)))
+            .or_else(|| {
+                entity_registration::static_field(
+                    &mut self.entity_registration,
+                    r,
+                    Some(&mut numbers),
+                )
+            });
+        if let Some(class) = numbers.take_exhausted() {
+            self.note_allocation_numbers_exhausted(&class);
+        }
+        answer
+    }
+
+    fn allocating_enum_values(
+        &mut self,
+        owner: &str,
+        next_object: &mut usize,
+    ) -> Option<Result<Vec<Value>, NativeError>> {
+        let mut numbers = jar_object::Numbers::new(next_object);
+        let answer = entity_registration::enum_values(
+            &mut self.entity_registration,
+            owner,
+            Some(&mut numbers),
+        );
+        if let Some(class) = numbers.take_exhausted() {
+            self.note_allocation_numbers_exhausted(&class);
+        }
+        answer
     }
 
     fn note_entity_data_hierarchy(&mut self, entries: &[(String, String)]) {
@@ -10277,6 +11342,7 @@ impl Host for StdHost {
     }
 
     fn invoke(&mut self, r: &MethodRef, args: &[Value]) -> Result<Value, NativeError> {
+        unknown_observation::check_host(self, r, None, args)?;
         if let Some(value) = block_use::static_call(self, r, args) {
             return value;
         }
@@ -10310,8 +11376,10 @@ impl Host for StdHost {
         {
             return value;
         }
+        // No allocator on this path (`Host::allocating_call` has it): only what needs no new
+        // object is answered.
         if let Some(value) =
-            entity_registration::static_call(&mut self.entity_registration, r, args)
+            entity_registration::static_call(&mut self.entity_registration, r, args, None)
         {
             return value;
         }
@@ -10542,10 +11610,10 @@ impl Host for StdHost {
                 if !self.merged_service_providers(&service).is_empty()
                     || !host_models_class(&service)
                 {
-                    // The interpreter makes each load its own loader
-                    // (`service_loader.rs`); this host-only one shares its
-                    // iterator counter for a serial.
-                    let loader = host_services::loader(&service, self.next_iterator);
+                    // The interpreter makes each load its own loader, numbered by the
+                    // heap (`service_loader.rs`); this host-only one shares its iterator
+                    // counter for a serial, tagged so it never spells a heap number (#669).
+                    let loader = host_services::host_loader(&service, self.next_iterator);
                     self.next_iterator = self.next_iterator.saturating_add(1);
                     Ok(loader)
                 } else {
@@ -11826,10 +12894,15 @@ impl Host for StdHost {
         receiver: &Value,
         args: &[Value],
     ) -> Result<Value, NativeError> {
-        if let Some(value) = self.placement_context_call(r, receiver) {
+        unknown_observation::check_host(self, r, Some(receiver), args)?;
+        if !self.placement_contexts.is_empty()
+            && let Some(value) = self.placement_context_call(r, receiver)
+        {
             return value;
         }
-        if let Some(value) = self.menu_instance_call(r, receiver, args) {
+        if (!self.menu_states.is_empty() || r.owner.starts_with("net/minecraft/"))
+            && let Some(value) = self.menu_instance_call(r, receiver, args)
+        {
             return value;
         }
         // 26.3's vanilla Item/BlockItem implementation is `0: return`. Mod-owned
@@ -11865,12 +12938,22 @@ impl Host for StdHost {
         {
             return value;
         }
-        if let Some(value) =
-            entity_registration::instance_call(&mut self.entity_registration, r, receiver, args)
-        {
+        if let Some(value) = entity_registration::instance_call(
+            &mut self.entity_registration,
+            r,
+            receiver,
+            args,
+            None,
+        ) {
             return value;
         }
         self.record(r, Some(receiver), args);
+        // Fabric's `SemanticVersion` handles (`fabric_version.rs`).
+        match fabric_version::instance_call(r, receiver, args) {
+            fabric_version::Call::Other => {}
+            fabric_version::Call::Counted => return self.unknown_host_call(r),
+            fabric_version::Call::Answer(answer) => return answer,
+        }
         if r.name == "equals"
             && r.descriptor == "(Ljava/lang/Object;)Z"
             && let Some(other) = args.first()
@@ -11924,11 +13007,17 @@ impl Host for StdHost {
         if let Some(v) = host_url::instance_call(r, receiver) {
             return v;
         }
-        let mut render_objects = std::mem::take(&mut self.render_objects);
-        let render_result = render_math::call(self, &mut render_objects, r, receiver, args);
-        self.render_objects = render_objects;
-        if let Some(result) = render_result {
-            return result;
+        if !self.render_objects.is_empty()
+            || r.owner.starts_with("org/joml/")
+            || r.owner.starts_with("com/mojang/math/")
+            || r.owner.starts_with("com/mojang/blaze3d/")
+        {
+            let mut render_objects = std::mem::take(&mut self.render_objects);
+            let render_result = render_math::call(self, &mut render_objects, r, receiver, args);
+            self.render_objects = render_objects;
+            if let Some(result) = render_result {
+                return result;
+            }
         }
         if let Some(result) = vanilla_values::instance_call(self, r, receiver, args) {
             return result;
@@ -11965,6 +13054,11 @@ impl Host for StdHost {
             return Ok(voxel_shape::block_shape());
         }
         if let Some(result) = self.random_instance(r, receiver, args) {
+            return result;
+        }
+        if matches!(r.name.as_str(), "containsKey" | "size" | "post")
+            && let Some(result) = self.common_instance_answer(r, receiver, args)
+        {
             return result;
         }
         if self.is_set_from_map(receiver) {
@@ -12123,15 +13217,30 @@ impl Host for StdHost {
             return value;
         }
         // A synchronized view runs every call on what it wraps
-        // (`synchronized_views.rs`).
+        // (`synchronized_views.rs`). For `subList`, delegate to the wrapped
+        // list (live elements and backing semantics) and preserve the wrapper's
+        // `Collections$Synchronized*List` class on the returned view.
         if let Some(wrapped) = self.synchronized_receiver(receiver) {
+            if r.name == "equals"
+                && r.descriptor == "(Ljava/lang/Object;)Z"
+                && args.first() == Some(receiver)
+            {
+                return Ok(Value::Int(1));
+            }
             if r.name == "subList"
                 && r.descriptor == "(II)Ljava/util/List;"
                 && let Some(marker) = expect_ref(receiver)
             {
-                return self.sub_list(r, marker, args);
+                let sync_class = crate::runtime::jar_object::collection_class(marker).to_owned();
+                let made = self.invoke_instance(r, &wrapped, args)?;
+                if let Some(key) = crate::runtime::jar_object::object_key(&made) {
+                    self.sub_list_class_names.insert(key.to_owned(), sync_class);
+                }
+                return Ok(made);
             }
-            return self.invoke_instance(r, &wrapped, args);
+            if !(r.name == "getClass" && r.descriptor == "()Ljava/lang/Class;") {
+                return self.invoke_instance(r, &wrapped, args);
+            }
         }
         // `MixinEnvironment#getSide` and its side constants (`mixin_plugins.rs`).
         if let Some(value) = self.mixin_platform_instance(r, receiver) {
@@ -12290,6 +13399,9 @@ impl Host for StdHost {
             }
             return Ok(Value::Void);
         }
+        if let Some(value) = self.item_lore_init(r, receiver, args) {
+            return Ok(value);
+        }
         if let Some(value) = self.property_builder_call(r, receiver, args)? {
             return Ok(value);
         }
@@ -12361,6 +13473,8 @@ impl Host for StdHost {
             // host never held (#257's review), so that one is counted.
             if (r.name.as_str(), r.descriptor.as_str()) == ("getCause", "()Ljava/lang/Throwable;")
                 && !self.throwable_causes.contains_key(&marker)
+                && (!self.throwable_messages.contains_key(&marker)
+                    || marker.starts_with("java/lang/ExceptionInInitializerError#"))
             {
                 return self.unknown_host_call(r);
             }
@@ -12959,6 +14073,12 @@ impl Host for StdHost {
             if let Some(answer) = self.unmodifiable_member(r, marker, args) {
                 return answer;
             }
+            if !self.uncertain_collections.is_empty()
+                && r.name != "getClass"
+                && self.is_host_collection_uncertain(marker)
+            {
+                let _ = self.unknown_host_call(r)?;
+            }
             if self.is_set_from_map(receiver) {
                 if let Some(answer) = self.set_from_map_remove_if(r, receiver, args) {
                     return answer;
@@ -12974,28 +14094,11 @@ impl Host for StdHost {
                 && r.descriptor == "(Ljava/util/function/Predicate;)Z"
                 && !is_map_owner(&r.owner)
             {
-                let predicate = Self::argument(r, args, 0)?.clone();
-                let values = host_collection_values(self, receiver)?;
-                let mut kept = Vec::with_capacity(values.len());
-                let mut removed = false;
-                for value in values {
-                    let result = self.invoke_instance(
-                        &MethodRef {
-                            owner: "java/util/function/Predicate".into(),
-                            name: "test".into(),
-                            descriptor: "(Ljava/lang/Object;)Z".into(),
-                        },
-                        &predicate,
-                        std::slice::from_ref(&value),
-                    )?;
-                    if matches!(result, Value::Int(flag) if flag != 0) {
-                        removed = true;
-                    } else {
-                        kept.push(value);
-                    }
-                }
-                self.mutable_collections.insert(marker.to_owned(), kept);
-                return Ok(Value::Int(removed as i32));
+                // The runtime runs jar/lambda predicates (`collection_callback.rs`,
+                // `hash_collections.rs`, `tree_map.rs`, `iteration_guard.rs`).
+                // Reaching the host directly means the predicate cannot be run:
+                // count and taint without mutating from a placeholder (#598).
+                return self.count_and_taint_host_collection(r, marker);
             }
             if r.name == "forEach"
                 && r.descriptor == "(Ljava/util/function/Consumer;)V"
@@ -13326,20 +14429,30 @@ impl Host for StdHost {
                 {
                     let at = expect_int(r, Self::argument(r, args, 0)?)?;
                     let value = Self::argument(r, args, 1)?.clone();
+                    let cow_sub = self.is_cow_sub_list_marker(marker);
                     let values = self
                         .mutable_collections
                         .entry(marker.to_owned())
                         .or_default();
-                    let index = checked_list_index(at, values.len())?;
+                    let index = if cow_sub {
+                        checked_cow_sub_list_index(at, values.len())?
+                    } else {
+                        checked_list_index(at, values.len())?
+                    };
                     return Ok(std::mem::replace(&mut values[index], value));
                 }
                 (owner, "remove", "(I)Ljava/lang/Object;") if is_list_like_owner(owner) => {
                     let at = expect_int(r, Self::argument(r, args, 0)?)?;
+                    let cow_sub = self.is_cow_sub_list_marker(marker);
                     let values = self
                         .mutable_collections
                         .entry(marker.to_owned())
                         .or_default();
-                    let index = checked_list_index(at, values.len())?;
+                    let index = if cow_sub {
+                        checked_cow_sub_list_index(at, values.len())?
+                    } else {
+                        checked_list_index(at, values.len())?
+                    };
                     return Ok(values.remove(index));
                 }
                 (owner, "remove", "(Ljava/lang/Object;)Z") if is_list_like_owner(owner) => {
@@ -13425,6 +14538,13 @@ impl Host for StdHost {
                 ) if is_map_owner(owner) => {
                     let key = Self::argument(r, args, 0)?.clone();
                     let function = Self::argument(r, args, 1)?;
+                    if *function == Value::Ref(None) {
+                        return Err(NativeError::UncaughtException {
+                            class: "java/lang/NullPointerException".into(),
+                            message: None,
+                            frame: None,
+                        });
+                    }
                     let values = self
                         .mutable_collections
                         .entry(marker.to_owned())
@@ -13434,30 +14554,22 @@ impl Host for StdHost {
                         .0
                         .iter()
                         .position(|pair| pair[0] == key)
+                        && values[index * 2 + 1] != Value::Ref(None)
                     {
                         return Ok(values[index * 2 + 1].clone());
                     }
-                    // A callback the host cannot run: counted, never a value
-                    // made up for it (the runtime runs it first, `map_compute.rs`).
-                    if crate::runtime::callback_marker::callback_text(function).is_some() {
-                        return self.unknown_host_call(r);
-                    }
-                    let values = self
-                        .mutable_collections
-                        .entry(marker.to_owned())
-                        .or_default();
-                    let computed = match function {
-                        Value::Ref(None) => Value::Ref(None),
-                        other => Value::Ref(Some(format!(
-                            "computed/{}/{}",
-                            value_marker(&key),
-                            value_marker(other)
-                        ))),
-                    };
-                    if !matches!(computed, Value::Ref(None)) {
-                        values.extend([key, computed.clone()]);
-                    }
-                    return Ok(computed);
+                    // The runtime runs jar/lambda functions (`hash_bulk.rs`,
+                    // `tree_map.rs`, `immutable_collections.rs`, `map_compute.rs`).
+                    // The host cannot run an arbitrary `Function`, so count and
+                    // taint without inventing or storing a placeholder (#598).
+                    return self.count_and_taint_host_collection(r, marker);
+                }
+                (
+                    owner,
+                    "compute",
+                    "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;",
+                ) if is_map_owner(owner) => {
+                    return self.count_and_taint_host_collection(r, marker);
                 }
                 (
                     owner,
@@ -13465,7 +14577,14 @@ impl Host for StdHost {
                     "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;",
                 ) if is_map_owner(owner) => {
                     let key = Self::argument(r, args, 0)?.clone();
-                    let function = Self::argument(r, args, 1)?.clone();
+                    let function = Self::argument(r, args, 1)?;
+                    if *function == Value::Ref(None) {
+                        return Err(NativeError::UncaughtException {
+                            class: "java/lang/NullPointerException".into(),
+                            message: None,
+                            frame: None,
+                        });
+                    }
                     let current = self.mutable_collections.get(marker).and_then(|values| {
                         values
                             .as_chunks::<2>()
@@ -13474,36 +14593,11 @@ impl Host for StdHost {
                             .find(|pair| pair[0] == key)
                             .map(|pair| pair[1].clone())
                     });
-                    let Some(current) = current else {
+                    if current.is_none() || current == Some(Value::Ref(None)) {
                         return Ok(Value::Ref(None));
-                    };
-                    let computed = self.invoke_instance(
-                        &MethodRef {
-                            owner: "java/util/function/BiFunction".into(),
-                            name: "apply".into(),
-                            descriptor: "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
-                                .into(),
-                        },
-                        &function,
-                        &[key.clone(), current],
-                    )?;
-                    let values = self
-                        .mutable_collections
-                        .entry(marker.to_owned())
-                        .or_default();
-                    if let Some(index) = values
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .position(|pair| pair[0] == key)
-                    {
-                        if matches!(computed, Value::Ref(None)) {
-                            values.drain(index * 2..index * 2 + 2);
-                            return Ok(Value::Ref(None));
-                        }
-                        values[index * 2 + 1] = computed.clone();
                     }
-                    return Ok(computed);
+                    // Never act on a counted `BiFunction#apply` null placeholder (#598).
+                    return self.count_and_taint_host_collection(r, marker);
                 }
                 (owner, "forEach", "(Ljava/util/function/BiConsumer;)V") if is_map_owner(owner) => {
                     let callback = Self::argument(r, args, 0)?.clone();
@@ -13536,7 +14630,14 @@ impl Host for StdHost {
                 ) if is_map_owner(owner) => {
                     let key = Self::argument(r, args, 0)?.clone();
                     let incoming = Self::argument(r, args, 1)?.clone();
-                    let function = Self::argument(r, args, 2)?.clone();
+                    let function = Self::argument(r, args, 2)?;
+                    if *function == Value::Ref(None) || incoming == Value::Ref(None) {
+                        return Err(NativeError::UncaughtException {
+                            class: "java/lang/NullPointerException".into(),
+                            message: None,
+                            frame: None,
+                        });
+                    }
                     let values = self
                         .mutable_collections
                         .entry(marker.to_owned())
@@ -13547,28 +14648,12 @@ impl Host for StdHost {
                         .iter()
                         .position(|pair| pair[0] == key)
                     {
-                        let current = values[index * 2 + 1].clone();
-                        let merged = self.invoke_instance(
-                            &MethodRef {
-                                owner: "java/util/function/BiFunction".into(),
-                                name: "apply".into(),
-                                descriptor:
-                                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
-                                        .into(),
-                            },
-                            &function,
-                            &[current, incoming],
-                        )?;
-                        let values = self
-                            .mutable_collections
-                            .entry(marker.to_owned())
-                            .or_default();
-                        if matches!(merged, Value::Ref(None)) {
-                            values.drain(index * 2..index * 2 + 2);
-                            return Ok(Value::Ref(None));
+                        if values[index * 2 + 1] == Value::Ref(None) {
+                            values[index * 2 + 1] = incoming.clone();
+                            return Ok(incoming);
                         }
-                        values[index * 2 + 1] = merged.clone();
-                        return Ok(merged);
+                        // Never act on a counted `BiFunction#apply` null placeholder (#598).
+                        return self.count_and_taint_host_collection(r, marker);
                     }
                     values.extend([key, incoming.clone()]);
                     return Ok(incoming);
@@ -13638,40 +14723,23 @@ impl Host for StdHost {
                 (owner, "replaceAll", "(Ljava/util/function/BiFunction;)V")
                     if is_map_owner(owner) =>
                 {
-                    let callback = Self::argument(r, args, 0)?.clone();
-                    let entries = self
-                        .mutable_collections
-                        .entry(marker.to_owned())
-                        .or_default()
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|pair| [pair[0].clone(), pair[1].clone()])
-                        .collect::<Vec<_>>();
-                    let mut replacements = Vec::with_capacity(entries.len());
-                    for [key, value] in entries {
-                        replacements.push(
-                            self.invoke_instance(
-                                &MethodRef {
-                                    owner: "java/util/function/BiFunction".into(),
-                                    name: "apply".into(),
-                                    descriptor:
-                                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
-                                            .into(),
-                                },
-                                &callback,
-                                &[key, value],
-                            )?,
-                        );
+                    let callback = Self::argument(r, args, 0)?;
+                    if *callback == Value::Ref(None) {
+                        return Err(NativeError::UncaughtException {
+                            class: "java/lang/NullPointerException".into(),
+                            message: None,
+                            frame: None,
+                        });
                     }
-                    let values = self
+                    if self
                         .mutable_collections
-                        .entry(marker.to_owned())
-                        .or_default();
-                    for (index, value) in replacements.into_iter().enumerate() {
-                        values[index * 2 + 1] = value;
+                        .get(marker)
+                        .is_none_or(Vec::is_empty)
+                    {
+                        return Ok(Value::Void);
                     }
-                    return Ok(Value::Void);
+                    // Never overwrite map values with a counted `BiFunction#apply` placeholder (#598).
+                    return self.count_and_taint_host_collection(r, marker);
                 }
                 // `EnumMap.put` is declared `(Enum, Object)`; it is the same put.
                 (owner, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")
@@ -13811,32 +14879,56 @@ impl Host for StdHost {
                         .insert(marker.to_owned(), format!("{namespace}:{path}"));
                     return Ok(Value::Void);
                 }
+                // Every answer below is the real record's (`javap -c -p` on the 26.3
+                // jar: `record Type(Identifier id)` with ObjectMethods-generated
+                // members). A type whose id this host never recorded (built
+                // elsewhere) has no known answer: counted, never a guessed id.
                 ("id", "()Lnet/minecraft/resources/Identifier;") => {
-                    let id = self
-                        .packet_types
-                        .get(marker)
-                        .map_or("minecraft:unknown", String::as_str);
+                    let Some(id) = self.packet_types.get(marker) else {
+                        return self.unknown_host_call(r);
+                    };
                     return Ok(identifier_parse(id));
                 }
                 ("toString", "()Ljava/lang/String;") => {
-                    let id = self
-                        .packet_types
-                        .get(marker)
-                        .map_or("minecraft:unknown", String::as_str);
-                    return Ok(Value::Ref(Some(id.to_owned())));
+                    // The record's `Type[id=<Identifier.toString()>]`.
+                    let Some(id) = self.packet_types.get(marker) else {
+                        return self.unknown_host_call(r);
+                    };
+                    return Ok(Value::Ref(Some(format!("Type[id={id}]"))));
                 }
                 ("hashCode", "()I") => {
-                    let id = self
-                        .packet_types
-                        .get(marker)
-                        .map_or("minecraft:unknown", String::as_str);
-                    return Ok(Value::Int(stable_hash(id)));
+                    // A one-field record hashes as `31 * 0 + id.hashCode()`, and
+                    // `Identifier.hashCode()` is `31 * namespace.hashCode() +
+                    // path.hashCode()` (oracle: `cpm_net:hello` is 371580436).
+                    let Some(id) = self.packet_types.get(marker) else {
+                        return self.unknown_host_call(r);
+                    };
+                    return Ok(Value::Int(hash_map_order::identifier_hash(id)));
                 }
                 ("equals", "(Ljava/lang/Object;)Z") => {
-                    // Only a type object: a `String` spelling one's key is not equal.
-                    let other = jar_object::object_key(Self::argument(r, args, 0)?)
-                        .and_then(|other| self.packet_types.get(other));
-                    return Ok(Value::Int((self.packet_types.get(marker) == other) as i32));
+                    let other = Self::argument(r, args, 0)?;
+                    // The same object is always equal to itself.
+                    if expect_ref(other).is_some_and(|key| key == marker) {
+                        return Ok(Value::Int(1));
+                    }
+                    // `instanceof Type` fails for null and for any non-reference.
+                    if !matches!(other, Value::Ref(Some(_)) | Value::Host(_)) {
+                        return Ok(Value::Int(0));
+                    }
+                    // Two recorded types are equal exactly when their ids are.
+                    let other_id = expect_ref(other).and_then(|key| self.packet_types.get(key));
+                    if let (Some(mine), Some(theirs)) = (self.packet_types.get(marker), other_id) {
+                        return Ok(Value::Int((mine == theirs) as i32));
+                    }
+                    // A model-built object of another class is never a `Type`.
+                    if jar_object::object_class(other).is_some_and(|class| {
+                        class != "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type"
+                    }) {
+                        return Ok(Value::Int(0));
+                    }
+                    // An id was never recorded for one side (or `other` may be a
+                    // `Type` this host never saw): counted.
+                    return self.unknown_host_call(r);
                 }
                 _ => {}
             }
@@ -13860,7 +14952,7 @@ impl Host for StdHost {
             };
         }
         if r.owner == "java/util/ServiceLoader"
-            && let Some((service, _)) = host_services::loader_parts(receiver)
+            && let Some(service) = host_services::loader_service(receiver)
         {
             let service = service.as_str();
             if r.name == "iterator" && r.descriptor == "()Ljava/util/Iterator;" {
@@ -14337,7 +15429,7 @@ impl Host for StdHost {
                 if let Some((count, _)) = self.repeated_collection(receiver) {
                     return Ok(Value::Int(count as i32));
                 }
-                let values = host_collection_values(self, receiver)?;
+                let values = self.checked_collection_contents(receiver)?;
                 let size = if is_map_owner(owner) {
                     values.len() / 2
                 } else {
@@ -14346,7 +15438,7 @@ impl Host for StdHost {
                 Ok(Value::Int(size as i32))
             }
             (owner, "isEmpty", "()Z") if is_collection_owner(owner) => Ok(Value::Int(
-                host_collection_values(self, receiver)?.is_empty() as i32,
+                self.checked_collection_contents(receiver)?.is_empty() as i32,
             )),
             (owner, "contains", "(Ljava/lang/Object;)Z") if is_collection_owner(owner) => {
                 let argument = Self::argument(r, args, 0)?;
@@ -14495,7 +15587,13 @@ impl Host for StdHost {
                 {
                     return self.unknown_host_call(r);
                 }
-                let index = checked_list_index(at, values.len())?;
+                let cow_sub =
+                    expect_ref(receiver).is_some_and(|marker| self.is_cow_sub_list_marker(marker));
+                let index = if cow_sub {
+                    checked_cow_sub_list_index(at, values.len())?
+                } else {
+                    checked_list_index(at, values.len())?
+                };
                 Ok(values[index].clone())
             }
             (owner, "get", "(Ljava/lang/Object;)Ljava/lang/Object;") if is_map_owner(owner) => {
@@ -14558,12 +15656,16 @@ impl Host for StdHost {
             ) if is_map_owner(owner)
                 && is_collections_empty(receiver, &["java/util/Collections$EmptyMap"]) =>
             {
-                Ok(self.factory_unmodifiable(
+                let empty_set = self.factory_unmodifiable(
                     "java/util/Collections",
                     "emptySet",
                     "set",
                     Vec::new(),
-                ))
+                );
+                if let Some(marker) = expect_ref(&empty_set) {
+                    self.empty_collections.insert(marker.clone());
+                }
+                Ok(empty_set)
             }
             (owner, "entrySet", "()Ljava/util/Set;") if is_map_owner(owner) => {
                 let values = host_collection_values(self, receiver)?;
@@ -14997,13 +16099,63 @@ impl Host for StdHost {
                         as i32,
                 ))
             }
+            // A receiver or argument that is a jar-object marker (`String#n`) or a
+            // host handle has no text to compare: counted, never answered from
+            // its key text (`string_ignore_case.rs`).
+            ("java/lang/String", "equalsIgnoreCase", "(Ljava/lang/String;)Z")
+            | ("java/lang/String", "compareToIgnoreCase", "(Ljava/lang/String;)I")
+            | (
+                "java/lang/String",
+                "regionMatches",
+                "(ZILjava/lang/String;II)Z" | "(ILjava/lang/String;II)Z",
+            ) if string_ignore_case::unreadable(receiver)
+                || args.iter().any(string_ignore_case::unreadable) =>
+            {
+                self.unknown_host_call(r)
+            }
             ("java/lang/String", "equalsIgnoreCase", "(Ljava/lang/String;)Z") => {
                 let other = Self::argument(r, args, 0)?;
                 Ok(Value::Int(
                     (expect_ref(other).is_some()
-                        && expect_string(receiver).eq_ignore_ascii_case(expect_string(other)))
-                        as i32,
+                        && string_ignore_case::equals_ignore_case(
+                            expect_string(receiver),
+                            expect_string(other),
+                        )) as i32,
                 ))
+            }
+            ("java/lang/String", "compareToIgnoreCase", "(Ljava/lang/String;)I") => {
+                let other = Self::argument(r, args, 0)?;
+                string_ignore_case::compare_strings(
+                    Some(expect_string(receiver)),
+                    expect_ref(other).map(String::as_str),
+                )
+                .map(Value::Int)
+            }
+            (
+                "java/lang/String",
+                "regionMatches",
+                "(ZILjava/lang/String;II)Z" | "(ILjava/lang/String;II)Z",
+            ) => {
+                // The `ignoreCase` flag leads only the first overload.
+                let (ignore_case, rest) = match args.split_first() {
+                    Some((flag, rest)) if r.descriptor.starts_with("(Z") => {
+                        (expect_int(r, flag)? != 0, rest)
+                    }
+                    _ => (false, args),
+                };
+                let toffset = expect_int(r, Self::argument(r, rest, 0)?)?;
+                let other = Self::argument(r, rest, 1)?;
+                let ooffset = expect_int(r, Self::argument(r, rest, 2)?)?;
+                let len = expect_int(r, Self::argument(r, rest, 3)?)?;
+                string_ignore_case::region_matches(
+                    ignore_case,
+                    expect_string(receiver),
+                    toffset,
+                    expect_ref(other).map(String::as_str),
+                    ooffset,
+                    len,
+                )
+                .map(|matches| Value::Int(matches as i32))
             }
             ("java/lang/String", "hashCode", "()I") => {
                 Ok(Value::Int(stable_hash(expect_string(receiver))))
@@ -15285,31 +16437,61 @@ impl Host for StdHost {
                     })?;
                 Ok(Value::Int(i32::from(unit)))
             }
-            ("java/lang/String", "toLowerCase", "()Ljava/lang/String;") => Ok(Value::Ref(Some(
-                expect_string(receiver).to_ascii_lowercase(),
-            ))),
-            ("java/lang/String", "toUpperCase", "()Ljava/lang/String;") => Ok(Value::Ref(Some(
-                expect_string(receiver).to_ascii_uppercase(),
-            ))),
-            // The `Locale` overloads (`Locale.ROOT` in ids and file names): the
-            // root locale is Unicode's default case mapping, no locale tailoring.
-            // Java tailors Turkish, Azerbaijani and Lithuanian (`"I"` is `"ı"` in
-            // `tr`): those are counted.
+            // `String#toLowerCase`/`toUpperCase` without a `Locale`: Java 25's
+            // answer is the full Unicode mapping (`"ß".toUpperCase()` is
+            // `"SS"`, `"A\u03A3".toLowerCase()` is `"a\u03C2`) under the
+            // process default locale. This host models neither, and the
+            // player's default locale is not known here (the formatter counts
+            // what it can observe in the same way). Answer only an ASCII text
+            // whose folding no tailored default locale changes: Turkish and
+            // Azerbaijani map `I` to `\u0131` and `i` to `\u0130`, and
+            // Lithuanian only acts on a combining accent, which ASCII lacks.
+            // Count everything else instead of silently approximating it. A
+            // receiver that is a jar-object marker (`String#n`) or a host
+            // handle is not text and is counted too.
+            ("java/lang/String", "toLowerCase", "()Ljava/lang/String;")
+            | ("java/lang/String", "toUpperCase", "()Ljava/lang/String;") => {
+                if jar_object::spells_key(receiver) || matches!(receiver, Value::Host(_)) {
+                    return self.unknown_host_call(r);
+                }
+                let text = expect_string(receiver);
+                let upper = r.name == "toUpperCase";
+                if text.is_ascii() && !default_locale_changes_ascii_case(text, upper) {
+                    Ok(Value::Ref(Some(if upper {
+                        text.to_ascii_uppercase()
+                    } else {
+                        text.to_ascii_lowercase()
+                    })))
+                } else {
+                    self.unknown_host_call(r)
+                }
+            }
+            // The `Locale` overloads: ASCII folding is locale-independent, so an
+            // ASCII receiver answers for any locale Java does not tailor.
+            // Java tailors Turkish, Azerbaijani and Lithuanian, and its full
+            // Unicode mapping is not modelled here: a non-ASCII receiver, a
+            // tailored locale, or a null or unknown locale is counted, as is a
+            // receiver that is a jar-object marker or a host handle.
             (
                 "java/lang/String",
                 "toLowerCase" | "toUpperCase",
                 "(Ljava/util/Locale;)Ljava/lang/String;",
-            ) if args
-                .first()
-                .is_some_and(|locale| self.tailored_case_locale(locale)) =>
-            {
-                self.unknown_host_call(r)
-            }
-            ("java/lang/String", "toLowerCase", "(Ljava/util/Locale;)Ljava/lang/String;") => {
-                Ok(Value::Ref(Some(expect_string(receiver).to_lowercase())))
-            }
-            ("java/lang/String", "toUpperCase", "(Ljava/util/Locale;)Ljava/lang/String;") => {
-                Ok(Value::Ref(Some(expect_string(receiver).to_uppercase())))
+            ) => {
+                if jar_object::spells_key(receiver) || matches!(receiver, Value::Host(_)) {
+                    return self.unknown_host_call(r);
+                }
+                let text = expect_string(receiver);
+                let locale = args.first();
+                if text.is_ascii()
+                    && matches!(locale, Some(locale) if self.untailored_case_locale(locale))
+                {
+                    Ok(Value::Ref(Some(match r.name.as_str() {
+                        "toLowerCase" => text.to_ascii_lowercase(),
+                        _ => text.to_ascii_uppercase(),
+                    })))
+                } else {
+                    self.unknown_host_call(r)
+                }
             }
             ("java/lang/String", "equals", "(Ljava/lang/Object;)Z") => {
                 let other = Self::argument(r, args, 0)?;
@@ -16149,12 +17331,17 @@ impl Host for StdHost {
                 "()Lnet/fabricmc/loader/api/Version;",
             ) if host_fabric_loader::metadata_id(receiver).is_some() => {
                 let id = host_fabric_loader::metadata_id(receiver).unwrap_or_default();
-                Ok(Value::Ref(Some(
-                    self.mods
-                        .get(&id)
-                        .cloned()
-                        .unwrap_or_else(|| "unknown".into()),
-                )))
+                // A `Version` is a `SemanticVersion` handle for a text the oracle shows
+                // (`fabric_version.rs`); any other text (and a mod the run's list does not
+                // name) is counted, never a plain `String`.
+                match self
+                    .mods
+                    .get(&id)
+                    .and_then(|version| fabric_version::version_value(version))
+                {
+                    Some(value) => Ok(value),
+                    None => self.unknown_host_call(r),
+                }
             }
             ("net/fabricmc/loader/api/metadata/ModMetadata", "getType", "()Ljava/lang/String;") => {
                 Ok(Value::Ref(Some("release".into())))
@@ -16232,7 +17419,7 @@ impl Host for StdHost {
                     && (descriptor.contains("Lnet/neoforged/bus/api/Event;")
                         || descriptor.contains("Lnet/minecraftforge/eventbus/api/Event;")) =>
             {
-                let event = Self::argument(r, args, 0)?.clone();
+                let event = Self::argument(r, args, 0)?;
                 Ok(Value::Int(self.post_event(event) as i32))
             }
             (
@@ -16324,7 +17511,24 @@ impl Host for StdHost {
                 | "net/neoforged/neoforge/registries/DeferredRegister$DataComponents",
                 "register",
                 "(Lnet/neoforged/bus/api/IEventBus;)V",
-            ) => Ok(Value::Void),
+            ) => {
+                // NeoForge's listener is what puts this register's entries into the
+                // registry; a register never handed to a bus never registers them
+                // (`host_registry.rs`, `deferred_register_state`). Only a mod bus
+                // handle the host made is known: the game bus (wrong event) and an
+                // opaque bus leave it unknown, and that membership is counted.
+                if let Some((key, _)) = host_deferred_register::parts(receiver) {
+                    let known_mod_bus = args
+                        .first()
+                        .is_some_and(|bus| crate::runtime::host_events::is_game_bus(bus) == Some(false));
+                    if known_mod_bus {
+                        self.deferred_bus_registered.insert(key.to_owned());
+                    } else {
+                        self.deferred_bus_unknown.insert(key.to_owned());
+                    }
+                }
+                Ok(Value::Void)
+            }
             (
                 "net/neoforged/neoforge/registries/RegisterEvent",
                 "register",
@@ -16470,6 +17674,13 @@ impl Host for StdHost {
                 // a call of its own and is counted there. `super()` into
                 // `Object.<init>` and friends is the common case.
                 if r.name == "<init>" {
+                    if matches!(
+                        r.owner.as_str(),
+                        "java/util/concurrent/atomic/AtomicReference"
+                            | "java/util/concurrent/atomic/AtomicReferenceArray"
+                    ) {
+                        return self.unknown_host_call(r);
+                    }
                     return Ok(Value::Void);
                 }
                 // Any other unmodelled instance call is an unknown host call,
@@ -16487,8 +17698,20 @@ impl Host for StdHost {
         &self,
     ) -> (BTreeMap<String, Value>, std::collections::BTreeSet<String>) {
         (
-            self.persistent_static_fields.clone(),
-            self.persistent_initialized_classes.clone(),
+            (*self.persistent_static_fields).clone(),
+            (*self.persistent_initialized_classes).clone(),
+        )
+    }
+
+    fn persistent_class_state_shared(
+        &self,
+    ) -> (
+        Arc<BTreeMap<String, Value>>,
+        Arc<std::collections::BTreeSet<String>>,
+    ) {
+        (
+            Arc::clone(&self.persistent_static_fields),
+            Arc::clone(&self.persistent_initialized_classes),
         )
     }
 
@@ -16496,6 +17719,14 @@ impl Host for StdHost {
         &mut self,
         fields: BTreeMap<String, Value>,
         initialized: std::collections::BTreeSet<String>,
+    ) -> Result<(), NativeError> {
+        self.store_persistent_class_state_shared(Arc::new(fields), Arc::new(initialized))
+    }
+
+    fn store_persistent_class_state_shared(
+        &mut self,
+        fields: Arc<BTreeMap<String, Value>>,
+        initialized: Arc<std::collections::BTreeSet<String>>,
     ) -> Result<(), NativeError> {
         if fields.len() > MAX_PERSISTENT_CLASS_FIELDS {
             return Err(NativeError::Metadata(format!(
@@ -16509,8 +17740,12 @@ impl Host for StdHost {
                 MAX_PERSISTENT_INITIALIZED_CLASSES
             )));
         }
-        self.persistent_static_fields = fields;
-        self.persistent_initialized_classes = initialized;
+        if !Arc::ptr_eq(&self.persistent_static_fields, &fields) {
+            self.persistent_static_fields = fields;
+        }
+        if !Arc::ptr_eq(&self.persistent_initialized_classes, &initialized) {
+            self.persistent_initialized_classes = initialized;
+        }
         Ok(())
     }
 
@@ -16607,6 +17842,14 @@ fn expect_ref(value: &Value) -> Option<&String> {
 
 fn expect_string(value: &Value) -> &str {
     expect_ref(value).map_or("", String::as_str)
+}
+
+/// Whether the process default locale can change the case mapping of an ASCII
+/// `text`: under `tr`/`az` the lowercase of `I` is `\u0131` and the uppercase of
+/// `i` is `\u0130`. No other ASCII letter maps differently in any locale Java
+/// tailors (`lt` acts on a following combining accent, never present in ASCII).
+fn default_locale_changes_ascii_case(text: &str, upper: bool) -> bool {
+    text.contains(if upper { 'i' } else { 'I' })
 }
 
 /// `java.io.File.hashCode` on Linux: `path.hashCode() ^ 1234321`.
@@ -16974,18 +18217,31 @@ fn java_value_text<H: Host>(
     value: &Value,
     desc: &str,
 ) -> Result<String, NativeError> {
+    refuse_unknown_value(value)?;
     if matches!(value, Value::Ref(Some(text)) if stream_pipeline::is_stream_marker(text)) {
         // Object.toString uses the pipeline object's identity hash, which this
         // interpreter cannot reproduce. Count the observable call and never
         // expose the random marker text to the jar.
-        host.unknown_operand_call(&crate::runtime::jar_text::object_to_string())?;
+        let unknown = host.unknown_operand_call(&crate::runtime::jar_text::object_to_string())?;
+        refuse_unknown_value(&unknown)?;
         return Ok(stream_pipeline::STREAM_TEXT.into());
     }
     Ok(match value {
         Value::Int(value) if desc == "Z" => (*value != 0).to_string(),
-        Value::Int(value) if desc == "C" => {
-            char::from_u32(*value as u32).map_or_else(|| value.to_string(), String::from)
-        }
+        Value::Int(value) if desc == "C" => match char::from_u32(*value as u32) {
+            Some(unit) => String::from(unit),
+            None => {
+                // A lone surrogate half cannot live in Rust text. Java prints the half itself;
+                // this printed its number. Count the observable `String.valueOf(char)`.
+                let unknown = host.unknown_operand_call(&MethodRef {
+                    owner: "java/lang/String".into(),
+                    name: "valueOf".into(),
+                    descriptor: "(C)Ljava/lang/String;".into(),
+                })?;
+                refuse_unknown_value(&unknown)?;
+                value.to_string()
+            }
+        },
         Value::Int(value) => value.to_string(),
         Value::Long(value) => value.to_string(),
         Value::Float(value) if desc == "F" => format_java_float32(*value),
@@ -17385,6 +18641,16 @@ fn value_marker(value: &Value) -> String {
     }
 }
 
+/// The failure of an allocation the heap has no number left for (`usize::MAX` marks the
+/// numbers exhausted, see `Runtime::new_object_key`): the runtime's own and a host model's
+/// (`jar_object::Numbers`) alike.
+pub(crate) fn allocation_numbers_exhausted(class: &str) -> NativeError {
+    NativeError::Metadata(format!(
+        "the jar's object allocation numbers are exhausted (the next would be {}, the last); a new {class} would reuse a live object's number",
+        usize::MAX
+    ))
+}
+
 /// Open the builder chain a `new` site or static factory just made. The entry
 /// is what makes an otherwise opaque registration inferable: an item built
 /// from default properties is still a declaration, with no properties.
@@ -17440,6 +18706,15 @@ fn builder_number(descriptor: &str, value: &Value) -> Option<String> {
     }
 }
 
+const ITEM_LORE_CLASS: &str = "net/minecraft/world/item/component/ItemLore";
+/// The builder setting holding the `ItemLore` object `component(LORE, ..)` was given.
+const LORE_SETTING: &str = "component:minecraft:lore";
+/// [`LORE_SETTING`]'s value for a lore the host did not build (no object key can spell it).
+const LORE_UNKNOWN: &str = "?";
+/// The unknown-call key of a lore the declaration cannot carry exactly: the item's
+/// `minecraft:lore` is what `ItemLore.CODEC` would write, and the host could not write it.
+const LORE_UNENCODED: &str = "net/minecraft/world/item/component/ItemLore#CODEC";
+
 /// The settings one `Item.Properties` method records, under the builder's own
 /// marker. An unknown method records nothing; the caller still answers with
 /// the receiver, so a chain is never broken by a setting the host cannot name.
@@ -17476,6 +18751,26 @@ fn item_builder_settings(
                 _ => "true".to_owned(),
             }),
         ),
+        // `component(DataComponents.LORE, lore)`: the lore object, whose lines are encoded when
+        // the item is registered (`StdHost::recorded_lore_json`). A `null` removes the component
+        // (`DataComponentMap.Builder.set`): an empty marker, nothing declared, nothing counted.
+        // Any other value is one the host did not build: [`LORE_UNKNOWN`], counted when the item
+        // is registered (`StdHost::count_unencoded_lore`).
+        "component"
+            if first
+                .and_then(game_object::handle_key)
+                .is_some_and(|key| key == "game/data-component-type/minecraft:lore") =>
+        {
+            let lore = match args.get(1) {
+                Some(Value::Ref(None)) => String::new(),
+                Some(value) => jar_object::instance_key(value)
+                    .filter(|key| jar_object::key_class(key) == Some(ITEM_LORE_CLASS))
+                    .unwrap_or(LORE_UNKNOWN)
+                    .to_owned(),
+                None => LORE_UNKNOWN.to_owned(),
+            };
+            (LORE_SETTING, Some(lore))
+        }
         "component"
             if first
                 .and_then(game_object::handle_key)
@@ -17800,9 +19095,9 @@ fn game_enum_constants(owner: &str) -> Option<&'static [&'static str]> {
             &["ADD_VALUE", "ADD_MULTIPLIED_BASE", "ADD_MULTIPLIED_TOTAL"]
         }
         "net/minecraft/world/entity/HumanoidArm" => &["LEFT", "RIGHT"],
-        "net/minecraft/world/entity/EquipmentSlot" => {
-            &["MAINHAND", "OFFHAND", "FEET", "LEGS", "CHEST", "HEAD"]
-        }
+        "net/minecraft/world/entity/EquipmentSlot" => &[
+            "MAINHAND", "OFFHAND", "FEET", "LEGS", "CHEST", "HEAD", "BODY", "SADDLE",
+        ],
         "net/minecraft/world/level/block/Rotation" => &[
             "NONE",
             "CLOCKWISE_90",
@@ -17966,14 +19261,13 @@ fn exception_is_subtype(
         if current == catch {
             return true;
         }
-        let next = classes
-            .get(&current)
-            .or_else(|| linked.get(&current))
-            .map(|file| file.super_name.clone())
-            .or_else(|| jdk_exception_superclass(&current).map(str::to_owned));
+        let next = match classes.get(&current).or_else(|| linked.get(&current)) {
+            Some(file) => (!file.super_name.is_empty()).then(|| file.super_name.clone()),
+            None => jdk_exception_superclass(&current).map(str::to_owned),
+        };
         match next {
-            Some(next) => current = next,
-            None => return false,
+            Some(next) if next != current => current = next,
+            _ => return false,
         }
     }
     false
@@ -18118,6 +19412,7 @@ struct HostNested<'a>(Option<&'a mut StdHost>);
 
 impl host_ref::Nested for HostNested<'_> {
     fn hash(&mut self, value: &Value) -> Result<Option<i32>, NativeError> {
+        refuse_unknown_value(value)?;
         let _level = host_recursion::enter()?;
         Ok(match value {
             // An object's own `hashCode` is jar code (or an identity hash).
@@ -18131,6 +19426,8 @@ impl host_ref::Nested for HostNested<'_> {
     }
 
     fn equals(&mut self, a: &Value, b: &Value) -> Result<Option<bool>, NativeError> {
+        refuse_unknown_value(a)?;
+        refuse_unknown_value(b)?;
         let _level = host_recursion::enter()?;
         Ok(match a {
             // `a == b` answers for any object; its own `equals` is jar code.
@@ -18279,7 +19576,10 @@ impl StdHost {
         let answer = match r.name.as_str() {
             // A callback's text: counted, a text answered, never its key.
             "toString" if handle.kind() == HostKind::Callback => {
-                self.unknown_host_call(r)?;
+                let unknown = self.unknown_host_call(r)?;
+                if is_unknown_value(&unknown) {
+                    return Ok(unknown);
+                }
                 Some(Value::Ref(Some(callback_marker::CALLBACK_TEXT.into())))
             }
             "toString" => handle
@@ -18741,14 +20041,15 @@ fn is_codec_type(name: &str) -> bool {
 
 fn empty_collection_kind(descriptor: &str) -> Option<&'static str> {
     let name = descriptor.strip_prefix('L')?.strip_suffix(';')?;
-    if is_map_owner(name) {
+    if is_map_owner(name) || name == "java/util/SequencedMap" {
         Some("map")
-    } else if is_set_owner(name) {
+    } else if is_set_owner(name) || name == "java/util/SequencedSet" {
         Some("set")
     } else if is_list_owner(name)
         || matches!(
             name,
             "java/util/Collection"
+                | "java/util/SequencedCollection"
                 | "java/util/Queue"
                 | "java/util/Deque"
                 | "java/util/BlockingQueue"
@@ -19279,6 +20580,20 @@ fn checked_list_index(index: i32, length: usize) -> Result<usize, NativeError> {
         })
 }
 
+/// `CopyOnWriteArrayList$COWSubList.rangeCheck(int)` throws
+/// `IndexOutOfBoundsException("Index: <i>, Size: <n>")` via
+/// `CopyOnWriteArrayList.outOfBounds`.
+fn checked_cow_sub_list_index(index: i32, length: usize) -> Result<usize, NativeError> {
+    usize::try_from(index)
+        .ok()
+        .filter(|index| *index < length)
+        .ok_or_else(|| NativeError::UncaughtException {
+            class: "java/lang/IndexOutOfBoundsException".into(),
+            message: Some(format!("Index: {index}, Size: {length}")),
+            frame: None,
+        })
+}
+
 /// The JDK's range check for a list insertion (`add(index, e)`,
 /// `addAll(index, c)`): `ArrayList.rangeCheckForAdd` throws
 /// `IndexOutOfBoundsException("Index: <i>, Size: <n>")`. An index equal to the
@@ -19298,11 +20613,11 @@ fn checked_list_insert(index: i32, length: usize) -> Result<usize, NativeError> 
 /// collection as a handle, and no text is one (#156 P14d2: the `list/…`,
 /// `set/…`, `map/…` literals are gone, so a `String` spelling one is a
 /// `String`).
-fn not_a_collection(value: &Value) -> Result<Vec<Value>, NativeError> {
-    Err(NativeError::Metadata(format!(
+fn not_a_collection(value: &Value) -> NativeError {
+    NativeError::Metadata(format!(
         "expected a native collection marker, got {}",
         describe_value(value)
-    )))
+    ))
 }
 
 /// Whether `value` is the host-made object of one of `classes`, `Collections`' empty
@@ -19323,17 +20638,15 @@ fn iterated_kind(marker: &str) -> Option<String> {
 }
 
 fn host_collection_values(host: &StdHost, value: &Value) -> Result<Vec<Value>, NativeError> {
-    host.mutable_values(value).map_or_else(
-        || not_a_collection(value).map_err(|error| host_call_context(host, error)),
-        Ok,
-    )
+    host.checked_collection_contents(value)
+        .map(std::borrow::Cow::into_owned)
 }
 
 /// The same read through the generic `Host` boundary, for interpreter helpers
 /// (`Stream`, Gson) that do not know the concrete host type.
 fn runtime_collection_values<H: Host>(host: &H, value: &Value) -> Result<Vec<Value>, NativeError> {
     host.mutable_collection_values(value)
-        .map_or_else(|| not_a_collection(value), Ok)
+        .ok_or_else(|| not_a_collection(value))
 }
 
 /// Name the host call a bad collection operand reached, so a null operand
@@ -19344,7 +20657,14 @@ fn host_call_context(host: &StdHost, error: NativeError) -> NativeError {
     let NativeError::Metadata(message) = error else {
         return error;
     };
-    let Some(call) = host.calls.last() else {
+    if host.suppress_call_log_depth > 0 {
+        return NativeError::Metadata(message);
+    }
+    let call = match &host.call_context {
+        Some(context) => context.method(),
+        None => host.calls.iter().next_back(),
+    };
+    let Some(call) = call else {
         return NativeError::Metadata(message);
     };
     NativeError::Metadata(format!(
@@ -19363,6 +20683,111 @@ pub(crate) fn same_items(a: &[Value], b: &[Value]) -> bool {
             .all(|(a, b)| collection_item_marker(a) == collection_item_marker(b))
 }
 
+/// What `AbstractCollection.toString` / `AbstractMap.toString` print over, for a collection a
+/// host model holds: the elements (a map's as key, value, key, value, …), whether it prints as
+/// a map, and the receiver an element is compared with for `(this Collection)`. One shape for
+/// the host's printer ([`collection_text`]) and the runtime's ([`Runtime::collection_to_string`],
+/// which can run an element's own `toString`, #670).
+pub(crate) struct CollectionShape {
+    receiver: Value,
+    marker: String,
+    values: Vec<Value>,
+    is_map: bool,
+    checks_itself: bool,
+}
+
+impl CollectionShape {
+    pub(crate) fn of<H: Host + ?Sized>(
+        host: &H,
+        value: &Value,
+        owner_is_map: bool,
+    ) -> Result<Self, NativeError> {
+        let marker = expect_string(value).to_owned();
+        // `Collections.unmodifiable*`'s `toString` is `c.toString()` (Java 25's `javap`): the
+        // view prints the collection it wraps, which is then the receiver `(this Collection)`
+        // compares against, never the view itself.
+        if let Some(source) = host
+            .unmodifiable_view_source(&marker)
+            .map(|source| jar_object::stored_value(&source))
+            .filter(|source| host.mutable_collection_values(source).is_some())
+        {
+            return Self::of(host, &source, false);
+        }
+        let values = host
+            .mutable_collection_values(value)
+            .ok_or_else(|| not_a_collection(value))?;
+        let class = marker.split_once('#').map(|(class, _)| class);
+        let is_map = owner_is_map
+            || class.is_some_and(|class| {
+                is_map_owner(class) || java_immutable::supertypes(class).contains(&"java/util/Map")
+            });
+        // Only a class whose `toString` is `AbstractCollection`'s/`AbstractMap`'s (or checks
+        // the same way: `ConcurrentHashMap`, the reversed views, `Helpers.collectionToString`'s
+        // blocking queues) prints itself as `(this Collection)`. `CopyOnWriteArrayList`
+        // (`Arrays.toString` of its array) and the concurrent linked queues print every
+        // element, so a list holding itself recurses until a `StackOverflowError`, as on the
+        // JVM.
+        let checks_itself = !class.is_some_and(|class| {
+            matches!(
+                class,
+                "java/util/concurrent/CopyOnWriteArrayList"
+                    | "java/util/concurrent/ConcurrentLinkedQueue"
+                    | "java/util/concurrent/ConcurrentLinkedDeque"
+                    | "java/util/concurrent/LinkedTransferQueue"
+            )
+        });
+        Ok(Self {
+            receiver: value.clone(),
+            marker,
+            values,
+            is_map,
+            checks_itself,
+        })
+    }
+
+    pub(crate) fn values(&self) -> &[Value] {
+        &self.values
+    }
+
+    /// `(this Collection)` / `(this Map)` for the receiver itself (`e == this`), else `None`.
+    /// A collection is a handle, so `==` is its identity, not its text (#250: a list holding
+    /// itself recursed until the native stack overflowed). A deeper cycle recurses, as on the
+    /// JVM, until a `StackOverflowError` (`host_recursion.rs`).
+    pub(crate) fn itself(&self, element: &Value) -> Option<String> {
+        let itself = self.checks_itself
+            && match element {
+                Value::Ref(Some(inner)) => *inner == self.marker,
+                element => object_methods::identical(element, &self.receiver),
+            };
+        itself.then(|| {
+            if self.is_map {
+                "(this Map)"
+            } else {
+                "(this Collection)"
+            }
+            .to_owned()
+        })
+    }
+
+    /// The text of the collection whose elements print as `texts` (`String.valueOf` each).
+    pub(crate) fn join(&self, texts: Vec<String>) -> String {
+        if self.is_map {
+            let pairs = texts
+                .chunks(2)
+                .map(|pair| pair.join("="))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{{{pairs}}}")
+        } else {
+            format!("[{}]", texts.join(", "))
+        }
+    }
+}
+
+/// `AbstractCollection.toString` / `AbstractMap.toString` of a collection a host model holds,
+/// printed by the host: each element is `String.valueOf(element)` as the host knows it
+/// ([`object_text`]: a jar object it cannot print is counted). The runtime prints a collection
+/// holding objects itself ([`Runtime::collection_to_string`]), running their own `toString`.
 fn collection_text(
     host: &mut StdHost,
     value: &Value,
@@ -19370,103 +20795,53 @@ fn collection_text(
 ) -> Result<String, NativeError> {
     // One level of nested printing (#250).
     let _level = host_recursion::enter()?;
-    let marker = expect_string(value).to_owned();
-    // `Collections.unmodifiable*`'s `toString` is `c.toString()` (Java 25's `javap`): the view
-    // prints the collection it wraps, which is then the receiver `(this Collection)` compares
-    // against, never the view itself.
-    if let Some(source) = Host::unmodifiable_view_source(host, &marker)
-        .map(|source| jar_object::stored_value(&source))
-        .filter(|source| host.mutable_values(source).is_some())
-    {
-        return collection_text(host, &source, false);
-    }
-    let values = host_collection_values(host, value)?;
-    let class = marker.split_once('#').map(|(class, _)| class);
-    let is_map = owner_is_map
-        || class.is_some_and(|class| {
-            is_map_owner(class) || java_immutable::supertypes(class).contains(&"java/util/Map")
-        });
-    // `AbstractCollection.toString`/`AbstractMap.toString`: each element is
-    // `String.valueOf(element)`, and the collection itself inside it (`e == this`)
-    // prints `(this Collection)`/`(this Map)`. A collection is a handle, so `==` is
-    // its identity, not its text (#250: a list holding itself recursed until the
-    // native stack overflowed). A deeper cycle recurses, as on the JVM, until a
-    // `StackOverflowError` (`host_recursion.rs`).
-    // Only a class whose `toString` is `AbstractCollection`'s/`AbstractMap`'s (or checks the
-    // same way: `ConcurrentHashMap`, the reversed views, `Helpers.collectionToString`'s blocking
-    // queues) prints itself as `(this Collection)`. `CopyOnWriteArrayList` (`Arrays.toString` of
-    // its array) and the concurrent linked queues print every element, so a list holding itself
-    // recurses until a `StackOverflowError`, as on the JVM.
-    let checks_itself = !class.is_some_and(|class| {
-        matches!(
-            class,
-            "java/util/concurrent/CopyOnWriteArrayList"
-                | "java/util/concurrent/ConcurrentLinkedQueue"
-                | "java/util/concurrent/ConcurrentLinkedDeque"
-                | "java/util/concurrent/LinkedTransferQueue"
-        )
-    });
-    let mut texts = Vec::with_capacity(values.len());
-    for element in &values {
-        let itself = checks_itself
-            && match element {
-                Value::Ref(Some(inner)) => *inner == marker,
-                element => object_methods::identical(element, value),
-            };
-        texts.push(if itself {
-            if is_map {
-                "(this Map)"
-            } else {
-                "(this Collection)"
-            }
-            .to_owned()
-        } else {
-            object_text(host, element)?
+    let shape = CollectionShape::of(&*host, value, owner_is_map)
+        .map_err(|error| host_call_context(host, error))?;
+    let mut texts = Vec::with_capacity(shape.values().len());
+    for element in shape.values() {
+        texts.push(match shape.itself(element) {
+            Some(text) => text,
+            None => object_text(host, element)?,
         });
     }
-    Ok(if is_map {
-        let pairs = texts
-            .chunks(2)
-            .map(|pair| pair.join("="))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("{{{pairs}}}")
-    } else {
-        format!("[{}]", texts.join(", "))
-    })
+    Ok(shape.join(texts))
 }
 
 /// `String.valueOf(Object)` of one value a model holds (a collection's
 /// element, an optional's payload): a box prints its value and a model
 /// object its `toString`.
 fn object_text(host: &mut StdHost, value: &Value) -> Result<String, NativeError> {
+    refuse_unknown_value(value)?;
     Ok(match value {
         Value::Boxed(boxed) => boxed.text(),
-        // A handle prints its kind's `toString`; one holding an object the
-        // host cannot print is counted, and keeps the old text. A cycle's
-        // `StackOverflowError` is thrown, as Java's is.
+        // A host-only printer cannot run a held object's toString. Preserve
+        // the counted result before constructing any fallback collection text.
         Value::Host(handle) => match handle.to_string(&mut HostNested(Some(host))) {
             Ok(Some(text)) => text,
+            Err(error @ NativeError::UnknownValueUsed { .. }) => return Err(error),
             Err(error) if host_recursion::is_stack_overflow(&error) => return Err(error),
             _ => {
-                let _ = host.unknown_host_call(&jar_text::object_to_string());
+                let unknown = host.unknown_host_call(&jar_text::object_to_string())?;
+                refuse_unknown_value(&unknown)?;
                 host_text(value)
             }
         },
         Value::Ref(Some(marker)) => {
-            java_tostring::modelled_checked(host, value)?.unwrap_or_else(|| {
-                // An object no model prints (a jar object, an identity hash)
-                // is counted; the element keeps its marker in the text. A
-                // stream is counted too, and never prints its marker.
+            if let Some(text) = java_tostring::modelled_checked(host, value)? {
+                text
+            } else {
+                if stream_pipeline::is_stream_marker(marker)
+                    || crate::runtime::jar_object::packaged_object_class(value).is_some()
+                {
+                    let unknown = host.unknown_host_call(&jar_text::object_to_string())?;
+                    refuse_unknown_value(&unknown)?;
+                }
                 if stream_pipeline::is_stream_marker(marker) {
-                    let _ = host.unknown_host_call(&jar_text::object_to_string());
-                    return stream_pipeline::STREAM_TEXT.into();
+                    stream_pipeline::STREAM_TEXT.into()
+                } else {
+                    marker.clone()
                 }
-                if crate::runtime::jar_object::packaged_object_class(value).is_some() {
-                    let _ = host.unknown_host_call(&jar_text::object_to_string());
-                }
-                marker.clone()
-            })
+            }
         }
         other => value_text(other),
     })
@@ -19540,6 +20915,151 @@ impl<H: Host> Runtime<'_, H> {
         }
     }
 
+    /// Build declaration `declaration` of the entrypoint `class` (internal name) of `kind`, as
+    /// the loader's language adapter does: a new object of the class, its constructor run with
+    /// `args` (none for Fabric's default adapter), noted for that declaration
+    /// (`Host::note_entrypoint_constructed`). A throw from the constructor is what the default
+    /// Fabric adapter wraps (it reflects through `Constructor.newInstance`): a
+    /// `LanguageAdapterException` retaining an `InvocationTargetException` that retains the
+    /// throw, recorded as the entry's failure; the error is returned. The runner and a
+    /// `getEntrypoints` that reaches an unbuilt declaration first both build through here.
+    pub(crate) fn construct_entrypoint_instance(
+        &mut self,
+        kind: &str,
+        class: &str,
+        descriptor: &str,
+        args: &[Value],
+        declaration: usize,
+    ) -> Result<Value, NativeError> {
+        let instance = self.new_object(class);
+        if let Err(error) = self.invoke(class, "<init>", descriptor, Some(instance.clone()), args) {
+            if let NativeError::UncaughtException {
+                class: thrown_class,
+                message,
+                frame,
+            } = &error
+            {
+                let original =
+                    self.caught_throwable(thrown_class, message.clone(), frame.as_deref());
+                let invocation = self.caught_throwable(
+                    "java/lang/reflect/InvocationTargetException",
+                    None,
+                    None,
+                );
+                if let Some(marker) = jar_object::instance_key(&invocation) {
+                    self.host.record_throwable_cause(marker, original);
+                }
+                let adapter = self.caught_throwable(
+                    "net/fabricmc/loader/api/LanguageAdapterException",
+                    Some(format!(
+                        "Could not instantiate class {}!",
+                        class.replace('/', ".")
+                    )),
+                    None,
+                );
+                if let Some(marker) = jar_object::instance_key(&adapter) {
+                    self.host.record_throwable_cause(marker, invocation);
+                }
+                self.host
+                    .record_fabric_entrypoint_failure(kind, class, adapter);
+            }
+            return Err(error);
+        }
+        self.host
+            .note_entrypoint_constructed(kind, class, declaration, &instance);
+        Ok(instance)
+    }
+
+    /// Fabric Loader's `getOrCreate` for the entries a call is about to answer (all of
+    /// `kind`'s, or the one at `only`), as `requested`: an entry no one built yet is built
+    /// now, its constructor run at this point (javap of Loader 0.20.1's `EntrypointStorage`:
+    /// `getEntrypoints` calls `getOrCreate` on every entry, and `NewEntry.getOrCreate` asks the
+    /// language adapter when its own `instanceMap` lacks the type), and kept as that
+    /// declaration's instance, so the runner later runs this same object instead of building
+    /// another. Only for the kind's initializer type, the one instance per declaration the
+    /// runtime models; any other type stays the host's (counted). A constructor's throw is
+    /// recorded as the entry's failure (`construct_entrypoint_instance`), as the adapter wraps
+    /// it, and the entry answers through the host's failure path.
+    #[inline(never)]
+    fn prepare_fabric_entrypoints(
+        &mut self,
+        kind: &str,
+        requested: &str,
+        only: Option<usize>,
+    ) -> Result<(), NativeError> {
+        if host_fabric_runtime::invocation_type(kind) != Some(requested) {
+            return Ok(());
+        }
+        let rows = self.host.fabric_entrypoints(kind);
+        for (ordinal, (class, _)) in rows.iter().enumerate() {
+            if only.is_some_and(|only| only != ordinal) || class.contains("::") {
+                continue;
+            }
+            let internal = class.replace('.', "/");
+            let declaration = host_fabric_runtime::declaration_index(&rows, class, ordinal);
+            if self
+                .host
+                .entrypoint_instance(kind, &internal, declaration)
+                .is_some()
+                || self.class_known_instance_of(&internal, requested) != Some(true)
+                || self
+                    .class(&internal)
+                    .and_then(|file| file.method("<init>", "()V"))
+                    .is_none()
+            {
+                continue;
+            }
+            let built = self.ensure_initialized(&internal).and_then(|()| {
+                self.construct_entrypoint_instance(kind, &internal, "()V", &[], declaration)
+            });
+            match built {
+                Ok(_) | Err(NativeError::UncaughtException { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Build what a `getEntrypoints(kind, type)` or a container's `getEntrypoint()` is about
+    /// to answer (`prepare_fabric_entrypoints`); the host then answers the call.
+    #[inline(never)]
+    fn prepare_fabric_entrypoint_query(
+        &mut self,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<(), NativeError> {
+        match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
+            (
+                "net/fabricmc/loader/api/FabricLoader",
+                "getEntrypoints",
+                "(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;",
+            ) if matches!(receiver, Some(Value::Host(loader)) if loader.kind() == HostKind::FabricLoaderInstance) =>
+            {
+                let kind = expect_string(args.first().unwrap_or(&Value::Ref(None))).to_owned();
+                if let Some(requested) = args.get(1).and_then(host_class::class_name) {
+                    let requested = requested.to_owned();
+                    self.prepare_fabric_entrypoints(&kind, &requested, None)?;
+                }
+            }
+            (
+                "net/fabricmc/loader/api/EntrypointContainer"
+                | "net/fabricmc/loader/api/entrypoint/EntrypointContainer",
+                "getEntrypoint",
+                "()Ljava/lang/Object;",
+            ) => {
+                if let Some(parts) =
+                    receiver.and_then(host_fabric_runtime::entrypoint_container_parts)
+                    && let Some(requested) = parts.requested.as_deref()
+                {
+                    self.prepare_fabric_entrypoints(&parts.kind, requested, Some(parts.ordinal))?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// `FabricLoaderImpl.invokeEntrypoints` walks the entrypoint rows in the
     /// same order as `getEntrypointContainers`, obtains each cached instance,
     /// and passes it to the supplied `Consumer`. Fabric catches `Throwable`
@@ -19553,6 +21073,7 @@ impl<H: Host> Runtime<'_, H> {
         receiver: Option<&Value>,
         args: &[Value],
     ) -> Result<Option<Value>, NativeError> {
+        self.prepare_fabric_entrypoint_query(r, receiver, args)?;
         if r.owner != "net/fabricmc/loader/api/FabricLoader"
             || r.name != "invokeEntrypoints"
             || r.descriptor != "(Ljava/lang/String;Ljava/lang/Class;Ljava/util/function/Consumer;)V"
@@ -19585,6 +21106,8 @@ impl<H: Host> Runtime<'_, H> {
         let mut first_failure: Option<(String, Value)> = None;
         let mut suppressed_failures = Vec::new();
         for (ordinal, (entry_class, provider)) in entries.into_iter().enumerate() {
+            // Each container's `getEntrypoint()` builds its instance as the loop reaches it.
+            self.prepare_fabric_entrypoints(&kind, requested, Some(ordinal))?;
             let object =
                 self.host
                     .fabric_entrypoint_object(&kind, &entry_class, requested, ordinal);
@@ -19711,10 +21234,16 @@ impl<H: Host> Runtime<'_, H> {
 
 fn instance_field_key(receiver: &Value, field: &MethodRef) -> Option<String> {
     jar_object::instance_key(receiver).map(|receiver| {
-        format!(
-            "{receiver}|{}#{}{}",
-            field.owner, field.name, field.descriptor
-        )
+        let mut out = String::with_capacity(
+            receiver.len() + field.owner.len() + field.name.len() + field.descriptor.len() + 2,
+        );
+        out.push_str(receiver);
+        out.push('|');
+        out.push_str(&field.owner);
+        out.push('#');
+        out.push_str(&field.name);
+        out.push_str(&field.descriptor);
+        out
     })
 }
 
@@ -20454,13 +21983,21 @@ fn array_index_out_of_bounds(index: i32, length: usize) -> NativeError {
 
 #[derive(Debug, Clone)]
 pub struct Method {
-    pub name: String,
-    pub descriptor: String,
+    /// The pool's own interned text ([`PoolText`]), so a method costs no
+    /// allocation for its name and descriptor.
+    pub name: PoolText,
+    pub descriptor: PoolText,
     pub access: u16,
-    pub code: Option<Vec<u8>>,
+    /// The `Code` attribute's bytecode: a range of the class file's own bytes
+    /// for a parsed method (see [`class_bytes`]), so a class keeps one copy.
+    pub code: Option<Bytecode>,
     pub max_stack: u16,
     pub max_locals: u16,
     pub annotations: Vec<Annotation>,
+    /// Classes named by the method's `Exceptions` attribute. Reflection
+    /// resolves these alongside the descriptor when it materialises a
+    /// `Method` or `Constructor` handle.
+    pub exceptions: Vec<String>,
 }
 impl Method {
     pub fn is_static(&self) -> bool {
@@ -20486,8 +22023,9 @@ struct ExceptionHandler {
 
 #[derive(Debug, Clone)]
 pub struct Field {
-    pub name: String,
-    pub descriptor: String,
+    /// Interned pool text, as for [`Method`].
+    pub name: PoolText,
+    pub descriptor: PoolText,
     pub access: u16,
 }
 
@@ -20497,8 +22035,41 @@ impl Field {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ClassFile {
+/// Lazily-populated, thread-safe table of resolved `MethodRef`s indexed by
+/// constant-pool slot so bytecode execution borrows `&MethodRef` without
+/// allocating three `String`s per instruction.
+#[derive(Debug, Clone, Default)]
+struct PoolRefCache {
+    refs: std::sync::Arc<std::sync::OnceLock<Box<[Option<host_call_site::Member>]>>>,
+}
+
+/// Immutable header metadata parsed once from the class bytes during
+/// [`ClassFile::parse_with_warnings`], so access flags, declared interfaces,
+/// and on-demand attribute readers never re-parse the constant pool.
+#[derive(Debug, Clone, Default)]
+struct ClassParsedMeta {
+    access_flags: Option<u16>,
+    interfaces: Vec<String>,
+    /// Byte offset in [`ClassFile::raw`] immediately following the constant pool.
+    pool_end: usize,
+    pool_refs: PoolRefCache,
+}
+
+/// A parsed class file.
+///
+/// Every class a pack loads is kept for the life of the process, and the same
+/// class is held by its root jar and again by each host's linked-class table.
+/// The parsed values are immutable after [`Self::parse_with_warnings`], so
+/// they live once in a shared [`ClassBody`]: cloning a `ClassFile` (linking a
+/// jar, seeding a host) shares the body instead of copying the pool, methods
+/// and raw bytes. Fields read through `Deref` exactly as before
+/// (`class.name`, `class.methods`).
+#[derive(Clone)]
+pub struct ClassFile(Arc<ClassBody>);
+
+/// The shared contents of a [`ClassFile`]; see there.
+#[derive(Clone)]
+pub struct ClassBody {
     pub name: String,
     pub super_name: String,
     pool: Vec<Cp>,
@@ -20507,9 +22078,54 @@ pub struct ClassFile {
     pub fields: Vec<Field>,
     pub annotations: Vec<Annotation>,
     /// The class file these values were parsed from, kept so
-    /// [`Self::write`], [`weaver::weave_head`] and [`weaver::weave_return`]
+    /// [`ClassFile::write`], [`weaver::weave_head`] and [`weaver::weave_return`]
     /// can reproduce and rewrite the byte ranges the parser does not model.
-    raw: Vec<u8>,
+    /// Each parsed method's [`Method::code`] is a range of these same bytes.
+    /// A class read from a jar keeps them as the jar stored them (usually
+    /// deflated) until something reads them ([`JarBytes`]).
+    raw: Arc<JarBytes>,
+    meta: ClassParsedMeta,
+}
+
+impl std::ops::Deref for ClassFile {
+    type Target = ClassBody;
+
+    fn deref(&self) -> &ClassBody {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ClassFile {
+    /// Copy-on-write: a class shared with another holder is copied before the
+    /// change, so mutating one `ClassFile` never changes another, exactly as
+    /// when every clone was a deep copy. Only hand-built classes in tests
+    /// mutate a parsed class.
+    fn deref_mut(&mut self) -> &mut ClassBody {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<ClassBody> for ClassFile {
+    fn from(body: ClassBody) -> Self {
+        Self(Arc::new(body))
+    }
+}
+
+impl std::fmt::Debug for ClassFile {
+    /// The text the derived `Debug` printed before the body was shared.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClassFile")
+            .field("name", &self.name)
+            .field("super_name", &self.super_name)
+            .field("pool", &self.pool)
+            .field("bootstrap_methods", &self.bootstrap_methods)
+            .field("methods", &self.methods)
+            .field("fields", &self.fields)
+            .field("annotations", &self.annotations)
+            .field("raw", &self.raw)
+            .field("meta", &self.meta)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -20535,21 +22151,69 @@ impl ClassFile {
     /// Each row is already one bounded line, prefixed with the class's internal
     /// name.
     pub fn parse_with_warnings(bytes: &[u8]) -> Result<(Self, Vec<String>), NativeError> {
+        Self::parse_backed(bytes, Arc::new(JarBytes::plain(bytes)))
+    }
+
+    /// [`Self::parse_with_warnings`] for a class a jar entry held: `bytes` is
+    /// what the jar read inflated (and CRC-checked), `deflated` the entry's
+    /// raw stored data when it was deflated. The class keeps `deflated` and
+    /// re-inflates on first use ([`JarBytes::from_entry`]); the parse itself is
+    /// over `bytes`, exactly as before.
+    pub(crate) fn parse_jar_entry(
+        bytes: &[u8],
+        deflated: Option<Vec<u8>>,
+        crc32: u32,
+    ) -> Result<(Self, Vec<String>), NativeError> {
+        Self::parse_backed(
+            bytes,
+            Arc::new(JarBytes::from_entry(bytes, deflated, crc32)),
+        )
+    }
+
+    /// Parse `bytes`, keeping `raw` (which holds the same bytes) as the class
+    /// file's backing.
+    fn parse_backed(bytes: &[u8], raw: Arc<JarBytes>) -> Result<(Self, Vec<String>), NativeError> {
         let mut r = Reader::new(bytes);
         if r.u4()? != 0xCAFE_BABE {
             return Err(NativeError::InvalidClass("bad magic"));
         }
         r.skip(4)?;
         let pool = read_pool(&mut r)?;
-        let _access = r.u2()?;
+        let pool_end = r.at;
+        let access = r.u2()?;
         let this = r.u2()?;
         let super_index = r.u2()?;
         let name = class_name(&pool, this)?;
-        let super_name = class_name(&pool, super_index)?;
+        // JVMS §4.1: `super_class` is 0 only for `java/lang/Object`; every
+        // other class (and every interface) must name a constant-pool Class.
+        let super_name = if super_index == 0 {
+            if name == "java/lang/Object" && access & 0x0200 == 0 {
+                String::new()
+            } else {
+                return Err(NativeError::InvalidClass(
+                    "super_class may only be 0 for java/lang/Object",
+                ));
+            }
+        } else {
+            class_name(&pool, super_index)?
+        };
         let interface_count = r.u2()? as usize;
-        r.skip(interface_count * 2)?;
+        let mut interfaces = Vec::with_capacity(interface_count);
+        let mut interfaces_ok = true;
+        for _ in 0..interface_count {
+            let index = r.u2()?;
+            if interfaces_ok {
+                match class_name(&pool, index) {
+                    Ok(interface) => interfaces.push(interface),
+                    Err(_) => {
+                        interfaces.clear();
+                        interfaces_ok = false;
+                    }
+                }
+            }
+        }
         let fields = read_fields(&mut r, &pool)?;
-        let (methods, method_warnings) = read_methods(&mut r, &pool)?;
+        let (methods, method_warnings) = read_methods(&mut r, &pool, &raw, bytes)?;
         let (annotations, bootstrap_methods, warnings) = read_class_attributes(&mut r, &pool)?;
         let warnings = method_warnings
             .into_iter()
@@ -20557,7 +22221,7 @@ impl ClassFile {
             .map(|warning| format!("{name}: {warning}"))
             .collect();
         Ok((
-            Self {
+            ClassBody {
                 name,
                 super_name,
                 pool,
@@ -20565,8 +22229,15 @@ impl ClassFile {
                 methods,
                 fields,
                 annotations,
-                raw: bytes.to_vec(),
-            },
+                raw,
+                meta: ClassParsedMeta {
+                    access_flags: Some(access),
+                    interfaces,
+                    pool_end,
+                    pool_refs: PoolRefCache::default(),
+                },
+            }
+            .into(),
             warnings,
         ))
     }
@@ -20594,31 +22265,32 @@ impl ClassFile {
     /// class-file order.
     ///
     /// `Class#getInterfaces` answers from this model, so a mod that reflects on
-    /// a linked library's class sees the same list a JVM would. The parser
-    /// skips the table for every other use, so it is read back from the class
-    /// bytes instead of widening every `ClassFile`; unreadable bytes answer an
-    /// empty list, which cannot happen for a class this crate parsed.
+    /// a linked library's class sees the same list a JVM would. Parsed once with
+    /// the class file so callers never re-parse the constant pool.
     pub fn interface_names(&self) -> Vec<String> {
-        self.read_interface_names().unwrap_or_default()
+        self.meta.interfaces.clone()
     }
 
-    fn read_interface_names(&self) -> Result<Vec<String>, NativeError> {
-        let mut r = Reader::new(&self.raw);
-        if r.u4()? != 0xCAFE_BABE {
-            return Err(NativeError::InvalidClass("bad magic"));
+    /// Borrowed view of [`Self::interface_names`], avoiding allocation on hot
+    /// hierarchy and class-loading walks.
+    pub(crate) fn interfaces(&self) -> &[String] {
+        &self.meta.interfaces
+    }
+
+    /// The class file's own `access_flags`, or `None` for a synthetic in-memory
+    /// class built without raw class bytes.
+    pub(crate) fn access_flags(&self) -> Option<u16> {
+        self.meta.access_flags
+    }
+
+    /// A [`Reader`] positioned immediately after the constant pool in
+    /// [`Self::raw`], so on-demand attribute readers reuse `&self.pool` without
+    /// re-parsing the constant pool.
+    pub(crate) fn reader_after_pool(&self) -> Option<Reader<'_>> {
+        if self.meta.pool_end == 0 || self.meta.pool_end > self.raw.len() {
+            return None;
         }
-        r.skip(4)?;
-        let pool = read_pool(&mut r)?;
-        r.u2()?; // access flags
-        r.u2()?; // this class
-        r.u2()?; // super class
-        let count = r.u2()? as usize;
-        let mut interfaces = Vec::new();
-        for _ in 0..count {
-            let index = r.u2()?;
-            interfaces.push(class_name(&pool, index)?);
-        }
-        Ok(interfaces)
+        Some(Reader::new(&self.raw[self.meta.pool_end..]))
     }
 
     /// The exception-table rows of one method's `Code` attribute.
@@ -20635,12 +22307,12 @@ impl ClassFile {
         method: &str,
         descriptor: &str,
     ) -> Result<Vec<ExceptionHandler>, NativeError> {
-        let mut r = Reader::new(&self.raw);
-        if r.u4()? != 0xCAFE_BABE {
-            return Err(NativeError::InvalidClass("bad magic"));
-        }
-        r.skip(4)?;
-        let pool = read_pool(&mut r)?;
+        let mut r = match self.reader_after_pool() {
+            Some(r) => r,
+            None if self.raw.is_empty() => return Err(NativeError::Truncated),
+            None => return Err(NativeError::InvalidClass("bad magic")),
+        };
+        let pool = &self.pool;
         let _access = r.u2()?;
         let _this = r.u2()?;
         let _super = r.u2()?;
@@ -20651,17 +22323,17 @@ impl ClassFile {
             let _ = r.u2()?;
             let _ = r.u2()?;
             let _ = r.u2()?;
-            skip_attributes(&mut r, &pool)?;
+            skip_attributes(&mut r, pool)?;
         }
         let methods = r.u2()? as usize;
         for _ in 0..methods {
             let _ = r.u2()?;
-            let name = utf8(&pool, r.u2()?)?;
-            let method_descriptor = utf8(&pool, r.u2()?)?;
+            let name = utf8(pool, r.u2()?)?;
+            let method_descriptor = utf8(pool, r.u2()?)?;
             let attributes = r.u2()? as usize;
             let mut handlers = Vec::new();
             for _ in 0..attributes {
-                let attribute = utf8(&pool, r.u2()?)?;
+                let attribute = utf8(pool, r.u2()?)?;
                 let length = r.u4()? as usize;
                 let bytes = r.bytes(length)?;
                 if attribute != "Code" {
@@ -20687,7 +22359,7 @@ impl ClassFile {
                     let catch_type = if catch_type == 0 {
                         None
                     } else {
-                        Some(class_name(&pool, catch_type)?)
+                        Some(class_name(pool, catch_type)?)
                     };
                     handlers.push(ExceptionHandler {
                         start_pc,
@@ -20714,12 +22386,8 @@ impl ClassFile {
     /// makes this query answer `None`; the caller then falls back to the
     /// erased descriptor exactly as the JVM does for a non-generic field.
     fn field_signature(&self, field_name: &str, field_descriptor: &str) -> Option<String> {
-        let mut r = Reader::new(&self.raw);
-        if r.u4().ok()? != 0xCAFE_BABE {
-            return None;
-        }
-        r.skip(4).ok()?;
-        let pool = read_pool(&mut r).ok()?;
+        let mut r = self.reader_after_pool()?;
+        let pool = &self.pool;
         let _access = r.u2().ok()?;
         let _this = r.u2().ok()?;
         let _super = r.u2().ok()?;
@@ -20728,16 +22396,16 @@ impl ClassFile {
         let fields = r.u2().ok()? as usize;
         for _ in 0..fields {
             let _access = r.u2().ok()?;
-            let name = utf8(&pool, r.u2().ok()?).ok()?;
-            let descriptor = utf8(&pool, r.u2().ok()?).ok()?;
+            let name = utf8(pool, r.u2().ok()?).ok()?;
+            let descriptor = utf8(pool, r.u2().ok()?).ok()?;
             let attributes = r.u2().ok()? as usize;
             let matching = name == field_name && descriptor == field_descriptor;
             let mut signature = None;
             for _ in 0..attributes {
-                let attribute = utf8(&pool, r.u2().ok()?).ok()?;
+                let attribute = utf8(pool, r.u2().ok()?).ok()?;
                 let length = r.u4().ok()? as usize;
                 if matching && attribute == "Signature" && length == 2 {
-                    signature = utf8(&pool, r.u2().ok()?).ok();
+                    signature = utf8(pool, r.u2().ok()?).ok();
                 } else {
                     r.skip(length).ok()?;
                 }
@@ -20770,29 +22438,25 @@ impl ClassFile {
         field_name: &str,
         field_descriptor: &str,
     ) -> Option<Vec<Annotation>> {
-        let mut r = Reader::new(&self.raw);
-        if r.u4().ok()? != 0xCAFE_BABE {
-            return None;
-        }
-        r.skip(4).ok()?;
-        let pool = read_pool(&mut r).ok()?;
+        let mut r = self.reader_after_pool()?;
+        let pool = &self.pool;
         r.skip(6).ok()?; // access, this, super
         let interfaces = r.u2().ok()? as usize;
         r.skip(interfaces.checked_mul(2)?).ok()?;
         let fields = r.u2().ok()? as usize;
         for _ in 0..fields {
             let _access = r.u2().ok()?;
-            let name = utf8(&pool, r.u2().ok()?).ok()?;
-            let descriptor = utf8(&pool, r.u2().ok()?).ok()?;
+            let name = utf8(pool, r.u2().ok()?).ok()?;
+            let descriptor = utf8(pool, r.u2().ok()?).ok()?;
             let attributes = r.u2().ok()? as usize;
             let matching = name == field_name && descriptor == field_descriptor;
             let mut annotations = Vec::new();
             for _ in 0..attributes {
-                let attribute = utf8(&pool, r.u2().ok()?).ok()?;
+                let attribute = utf8(pool, r.u2().ok()?).ok()?;
                 let length = r.u4().ok()? as usize;
                 let bytes = r.bytes(length).ok()?;
                 if matching && attribute == "RuntimeVisibleAnnotations" {
-                    annotations.extend(read_annotations(&mut Reader::new(bytes), &pool).ok()?);
+                    annotations.extend(read_annotations(&mut Reader::new(bytes), pool).ok()?);
                 }
             }
             if matching {
@@ -20800,6 +22464,62 @@ impl ClassFile {
             }
         }
         None
+    }
+
+    fn resolved_pool_refs(&self) -> &[Option<host_call_site::Member>] {
+        self.meta.pool_refs.refs.get_or_init(|| {
+            let mut out = vec![None; self.pool.len()];
+            for (index, entry) in self.pool.iter().enumerate() {
+                let (class, nt) = match entry {
+                    Cp::MethodRef { class, nt }
+                    | Cp::InterfaceMethodRef { class, nt }
+                    | Cp::FieldRef { class, nt } => (*class, *nt),
+                    _ => continue,
+                };
+                if let (Ok(owner), Ok((name, descriptor))) =
+                    (class_name(&self.pool, class), name_type(&self.pool, nt))
+                {
+                    out[index] = Some(host_call_site::Member::new(MethodRef {
+                        owner,
+                        name,
+                        descriptor,
+                    }));
+                }
+            }
+            out.into_boxed_slice()
+        })
+    }
+
+    #[cfg(test)]
+    fn method_ref_cached(&self, index: u16) -> Result<&MethodRef, NativeError> {
+        Ok(&self.method_site(index)?.method)
+    }
+
+    fn method_site(&self, index: u16) -> Result<&host_call_site::Member, NativeError> {
+        match self.pool.get(index as usize) {
+            Some(Cp::MethodRef { .. } | Cp::InterfaceMethodRef { .. }) => {
+                if let Some(Some(resolved)) = self.resolved_pool_refs().get(index as usize) {
+                    return Ok(resolved);
+                }
+                // Preserve exact error for malformed sub-entries.
+                let _ = self.method_ref(index)?;
+                unreachable!("method_ref succeeded after resolved_pool_refs missed")
+            }
+            other => Err(NativeError::InvalidConstant(index, format!("{other:?}"))),
+        }
+    }
+
+    fn field_ref_cached(&self, index: u16) -> Result<&MethodRef, NativeError> {
+        match self.pool.get(index as usize) {
+            Some(Cp::FieldRef { .. }) => {
+                if let Some(Some(resolved)) = self.resolved_pool_refs().get(index as usize) {
+                    return Ok(&resolved.method);
+                }
+                let _ = self.field_ref(index)?;
+                unreachable!("field_ref succeeded after resolved_pool_refs missed")
+            }
+            other => Err(NativeError::InvalidConstant(index, format!("{other:?}"))),
+        }
     }
 
     fn method_ref(&self, index: u16) -> Result<MethodRef, NativeError> {
@@ -20980,6 +22700,29 @@ impl ClassFile {
         interfaces
     }
 
+    /// Whether a `StringConcatFactory` call site's recipe or constants hold a
+    /// `Cp::LossyString`: its text cannot be joined as Java joins it (#447).
+    fn string_concat_is_lossy(&self, index: u16) -> bool {
+        let Some(Cp::InvokeDynamic { bootstrap, .. }) = self.pool.get(index as usize) else {
+            return false;
+        };
+        let Some(bootstrap) = self.bootstrap_methods.get(*bootstrap as usize) else {
+            return false;
+        };
+        let Some(Cp::MethodHandle {
+            reference_index, ..
+        }) = self.pool.get(bootstrap.method_ref as usize)
+        else {
+            return false;
+        };
+        self.method_ref(*reference_index)
+            .is_ok_and(|target| target.owner == "java/lang/invoke/StringConcatFactory")
+            && bootstrap
+                .arguments
+                .iter()
+                .any(|argument| matches!(self.pool.get(*argument as usize), Some(Cp::LossyString)))
+    }
+
     /// The recipe a `StringConcatFactory` call site joined its arguments with.
     ///
     /// `makeConcatWithConstants` keeps the recipe as the bootstrap's first
@@ -21006,7 +22749,7 @@ impl ClassFile {
         }
         let utf8 = |index: u16| match self.pool.get(index as usize) {
             Some(Cp::String(text)) => match self.pool.get(*text as usize) {
-                Some(Cp::Utf8(text)) => Some(text.clone()),
+                Some(Cp::Utf8(text)) => Some(text.to_string()),
                 _ => None,
             },
             _ => None,
@@ -21031,7 +22774,9 @@ impl ClassFile {
 #[derive(Debug, Clone)]
 enum Cp {
     Empty,
-    Utf8(String),
+    /// Interned text shared with every other pool holding the same entry
+    /// ([`pool_text`]); one word, so a slot is two.
+    Utf8(PoolText),
     Integer(i32),
     Float(f32),
     Long(i64),
@@ -21039,6 +22784,12 @@ enum Cp {
     Double(f64),
     Class(u16),
     String(u16),
+    /// A `CONSTANT_String` over text Rust cannot hold: the `CONSTANT_Utf8` has
+    /// a lone surrogate (or a malformed byte), which reads as U+FFFD, so the
+    /// text is not what Java has (`hashCode`, `charAt`, `length`, `equals`
+    /// all differ). Every use of one is counted; it is never answered as the
+    /// replaced text (#447).
+    LossyString,
     FieldRef {
         class: u16,
         nt: u16,
@@ -21157,6 +22908,12 @@ pub enum NativeError {
     },
     /// The fail-closed host mode rejected a call with no bounded model.
     UnknownHostCall(MethodRef),
+    /// The jar observed the opaque result of a counted host call in a way
+    /// whose Java result the bounded runtime cannot know.
+    UnknownValueUsed {
+        /// The counted host call that produced the observed value.
+        call: MethodRef,
+    },
     /// The jar loads native code (`System.load`/`loadLibrary`), which the
     /// bounded runtime cannot run. Not catchable by the jar
     /// (`native_library.rs` says why).
@@ -21176,6 +22933,11 @@ impl std::fmt::Display for NativeError {
                 f,
                 "unknown native host call {}#{}{}",
                 method.owner, method.name, method.descriptor
+            ),
+            Self::UnknownValueUsed { call } => write!(
+                f,
+                "unknown value from counted host call {}#{}{} was used",
+                call.owner, call.name, call.descriptor
             ),
             Self::NativeLibrary { call, library } => write!(
                 f,
@@ -21248,10 +23010,9 @@ impl NativeError {
             // as a separate mod, which the native path cannot link.
             Self::MissingMethod(member)
             | Self::UnknownHostCall(MethodRef { owner: member, .. })
-                if member_is_kotlin_runtime(member) =>
-            {
-                Some(EntrypointSkip::KotlinRuntime)
-            }
+            | Self::UnknownValueUsed {
+                call: MethodRef { owner: member, .. },
+            } if member_is_kotlin_runtime(member) => Some(EntrypointSkip::KotlinRuntime),
             Self::NativeLibrary { .. } => Some(EntrypointSkip::NativeLibrary),
             _ => None,
         }
@@ -21343,13 +23104,21 @@ pub struct LinkedClassTable {
     providers: usize,
     /// Each linked jar's resources by name, with the marker the host answers
     /// for them (`linked_resources.rs`).
-    resources: BTreeMap<String, (String, Vec<u8>)>,
+    resources: BTreeMap<String, (String, ResourceBytes)>,
     /// Per-jar `data/` resource layers with Fabric metadata for datapack recipe/tag ordering.
     data_layers: Vec<pack_order::JarDataLayer>,
     /// Per-linked-jar Mixin configs, config sides, cached config plugins, and declared
     /// class names, so interface-injection Mixins from linked jars honour the exact same
     /// config, side, and plugin gating as primary jars.
     mixin_configs: Vec<LinkedMixinConfigSet>,
+    /// Monotonic identity bumped on every mutation; `0` for an empty table.
+    cache_id: u64,
+}
+
+static NEXT_LINKED_TABLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_linked_table_id() -> u64 {
+    NEXT_LINKED_TABLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -21410,6 +23179,7 @@ impl LinkedClassTable {
                 server_plugins,
                 client_plugins,
             });
+            self.bump_cache_id();
         }
         Ok(added)
     }
@@ -21420,7 +23190,14 @@ impl LinkedClassTable {
     /// failing the link: a service list is metadata, and one oversized file
     /// must not cost the whole jar its classes.
     fn link_services(&mut self, jar: &NativeJar) {
-        for name in jar.resources.keys() {
+        // Only service files are read: a jar keeps most payloads deflated
+        // until first read (`jar_bytes`), and `link_service_file` ignores
+        // every other name, so touching them would only inflate them.
+        for name in jar
+            .resources
+            .keys()
+            .filter(|name| name.starts_with("META-INF/services/"))
+        {
             if let Some(bytes) = jar.resource_bytes.get(name) {
                 self.link_service_file(name, bytes);
             }
@@ -21511,7 +23288,16 @@ impl LinkedClassTable {
             // the class path has not resolved yet.
             self.classes.entry(name).or_insert(class);
         }
+        self.bump_cache_id();
         Ok(added)
+    }
+
+    pub(crate) fn cache_id(&self) -> u64 {
+        self.cache_id
+    }
+
+    pub(crate) fn bump_cache_id(&mut self) {
+        self.cache_id = next_linked_table_id();
     }
 
     /// Resolve one class by its internal name, or `None` when no linked jar
@@ -21575,7 +23361,9 @@ pub struct NativeJar {
     /// expose host file handles or arbitrary bytes, but loader code can still
     /// resolve the same resource names it would see on the jar classpath.
     resources: BTreeMap<String, String>,
-    resource_bytes: BTreeMap<String, Vec<u8>>,
+    /// Payloads, shared with every host and linked table this jar feeds
+    /// ([`resource_bytes`]).
+    resource_bytes: BTreeMap<String, ResourceBytes>,
     /// Valid immediate `data/<ns>/` namespace directories discovered in the jar (including empty
     /// `data/<ns>/` directory entries with no files inside, matching `ModNioPackResources.readNamespaces`).
     data_namespaces: BTreeSet<String>,
@@ -21619,19 +23407,45 @@ pub struct NativeJar {
     class_annotation_warnings: Vec<String>,
     /// Cached Mixin config-plugin sessions per physical side so runtime indexing
     /// and game-hook dispatch share one gated evaluation without re-running plugins.
-    server_config_plugins: Arc<std::sync::OnceLock<mixin_plugins::ConfigPlugins>>,
-    client_config_plugins: Arc<std::sync::OnceLock<mixin_plugins::ConfigPlugins>>,
+    server_config_plugins: Arc<std::sync::OnceLock<Arc<mixin_plugins::ConfigPlugins>>>,
+    client_config_plugins: Arc<std::sync::OnceLock<Arc<mixin_plugins::ConfigPlugins>>>,
     /// Cached jar classes a `required` config's rejected mixin fails, per physical
     /// side ([`NativeJar::failed_required_targets`]).
     server_failed_required_targets:
-        Arc<std::sync::OnceLock<BTreeMap<String, interface_mixins::FailedTarget>>>,
+        Arc<std::sync::OnceLock<Arc<BTreeMap<String, interface_mixins::FailedTarget>>>>,
     client_failed_required_targets:
-        Arc<std::sync::OnceLock<BTreeMap<String, interface_mixins::FailedTarget>>>,
+        Arc<std::sync::OnceLock<Arc<BTreeMap<String, interface_mixins::FailedTarget>>>>,
+    /// Cached immutable jar metadata and per-`(side, linked, precedence)` runtime
+    /// lookup tables (mixin configs, mixin index, unloadable pools, supertype queries).
+    meta_cache: Arc<interface_mixins::JarMetaCache>,
+}
+
+/// Entry `index`'s stored data when the jar deflated it, for [`JarBytes`] to
+/// keep instead of the `len` inflated bytes the read already produced.
+///
+/// `None` for an entry too small to be worth it, a stored (uncompressed)
+/// entry, or any read error: the caller then keeps the inflated bytes, so this
+/// never changes what a jar read answers or refuses.
+fn deflated_entry<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    index: usize,
+    len: usize,
+) -> Option<Vec<u8>> {
+    if !jar_bytes::worth_deflating(len) {
+        return None;
+    }
+    let mut raw = zip.by_index_raw(index).ok()?;
+    if raw.compression() != zip::CompressionMethod::Deflated {
+        return None;
+    }
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut raw, &mut out).ok()?;
+    Some(out)
 }
 
 /// Zero-length array backing a host answer such as `Thread.getStackTrace`
 /// that has no runtime-owned storage but must still satisfy `arraylength`.
-static EMPTY_ARRAY_DATA: ArrayData = ArrayData::Ref(Vec::new());
+static EMPTY_ARRAY_DATA: ArrayData = ArrayData::Ref(array_data::ReferenceArray::empty());
 
 const MAX_RESOURCE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESOURCE_TOTAL: usize = 32 * 1024 * 1024;
@@ -21943,8 +23757,8 @@ fn resolve_mixin_accessor(class: &ClassFile, method: &Method) -> Option<MixinAcc
             },
             accessor: MethodRef {
                 owner: class.name.clone(),
-                name: method.name.clone(),
-                descriptor: method.descriptor.clone(),
+                name: method.name.to_string(),
+                descriptor: method.descriptor.to_string(),
             },
             kind,
             static_target: method.is_static(),
@@ -21954,17 +23768,18 @@ fn resolve_mixin_accessor(class: &ClassFile, method: &Method) -> Option<MixinAcc
         .annotations
         .iter()
         .find(|annotation| annotation.descriptor == MIXIN_INVOKER_DESCRIPTOR)?;
-    let name = annotation_element_string(invoker, "value").unwrap_or_else(|| method.name.clone());
+    let name =
+        annotation_element_string(invoker, "value").unwrap_or_else(|| method.name.to_string());
     Some(MixinAccessorPlan {
         target: MethodRef {
             owner: target_owner,
             name,
-            descriptor: method.descriptor.clone(),
+            descriptor: method.descriptor.to_string(),
         },
         accessor: MethodRef {
             owner: class.name.clone(),
-            name: method.name.clone(),
-            descriptor: method.descriptor.clone(),
+            name: method.name.to_string(),
+            descriptor: method.descriptor.to_string(),
         },
         kind: MixinAccessorKind::Invoker,
         static_target: method.is_static(),
@@ -22089,8 +23904,8 @@ impl NativeJar {
             for method in &class.methods {
                 let callback = MethodRef {
                     owner: class.name.clone(),
-                    name: method.name.clone(),
-                    descriptor: method.descriptor.clone(),
+                    name: method.name.to_string(),
+                    descriptor: method.descriptor.to_string(),
                 };
                 for annotation in method
                     .annotations
@@ -22247,20 +24062,7 @@ impl NativeJar {
             else {
                 continue;
             };
-            let mut targets: Vec<String> = Vec::new();
-            for key in ["targets", "value"] {
-                let Some(value) = mixin.values.get(key) else {
-                    continue;
-                };
-                for descriptor in annotation_strings(value) {
-                    let Some(owner) = annotation_class_owner(&descriptor) else {
-                        continue;
-                    };
-                    if !targets.contains(&owner) {
-                        targets.push(owner);
-                    }
-                }
-            }
+            let targets = mixin_target_owners(mixin);
             for method in &class.methods {
                 for inject in method
                     .annotations
@@ -22302,8 +24104,8 @@ impl NativeJar {
                                     },
                                     callback: MethodRef {
                                         owner: class.name.clone(),
-                                        name: method.name.clone(),
-                                        descriptor: method.descriptor.clone(),
+                                        name: method.name.to_string(),
+                                        descriptor: method.descriptor.to_string(),
                                     },
                                     at: anchor.anchor.clone(),
                                     cancellable,
@@ -22414,20 +24216,7 @@ impl NativeJar {
             else {
                 continue;
             };
-            let mut targets: Vec<String> = Vec::new();
-            for key in ["targets", "value"] {
-                let Some(value) = mixin.values.get(key) else {
-                    continue;
-                };
-                for descriptor in annotation_strings(value) {
-                    let Some(owner) = annotation_class_owner(&descriptor) else {
-                        continue;
-                    };
-                    if !targets.contains(&owner) {
-                        targets.push(owner);
-                    }
-                }
-            }
+            let targets = mixin_target_owners(mixin);
             for method in &class.methods {
                 for (annotation, redirect) in method.annotations.iter().filter_map(|annotation| {
                     match annotation.descriptor.as_str() {
@@ -22588,13 +24377,13 @@ impl NativeJar {
                 for owner in &targets {
                     let callback = MethodRef {
                         owner: class.name.clone(),
-                        name: method.name.clone(),
-                        descriptor: method.descriptor.clone(),
+                        name: method.name.to_string(),
+                        descriptor: method.descriptor.to_string(),
                     };
                     let mut target = MethodRef {
                         owner: owner.clone(),
-                        name: method.name.clone(),
-                        descriptor: method.descriptor.clone(),
+                        name: method.name.to_string(),
+                        descriptor: method.descriptor.to_string(),
                     };
                     let mut reason =
                         overwrite_shape_reason(self, method, &callback, owner, &mut target);
@@ -22701,8 +24490,8 @@ impl NativeJar {
                 {
                     let callback = MethodRef {
                         owner: class.name.clone(),
-                        name: method.name.clone(),
-                        descriptor: method.descriptor.clone(),
+                        name: method.name.to_string(),
+                        descriptor: method.descriptor.to_string(),
                     };
                     let method_specs = annotation
                         .values
@@ -22827,8 +24616,8 @@ impl NativeJar {
                 {
                     let callback = MethodRef {
                         owner: class.name.clone(),
-                        name: method.name.clone(),
-                        descriptor: method.descriptor.clone(),
+                        name: method.name.to_string(),
+                        descriptor: method.descriptor.to_string(),
                     };
                     let method_specs = annotation
                         .values
@@ -22941,14 +24730,35 @@ impl NativeJar {
     /// malformed, oversized or out-of-bound config is skipped and reported by
     /// [`Self::mixin_config_errors`] so it never hides the rest.
     pub fn mixin_configs(&self) -> Vec<MixinConfig> {
-        self.mixin_config_scan().0
+        self.cached_mixin_config_scan().0.as_ref().clone()
     }
 
     /// Config paths that could not be read, as `(path, reason)`, in discovery
     /// order. These are diagnostics, not a failure: the remaining configs are
     /// still returned by [`Self::mixin_configs`].
     pub fn mixin_config_errors(&self) -> Vec<(String, String)> {
-        self.mixin_config_scan().1
+        self.cached_mixin_config_scan().1.clone()
+    }
+
+    pub(crate) fn cached_mixin_config_scan(
+        &self,
+    ) -> &(Arc<Vec<MixinConfig>>, Vec<(String, String)>) {
+        self.meta_cache.mixin_config_scan.get_or_init(|| {
+            let (configs, errors) = self.mixin_config_scan();
+            (Arc::new(configs), errors)
+        })
+    }
+
+    pub(crate) fn cached_mixin_configs_arc(&self) -> Arc<Vec<MixinConfig>> {
+        Arc::clone(&self.cached_mixin_config_scan().0)
+    }
+
+    pub(crate) fn cached_mixin_config_sides_arc(&self) -> Arc<BTreeMap<String, MixinSide>> {
+        Arc::clone(
+            self.meta_cache
+                .mixin_config_sides
+                .get_or_init(|| Arc::new(self.compute_mixin_config_sides())),
+        )
     }
 
     /// Config-discovery diagnostics that leave the config usable.
@@ -23084,6 +24894,10 @@ impl NativeJar {
     /// block's `environment`/`side` key both land here; a config with no such
     /// declaration applies on both sides.
     fn mixin_config_sides(&self) -> BTreeMap<String, MixinSide> {
+        self.cached_mixin_config_sides_arc().as_ref().clone()
+    }
+
+    fn compute_mixin_config_sides(&self) -> BTreeMap<String, MixinSide> {
         let mut sides = self
             .resource_bytes
             .get("fabric.mod.json")
@@ -23123,9 +24937,10 @@ impl NativeJar {
     /// left to [`Self::unresolved_invoke_plans`].
     ///
     /// A `cancellable` HEAD plan is accepted: the native `CallbackInfo` owns the
-    /// flag and the execution stops the target body when it is set.  A HEAD
-    /// callback takes the plain `CallbackInfo`; a `CallbackInfoReturnable` is a
-    /// return-value override, which this runtime only models after the body.
+    /// flag and the execution stops the target body when it is set, answering
+    /// the callback's `setReturnValue` (or the descriptor's default after a bare
+    /// `cancel()`).  As Mixin requires, a HEAD callback on a `void` target takes a
+    /// `CallbackInfo` and one on a valued target a `CallbackInfoReturnable`.
     /// A RETURN/TAIL plan follows the target's shape: a non-void target needs a
     /// trailing `CallbackInfoReturnable` and a void target must not declare one.
     /// An INVOKE callback mirrors the woven method's arguments and may add one
@@ -23160,17 +24975,39 @@ impl NativeJar {
             if gate.skips(&plan) {
                 continue;
             }
+            let selected_by_name = plan.target.descriptor.is_empty();
             plan.target.descriptor = target.descriptor.clone();
             match plan.at.as_str() {
                 "HEAD" => {
-                    if callback_takes_returnable(&plan.callback.descriptor) {
+                    // Mixin's `Callback.checkDescriptor`: a `void` target takes a
+                    // `CallbackInfo`, a valued one a `CallbackInfoReturnable` ("Invalid
+                    // descriptor ... Expected ..."). A selector that names the target by
+                    // name alone may select several methods, and Mixin skips the ones the
+                    // handler doesn't fit; one that names it exactly fails the mixin.
+                    let returnable = callback_takes_returnable(&plan.callback.descriptor);
+                    let valued = return_desc(&target.descriptor) != "V";
+                    if returnable != valued {
+                        if selected_by_name {
+                            continue;
+                        }
                         return Err(NativeError::Metadata(format!(
-                            "native Mixin callback {}#{}{} takes a CallbackInfoReturnable at HEAD on {}#{}; a HEAD callback takes a CallbackInfo and a cancelled HEAD answers the target descriptor's default",
+                            "native Mixin callback {}#{}{} takes a {} at HEAD on {}#{}{}; Mixin expects a {} there",
                             plan.callback.owner,
                             plan.callback.name,
                             plan.callback.descriptor,
+                            if returnable {
+                                "CallbackInfoReturnable"
+                            } else {
+                                "CallbackInfo"
+                            },
                             target.owner,
-                            target.name
+                            target.name,
+                            target.descriptor,
+                            if valued {
+                                "CallbackInfoReturnable"
+                            } else {
+                                "CallbackInfo"
+                            },
                         )));
                     }
                     before.push(plan);
@@ -23340,16 +25177,22 @@ impl NativeJar {
                 if !parse_classes && !metadata_entry {
                     continue;
                 }
+                let crc32 = e.crc32();
                 let mut bytes = Vec::new();
                 std::io::Read::read_to_end(&mut e, &mut bytes)
                     .map_err(|e| NativeError::Zip(e.to_string()))?;
+                drop(e);
                 if bytes.len() <= MAX_RESOURCE_BYTES
                     && resource_total.saturating_add(bytes.len()) <= MAX_RESOURCE_TOTAL
                 {
                     if !metadata_entry {
                         resource_total = resource_total.saturating_add(bytes.len());
                     }
-                    resource_bytes.insert(name.clone(), bytes.clone());
+                    let deflated = deflated_entry(&mut zip, i, bytes.len());
+                    resource_bytes.insert(
+                        name.clone(),
+                        ResourceBytes::from_jar(JarBytes::from_entry(&bytes, deflated, crc32)),
+                    );
                 }
                 let text = || {
                     String::from_utf8(bytes.clone())
@@ -23373,10 +25216,13 @@ impl NativeJar {
                 if !parse_classes {
                     continue;
                 }
+                let crc32 = e.crc32();
                 let mut bytes = Vec::new();
                 std::io::Read::read_to_end(&mut e, &mut bytes)
                     .map_err(|e| NativeError::Zip(e.to_string()))?;
-                let (class, warnings) = ClassFile::parse_with_warnings(&bytes)?;
+                drop(e);
+                let deflated = deflated_entry(&mut zip, i, bytes.len());
+                let (class, warnings) = ClassFile::parse_jar_entry(&bytes, deflated, crc32)?;
                 for warning in warnings {
                     if class_annotation_warnings.len() >= MAX_CLASS_ANNOTATION_WARNINGS {
                         break;
@@ -23497,7 +25343,7 @@ impl NativeJar {
             let existing = self.classes.get(name).ok_or_else(|| {
                 NativeError::Metadata(format!("woven class {name} is not in this jar"))
             })?;
-            if existing.raw != *bytes {
+            if existing.raw.bytes() != bytes.as_slice() {
                 self.classes.insert(name.clone(), parse_named(name, bytes)?);
             }
         }
@@ -23506,6 +25352,11 @@ impl NativeJar {
                 self.classes.insert(name.clone(), parse_named(name, bytes)?);
             }
         }
+        self.server_config_plugins = Arc::new(std::sync::OnceLock::new());
+        self.client_config_plugins = Arc::new(std::sync::OnceLock::new());
+        self.server_failed_required_targets = Arc::new(std::sync::OnceLock::new());
+        self.client_failed_required_targets = Arc::new(std::sync::OnceLock::new());
+        self.meta_cache = Arc::new(interface_mixins::JarMetaCache::default());
         Ok(self)
     }
 
@@ -23943,7 +25794,7 @@ impl NativeJar {
             ))));
         }
         let mut concrete = plan.clone();
-        concrete.target.descriptor = target.descriptor.clone();
+        concrete.target.descriptor = target.descriptor.to_string();
         Ok(concrete)
     }
 
@@ -24046,7 +25897,7 @@ impl NativeJar {
         mixin_config_gate(configs, config_sides, &plan.callback.owner, side)?;
         let (target, _) = self.load_time_target_callback(&plan.target, &plan.callback)?;
         let mut concrete = plan.clone();
-        concrete.target.descriptor = target.descriptor.clone();
+        concrete.target.descriptor = target.descriptor.to_string();
         Ok(concrete)
     }
 
@@ -24060,7 +25911,7 @@ impl NativeJar {
         mixin_config_gate(configs, config_sides, &plan.callback.owner, side)?;
         let (target, _) = self.load_time_target_callback(&plan.target, &plan.callback)?;
         let mut concrete = plan.clone();
-        concrete.target.descriptor = target.descriptor.clone();
+        concrete.target.descriptor = target.descriptor.to_string();
         Ok(concrete)
     }
 
@@ -24074,7 +25925,7 @@ impl NativeJar {
         mixin_config_gate(configs, config_sides, &plan.callback.owner, side)?;
         let (target, _) = self.load_time_target_callback(&plan.target, &plan.callback)?;
         let mut concrete = plan.clone();
-        concrete.target.descriptor = target.descriptor.clone();
+        concrete.target.descriptor = target.descriptor.to_string();
         Ok(concrete)
     }
 
@@ -24374,8 +26225,8 @@ impl NativeJar {
             if let Some((name, descriptor)) = field.or(method) {
                 let member = MethodRef {
                     owner: class.name.clone(),
-                    name: name.clone(),
-                    descriptor: descriptor.clone(),
+                    name: name.to_string(),
+                    descriptor: descriptor.to_string(),
                 };
                 row(&member, &member, "@Mixin-member", true);
             }
@@ -24534,7 +26385,7 @@ impl NativeJar {
             if file.method(method, desc).is_some() {
                 return Some(current);
             }
-            if file.super_name == "java/lang/Object" {
+            if file.super_name.is_empty() || file.super_name == "java/lang/Object" {
                 return None;
             }
             current = file.super_name.clone();
@@ -24552,7 +26403,7 @@ impl NativeJar {
         for (name, marker) in &self.resources {
             host = host.with_resource(name, marker);
             if let Some(bytes) = self.resource_bytes.get(name) {
-                host = host.with_resource_bytes(name, bytes.clone());
+                host = host.with_shared_resource_bytes(name, bytes.clone());
             }
         }
         if !self.data_namespaces.is_empty() || self.data_namespaces_unknown {
@@ -24726,8 +26577,9 @@ impl NativeJar {
         // rolled back and never refuses the jar.
         self.prepare_config_plugins_for_entrypoint(kind, host);
         let (persistent_static_fields, persistent_initialized_classes) =
-            host.persistent_class_state();
+            host.persistent_class_state_shared();
         let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state();
+        let unknown_value_markers = host.replace_unknown_value_markers(true);
         let mut runtime = Runtime {
             classes: &self.classes,
             mixin_index: interface_mixins::RuntimeMixinState::from_jar(self, host),
@@ -24783,7 +26635,9 @@ impl NativeJar {
             next_frame_id: 0,
             shape_extraction: None,
             check_shape_probes: false,
+            heap_flags: 0,
             budget,
+            unknown_value_markers,
         };
         if !runtime.classes.contains_key(&class_name) {
             return Err(NativeError::MissingMethod(format!("class {class}")));
@@ -24823,69 +26677,42 @@ impl NativeJar {
             // The entrypoint object the loader builds: a jar object of the
             // entry class (#156 P13c: its name alone is a `String`). The
             // constructor and the `onInitialize*` call see the same `this`.
-            let instance = runtime.new_object(&class_name);
-            if !is_static {
-                let constructor = file
-                    .methods
-                    .iter()
-                    .find(|candidate| {
-                        candidate.name == "<init>" && (candidate.descriptor == "()V" || is_neoforge)
-                    })
-                    .cloned()
-                    .ok_or_else(|| NativeError::MissingMethod(format!("{class_name}#<init>")))?;
-                let constructor_args = self.entry_constructor_args(&class_name, &constructor);
-                let constructed = runtime.invoke(
-                    &class_name,
-                    "<init>",
-                    &constructor.descriptor,
-                    Some(instance.clone()),
-                    &constructor_args,
-                );
-                if let Err(error) = constructed {
-                    if let NativeError::UncaughtException {
-                        class: thrown_class,
-                        message,
-                        frame,
-                    } = &error
-                    {
-                        // The default Fabric adapter reflects through
-                        // Constructor.newInstance: its LanguageAdapterException
-                        // retains an InvocationTargetException, which in turn
-                        // retains the constructor's original Throwable.
-                        let original = runtime.caught_throwable(
-                            thrown_class,
-                            message.clone(),
-                            frame.as_deref(),
-                        );
-                        let invocation = runtime.caught_throwable(
-                            "java/lang/reflect/InvocationTargetException",
-                            None,
-                            None,
-                        );
-                        if let Some(marker) = jar_object::instance_key(&invocation) {
-                            runtime.host.record_throwable_cause(marker, original);
-                        }
-                        let adapter = runtime.caught_throwable(
-                            "net/fabricmc/loader/api/LanguageAdapterException",
-                            Some(format!(
-                                "Could not instantiate class {}!",
-                                class_name.replace('/', ".")
-                            )),
-                            None,
-                        );
-                        if let Some(marker) = jar_object::instance_key(&adapter) {
-                            runtime.host.record_throwable_cause(marker, invocation);
-                        }
-                        runtime
-                            .host
-                            .record_fabric_entrypoint_failure(kind, &class_name, adapter);
-                    }
-                    return Err(error);
-                }
-                runtime
+            let instance = if is_static {
+                runtime.new_object(&class_name)
+            } else {
+                // This run is the next declaration of the class: its own instance, which a
+                // `getEntrypoints` that reached it first already built (Fabric's
+                // `NewEntry.getOrCreate` runs the constructor then, once).
+                let declaration = runtime.host.claim_entrypoint_declaration(kind, &class_name);
+                match runtime
                     .host
-                    .note_entrypoint_constructed(kind, &class_name, &instance);
-            }
+                    .entrypoint_instance(kind, &class_name, declaration)
+                {
+                    Some(built) => built,
+                    None => {
+                        let constructor = file
+                            .methods
+                            .iter()
+                            .find(|candidate| {
+                                candidate.name == "<init>"
+                                    && (candidate.descriptor == "()V" || is_neoforge)
+                            })
+                            .cloned()
+                            .ok_or_else(|| {
+                                NativeError::MissingMethod(format!("{class_name}#<init>"))
+                            })?;
+                        let constructor_args =
+                            self.entry_constructor_args(&class_name, &constructor);
+                        runtime.construct_entrypoint_instance(
+                            kind,
+                            &class_name,
+                            &constructor.descriptor,
+                            &constructor_args,
+                            declaration,
+                        )?
+                    }
+                }
+            };
             if method != "<init>" {
                 // The loader constructs the entrypoint instance and then calls
                 // its `onInitialize*` on it: the same object, so the
@@ -25014,10 +26841,11 @@ impl NativeJar {
         budget: &ExecutionBudget,
         shape_extraction: Option<u64>,
     ) -> Result<Value, NativeError> {
-        let (static_fields, initialized_classes) = host.persistent_class_state();
+        let (static_fields, initialized_classes) = host.persistent_class_state_shared();
         let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state();
         let mut callback_infos = CallbackInfos::new();
         let check_shape_probes = shape_extraction.is_some() || host.has_retained_shape_probes();
+        let unknown_value_markers = host.replace_unknown_value_markers(true);
         let mut runtime = Runtime {
             classes: &self.classes,
             mixin_index: interface_mixins::RuntimeMixinState::from_jar(self, host),
@@ -25073,7 +26901,9 @@ impl NativeJar {
             next_frame_id: 0,
             shape_extraction,
             check_shape_probes,
+            heap_flags: 0,
             budget,
+            unknown_value_markers,
         };
         // The callback sees the objects its entrypoint built, and the next
         // callback sees what this one changed (`heap.rs`).
@@ -25131,9 +26961,10 @@ impl NativeJar {
         budget: &ExecutionBudget,
         action: impl FnOnce(&mut Runtime<'_, H>) -> Result<Value, NativeError>,
     ) -> Result<Value, NativeError> {
-        let (static_fields, initialized_classes) = host.persistent_class_state();
+        let (static_fields, initialized_classes) = host.persistent_class_state_shared();
         let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state();
         let mut callback_infos = CallbackInfos::new();
+        let unknown_value_markers = host.replace_unknown_value_markers(true);
         let mut runtime = Runtime {
             classes: &self.classes,
             mixin_index: interface_mixins::RuntimeMixinState::from_jar(self, host),
@@ -25189,7 +27020,9 @@ impl NativeJar {
             next_frame_id: 0,
             shape_extraction: None,
             check_shape_probes: false,
+            heap_flags: 0,
             budget,
+            unknown_value_markers,
         };
         let resident = runtime.adopt_resident_heap();
         let mut crossing = roots.to_vec();
@@ -25239,6 +27072,25 @@ impl NativeJar {
         let roots = [codec.clone(), value.clone()];
         self.with_persistent_runtime(host, &roots, |runtime| {
             outcome = Some(dfu_codec::encode_value_json(runtime, codec, value)?);
+            Ok(Value::Void)
+        })?;
+        Ok(outcome.unwrap_or_else(|| DfuCodecResult::Unmodelled("no encode outcome".into())))
+    }
+
+    /// Encode a runtime value to the NBT `codec.encodeStart(NbtOps.INSTANCE, value)` gives, through
+    /// a modelled DFU `Codec` handle constructed by this jar: what a data component with that
+    /// persistent codec is saved as. The walk is [`Self::encode_dfu_codec_json`]'s; only the
+    /// primitives differ (a boolean is a `ByteTag`, a float a `FloatTag`, a list a `ListTag`).
+    pub fn encode_dfu_codec_nbt<H: Host>(
+        &self,
+        codec: &Value,
+        value: &Value,
+        host: &mut H,
+    ) -> Result<DfuCodecResult<Nbt>, NativeError> {
+        let mut outcome: Option<DfuCodecResult<Nbt>> = None;
+        let roots = [codec.clone(), value.clone()];
+        self.with_persistent_runtime(host, &roots, |runtime| {
+            outcome = Some(dfu_codec::encode_value_nbt(runtime, codec, value)?);
             Ok(Value::Void)
         })?;
         Ok(outcome.unwrap_or_else(|| DfuCodecResult::Unmodelled("no encode outcome".into())))
@@ -25380,8 +27232,9 @@ impl NativeJar {
         // persistent class state and resident heap, as an entrypoint and a
         // listener do (`invoke_persistent`), so what one callback writes the
         // next sees, and `<clinit>` runs once.
-        let (static_fields, initialized_classes) = host.persistent_class_state();
+        let (static_fields, initialized_classes) = host.persistent_class_state_shared();
         let (io_paths, io_files, io_file_bytes, io_dirs) = host.persistent_io_state();
+        let unknown_value_markers = host.replace_unknown_value_markers(true);
         let mut runtime = Runtime {
             classes: &self.classes,
             mixin_index: interface_mixins::RuntimeMixinState::from_jar(self, host),
@@ -25437,7 +27290,9 @@ impl NativeJar {
             next_frame_id: 0,
             shape_extraction: None,
             check_shape_probes: false,
+            heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers,
         };
         let resident = runtime.adopt_resident_heap();
         // What the embedder handed over and what it gets back, and everything
@@ -25647,10 +27502,15 @@ impl NativeJar {
             &mut callback_infos,
         )?;
         let cancelled = plan.cancellable && callback_infos.flag(&marker)?;
+        let mut return_value_overridden = false;
         let target_result = if cancelled {
             // A cancelled HEAD injection never reaches the target body; the
-            // woven method returns the descriptor's default instead.
-            Value::default_for(&plan.target.descriptor)
+            // woven method returns the callback's `setReturnValue`, else the
+            // descriptor's default.
+            let (value, overridden) =
+                callback_infos.cancelled_result(&marker, &plan.target.descriptor)?;
+            return_value_overridden = overridden;
+            value
         } else {
             let target_receiver = (!target_method.is_static()).then(|| {
                 receiver
@@ -25672,7 +27532,7 @@ impl NativeJar {
             target_result,
             callback_results: vec![callback_result],
             cancelled,
-            return_value_overridden: false,
+            return_value_overridden,
             matched_invoke_sites: 0,
             matched_anchor_sites: 0,
             skipped_plans: Vec::new(),
@@ -25973,6 +27833,7 @@ impl NativeJar {
         });
         let mut callback_infos = CallbackInfos::new();
         let mut cancelled = false;
+        let mut return_value_overridden = false;
         let mut callback_results = Vec::with_capacity(plans.len());
         let target_result = if first.at == "HEAD" {
             for plan in plans {
@@ -25991,7 +27852,12 @@ impl NativeJar {
                 }
             }
             if cancelled {
-                Value::default_for(&first.target.descriptor)
+                let (value, overridden) = callback_infos.cancelled_result(
+                    &callback_info_marker(&first.target),
+                    &first.target.descriptor,
+                )?;
+                return_value_overridden = overridden;
+                value
             } else {
                 self.invoke_with_callback_infos(
                     &first.target.owner,
@@ -26029,7 +27895,7 @@ impl NativeJar {
             target_result,
             callback_results,
             cancelled,
-            return_value_overridden: false,
+            return_value_overridden,
             matched_invoke_sites: 0,
             matched_anchor_sites: 0,
             skipped_plans: Vec::new(),
@@ -26650,8 +28516,13 @@ impl NativeJar {
                 break;
             }
         }
+        // Assigned when cancelled; the other branch returns its own report.
+        let return_value_overridden;
         let target_result = if cancelled {
-            Value::default_for(&target.descriptor)
+            let (value, overridden) =
+                callback_infos.cancelled_result(&marker, &target.descriptor)?;
+            return_value_overridden = overridden;
+            value
         } else {
             let target_receiver = (!target_method.is_static()).then(|| {
                 receiver
@@ -26723,7 +28594,7 @@ impl NativeJar {
             target_result,
             callback_results: head_results,
             cancelled,
-            return_value_overridden: false,
+            return_value_overridden,
             matched_invoke_sites: 0,
             matched_anchor_sites: 0,
             skipped_plans: gate.skipped,
@@ -27611,7 +29482,7 @@ pub(crate) struct StreamEntry {
     pub(crate) origin: Option<Value>,
 }
 
-struct Runtime<'a, H> {
+struct Runtime<'a, H: Host> {
     classes: &'a BTreeMap<String, ClassFile>,
     /// Each class a jar `@Mixin` targets, with the mixin classes naming it,
     /// built once on first use from `classes` (which this runtime only
@@ -27627,8 +29498,8 @@ struct Runtime<'a, H> {
     host: &'a mut H,
     calls: usize,
     fields: BTreeMap<String, Value>,
-    static_fields: BTreeMap<String, Value>,
-    initialized_classes: std::collections::BTreeSet<String>,
+    static_fields: Arc<BTreeMap<String, Value>>,
+    initialized_classes: Arc<std::collections::BTreeSet<String>>,
     /// The arrays this invocation owns, by key (`host_array.rs`): a `byte[]` compact, every other
     /// array as `Value`s (`array_data.rs`, #274).
     arrays: BTreeMap<String, ArrayData>,
@@ -27750,11 +29621,22 @@ struct Runtime<'a, H> {
     /// host, or when a probe was passed directly); enables
     /// [`Self::check_shape_probe_opcode`] in [`Runtime::invoke_frame`].
     check_shape_probes: bool,
+    heap_flags: u8,
     /// The wall-clock budget this execution honours, checked with
     /// [`BUDGET_CHECK_INSTRUCTIONS`] and in [`Runtime::invoke`].
     budget: &'a ExecutionBudget,
     /// Instructions charged by this invocation, shared by all nested frames.
     instructions: usize,
+    /// Previous `StdHost` marker mode, restored when this runtime is dropped.
+    unknown_value_markers: Option<bool>,
+}
+
+impl<H: Host> Drop for Runtime<'_, H> {
+    fn drop(&mut self) {
+        if let Some(previous) = self.unknown_value_markers {
+            let _ = self.host.replace_unknown_value_markers(previous);
+        }
+    }
 }
 /// A `Class.isAssignableFrom` answer (`Runtime::class_assignable`).
 enum Assignable {
@@ -27779,7 +29661,14 @@ fn declares_field(file: &ClassFile, field: &MethodRef) -> bool {
 
 impl<H: Host> Runtime<'_, H> {
     fn static_field_key(field: &MethodRef) -> String {
-        format!("{}#{}{}", field.owner, field.name, field.descriptor)
+        let mut out = String::with_capacity(
+            field.owner.len() + field.name.len() + field.descriptor.len() + 1,
+        );
+        out.push_str(&field.owner);
+        out.push('#');
+        out.push_str(&field.name);
+        out.push_str(&field.descriptor);
+        out
     }
 
     /// The class that declares `field`, walking the superclass chain the way
@@ -27790,6 +29679,24 @@ impl<H: Host> Runtime<'_, H> {
     /// the symbolic owner would then miss the value the declaring class's
     /// initializer stored, so both a read and a write resolve first.
     fn field_owner(&self, field: &MethodRef) -> String {
+        if let Some(cached) =
+            self.mixin_index
+                .cache
+                .get_field_owner(&field.owner, &field.name, &field.descriptor)
+        {
+            return cached;
+        }
+        let resolved = self.field_owner_uncached(field);
+        self.mixin_index.cache.insert_field_owner(
+            &field.owner,
+            &field.name,
+            &field.descriptor,
+            &resolved,
+        );
+        resolved
+    }
+
+    fn field_owner_uncached(&self, field: &MethodRef) -> String {
         let mut current = field.owner.clone();
         for _ in 0..MAX_SUPERCLASS_WALK {
             let Some(file) = self.class(&current) else {
@@ -27893,9 +29800,9 @@ impl<H: Host> Runtime<'_, H> {
     fn persist_class_state(&mut self) -> Result<(), NativeError> {
         if self
             .host
-            .store_persistent_class_state(
-                self.static_fields.clone(),
-                self.initialized_classes.clone(),
+            .store_persistent_class_state_shared(
+                std::mem::take(&mut self.static_fields),
+                std::mem::take(&mut self.initialized_classes),
             )
             .is_err()
         {
@@ -27913,10 +29820,10 @@ impl<H: Host> Runtime<'_, H> {
     /// empty just like a fresh filesystem sandbox.
     fn persist_io_state(&mut self) -> Result<(), NativeError> {
         self.host.store_persistent_io_state(
-            self.io_paths.clone(),
-            self.io_files.clone(),
-            self.io_file_bytes.clone(),
-            self.io_dirs.clone(),
+            std::mem::take(&mut self.io_paths),
+            std::mem::take(&mut self.io_files),
+            std::mem::take(&mut self.io_file_bytes),
+            std::mem::take(&mut self.io_dirs),
         )
     }
 
@@ -27992,7 +29899,10 @@ impl<H: Host> Runtime<'_, H> {
                 let cancelled = self.callback_infos.flag(&owned)?;
                 Ok(Some(Value::Int(i32::from(cancelled))))
             }
+            // sponge-mixin 0.17.5's `CallbackInfoReturnable.setReturnValue`: `super.cancel()`,
+            // then the value, so a `HEAD` callback that only sets a value cancels the target too.
             ("setReturnValue", "(Ljava/lang/Object;)V") => {
+                self.callback_infos.cancel(&owned)?;
                 self.callback_infos
                     .set_return(&owned, args.first().cloned().unwrap_or(Value::Ref(None)))?;
                 Ok(Some(Value::Void))
@@ -28073,6 +29983,20 @@ impl<H: Host> Runtime<'_, H> {
             // A cancel() at an invoke site suppresses that call and, like the
             // HEAD chain, the callbacks after it at the same site.
             if entry.cancellable && self.callback_infos.flag(marker)? {
+                // sponge-mixin 0.17.5 returns from the whole target on any cancel of a
+                // cancellable injector (`injectCancellationCode` -> `injectReturnCode`), with
+                // `setReturnValue`'s value or the descriptor's default; the rest of the body
+                // never runs. A suppressed call, the model here, runs it: counted.
+                let what = if self.callback_infos.state(marker)?.returned.is_some() {
+                    "setReturnValue"
+                } else {
+                    "cancel"
+                };
+                self.host.unknown_operand_call(&MethodRef {
+                    owner: entry.callback.owner.clone(),
+                    name: format!("{} <{what} at INVOKE>", entry.callback.name),
+                    descriptor: entry.callback.descriptor.clone(),
+                })?;
                 return Ok(true);
             }
         }
@@ -28446,13 +30370,13 @@ impl<H: Host> Runtime<'_, H> {
                         let mut descriptors = entry.base_descriptors.clone();
                         if is_write {
                             args.push(value.cloned().unwrap_or(Value::Ref(None)));
-                            descriptors.push(field.descriptor.clone());
+                            descriptors.push(field.descriptor.to_string());
                         }
                         let expected = if redirect {
                             if is_write {
                                 "V".to_owned()
                             } else {
-                                field.descriptor.clone()
+                                field.descriptor.to_string()
                             }
                         } else {
                             "V".to_owned()
@@ -28695,12 +30619,15 @@ impl<H: Host> Runtime<'_, H> {
                         {
                             self.host.get_field(receiver, &target)?
                         } else {
-                            self.host.get_static(&target)?
+                            self.host_static_field(&target)?
                         };
                         if value != Value::Ref(None) {
                             if plan.static_target {
-                                self.static_fields
-                                    .insert(Self::static_field_key(&target), value.clone());
+                                {
+                                    self.fields.remove(reachable_taint::STATICS_SCANNED);
+                                    Arc::make_mut(&mut self.static_fields)
+                                }
+                                .insert(Self::static_field_key(&target), value.clone());
                             } else if let Some(key) =
                                 receiver.and_then(|receiver| instance_field_key(receiver, &target))
                             {
@@ -28723,8 +30650,11 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 let value = args.first().cloned().unwrap_or(Value::Void);
                 if plan.static_target {
-                    self.static_fields
-                        .insert(Self::static_field_key(&target), value);
+                    {
+                        self.fields.remove(reachable_taint::STATICS_SCANNED);
+                        Arc::make_mut(&mut self.static_fields)
+                    }
+                    .insert(Self::static_field_key(&target), value);
                 } else if let Some(key) =
                     receiver.and_then(|receiver| instance_field_key(receiver, &target))
                 {
@@ -28774,9 +30704,15 @@ impl<H: Host> Runtime<'_, H> {
         desc: &str,
         at: usize,
     ) -> Result<(Value, bool), NativeError> {
-        let field = MethodRef {
-            owner: self.field_owner(symbolic),
-            ..symbolic.clone()
+        let resolved_owner = self.field_owner(symbolic);
+        let field: std::borrow::Cow<'_, MethodRef> = if resolved_owner == symbolic.owner {
+            std::borrow::Cow::Borrowed(symbolic)
+        } else {
+            std::borrow::Cow::Owned(MethodRef {
+                owner: resolved_owner,
+                name: symbolic.name.clone(),
+                descriptor: symbolic.descriptor.clone(),
+            })
         };
         // `merged`: the declaring mixin of a static Mixin moved onto its target.
         let (target, init, merged) = match self.resolve_static_shadow(&field) {
@@ -28786,10 +30722,10 @@ impl<H: Host> Runtime<'_, H> {
             }
             interface_mixins::StaticShadowResolution::Resolved { target, .. } => {
                 let init = target.owner.clone();
-                (target, init, None)
+                (std::borrow::Cow::Owned(target), init, None)
             }
             interface_mixins::StaticShadowResolution::Merged { slot, init, .. } => {
-                (slot, init.clone(), Some(init))
+                (std::borrow::Cow::Owned(slot), init.clone(), Some(init))
             }
             interface_mixins::StaticShadowResolution::Unresolved => {
                 self.host.unknown_operand_call(&field)?;
@@ -28836,7 +30772,7 @@ impl<H: Host> Runtime<'_, H> {
                             self.static_constant(&target.owner, &target.name, &target.descriptor)?
                                 .unwrap_or_else(|| Value::default_for(&target.descriptor))
                         }
-                        None => self.host.get_static(&target)?,
+                        None => self.host_static_field(&target)?,
                     }
                 }
             }
@@ -28929,8 +30865,11 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(());
         }
         if !through_shadow || self.has_class(&target.owner) {
-            self.static_fields
-                .insert(Self::static_field_key(&target), value);
+            {
+                self.fields.remove(reachable_taint::STATICS_SCANNED);
+                Arc::make_mut(&mut self.static_fields)
+            }
+            .insert(Self::static_field_key(&target), value);
         } else if self.host.defers_game_field_write_check() {
             return Err(NativeError::Metadata(format!(
                 "game hook callback writes the game's static field {}#{} through @Shadow, which the host does not apply",
@@ -28951,6 +30890,18 @@ impl<H: Host> Runtime<'_, H> {
         receiver: &Value,
         r: &MethodRef,
     ) -> Result<Value, NativeError> {
+        let before = self.host.counted_unknown_calls();
+        let result = self.read_instance_field_value(receiver, r);
+        self.finish_host_call(r, before, &[], result)
+    }
+
+    #[inline(never)]
+    fn read_instance_field_value(
+        &mut self,
+        receiver: &Value,
+        r: &MethodRef,
+    ) -> Result<Value, NativeError> {
+        refuse_unknown_value(receiver)?;
         if *receiver == Value::Ref(None) {
             return Err(null_checks::read_field_on_null(r));
         }
@@ -28980,6 +30931,8 @@ impl<H: Host> Runtime<'_, H> {
         r: &MethodRef,
         value: Value,
     ) -> Result<(), NativeError> {
+        refuse_unknown_value(receiver)?;
+        self.fields.remove(reachable_taint::STATICS_SCANNED);
         if *receiver == Value::Ref(None) {
             return Err(null_checks::assign_field_on_null(r));
         }
@@ -29141,17 +31094,56 @@ impl<H: Host> Runtime<'_, H> {
         (owner, name, descriptor): (&str, &str, &str),
         args: &[Value],
     ) -> Result<Value, NativeError> {
-        self.call_virtual(
+        let counted = self.host.counted_unknown_calls();
+        let answer = self.call_virtual(
             crate::runtime::jdk_call::Site::Interface,
             owner,
             name,
             descriptor,
             side,
             args,
-        )
+        )?;
+        // `and`/`or`/`negate` over a `Pattern.asPredicate()` whose `test` was
+        // counted does not combine the host's neutral `false`.
+        self.stop_at_counted_pattern_test(side, counted)?;
+        Ok(answer)
     }
 
+    #[inline(never)]
     fn invoke_callback(
+        &mut self,
+        marker: &Value,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        // External method references can call the host directly, without a
+        // bytecode call-site frame. Their target, rather than the SAM member,
+        // is what gets counted. Jar bodies visit their own opaque boundaries.
+        let external = callback_marker::lambda_of(marker)
+            .map(|callback| callback.target)
+            .filter(|target| {
+                self.class(&target.owner).is_none()
+                    || self
+                        .member_owner(&target.owner, &target.name, &target.descriptor)
+                        .is_none_or(|(_, jar_body)| !jar_body)
+            });
+        let before = self.host.counted_unknown_calls();
+        let answer = self.invoke_callback_body(marker, args);
+        if self.host.counted_unknown_calls() == before
+            && args
+                .iter()
+                .any(|v| matches!(v, Value::Host(_) | Value::Ref(Some(_))))
+        {
+            self.fields.remove(reachable_taint::STATICS_SCANNED);
+        }
+        if let Some(target) = external
+            && self.host.counted_unknown_calls() > before
+        {
+            self.taint_counted_reachable(&target, Some(marker), args);
+        }
+        answer
+    }
+
+    fn invoke_callback_body(
         &mut self,
         marker: &Value,
         args: &[Value],
@@ -29264,6 +31256,12 @@ impl<H: Host> Runtime<'_, H> {
             // so this comes before the receiver split below.
             if callback.target.name == "<init>" {
                 method_ref_null_check(&callback.target.descriptor, None, &values)?;
+                // `REF_newInvokeSpecial` has the same linkage-time argument
+                // adaptation as every other LambdaMetafactory target.  A
+                // `Function<Integer, List<?>>` constructor reference reaches
+                // this host path with an erased boxed argument, while the
+                // constructor itself declares `(I)V`.
+                jdk_model::unbox_for_descriptor(&callback.target.descriptor, &mut values);
                 // `String::new` over a `char[]`/`int[]` builds its text; any
                 // other `String::new` is counted (`string_constructors.rs`).
                 if let Some(text) = string_constructors::build(self, &callback.target, &values)? {
@@ -29282,8 +31280,16 @@ impl<H: Host> Runtime<'_, H> {
                 if builder.is_none()
                     && string_constructors::count(self, &callback.target)?.is_none()
                 {
+                    let token =
+                        self.mod_count_before(&callback.target, 0xb7, Some(&object), &values)?;
+                    if let Some(answer) = token.as_ref().and_then(|token| token.answer.clone()) {
+                        return Ok(Some(answer));
+                    }
                     self.host
                         .invoke_instance(&callback.target, &object, &values)?;
+                    if let Some(token) = token {
+                        self.mod_count_after(token, &Value::Void)?;
+                    }
                 } else if builder.is_none()
                     && callback.target.owner == "java/lang/String"
                     && let Some(key) = jar_object::object_key(&object)
@@ -29297,6 +31303,12 @@ impl<H: Host> Runtime<'_, H> {
             };
             let (receiver, mut rest) = (receiver.clone(), rest.to_vec());
             method_ref_null_check(&callback.target.descriptor, Some(&receiver), &rest)?;
+            if self.has_any_uncertain_collection()
+                && let Some(value) =
+                    self.count_uncertain_bound_callback(&callback.target, &receiver, &rest)?
+            {
+                return Ok(Some(value));
+            }
             // A bound reference to a functional interface's method on a
             // callback (`Supplier n = it::next; n::get`, any depth): the
             // receiver's own body, exactly what the direct call `n.get()`
@@ -29452,6 +31464,12 @@ impl<H: Host> Runtime<'_, H> {
             )? {
                 return Ok(Some(value));
             }
+            // `Base64.getEncoder()::encodeToString`, `Base64.Decoder::decode`: the encoder's
+            // or decoder's own model, as the direct call runs it (`jdk_base64.rs`).
+            if let Some(value) = jdk_base64::invoke(self, &callback.target, Some(&receiver), &rest)?
+            {
+                return Ok(Some(value));
+            }
             if let Some(value) =
                 dfu_codec::runtime_instance_call(self, &callback.target, Some(&receiver), &rest)?
             {
@@ -29602,6 +31620,17 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(Some(value));
         }
         if r.name == "filter" {
+            // A `Pattern.asPredicate()` is a host handle, not a callback: its
+            // `test` runs as `removeIf`'s does, and one the runtime cannot
+            // answer stops the `filter` rather than empty the `Optional`.
+            if host_jdk_constant::predicate_text(callback).is_some() {
+                let holds = self.predicate_holds(callback, &value)?;
+                return Ok(Some(if holds {
+                    receiver.clone()
+                } else {
+                    empty_optional()
+                }));
+            }
             let Some(result) = self.invoke_callback(callback, std::slice::from_ref(&value))? else {
                 return Ok(None);
             };
@@ -29719,6 +31748,9 @@ impl<H: Host> Runtime<'_, H> {
                 declaring = Some(current.clone());
                 break;
             }
+            if file.super_name.is_empty() || file.super_name == current {
+                break;
+            }
             current = file.super_name.clone();
         }
         if let Some(owner) = declaring {
@@ -29761,7 +31793,13 @@ impl<H: Host> Runtime<'_, H> {
     /// The result is opaque too: retaining its allocation key makes every later
     /// attempt to turn it into text count rather than printing the key.
     pub(crate) fn counted_unknown(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
+        let before = self.host.counted_unknown_calls();
         let mut value = self.host.unknown_operand_call(r)?;
+        if self.host.counted_unknown_calls() != before
+            && result_descriptor(&r.descriptor).starts_with(['L', '['])
+        {
+            return Ok(unknown_value(r));
+        }
         // Unknown reference-returning calls use null as the host's neutral
         // answer. A derived String remains a live opaque object in Java, so
         // give it a fresh allocation key for subsequent counted uses.
@@ -29772,6 +31810,21 @@ impl<H: Host> Runtime<'_, H> {
             self.counted_strings.insert(key.to_owned());
         }
         Ok(value)
+    }
+
+    /// `ldc`/`ldc_w` of the constant at `pool[index]`.
+    ///
+    /// A `String` constant over a lone surrogate (`Cp::LossyString`) is text
+    /// a Rust `String` cannot hold, and U+FFFD is not what Java has: its
+    /// `hashCode`, `charAt`, `length` and `equals` all differ (#447). Each
+    /// load is counted as a `String.ldc` unknown call and answers a counted
+    /// `String`, which counts on every later use like the result of a counted
+    /// constructor (#423).
+    fn load_constant(&mut self, pool: &[Cp], index: u16) -> Result<Value, NativeError> {
+        if matches!(pool.get(index as usize), Some(Cp::LossyString)) {
+            return self.counted_unknown(&lossy_string_constant_call());
+        }
+        constant_value(pool, index)
     }
 
     pub(crate) fn contains_counted_string_deep(&self, value: &Value) -> bool {
@@ -29806,6 +31859,13 @@ impl<H: Host> Runtime<'_, H> {
     /// A new object of `class`: a [`HostKind::JarObject`] handle keyed by a
     /// fresh allocation number (`jar_object.rs`).
     fn new_object(&mut self, class: &str) -> Value {
+        // A `Random` a constructor reference or reflection makes is the host's model too, as one
+        // `new` makes is: numbered by this allocator, so neither kind takes the other's key.
+        if random_source::is_java_random(class)
+            && let Some(value) = self.host.random_new(class, &mut self.next_object)
+        {
+            return value;
+        }
         let key = self.new_object_key(class);
         if render_math::is_class(class) {
             self.host.register_render_handle(&key);
@@ -29823,10 +31883,255 @@ impl<H: Host> Runtime<'_, H> {
 
     /// A fresh allocation key `class#n`, for a model whose object is a handle
     /// of its own kind (an executor, a cache builder) kept under the key.
+    ///
+    /// `usize::MAX` is never handed out: it marks the numbers as exhausted. A model allocating
+    /// past it gets that number, counted, and the call fails where it returns
+    /// ([`Self::refuse_exhausted_allocations`]); a jar `new` is refused before it allocates
+    /// ([`Self::allocate_new`]).
     fn new_object_key(&mut self, class: &str) -> String {
-        let key = format!("{class}#{}", self.next_object);
-        self.next_object = self.next_object.saturating_add(1);
-        key
+        format!("{class}#{}", self.new_object_number(class))
+    }
+
+    /// A fresh number from the heap's allocator for an object of `class` whose handle is not
+    /// keyed `class#n` (a config builder, a `ServiceLoader`, a `Field` copy): one counter
+    /// numbers every object the jar can see, so no two share a number, and running out is
+    /// counted by name ([`Self::new_object_key`]'s rule) instead of saturating on one number
+    /// for all of them (#669). Never truncate it: after a game hook the numbers start at
+    /// `1 << 40` (`game_hooks.rs`), past every `i32`.
+    pub(crate) fn new_object_number(&mut self, class: &str) -> usize {
+        let number = self.next_object;
+        if number == usize::MAX {
+            self.host.note_allocation_numbers_exhausted(class);
+        } else {
+            self.next_object = number + 1;
+        }
+        number
+    }
+
+    /// Host models cannot inspect an opaque argument. Forward it through a
+    /// counted boundary before any model can branch, throw or commit effects.
+    /// Jar bodies may forward it through bytecode until an observing opcode.
+    #[inline(never)]
+    #[cold]
+    fn dispatch_unknown_arguments(
+        &mut self,
+        r: &MethodRef,
+        opcode: u8,
+        receiver: Option<&Value>,
+        args: &[Value],
+        stack: &mut Vec<Value>,
+    ) -> Result<bool, NativeError> {
+        let opaque_argument = args.iter().any(is_unknown_value);
+        if !opaque_argument
+            && (!unknown_observation::observes(r) || !self.host.has_unknown_values())
+        {
+            return Ok(false);
+        }
+        // Resolution errors belong to the invocation's normal Java catch
+        // path. This preliminary check must not throw them outside it.
+        let Ok(selected_jar_body) = self.jvm_selected_jar_body(r, opcode, receiver) else {
+            return Ok(false);
+        };
+        if selected_jar_body.is_some()
+            || self
+                .dispatch_owner(r, opcode, receiver)
+                .is_some_and(|(owner, jar)| {
+                    jar && !self.host.models_class(&owner)
+                        && !jvm_dispatch::library_modelled(&owner)
+                        && self
+                            .class(&owner)
+                            .and_then(|class| class.method(&r.name, &r.descriptor))
+                            .is_some_and(|method| method.code.is_some())
+                })
+        {
+            return Ok(false);
+        }
+        if opaque_argument {
+            self.host.note_unknown_values();
+        }
+        unknown_observation::check(&mut *self.host, r, receiver, args)?;
+        self.check_unknown_array_observation(r, receiver, args)?;
+        if !opaque_argument {
+            return Ok(false);
+        }
+        // A modelled primitive predicate must not turn an opaque reference
+        // into a neutral boolean or integer that bytecode can branch on.
+        if (self.host.models_class(&r.owner) || jvm_dispatch::library_modelled(&r.owner))
+            && !return_desc(&r.descriptor).starts_with(['L', '[', 'V'])
+            && !(r.name == "add"
+                && receiver.is_some_and(|value| {
+                    self.host_collection_kind(value) == Some(object_methods::CollectionKind::List)
+                }))
+        {
+            refuse_unknown_values(args)?;
+        }
+        self.calls += 1;
+        self.host.unknown_operand_call(r)?;
+        if matches!(
+            r.owner.as_str(),
+            "java/lang/StringBuilder" | "java/lang/StringBuffer"
+        ) && let Some(key) = receiver.and_then(jar_object::object_key)
+        {
+            self.counted_strings.insert(key.to_owned());
+        }
+        for value in receiver.into_iter().chain(args) {
+            if self.host_collection_kind(value).is_some() {
+                self.mark_collection_uncertain(value);
+            }
+        }
+        self.post_dispatch_counted_taint(r, false, true, receiver, args, &Value::Void);
+        if return_desc(&r.descriptor) != "V" {
+            stack.push(if return_desc(&r.descriptor).starts_with(['L', '[']) {
+                unknown_value(r)
+            } else {
+                Value::default_for(&r.descriptor)
+            });
+        }
+        Ok(true)
+    }
+
+    #[inline(never)]
+    #[cold]
+    fn check_unknown_array_observation(
+        &self,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<(), NativeError> {
+        if !(self.host.models_class(&r.owner) || jvm_dispatch::library_modelled(&r.owner))
+            || !unknown_observation::observes_values(r, receiver)
+            || !self.host.has_unknown_values()
+        {
+            return Ok(());
+        }
+        for value in receiver.into_iter().chain(args) {
+            unknown_observation::value_with_arrays(&*self.host, value, |array| {
+                let data = self.arrays.get(host_array::array_key(array)?)?;
+                data.may_contain_unknown()
+                    .then(|| data.values().into_owned())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Runtime models sometimes discard an unknown call's answer and build a
+    /// neutral collection, codec or text themselves. Preserve the actual
+    /// counted call's provenance at their common return boundary too.
+    #[inline(never)]
+    #[cold]
+    fn mark_counted_dispatch_result(
+        &self,
+        r: &MethodRef,
+        jar_body: bool,
+        before: usize,
+        value: Value,
+    ) -> Value {
+        if !jar_body
+            && !is_unknown_value(&value)
+            && result_descriptor(&r.descriptor).starts_with(['L', '['])
+            && let Some(call) = self.host.counted_reference_call_since(before)
+            && call == *r
+        {
+            return unknown_value(&call);
+        }
+        // A custom Host may report counts without StdHost's provenance mode.
+        // Treat its reference result as opaque rather than expose a neutral value.
+        if !jar_body
+            && !is_unknown_value(&value)
+            && self.unknown_value_markers.is_none()
+            && result_descriptor(&r.descriptor).starts_with(['L', '['])
+            && self.host.counted_unknown_calls() != before
+            && self.host.counted_reference_call_since(before).is_none()
+        {
+            return unknown_value(r);
+        }
+        value
+    }
+
+    /// Preserve a counted host result's reference provenance, including when
+    /// a host implementation counts without using StdHost::unknown_host_call.
+    /// Primitive placeholders retain the existing counted neutral behavior.
+    #[inline(never)]
+    fn finish_host_call(
+        &mut self,
+        r: &MethodRef,
+        before: usize,
+        unknown_args: &[Value],
+        result: Result<Value, NativeError>,
+    ) -> Result<Value, NativeError> {
+        let result = result?;
+        if is_unknown_value(&result) {
+            return Ok(result);
+        }
+        if self.host.counted_unknown_calls() != before
+            && result_descriptor(&r.descriptor).starts_with(['L', '['])
+        {
+            if let Some(call) = self.host.counted_reference_call_since(before) {
+                return Ok(unknown_value(&call));
+            }
+            if self.unknown_value_markers.is_none() {
+                return Ok(unknown_value(r));
+            }
+        }
+        refuse_unknown_values(unknown_args)?;
+        Ok(result)
+    }
+
+    #[inline(never)]
+    fn invoke_host_static(&mut self, r: &MethodRef, args: &[Value]) -> Result<Value, NativeError> {
+        let before = self.host.counted_unknown_calls();
+        if let Some(answer) = self
+            .host
+            .allocating_call(r, None, args, &mut self.next_object)
+        {
+            return self.finish_host_call(r, before, args, answer);
+        }
+        let result = self.host.invoke(r, args);
+        self.finish_host_call(r, before, args, result)
+    }
+
+    /// A `getstatic` the runtime hands the host's models: first with this heap's allocator, for
+    /// a constant a model makes on first read (`Host::allocating_static_field`, #669), else the
+    /// plain read.
+    #[inline(never)]
+    fn host_static_field(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
+        let before = self.host.counted_unknown_calls();
+        if let Some(answer) = self.host.allocating_static_field(r, &mut self.next_object) {
+            return self.finish_host_call(r, before, &[], answer);
+        }
+        let result = self.host.get_static(r);
+        self.finish_host_call(r, before, &[], result)
+    }
+
+    /// The `new` opcode's object: the host's model of `class` or a jar object, refused once
+    /// the allocation numbers are exhausted (never one number for two objects). Out of
+    /// `invoke_frame`, whose frame `fixture_deep_recursion` bounds.
+    #[inline(never)]
+    fn allocate_new(&mut self, class: &str) -> Result<Value, NativeError> {
+        if self.next_object == usize::MAX {
+            self.host.note_allocation_numbers_exhausted(class);
+            return Err(Self::allocations_exhausted(class));
+        }
+        Ok(match self.host.random_new(class, &mut self.next_object) {
+            Some(value) => value,
+            None => self.new_object(class),
+        })
+    }
+
+    /// Fail a call that starts or returns with the heap's allocation numbers exhausted
+    /// (`usize::MAX`, see [`Self::new_object_key`]): a collection that found a key numbered at
+    /// the top moved the heap's next number there, and no object can be numbered after it.
+    /// Fatal for the host: every later call adopts the same heap and fails here too.
+    #[inline(never)]
+    fn refuse_exhausted_allocations(&self, class: &str) -> Result<(), NativeError> {
+        if self.next_object == usize::MAX {
+            return Err(Self::allocations_exhausted(class));
+        }
+        Ok(())
+    }
+
+    fn allocations_exhausted(class: &str) -> NativeError {
+        allocation_numbers_exhausted(class)
     }
 
     /// Resolve `Class.forName` against the running jar's classes and the
@@ -30026,6 +32331,21 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     pub(crate) fn class_is_instance(&self, name: &str, wanted: &str) -> bool {
+        let class_name = jar_object::marker_class_or_text(name);
+        if class_name == wanted {
+            return true;
+        }
+        if let Some(cached) = self.mixin_index.cache.get_instance_of(class_name, wanted) {
+            return cached;
+        }
+        let answer = self.class_is_instance_uncached(class_name, wanted);
+        self.mixin_index
+            .cache
+            .insert_instance_of(class_name, wanted, answer);
+        answer
+    }
+
+    pub(crate) fn class_is_instance_uncached(&self, name: &str, wanted: &str) -> bool {
         let mut current = jar_object::marker_class_or_text(name).to_owned();
         for _ in 0..MAX_SUPERCLASS_WALK {
             if current == wanted {
@@ -30042,7 +32362,7 @@ impl<H: Host> Runtime<'_, H> {
                     .unwrap_or_else(|| jar_throwables::throwable_is_instance(&current, wanted));
             };
             if file
-                .interface_names()
+                .interfaces()
                 .iter()
                 .any(|interface| interface == wanted || self.interface_extends(interface, wanted))
             {
@@ -30186,6 +32506,24 @@ impl<H: Host> Runtime<'_, H> {
     /// `super_class` is always `Object`), so the walk is breadth first over
     /// those, bounded by [`MAX_SUPERCLASS_WALK`] interfaces.
     fn interface_extends(&self, interface: &str, wanted: &str) -> bool {
+        if interface == wanted {
+            return true;
+        }
+        if let Some(cached) = self
+            .mixin_index
+            .cache
+            .get_interface_extends(interface, wanted)
+        {
+            return cached;
+        }
+        let answer = self.interface_extends_uncached(interface, wanted);
+        self.mixin_index
+            .cache
+            .insert_interface_extends(interface, wanted, answer);
+        answer
+    }
+
+    pub(crate) fn interface_extends_uncached(&self, interface: &str, wanted: &str) -> bool {
         let mut queue = std::collections::VecDeque::from([interface.to_owned()]);
         let mut seen = std::collections::BTreeSet::new();
         while let Some(current) = queue.pop_front() {
@@ -30196,7 +32534,7 @@ impl<H: Host> Runtime<'_, H> {
                 continue;
             }
             if let Some(file) = self.class(&current) {
-                queue.extend(file.interface_names());
+                queue.extend(file.interfaces().iter().cloned());
             } else if current.starts_with("java/")
                 && host_ref::ClassHierarchy::is_instance(&host_ref::JdkHierarchy, &current, wanted)
                     == Some(true)
@@ -30360,7 +32698,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 let mut values = self.array(&array)?.into_owned();
                 let sorted = self.sort_in_place(&mut values, &comparator);
-                if let Some(data) = self.arrays.get_mut(&key) {
+                if let Some(data) = self.array_data_mut(&key) {
                     for (index, value) in values.into_iter().enumerate() {
                         if !data.store(index, value) {
                             return Ok(None);
@@ -30498,7 +32836,7 @@ impl<H: Host> Runtime<'_, H> {
                 {
                     self.check_array_store(array, &value)?;
                 }
-                if let Some(data) = self.arrays.get_mut(key) {
+                if let Some(data) = self.array_data_mut(key) {
                     if from == 0 && to == len {
                         if !data.fill(value) {
                             return Ok(None);
@@ -30720,8 +33058,7 @@ impl<H: Host> Runtime<'_, H> {
                     _ => value,
                 };
                 let stored = self
-                    .arrays
-                    .get_mut(marker)
+                    .array_data_mut(marker)
                     .ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?
@@ -30746,8 +33083,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 let value = Value::Int(expect_int(r, StdHost::argument(r, args, 2)?)?);
                 let stored = self
-                    .arrays
-                    .get_mut(marker)
+                    .array_data_mut(marker)
                     .ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?
@@ -30773,8 +33109,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 let value = Value::Int(expect_int(r, StdHost::argument(r, args, 2)?)? & 1);
                 let stored = self
-                    .arrays
-                    .get_mut(marker)
+                    .array_data_mut(marker)
                     .ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?
@@ -30803,8 +33138,7 @@ impl<H: Host> Runtime<'_, H> {
                     _ => return Err(argument_type_mismatch()),
                 };
                 let stored = self
-                    .arrays
-                    .get_mut(marker)
+                    .array_data_mut(marker)
                     .ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?
@@ -30826,8 +33160,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 let value = Value::Int(expect_int(r, StdHost::argument(r, args, 2)?)?);
                 let stored = self
-                    .arrays
-                    .get_mut(marker)
+                    .array_data_mut(marker)
                     .ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?
@@ -30856,8 +33189,7 @@ impl<H: Host> Runtime<'_, H> {
                     _ => return Err(argument_type_mismatch()),
                 };
                 let stored = self
-                    .arrays
-                    .get_mut(marker)
+                    .array_data_mut(marker)
                     .ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?
@@ -30894,6 +33226,9 @@ impl<H: Host> Runtime<'_, H> {
         receiver: Option<&Value>,
         args: &[Value],
     ) -> Result<Option<Value>, NativeError> {
+        if let Some(counted) = self.count_refused_reflective_member_load(r, receiver, args)? {
+            return Ok(Some(counted));
+        }
         if let Some(value) = self.invoke_enum_value_of(r, args)? {
             return Ok(Some(value));
         }
@@ -31207,8 +33542,8 @@ impl<H: Host> Runtime<'_, H> {
                         .map(|field| {
                             (
                                 class.clone(),
-                                field.name.clone(),
-                                field.descriptor.clone(),
+                                field.name.to_string(),
+                                field.descriptor.to_string(),
                                 field.access,
                             )
                         })
@@ -31270,8 +33605,8 @@ impl<H: Host> Runtime<'_, H> {
                         .map(|method| {
                             (
                                 class.clone(),
-                                method.name.clone(),
-                                method.descriptor.clone(),
+                                method.name.to_string(),
+                                method.descriptor.to_string(),
                             )
                         })
                         .collect::<Vec<_>>()
@@ -31541,7 +33876,7 @@ impl<H: Host> Runtime<'_, H> {
                         file.fields
                             .iter()
                             .find(|field| field.name == name)
-                            .map(|field| (field.descriptor.clone(), field.access))
+                            .map(|field| (field.descriptor.to_string(), field.access))
                     })
                 });
             let (descriptor, access) =
@@ -31584,7 +33919,11 @@ impl<H: Host> Runtime<'_, H> {
                     let value = coerce_argument(&descriptor, &value).unwrap_or(value);
                     let value = declared_value(&descriptor, value);
                     if access & 8 != 0 {
-                        self.static_fields.insert(key, value);
+                        {
+                            self.fields.remove(reachable_taint::STATICS_SCANNED);
+                            Arc::make_mut(&mut self.static_fields)
+                        }
+                        .insert(key, value);
                     } else {
                         self.fields.insert(key, value);
                     }
@@ -31792,7 +34131,7 @@ impl<H: Host> Runtime<'_, H> {
                     .find(|candidate| {
                         candidate.name == name && arg_count(&candidate.descriptor) == 0
                     })
-                    .map(|candidate| candidate.descriptor.clone())
+                    .map(|candidate| candidate.descriptor.to_string())
             });
         }
         let mut descriptor = String::from("(");
@@ -31808,7 +34147,7 @@ impl<H: Host> Runtime<'_, H> {
                         .find(|candidate| {
                             candidate.name == name && candidate.descriptor.starts_with(&descriptor)
                         })
-                        .map(|candidate| candidate.descriptor.clone())
+                        .map(|candidate| candidate.descriptor.to_string())
                 })
                 .unwrap_or(descriptor),
         )
@@ -31855,7 +34194,7 @@ impl<H: Host> Runtime<'_, H> {
             return Some(Some(annotation));
         }
         let mut superclass = file.super_name.clone();
-        while superclass != "java/lang/Object" {
+        while !superclass.is_empty() && superclass != "java/lang/Object" {
             let file = self.class(&superclass)?;
             if let Some(annotation) = visible(&file.annotations) {
                 return Some(
@@ -31890,7 +34229,7 @@ impl<H: Host> Runtime<'_, H> {
             .map(|annotation| annotation.descriptor.clone())
             .collect();
         let mut superclass = file.super_name.clone();
-        while superclass != "java/lang/Object" {
+        while !superclass.is_empty() && superclass != "java/lang/Object" {
             let file = self.class(&superclass)?;
             for annotation in file
                 .annotations
@@ -31960,7 +34299,7 @@ impl<H: Host> Runtime<'_, H> {
                     .iter()
                     .find(|field| field.name == name)?
                     .descriptor
-                    .clone(),
+                    .to_string(),
             };
             return Some(file.field_annotations(name, &descriptor));
         }
@@ -32044,8 +34383,18 @@ impl<H: Host> Runtime<'_, H> {
         {
             return Some(self.new_array_value(&format!("[L{};", r.owner), values));
         }
-        if let Some(values) = crate::runtime::entity_registration::enum_values(&r.owner) {
-            return Some(self.new_array_value(&format!("[L{};", r.owner), values));
+        // A model whose constants are jar objects numbered by the heap (`MobCategory`, #669).
+        // Out of numbers, nothing is made: the frame fails where it returns
+        // (`refuse_exhausted_allocations`), so no answer is given here.
+        match self
+            .host
+            .allocating_enum_values(&r.owner, &mut self.next_object)
+        {
+            Some(Ok(values)) => {
+                return Some(self.new_array_value(&format!("[L{};", r.owner), values));
+            }
+            Some(Err(_)) => return None,
+            None => {}
         }
         if let Some(values) = crate::runtime::vanilla_values::enum_values(r) {
             return Some(self.new_array_value(&format!("[L{};", r.owner), values));
@@ -34128,7 +36477,11 @@ impl<H: Host> Runtime<'_, H> {
                                 }
                             } else {
                                 let count = length.min(remaining);
-                                if let Some(data) = self.arrays.get_mut(array) {
+                                if let Some(data) = crate::runtime::array_data::for_write(
+                                    &mut self.arrays,
+                                    &mut self.fields,
+                                    array,
+                                ) {
                                     for (index, byte) in
                                         file_bytes[*position..*position + count].iter().enumerate()
                                     {
@@ -34239,7 +36592,7 @@ impl<H: Host> Runtime<'_, H> {
                             bytes.len()
                         };
                         let count = length.min(bytes.len());
-                        if let Some(data) = self.arrays.get_mut(&array) {
+                        if let Some(data) = self.array_data_mut(&array) {
                             for index in 0..count {
                                 data.store(
                                     offset + index,
@@ -34798,6 +37151,7 @@ impl<H: Host> Runtime<'_, H> {
                 r.descriptor.as_str(),
                 "(Ljava/io/Reader;)V" | "(Ljava/io/InputStream;)V"
             )
+            || receiver.is_some_and(|v| self.uncertain_identity_root(v, r).is_some())
         {
             return Ok(None);
         }
@@ -35402,6 +37756,26 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     fn member_owner(&self, class: &str, name: &str, descriptor: &str) -> Option<(String, bool)> {
+        if let Some(cached) = self
+            .mixin_index
+            .cache
+            .get_member_owner(class, name, descriptor)
+        {
+            return cached;
+        }
+        let answer = self.member_owner_uncached(class, name, descriptor);
+        self.mixin_index
+            .cache
+            .insert_member_owner(class, name, descriptor, answer.clone());
+        answer
+    }
+
+    fn member_owner_uncached(
+        &self,
+        class: &str,
+        name: &str,
+        descriptor: &str,
+    ) -> Option<(String, bool)> {
         let mut current = class.to_owned();
         let mut chain = Vec::new();
         for _ in 0..MAX_SUPERCLASS_WALK {
@@ -35427,6 +37801,14 @@ impl<H: Host> Runtime<'_, H> {
                 return Some((current, true));
             }
             chain.push(current.clone());
+            if file.super_name.is_empty() {
+                if let jvm_dispatch::DefaultSelection::Jar(owner) =
+                    self.maximally_specific_default(&chain, None, name, descriptor)
+                {
+                    return Some((owner, true));
+                }
+                return Some((current, false));
+            }
             current = file.super_name.clone();
         }
         None
@@ -35642,17 +38024,29 @@ impl<H: Host> Runtime<'_, H> {
         receiver: &Value,
         args: &[Value],
     ) -> Result<Value, NativeError> {
+        refuse_unknown_value(receiver)?;
+        let before = self.host.counted_unknown_calls();
         // A `Matcher` call that reaches the host unanswered may have moved the
         // matcher: its position is no longer known (`regex_matcher.rs`).
         regex_matcher::note_host_call(r, receiver);
+        // A model whose answer is a new jar object takes its number from this heap (#669).
+        if let Some(answer) =
+            self.host
+                .allocating_call(r, Some(receiver), args, &mut self.next_object)
+        {
+            return self
+                .finish_host_call(r, before, args, answer)
+                .map(|value| self.materialize_host_array(value));
+        }
         let value = if level_sound::needs_block_pos_resolution(r, args) {
             let mut resolved_args = args.to_vec();
             level_sound::resolve_block_pos_arg(self, r, &mut resolved_args);
-            self.host.invoke_instance(r, receiver, &resolved_args)?
+            self.host.invoke_instance(r, receiver, &resolved_args)
         } else {
-            self.host.invoke_instance(r, receiver, args)?
+            self.host.invoke_instance(r, receiver, args)
         };
-        Ok(self.materialize_host_array(value))
+        self.finish_host_call(r, before, args, value)
+            .map(|value| self.materialize_host_array(value))
     }
 
     #[inline(never)]
@@ -35956,11 +38350,15 @@ impl<H: Host> Runtime<'_, H> {
         Ok(Some(result))
     }
 
+    /// `toString()` of a collection a host model holds, when the runtime must print it
+    /// ([`Self::collection_to_string`]).
     #[inline(never)]
-    fn invoke_enum_set_text(
+    fn invoke_collection_text(
         &mut self,
         r: &MethodRef,
         receiver: Option<&Value>,
+        class: &str,
+        method: &str,
     ) -> Result<Option<Value>, NativeError> {
         if r.name != "toString" || r.descriptor != "()Ljava/lang/String;" {
             return Ok(None);
@@ -35968,34 +38366,68 @@ impl<H: Host> Runtime<'_, H> {
         let Some(receiver) = receiver else {
             return Ok(None);
         };
-        let class = match receiver {
-            Value::Host(handle) if handle.kind() == HostKind::Collection => {
-                handle.key().split_once('#').map(|(class, _)| class)
-            }
-            Value::Ref(Some(marker)) => marker.split_once('#').map(|(class, _)| class),
-            _ => None,
+        Ok(self
+            .collection_to_string(receiver, is_map_owner(&r.owner), class, method)?
+            .map(|text| Value::Ref(Some(text))))
+    }
+
+    /// `AbstractCollection.toString` / `AbstractMap.toString` of a collection a host model
+    /// holds whose elements include an object only the runtime can print (a jar object, a
+    /// collection that may hold one): each element is `String.valueOf(element)`, its own
+    /// `toString()` selected virtually (`value_of_text`), as on Java 25. #670: the host printed
+    /// these, and cannot run jar code, so a jar enum constant came out as its handle's key
+    /// (`demo/Probe$Color#1`) and a constant-specific body's or enum's `toString()` override was
+    /// never run (an `EnumSet` printed names). `None` for any other value, and for a collection
+    /// of values the host prints itself (strings, boxes, its own models), which keeps the host's
+    /// path.
+    #[inline(never)]
+    pub(crate) fn collection_to_string(
+        &mut self,
+        receiver: &Value,
+        owner_is_map: bool,
+        class: &str,
+        method: &str,
+    ) -> Result<Option<String>, NativeError> {
+        let Some(kind) = self.host_collection_kind(receiver) else {
+            return Ok(None);
         };
-        if class != Some("java/util/EnumSet") {
+        let is_map = owner_is_map || kind == object_methods::CollectionKind::Map;
+        // Scan in place first: a collection of values the host prints itself (strings, boxes,
+        // its own models) goes to the host's printer without a copy of its elements made here,
+        // unless any collection in this runtime/host is tainted (in which case elements must be
+        // walked through `value_of_text` so nested tainted maps/collections are counted).
+        let to_string_ref = self.has_any_uncertain_collection().then(|| MethodRef {
+            owner: "java/lang/Object".into(),
+            name: "toString".into(),
+            descriptor: "()Ljava/lang/String;".into(),
+        });
+        let mut runtime_prints = |element: &Value| {
+            self.jar_object_class(element).is_some()
+                || matches!(
+                    element,
+                    Value::Host(handle)
+                        if matches!(handle.kind(), HostKind::Collection | HostKind::MapEntry)
+                )
+                || to_string_ref
+                    .as_ref()
+                    .is_some_and(|r| self.uncertain_reachable(element, r).is_some())
+        };
+        if self.host.collection_any(receiver, &mut runtime_prints) != Some(true) {
             return Ok(None);
         }
-        let values = runtime_collection_values(self.host, receiver)?;
-        let mut names = Vec::with_capacity(values.len());
-        for value in values {
-            let name = self
-                .invoke_enum_member(
-                    &MethodRef {
-                        owner: "java/lang/Enum".into(),
-                        name: "toString".into(),
-                        descriptor: "()Ljava/lang/String;".into(),
-                    },
-                    Some(&value),
-                    &[],
-                )?
-                .and_then(|value| expect_ref(&value).cloned())
-                .ok_or_else(|| NativeError::Metadata("EnumSet element is not a jar enum".into()))?;
-            names.push(name);
+        let Ok(shape) = CollectionShape::of(&*self.host, receiver, is_map) else {
+            return Ok(None);
+        };
+        // One level of nested printing: a cycle ends in a `StackOverflowError` (#250).
+        let _level = host_recursion::enter()?;
+        let mut texts = Vec::with_capacity(shape.values().len());
+        for element in shape.values() {
+            texts.push(match shape.itself(element) {
+                Some(text) => text,
+                None => self.value_of_text(element, "Ljava/lang/Object;", class, method)?,
+            });
         }
-        Ok(Some(Value::Ref(Some(format!("[{}]", names.join(", "))))))
+        Ok(Some(shape.join(texts)))
     }
 
     /// Walk jar superclasses from `class` and return the first non-jar
@@ -36026,6 +38458,10 @@ impl<H: Host> Runtime<'_, H> {
         receiver: &Value,
         args: &[Value],
     ) -> Result<Option<Value>, NativeError> {
+        // A screen frame's client menu holds no synced contents (`screen_models.rs`).
+        if let Some(counted) = self.screen_menu_unsynced_call(r, receiver)? {
+            return Ok(Some(counted));
+        }
         let effective_owner = if op == 0xb7 {
             if r.name == "<init>" {
                 if self.class(&r.owner).is_some() {
@@ -36501,6 +38937,10 @@ impl<H: Host> Runtime<'_, H> {
     /// - Counts `broadcastChanges` if `getItem` hits an unknown host call or if
     ///   `ItemStack.matches` cannot be determined from tracked stack contents.
     fn invoke_menu_broadcast_changes(&mut self, menu: &Value) -> Result<(), NativeError> {
+        // A screen frame's client menu, where nothing can observe the stacks (`screen_models.rs`).
+        if self.screen_menu_broadcast_unobservable(menu)? {
+            return Ok(());
+        }
         let broadcast_ref = MethodRef {
             owner: menu_models::ABSTRACT_CONTAINER_MENU.into(),
             name: "broadcastChanges".into(),
@@ -37090,6 +39530,7 @@ impl<H: Host> Runtime<'_, H> {
         receiver: Option<Value>,
         args: &[Value],
     ) -> Result<Value, NativeError> {
+        unknown_observation::note(&mut *self.host, receiver.as_ref(), args);
         if !frame_bound::admits_frame(self.depth) {
             return Err(NativeError::CallDepthExceeded {
                 class: class.to_owned(),
@@ -37105,6 +39546,7 @@ impl<H: Host> Runtime<'_, H> {
         {
             return Err(self.budget_exceeded(class, method));
         }
+        self.refuse_exhausted_allocations(class)?;
         if self.depth == 0 {
             // A required Mixin config that fails a game class stops the game itself.
             self.refuse_failed_game_mixin_target()?;
@@ -37128,7 +39570,9 @@ impl<H: Host> Runtime<'_, H> {
             self.check_shape_probes = true;
         }
         stack_walk::enter(class, method);
-        let result = self.invoke_frame(class, method, desc, receiver, args, frame_id);
+        let result = self
+            .invoke_frame(class, method, desc, receiver, args, frame_id)
+            .and_then(|value| self.refuse_exhausted_allocations(class).map(|()| value));
         stack_walk::leave();
         self.check_shape_probes = prev_check_shape_probes;
         self.depth -= 1;
@@ -37526,8 +39970,8 @@ impl<H: Host> Runtime<'_, H> {
         }
         let receiver = receiver.expect("checked above");
         let other = args.first().unwrap_or(&Value::Ref(None));
-        if self.uncertain_identity_root(receiver, r).is_some()
-            || self.uncertain_identity_root(other, r).is_some()
+        if self.uncertain_reachable(receiver, r).is_some()
+            || self.uncertain_reachable(other, r).is_some()
         {
             return None;
         }
@@ -37603,6 +40047,52 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     #[inline(never)]
+    fn unwrap_synchronized_receiver(
+        &self,
+        r: &MethodRef,
+        op: u8,
+        receiver: Option<Value>,
+        args: &[Value],
+    ) -> (Option<Value>, u8) {
+        let Some(view) = receiver else {
+            return (None, 0);
+        };
+        if op == 0xb7
+            || (r.name == "getClass" && r.descriptor == "()Ljava/lang/Class;")
+            || (r.name == "equals"
+                && r.descriptor == "(Ljava/lang/Object;)Z"
+                && args.first() == Some(&view))
+        {
+            return (Some(view), 0);
+        }
+        let Some(wrapped) = self.host.synchronized_wrapped(&view) else {
+            return (Some(view), 0);
+        };
+        let tag = if r.name == "subList" && r.descriptor == "(II)Ljava/util/List;" {
+            match self.host_collection_class(&view).as_deref() {
+                Some("java/util/Collections$SynchronizedRandomAccessList") => 2,
+                Some("java/util/Collections$SynchronizedList") => 1,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        (Some(wrapped), tag)
+    }
+
+    #[inline(never)]
+    fn tag_synchronized_sub_list(&mut self, value: &Value, tag: u8) {
+        let class = match tag {
+            1 => "java/util/Collections$SynchronizedList",
+            2 => "java/util/Collections$SynchronizedRandomAccessList",
+            _ => return,
+        };
+        if let Some(key) = crate::runtime::jar_object::object_key(value) {
+            self.host.store_sub_list_class(key, class.to_owned());
+        }
+    }
+
+    #[inline(never)]
     fn invoke_sub_list_bulk_mutation(
         &mut self,
         r: &MethodRef,
@@ -37654,7 +40144,7 @@ impl<H: Host> Runtime<'_, H> {
         class: &str,
         method: &str,
     ) -> Result<Option<Value>, NativeError> {
-        if let Some(value) = self.invoke_enum_set_text(r, receiver)? {
+        if let Some(value) = self.invoke_collection_text(r, receiver, class, method)? {
             return Ok(Some(value));
         }
         if let Some(value) = self.invoke_host_object_method(r, op, receiver, args, class, method)? {
@@ -37670,9 +40160,6 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(Some(value));
         }
         if let Some(value) = self.count_unmodelled_jar_operand(r, op, receiver, args)? {
-            return Ok(Some(value));
-        }
-        if let Some(value) = self.invoke_guava(r, receiver, args)? {
             return Ok(Some(value));
         }
         if let Some(value) =
@@ -37733,6 +40220,10 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(Some(value));
         }
         if let Some(value) = recipe_models::runtime_recipe_manager_call(self, r, receiver, args)? {
+            return Ok(Some(value));
+        }
+        // The item-part façades and `ItemStack.set` of a jar component (`item_parts.rs`).
+        if let Some(value) = item_parts::invoke_helper(self, r, receiver, args)? {
             return Ok(Some(value));
         }
         if receiver.is_none()
@@ -37882,9 +40373,15 @@ impl<H: Host> Runtime<'_, H> {
         &mut self,
         r: &MethodRef,
         jar_body: bool,
+        method_counted: bool,
         taint_receiver: Option<&Value>,
         args: &[Value],
+        result: &Value,
     ) {
+        if !jar_body && method_counted {
+            self.taint_counted_reachable(r, taint_receiver, args);
+            self.taint_counted_collection_result(r, taint_receiver, args, result);
+        }
         if crate::runtime::guava_multimap::counted_call_may_mutate(r) {
             crate::runtime::guava_multimap::taint_operands(self, taint_receiver, args);
         }
@@ -37932,6 +40429,7 @@ impl<H: Host> Runtime<'_, H> {
         class: &str,
         method: &str,
     ) -> Result<Option<Value>, NativeError> {
+        refuse_unknown_values(&captured)?;
         // A String from a constructor Decaf counted counts on every
         // later use (#423); its text is not known, so the whole
         // concatenation is counted, never joined from its marker.
@@ -38065,6 +40563,1627 @@ impl<H: Host> Runtime<'_, H> {
         Some(Value::Void)
     }
 
+    /// Execute an `invoke*` bytecode instruction out of line. The call dispatch
+    /// contains many independent value temporaries, and keeping them in the
+    /// instruction loop makes every recursive jar frame reserve their slots.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_method_instruction(
+        &mut self,
+        op: u8,
+        file: &ClassFile,
+        class: &str,
+        method: &str,
+        desc: &str,
+        target: &Method,
+        code: &[u8],
+        frame_id: u64,
+        at: usize,
+        stack: &mut Vec<Value>,
+        locals: &mut [Value],
+        pc: usize,
+        frame_modified_identity: bool,
+    ) -> Result<(InvokeFrameStep, usize, bool), NativeError> {
+        let mut pc = pc;
+        let mut frame_modified_identity = frame_modified_identity;
+        macro_rules! invoke_or_catch {
+            ($at:expr, $call:expr) => {
+                match $call {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let (handler, value) =
+                            self.deliver_throw(error, file, class, method, desc, $at)?;
+                        stack.clear();
+                        stack.push(value);
+                        pc = handler;
+                        return Ok((InvokeFrameStep::Continue, pc, frame_modified_identity));
+                    }
+                }
+            };
+        }
+        // A call may read an array an `Arrays.asList` view was
+        // written through (`array_views.rs`).
+        self.pull_array_views();
+        let i = read_u16(code, &mut pc)?;
+        if op == 0xb9 {
+            // `invokeinterface` carries an argument-count byte and
+            // a required zero byte after its constant-pool index.
+            let _count = *code.get(pc).ok_or(NativeError::Truncated)?;
+            pc += 1;
+            let zero = *code.get(pc).ok_or(NativeError::Truncated)?;
+            pc += 1;
+            if zero != 0 {
+                return Err(NativeError::InvalidClass(
+                    "invokeinterface trailing byte is not zero",
+                ));
+            }
+        }
+        let site = file.method_site(i)?;
+        let raw_r = &site.method;
+        // Mixin's rewrite of a merged method's static `@Shadow` call.
+        let r: std::borrow::Cow<'_, MethodRef> = if op == 0xb8
+            && let Some(rewritten) = self.rewritten_static_shadow_call(class, raw_r)
+        {
+            std::borrow::Cow::Owned(rewritten)
+        } else {
+            std::borrow::Cow::Borrowed(raw_r)
+        };
+        let (n, route) = match &r {
+            std::borrow::Cow::Borrowed(_) => (site.arguments, site.route),
+            std::borrow::Cow::Owned(rewritten) => (arg_count(&rewritten.descriptor), None),
+        };
+        let mut args = if n == 0 {
+            Vec::new()
+        } else if stack.len() >= n {
+            stack.split_off(stack.len() - n)
+        } else {
+            let mut a = (0..n)
+                .map(|_| pop(stack, class, method, at))
+                .collect::<Result<Vec<_>, _>>()?;
+            a.reverse();
+            a
+        };
+        let receiver = if op == 0xb8 {
+            None
+        } else {
+            Some(pop(stack, class, method, at)?)
+        };
+        refuse_unknown_values(receiver.as_slice())?;
+        // `@ModifyArg` replaces one argument before the call runs;
+        // a redirect that replaces the whole call sees (and then
+        // discards) the modified value, deterministically.
+        let modified_args = if self.modify_hooks.is_some() {
+            self.dispatch_modify_arg(&r, &mut args, class, method, desc, at)?
+        } else {
+            Vec::new()
+        };
+        if !modified_args.is_empty()
+            && r.owner == "java/lang/String"
+            && r.name == "valueOf"
+            && r.descriptor == "(Ljava/lang/Object;)Ljava/lang/String;"
+        {
+            frame_modified_identity = true;
+        }
+        if self.dispatch_unknown_arguments(&r, op, receiver.as_ref(), &args, stack)? {
+            return Ok((InvokeFrameStep::Continue, pc, frame_modified_identity));
+        }
+        if self.check_shape_probes
+            && (receiver.as_ref().is_some_and(is_shape_probe) || args.iter().any(is_shape_probe))
+            && !self.is_allowed_shape_probe_invoke(op, &r, receiver.as_ref(), &args)
+        {
+            self.host.note_retained_shape_probe();
+            let value = invoke_or_catch!(at, self.host.unknown_operand_call(&r));
+            if value != Value::Void {
+                stack.push(value);
+            }
+            return Ok((InvokeFrameStep::Continue, pc, frame_modified_identity));
+        }
+        // A cancelled `new` left a null reference behind; its
+        // matching `<init>` is skipped so the construction has no
+        // side effect.  The LIFO check keeps a constructor
+        // argument's own `new`/`<init>` untouched.
+        if op == 0xb7
+            && r.name == "<init>"
+            && self
+                .pending_skipped_new
+                .last()
+                .is_some_and(|pending| pending == &r.owner)
+            && matches!(receiver, Some(Value::Ref(None)))
+        {
+            self.pending_skipped_new.pop();
+            return Ok((InvokeFrameStep::Continue, pc, frame_modified_identity));
+        }
+        if op == 0xb7
+            && r.name == "<init>"
+            && is_vanilla_block_class(&r.owner)
+            && self.class(&r.owner).is_none()
+            && let Some(receiver) = receiver.as_ref()
+        {
+            invoke_or_catch!(at, self.run_vanilla_block_constructor_hooks(receiver));
+        }
+        // A jar override's `super.createBlockStateDefinition(builder)` into vanilla:
+        // counted when that vanilla chain adds properties the runtime does not run;
+        // otherwise it reaches `Block`'s empty body and adds nothing, exactly.
+        if op == 0xb7
+            && r.name == "createBlockStateDefinition"
+            && is_vanilla_block_class(&r.owner)
+            && self.class(&r.owner).is_none()
+            && vanilla_block_state_definers::adds_properties(&r.owner)
+            && let Some(receiver) = receiver.as_ref()
+        {
+            self.host.block_state_definition_unknown(receiver, &r);
+        }
+        self.calls += 1;
+        // An anchor `@Redirect` replaces the call; otherwise an
+        // `@At("INVOKE")` callback runs just before it and a
+        // cancelled one replaces it with the invoked descriptor's
+        // default value.
+        let anchor_replacement = if self.anchor_hooks.is_some() {
+            match self.dispatch_invoke_anchor(&r, class, method, desc, at)? {
+                AnchorOutcome::Replace(value) => Some(value),
+                AnchorOutcome::Suppress => Some(Value::default_for(&r.descriptor)),
+                AnchorOutcome::Normal => None,
+            }
+        } else {
+            None
+        };
+        if anchor_replacement.is_some() && return_desc(&r.descriptor).starts_with(['L', '[']) {
+            frame_modified_identity = true;
+        }
+        // A synchronized view runs every call on the collection it
+        // wraps (`synchronized_views.rs`): the collection models
+        // below answer for that collection, in its own order. For
+        // `subList`, remember the wrapper's concrete class so the
+        // returned view keeps `Collections$Synchronized*List` while
+        // linking directly to the wrapped list.
+        let (receiver, sync_sub_list_tag) =
+            self.unwrap_synchronized_receiver(&r, op, receiver, &args);
+        // Compute argument identity provenance after `@ModifyArg`
+        // (and synchronized-view unwrapping) only for identity
+        // collections and their views. A modified argument or a
+        // frame whose reference locals were altered drops its
+        // static token so equal-content identity operations count.
+        let identity_args = self.collect_identity_args(
+            frame_modified_identity,
+            receiver.as_ref(),
+            &args,
+            &modified_args,
+            file,
+            class,
+            method,
+            desc,
+            target.is_static(),
+            code,
+            frame_id,
+            at,
+        );
+        // This call's counter baselines. They are taken before
+        // `mod_count_before`, which can itself count this very call: an
+        // opaque callee handed a `subList` (or a view over a drifted root)
+        // is counted there by `sync_sub_list_arguments` and answered from
+        // the token. A baseline taken after that count would hide it, so
+        // `finish_invoke_dispatch` would skip the reachable taint and leave
+        // the sub-list's parent exact after the callee cleared it (#603 F1).
+        let unknown_before = self.host.counted_unknown_calls();
+        let method_unknown_before = self.counted_boundary_calls(&r, op, receiver.as_ref());
+        // A call that may move a host collection's `modCount`
+        // (`mod_count.rs`), checked and noted around the dispatch.
+        let mod_token = if anchor_replacement.is_none() {
+            invoke_or_catch!(at, self.mod_count_before(&r, op, receiver.as_ref(), &args))
+        } else {
+            None
+        };
+        let mod_answer = mod_token.as_ref().and_then(|token| token.answer.clone());
+        // Whether the answer is a jar method body's own `areturn`
+        // (which may legitimately be `null`) rather than a host or
+        // model answer.
+        let mut jar_body = false;
+        // The call's answer: the first arm that matches, in order. Written as flat statements over
+        // `dispatched` rather than one `if … else if …` expression of ~90 arms, so Sunrise's
+        // mod-source scan (`sunrise-mod-surface`, 256 nesting levels) can read the native mod that
+        // vendors this file. `&&` short-circuits, so a later arm's condition runs only when no
+        // earlier arm matched, as in the chain.
+        // All counted calls, including library/JDK calls that do not
+        // pass through the jar-operand helper, converge below. Keep
+        // the operands until the result is known so structural
+        // multimap taint is applied exactly when the host counts.
+        let taint_receiver = receiver.clone();
+        let mut dispatched: Option<Value> = None;
+        // A call that makes an exact fastutil map's host table differ from the Java
+        // map ends its exactness (`iteration_guard.rs`).
+        self.note_fastutil_map_call(&r, receiver.as_ref(), &args);
+        // From here a dispatched arm holds this call's operands, so a throw it
+        // raises after the host counted (`List#sort` under a comparator that
+        // changed the list) taints what that counted code could have reached,
+        // exactly as an answer does (`finish_invoke_dispatch`). The arms above
+        // ran before the operands existed and keep the first definition.
+        macro_rules! invoke_or_catch {
+            ($at:expr, $call:expr) => {
+                match $call {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.taint_thrown_call(
+                            &r,
+                            jar_body,
+                            self.counted_boundary_calls(&r, op, taint_receiver.as_ref())
+                                > method_unknown_before,
+                            taint_receiver.as_ref(),
+                            &args,
+                            unknown_before,
+                        );
+                        let (handler, value) =
+                            self.deliver_throw(error, file, class, method, desc, $at)?;
+                        stack.clear();
+                        stack.push(value);
+                        pc = handler;
+                        return Ok((InvokeFrameStep::Continue, pc, frame_modified_identity));
+                    }
+                }
+            };
+        }
+        // SetFromMap inherits AbstractSet.equals. Handle it at
+        // the runtime boundary so an argument whose class is a
+        // jar implementation of Set is checked through its own
+        // size/iterator methods before the host view shortcut.
+        if dispatched.is_none()
+            && r.name == "equals"
+            && let Some(value) = self.invoke_set_from_map_equals(&r, receiver.as_ref(), &args)
+        {
+            dispatched = Some(invoke_or_catch!(at, value));
+        }
+        if dispatched.is_none()
+            && let Some(value) = mod_answer
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = anchor_replacement
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.dispatch_counted_string_call(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        // `java.util.Base64` and the encoders and decoders it makes (`jdk_base64.rs`).
+        if dispatched.is_none()
+            && r.owner.starts_with("java/util/Base64")
+            && let Some(value) =
+                invoke_or_catch!(at, jdk_base64::invoke(self, &r, receiver.as_ref(), &args))
+        {
+            dispatched = Some(value);
+        }
+        // `StateDefinition.Builder.add(Property...)` inside a jar block's
+        // `createBlockStateDefinition`: each property is recorded for the block's
+        // declaration (or the duplicate counted), and `add` returns the builder.
+        if dispatched.is_none()
+            && r.owner == STATE_BUILDER_CLASS
+            && r.name == "add"
+            && let Some(builder) = receiver.as_ref()
+            && let Some(values) = args
+                .first()
+                .and_then(|value| self.owned_array(value).map(|v| v.into_owned()))
+        {
+            for property in values.iter() {
+                invoke_or_catch!(
+                    at,
+                    self.host.block_state_builder_add_checked(builder, property)
+                );
+            }
+            dispatched = Some(builder.clone());
+        }
+        if dispatched.is_none()
+            && self.invoke_hooks.is_some()
+            && let Some(value) = self.dispatch_invoke_hooks(&r, class, method, at)?
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && receiver == Some(Value::Ref(None))
+            && r.owner.starts_with("com/mojang/datafixers/Products$P")
+            && r.name == "apply"
+            && let Some(value) = dfu_codec::counted_app(self.host, &r)
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none() && (receiver == Some(Value::Ref(None))) {
+            dispatched = Some({
+                // JVMS §6.5: an instance call on `null` throws before
+                // anything is dispatched. An `@Redirect` or a cancelling
+                // hook above replaced the call, so it never ran.
+                invoke_or_catch!(at, Err(null_checks::invoke_on_null(&r)))
+            });
+        }
+        if dispatched.is_none()
+            && let Some(route) = route
+        {
+            dispatched = invoke_or_catch!(
+                at,
+                self.invoke_known_host_site(route, &r, op, receiver.as_ref(), &args)
+            );
+        }
+        if dispatched.is_none() {
+            self.note_string_intern(&r, receiver.as_ref());
+        }
+        if dispatched.is_none()
+            && let Some(value) = r
+                .owner
+                .starts_with("com/mojang/datafixers/Products$P")
+                .then(|| dfu_codec::invoke(self.host, &r, receiver.as_ref(), &args))
+                .flatten()
+        {
+            dispatched = Some({
+                // DFU's own product classes (`Products.P1.and`): never a jar's class, so
+                // they are answered before any jar body would be looked up.
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.name == "commonFields"
+            && args.first() == Some(&Value::Ref(None))
+            && (r.owner
+                == "net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction"
+                || (self.jar_extends(
+                    &r.owner,
+                    "net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction",
+                ) && self
+                    .jar_method_owner(&r.owner, &r.name, &r.descriptor)
+                    .is_none()))
+        {
+            dispatched = Some({
+                // The exception class is known, but invoke_on_null cannot recover
+                // vanilla's `because "i" is null` suffix. Count this call rather
+                // than presenting its shortened message as Java's answer.
+                invoke_or_catch!(at, self.host.unknown_operand_call(&r));
+                invoke_or_catch!(
+                    at,
+                    Err(null_checks::invoke_on_null(&MethodRef {
+                        owner: "com/mojang/serialization/codecs/RecordCodecBuilder$Instance".into(),
+                        name: "group".into(),
+                        descriptor:
+                            "(Lcom/mojang/datafixers/kinds/App;)Lcom/mojang/datafixers/Products$P1;"
+                                .into(),
+                    }))
+                )
+            });
+        }
+        if dispatched.is_none()
+            && r.name == "commonFields"
+            && r.owner.starts_with("net/minecraft/")
+            && r.owner
+                != "net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction"
+            && let Some(value) = dfu_codec::counted_product(self.host, &r)
+        {
+            dispatched = Some({
+                // Other vanilla loot bases also return non-null Products.Pn. If their
+                // graph is outside the bounded model, count the call while preserving
+                // that Java invariant for the following `and`/`apply` chain.
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.name == "commonFields"
+            && let Some(value) = self.vanilla_loot_common_fields(&r, &args)
+        {
+            dispatched = Some({
+                // `LootItemConditionalFunction.commonFields`, which a subclass calls
+                // unqualified, so the call names the jar's own class: answered only
+                // when that class inherits it from the vanilla one (#410 review).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.owner.starts_with("com/mojang/datafixers/Products$P")
+            && let Some(value) = invoke_or_catch!(
+                at,
+                dfu_codec::runtime_instance_call(self, &r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && (r.owner == "java/lang/String"
+                && r.name == "format"
+                && (r.descriptor == "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;"
+                    || r.descriptor
+                        == "(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;"))
+        {
+            dispatched = Some(invoke_or_catch!(
+                at,
+                format_java_string_call(self, &r, &args)
+            ));
+        }
+        if dispatched.is_none()
+            && let Some(set) = receiver.as_ref()
+            && self.host.is_chm_set(set)
+            && jdk_new_set_from_map::chm_set_ordered_read(&r.name, &r.descriptor)
+        {
+            dispatched = Some({
+                // A `ConcurrentHashMap`-backed set's iteration order is
+                // the JVM's hash table layout: every read exposing it,
+                // the default methods `forEach`/`toArray(IntFunction)`
+                // too, is counted before any collection model could
+                // answer it in some other order (#548 review).
+                invoke_or_catch!(at, self.host.unknown_operand_call(&r))
+            });
+        }
+        if dispatched.is_none()
+            && r.owner == "java/util/Properties"
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_properties_reader(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_unmodifiable_sublist(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && r.name == "sort"
+            && let Some(value) = self.invoke_singleton_sort(&r, receiver.as_ref(), &args)
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_array_view(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some({
+                // `Arrays.asList`'s view and its windows, before any
+                // model (`array_views.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.owner == "java/lang/Class"
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_owned_class(&r, receiver.as_ref()))
+        {
+            dispatched = Some({
+                // A `Class` call on a name a family kind owns (`owned_class.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = self.invoke_sub_list_bulk_mutation(&r, receiver.as_ref())
+        {
+            dispatched = Some(invoke_or_catch!(at, value));
+        }
+        if dispatched.is_none()
+            && let Some(selected) =
+                invoke_or_catch!(at, self.jvm_dispatch_or_count(&r, op, receiver.as_ref()))
+        {
+            dispatched = Some(match selected {
+                // A selection an unreadable interface decides
+                // (`jvm_dispatch.rs`, #627): counted.
+                jvm_dispatch::Dispatched::Counted(value) => value,
+                // The receiver's own body, before any host model
+                // (`jvm_dispatch.rs`).
+                jvm_dispatch::Dispatched::Body(owner) => {
+                    return Ok((
+                        InvokeFrameStep::Invoke(PendingInvoke::Jar(PendingJarInvoke {
+                            call_site: r.as_ref().clone(),
+                            method: MethodRef {
+                                owner,
+                                name: r.name.clone(),
+                                descriptor: r.descriptor.clone(),
+                            },
+                            receiver,
+                            args,
+                            taint_receiver,
+                            unknown_before,
+                        })),
+                        pc,
+                        frame_modified_identity,
+                    ));
+                }
+            });
+        }
+        if dispatched.is_none()
+            && let Some(receiver) = receiver.as_ref()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_screen_or_menu_method(&r, op, receiver, &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_jar_server_value(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // A jar's own `BlockPos`/`LevelResource`: the game's
+                // members on its fields (`jar_server_values.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_throwable_suppressed(&r, receiver.as_ref()))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_jar_throwable(&r, op, receiver.as_ref()))
+        {
+            dispatched = Some({
+                // A jar exception's inherited `Throwable` text members
+                // (`jar_throwables.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_throwable_metadata(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_jar_loader_copy(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // A jar's copy of a loader class its run's loader
+                // lacks (`class_precedence.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                client_surface::text::runtime_call(self, receiver.as_ref(), &r, &args).transpose()
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                dfu_pair_ops::runtime_call(self, &r, receiver.as_ref(), &args, stack, locals,)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = recipe_serializer::runtime_call(
+                self,
+                &r,
+                op,
+                receiver.as_ref(),
+                &args,
+                stack,
+                locals,
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                fabric_api_slice2::invoke_recipe_sync(self, &r, op, receiver.as_ref(), &args,)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                dfu_either::runtime_call(self, &r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_bigdecimal_instance(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && r.owner == "java/math/BigDecimal"
+            && let Some(value) = invoke_or_catch!(at, self.invoke_bigdecimal_static(&r, &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && (r.name == "compareTo"
+                && object_methods::is_compare_to(&r.descriptor)
+                && !matches!(
+                    receiver.as_ref(),
+                    Some(Value::Host(handle))
+                        if jar_object::is_object_handle(handle)
+                            && !self.is_enum_object(receiver.as_ref().unwrap_or(&Value::Ref(None)))
+                ))
+        {
+            dispatched = Some({
+                let other = args.first().unwrap_or(&Value::Ref(None));
+                Value::Int(invoke_or_catch!(
+                    at,
+                    self.natural_order(receiver.as_ref().unwrap_or(&Value::Ref(None)), other)
+                ))
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                thread_local::call(self, &r, receiver.as_ref(), &args)
+                    .map_or(Ok(None), |value| value.map(Some))
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = self.invoke_empty_sub_list_mutation(&r, receiver.as_ref(), &args)
+        {
+            dispatched = Some(invoke_or_catch!(at, value));
+        }
+        // `SingletonList`/`CopiesList` inherit (or override with
+        // the same iterator semantics as) the collection bulk
+        // mutators.  Their iterator's `remove` throws UOE only
+        // after a matching element is found; an absent match
+        // returns false without touching the immutable list.
+        // Keep this decision ahead of both the immutable model's
+        // intentional fallthrough and the mutable collection arm.
+        if dispatched.is_none()
+            && let Some(receiver) = receiver.as_ref()
+            && let Some(value) = self.invoke_immutable_bulk_mutator(&r, receiver, &args)
+        {
+            dispatched = Some(invoke_or_catch!(at, value));
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_uncertain_identity_or_unmodifiable(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_jdk_and_runtime_models(&r, op, receiver.as_ref(), &args, class, method)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && r.owner == "java/lang/String"
+            && r.name == "<init>"
+            && let Some(text) = invoke_or_catch!(at, string_constructors::build(self, &r, &args))
+        {
+            dispatched = Some({
+                // `new String(char[]|int[], ..)` (`string_constructors.rs`):
+                // the allocation marker becomes the text it built.
+                if let Some(marker) = receiver
+                    .as_ref()
+                    .filter(|value| jar_object::is_object(value))
+                {
+                    let built = Value::Ref(Some(text));
+                    for slot in stack.iter_mut().chain(locals.iter_mut()) {
+                        if slot == marker {
+                            *slot = built.clone();
+                        }
+                    }
+                }
+                Value::Void
+            });
+        }
+        if dispatched.is_none()
+            && r.name == "<init>"
+            && let Some(value) =
+                self.invoke_sound_event_init(&r, receiver.as_ref(), &args, stack, locals)
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_codec_and_recipe_models(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_collection_dispatch(
+                    &r,
+                    op,
+                    receiver.as_ref(),
+                    &mut args,
+                    &identity_args,
+                    class,
+                    method
+                )
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_priority_queue(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // `PriorityQueue`'s heap (`priority_queue.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_tree_collection(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // `TreeMap`/`TreeSet`'s red-black tree (`tree_map.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_object_methods(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // `equals`/`hashCode` as the JVM runs them
+                // (`object_methods.rs`, `list_equality.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_iteration_guard(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // Fail-fast iteration (`iteration_guard.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_list_iterator(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // `listIterator` on a host list (`host_list_iterator.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_enumeration(&r, op, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // `Collections.enumeration`, `Vector.elements()`, the empty
+                // iterator and enumeration (`host_iterator.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_jar_text(&r, op, receiver.as_ref(), &args, class, method)
+            )
+        {
+            dispatched = Some({
+                // A jar object's `toString` (`jar_text.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_compound_tag(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = dfu_codec::invoke(self.host, &r, receiver.as_ref(), &args)
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_neoforge_attachment(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_neoforge_bus(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some({
+                // NeoForge's `IEventBus#addListener` (`neoforge_bus.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.owner == "java/lang/String"
+            && r.name == "formatted"
+            && r.descriptor == "([Ljava/lang/Object;)Ljava/lang/String;"
+            && let Some(format) = receiver.clone()
+            && let [values] = args.as_slice()
+        {
+            dispatched = Some({
+                // `text.formatted(args)` is `String.format(text, args)`.
+                // A call the formatter refuses goes to the host as
+                // the `formatted` call it is, so the count names it.
+                // A jar `toString()` that throws makes `formatted` throw it.
+                match invoke_or_catch!(at, self.java_format(None, &format, values)) {
+                    Some(text) => Value::Ref(Some(text)),
+                    None => {
+                        if self.contains_counted_string_deep(&format)
+                            || args
+                                .iter()
+                                .any(|value| self.contains_counted_string_deep(value))
+                        {
+                            invoke_or_catch!(at, self.counted_unknown(&r))
+                        } else {
+                            invoke_or_catch!(at, self.host.invoke_instance(&r, &format, &args))
+                        }
+                    }
+                }
+            });
+        }
+        if dispatched.is_none()
+            && r.owner == "java/lang/String"
+            && r.name == "join"
+            && let Some(value) = invoke_or_catch!(at, self.invoke_string_join(&r, &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_regex(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some({
+                // `String`'s regex methods (`regex_calls.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.owner == "java/lang/reflect/Array"
+            && let Some(value) = invoke_or_catch!(at, self.invoke_reflect_array(&r, &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && r.owner == "java/lang/System"
+            && r.name == "arraycopy"
+            && let Some(value) = invoke_or_catch!(at, self.invoke_array_copy(&r, &args))
+        {
+            dispatched = Some({
+                // `System.arraycopy` (`array_copy.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.owner == "java/util/Arrays"
+            && let Some(value) = invoke_or_catch!(at, self.invoke_arrays(&r, &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_code_points(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some({
+                // `String.codePoints().forEach` (`string_code_points.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.owner == "java/nio/file/Files"
+            && let Some(value) = invoke_or_catch!(at, self.invoke_files_move(&r, &args))
+        {
+            dispatched = Some({
+                // `Files.move`/`copy` between paths (`files_move.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.owner == "java/nio/file/Files"
+            && let Some(value) = invoke_or_catch!(at, self.invoke_files_copy(&r, &args))
+        {
+            dispatched = Some({
+                // `Files.copy(InputStream, ..)` (`files_copy.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && matches!(
+                r.owner.as_str(),
+                "java/nio/file/Files" | "java/io/OutputStream" | "java/io/FileOutputStream"
+            )
+            && let Some(value) = invoke_or_catch!(
+                at,
+                open_options::invoke(self, &r, receiver.as_ref(), &args, class, method)
+            )
+        {
+            dispatched = Some({
+                // `Files` writers' `StandardOpenOption`s (`open_options.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_io(&r, receiver.as_ref(), &args, class, method)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                mod_origin::invoke(&r, receiver.as_ref(), &args, &mut *self.host)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                concurrent_sync::invoke(self, &r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // `CountDownLatch`, `new ThreadPoolExecutor` (`concurrent_sync.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                executors::invoke_thread(self, &r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some({
+                // A constructed thread's target (`executors.rs`, #194).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                executors::invoke_thread_factory(self, &r, receiver.as_ref(), &args)
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, executors::invoke(self, &r, receiver.as_ref(), &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_gson_fromjson(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some({
+                // Gson's bounded reflective fromJson adapter (`gson_fromjson.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && r.owner == "com/google/gson/Gson"
+            && r.name == "toJsonTree"
+            && let Some(value) = invoke_or_catch!(
+                at,
+                gson_to_json_tree::instance_call(
+                    self,
+                    &r,
+                    receiver.as_ref().unwrap_or(&Value::Ref(None)),
+                    &args,
+                )
+            )
+        {
+            dispatched = Some({
+                // Gson's `toJsonTree` instance surface (`gson_to_json_tree.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_gson(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_mod_config_spec(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_commons_pair(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some({
+                // commons-lang3 `Pair` (`commons_pair.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_field_access(&r, receiver.as_ref(), &args, class)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_reflect_method(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && r.owner.starts_with("java/lang/StackWalker")
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_stack_walker(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_map_compute(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_collection_default(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_collection_callback(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && r.owner == "net/minecraft/Optionull"
+            && let Some(value) = invoke_or_catch!(at, self.invoke_optionull(&r, &args))
+        {
+            dispatched = Some({
+                // The game's pure `Optionull` helper (`optionull.rs`).
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_server_facade(&r, receiver.as_ref(), &args, class, method)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_color_collection(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && r.owner
+                .starts_with("org/spongepowered/asm/mixin/injection/callback/")
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_callback_info(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && (r.owner == "java/lang/Class"
+                && r.name == "forName"
+                && r.descriptor.ends_with(")Ljava/lang/Class;"))
+        {
+            dispatched = Some(invoke_or_catch!(at, self.class_for_name(&r, &args)));
+        }
+        if dispatched.is_none()
+            && r.owner == "java/lang/Class"
+            && let Some(value) = self.invoke_class_interfaces(&r, receiver.as_ref())
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && r.name == "clone"
+            && let Some(value) = self.invoke_array_clone(&r, receiver.as_ref())
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_string_or_builder(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some(value) =
+                invoke_or_catch!(at, self.invoke_jdk_runtime(&r, receiver.as_ref(), &args))
+        {
+            dispatched = Some({
+                // A sort's comparator may throw for the jar to catch.
+                value
+            });
+        }
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_modelled_comparator(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && op == 0xb8
+            && r.name == "values"
+            && let Some(value) = self.invoke_game_enum_values(&r)
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && op == 0xb8
+            && r.name == "valueOf"
+            && let Some(value) = invoke_or_catch!(at, self.invoke_game_enum_value_of(&r, &args))
+        {
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some((value, is_jar_body)) = invoke_or_catch!(
+                at,
+                self.invoke_game_helpers_or_interface_mixin(
+                    &r,
+                    op,
+                    receiver.as_ref(),
+                    &args,
+                    class,
+                    method
+                )
+            )
+        {
+            if is_jar_body {
+                jar_body = true;
+            }
+            dispatched = Some(value);
+        }
+        if dispatched.is_none()
+            && let Some((owner, jar_owned)) = self.dispatch_owner(&r, op, receiver.as_ref())
+        {
+            dispatched = Some({
+                let resolved: std::borrow::Cow<'_, MethodRef> = if owner == r.owner {
+                    std::borrow::Cow::Borrowed(&r)
+                } else {
+                    std::borrow::Cow::Owned(MethodRef {
+                        owner,
+                        name: r.name.clone(),
+                        descriptor: r.descriptor.clone(),
+                    })
+                };
+                if let Some(value) = invoke_or_catch!(
+                    at,
+                    self.invoke_enum_member(&resolved, receiver.as_ref(), &args)
+                ) {
+                    value
+                } else if jar_owned {
+                    return Ok((
+                        InvokeFrameStep::Invoke(PendingInvoke::Jar(PendingJarInvoke {
+                            call_site: r.as_ref().clone(),
+                            method: resolved.into_owned(),
+                            receiver,
+                            args,
+                            taint_receiver,
+                            unknown_before,
+                        })),
+                        pc,
+                        frame_modified_identity,
+                    ));
+                } else {
+                    // A superclass outside the jar answers an inherited
+                    // member, so the host keeps the contract it always
+                    // had for the original owner.
+                    let optional = invoke_or_catch!(
+                        at,
+                        receiver
+                            .as_ref()
+                            .map(|receiver| self.invoke_optional(&resolved, receiver, &args))
+                            .transpose()
+                    )
+                    .flatten();
+                    if let Some(value) = optional {
+                        value
+                    } else if let Some(value) = invoke_or_catch!(
+                        at,
+                        self.invoke_fabric_entrypoints(&resolved, receiver.as_ref(), &args,)
+                    ) {
+                        value
+                    } else if matches!(
+                        resolved.owner.as_str(),
+                        "java/util/function/Function"
+                            | "java/util/function/UnaryOperator"
+                            | "java/util/function/Consumer"
+                            | "java/util/function/Predicate"
+                            | "java/util/function/BiPredicate"
+                            | "java/util/function/BiConsumer"
+                            | "java/util/function/BiFunction"
+                            | "java/util/function/Supplier"
+                    ) || is_jdk_functional_method(&resolved)
+                    {
+                        if let Some(receiver_value) = receiver.as_ref() {
+                            // A default combinator (`Consumer.andThen`,
+                            // `Function.compose`, `Predicate.and`) closes
+                            // over both callbacks. Running the receiver
+                            // as a callback would pass the second
+                            // callback as its argument and answer the
+                            // callback's void, which loses the value the
+                            // combinator returns.
+                            if let Some(value) =
+                                functional_composition_marker(&resolved, receiver_value, &args)
+                            {
+                                invoke_or_catch!(at, value)
+                            } else {
+                                // The callback (or, when the runtime cannot
+                                // run it, the host's call) runs after this
+                                // dispatcher returns: `invoke_pending_callback`.
+                                return Ok((
+                                    InvokeFrameStep::Invoke(PendingInvoke::Callback(Box::new(
+                                        PendingCallbackInvoke {
+                                            method: resolved.into_owned(),
+                                            call_site: r.as_ref().clone(),
+                                            receiver: receiver
+                                                .expect("functional receiver checked above"),
+                                            args,
+                                            taint_receiver,
+                                            unknown_before,
+                                            method_unknown_before,
+                                            opcode: op,
+                                            jar_body,
+                                            mod_token,
+                                            sync_sub_list_tag,
+                                        },
+                                    ))),
+                                    pc,
+                                    frame_modified_identity,
+                                ));
+                            }
+                        } else {
+                            invoke_or_catch!(at, {
+                                if resolved.owner
+                                    == "net/minecraft/network/syncher/SynchedEntityData"
+                                    && resolved.name == "defineId"
+                                {
+                                    self.prepare_entity_data_hierarchy(&args);
+                                }
+                                self.invoke_host_static(&resolved, &args)
+                            })
+                        }
+                    } else if let Some(receiver_value) = receiver.as_ref() {
+                        // A library's own functional interface (log4j's
+                        // `TriConsumer`, a mod API's callback type)
+                        // called on a lambda of this jar: its one
+                        // abstract method is the lambda's body.
+                        if self.foreign_functional_call(&resolved, receiver_value, &args) {
+                            // A lambda the runtime cannot run is the
+                            // host's call to answer (and count), not a
+                            // silent default. Both run after this
+                            // dispatcher returns: `invoke_pending_callback`.
+                            return Ok((
+                                InvokeFrameStep::Invoke(PendingInvoke::Callback(Box::new(
+                                    PendingCallbackInvoke {
+                                        method: resolved.into_owned(),
+                                        call_site: r.as_ref().clone(),
+                                        receiver: receiver
+                                            .expect("functional receiver checked above"),
+                                        args,
+                                        taint_receiver,
+                                        unknown_before,
+                                        method_unknown_before,
+                                        opcode: op,
+                                        jar_body,
+                                        mod_token,
+                                        sync_sub_list_tag,
+                                    },
+                                ))),
+                                pc,
+                                frame_modified_identity,
+                            ));
+                        } else {
+                            invoke_or_catch!(
+                                at,
+                                self.invoke_host_or_client_reload_instance(
+                                    &resolved,
+                                    receiver_value,
+                                    &args
+                                )
+                            )
+                        }
+                    } else {
+                        invoke_or_catch!(at, {
+                            if resolved.owner == "net/minecraft/network/syncher/SynchedEntityData"
+                                && resolved.name == "defineId"
+                            {
+                                self.prepare_entity_data_hierarchy(&args);
+                            }
+                            self.invoke_host_static(&resolved, &args)
+                        })
+                    }
+                }
+            });
+        }
+        let value = match dispatched {
+            Some(value) => value,
+            None => {
+                return Err(NativeError::Metadata(format!(
+                    "native dispatch for {}#{}{} exceeded {MAX_SUPERCLASS_WALK} superclasses",
+                    r.owner, r.name, r.descriptor
+                )));
+            }
+        };
+        let value = invoke_or_catch!(
+            at,
+            self.finish_invoke_dispatch(
+                &r,
+                jar_body,
+                taint_receiver.as_ref(),
+                &args,
+                unknown_before,
+                self.counted_boundary_calls(&r, op, taint_receiver.as_ref())
+                    > method_unknown_before,
+                mod_token,
+                sync_sub_list_tag,
+                value,
+            )
+        );
+        if value != Value::Void {
+            stack.push(value);
+        }
+        Ok((InvokeFrameStep::Next, pc, frame_modified_identity))
+    }
+
+    /// A dispatched call that threw after the host counted: the same taint an answer gets
+    /// (`finish_invoke_dispatch`), since the counted code ran before it threw. Known calls
+    /// only drop the static-root cache, as a modelled reference write may add an edge.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn taint_thrown_call(
+        &mut self,
+        r: &MethodRef,
+        jar_body: bool,
+        method_counted: bool,
+        taint_receiver: Option<&Value>,
+        args: &[Value],
+        unknown_before: usize,
+    ) {
+        if self.host.counted_unknown_calls() > unknown_before {
+            self.post_dispatch_counted_taint(
+                r,
+                jar_body,
+                method_counted,
+                taint_receiver,
+                args,
+                &Value::Void,
+            );
+        }
+        self.invalidate_static_graph_after_known_call(unknown_before, args);
+    }
+
+    /// The steps every answer `invoke_method_instruction` dispatched goes through before it
+    /// reaches the operand stack: counted taint, the counted-answer mark, Optional answers,
+    /// the `modCount` check and synchronized sub-list tags. Shared with
+    /// `invoke_pending_callback`, whose callback answer takes the same steps after the
+    /// dispatcher returned. An `Err` is a throw the caller delivers at the call instruction.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_invoke_dispatch(
+        &mut self,
+        r: &MethodRef,
+        jar_body: bool,
+        taint_receiver: Option<&Value>,
+        args: &[Value],
+        unknown_before: usize,
+        method_counted: bool,
+        mod_token: Option<mod_count::ModToken>,
+        sync_sub_list_tag: u8,
+        value: Value,
+    ) -> Result<Value, NativeError> {
+        // Jar bodies visit their own boundaries; a nested count alone does
+        // not make the enclosing model opaque. Keep #705's result marking
+        // after taint so an unknown reference cannot hide its mutation edges.
+        if self.host.counted_unknown_calls() > unknown_before {
+            self.post_dispatch_counted_taint(
+                r,
+                jar_body,
+                method_counted,
+                taint_receiver,
+                args,
+                &value,
+            );
+        }
+        self.invalidate_static_graph_after_known_call(unknown_before, args);
+        let value = self.mark_counted_dispatch_result(r, jar_body, unknown_before, value);
+        let value = self.materialize_host_value(value);
+        // No JDK or library API answers a `null` Optional: a host
+        // answer of null for one is its empty value.
+        let value = match empty_optional_for(&r.descriptor) {
+            Some(empty) if !jar_body && value == Value::Ref(None) => empty,
+            // A model that answers an `Optional` with what it
+            // holds (a mod container, a holder) answers
+            // `Optional.of` of it.
+            Some(_)
+                if !is_unknown_value(&value)
+                    && !jar_body
+                    && return_desc(&r.descriptor) == "Ljava/util/Optional;"
+                    && !is_optional(&value) =>
+            {
+                optional_wrap(value)
+            }
+            _ => value,
+        };
+        if let Some(token) = mod_token.filter(|token| token.answer.is_none() && !jar_body) {
+            self.mod_count_after(token, &value)?;
+        }
+        if sync_sub_list_tag != 0 && !jar_body {
+            self.tag_synchronized_sub_list(&value, sync_sub_list_tag);
+        }
+        Ok(value)
+    }
+
+    /// Run a pending call after `invoke_method_instruction` has returned, so the nested jar
+    /// frame it may start does not sit on top of the dispatcher's frame.
+    ///
+    /// A jar body runs here directly (not through a helper of its own), so a plain jar call
+    /// nests only this small frame between two `invoke_frame`s.
+    #[inline(never)]
+    fn invoke_pending(&mut self, pending: PendingInvoke) -> Result<Value, NativeError> {
+        let PendingJarInvoke {
+            method,
+            call_site,
+            receiver,
+            args,
+            taint_receiver,
+            unknown_before,
+        } = match pending {
+            PendingInvoke::Jar(pending) => pending,
+            PendingInvoke::Callback(pending) => return self.invoke_pending_callback(*pending),
+        };
+        let value = match self.invoke(
+            &method.owner,
+            &method.name,
+            &method.descriptor,
+            receiver,
+            &args,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                self.taint_thrown_call(
+                    &call_site,
+                    true,
+                    false,
+                    taint_receiver.as_ref(),
+                    &args,
+                    unknown_before,
+                );
+                return Err(error);
+            }
+        };
+        if self.host.counted_unknown_calls() > unknown_before {
+            self.post_dispatch_counted_taint(
+                &call_site,
+                true,
+                false,
+                taint_receiver.as_ref(),
+                &args,
+                &value,
+            );
+        }
+        self.invalidate_static_graph_after_known_call(unknown_before, &args);
+        Ok(self.materialize_host_value(value))
+    }
+
+    /// Run a callback `invoke_method_instruction` dispatched to (`PendingCallbackInvoke`),
+    /// then take its answer through the dispatcher's post-call steps. An `Err` is a throw
+    /// the caller delivers at the call instruction, as the dispatcher did for each step.
+    #[inline(never)]
+    fn invoke_pending_callback(
+        &mut self,
+        pending: PendingCallbackInvoke,
+    ) -> Result<Value, NativeError> {
+        let PendingCallbackInvoke {
+            method,
+            call_site,
+            receiver,
+            args,
+            taint_receiver,
+            unknown_before,
+            method_unknown_before,
+            opcode,
+            jar_body,
+            mod_token,
+            sync_sub_list_tag,
+        } = pending;
+        let thrown = |this: &mut Self, error| {
+            this.taint_thrown_call(
+                &call_site,
+                false,
+                this.counted_boundary_calls(&call_site, opcode, taint_receiver.as_ref())
+                    > method_unknown_before,
+                taint_receiver.as_ref(),
+                &args,
+                unknown_before,
+            );
+            error
+        };
+        let value = match self.invoke_callback(&receiver, &args) {
+            Ok(value) => value,
+            Err(error) => return Err(thrown(self, error)),
+        };
+        let value = match value {
+            // A method reference whose target returns a primitive (`list::add` as a
+            // `Function`) is boxed by the lambda's own synthetic method in Java, which the
+            // callback path bypasses; a library interface's answer is boxed or unboxed to
+            // the interface method's return the same way (`lambda_boxing.rs`).
+            Some(value) => box_callback_result(self, &receiver, value, &method.descriptor),
+            // A lambda the runtime cannot run is the host's call to answer (and count),
+            // not a silent default.
+            None => self.invoke_host_or_client_reload_instance(&method, &receiver, &args),
+        };
+        let value = match value {
+            Ok(value) => value,
+            Err(error) => return Err(thrown(self, error)),
+        };
+        self.finish_invoke_dispatch(
+            &call_site,
+            jar_body,
+            taint_receiver.as_ref(),
+            &args,
+            unknown_before,
+            self.counted_boundary_calls(&call_site, opcode, taint_receiver.as_ref())
+                > method_unknown_before,
+            mod_token,
+            sync_sub_list_tag,
+            value,
+        )
+    }
+
     fn invoke_frame(
         &mut self,
         class: &str,
@@ -38077,33 +42196,50 @@ impl<H: Host> Runtime<'_, H> {
         // Kotlin stdlib facades and holder methods are registration/runtime
         // surfaces: the native interpreter records their exact bounded result
         // without executing the bundled implementation.
-        let kotlin_call = MethodRef {
-            owner: class.to_owned(),
-            name: method.to_owned(),
-            descriptor: desc.to_owned(),
-        };
-        if let Some(receiver) = receiver.as_ref()
-            && let Some(value) = kotlin_stdlib::instance(self, &kotlin_call, receiver, args)
-        {
-            return value;
-        }
-        if receiver.is_none()
-            && let Some(value) = kotlin_stdlib::invoke(self, &kotlin_call, args)
-        {
-            return value;
+        let check_kotlin_instance = matches!(
+            receiver.as_ref(),
+            Some(Value::Host(handle))
+                if matches!(
+                    handle.kind(),
+                    HostKind::KotlinLazy
+                        | HostKind::KotlinEmptyCollection
+                        | HostKind::KotlinEnumEntries
+                )
+        );
+        let check_kotlin_static = receiver.is_none() && class.starts_with("kotlin/");
+        if check_kotlin_instance || check_kotlin_static {
+            let kotlin_call = MethodRef {
+                owner: class.to_owned(),
+                name: method.to_owned(),
+                descriptor: desc.to_owned(),
+            };
+            if let Some(receiver) = receiver.as_ref()
+                && let Some(value) = kotlin_stdlib::instance(self, &kotlin_call, receiver, args)
+            {
+                return value;
+            }
+            if receiver.is_none()
+                && let Some(value) = kotlin_stdlib::invoke(self, &kotlin_call, args)
+            {
+                return value;
+            }
         }
         // Snapshot the table so the frame's class reference outlives the
         // `&mut self` calls the instruction loop makes.
         let linked = Arc::clone(&self.linked);
-        let host_models = self.host.models_class(class);
-        // A JDK body's call-site frame (`jdk_call.rs`).
-        let site = jdk_call::site(class);
-        let file = match (self.classes.get(class), site.as_deref()) {
-            (Some(file), _) | (None, Some(file)) => file,
-            (None, None) if !host_models => linked
-                .get(class)
-                .ok_or_else(|| NativeError::MissingMethod(format!("{class}#{method}{desc}")))?,
-            (None, None) if host_models => {
+        let site;
+        let file = if let Some(file) = self.classes.get(class) {
+            file
+        } else {
+            // A JDK body's call-site frame (`jdk_call.rs`).
+            site = jdk_call::site(class);
+            if let Some(file) = site.as_deref() {
+                file
+            } else if !self.host.models_class(class) {
+                linked
+                    .get(class)
+                    .ok_or_else(|| NativeError::MissingMethod(format!("{class}#{method}{desc}")))?
+            } else {
                 let r = MethodRef {
                     owner: class.to_owned(),
                     name: method.to_owned(),
@@ -38114,25 +42250,19 @@ impl<H: Host> Runtime<'_, H> {
                         self.note_string_intern(&r, Some(receiver));
                         self.invoke_host_instance(&r, receiver, args)
                     }
-                    None => self.host.invoke(&r, args),
+                    None => self.invoke_host_static(&r, args),
                 };
-            }
-            (None, None) => {
-                return Err(NativeError::MissingMethod(format!(
-                    "{class}#{method}{desc}"
-                )));
             }
         };
         let target = file
             .method(method, desc)
-            .cloned()
             .ok_or_else(|| NativeError::MissingMethod(format!("{class}#{method}{desc}")))?;
         // A game-hook callback's Mixin members on a game object resolve
         // through the host first (`Host::redirect_jar_call`); every other host
         // answers `None` and the body below runs as before.
         if let Some(redirect) = self
             .host
-            .redirect_jar_call(class, &target, receiver.as_ref())
+            .redirect_jar_call(class, target, receiver.as_ref())
         {
             return match redirect {
                 JarCallRedirect::Host(r) => match receiver.as_ref() {
@@ -38146,7 +42276,7 @@ impl<H: Host> Runtime<'_, H> {
                         {
                             self.prepare_entity_data_hierarchy(args);
                         }
-                        self.host.invoke(&r, args)
+                        self.invoke_host_static(&r, args)
                     }
                 },
                 JarCallRedirect::Jar(r) => {
@@ -38159,7 +42289,7 @@ impl<H: Host> Runtime<'_, H> {
             };
         }
         // A static `@Shadow` method's body is a placeholder Mixin never merges.
-        if let Some(value) = self.invoke_static_shadow_body(class, &target, args)? {
+        if let Some(value) = self.invoke_static_shadow_body(class, target, args)? {
             return Ok(value);
         }
         // A `static` accessor in a Mixin interface has a placeholder body that
@@ -38175,7 +42305,9 @@ impl<H: Host> Runtime<'_, H> {
         {
             return Ok(value);
         }
-        let Some(ref code) = target.code else {
+        // One slice for the whole frame: `Bytecode`'s own deref (the backing's
+        // inflate-once check plus the range) must not run per instruction.
+        let Some(code) = target.code.as_deref() else {
             // An `@Accessor`/`@Invoker` member also has no body of its own:
             // real Mixin generates the getter, setter or forwarding call. The
             // interpreter runs that contract here, before the functional
@@ -38241,7 +42373,7 @@ impl<H: Host> Runtime<'_, H> {
                     {
                         self.prepare_entity_data_hierarchy(args);
                     }
-                    self.host.invoke(&r, args)
+                    self.invoke_host_static(&r, args)
                 }
             };
         };
@@ -38259,17 +42391,48 @@ impl<H: Host> Runtime<'_, H> {
             locals[0] = receiver.unwrap_or(Value::Ref(None));
             local = 1;
         }
-        // A `long` argument occupies two local slots, exactly as on the JVM, so
-        // a following parameter is not read out of a truncated slot.
-        let arguments = descriptor_arguments(desc);
-        for (index, arg) in args.iter().enumerate() {
-            if let Some(slot) = locals.get_mut(local) {
-                *slot = arg.clone();
+        // A `long` or `double` argument occupies two local slots, exactly as on
+        // the JVM, so a following parameter is not read out of a truncated slot.
+        if !args.is_empty() {
+            let dbytes = desc.as_bytes();
+            let mut dpos = usize::from(dbytes.first() == Some(&b'('));
+            for arg in args {
+                if let Some(slot) = locals.get_mut(local) {
+                    *slot = arg.clone();
+                }
+                let mut width = 1;
+                if let Some(&b) = dbytes.get(dpos)
+                    && b != b')'
+                {
+                    match b {
+                        b'J' | b'D' => {
+                            width = 2;
+                            dpos += 1;
+                        }
+                        b'L' => {
+                            while dpos < dbytes.len() && dbytes[dpos] != b';' {
+                                dpos += 1;
+                            }
+                            dpos = (dpos + 1).min(dbytes.len());
+                        }
+                        b'[' => {
+                            while dpos < dbytes.len() && dbytes[dpos] == b'[' {
+                                dpos += 1;
+                            }
+                            if dbytes.get(dpos) == Some(&b'L') {
+                                while dpos < dbytes.len() && dbytes[dpos] != b';' {
+                                    dpos += 1;
+                                }
+                            }
+                            dpos = (dpos + 1).min(dbytes.len());
+                        }
+                        _ => {
+                            dpos += 1;
+                        }
+                    }
+                }
+                local += width;
             }
-            local += match arguments.get(index).map(String::as_str) {
-                Some("J" | "D") => 2,
-                _ => 1,
-            };
         }
         let mut stack = Vec::new();
         let mut pc = 0;
@@ -38370,7 +42533,7 @@ impl<H: Host> Runtime<'_, H> {
                 0x12 => {
                     let i = *code.get(pc).ok_or(NativeError::Truncated)? as u16;
                     pc += 1;
-                    let value = constant_value(&file.pool, i)?;
+                    let value = self.load_constant(&file.pool, i)?;
                     if let Value::Ref(Some(text)) = &value
                         && matches!(file.pool.get(i as usize), Some(Cp::String(_)))
                     {
@@ -38380,7 +42543,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 0x13 => {
                     let i = read_u16(code, &mut pc)?;
-                    let value = constant_value(&file.pool, i)?;
+                    let value = self.load_constant(&file.pool, i)?;
                     if let Value::Ref(Some(text)) = &value
                         && matches!(file.pool.get(i as usize), Some(Cp::String(_)))
                     {
@@ -38672,7 +42835,8 @@ impl<H: Host> Runtime<'_, H> {
                     let value = pop_int(&mut stack, class, method, at)?;
                     let value = match op {
                         0x91 => (value as i8) as i32,
-                        0x92 => (value as u8) as i32,
+                        // i2c: truncate to `char` and zero-extend (JVMS 6.5), so 16 bits, not 8.
+                        0x92 => (value as u16) as i32,
                         _ => (value as i16) as i32,
                     };
                     stack.push(Value::Int(value));
@@ -38984,6 +43148,8 @@ impl<H: Host> Runtime<'_, H> {
                 0xa5 | 0xa6 => {
                     let rhs = pop(&mut stack, class, method, at)?;
                     let lhs = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_operand!(lhs);
+                    refuse_unknown_operand!(rhs);
                     // A String from a constructor Decaf counted (an unmodelled
                     // charset, ...) counts on every later use, `==` included
                     // (#423): record the comparison before answering it.
@@ -39059,6 +43225,7 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 0xc6 | 0xc7 => {
                     let value = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_operand!(value);
                     let is_null = matches!(&value, Value::Ref(None));
                     let take = if op == 0xc6 { is_null } else { !is_null };
                     let offset = read_i16(code, &mut pc)?;
@@ -39079,10 +43246,7 @@ impl<H: Host> Runtime<'_, H> {
                             // and in this frame, so its failure is catchable
                             // at this instruction.
                             invoke_or_catch!(at, self.ensure_initialized(&created));
-                            let object = self
-                                .host
-                                .random_new(&created)
-                                .unwrap_or_else(|| self.new_object(&created));
+                            let object = self.allocate_new(&created)?;
                             stack.push(object);
                         }
                         // A cancelled NEW leaves the reference descriptor's
@@ -39117,7 +43281,7 @@ impl<H: Host> Runtime<'_, H> {
                     let data = if atype == 8 {
                         invoke_or_catch!(at, zeroed_byte_array(length))
                     } else {
-                        ArrayData::Ref(invoke_or_catch!(at, repeated_array_values(empty, length)))
+                        ArrayData::from(invoke_or_catch!(at, repeated_array_values(empty, length)))
                     };
                     stack.push(self.new_array_data(&class, data));
                 }
@@ -39135,6 +43299,7 @@ impl<H: Host> Runtime<'_, H> {
                 0xbe => {
                     self.pull_array_views();
                     let array = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_operand!(array);
                     let data = self.array_data(&array).map_err(|error| {
                         array_operand_error(error, "arraylength", class, method, at)
                     })?;
@@ -39146,6 +43311,7 @@ impl<H: Host> Runtime<'_, H> {
                     self.pull_array_views();
                     let index = pop_int(&mut stack, class, method, at)?;
                     let array = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_operand!(array);
                     let data = self
                         .array_data(&array)
                         .map_err(|error| array_operand_error(error, "xaload", class, method, at))?;
@@ -39162,6 +43328,11 @@ impl<H: Host> Runtime<'_, H> {
                         Some(value) => Ok(value),
                         None => Err(array_index_out_of_bounds(index, length)),
                     };
+                    let loaded = if op == 0x32 {
+                        self.uncertain_array_load(&array, loaded)
+                    } else {
+                        loaded
+                    };
                     // A Java bounds error is a catchable exception, so the
                     // frame's own table decides where it lands.
                     stack.push(invoke_or_catch!(at, loaded));
@@ -39171,6 +43342,7 @@ impl<H: Host> Runtime<'_, H> {
                     let value = pop(&mut stack, class, method, at)?;
                     let index = pop_int(&mut stack, class, method, at)?;
                     let array = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_operand!(array);
                     let marker = expect_array_key(&array).map_err(|error| {
                         array_operand_error(error, "xastore", class, method, at)
                     })?;
@@ -39187,15 +43359,30 @@ impl<H: Host> Runtime<'_, H> {
                     // `aastore` checks the value against the component
                     // (`array_store.rs`).
                     if op == 0x53 {
+                        self.fields.remove(reachable_taint::STATICS_SCANNED);
                         invoke_or_catch!(at, self.check_array_store(&array, &value));
                     }
-                    let data = self.arrays.get_mut(marker).ok_or_else(|| {
+                    let data = self.array_data_mut(marker).ok_or_else(|| {
                         NativeError::Metadata("array is not owned by this invocation".into())
                     })?;
                     // In bounds (checked above); `bastore` keeps the low 8 bits
                     // for byte[] and the low bit for boolean[].
                     let boolean_array = value_class::array_component(&array)
                         .is_some_and(|component| component == "boolean");
+                    // `castore` keeps the low 16 bits zero-extended and `sastore` the low 16
+                    // sign-extended (JVMS 6.5), whatever the int on the stack held: a hand-written
+                    // class file or generated code need not have narrowed it with i2c / i2s.
+                    // `Value::Int` only; any other value is the caller's type error below.
+                    let value = match (op, value) {
+                        (0x55, Value::Int(wide)) => Value::Int(i32::from(wide as u16)),
+                        (0x56, Value::Int(wide)) => Value::Int(i32::from(wide as i16)),
+                        // A `byte[]` that is not compact (`ArrayData::of_class`) keeps `Value`s:
+                        // narrow here too, as the compact one does.
+                        (0x54, Value::Int(wide)) if !boolean_array => {
+                            Value::Int(i32::from(wide as i8))
+                        }
+                        (_, value) => value,
+                    };
                     let stored = if op == 0x54 && boolean_array {
                         data.boolean_store(index as usize, value)
                     } else {
@@ -39259,12 +43446,14 @@ impl<H: Host> Runtime<'_, H> {
                         .last()
                         .cloned()
                         .ok_or_else(|| underflow(class, method, at))?;
+                    refuse_unknown_operand!(value);
                     invoke_or_catch!(at, self.checkcast(&value, &target));
                 }
                 0xc1 => {
                     let index = read_u16(code, &mut pc)?;
                     let wanted = class_name(&file.pool, index)?;
                     let value = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_operand!(value);
                     // A callback is an instance of its interfaces and their
                     // supertypes only (`callback_marker.rs`); one the run
                     // cannot decide is counted, never answered from the
@@ -39273,6 +43462,14 @@ impl<H: Host> Runtime<'_, H> {
                         && handle.kind() == HostKind::Callback
                     {
                         let answer = invoke_or_catch!(at, self.handle_instance_of(handle, &wanted));
+                        stack.push(Value::Int(i32::from(answer)));
+                        continue;
+                    }
+                    // A sub-list backed by `ArrayList` storage (such as
+                    // `AbstractList$SubList` or `Collections$SynchronizedList`)
+                    // answers `instanceof` for its recorded view class rather
+                    // than its `ArrayList` storage class (`checkcast.rs`).
+                    if let Some(Some(answer)) = self.collection_instance_of(&value, &wanted) {
                         stack.push(Value::Int(i32::from(answer)));
                         continue;
                     }
@@ -39350,16 +43547,18 @@ impl<H: Host> Runtime<'_, H> {
                     // The bounded runtime is single-threaded; monitorenter
                     // and monitorexit consume their receiver without adding
                     // JVM monitor state. Both still need an object.
-                    if pop(&mut stack, class, method, at)? == Value::Ref(None) {
+                    let monitor = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_operand!(monitor);
+                    if monitor == Value::Ref(None) {
                         invoke_or_catch!(at, Err(null_checks::enter_monitor_on_null()))
                     }
                 }
                 0xb2 => {
                     let i = read_u16(code, &mut pc)?;
-                    let symbolic = file.field_ref(i)?;
+                    let symbolic = file.field_ref_cached(i)?;
                     let (value, modified) = invoke_or_catch!(
                         at,
-                        self.execute_getstatic(&symbolic, class, method, desc, at)
+                        self.execute_getstatic(symbolic, class, method, desc, at)
                     );
                     if modified {
                         frame_modified_identity = true;
@@ -39368,21 +43567,28 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 0xb3 => {
                     let i = read_u16(code, &mut pc)?;
-                    let symbolic = file.field_ref(i)?;
+                    let symbolic = file.field_ref_cached(i)?;
                     let value = pop(&mut stack, class, method, at)?;
                     invoke_or_catch!(
                         at,
-                        self.execute_putstatic(&symbolic, value, class, method, desc, at)
+                        self.execute_putstatic(symbolic, value, class, method, desc, at)
                     );
                 }
                 0xb4 => {
                     let i = read_u16(code, &mut pc)?;
-                    let symbolic = file.field_ref(i)?;
-                    let r = MethodRef {
-                        owner: self.field_owner(&symbolic),
-                        ..symbolic
+                    let symbolic = file.field_ref_cached(i)?;
+                    let owner = self.field_owner(symbolic);
+                    let r: std::borrow::Cow<'_, MethodRef> = if owner == symbolic.owner {
+                        std::borrow::Cow::Borrowed(symbolic)
+                    } else {
+                        std::borrow::Cow::Owned(MethodRef {
+                            owner,
+                            name: symbolic.name.clone(),
+                            descriptor: symbolic.descriptor.clone(),
+                        })
                     };
                     let receiver = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_operand!(receiver);
                     let outcome =
                         self.dispatch_field_anchor(&r, false, None, class, method, desc, at)?;
                     if outcome != AnchorOutcome::Normal && r.descriptor.starts_with(['L', '[']) {
@@ -39403,13 +43609,20 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 0xb5 => {
                     let i = read_u16(code, &mut pc)?;
-                    let symbolic = file.field_ref(i)?;
-                    let r = MethodRef {
-                        owner: self.field_owner(&symbolic),
-                        ..symbolic
+                    let symbolic = file.field_ref_cached(i)?;
+                    let owner = self.field_owner(symbolic);
+                    let r: std::borrow::Cow<'_, MethodRef> = if owner == symbolic.owner {
+                        std::borrow::Cow::Borrowed(symbolic)
+                    } else {
+                        std::borrow::Cow::Owned(MethodRef {
+                            owner,
+                            name: symbolic.name.clone(),
+                            descriptor: symbolic.descriptor.clone(),
+                        })
                     };
                     let value = pop(&mut stack, class, method, at)?;
                     let receiver = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_operand!(receiver);
                     let outcome = self.dispatch_field_anchor(
                         &r,
                         true,
@@ -39424,1420 +43637,34 @@ impl<H: Host> Runtime<'_, H> {
                     }
                 }
                 0xb6..=0xb9 => {
-                    // A call may read an array an `Arrays.asList` view was
-                    // written through (`array_views.rs`).
-                    self.pull_array_views();
-                    let i = read_u16(code, &mut pc)?;
-                    if op == 0xb9 {
-                        // `invokeinterface` carries an argument-count byte and
-                        // a required zero byte after its constant-pool index.
-                        let _count = *code.get(pc).ok_or(NativeError::Truncated)?;
-                        pc += 1;
-                        let zero = *code.get(pc).ok_or(NativeError::Truncated)?;
-                        pc += 1;
-                        if zero != 0 {
-                            return Err(NativeError::InvalidClass(
-                                "invokeinterface trailing byte is not zero",
-                            ));
-                        }
-                    }
-                    let mut r = file.method_ref(i)?;
-                    // Mixin's rewrite of a merged method's static `@Shadow` call.
-                    self.rewrite_static_shadow_call(op, class, &mut r);
-                    let n = arg_count(&r.descriptor);
-                    let mut args = (0..n)
-                        .map(|_| pop(&mut stack, class, method, at))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    args.reverse();
-                    let receiver = if op == 0xb8 {
-                        None
-                    } else {
-                        Some(pop(&mut stack, class, method, at)?)
-                    };
-                    // `@ModifyArg` replaces one argument before the call runs;
-                    // a redirect that replaces the whole call sees (and then
-                    // discards) the modified value, deterministically.
-                    let modified_args =
-                        self.dispatch_modify_arg(&r, &mut args, class, method, desc, at)?;
-                    if !modified_args.is_empty()
-                        && r.owner == "java/lang/String"
-                        && r.name == "valueOf"
-                        && r.descriptor == "(Ljava/lang/Object;)Ljava/lang/String;"
-                    {
-                        frame_modified_identity = true;
-                    }
-                    if self.check_shape_probes
-                        && (receiver.as_ref().is_some_and(is_shape_probe)
-                            || args.iter().any(is_shape_probe))
-                        && !self.is_allowed_shape_probe_invoke(op, &r, receiver.as_ref(), &args)
-                    {
-                        self.host.note_retained_shape_probe();
-                        let value = invoke_or_catch!(at, self.host.unknown_operand_call(&r));
-                        if value != Value::Void {
-                            stack.push(value);
-                        }
-                        continue;
-                    }
-                    // A cancelled `new` left a null reference behind; its
-                    // matching `<init>` is skipped so the construction has no
-                    // side effect.  The LIFO check keeps a constructor
-                    // argument's own `new`/`<init>` untouched.
-                    if op == 0xb7
-                        && r.name == "<init>"
-                        && self
-                            .pending_skipped_new
-                            .last()
-                            .is_some_and(|pending| pending == &r.owner)
-                        && matches!(receiver, Some(Value::Ref(None)))
-                    {
-                        self.pending_skipped_new.pop();
-                        continue;
-                    }
-                    if op == 0xb7
-                        && r.name == "<init>"
-                        && is_vanilla_block_class(&r.owner)
-                        && self.class(&r.owner).is_none()
-                        && let Some(receiver) = receiver.as_ref()
-                    {
-                        invoke_or_catch!(at, self.run_vanilla_block_constructor_hooks(receiver));
-                    }
-                    // A jar override's `super.createBlockStateDefinition(builder)` into vanilla:
-                    // counted when that vanilla chain adds properties the runtime does not run;
-                    // otherwise it reaches `Block`'s empty body and adds nothing, exactly.
-                    if op == 0xb7
-                        && r.name == "createBlockStateDefinition"
-                        && is_vanilla_block_class(&r.owner)
-                        && self.class(&r.owner).is_none()
-                        && vanilla_block_state_definers::adds_properties(&r.owner)
-                        && let Some(receiver) = receiver.as_ref()
-                    {
-                        self.host.block_state_definition_unknown(receiver, &r);
-                    }
-                    self.calls += 1;
-                    // An anchor `@Redirect` replaces the call; otherwise an
-                    // `@At("INVOKE")` callback runs just before it and a
-                    // cancelled one replaces it with the invoked descriptor's
-                    // default value.
-                    let anchor_replacement =
-                        match self.dispatch_invoke_anchor(&r, class, method, desc, at)? {
-                            AnchorOutcome::Replace(value) => Some(value),
-                            AnchorOutcome::Suppress => Some(Value::default_for(&r.descriptor)),
-                            AnchorOutcome::Normal => None,
-                        };
-                    if anchor_replacement.is_some()
-                        && return_desc(&r.descriptor).starts_with(['L', '['])
-                    {
-                        frame_modified_identity = true;
-                    }
-                    // A synchronized view runs every call on the collection it
-                    // wraps (`synchronized_views.rs`): the collection models
-                    // below answer for that collection, in its own order.
-                    let receiver = match receiver {
-                        Some(view)
-                            if op != 0xb7
-                                && !(r.name == "subList"
-                                    && r.descriptor == "(II)Ljava/util/List;") =>
-                        {
-                            Some(self.host.synchronized_wrapped(&view).unwrap_or(view))
-                        }
-                        receiver => receiver,
-                    };
-                    // Compute argument identity provenance after `@ModifyArg`
-                    // (and synchronized-view unwrapping) only for identity
-                    // collections and their views. A modified argument or a
-                    // frame whose reference locals were altered drops its
-                    // static token so equal-content identity operations count.
-                    let identity_args = self.collect_identity_args(
-                        frame_modified_identity,
-                        receiver.as_ref(),
-                        &args,
-                        &modified_args,
-                        file,
-                        class,
-                        method,
-                        desc,
-                        target.is_static(),
-                        code,
-                        frame_id,
-                        at,
-                    );
-                    // A call that may move a host collection's `modCount`
-                    // (`mod_count.rs`), checked and noted around the dispatch.
-                    let mod_token = if anchor_replacement.is_none() {
-                        invoke_or_catch!(
-                            at,
-                            self.mod_count_before(&r, op, receiver.as_ref(), &args)
-                        )
-                    } else {
-                        None
-                    };
-                    let mod_answer = mod_token.as_ref().and_then(|token| token.answer.clone());
-                    // Whether the answer is a jar method body's own `areturn`
-                    // (which may legitimately be `null`) rather than a host or
-                    // model answer.
-                    let mut jar_body = false;
-                    // The call's answer: the first arm that matches, in order. Written as flat statements over
-                    // `dispatched` rather than one `if … else if …` expression of ~90 arms, so Sunrise's
-                    // mod-source scan (`sunrise-mod-surface`, 256 nesting levels) can read the native mod that
-                    // vendors this file. `&&` short-circuits, so a later arm's condition runs only when no
-                    // earlier arm matched, as in the chain.
-                    // All counted calls, including library/JDK calls that do not
-                    // pass through the jar-operand helper, converge below. Keep
-                    // the operands until the result is known so structural
-                    // multimap taint is applied exactly when the host counts.
-                    let taint_receiver = receiver.clone();
-                    let unknown_before = self.host.counted_unknown_calls();
-                    let mut dispatched: Option<Value> = None;
-                    // A call that makes an exact fastutil map's host table differ from the Java
-                    // map ends its exactness (`iteration_guard.rs`).
-                    self.note_fastutil_map_call(&r, receiver.as_ref(), &args);
-                    // SetFromMap inherits AbstractSet.equals. Handle it at
-                    // the runtime boundary so an argument whose class is a
-                    // jar implementation of Set is checked through its own
-                    // size/iterator methods before the host view shortcut.
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            self.invoke_set_from_map_equals(&r, receiver.as_ref(), &args)
-                    {
-                        dispatched = Some(invoke_or_catch!(at, value));
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = mod_answer
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = anchor_replacement
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.dispatch_counted_string_call(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    // `StateDefinition.Builder.add(Property...)` inside a jar block's
-                    // `createBlockStateDefinition`: each property is recorded for the block's
-                    // declaration (or the duplicate counted), and `add` returns the builder.
-                    if dispatched.is_none()
-                        && r.owner == STATE_BUILDER_CLASS
-                        && r.name == "add"
-                        && let Some(builder) = receiver.as_ref()
-                        && let Some(values) = args
-                            .first()
-                            .and_then(|value| self.owned_array(value).map(|v| v.into_owned()))
-                    {
-                        for property in values.iter() {
-                            invoke_or_catch!(
-                                at,
-                                self.host.block_state_builder_add_checked(builder, property)
-                            );
-                        }
-                        dispatched = Some(builder.clone());
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = self.dispatch_invoke_hooks(&r, class, method, at)?
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && receiver == Some(Value::Ref(None))
-                        && r.owner.starts_with("com/mojang/datafixers/Products$P")
-                        && r.name == "apply"
-                        && let Some(value) = dfu_codec::counted_app(self.host, &r)
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none() && (receiver == Some(Value::Ref(None))) {
-                        dispatched = Some({
-                            // JVMS §6.5: an instance call on `null` throws before
-                            // anything is dispatched. An `@Redirect` or a cancelling
-                            // hook above replaced the call, so it never ran.
-                            invoke_or_catch!(at, Err(null_checks::invoke_on_null(&r)))
-                        });
-                    }
-                    if dispatched.is_none() {
-                        self.note_string_intern(&r, receiver.as_ref());
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = r
-                            .owner
-                            .starts_with("com/mojang/datafixers/Products$P")
-                            .then(|| dfu_codec::invoke(self.host, &r, receiver.as_ref(), &args))
-                            .flatten()
-                    {
-                        dispatched = Some({
-                            // DFU's own product classes (`Products.P1.and`): never a jar's class, so
-                            // they are answered before any jar body would be looked up.
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.name == "commonFields"
-                        && args.first() == Some(&Value::Ref(None))
-                        && (r.owner
-                            == "net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction"
-                            || (self.jar_extends(
-                                &r.owner,
-                                "net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction",
-                            ) && self
-                                .jar_method_owner(&r.owner, &r.name, &r.descriptor)
-                                .is_none()))
-                    {
-                        dispatched = Some({
-                        // The exception class is known, but invoke_on_null cannot recover
-                        // vanilla's `because "i" is null` suffix. Count this call rather
-                        // than presenting its shortened message as Java's answer.
-                        invoke_or_catch!(at, self.host.unknown_operand_call(&r));
-                        invoke_or_catch!(
-                            at,
-                            Err(null_checks::invoke_on_null(&MethodRef {
-                                owner: "com/mojang/serialization/codecs/RecordCodecBuilder$Instance".into(),
-                                name: "group".into(),
-                                descriptor: "(Lcom/mojang/datafixers/kinds/App;)Lcom/mojang/datafixers/Products$P1;".into(),
-                            }))
-                        )
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.name == "commonFields"
-                        && r.owner.starts_with("net/minecraft/")
-                        && r.owner
-                            != "net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction"
-                        && let Some(value) = dfu_codec::counted_product(self.host, &r)
-                    {
-                        dispatched = Some({
-                            // Other vanilla loot bases also return non-null Products.Pn. If their
-                            // graph is outside the bounded model, count the call while preserving
-                            // that Java invariant for the following `and`/`apply` chain.
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.name == "commonFields"
-                        && let Some(value) = self.vanilla_loot_common_fields(&r, &args)
-                    {
-                        dispatched = Some({
-                            // `LootItemConditionalFunction.commonFields`, which a subclass calls
-                            // unqualified, so the call names the jar's own class: answered only
-                            // when that class inherits it from the vanilla one (#410 review).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.owner.starts_with("com/mojang/datafixers/Products$P")
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            dfu_codec::runtime_instance_call(self, &r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && (r.owner == "java/lang/String"
-                            && r.name == "format"
-                            && (r.descriptor
-                                == "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;"
-                                || r.descriptor
-                                    == "(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;"))
-                    {
-                        dispatched = Some({
-                            invoke_or_catch!(at, format_java_string_call(self, &r, &args))
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(set) = receiver.as_ref()
-                        && self.host.is_chm_set(set)
-                        && jdk_new_set_from_map::chm_set_ordered_read(&r.name, &r.descriptor)
-                    {
-                        dispatched = Some({
-                            // A `ConcurrentHashMap`-backed set's iteration order is
-                            // the JVM's hash table layout: every read exposing it,
-                            // the default methods `forEach`/`toArray(IntFunction)`
-                            // too, is counted before any collection model could
-                            // answer it in some other order (#548 review).
-                            invoke_or_catch!(at, self.host.unknown_operand_call(&r))
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_properties_reader(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_unmodifiable_sublist(&r, op, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            self.invoke_singleton_sort(&r, receiver.as_ref(), &args)
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_array_view(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // `Arrays.asList`'s view and its windows, before any
-                            // model (`array_views.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            invoke_or_catch!(at, self.invoke_owned_class(&r, receiver.as_ref()))
-                    {
-                        dispatched = Some({
-                            // A `Class` call on a name a family kind owns (`owned_class.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            self.invoke_sub_list_bulk_mutation(&r, receiver.as_ref())
-                    {
-                        dispatched = Some(invoke_or_catch!(at, value));
-                    }
-                    if dispatched.is_none()
-                        && let Some(selected) = invoke_or_catch!(
-                            at,
-                            self.jvm_dispatch_or_count(&r, op, receiver.as_ref())
-                        )
-                    {
-                        dispatched = Some(match selected {
-                            // A selection an unreadable interface decides
-                            // (`jvm_dispatch.rs`, #627): counted.
-                            jvm_dispatch::Dispatched::Counted(value) => value,
-                            // The receiver's own body, before any host model
-                            // (`jvm_dispatch.rs`).
-                            jvm_dispatch::Dispatched::Body(owner) => {
-                                jar_body = true;
-                                // A clone: later arms are statements the borrow checker sees
-                                // reaching `receiver`, though `dispatched` keeps them from running.
-                                invoke_or_catch!(
-                                    at,
-                                    self.invoke(
-                                        &owner,
-                                        &r.name,
-                                        &r.descriptor,
-                                        receiver.clone(),
-                                        &args
-                                    )
-                                )
-                            }
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(receiver) = receiver.as_ref()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_screen_or_menu_method(&r, op, receiver, &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_jar_server_value(&r, op, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // A jar's own `BlockPos`/`LevelResource`: the game's
-                            // members on its fields (`jar_server_values.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_throwable_suppressed(&r, receiver.as_ref())
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_jar_throwable(&r, op, receiver.as_ref())
-                        )
-                    {
-                        dispatched = Some({
-                            // A jar exception's inherited `Throwable` text members
-                            // (`jar_throwables.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_throwable_metadata(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_jar_loader_copy(&r, op, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // A jar's copy of a loader class its run's loader
-                            // lacks (`class_precedence.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            client_surface::text::runtime_call(self, receiver.as_ref(), &r, &args)
-                                .transpose()
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            dfu_pair_ops::runtime_call(
-                                self,
-                                &r,
-                                receiver.as_ref(),
-                                &args,
-                                &mut stack,
-                                &mut locals,
-                            )
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = recipe_serializer::runtime_call(
-                            self,
-                            &r,
+                    let (step, next_pc, next_frame_modified_identity) = self
+                        .invoke_method_instruction(
                             op,
-                            receiver.as_ref(),
-                            &args,
+                            file,
+                            class,
+                            method,
+                            desc,
+                            target,
+                            code,
+                            frame_id,
+                            at,
                             &mut stack,
                             &mut locals,
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            fabric_api_slice2::invoke_recipe_sync(
-                                self,
-                                &r,
-                                op,
-                                receiver.as_ref(),
-                                &args,
-                            )
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            dfu_either::runtime_call(self, &r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_bigdecimal_instance(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            invoke_or_catch!(at, self.invoke_bigdecimal_static(&r, &args))
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && (r.name == "compareTo"
-                            && object_methods::is_compare_to(&r.descriptor)
-                            && !matches!(
-                                receiver.as_ref(),
-                                Some(Value::Host(handle))
-                                    if jar_object::is_object_handle(handle)
-                                        && !self.is_enum_object(receiver.as_ref().unwrap_or(&Value::Ref(None)))
-                            ))
-                    {
-                        dispatched = Some({
-                            let other = args.first().unwrap_or(&Value::Ref(None));
-                            Value::Int(invoke_or_catch!(
-                                at,
-                                self.natural_order(
-                                    receiver.as_ref().unwrap_or(&Value::Ref(None)),
-                                    other
-                                )
-                            ))
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            thread_local::call(self, &r, receiver.as_ref(), &args)
-                                .map_or(Ok(None), |value| value.map(Some))
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            self.invoke_empty_sub_list_mutation(&r, receiver.as_ref(), &args)
-                    {
-                        dispatched = Some(invoke_or_catch!(at, value));
-                    }
-                    // `SingletonList`/`CopiesList` inherit (or override with
-                    // the same iterator semantics as) the collection bulk
-                    // mutators.  Their iterator's `remove` throws UOE only
-                    // after a matching element is found; an absent match
-                    // returns false without touching the immutable list.
-                    // Keep this decision ahead of both the immutable model's
-                    // intentional fallthrough and the mutable collection arm.
-                    if dispatched.is_none()
-                        && let Some(receiver) = receiver.as_ref()
-                        && let Some(value) = self.invoke_immutable_bulk_mutator(&r, receiver, &args)
-                    {
-                        dispatched = Some(invoke_or_catch!(at, value));
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_uncertain_identity_or_unmodifiable(
-                                &r,
-                                op,
-                                receiver.as_ref(),
-                                &args
-                            )
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_jdk_and_runtime_models(
-                                &r,
-                                op,
-                                receiver.as_ref(),
-                                &args,
-                                class,
-                                method
-                            )
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(text) =
-                            invoke_or_catch!(at, string_constructors::build(self, &r, &args))
-                    {
-                        dispatched = Some({
-                            // `new String(char[]|int[], ..)` (`string_constructors.rs`):
-                            // the allocation marker becomes the text it built.
-                            if let Some(marker) = receiver
-                                .as_ref()
-                                .filter(|value| jar_object::is_object(value))
-                            {
-                                let built = Value::Ref(Some(text));
-                                for slot in stack.iter_mut().chain(locals.iter_mut()) {
-                                    if slot == marker {
-                                        *slot = built.clone();
-                                    }
-                                }
+                            pc,
+                            frame_modified_identity,
+                        )?;
+                    pc = next_pc;
+                    frame_modified_identity = next_frame_modified_identity;
+                    match step {
+                        InvokeFrameStep::Continue => continue,
+                        InvokeFrameStep::Next => {}
+                        InvokeFrameStep::Invoke(pending) => {
+                            let value = invoke_or_catch!(at, self.invoke_pending(pending));
+                            if value != Value::Void {
+                                stack.push(value);
                             }
-                            Value::Void
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = self.invoke_sound_event_init(
-                            &r,
-                            receiver.as_ref(),
-                            &args,
-                            &mut stack,
-                            &mut locals,
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_codec_and_recipe_models(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_collection_dispatch(
-                                &r,
-                                op,
-                                receiver.as_ref(),
-                                &mut args,
-                                &identity_args,
-                                class,
-                                method
-                            )
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_priority_queue(&r, op, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // `PriorityQueue`'s heap (`priority_queue.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_tree_collection(&r, op, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // `TreeMap`/`TreeSet`'s red-black tree (`tree_map.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_gson_types(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // Gson's `TypeToken`, whose `equals`/`hashCode`/`toString`
-                            // a jar's subclass inherits (`gson_type_token.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_object_methods(&r, op, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // `equals`/`hashCode` as the JVM runs them
-                            // (`object_methods.rs`, `list_equality.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_iteration_guard(&r, op, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // Fail-fast iteration (`iteration_guard.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_list_iterator(&r, op, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // `listIterator` on a host list (`host_list_iterator.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_enumeration(&r, op, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // `Collections.enumeration`, `Vector.elements()`, the empty
-                            // iterator and enumeration (`host_iterator.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_service_loader(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // Providers built as the JDK builds them (`service_loader.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_jar_text(&r, op, receiver.as_ref(), &args, class, method)
-                        )
-                    {
-                        dispatched = Some({
-                            // A jar object's `toString` (`jar_text.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_compound_tag(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            dfu_codec::invoke(self.host, &r, receiver.as_ref(), &args)
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_neoforge_attachment(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_neoforge_bus(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // NeoForge's `IEventBus#addListener` (`neoforge_bus.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && r.owner == "java/lang/String"
-                        && r.name == "formatted"
-                        && r.descriptor == "([Ljava/lang/Object;)Ljava/lang/String;"
-                        && let Some(format) = receiver.clone()
-                        && let [values] = args.as_slice()
-                    {
-                        dispatched = Some({
-                            // `text.formatted(args)` is `String.format(text, args)`.
-                            // A call the formatter refuses goes to the host as
-                            // the `formatted` call it is, so the count names it.
-                            // A jar `toString()` that throws makes `formatted` throw it.
-                            match invoke_or_catch!(at, self.java_format(None, &format, values)) {
-                                Some(text) => Value::Ref(Some(text)),
-                                None => {
-                                    if self.contains_counted_string_deep(&format)
-                                        || args
-                                            .iter()
-                                            .any(|value| self.contains_counted_string_deep(value))
-                                    {
-                                        invoke_or_catch!(at, self.counted_unknown(&r))
-                                    } else {
-                                        invoke_or_catch!(
-                                            at,
-                                            self.host.invoke_instance(&r, &format, &args)
-                                        )
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            invoke_or_catch!(at, self.invoke_string_join(&r, &args))
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            invoke_or_catch!(at, self.invoke_regex(&r, receiver.as_ref(), &args))
-                    {
-                        dispatched = Some({
-                            // `String`'s regex methods (`regex_calls.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            invoke_or_catch!(at, self.invoke_reflect_array(&r, &args))
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(at, self.invoke_array_copy(&r, &args))
-                    {
-                        dispatched = Some({
-                            // `System.arraycopy` (`array_copy.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(at, self.invoke_arrays(&r, &args))
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_code_points(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // `String.codePoints().forEach` (`string_code_points.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_stream(&r, receiver.as_ref(), &args, class, method)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(at, self.invoke_files_move(&r, &args))
-                    {
-                        dispatched = Some({
-                            // `Files.move`/`copy` between paths (`files_move.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(at, self.invoke_files_copy(&r, &args))
-                    {
-                        dispatched = Some({
-                            // `Files.copy(InputStream, ..)` (`files_copy.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            open_options::invoke(self, &r, receiver.as_ref(), &args, class, method)
-                        )
-                    {
-                        dispatched = Some({
-                            // `Files` writers' `StandardOpenOption`s (`open_options.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_io(&r, receiver.as_ref(), &args, class, method)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            mod_origin::invoke(&r, receiver.as_ref(), &args, &mut *self.host)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            concurrent_sync::invoke(self, &r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // `CountDownLatch`, `new ThreadPoolExecutor` (`concurrent_sync.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            executors::invoke_thread(self, &r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // A constructed thread's target (`executors.rs`, #194).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            executors::invoke_thread_factory(self, &r, receiver.as_ref(), &args)
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            executors::invoke(self, &r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_gson_fromjson(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // Gson's bounded reflective fromJson adapter (`gson_fromjson.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            gson_to_json_tree::instance_call(
-                                self,
-                                &r,
-                                receiver.as_ref().unwrap_or(&Value::Ref(None)),
-                                &args,
-                            )
-                        )
-                    {
-                        dispatched = Some({
-                            // Gson's `toJsonTree` instance surface (`gson_to_json_tree.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_gson_tree(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // Gson's JSON tree (`gson_tree.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            invoke_or_catch!(at, self.invoke_gson(&r, receiver.as_ref(), &args))
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_mod_config_spec(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_commons_pair(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // commons-lang3 `Pair` (`commons_pair.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_field_access(&r, receiver.as_ref(), &args, class)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_reflect_method(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_stack_walker(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_map_compute(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_collection_default(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_collection_callback(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(at, self.invoke_optionull(&r, &args))
-                    {
-                        dispatched = Some({
-                            // The game's pure `Optionull` helper (`optionull.rs`).
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_server_facade(&r, receiver.as_ref(), &args, class, method)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_color_collection(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_callback_info(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && (r.owner == "java/lang/Class"
-                            && r.name == "forName"
-                            && r.descriptor.ends_with(")Ljava/lang/Class;"))
-                    {
-                        dispatched = Some(invoke_or_catch!(at, self.class_for_name(&r, &args)));
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = self.invoke_class_interfaces(&r, receiver.as_ref())
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = self.invoke_array_clone(&r, receiver.as_ref())
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_string_or_builder(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_library_model(&r, receiver.as_ref(), &args, class, method)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_jdk_runtime(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some({
-                            // A sort's comparator may throw for the jar to catch.
-                            value
-                        });
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = invoke_or_catch!(
-                            at,
-                            self.invoke_modelled_comparator(&r, receiver.as_ref(), &args)
-                        )
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) = self.invoke_game_enum_values(&r)
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some(value) =
-                            invoke_or_catch!(at, self.invoke_game_enum_value_of(&r, &args))
-                    {
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some((value, is_jar_body)) = invoke_or_catch!(
-                            at,
-                            self.invoke_game_helpers_or_interface_mixin(
-                                &r,
-                                op,
-                                receiver.as_ref(),
-                                &args,
-                                class,
-                                method
-                            )
-                        )
-                    {
-                        if is_jar_body {
-                            jar_body = true;
+                            continue;
                         }
-                        dispatched = Some(value);
-                    }
-                    if dispatched.is_none()
-                        && let Some((owner, jar_owned)) =
-                            self.dispatch_owner(&r, op, receiver.as_ref())
-                    {
-                        dispatched = Some({
-                            let resolved = MethodRef {
-                                owner,
-                                name: r.name.clone(),
-                                descriptor: r.descriptor.clone(),
-                            };
-                            if let Some(value) = invoke_or_catch!(
-                                at,
-                                self.invoke_enum_member(&resolved, receiver.as_ref(), &args)
-                            ) {
-                                value
-                            } else if jar_owned {
-                                jar_body = true;
-                                invoke_or_catch!(
-                                    at,
-                                    self.invoke(
-                                        &resolved.owner,
-                                        &resolved.name,
-                                        &resolved.descriptor,
-                                        receiver,
-                                        &args,
-                                    )
-                                )
-                            } else {
-                                // A superclass outside the jar answers an inherited
-                                // member, so the host keeps the contract it always
-                                // had for the original owner.
-                                let optional = invoke_or_catch!(
-                                    at,
-                                    receiver
-                                        .as_ref()
-                                        .map(|receiver| self
-                                            .invoke_optional(&resolved, receiver, &args))
-                                        .transpose()
-                                )
-                                .flatten();
-                                if let Some(value) = optional {
-                                    value
-                                } else if let Some(value) = invoke_or_catch!(
-                                    at,
-                                    self.invoke_fabric_entrypoints(
-                                        &resolved,
-                                        receiver.as_ref(),
-                                        &args,
-                                    )
-                                ) {
-                                    value
-                                } else if matches!(
-                                    resolved.owner.as_str(),
-                                    "java/util/function/Function"
-                                        | "java/util/function/UnaryOperator"
-                                        | "java/util/function/Consumer"
-                                        | "java/util/function/Predicate"
-                                        | "java/util/function/BiPredicate"
-                                        | "java/util/function/BiConsumer"
-                                        | "java/util/function/BiFunction"
-                                        | "java/util/function/Supplier"
-                                ) || is_jdk_functional_method(&resolved)
-                                {
-                                    if let Some(receiver) = receiver.as_ref() {
-                                        // A default combinator (`Consumer.andThen`,
-                                        // `Function.compose`, `Predicate.and`) closes
-                                        // over both callbacks. Running the receiver
-                                        // as a callback would pass the second
-                                        // callback as its argument and answer the
-                                        // callback's void, which loses the value the
-                                        // combinator returns.
-                                        if let Some(value) = functional_composition_marker(
-                                            &resolved, receiver, &args,
-                                        ) {
-                                            invoke_or_catch!(at, value)
-                                        } else if let Some(value) = invoke_or_catch!(
-                                            at,
-                                            self.invoke_callback(receiver, &args)
-                                        ) {
-                                            // A method reference whose target returns a
-                                            // primitive (`list::add` as a `Function`) is
-                                            // boxed by the lambda's own synthetic method in
-                                            // Java, which the callback path bypasses.
-                                            invoke_or_catch!(
-                                                at,
-                                                box_callback_result(
-                                                    self,
-                                                    receiver,
-                                                    value,
-                                                    &resolved.descriptor
-                                                )
-                                            )
-                                        } else {
-                                            invoke_or_catch!(
-                                                at,
-                                                self.invoke_host_or_client_reload_instance(
-                                                    &resolved, receiver, &args
-                                                )
-                                            )
-                                        }
-                                    } else {
-                                        invoke_or_catch!(at, {
-                                            if resolved.owner
-                                                == "net/minecraft/network/syncher/SynchedEntityData"
-                                                && resolved.name == "defineId"
-                                            {
-                                                self.prepare_entity_data_hierarchy(&args);
-                                            }
-                                            self.host.invoke(&resolved, &args)
-                                        })
-                                    }
-                                } else if let Some(receiver) = receiver.as_ref() {
-                                    // A library's own functional interface (log4j's
-                                    // `TriConsumer`, a mod API's callback type)
-                                    // called on a lambda of this jar: its one
-                                    // abstract method is the lambda's body.
-                                    if self.foreign_functional_call(&resolved, receiver, &args) {
-                                        // A lambda the runtime cannot run is the
-                                        // host's call to answer (and count), not a
-                                        // silent default.
-                                        match invoke_or_catch!(
-                                            at,
-                                            self.invoke_callback(receiver, &args)
-                                        ) {
-                                            // Boxed or unboxed to the interface
-                                            // method's return (`lambda_boxing.rs`).
-                                            Some(value) => invoke_or_catch!(
-                                                at,
-                                                box_callback_result(
-                                                    self,
-                                                    receiver,
-                                                    value,
-                                                    &resolved.descriptor
-                                                )
-                                            ),
-                                            None => invoke_or_catch!(
-                                                at,
-                                                self.invoke_host_or_client_reload_instance(
-                                                    &resolved, receiver, &args
-                                                )
-                                            ),
-                                        }
-                                    } else {
-                                        invoke_or_catch!(
-                                            at,
-                                            self.invoke_host_or_client_reload_instance(
-                                                &resolved, receiver, &args
-                                            )
-                                        )
-                                    }
-                                } else {
-                                    invoke_or_catch!(at, {
-                                        if resolved.owner
-                                            == "net/minecraft/network/syncher/SynchedEntityData"
-                                            && resolved.name == "defineId"
-                                        {
-                                            self.prepare_entity_data_hierarchy(&args);
-                                        }
-                                        self.host.invoke(&resolved, &args)
-                                    })
-                                }
-                            }
-                        });
-                    }
-                    let value = match dispatched {
-                        Some(value) => value,
-                        None => {
-                            return Err(NativeError::Metadata(format!(
-                                "native dispatch for {}#{}{} exceeded {MAX_SUPERCLASS_WALK} superclasses",
-                                r.owner, r.name, r.descriptor
-                            )));
-                        }
-                    };
-                    // A counted call taints only when its known callee may mutate a multimap
-                    // operand.  Read-only JDK operations retain exact later multimap reads.
-                    // Nested reach through arrays, collections, fields, or lambda captures is a
-                    // known gap tracked separately for every host collection.
-                    if self.host.counted_unknown_calls() > unknown_before {
-                        self.post_dispatch_counted_taint(
-                            &r,
-                            jar_body,
-                            taint_receiver.as_ref(),
-                            &args,
-                        );
-                    }
-                    let value = self.materialize_host_value(value);
-                    // No JDK or library API answers a `null` Optional: a host
-                    // answer of null for one is its empty value.
-                    let value = match empty_optional_for(&r.descriptor) {
-                        Some(empty) if !jar_body && value == Value::Ref(None) => empty,
-                        // A model that answers an `Optional` with what it
-                        // holds (a mod container, a holder) answers
-                        // `Optional.of` of it.
-                        Some(_)
-                            if !jar_body
-                                && return_desc(&r.descriptor) == "Ljava/util/Optional;"
-                                && !is_optional(&value) =>
-                        {
-                            optional_wrap(value)
-                        }
-                        _ => value,
-                    };
-                    if let Some(token) =
-                        mod_token.filter(|token| token.answer.is_none() && !jar_body)
-                    {
-                        invoke_or_catch!(at, self.mod_count_after(token, &value));
-                    }
-                    if value != Value::Void {
-                        stack.push(value);
                     }
                 }
                 0xba => {
@@ -40875,6 +43702,20 @@ impl<H: Host> Runtime<'_, H> {
                     // recipe's text instead of leaving an opaque marker: mods
                     // build keys, ids and exception messages through these
                     // sites, and a marker there is not the string Java returns.
+                    if file.string_concat_is_lossy(index) {
+                        // A lone surrogate in the recipe: the join is counted,
+                        // never made from U+FFFD.
+                        let counted = invoke_or_catch!(
+                            at,
+                            self.counted_unknown(&MethodRef {
+                                owner: "java/lang/invoke/StringConcatFactory".into(),
+                                name: "makeConcatWithConstants".into(),
+                                descriptor: descriptor.clone(),
+                            })
+                        );
+                        stack.push(counted);
+                        continue;
+                    }
                     if let Some((recipe, constants)) = file.string_concat_recipe(index) {
                         if let Some(answer) = invoke_or_catch!(
                             at,
@@ -40940,6 +43781,7 @@ impl<H: Host> Runtime<'_, H> {
                     // its message and cause in the host and returns normally;
                     // only an uncaught throw fails.
                     let thrown = pop(&mut stack, class, method, at)?;
+                    refuse_unknown_operand!(thrown);
                     if thrown == Value::Ref(None) {
                         invoke_or_catch!(at, Err(null_checks::throw_null()))
                     }
@@ -41008,6 +43850,24 @@ fn underflow(class: &str, method: &str, pc: usize) -> NativeError {
 }
 fn pop(stack: &mut Vec<Value>, class: &str, method: &str, pc: usize) -> Result<Value, NativeError> {
     stack.pop().ok_or_else(|| underflow(class, method, pc))
+}
+
+#[inline(never)]
+#[cold]
+fn refuse_unknown_value(value: &Value) -> Result<(), NativeError> {
+    let Some(call) = unknown_value_call(value) else {
+        return Ok(());
+    };
+    Err(NativeError::UnknownValueUsed { call })
+}
+
+#[inline(never)]
+#[cold]
+fn refuse_unknown_values(values: &[Value]) -> Result<(), NativeError> {
+    for value in values {
+        refuse_unknown_value(value)?;
+    }
+    Ok(())
 }
 
 fn pop_int(
@@ -41281,48 +44141,32 @@ fn result_descriptor(desc: &str) -> &str {
     }
 }
 
-/// Descriptor argument counts are read at every `invoke*` call site.  Keep a
-/// small thread-local cache so repeated calls through a hot mod callback do
-/// not rescan the same JVM descriptor on every dispatch.  The cache is
-/// intentionally bounded and per-thread: it has no lock on the interpreter's
-/// hot path and cannot retain an unbounded set of optional-mod descriptors.
-const MAX_DESCRIPTOR_COUNT_CACHE: usize = 2048;
-
-thread_local! {
-    static DESCRIPTOR_COUNT_CACHE: RefCell<BTreeMap<String, usize>> =
-        const { RefCell::new(BTreeMap::new()) };
-}
-
+/// Descriptor argument counts are read at every `invoke*` call site. Direct
+/// byte scanning avoids thread-local `RefCell`/`BTreeMap` overhead on the hot path.
+#[inline]
 fn arg_count(desc: &str) -> usize {
-    if let Some(count) = DESCRIPTOR_COUNT_CACHE.with(|cache| cache.borrow().get(desc).copied()) {
-        return count;
-    }
-    let Some(end) = desc.find(')') else { return 0 };
     let b = desc.as_bytes();
-    let mut i = 1;
+    if b.len() >= 2 && b[0] == b'(' && b[1] == b')' {
+        return 0;
+    }
+    let mut i = usize::from(b.first() == Some(&b'('));
+    let len = b.len();
     let mut n = 0;
-    while i < end {
-        while i < end && b[i] == b'[' {
+    while i < len && b[i] != b')' {
+        while i < len && b[i] == b'[' {
             i += 1;
         }
-        if i >= end {
+        if i >= len || b[i] == b')' {
             break;
         }
         if b[i] == b'L' {
-            while i < end && b[i] != b';' {
+            while i < len && b[i] != b';' {
                 i += 1;
             }
         }
         i += 1;
         n += 1;
     }
-    DESCRIPTOR_COUNT_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= MAX_DESCRIPTOR_COUNT_CACHE {
-            cache.clear();
-        }
-        cache.insert(desc.to_owned(), n);
-    });
     n
 }
 
@@ -41498,13 +44342,27 @@ fn constant_value(pool: &[Cp], index: u16) -> Result<Value, NativeError> {
         // `Foo.class`, `int[].class`: the class's one `Class` object.
         Some(Cp::Class(_)) => Ok(host_class::class_value(&class_name(pool, index)?)),
         Some(Cp::String(i)) => match pool.get(*i as usize) {
-            Some(Cp::Utf8(s)) => Ok(Value::Ref(Some(s.clone()))),
+            Some(Cp::Utf8(s)) => Ok(Value::Ref(Some(s.to_string()))),
             x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
         },
+        // Text Rust cannot hold: no value stands for it. The `ldc` sites count
+        // it and load a counted `String` (`Runtime::lossy_string_constant`);
+        // a read that has no host to count with refuses.
+        Some(Cp::LossyString) => Err(NativeError::UnknownHostCall(lossy_string_constant_call())),
         Some(Cp::Integer(v)) => Ok(Value::Int(*v)),
         Some(Cp::Float(v)) => Ok(Value::Float(f64::from(*v))),
         Some(Cp::Long(v)) => Ok(Value::Long(*v)),
         x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
+    }
+}
+
+/// The call a `String` constant holding a lone surrogate is counted as, each
+/// time it is loaded (`Cp::LossyString`, #447).
+fn lossy_string_constant_call() -> MethodRef {
+    MethodRef {
+        owner: "java/lang/String".into(),
+        name: "ldc".into(),
+        descriptor: "()Ljava/lang/String;".into(),
     }
 }
 
@@ -41522,7 +44380,7 @@ fn constant_wide_value(pool: &[Cp], index: u16) -> Result<Value, NativeError> {
 fn class_name(pool: &[Cp], index: u16) -> Result<String, NativeError> {
     match pool.get(index as usize) {
         Some(Cp::Class(i)) => match pool.get(*i as usize) {
-            Some(Cp::Utf8(s)) => Ok(s.clone()),
+            Some(Cp::Utf8(s)) => Ok(s.to_string()),
             x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
         },
         x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
@@ -41536,9 +44394,16 @@ fn name_type(pool: &[Cp], index: u16) -> Result<(String, String), NativeError> {
         x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
     }
 }
-fn utf8(pool: &[Cp], index: u16) -> Result<String, NativeError> {
+/// [`utf8`] as the pool's shared [`PoolText`], without copying the text.
+fn pool_text(pool: &[Cp], index: u16) -> Result<PoolText, NativeError> {
     match pool.get(index as usize) {
         Some(Cp::Utf8(s)) => Ok(s.clone()),
+        x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
+    }
+}
+fn utf8(pool: &[Cp], index: u16) -> Result<String, NativeError> {
+    match pool.get(index as usize) {
+        Some(Cp::Utf8(s)) => Ok(s.to_string()),
         x => Err(NativeError::InvalidConstant(index, format!("{x:?}"))),
     }
 }
@@ -42670,14 +45535,27 @@ fn required_from(
 
 fn read_pool(r: &mut Reader<'_>) -> Result<Vec<Cp>, NativeError> {
     let count = r.u2()? as usize;
-    let mut pool = vec![Cp::Empty];
+    // The class file states the slot count up front (`constant_pool_count`, with
+    // longs and doubles taking two slots each), so the vector is sized exactly
+    // once. Growing it by doubling left up to half of every pool as unused
+    // capacity, which a large modpack retains for every parsed class.
+    let mut pool = Vec::with_capacity(count.max(1));
+    pool.push(Cp::Empty);
+    // `CONSTANT_Utf8` entries whose text is not what the bytes spell (a lone
+    // surrogate, a malformed byte): `Cp::String` constants over them become
+    // `Cp::LossyString` below (#447).
+    let mut inexact_utf8: Vec<u16> = Vec::new();
     let mut i = 1;
     while i < count {
         let tag = r.u1()?;
         let c = match tag {
             1 => {
                 let length = r.u2()? as usize;
-                Cp::Utf8(modified_utf8::decode(r.bytes(length)?))
+                let decoded = modified_utf8::decode(r.bytes(length)?);
+                if !decoded.exact {
+                    inexact_utf8.push(pool.len() as u16);
+                }
+                Cp::Utf8(pool_text::intern(decoded.text))
             }
             3 => Cp::Integer(r.u4()? as i32),
             7 => Cp::Class(r.u2()?),
@@ -42746,6 +45624,15 @@ fn read_pool(r: &mut Reader<'_>) -> Result<Vec<Cp>, NativeError> {
         }
         i += 1;
     }
+    if !inexact_utf8.is_empty() {
+        for constant in &mut pool {
+            if let Cp::String(text) = constant
+                && inexact_utf8.contains(text)
+            {
+                *constant = Cp::LossyString;
+            }
+        }
+    }
     Ok(pool)
 }
 fn read_fields(r: &mut Reader<'_>, pool: &[Cp]) -> Result<Vec<Field>, NativeError> {
@@ -42753,8 +45640,8 @@ fn read_fields(r: &mut Reader<'_>, pool: &[Cp]) -> Result<Vec<Field>, NativeErro
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let access = r.u2()?;
-        let name = utf8(pool, r.u2()?)?;
-        let descriptor = utf8(pool, r.u2()?)?;
+        let name = pool_text(pool, r.u2()?)?;
+        let descriptor = pool_text(pool, r.u2()?)?;
         skip_attributes(r, pool)?;
         out.push(Field {
             name,
@@ -42791,22 +45678,27 @@ fn read_visible_annotations(
     }
 }
 
+/// The methods table. `raw` holds `base`, the class file `r` reads, so each
+/// method's bytecode becomes a shared range of it ([`Bytecode::range_of`]).
 fn read_methods(
     r: &mut Reader<'_>,
     pool: &[Cp],
+    raw: &Arc<JarBytes>,
+    base: &[u8],
 ) -> Result<(Vec<Method>, Vec<String>), NativeError> {
     let mut warnings = Vec::new();
     let n = r.u2()? as usize;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let access = r.u2()?;
-        let name = utf8(pool, r.u2()?)?;
-        let descriptor = utf8(pool, r.u2()?)?;
+        let name = pool_text(pool, r.u2()?)?;
+        let descriptor = pool_text(pool, r.u2()?)?;
         let attrs = r.u2()? as usize;
         let mut code = None;
         let mut max_stack = 0;
         let mut max_locals = 0;
         let mut annotations = Vec::new();
+        let mut exceptions = Vec::new();
         for _ in 0..attrs {
             let attr = utf8(pool, r.u2()?)?;
             let len = r.u4()? as usize;
@@ -42816,7 +45708,7 @@ fn read_methods(
                 max_stack = c.u2()?;
                 max_locals = c.u2()?;
                 let len = c.u4()? as usize;
-                code = Some(c.bytes(len)?.to_owned());
+                code = Some(Bytecode::range_of(raw, base, c.bytes(len)?));
             } else if attr == "RuntimeVisibleAnnotations" {
                 annotations.extend(read_visible_annotations(
                     bytes,
@@ -42824,11 +45716,21 @@ fn read_methods(
                     &format!("method {name}{descriptor}"),
                     &mut warnings,
                 )?);
+            } else if attr == "Exceptions" {
+                let mut body = Reader::new(bytes);
+                let count = body.u2()? as usize;
+                exceptions.reserve(count);
+                for _ in 0..count {
+                    exceptions.push(class_name(pool, body.u2()?)?);
+                }
             }
             // RuntimeInvisibleAnnotations and parameter annotations are not
             // needed for Mixin discovery; their bytes were already bounded by
             // the attribute length above.
         }
+        // Annotations are collected by `extend`, which can leave spare
+        // capacity; the method keeps them for the life of the class.
+        annotations.shrink_to_fit();
         out.push(Method {
             name,
             descriptor,
@@ -42837,6 +45739,7 @@ fn read_methods(
             max_stack,
             max_locals,
             annotations,
+            exceptions,
         });
     }
     Ok((out, warnings))
@@ -42915,6 +45818,10 @@ fn read_class_attributes(
             _ => {}
         }
     }
+    // Both lists are kept on the class for its whole life; drop the spare
+    // capacity `extend`/`reserve` may have left.
+    annotations.shrink_to_fit();
+    methods.shrink_to_fit();
     Ok((annotations, methods, warnings))
 }
 
@@ -43028,12 +45935,28 @@ fn read_annotation_at(
     let descriptor = utf8(pool, r.u2()?)?;
     let pair_count = r.u2()? as usize;
     let mut values = BTreeMap::new();
+    // At most `pair_count` names; a repeated element only makes it shorter.
+    let mut order = Vec::with_capacity(pair_count.min(MAX_ANNOTATION_PAIRS_RESERVED));
     for _ in 0..pair_count {
         let name = utf8(pool, r.u2()?)?;
-        values.insert(name, read_annotation_value_at(r, pool, depth + 1)?);
+        let value = read_annotation_value_at(r, pool, depth + 1)?;
+        // A repeated element keeps its first position, as the JDK's map does.
+        if values.insert(name.clone(), value).is_none() {
+            order.push(name);
+        }
     }
-    Ok(Annotation { descriptor, values })
+    order.shrink_to_fit();
+    Ok(Annotation {
+        descriptor,
+        values,
+        order,
+    })
 }
+
+/// Element names [`read_annotation_at`] reserves before reading them. The
+/// count comes from the jar, so a hostile `0xFFFF` must not reserve 64Ki
+/// strings for an attribute that then turns out to be truncated.
+const MAX_ANNOTATION_PAIRS_RESERVED: usize = 64;
 
 fn read_annotation_value(r: &mut Reader<'_>, pool: &[Cp]) -> Result<AnnotationValue, NativeError> {
     read_annotation_value_at(r, pool, 0)
@@ -43479,16 +46402,26 @@ fn mixin_plan_sort_key(
 
 /// Every target owner a `@Mixin` annotation names, in declaration order.
 ///
-/// Both `targets` (the literal descriptors) and `value` (the `Class<?>` array)
-/// are read, and a duplicate owner appears once.
+/// `value` (the `Class<?>` array of field descriptors such as
+/// `Lnet/minecraft/world/level/Level;`) is read before `targets` (the
+/// `String[]` array of internal names, dotted binary names, or descriptor
+/// strings), matching sponge-mixin's `MixinInfo.readTargets`, and a duplicate
+/// owner appears once.
 fn mixin_target_owners(mixin: &Annotation) -> Vec<String> {
     let mut targets = Vec::new();
-    for key in ["targets", "value"] {
-        let Some(value) = mixin.values.get(key) else {
-            continue;
-        };
+    if let Some(value) = mixin.values.get("value") {
         for descriptor in annotation_strings(value) {
             let Some(owner) = annotation_class_owner(&descriptor) else {
+                continue;
+            };
+            if !targets.contains(&owner) {
+                targets.push(owner);
+            }
+        }
+    }
+    if let Some(value) = mixin.values.get("targets") {
+        for raw in annotation_strings(value) {
+            let Some(owner) = mixin_target_string_owner(&raw) else {
                 continue;
             };
             if !targets.contains(&owner) {
@@ -43577,7 +46510,7 @@ fn overwrite_shape_reason(
             method.name
         )),
         [only] => {
-            target.descriptor = only.descriptor.clone();
+            target.descriptor = only.descriptor.to_string();
             if only.descriptor != method.descriptor {
                 Some(format!(
                     "@Overwrite callback {callback_label} does not match any target {target_owner}#{}; the only overload is {}",
@@ -43595,7 +46528,7 @@ fn overwrite_shape_reason(
                 .find(|candidate| candidate.descriptor == method.descriptor);
             match exact {
                 Some(exact) => {
-                    target.descriptor = exact.descriptor.clone();
+                    target.descriptor = exact.descriptor.to_string();
                     if exact.is_static() != method.is_static() {
                         mismatch(&exact.descriptor, exact.is_static())
                     } else {
@@ -43940,8 +46873,8 @@ fn anchor_plan(
         },
         callback: MethodRef {
             owner: mixin.to_owned(),
-            name: method.name.clone(),
-            descriptor: method.descriptor.clone(),
+            name: method.name.to_string(),
+            descriptor: method.descriptor.to_string(),
         },
         at: anchor.anchor.clone(),
         site: anchor.target.clone(),
@@ -44552,6 +47485,36 @@ fn annotation_class_owner(descriptor: &str) -> Option<String> {
     (!inner.is_empty()).then(|| inner.to_owned())
 }
 
+/// Normalise one `@Mixin(targets = ...)` string entry to an internal owner name
+/// (`net/minecraft/core/AxisCycle$2`).
+///
+/// Real sponge-mixin (`MixinInfo.DeclaredTarget` / `ClassInfo.forName`) accepts
+/// both binary names (`net.minecraft.core.AxisCycle$2`) and internal names
+/// (`net/minecraft/core/AxisCycle$2`), normalising `.` to `/` and preserving
+/// nested `$` separators. Field-descriptor strings (`Ldemo/Target;`), as used
+/// by Mixin refmaps and synthetic fixtures, unwrap to the same internal name.
+/// Non-empty strings that do not match a loaded class stay as target owners
+/// rather than being dropped, so downstream scanners emit the same diagnostic
+/// they emit for an unresolvable `@Mixin(value = ...)` target.
+fn mixin_target_string_owner(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.starts_with('[') {
+        return None;
+    }
+    let inner = match raw.strip_prefix('L').and_then(|s| s.strip_suffix(';')) {
+        Some(descriptor_inner) => {
+            if descriptor_inner.is_empty()
+                || descriptor_inner.starts_with('[')
+                || descriptor_inner.contains(';')
+            {
+                return None;
+            }
+            descriptor_inner
+        }
+        None => raw,
+    };
+    Some(inner.replace('.', "/"))
+}
+
 /// Split an `@Inject.method` value into its name and optional descriptor.
 fn split_injection_method(spec: &str) -> Option<(&str, &str)> {
     let spec = spec.trim();
@@ -44565,7 +47528,7 @@ fn split_injection_method(spec: &str) -> Option<(&str, &str)> {
     }
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
 }
@@ -45429,7 +48392,7 @@ mod tests {
 
     #[test]
     fn load_time_weave_bridges_instance_callbacks_but_names_private_ones() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/T".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -45439,31 +48402,37 @@ mod tests {
                 name: "m".into(),
                 descriptor: "()V".into(),
                 access: 0x0009,
-                code: Some(vec![0xb1]),
+                code: Bytecode::some(vec![0xb1]),
                 max_locals: 0,
                 max_stack: 0,
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
-        let callback = |owner: &str, access: u16| ClassFile {
-            name: owner.into(),
-            super_name: "java/lang/Object".into(),
-            pool: vec![Cp::Empty],
-            bootstrap_methods: Vec::new(),
-            fields: Vec::new(),
-            methods: vec![Method {
-                name: "cb".into(),
-                descriptor: "()V".into(),
-                access,
-                code: Some(vec![0xb1]),
-                max_locals: 1,
-                max_stack: 0,
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
+        let callback = |owner: &str, access: u16| {
+            ClassFile::from(ClassBody {
+                name: owner.into(),
+                super_name: "java/lang/Object".into(),
+                pool: vec![Cp::Empty],
+                bootstrap_methods: Vec::new(),
+                fields: Vec::new(),
+                methods: vec![Method {
+                    name: "cb".into(),
+                    descriptor: "()V".into(),
+                    access,
+                    code: Bytecode::some(vec![0xb1]),
+                    max_locals: 1,
+                    max_stack: 0,
+                    annotations: Vec::new(),
+                    exceptions: Vec::new(),
+                }],
                 annotations: Vec::new(),
-            }],
-            annotations: Vec::new(),
-            raw: Vec::new(),
+                raw: Arc::new(JarBytes::plain(Vec::new())),
+                meta: ClassParsedMeta::default(),
+            })
         };
         let jar = NativeJar::from_classes([
             target,
@@ -45623,18 +48592,13 @@ mod tests {
 
     #[test]
     fn descriptor_argument_count_cache_is_exact_and_bounded() {
-        DESCRIPTOR_COUNT_CACHE.with(|cache| cache.borrow_mut().clear());
         assert_eq!(arg_count("(IJLjava/lang/String;[I)V"), 4);
         assert_eq!(arg_count("()V"), 0);
 
-        for index in 0..(MAX_DESCRIPTOR_COUNT_CACHE + 32) {
+        for index in 0..2080 {
             let descriptor = format!("(Ldemo/Type{index};)V");
             assert_eq!(arg_count(&descriptor), 1);
         }
-
-        DESCRIPTOR_COUNT_CACHE.with(|cache| {
-            assert!(cache.borrow().len() <= MAX_DESCRIPTOR_COUNT_CACHE);
-        });
     }
 
     #[test]
@@ -45648,8 +48612,8 @@ mod tests {
             calls: 0,
             instructions: 0,
             fields: BTreeMap::new(),
-            static_fields: BTreeMap::new(),
-            initialized_classes: std::collections::BTreeSet::new(),
+            static_fields: Arc::default(),
+            initialized_classes: Arc::default(),
             arrays: BTreeMap::from([(
                 "[Ljava/lang/Object;#0".into(),
                 vec![Value::Int(7), Value::Ref(Some("ok".into()))].into(),
@@ -45698,7 +48662,9 @@ mod tests {
             next_frame_id: 0,
             shape_extraction: None,
             check_shape_probes: false,
+            heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         let method = MethodRef {
             owner: "java/lang/String".into(),
@@ -45728,8 +48694,8 @@ mod tests {
             calls: 0,
             instructions: 0,
             fields: BTreeMap::new(),
-            static_fields: BTreeMap::new(),
-            initialized_classes: std::collections::BTreeSet::new(),
+            static_fields: Arc::default(),
+            initialized_classes: Arc::default(),
             arrays: BTreeMap::from([
                 ("[Ljava/lang/Object;#0".into(), vec![Value::Int(7)].into()),
                 (
@@ -45786,7 +48752,9 @@ mod tests {
             next_frame_id: 0,
             shape_extraction: None,
             check_shape_probes: false,
+            heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         let method = MethodRef {
             owner: "java/lang/String".into(),
@@ -45845,6 +48813,7 @@ mod tests {
             .unwrap(),
             Value::Ref(Some("false|0.000001|fffe".into()))
         );
+        drop(runtime);
         assert_eq!(
             host.unknown_host_calls(),
             vec![(
@@ -46311,15 +49280,17 @@ mandatory = true
         let mut jar = NativeJar::default();
         jar.resource_bytes.insert(
             "fabric.mod.json".into(),
-            br#"{"id":"ordered","mixins":["zeta.mixins.json","alpha.mixins.json"]}"#.to_vec(),
+            br#"{"id":"ordered","mixins":["zeta.mixins.json","alpha.mixins.json"]}"#
+                .to_vec()
+                .into(),
         );
         jar.resource_bytes.insert(
             "zeta.mixins.json".into(),
-            br#"{"mixins":["demo.ZetaMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.ZetaMixin"]}"#.to_vec().into(),
         );
         jar.resource_bytes.insert(
             "alpha.mixins.json".into(),
-            br#"{"mixins":["demo.AlphaMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.AlphaMixin"]}"#.to_vec().into(),
         );
         assert_eq!(
             jar.mixin_configs()
@@ -46339,11 +49310,13 @@ mandatory = true
             jar.resources
                 .insert(name.into(), format!("jar-resource/{name}"));
         }
-        jar.resource_bytes
-            .insert("fabric.mod.json".into(), br#"{"id":"undeclared"}"#.to_vec());
+        jar.resource_bytes.insert(
+            "fabric.mod.json".into(),
+            br#"{"id":"undeclared"}"#.to_vec().into(),
+        );
         jar.resource_bytes.insert(
             "root.mixins.json".into(),
-            br#"{"mixins":["demo.RootMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.RootMixin"]}"#.to_vec().into(),
         );
         assert!(
             jar.mixin_configs().is_empty(),
@@ -46359,7 +49332,7 @@ mandatory = true
             .insert("root.mixins.json".into(), "jar-resource/root".into());
         jar.resource_bytes.insert(
             "root.mixins.json".into(),
-            br#"{"mixins":["demo.RootMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.RootMixin"]}"#.to_vec().into(),
         );
         jar.resources.insert(
             "META-INF/neoforge.mods.toml".into(),
@@ -46376,15 +49349,16 @@ environment="client"
 [[mixins]]
 config="common.mixins.json"
 "#
-            .to_vec(),
+            .to_vec()
+            .into(),
         );
         jar.resource_bytes.insert(
             "nested/nested.mixins.json".into(),
-            br#"{"mixins":["demo.NestedMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.NestedMixin"]}"#.to_vec().into(),
         );
         jar.resource_bytes.insert(
             "common.mixins.json".into(),
-            br#"{"mixins":["demo.CommonMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.CommonMixin"]}"#.to_vec().into(),
         );
 
         let configs = jar.mixin_configs();
@@ -46464,7 +49438,8 @@ modId="minecraft"
                 " extra.mixins.json\r\n",
             )
             .as_bytes()
-            .to_vec(),
+            .to_vec()
+            .into(),
         );
         for path in ["legacy.mixins.json", "extra.mixins.json"] {
             jar.resource_bytes.insert(
@@ -46473,7 +49448,8 @@ modId="minecraft"
                     r#"{{"mixins":["demo.{}"]}}"#,
                     path.trim_end_matches(".mixins.json")
                 )
-                .into_bytes(),
+                .into_bytes()
+                .into(),
             );
         }
         let paths = jar
@@ -46611,7 +49587,7 @@ modId="minecraft"
 
     #[test]
     fn unsupported_opcode_is_explicit() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Main".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -46621,16 +49597,18 @@ modId="minecraft"
                 name: "onInitialize".into(),
                 descriptor: "()V".into(),
                 access: 9,
-                code: Some(vec![0xfe]),
+                code: Bytecode::some(vec![0xfe]),
                 max_locals: 0,
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([class]);
         let e = jar
             .execute("demo/Main", None, "main", &mut NullHost)
@@ -46643,7 +49621,7 @@ modId="minecraft"
 
     #[test]
     fn arithmetic_and_conditional_branch_execute() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Math".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -46654,47 +49632,52 @@ modId="minecraft"
                     name: "sum".into(),
                     descriptor: "()I".into(),
                     access: 9,
-                    code: Some(vec![0x05, 0x06, 0x60, 0xac]),
+                    code: Bytecode::some(vec![0x05, 0x06, 0x60, 0xac]),
                     max_locals: 0,
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
                 Method {
                     name: "branch".into(),
                     descriptor: "()I".into(),
                     access: 9,
-                    code: Some(vec![0x03, 0x99, 0, 5, 0x04, 0xac, 0x08, 0xac]),
+                    code: Bytecode::some(vec![0x03, 0x99, 0, 5, 0x04, 0xac, 0x08, 0xac]),
                     max_locals: 0,
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
                 Method {
                     name: "narrow".into(),
                     descriptor: "()I".into(),
                     access: 9,
-                    code: Some(vec![0x02, 0x91, 0xac]),
+                    code: Bytecode::some(vec![0x02, 0x91, 0xac]),
                     max_locals: 0,
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
                 Method {
                     name: "same".into(),
                     descriptor: "(Ljava/lang/Object;Ljava/lang/Object;)I".into(),
                     access: 9,
-                    code: Some(vec![0x2a, 0x2b, 0xa5, 0, 5, 0x03, 0xac, 0x04, 0xac]),
+                    code: Bytecode::some(vec![0x2a, 0x2b, 0xa5, 0, 5, 0x03, 0xac, 0x04, 0xac]),
                     max_locals: 2,
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([class]);
         let mut host = NullHost;
         assert_eq!(
@@ -46774,13 +49757,14 @@ modId="minecraft"
             name: name.into(),
             descriptor: "()I".into(),
             access: 9,
-            code: Some(code),
+            code: Bytecode::some(code),
             max_locals: 0,
             max_stack: 0,
 
             annotations: Vec::new(),
+            exceptions: Vec::new(),
         };
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Stack".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -46806,8 +49790,9 @@ modId="minecraft"
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([class]);
         let expected = [
             ("pop2", 1),
@@ -46834,13 +49819,14 @@ modId="minecraft"
             name: name.into(),
             descriptor: "()I".into(),
             access: 9,
-            code: Some(code),
+            code: Bytecode::some(code),
             max_locals: 0,
             max_stack: 0,
 
             annotations: Vec::new(),
+            exceptions: Vec::new(),
         };
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Bitwise".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -46857,8 +49843,9 @@ modId="minecraft"
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([class]);
         let expected = [
             ("and", 3),
@@ -46881,7 +49868,7 @@ modId="minecraft"
 
     #[test]
     fn method_arguments_are_loaded_into_locals() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Args".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -46891,16 +49878,18 @@ modId="minecraft"
                 name: "identity".into(),
                 descriptor: "(I)I".into(),
                 access: 9,
-                code: Some(vec![0x15, 0x00, 0xac]),
+                code: Bytecode::some(vec![0x15, 0x00, 0xac]),
                 max_locals: 1,
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([class]);
         assert_eq!(
             jar.invoke_method_with_args(
@@ -46922,13 +49911,14 @@ modId="minecraft"
             name: name.into(),
             descriptor: descriptor.into(),
             access: 9,
-            code: Some(code),
+            code: Bytecode::some(code),
             max_locals: locals,
             max_stack: 4,
 
             annotations: Vec::new(),
+            exceptions: Vec::new(),
         };
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/LongMath".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty, Cp::Long(4_294_967_297)],
@@ -46998,8 +49988,9 @@ modId="minecraft"
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([class]);
         let mut host = NullHost;
         let mut call = |name: &str, descriptor: &str, args: &[Value]| {
@@ -47078,7 +50069,7 @@ modId="minecraft"
 
     #[test]
     fn lookup_switch_branches_to_matching_case() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Switch".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -47088,7 +50079,7 @@ modId="minecraft"
                 name: "choose".into(),
                 descriptor: "()I".into(),
                 access: 9,
-                code: Some(vec![
+                code: Bytecode::some(vec![
                     0x04, 0xab, 0, 0, // iconst_1; padding
                     0, 0, 0, 19, // default -> iconst_5
                     0, 0, 0, 1, // one pair
@@ -47100,11 +50091,13 @@ modId="minecraft"
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([class]);
         assert_eq!(
             jar.invoke_method("demo.Switch", "choose", "()I", None, &mut NullHost)
@@ -47115,7 +50108,7 @@ modId="minecraft"
 
     #[test]
     fn invalid_branch_is_reported() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/BadBranch".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -47125,16 +50118,18 @@ modId="minecraft"
                 name: "run".into(),
                 descriptor: "()V".into(),
                 access: 9,
-                code: Some(vec![0xa7, 0x7f, 0xff]),
+                code: Bytecode::some(vec![0xa7, 0x7f, 0xff]),
                 max_locals: 0,
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([class]);
         let error = jar
             .invoke_method("demo.BadBranch", "run", "()V", None, &mut NullHost)
@@ -47160,7 +50155,7 @@ modId="minecraft"
 
     /// `static int f(int n) { return f(n); }`
     fn recurse_class() -> ClassFile {
-        ClassFile {
+        ClassFile::from(ClassBody {
             name: "demo/Recurse".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -47181,21 +50176,23 @@ modId="minecraft"
                 name: "f".into(),
                 descriptor: "(I)I".into(),
                 access: 9,
-                code: Some(vec![0x1a, 0xb8, 0x00, 0x01, 0xac]),
+                code: Bytecode::some(vec![0x1a, 0xb8, 0x00, 0x01, 0xac]),
                 max_locals: 1,
                 max_stack: 1,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        }
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        })
     }
 
     /// `static int down(int n) { if (n == 0) return 0; return down(n - 1); }`
     fn countdown_class() -> ClassFile {
-        ClassFile {
+        ClassFile::from(ClassBody {
             name: "demo/Countdown".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -47216,18 +50213,20 @@ modId="minecraft"
                 name: "down".into(),
                 descriptor: "(I)I".into(),
                 access: 9,
-                code: Some(vec![
+                code: Bytecode::some(vec![
                     0x1a, 0x99, 0x00, 0x05, 0x03, 0xac, 0x1a, 0x04, 0x64, 0xb8, 0x00, 0x01, 0xac,
                 ]),
                 max_locals: 1,
                 max_stack: 1,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        }
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        })
     }
 
     /// Recurse without bound on a `stack`-byte thread; answers the depth the
@@ -47318,7 +50317,7 @@ modId="minecraft"
     #[test]
     fn a_jar_that_never_returns_stops_at_its_execution_budget() {
         // `static void spin() { while (true) {} }`
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Spin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -47328,20 +50327,24 @@ modId="minecraft"
                 name: "spin".into(),
                 descriptor: "()V".into(),
                 access: 9,
-                code: Some(vec![0xa7, 0x00, 0x00]),
+                code: Bytecode::some(vec![0xa7, 0x00, 0x00]),
                 max_locals: 0,
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([class]);
         let limit = std::time::Duration::from_millis(5);
-        let budget = ExecutionBudget::within(limit);
+        // `within` reads the clock: take `started` first, so the elapsed time it is compared
+        // with covers the whole budget.
         let started = std::time::Instant::now();
+        let budget = ExecutionBudget::within(limit);
         let error = jar
             .execute_with_budget("demo.Spin", Some("spin"), "main", &mut NullHost, &budget)
             .expect_err("a loop past its budget must fail");
@@ -47361,8 +50364,64 @@ modId="minecraft"
                 assert_eq!(class, "demo/Spin");
                 assert_eq!(method, "spin");
                 assert_eq!(budget, limit);
-                assert!(instructions > 0);
+                // On a loaded machine the deadline can pass before the loop's first
+                // instruction: the budget promises the stop, not a number of instructions.
+                let _ = instructions;
                 assert_eq!(instruction_limit, None);
+            }
+            other => panic!("expected the execution budget, got {other:?}"),
+        }
+    }
+
+    /// The same loop under a deterministic budget stops once it passes its instruction
+    /// limit, whatever the machine's load: the wall cap is only a guard against a broken
+    /// interpreter. (The wall-clock test above may stop before the loop's first instruction
+    /// on a loaded machine, so only this one pins the instruction count, #531.)
+    #[test]
+    fn a_jar_that_never_returns_stops_at_its_instruction_budget() {
+        // `static void spin() { while (true) {} }`
+        let class = ClassFile::from(ClassBody {
+            name: "demo/Spin".into(),
+            super_name: "java/lang/Object".into(),
+            pool: vec![Cp::Empty],
+            bootstrap_methods: Vec::new(),
+            fields: Vec::new(),
+            methods: vec![Method {
+                name: "spin".into(),
+                descriptor: "()V".into(),
+                access: 9,
+                code: Bytecode::some(vec![0xa7, 0x00, 0x00]),
+                max_locals: 0,
+                max_stack: 0,
+
+                annotations: Vec::new(),
+                exceptions: Vec::new(),
+            }],
+
+            annotations: Vec::new(),
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
+        let jar = NativeJar::from_classes([class]);
+        let instruction_budget = 8;
+        let wall_cap = std::time::Duration::from_secs(60);
+        let budget = ExecutionBudget::deterministic(instruction_budget, wall_cap);
+        let error = jar
+            .execute_with_budget("demo.Spin", Some("spin"), "main", &mut NullHost, &budget)
+            .expect_err("a loop past its budget must fail");
+        match error {
+            NativeError::ExecutionBudgetExceeded {
+                class,
+                method,
+                budget,
+                instructions,
+                instruction_limit,
+            } => {
+                assert_eq!(class, "demo/Spin");
+                assert_eq!(method, "spin");
+                assert_eq!(budget, wall_cap);
+                assert!(instructions > instruction_budget);
+                assert_eq!(instruction_limit, Some(instruction_budget));
             }
             other => panic!("expected the execution budget, got {other:?}"),
         }
@@ -47370,7 +50429,7 @@ modId="minecraft"
 
     #[test]
     fn neoforge_marker_is_discoverable_without_fml() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/NeoMod".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty, Cp::Utf8("Lnet/neoforged/fml/common/Mod;".into())],
@@ -47379,8 +50438,9 @@ modId="minecraft"
             methods: vec![],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([class]);
         assert_eq!(
             jar.discover_entrypoint("neoforge").unwrap().class,
@@ -47392,7 +50452,7 @@ modId="minecraft"
 
     #[test]
     fn legacy_forge_metadata_and_mod_marker_are_discoverable() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/ForgeMod".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -47404,8 +50464,9 @@ modId="minecraft"
             methods: vec![],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([class]);
         assert_eq!(
             jar.discover_entrypoint("neoforge").unwrap().class,
@@ -47475,7 +50536,7 @@ mandatory = true
         method: &str,
         access: u16,
     ) -> ClassFile {
-        ClassFile {
+        ClassFile::from(ClassBody {
             name: name.into(),
             super_name: super_name.into(),
             pool: vec![
@@ -47498,15 +50559,17 @@ mandatory = true
                     name: method.into(),
                     descriptor: "()V".into(),
                     access,
-                    code: Some(vec![0x04, 0xb8, 0x00, 0x06, 0x57, 0xb1]),
+                    code: Bytecode::some(vec![0x04, 0xb8, 0x00, 0x06, 0x57, 0xb1]),
                     max_stack: 2,
                     max_locals: 1,
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
             ],
             annotations: Vec::new(),
-            raw: Vec::new(),
-        }
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        })
     }
 
     fn entry_only_constructor() -> Method {
@@ -47514,10 +50577,11 @@ mandatory = true
             name: "<init>".into(),
             descriptor: "()V".into(),
             access: 1,
-            code: Some(vec![0xb1]),
+            code: Bytecode::some(vec![0xb1]),
             max_stack: 1,
             max_locals: 1,
             annotations: Vec::new(),
+            exceptions: Vec::new(),
         }
     }
 
@@ -47666,7 +50730,7 @@ mandatory = true
                 ),
                 (
                     "demo/Main".to_owned(),
-                    ClassFile {
+                    ClassFile::from(ClassBody {
                         name: "demo/Main".into(),
                         super_name: "demo/Base".into(),
                         pool: vec![Cp::Empty],
@@ -47674,8 +50738,9 @@ mandatory = true
                         fields: Vec::new(),
                         methods: vec![entry_only_constructor()],
                         annotations: Vec::new(),
-                        raw: Vec::new(),
-                    },
+                        raw: Arc::new(JarBytes::plain(Vec::new())),
+                        meta: ClassParsedMeta::default(),
+                    }),
                 ),
             ]),
             fabric_entrypoints: BTreeMap::from([(
@@ -47821,7 +50886,7 @@ mandatory = true
 
     #[test]
     fn neoforge_constructor_arguments_use_neutral_values() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/NeoMod".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty, Cp::Utf8("Lnet/neoforged/fml/common/Mod;".into())],
@@ -47832,16 +50897,18 @@ mandatory = true
                 descriptor: "(Lnet/neoforged/bus/api/IEventBus;Lnet/neoforged/fml/ModContainer;)V"
                     .into(),
                 access: 1,
-                code: Some(vec![0xb1]),
+                code: Bytecode::some(vec![0xb1]),
                 max_locals: 3,
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([class]);
         let report = jar.execute("demo.NeoMod", None, "neoforge", &mut NullHost);
         assert!(report.is_ok(), "{report:?}");
@@ -47941,7 +51008,7 @@ mandatory = true
         let loader = host
             .invoke(&load, &[host_class::class_value("demo/Provider")])
             .unwrap();
-        assert_eq!(loader, host_services::loader("demo/Provider", 0));
+        assert_eq!(loader, host_services::host_loader("demo/Provider", 0));
         // The interpreter builds the providers (`service_loader.rs`); the host
         // cannot (a provider's name is a `String`, #156 P13c), so its own
         // iterator is counted and hands out none.
@@ -48529,12 +51596,13 @@ mandatory = true
             name: name.into(),
             descriptor: descriptor.into(),
             access: 9,
-            code: Some(code),
+            code: Bytecode::some(code),
             max_locals: locals,
             max_stack: 4,
             annotations: Vec::new(),
+            exceptions: Vec::new(),
         };
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/FloatMath".into(),
             super_name: "java/lang/Object".into(),
             // 1: float 1.25, 2: double 0.1, 3: double 0.2, 4: double NaN,
@@ -48663,8 +51731,9 @@ mandatory = true
                 method("duplicateDouble", "()D", 0, vec![0x0f, 0x5c, 0x63, 0xaf]),
             ],
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([class]);
         let mut host = NullHost;
         let mut call = |name: &str, descriptor: &str, args: &[Value]| {
@@ -49416,6 +52485,35 @@ mandatory = true
     }
 
     #[test]
+    fn reference_provenance_ignores_void_calls_and_rewinds_discarded_probes() {
+        let mut host = StdHost::new();
+        let reference = MethodRef {
+            owner: "demo/Unknown".into(),
+            name: "first".into(),
+            descriptor: "()Ljava/lang/Object;".into(),
+        };
+        host.unknown_host_call(&reference).unwrap();
+        let mark = host.unknown_calls_mark();
+        let before = host.counted_unknown_calls();
+        host.unknown_host_call(&MethodRef {
+            owner: "demo/Unknown".into(),
+            name: "effect".into(),
+            descriptor: "()V".into(),
+        })
+        .unwrap();
+        assert_eq!(host.counted_reference_call_since(before), None);
+        let discarded = MethodRef {
+            name: "discarded".into(),
+            ..reference.clone()
+        };
+        host.unknown_host_call(&discarded).unwrap();
+        assert_eq!(host.counted_reference_call_since(before), Some(discarded));
+        host.rewind_unknown_calls(mark);
+        assert_eq!(host.counted_reference_call_since(before), None);
+        assert_eq!(host.counted_reference_call_since(0), Some(reference));
+    }
+
+    #[test]
     fn standard_host_preserves_instance_receivers_and_neutral_unknowns() {
         let mut host = StdHost::new();
         let length = MethodRef {
@@ -49460,6 +52558,48 @@ mandatory = true
         host.set_strict_unknown_host_calls(false);
         assert_eq!(host.invoke(&unknown, &[]).unwrap(), Value::Int(0));
         assert_eq!(host.unknown_host_call_count(), 2);
+    }
+
+    #[test]
+    fn counted_host_call_total_tracks_the_map_after_counting_rewinding_and_clearing() {
+        fn assert_consistent(host: &StdHost, expected: usize) {
+            let sum: usize = host.unknown_host_calls.values().sum();
+            assert_eq!(host.unknown_host_calls.total(), sum);
+            assert_eq!(host.unknown_host_call_count(), sum);
+            assert_eq!(sum, expected);
+        }
+
+        let mut host = StdHost::new();
+        let first = MethodRef {
+            owner: "demo/Unknown".into(),
+            name: "first".into(),
+            descriptor: "()I".into(),
+        };
+        let second = MethodRef {
+            owner: "demo/Unknown".into(),
+            name: "second".into(),
+            descriptor: "()V".into(),
+        };
+        for _ in 0..3 {
+            host.unknown_host_call(&first).unwrap();
+        }
+        host.unknown_host_call(&second).unwrap();
+        assert_consistent(&host, 4);
+
+        let mark = host.unknown_calls_mark();
+        host.unknown_host_call(&first).unwrap();
+        host.unknown_host_call(&second).unwrap();
+        assert_consistent(&host, 6);
+        host.rewind_unknown_calls(mark);
+        assert_consistent(&host, 4);
+
+        host.unknown_host_call(&second).unwrap();
+        assert_consistent(&host, 5);
+
+        let empty = StdHost::new().unknown_calls_mark();
+        host.rewind_unknown_calls(empty);
+        assert_consistent(&host, 0);
+        assert!(host.unknown_host_calls().is_empty());
     }
 
     #[test]
@@ -50745,6 +53885,7 @@ mandatory = true
                 .unwrap(),
             Value::Ref(Some("merged-value".into()))
         );
+        let unknown_before_merge = host.unknown_host_call_count();
         assert_eq!(
             host.invoke_instance(
                 &merge,
@@ -50756,14 +53897,15 @@ mandatory = true
                 ],
             )
             .unwrap(),
-            // The remapping function the host cannot run is counted (#156
-            // P15a); its neutral `null` removes the entry, as Java's would.
+            // The remapping function the host cannot run is counted (#598);
+            // it must NOT remove the entry from its neutral `null` placeholder.
             Value::Ref(None)
         );
+        assert!(host.unknown_host_call_count() > unknown_before_merge);
         assert_eq!(
             host.invoke_instance(&map_get, &map, &[Value::Ref(Some("merged-key".into()))],)
                 .unwrap(),
-            Value::Ref(None)
+            Value::Ref(Some("merged-value".into()))
         );
         let put_if_absent = MethodRef {
             owner: "java/util/Map".into(),
@@ -50816,6 +53958,7 @@ mandatory = true
             name: "replaceAll".into(),
             descriptor: "(Ljava/util/function/BiFunction;)V".into(),
         };
+        let unknown_before_replace = host.unknown_host_call_count();
         assert_eq!(
             host.invoke_instance(
                 &replace_all,
@@ -50825,17 +53968,13 @@ mandatory = true
             .unwrap(),
             Value::Void
         );
-        // Each value is the function's, which the host cannot run: `apply` is
-        // counted and its neutral `null` stored (#156 P15a).
+        // The host cannot run the function: `replaceAll` is counted and does
+        // NOT overwrite entries with a neutral `null` placeholder (#598).
+        assert!(host.unknown_host_call_count() > unknown_before_replace);
         assert_eq!(
             host.invoke_instance(&map_get, &map, &[Value::Ref(Some("key".into()))])
                 .unwrap(),
-            Value::Ref(None)
-        );
-        assert!(
-            host.calls().iter().any(|call| {
-                call.owner == "java/util/function/BiFunction" && call.name == "apply"
-            })
+            Value::Ref(Some("updated".into()))
         );
         let remove_if = MethodRef {
             owner: "java/util/Map".into(),
@@ -50852,8 +53991,7 @@ mandatory = true
                 ],
             )
             .unwrap(),
-            // `replaceAll`'s counted function left `null` there.
-            Value::Int(0)
+            Value::Int(1)
         );
     }
 
@@ -51956,6 +55094,7 @@ mandatory = true
             name: "getVersion".into(),
             descriptor: "()Lnet/fabricmc/loader/api/Version;".into(),
         };
+        // `1.2.3` has an oracle row (`fabric_version.rs`): a `SemanticVersion` handle.
         let version_value = host
             .invoke_instance(&version, &host_fabric_loader::metadata("demo"), &[])
             .unwrap();
@@ -51969,6 +55108,14 @@ mandatory = true
                 .unwrap(),
             Value::Ref(Some("1.2.3".into()))
         );
+        // A text with no oracle row (the loader builds a `StringVersion` for `abc`) is counted,
+        // never a plain `String`.
+        let mut other = StdHost::new().with_mod("demo", "abc");
+        let other_value = other
+            .invoke_instance(&version, &host_fabric_loader::metadata("demo"), &[])
+            .unwrap();
+        assert_eq!(other.unknown_host_call_count(), 1);
+        assert_ne!(other_value, Value::Ref(Some("abc".into())));
         let game_dir = MethodRef {
             owner: "net/fabricmc/loader/api/FabricLoader".into(),
             name: "getGameDir".into(),
@@ -52738,7 +55885,7 @@ mandatory = true
 
     #[test]
     fn invokedynamic_preserves_captures_as_a_host_marker() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Lambda".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -52776,16 +55923,18 @@ mandatory = true
                 name: "make".into(),
                 descriptor: "(Ljava/lang/Object;)Ljava/lang/Object;".into(),
                 access: 9,
-                code: Some(vec![0x2a, 0xba, 0, 1, 0, 0, 0xb0]),
+                code: Bytecode::some(vec![0x2a, 0xba, 0, 1, 0, 0, 0xb0]),
                 max_locals: 1,
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([class]);
         let value = jar
             .invoke_method_with_args(
@@ -52814,7 +55963,7 @@ mandatory = true
 
     #[test]
     fn invokedynamic_resolves_lambda_metafactory_implementation_handle() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Lambda".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -52858,8 +56007,9 @@ mandatory = true
             methods: Vec::new(),
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         assert_eq!(
             class.invoke_dynamic_target(1).unwrap(),
             Some(MethodRef {
@@ -52872,7 +56022,7 @@ mandatory = true
 
     #[test]
     fn instance_fields_round_trip_for_bounded_objects() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Fields".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -52893,16 +56043,18 @@ mandatory = true
                 name: "roundTrip".into(),
                 descriptor: "(Ljava/lang/Object;)I".into(),
                 access: 9,
-                code: Some(vec![0x2a, 0x08, 0xb5, 0, 1, 0x2a, 0xb4, 0, 1, 0xac]),
+                code: Bytecode::some(vec![0x2a, 0x08, 0xb5, 0, 1, 0x2a, 0xb4, 0, 1, 0xac]),
                 max_locals: 1,
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([class]);
         assert_eq!(
             jar.invoke_method_with_args(
@@ -52930,8 +56082,8 @@ mandatory = true
             calls: 0,
             instructions: 0,
             fields: BTreeMap::new(),
-            static_fields: BTreeMap::new(),
-            initialized_classes: std::collections::BTreeSet::new(),
+            static_fields: Arc::default(),
+            initialized_classes: Arc::default(),
             arrays: BTreeMap::new(),
             next_array: 0,
             next_object: 0,
@@ -52977,7 +56129,9 @@ mandatory = true
             next_frame_id: 0,
             shape_extraction: None,
             check_shape_probes: false,
+            heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         let first = runtime.new_object("demo/Fields");
         let second = runtime.new_object("demo/Fields");
@@ -53005,7 +56159,7 @@ mandatory = true
 
     #[test]
     fn class_initializer_populates_jar_owned_static_fields() {
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Static".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -53027,27 +56181,30 @@ mandatory = true
                     name: "<clinit>".into(),
                     descriptor: "()V".into(),
                     access: 8,
-                    code: Some(vec![0x08, 0xb3, 0, 1, 0xb1]),
+                    code: Bytecode::some(vec![0x08, 0xb3, 0, 1, 0xb1]),
                     max_locals: 0,
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
                 Method {
                     name: "read".into(),
                     descriptor: "()I".into(),
                     access: 9,
-                    code: Some(vec![0xb2, 0, 1, 0xac]),
+                    code: Bytecode::some(vec![0xb2, 0, 1, 0xac]),
                     max_locals: 0,
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([class]);
         assert_eq!(
             jar.invoke_method("demo.Static", "read", "()I", None, &mut NullHost)
@@ -53062,13 +56219,14 @@ mandatory = true
             name: name.into(),
             descriptor: "()I".into(),
             access: 9,
-            code: Some(code),
+            code: Bytecode::some(code),
             max_locals: 0,
             max_stack: 0,
 
             annotations: Vec::new(),
+            exceptions: Vec::new(),
         };
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Arrays".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -53085,8 +56243,9 @@ mandatory = true
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([class]);
         assert_eq!(
             jar.invoke_method("demo.Arrays", "read", "()I", None, &mut NullHost)
@@ -53109,11 +56268,12 @@ mandatory = true
             name: name.into(),
             descriptor: "()I".into(),
             access: 9,
-            code: Some(code),
+            code: Bytecode::some(code),
             max_locals: 0,
             max_stack: 0,
 
             annotations: Vec::new(),
+            exceptions: Vec::new(),
         };
         // `new byte[1]`, `a[0] = <sipush value>` with no `i2b`, then `return a[0]`.
         let store_load = |value: i16| {
@@ -53122,7 +56282,7 @@ mandatory = true
                 0x04, 0xbc, 0x08, 0x59, 0x03, 0x11, high, low, 0x54, 0x03, 0x33, 0xac,
             ]
         };
-        let class = ClassFile {
+        let class = ClassFile::from(ClassBody {
             name: "demo/Bytes".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -53135,8 +56295,9 @@ mandatory = true
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([class]);
         for (name, java) in [("wide", 44), ("high", -56), ("low", 127)] {
             assert_eq!(
@@ -53160,8 +56321,8 @@ mandatory = true
             calls: 0,
             instructions: 0,
             fields: BTreeMap::new(),
-            static_fields: BTreeMap::new(),
-            initialized_classes: std::collections::BTreeSet::new(),
+            static_fields: Arc::default(),
+            initialized_classes: Arc::default(),
             arrays: BTreeMap::new(),
             next_array: 0,
             next_object: 0,
@@ -53207,7 +56368,9 @@ mandatory = true
             next_frame_id: 0,
             shape_extraction: None,
             check_shape_probes: false,
+            heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         let new_instance = MethodRef {
             owner: "java/lang/reflect/Array".into(),
@@ -53365,8 +56528,8 @@ mandatory = true
             calls: 0,
             instructions: 0,
             fields: BTreeMap::new(),
-            static_fields: BTreeMap::new(),
-            initialized_classes: std::collections::BTreeSet::new(),
+            static_fields: Arc::default(),
+            initialized_classes: Arc::default(),
             arrays: BTreeMap::new(),
             next_array: 0,
             next_object: 0,
@@ -53412,7 +56575,9 @@ mandatory = true
             next_frame_id: 0,
             shape_extraction: None,
             check_shape_probes: false,
+            heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         // A stream takes one stage or terminal (`linkedOrConsumed`): each
         // use below gets a fresh stream over the same list.
@@ -53696,7 +56861,7 @@ mandatory = true
 
     #[test]
     fn reflective_method_lookup_invokes_loaded_static_method() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Reflective".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -53707,27 +56872,30 @@ mandatory = true
                     name: "answer".into(),
                     descriptor: "()I".into(),
                     access: 9,
-                    code: Some(vec![0x10, 42, 0xac]),
+                    code: Bytecode::some(vec![0x10, 42, 0xac]),
                     max_locals: 0,
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
                 Method {
                     name: "answer".into(),
                     descriptor: "(I)I".into(),
                     access: 9,
-                    code: Some(vec![0x1a, 0xac]),
+                    code: Bytecode::some(vec![0x1a, 0xac]),
                     max_locals: 1,
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let classes = BTreeMap::from([(target.name.clone(), target)]);
         let mut host = NullHost;
         let mut runtime = Runtime {
@@ -53738,8 +56906,8 @@ mandatory = true
             calls: 0,
             instructions: 0,
             fields: BTreeMap::new(),
-            static_fields: BTreeMap::new(),
-            initialized_classes: std::collections::BTreeSet::new(),
+            static_fields: Arc::default(),
+            initialized_classes: Arc::default(),
             arrays: BTreeMap::from([
                 ("[Ljava/lang/Class;#0".into(), Vec::new().into()),
                 ("[Ljava/lang/Object;#1".into(), Vec::new().into()),
@@ -53793,7 +56961,9 @@ mandatory = true
             next_frame_id: 0,
             shape_extraction: None,
             check_shape_probes: false,
+            heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         let lookup = MethodRef {
             owner: "java/lang/Class".into(),
@@ -54071,8 +57241,8 @@ mandatory = true
             calls: 0,
             instructions: 0,
             fields: BTreeMap::new(),
-            static_fields: BTreeMap::new(),
-            initialized_classes: std::collections::BTreeSet::new(),
+            static_fields: Arc::default(),
+            initialized_classes: Arc::default(),
             arrays: BTreeMap::new(),
             next_array: 0,
             next_object: 0,
@@ -54118,7 +57288,9 @@ mandatory = true
             next_frame_id: 0,
             shape_extraction: None,
             check_shape_probes: false,
+            heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         let class = host_class::class_value("demo/ReflectiveFields");
         let declared_fields = runtime
@@ -54196,7 +57368,7 @@ mandatory = true
 
     #[test]
     fn functional_markers_execute_targets_in_the_loaded_jar() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -54206,17 +57378,19 @@ mandatory = true
                 name: "callback".into(),
                 descriptor: "(Ljava/lang/Object;)Ljava/lang/Object;".into(),
                 access: 9,
-                code: Some(vec![0x2a, 0xb0]),
+                code: Bytecode::some(vec![0x2a, 0xb0]),
                 max_locals: 1,
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
-        let caller = ClassFile {
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
+        let caller = ClassFile::from(ClassBody {
             name: "demo/Caller".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -54247,27 +57421,30 @@ mandatory = true
                     name: "call".into(),
                     descriptor: "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;".into(),
                     access: 9,
-                    code: Some(vec![0x2a, 0x2b, 0xb9, 0, 1, 2, 0, 0xb0]),
+                    code: Bytecode::some(vec![0x2a, 0x2b, 0xb9, 0, 1, 2, 0, 0xb0]),
                     max_locals: 2,
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
                 Method {
                     name: "map".into(),
                     descriptor: "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Optional;".into(),
                     access: 9,
-                    code: Some(vec![0x2a, 0x2b, 0xb9, 0, 7, 2, 0, 0xb0]),
+                    code: Bytecode::some(vec![0x2a, 0x2b, 0xb9, 0, 7, 2, 0, 0xb0]),
                     max_locals: 2,
                     max_stack: 0,
 
                     annotations: Vec::new(),
+                    exceptions: Vec::new(),
                 },
             ],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([caller, target]);
         let marker = crate::runtime::callback_marker::lambda_from_text(
             "demo/Caller#make",
@@ -54326,7 +57503,7 @@ mandatory = true
 
     #[test]
     fn dispatch_executes_supported_instance_callback_target() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -54336,16 +57513,18 @@ mandatory = true
                 name: "callback".into(),
                 descriptor: "(Ljava/lang/Object;)V".into(),
                 access: 1,
-                code: Some(vec![0xb1]),
+                code: Bytecode::some(vec![0xb1]),
                 max_locals: 2,
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([target]);
         let dispatch = EventDispatch {
             listener: HostInvocation {
@@ -54481,10 +57660,117 @@ mandatory = true
             name: "toString".into(),
             descriptor: "()Ljava/lang/String;".into(),
         };
+        // The real record's `toString` is `Type[id=<id>]` (`javap -c -p` on the
+        // 26.3 jar: `record Type(Identifier id)`; oracle `Type[id=cpm_net:hello]`).
+        // This expectation was the bare `demo:ping`, which was wrong.
         assert_eq!(
             host.invoke_instance(&to_string, &type_marker, &[]).unwrap(),
-            Value::Ref(Some("demo:ping".into()))
+            Value::Ref(Some("Type[id=demo:ping]".into()))
         );
+        assert_eq!(host.unknown_host_call_count(), 0);
+    }
+
+    /// `CustomPacketPayload.Type` members against the real 26.3 game (oracle
+    /// under `unshare -rn`): `new Type(Identifier.tryBuild("cpm_net", "hello"))`
+    /// has `hashCode()` 371580436 and `toString()` `Type[id=cpm_net:hello]`.
+    #[test]
+    fn payload_type_hash_and_text_are_the_real_records() {
+        let type_ref = |name: &str, descriptor: &str| MethodRef {
+            owner: "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type".into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let mut host = StdHost::new();
+        let marker = Value::Ref(Some("type/hello".into()));
+        host.invoke_instance(
+            &type_ref("<init>", "(Lnet/minecraft/resources/Identifier;)V"),
+            &marker,
+            &[identifier_value("cpm_net", "hello")],
+        )
+        .unwrap();
+        assert_eq!(
+            host.invoke_instance(&type_ref("hashCode", "()I"), &marker, &[])
+                .unwrap(),
+            Value::Int(371_580_436)
+        );
+        assert_eq!(
+            host.invoke_instance(&type_ref("toString", "()Ljava/lang/String;"), &marker, &[])
+                .unwrap(),
+            Value::Ref(Some("Type[id=cpm_net:hello]".into()))
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+    }
+
+    /// `equals` is the record's: equal ids are equal, `null` and a non-reference
+    /// are not, and a type whose id the host never recorded is counted rather
+    /// than guessed equal (it used to compare two unrecorded ids as equal).
+    #[test]
+    fn payload_type_equals_counts_what_it_cannot_know() {
+        let type_ref = |name: &str, descriptor: &str| MethodRef {
+            owner: "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type".into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let mut host = StdHost::new();
+        let init = type_ref("<init>", "(Lnet/minecraft/resources/Identifier;)V");
+        let first = Value::Ref(Some("type/first".into()));
+        let twin = Value::Ref(Some("type/twin".into()));
+        let other = Value::Ref(Some("type/other".into()));
+        let unrecorded = Value::Ref(Some("type/unrecorded".into()));
+        let unrecorded_too = Value::Ref(Some("type/unrecorded-too".into()));
+        for (marker, path) in [(&first, "a"), (&twin, "a"), (&other, "b")] {
+            host.invoke_instance(&init, marker, &[identifier_value("demo", path)])
+                .unwrap();
+        }
+        let equals = type_ref("equals", "(Ljava/lang/Object;)Z");
+        let eq = |host: &mut StdHost, receiver: &Value, arg: &Value| {
+            host.invoke_instance(&equals, receiver, std::slice::from_ref(arg))
+                .unwrap()
+        };
+        assert_eq!(eq(&mut host, &first, &twin), Value::Int(1));
+        assert_eq!(eq(&mut host, &first, &first), Value::Int(1));
+        assert_eq!(eq(&mut host, &first, &other), Value::Int(0));
+        assert_eq!(eq(&mut host, &first, &Value::Ref(None)), Value::Int(0));
+        assert_eq!(eq(&mut host, &first, &Value::Int(3)), Value::Int(0));
+        assert_eq!(host.unknown_host_call_count(), 0);
+        // One or both sides unrecorded: counted, each time.
+        eq(&mut host, &first, &unrecorded);
+        assert_eq!(host.unknown_host_call_count(), 1);
+        eq(&mut host, &unrecorded, &first);
+        assert_eq!(host.unknown_host_call_count(), 2);
+        eq(&mut host, &unrecorded, &unrecorded_too);
+        assert_eq!(host.unknown_host_call_count(), 3);
+        // The same unrecorded object is still equal to itself.
+        assert_eq!(eq(&mut host, &unrecorded, &unrecorded), Value::Int(1));
+        assert_eq!(host.unknown_host_call_count(), 3);
+    }
+
+    /// A type with no recorded id never answers `minecraft:unknown`: `id`,
+    /// `toString` and `hashCode` are each counted.
+    #[test]
+    fn payload_type_without_a_recorded_id_is_counted() {
+        let type_ref = |name: &str, descriptor: &str| MethodRef {
+            owner: "net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type".into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let mut host = StdHost::new();
+        let marker = Value::Ref(Some("type/never-built".into()));
+        for (n, (name, descriptor)) in [
+            ("id", "()Lnet/minecraft/resources/Identifier;"),
+            ("toString", "()Ljava/lang/String;"),
+            ("hashCode", "()I"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let answer = host
+                .invoke_instance(&type_ref(name, descriptor), &marker, &[])
+                .unwrap();
+            assert_eq!(host.unknown_host_call_count(), n + 1, "{name} not counted");
+            assert_ne!(answer, identifier_parse("minecraft:unknown"));
+            assert_ne!(answer, Value::Ref(Some("minecraft:unknown".into())));
+        }
     }
 
     #[test]
@@ -55677,26 +58963,29 @@ mandatory = true
                 .unwrap()
         };
 
-        // Without a linked jar the library is foreign: a static field reads
-        // null, a static call answers the descriptor's default, and
-        // `Class.forName` does not see the class. This is the corpus symptom
-        // the linked table removes.
+        // Without the library the reference field is opaque. Concatenating
+        // it observes unknown text and refuses before the jar can branch on it.
         let mut unlinked = StdHost::new();
-        assert_eq!(
-            probe(&mut unlinked),
-            Value::Ref(Some("null/0/false".into()))
-        );
-        // The entrypoint path sees the same values, and the fixture turns them
-        // into a failure a loader would report.
+        let unlinked_error = entry
+            .invoke_method(
+                "demo/Entry",
+                "probe",
+                "()Ljava/lang/String;",
+                None,
+                &mut unlinked,
+            )
+            .expect_err("the unlinked field has unknown text");
+        assert!(matches!(
+            unlinked_error,
+            NativeError::UnknownValueUsed { .. }
+        ));
         let unlinked_error = entry
             .execute("demo/Entry", None, "main", &mut unlinked)
             .expect_err("the unlinked run must not see the library");
-        assert!(
-            unlinked_error
-                .to_string()
-                .contains("java/lang/IllegalStateException: null/0/false"),
-            "{unlinked_error}"
-        );
+        assert!(matches!(
+            unlinked_error,
+            NativeError::UnknownValueUsed { .. }
+        ));
 
         let mut linked = StdHost::new();
         assert_eq!(linked.link_classes("lib", library).unwrap(), 1);
@@ -55955,15 +59244,11 @@ mandatory = true
                 &mut unlinked,
             )
             .expect_err("the map cannot be sized without the enum's values");
-        // Without the library the enum constant is an unmodelled read that
-        // answers `null`, and the synthetic `$SwitchMap` initialiser's
-        // `ordinal()` on it throws `NullPointerException`; the holder's `try`
-        // only catches `NoSuchFieldError`, so the throw leaves the invocation
-        // as the JDK exception it is.
-        assert!(
-            unlinked_error.to_string().contains("NullPointerException"),
-            "{unlinked_error}"
-        );
+        // The counted values array cannot size the synthetic switch map.
+        assert!(matches!(
+            unlinked_error,
+            NativeError::UnknownValueUsed { .. }
+        ));
 
         let mut linked = StdHost::new();
         linked.link_classes("lib", library).unwrap();
@@ -56681,6 +59966,7 @@ mandatory = true
             class.annotations,
             vec![Annotation {
                 descriptor: "Ldemo/Visible;".into(),
+                order: Vec::new(),
                 values: BTreeMap::new(),
             }]
         );
@@ -56994,7 +60280,7 @@ mandatory = true
 
     #[test]
     fn executes_bounded_mixin_injection_at_head_before_target() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -57004,17 +60290,19 @@ mandatory = true
                 name: "tick".into(),
                 descriptor: "()I".into(),
                 access: 9,
-                code: Some(vec![0x08, 0xac]), // iconst_5; ireturn
+                code: Bytecode::some(vec![0x08, 0xac]), // iconst_5; ireturn
                 max_locals: 0,
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
-        let callback = ClassFile {
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
+        let callback = ClassFile::from(ClassBody {
             name: "demo/Mixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -57025,16 +60313,18 @@ mandatory = true
                 descriptor: "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V"
                     .into(),
                 access: 9,
-                code: Some(vec![0xb1]),
+                code: Bytecode::some(vec![0xb1]),
                 max_locals: 1,
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([target, callback]);
         let plan = MixinInjectionPlan::inject_at_head(
             MethodRef {
@@ -57058,7 +60348,7 @@ mandatory = true
 
     #[test]
     fn executes_mixin_chain_callbacks_and_target_once() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -57068,35 +60358,41 @@ mandatory = true
                 name: "tick".into(),
                 descriptor: "()I".into(),
                 access: 9,
-                code: Some(vec![0x08, 0xac]),
+                code: Bytecode::some(vec![0x08, 0xac]),
                 max_locals: 0,
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
-        let callback = |name: &str| ClassFile {
-            name: format!("demo/{name}"),
-            super_name: "java/lang/Object".into(),
-            pool: vec![Cp::Empty],
-            bootstrap_methods: Vec::new(),
-            fields: Vec::new(),
-            methods: vec![Method {
-                name: "onTick".into(),
-                descriptor: "()V".into(),
-                access: 9,
-                code: Some(vec![0xb1]),
-                max_locals: 0,
-                max_stack: 0,
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
+        let callback = |name: &str| {
+            ClassFile::from(ClassBody {
+                name: format!("demo/{name}"),
+                super_name: "java/lang/Object".into(),
+                pool: vec![Cp::Empty],
+                bootstrap_methods: Vec::new(),
+                fields: Vec::new(),
+                methods: vec![Method {
+                    name: "onTick".into(),
+                    descriptor: "()V".into(),
+                    access: 9,
+                    code: Bytecode::some(vec![0xb1]),
+                    max_locals: 0,
+                    max_stack: 0,
+
+                    annotations: Vec::new(),
+                    exceptions: Vec::new(),
+                }],
 
                 annotations: Vec::new(),
-            }],
-
-            annotations: Vec::new(),
-            raw: Vec::new(),
+                raw: Arc::new(JarBytes::plain(Vec::new())),
+                meta: ClassParsedMeta::default(),
+            })
         };
         let jar = NativeJar::from_classes([target, callback("MixinA"), callback("MixinB")]);
         let target_ref = MethodRef {
@@ -57131,7 +60427,7 @@ mandatory = true
 
     #[test]
     fn executes_bounded_mixin_injection_at_return_after_target() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -57141,17 +60437,19 @@ mandatory = true
                 name: "tick".into(),
                 descriptor: "()V".into(),
                 access: 9,
-                code: Some(vec![0xb1]),
+                code: Bytecode::some(vec![0xb1]),
                 max_locals: 0,
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
-        let callback = ClassFile {
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
+        let callback = ClassFile::from(ClassBody {
             name: "demo/Mixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -57162,16 +60460,18 @@ mandatory = true
                 descriptor: "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V"
                     .into(),
                 access: 9,
-                code: Some(vec![0xb1]),
+                code: Bytecode::some(vec![0xb1]),
                 max_locals: 1,
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([target, callback]);
         let mut plan = MixinInjectionPlan::inject_at_head(
             MethodRef {
@@ -57199,7 +60499,7 @@ mandatory = true
 
     #[test]
     fn return_mixin_requires_a_returnable_for_non_void_targets() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -57209,17 +60509,19 @@ mandatory = true
                 name: "tick".into(),
                 descriptor: "()I".into(),
                 access: 9,
-                code: Some(vec![0x03, 0xac]),
+                code: Bytecode::some(vec![0x03, 0xac]),
                 max_locals: 0,
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
-        let callback = ClassFile {
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
+        let callback = ClassFile::from(ClassBody {
             name: "demo/Mixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -57229,16 +60531,18 @@ mandatory = true
                 name: "onTick".into(),
                 descriptor: "()V".into(),
                 access: 9,
-                code: Some(vec![0xb1]),
+                code: Bytecode::some(vec![0xb1]),
                 max_locals: 0,
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([target, callback]);
         let mut plan = MixinInjectionPlan::inject_at_head(
             MethodRef {
@@ -57266,7 +60570,7 @@ mandatory = true
 
     /// A non-void target returns 5; the callback's `setReturnValue` gets 3.
     fn return_override_fixture(override_result: bool) -> (NativeJar, MixinInjectionPlan) {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -57276,21 +60580,23 @@ mandatory = true
                 name: "number".into(),
                 descriptor: "()I".into(),
                 access: 9,
-                code: Some(vec![0x08, 0xac]), // iconst_5; ireturn
+                code: Bytecode::some(vec![0x08, 0xac]), // iconst_5; ireturn
                 max_locals: 0,
                 max_stack: 0,
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let code = if override_result {
             // aload_0; iconst_3; invokevirtual setReturnValue(Object); return
             vec![0x2a, 0x06, 0xb6, 0x00, 0x06, 0xb1]
         } else {
             vec![0xb1]
         };
-        let callback = ClassFile {
+        let callback = ClassFile::from(ClassBody {
             name: "demo/Mixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -57315,14 +60621,16 @@ mandatory = true
                     "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;)V"
                         .into(),
                 access: 9,
-                code: Some(code),
+                code: Bytecode::some(code),
                 max_locals: 1,
                 max_stack: 0,
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([target, callback]);
         let mut plan = MixinInjectionPlan::inject_at_return(
             MethodRef {
@@ -57370,7 +60678,7 @@ mandatory = true
 
     #[test]
     fn return_injection_rejects_a_returnable_on_a_void_target() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -57380,15 +60688,17 @@ mandatory = true
                 name: "run".into(),
                 descriptor: "()V".into(),
                 access: 9,
-                code: Some(vec![0xb1]),
+                code: Bytecode::some(vec![0xb1]),
                 max_locals: 0,
                 max_stack: 0,
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
-        let callback = ClassFile {
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
+        let callback = ClassFile::from(ClassBody {
             name: "demo/Mixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -57400,14 +60710,16 @@ mandatory = true
                     "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;)V"
                         .into(),
                 access: 9,
-                code: Some(vec![0xb1]),
+                code: Bytecode::some(vec![0xb1]),
                 max_locals: 1,
                 max_stack: 0,
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([target, callback]);
         let plan = MixinInjectionPlan::inject_at_return(
             MethodRef {
@@ -57505,7 +60817,7 @@ mandatory = true
 
     #[test]
     fn executes_bounded_single_hook_mixin_overwrite_replacement() {
-        let target = ClassFile {
+        let target = ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -57515,17 +60827,19 @@ mandatory = true
                 name: "tick".into(),
                 descriptor: "()I".into(),
                 access: 9,
-                code: Some(vec![0x08, 0xac]), // iconst_5; ireturn
+                code: Bytecode::some(vec![0x08, 0xac]), // iconst_5; ireturn
                 max_locals: 0,
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
-        let replacement = ClassFile {
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
+        let replacement = ClassFile::from(ClassBody {
             name: "demo/Mixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -57535,16 +60849,18 @@ mandatory = true
                 name: "tick".into(),
                 descriptor: "()I".into(),
                 access: 9,
-                code: Some(vec![0x10, 9, 0xac]), // bipush 9; ireturn
+                code: Bytecode::some(vec![0x10, 9, 0xac]), // bipush 9; ireturn
                 max_locals: 0,
                 max_stack: 0,
 
                 annotations: Vec::new(),
+                exceptions: Vec::new(),
             }],
 
             annotations: Vec::new(),
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([target, replacement]);
         let mut plan = MixinInjectionPlan::inject_at_head(
             MethodRef {
@@ -57603,7 +60919,7 @@ mandatory = true
         // Once it did, the loader's own `ModInitializer` instance is that
         // object; another type is a fresh instance (or a mismatch): counted.
         let instance = jar_object::handle("demo/Main#0".into());
-        host.note_entrypoint_constructed("main", "demo/Main", &instance);
+        host.note_entrypoint_constructed("main", "demo/Main", 0, &instance);
         let main = host
             .invoke_instance(
                 &entries,
@@ -57774,6 +61090,7 @@ mandatory = true
     fn inject_annotation(method: &str, anchor: &str, cancellable: bool) -> Annotation {
         Annotation {
             descriptor: "Lorg/spongepowered/asm/mixin/injection/Inject;".into(),
+            order: Vec::new(),
             values: BTreeMap::from([
                 ("method".into(), string_array(&[method])),
                 (
@@ -57781,6 +61098,7 @@ mandatory = true
                     AnnotationValue::Array(vec![AnnotationValue::Annotation(Box::new(
                         Annotation {
                             descriptor: "Lorg/spongepowered/asm/mixin/injection/At;".into(),
+                            order: Vec::new(),
                             values: BTreeMap::from([(
                                 "value".into(),
                                 AnnotationValue::String(anchor.into()),
@@ -57818,16 +61136,17 @@ mandatory = true
             name: name.into(),
             descriptor: descriptor.into(),
             access: 9,
-            code: Some(code),
+            code: Bytecode::some(code),
             max_locals: 2,
             max_stack: 0,
             annotations,
+            exceptions: Vec::new(),
         }
     }
 
     fn target_class() -> ClassFile {
         let body = vec![0xb8, 0x00, 0x06, 0xb1]; // invokestatic demo/Probe.target; return
-        ClassFile {
+        ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: marker_pool("target"),
@@ -57838,8 +61157,9 @@ mandatory = true
                 test_method("run", "(I)V", body, Vec::new()),
             ],
             annotations: Vec::new(),
-            raw: Vec::new(),
-        }
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        })
     }
 
     /// A mixin whose callback calls `demo/Probe.<probe>()V`, which the test
@@ -57852,7 +61172,7 @@ mandatory = true
         callback: &str,
         probe: &str,
     ) -> ClassFile {
-        ClassFile {
+        ClassFile::from(ClassBody {
             name: class.into(),
             super_name: "java/lang/Object".into(),
             pool: marker_pool(probe),
@@ -57866,10 +61186,12 @@ mandatory = true
             )],
             annotations: vec![Annotation {
                 descriptor: "Lorg/spongepowered/asm/mixin/Mixin;".into(),
+                order: Vec::new(),
                 values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
             }],
-            raw: Vec::new(),
-        }
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        })
     }
 
     #[derive(Default)]
@@ -57929,10 +61251,12 @@ mandatory = true
         let mut jar = NativeJar::from_classes(classes);
         jar.resource_bytes.insert(
             "fabric.mod.json".into(),
-            br#"{"id":"demo","version":"1","mixins":["demo.mixins.json"]}"#.to_vec(),
+            br#"{"id":"demo","version":"1","mixins":["demo.mixins.json"]}"#
+                .to_vec()
+                .into(),
         );
         jar.resource_bytes
-            .insert("demo.mixins.json".into(), config.as_bytes().to_vec());
+            .insert("demo.mixins.json".into(), config.as_bytes().to_vec().into());
         jar
     }
 
@@ -58127,7 +61451,7 @@ mandatory = true
         ]);
         jar.resource_bytes.insert(
             "demo.mixins.json".into(),
-            br#"{"mixins":["demo.ZuluMixin","demo.BravoMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.ZuluMixin","demo.BravoMixin"]}"#.to_vec().into(),
         );
         jar.resources
             .insert("demo.mixins.json".into(), "jar-resource/demo".into());
@@ -58160,11 +61484,13 @@ mandatory = true
         // class with no annotation priority must sort before the default 1000.
         jar.resource_bytes.insert(
             "a.mixins.json".into(),
-            br#"{"mixinPriority":200,"mixins":["demo.ZuluMixin"]}"#.to_vec(),
+            br#"{"mixinPriority":200,"mixins":["demo.ZuluMixin"]}"#
+                .to_vec()
+                .into(),
         );
         jar.resource_bytes.insert(
             "b.mixins.json".into(),
-            br#"{"mixins":["demo.BravoMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.BravoMixin"]}"#.to_vec().into(),
         );
         jar.resources
             .insert("a.mixins.json".into(), "jar-resource/a".into());
@@ -58185,11 +61511,13 @@ mandatory = true
         let mut jar = NativeJar::from_classes([target_class(), zulu, bravo]);
         jar.resource_bytes.insert(
             "a.mixins.json".into(),
-            br#"{"mixinPriority":200,"mixins":["demo.ZuluMixin"]}"#.to_vec(),
+            br#"{"mixinPriority":200,"mixins":["demo.ZuluMixin"]}"#
+                .to_vec()
+                .into(),
         );
         jar.resource_bytes.insert(
             "b.mixins.json".into(),
-            br#"{"mixins":["demo.BravoMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.BravoMixin"]}"#.to_vec().into(),
         );
         jar.resources
             .insert("a.mixins.json".into(), "jar-resource/a".into());
@@ -58207,15 +61535,15 @@ mandatory = true
         ]);
         jar.resource_bytes.insert(
             "fabric.mod.json".into(),
-            br#"{"mixins":[{"config":"client.json","environment":"client"},{"config":"common.json"}]}"#.to_vec(),
+            br#"{"mixins":[{"config":"client.json","environment":"client"},{"config":"common.json"}]}"#.to_vec().into(),
         );
         jar.resource_bytes.insert(
             "client.json".into(),
-            br#"{"priority":1,"mixins":["demo.ZuluMixin"]}"#.to_vec(),
+            br#"{"priority":1,"mixins":["demo.ZuluMixin"]}"#.to_vec().into(),
         );
         jar.resource_bytes.insert(
             "common.json".into(),
-            br#"{"mixins":["demo.BravoMixin","demo.ZuluMixin"]}"#.to_vec(),
+            br#"{"mixins":["demo.BravoMixin","demo.ZuluMixin"]}"#.to_vec().into(),
         );
         jar.resources
             .insert("fabric.mod.json".into(), "fabric".into());
@@ -58267,7 +61595,7 @@ mandatory = true
 
     #[test]
     fn discovered_mixins_reject_non_void_callbacks() {
-        let mixin = ClassFile {
+        let mixin = ClassFile::from(ClassBody {
             name: "demo/ReturningMixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -58281,10 +61609,12 @@ mandatory = true
             )],
             annotations: vec![Annotation {
                 descriptor: "Lorg/spongepowered/asm/mixin/Mixin;".into(),
+                order: Vec::new(),
                 values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
             }],
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([target_class(), mixin]);
         let error = jar
             .execute_discovered_mixins(
@@ -58389,7 +61719,7 @@ mandatory = true
 
     /// A static callback that calls `CallbackInfo.cancel()`, injected at HEAD.
     fn cancel_head_mixin() -> ClassFile {
-        ClassFile {
+        ClassFile::from(ClassBody {
             name: "demo/ZCancelMixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -58415,10 +61745,12 @@ mandatory = true
             )],
             annotations: vec![Annotation {
                 descriptor: "Lorg/spongepowered/asm/mixin/Mixin;".into(),
+                order: Vec::new(),
                 values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
             }],
-            raw: Vec::new(),
-        }
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        })
     }
 
     #[test]
@@ -58522,7 +61854,7 @@ mandatory = true
 
     #[test]
     fn discovered_mixins_reject_a_head_callback_that_takes_a_returnable() {
-        let mixin = ClassFile {
+        let mixin = ClassFile::from(ClassBody {
             name: "demo/HeadReturnableMixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -58536,10 +61868,12 @@ mandatory = true
             )],
             annotations: vec![Annotation {
                 descriptor: "Lorg/spongepowered/asm/mixin/Mixin;".into(),
+                order: Vec::new(),
                 values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
             }],
-            raw: Vec::new(),
-        };
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
         let jar = NativeJar::from_classes([target_class(), mixin]);
         let error = run_discovered(&jar, "run", &mut MarkerHost::default()).unwrap_err();
         assert!(
@@ -58582,7 +61916,7 @@ mandatory = true
     /// A target whose whole body is `return demo/Probe.value();`, so a
     /// cancelled invoke's replacement value is the woven method's result.
     fn invoke_target_class() -> ClassFile {
-        ClassFile {
+        ClassFile::from(ClassBody {
             name: "demo/Target".into(),
             super_name: "java/lang/Object".into(),
             pool: probe_pool("value", "()I"),
@@ -58595,8 +61929,9 @@ mandatory = true
                 Vec::new(),
             )],
             annotations: Vec::new(),
-            raw: Vec::new(),
-        }
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        })
     }
 
     /// Constant pool naming one `demo/Probe#name` call.
@@ -58617,7 +61952,7 @@ mandatory = true
 
     /// A static callback that calls `CallbackInfo.cancel()`.
     fn cancel_invoke_mixin() -> ClassFile {
-        ClassFile {
+        ClassFile::from(ClassBody {
             name: "demo/InvokeMixin".into(),
             super_name: "java/lang/Object".into(),
             pool: vec![
@@ -58642,8 +61977,9 @@ mandatory = true
                 Vec::new(),
             )],
             annotations: Vec::new(),
-            raw: Vec::new(),
-        }
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        })
     }
 
     fn invoke_plan(invoke_target: MethodRef, cancellable: bool) -> MixinInjectionPlan {
@@ -58768,7 +62104,7 @@ mandatory = true
     }
 
     #[test]
-    fn invoke_plan_cancellation_pushes_the_default_return() {
+    fn invoke_plan_cancellation_counts() {
         let jar = NativeJar::from_classes([invoke_target_class(), cancel_invoke_mixin()]);
         let site = MethodRef {
             owner: "demo/Probe".into(),
@@ -58786,18 +62122,35 @@ mandatory = true
         assert!(failed.is_err(), "{failed:?}");
         assert_eq!(host.calls, 0, "the call never reaches the host");
 
-        // Cancellable: the call is suppressed and the descriptor's default
-        // (0) takes its place, so the woven method answers 0.
-        let plan = invoke_plan(site, true);
+        // Cancellable: sponge-mixin 0.17.5 returns from the whole target on the
+        // cancel, which the suppressed-call model does not express: the cancel is
+        // counted, and a host that counts nothing refuses it.
+        let plan = invoke_plan(site.clone(), true);
         let mut host = ValueHost { calls: 0 };
+        let refused =
+            jar.execute_mixin_at_invoke(std::slice::from_ref(&plan), None, &[], &mut host);
+        assert!(
+            matches!(&refused, Err(NativeError::UnknownHostCall(r)) if r.name.ends_with("<cancel at INVOKE>")),
+            "{refused:?}"
+        );
+        assert_eq!(host.calls, 0, "the cancelled call never reaches the host");
+        // A counting host keeps going, with the call suppressed and the cancel on its count.
+        let mut host = StdHost::new();
         let report = jar
             .execute_mixin_at_invoke(std::slice::from_ref(&plan), None, &[], &mut host)
             .unwrap();
-        assert_eq!(report.target_result, Value::Int(0));
-        assert_eq!(host.calls, 0, "the cancelled call never reaches the host");
         assert!(report.cancelled);
         assert_eq!(report.matched_invoke_sites, 1);
         assert_eq!(report.callback_results, vec![Value::Void]);
+        assert_eq!(
+            host.unknown_host_calls()
+                .into_iter()
+                .filter(|(key, _)| key.contains("<cancel at INVOKE>"))
+                .count(),
+            1,
+            "{:?}",
+            host.unknown_host_calls()
+        );
     }
 
     #[test]
@@ -58811,11 +62164,11 @@ mandatory = true
             },
             true,
         );
-        let mut host = ValueHost { calls: 0 };
+        // A counting host: the cancel at the site is counted (`invoke_plan_cancellation_counts`).
+        let mut host = StdHost::new();
         let report = jar
             .execute_mixin_at_invoke(std::slice::from_ref(&plan), None, &[], &mut host)
             .unwrap();
-        assert_eq!(report.target_result, Value::Int(0));
         assert!(report.cancelled);
         assert_eq!(report.matched_invoke_sites, 1);
     }
@@ -58854,6 +62207,7 @@ mandatory = true
         }
         Annotation {
             descriptor: "Lorg/spongepowered/asm/mixin/injection/Inject;".into(),
+            order: Vec::new(),
             values: BTreeMap::from([
                 ("method".into(), string_array(&[method])),
                 (
@@ -58861,6 +62215,7 @@ mandatory = true
                     AnnotationValue::Array(vec![AnnotationValue::Annotation(Box::new(
                         Annotation {
                             descriptor: "Lorg/spongepowered/asm/mixin/injection/At;".into(),
+                            order: Vec::new(),
                             values: at_values,
                         },
                     ))]),
@@ -58871,7 +62226,7 @@ mandatory = true
     }
 
     fn invoke_mixin(class: &str, target: Option<&str>) -> ClassFile {
-        ClassFile {
+        ClassFile::from(ClassBody {
             name: class.into(),
             super_name: "java/lang/Object".into(),
             pool: vec![Cp::Empty],
@@ -58885,10 +62240,12 @@ mandatory = true
             )],
             annotations: vec![Annotation {
                 descriptor: "Lorg/spongepowered/asm/mixin/Mixin;".into(),
+                order: Vec::new(),
                 values: BTreeMap::from([("targets".into(), string_array(&["Ldemo/Target;"]))]),
             }],
-            raw: Vec::new(),
-        }
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        })
     }
 
     #[test]
@@ -59354,8 +62711,8 @@ mandatory = true
             calls: 0,
             instructions: 0,
             fields: BTreeMap::new(),
-            static_fields: BTreeMap::new(),
-            initialized_classes: std::collections::BTreeSet::new(),
+            static_fields: Arc::default(),
+            initialized_classes: Arc::default(),
             arrays: BTreeMap::new(),
             next_array: 0,
             next_object: 0,
@@ -59401,7 +62758,9 @@ mandatory = true
             next_frame_id: 0,
             shape_extraction: None,
             check_shape_probes: false,
+            heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         let grid = runtime.new_multidim_array("[[I", &[2, 3]).unwrap();
         assert_eq!(host_array::exact_class(&grid), Some("[[I"));
@@ -59429,8 +62788,8 @@ mandatory = true
             calls: 0,
             instructions: 0,
             fields: BTreeMap::new(),
-            static_fields: BTreeMap::new(),
-            initialized_classes: std::collections::BTreeSet::new(),
+            static_fields: Arc::default(),
+            initialized_classes: Arc::default(),
             arrays: BTreeMap::new(),
             next_array: 0,
             next_object: 0,
@@ -59476,7 +62835,9 @@ mandatory = true
             next_frame_id: 0,
             shape_extraction: None,
             check_shape_probes: false,
+            heap_flags: 0,
             budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
         };
         let error = runtime
             .invoke_string_split(
@@ -59690,9 +63051,185 @@ mandatory = true
             "the runtime cannot bind more than the table maps"
         );
     }
+
+    #[test]
+    fn loaded_object_class_superclass_readers_terminate_cleanly() {
+        let mut classes = BTreeMap::new();
+        classes.insert(
+            "java/lang/Object".to_owned(),
+            ClassFile::from(ClassBody {
+                name: "java/lang/Object".into(),
+                super_name: String::new(),
+                pool: Vec::new(),
+                bootstrap_methods: Vec::new(),
+                methods: Vec::new(),
+                fields: Vec::new(),
+                annotations: Vec::new(),
+                raw: Arc::new(JarBytes::plain(Vec::new())),
+                meta: ClassParsedMeta::default(),
+            }),
+        );
+        classes.insert(
+            "demo/Leaf".to_owned(),
+            ClassFile::from(ClassBody {
+                name: "demo/Leaf".into(),
+                super_name: "java/lang/Object".into(),
+                pool: Vec::new(),
+                bootstrap_methods: Vec::new(),
+                methods: Vec::new(),
+                fields: Vec::new(),
+                annotations: Vec::new(),
+                raw: Arc::new(JarBytes::plain(Vec::new())),
+                meta: ClassParsedMeta::default(),
+            }),
+        );
+        let linked = LinkedClassTable::default();
+        assert!(!exception_is_subtype(
+            &classes,
+            &linked,
+            "demo/Leaf",
+            "java/lang/RuntimeException"
+        ));
+        assert!(exception_is_subtype(
+            &classes,
+            &linked,
+            "demo/Leaf",
+            "java/lang/Object"
+        ));
+        assert!(!exception_is_subtype(&classes, &linked, "demo/Leaf", ""));
+
+        let mut host = StdHost::default();
+        let mut callbacks = CallbackInfos::new();
+        let mut runtime = Runtime {
+            classes: &classes,
+            mixin_index: interface_mixins::RuntimeMixinState::unconfigured(),
+            linked: Arc::default(),
+            host: &mut host,
+            calls: 0,
+            instructions: 0,
+            fields: BTreeMap::new(),
+            static_fields: Arc::default(),
+            initialized_classes: Arc::default(),
+            arrays: BTreeMap::new(),
+            next_array: 0,
+            next_object: 0,
+            streams: BTreeMap::new(),
+            next_stream: 0,
+            pipelines: Default::default(),
+            enum_constants: BTreeMap::new(),
+            string_builders: BTreeMap::new(),
+            counted_strings: std::collections::BTreeSet::new(),
+            identity_collections: immutable_collections::IdentityCollections::default(),
+            string_pool: reference_identity::StringPoolState::default(),
+            counted_text_objects: std::collections::BTreeSet::new(),
+            gson_writers: BTreeMap::new(),
+            string_builder_capacities: BTreeMap::new(),
+            string_readers: BTreeMap::new(),
+            reader_positions_unknown: BTreeSet::new(),
+            io_reader_errors: BTreeMap::new(),
+            scanners: BTreeMap::new(),
+            io_stream_paths: BTreeMap::new(),
+            io_channel_streams: BTreeSet::new(),
+            io_writers: BTreeMap::new(),
+            io_closed: BTreeSet::new(),
+            io_writer_bytes: BTreeMap::new(),
+            io_stream_positions: BTreeMap::new(),
+            io_writer_charsets: BTreeMap::new(),
+            io_writer_sinks: BTreeMap::new(),
+            io_file_bytes: BTreeMap::new(),
+            io_paths: BTreeMap::new(),
+            io_files: BTreeMap::new(),
+            io_dirs: BTreeSet::new(),
+            watch: watch_service::WatchState::default(),
+            annotations: BTreeMap::new(),
+            next_annotation: 0,
+            callback_infos: &mut callbacks,
+            invoke_hooks: None,
+            anchor_hooks: None,
+            modify_hooks: None,
+            pending_skipped_new: Vec::new(),
+            stream_plan: Default::default(),
+            store_verdict: Default::default(),
+            depth: 0,
+            next_frame_id: 0,
+            shape_extraction: None,
+            check_shape_probes: false,
+            heap_flags: 0,
+            budget: &ExecutionBudget::UNBOUNDED,
+            unknown_value_markers: None,
+        };
+        assert!(runtime.class_is_instance("demo/Leaf", "java/lang/Object"));
+        assert!(!runtime.class_is_instance("java/lang/Object", "demo/Leaf"));
+        assert!(runtime.surely_not_an_event("demo/Leaf"));
+        assert!(runtime.surely_not_an_event("java/lang/Object"));
+        assert_eq!(
+            runtime.member_owner_uncached("demo/Leaf", "missing", "()V"),
+            Some(("java/lang/Object".to_owned(), false))
+        );
+        let leaf = runtime.new_object("demo/Leaf");
+        assert_eq!(
+            runtime.stateless_jar_object(&leaf),
+            Some("java/lang/Object".to_owned())
+        );
+        assert_eq!(
+            runtime.class_reflection_annotations(&host_class::class_value("java/lang/Object")),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn mixin_target_owners_resolves_value_and_string_targets() {
+        let mixin = Annotation {
+            descriptor: MIXIN_ANNOTATION_DESCRIPTOR.into(),
+            order: Vec::new(),
+            values: BTreeMap::from([
+                (
+                    "value".into(),
+                    string_array(&[
+                        "Lnet/minecraft/world/level/Level;",
+                        "I",
+                        "[Ljava/lang/String;",
+                    ]),
+                ),
+                (
+                    "targets".into(),
+                    string_array(&[
+                        "net/minecraft/core/AxisCycle$2",
+                        "net.minecraft.world.entity.raid.Raider$RaiderMoveThroughVillageGoal",
+                        "net.minecraft.world.level.Level",
+                        "Ldemo/Target;",
+                        "Ldemo.DottedDescriptor;",
+                        "SingleLetter",
+                        "L",
+                        "",
+                        "L;",
+                        "[Ljava/lang/String;",
+                        "L[I;",
+                        "Lfoo;bar;",
+                    ]),
+                ),
+            ]),
+        };
+        assert_eq!(
+            mixin_target_owners(&mixin),
+            vec![
+                "net/minecraft/world/level/Level",
+                "net/minecraft/core/AxisCycle$2",
+                "net/minecraft/world/entity/raid/Raider$RaiderMoveThroughVillageGoal",
+                "demo/Target",
+                "demo/DottedDescriptor",
+                "SingleLetter",
+                "L",
+            ]
+        );
+    }
 }
 
 // Data files the runtime embeds, as the Rust source a Sunrise package carries (tools/vendor.py).
+#[path = "bootstrap_clinit_order_26_3.txt.rs"]
+mod vendored_bootstrap_clinit_order_26_3_txt;
+#[path = "bootstrap_clinit_order_26_3_client.txt.rs"]
+mod vendored_bootstrap_clinit_order_26_3_client_txt;
 #[path = "fabric_server_bootstrap_classes_26_3.txt.rs"]
 mod vendored_fabric_server_bootstrap_classes_26_3_txt;
 #[path = "game_rules_oracle.tsv.rs"]
@@ -59719,9 +63256,13 @@ mod vendored_nested_jars_predicate_java25_txt;
 mod vendored_review579_nested_real_java25_txt;
 #[path = "vanilla_block_items_java25.tsv.rs"]
 mod vendored_vanilla_block_items_java25_tsv;
+#[path = "vanilla_can_fit_inside_container_items_java25.txt.rs"]
+mod vendored_vanilla_can_fit_inside_container_items_java25_txt;
 #[path = "vanilla_entity_data_subclass.txt.rs"]
 mod vendored_vanilla_entity_data_subclass_txt;
 #[path = "vanilla_host_methods.tsv.rs"]
 mod vendored_vanilla_host_methods_tsv;
 #[path = "vanilla_item_ids_java25.txt.rs"]
 mod vendored_vanilla_item_ids_java25_txt;
+#[path = "vanilla_sound_events_26_3.tsv.rs"]
+mod vendored_vanilla_sound_events_26_3_tsv;

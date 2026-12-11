@@ -17,19 +17,61 @@ use std::borrow::Cow;
 
 use crate::Value;
 
+/// A reference backing keeps its own conservative provenance. Unrestricted
+/// mutable borrows mark it before exposure; typed stores update it precisely.
+#[derive(Clone, Debug)]
+pub(crate) struct ReferenceArray {
+    values: Vec<Value>,
+    may_unknown: bool,
+}
+impl ReferenceArray {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            values: Vec::new(),
+            may_unknown: false,
+        }
+    }
+}
+impl From<Vec<Value>> for ReferenceArray {
+    fn from(values: Vec<Value>) -> Self {
+        let may_unknown = values.iter().any(crate::unknown_observation::may_need_walk);
+        Self {
+            values,
+            may_unknown,
+        }
+    }
+}
+impl PartialEq for ReferenceArray {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
+}
+impl std::ops::Deref for ReferenceArray {
+    type Target = Vec<Value>;
+    fn deref(&self) -> &Vec<Value> {
+        &self.values
+    }
+}
+impl std::ops::DerefMut for ReferenceArray {
+    fn deref_mut(&mut self) -> &mut Vec<Value> {
+        self.may_unknown = true;
+        &mut self.values
+    }
+}
+
 /// One array's elements.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ArrayData {
     /// Any array not yet given a typed backing: reference arrays (checked by `aastore`, mirrored
     /// by `Arrays.asList` views) and the primitive kinds of later slices.
-    Ref(Vec<Value>),
+    Ref(ReferenceArray),
     /// `byte[]`: one `i8` per element.
     Byte(Vec<i8>),
 }
 
 impl From<Vec<Value>> for ArrayData {
     fn from(values: Vec<Value>) -> Self {
-        Self::Ref(values)
+        Self::Ref(values.into())
     }
 }
 
@@ -43,6 +85,13 @@ fn byte_of(value: &Value) -> Option<i8> {
 }
 
 impl ArrayData {
+    pub(crate) fn may_contain_unknown(&self) -> bool {
+        match self {
+            Self::Ref(values) => values.may_unknown,
+            Self::Byte(_) => false,
+        }
+    }
+
     /// The array of `class` (`[B`, `[Ljava/lang/String;`...) holding `values`: a `byte[]` whose
     /// values are all `int`s keeps them as bytes (each narrowed as `bastore` narrows); anything
     /// else keeps its `Value`s.
@@ -52,7 +101,7 @@ impl ArrayData {
         {
             return Self::Byte(bytes);
         }
-        Self::Ref(values)
+        Self::Ref(values.into())
     }
 
     /// A new `byte[length]` of zeros, or `None` where the allocator refuses (never an abort).
@@ -94,13 +143,16 @@ impl ArrayData {
     /// `index` is out of range, or the value is no `int` for a `byte[]` (the caller's type error).
     pub(crate) fn store(&mut self, index: usize, value: Value) -> bool {
         match self {
-            Self::Ref(values) => match values.get_mut(index) {
-                Some(slot) => {
-                    *slot = value;
-                    true
+            Self::Ref(values) => {
+                values.may_unknown |= crate::unknown_observation::may_need_walk(&value);
+                match values.values.get_mut(index) {
+                    Some(slot) => {
+                        *slot = value;
+                        true
+                    }
+                    None => false,
                 }
-                None => false,
-            },
+            }
             Self::Byte(bytes) => match (bytes.get_mut(index), byte_of(&value)) {
                 (Some(slot), Some(byte)) => {
                     *slot = byte;
@@ -114,7 +166,7 @@ impl ArrayData {
     /// Store the value of a `bastore` into a `boolean[]` (`value & 1`).
     pub(crate) fn boolean_store(&mut self, index: usize, value: Value) -> bool {
         match self {
-            Self::Ref(values) => match (values.get_mut(index), value) {
+            Self::Ref(values) => match (values.values.get_mut(index), value) {
                 (Some(slot), Value::Int(value)) => {
                     *slot = Value::Int(value & 1);
                     true
@@ -129,7 +181,8 @@ impl ArrayData {
     pub(crate) fn fill(&mut self, value: Value) -> bool {
         match self {
             Self::Ref(values) => {
-                values.fill(value);
+                values.may_unknown = crate::unknown_observation::may_need_walk(&value);
+                values.values.fill(value);
                 true
             }
             Self::Byte(bytes) => match byte_of(&value) {
@@ -160,7 +213,10 @@ impl ArrayData {
     /// views, `toArray(T[])`); `None` for a typed array.
     pub(crate) fn refs_mut(&mut self) -> Option<&mut Vec<Value>> {
         match self {
-            Self::Ref(values) => Some(values),
+            Self::Ref(values) => {
+                values.may_unknown = true;
+                Some(&mut values.values)
+            }
             Self::Byte(_) => None,
         }
     }
@@ -206,6 +262,21 @@ impl ArrayData {
     }
 }
 
+/// Borrow an existing array for writes, invalidating the cached static graph
+/// before any partial write or exceptional return can occur.
+#[inline(never)]
+pub(crate) fn for_write<'a>(
+    arrays: &'a mut std::collections::BTreeMap<String, ArrayData>,
+    fields: &mut std::collections::BTreeMap<String, Value>,
+    key: &str,
+) -> Option<&'a mut ArrayData> {
+    let class = crate::host_array::class_of_key(key);
+    if class.starts_with("[L") || class.starts_with("[[") {
+        fields.remove(crate::reachable_taint::STATICS_SCANNED);
+    }
+    arrays.get_mut(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,7 +308,7 @@ mod tests {
         let refs = vec![Value::Ref(Some("x".into()))];
         assert_eq!(
             ArrayData::of_class("[B", refs.clone()),
-            ArrayData::Ref(refs.clone())
+            ArrayData::Ref(refs.clone().into())
         );
         assert_eq!(
             ArrayData::of_class("[I", vec![Value::Int(300)]).load(0),

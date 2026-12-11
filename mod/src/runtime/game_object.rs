@@ -426,6 +426,15 @@ pub(crate) fn declared_types(key: &str) -> &'static [&'static str] {
             "net/minecraft/core/component/DataComponentGetter",
         ],
         (false, "damage") => &["net/minecraft/world/damagesource/DamageSource"],
+        // The item-part façades (`item_parts.rs`).
+        (false, "bees") => &["net/minecraft/world/item/component/Bees"],
+        (false, "stat-type") => &["net/minecraft/stats/StatType"],
+        (false, "stat") => &["net/minecraft/stats/Stat"],
+        (false, "carried-slot-access") => &["net/minecraft/world/entity/SlotAccess"],
+        (false, "destroyed-item-entity" | "dropped-item-entity") => &[
+            "net/minecraft/world/entity/item/ItemEntity",
+            "net/minecraft/world/entity/Entity",
+        ],
         (false, "block-hit") => &[
             "net/minecraft/world/phys/BlockHitResult",
             "net/minecraft/world/phys/HitResult",
@@ -472,6 +481,9 @@ pub(crate) fn declared_types(key: &str) -> &'static [&'static str] {
         (true, "font") => &["net/minecraft/client/gui/Font"],
         (true, "gui") => &["net/minecraft/client/gui/Gui"],
         (true, "render-pipeline") => &["com/mojang/renderpearl/api/pipeline/RenderPipeline"],
+        // A `Font.split` line (`client_font.rs`): `Language.getVisualOrder`'s lambda, an object
+        // of no class but its own, which implements `FormattedCharSequence` alone.
+        (true, "char-sequence") => &["net/minecraft/util/FormattedCharSequence"],
         (true, "inventory") => &[
             "net/minecraft/world/entity/player/Inventory",
             "net/minecraft/world/Container",

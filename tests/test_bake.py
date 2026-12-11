@@ -125,6 +125,288 @@ class BakeTests(unittest.TestCase):
         report = BAKE_MODULE.bake_directory(self.mods, self.game, probe=self.probe)
         return report.as_json()
 
+    def test_menu_types_bake_into_sunrise_menu_declarations(self):
+        """A jar's own menu types become `data/<ns>/sunrise/menu/<path>.json` beside its blocks
+        and items (the live-menu bridge opens them as Sunrise owned menus); a menu type sharing a
+        block's id is its own declaration; one whose layout the runtime can't declare is left
+        out with the runtime's reason."""
+        layout = {"slots": 3, "owned_slots": [99, 99, 99], "inputs": [0, 1], "player_inventory": True}
+        report_text = json.loads(declarations())
+        report_text["content"]["menus"] = [
+            {"id": "ruby_mod:ruby_block", "file": layout},
+        ]
+        report_text["content"]["menu_refusals"] = [
+            {"id": "ruby_mod:odd", "reason": "slot 0 is a ruby_mod/OddSlot"},
+        ]
+        self.probe = fake_probe(self.root, json.dumps(report_text))
+        make_jar(self.mods / "ruby_mod.jar", ruby_jar())
+        report = self.bake()
+
+        package = self.game / "sunrise-mods" / "ruby_mod.smod"
+        with zipfile.ZipFile(package) as archive:
+            names = archive.namelist()
+            menu = archive.read("data/ruby_mod/sunrise/menu/ruby_block.json")
+        self.assertIn("data/ruby_mod/sunrise/block/ruby_block.json", names)
+        self.assertEqual(
+            menu,
+            b'{"inputs":[0,1],"owned_slots":[99,99,99],"player_inventory":true,"slots":3}\n',
+        )
+        self.assertNotIn("data/ruby_mod/sunrise/menu/odd.json", names)
+        skipped = {entry["reason"]: entry["paths"] for entry in report["jars"][0]["skipped"]}
+        self.assertEqual(
+            skipped["menu type whose layout is not a declaration: slot 0 is a ruby_mod/OddSlot"],
+            ["ruby_mod:odd"],
+        )
+
+    def loaded_mods_probe(self, mods: list[str], items: list[dict] | None = None) -> None:
+        report_text = json.loads(declarations(items=items))
+        report_text["content"]["mods"] = mods
+        self.probe = fake_probe(self.root, json.dumps(report_text))
+
+    def test_packages_are_the_mods_the_runtime_loaded_and_other_namespaces_join_the_jars(self):
+        """BUGS-3d34-round2 #3: Sunrise's `mod_loaded` reads the enabled packages' ids, Fabric
+        Loader's its mod map (the jar's mod and its nested jars). With the probe's `mods`, the
+        packages are exactly those: the nested mod gets a manifest-only package, and a namespace
+        that is no mod's (a tag file for another mod) is carried by the jar's own package."""
+        self.loaded_mods_probe(
+            ["ruby_mod", "gem_api"],
+            items=[
+                {"id": "ruby_mod:ruby", "file": ITEM},
+                {"id": "other_ns:gem", "file": {"template": "minecraft:stick"}},
+            ],
+        )
+        make_jar(
+            self.mods / "ruby_mod.jar",
+            ruby_jar(
+                {
+                    "data/quiver_mod/tags/item/quivers.json": b'{"values":["ruby_mod:ruby"]}',
+                    "assets/other_ns/lang/en_us.json": b'{"item.other_ns.gem":"Gem"}',
+                }
+            ),
+        )
+        report = self.bake()
+
+        mods_dir = self.game / "sunrise-mods"
+        self.assertEqual(sorted(path.name for path in mods_dir.iterdir()),
+                         ["gem_api.smod", "ruby_mod.smod"])
+        self.assertEqual(report["enabled"], ["ruby_mod", "gem_api"])
+        with zipfile.ZipFile(mods_dir / "ruby_mod.smod") as archive:
+            names = archive.namelist()
+            manifest = archive.read("sunrise-mod.toml").decode()
+        self.assertIn('id = "ruby_mod"\n', manifest)
+        self.assertIn('namespaces = ["other_ns", "quiver_mod"]\n', manifest)
+        for name in (
+            "data/quiver_mod/tags/item/quivers.json",
+            "assets/other_ns/lang/en_us.json",
+            "data/other_ns/sunrise/item/gem.json",
+            "data/ruby_mod/sunrise/item/ruby.json",
+            "data/minecraft/tags/block/mineable/pickaxe.json",
+        ):
+            self.assertIn(name, names)
+        with zipfile.ZipFile(mods_dir / "gem_api.smod") as archive:
+            self.assertEqual(archive.namelist(), ["sunrise-mod.toml"])
+            nested = archive.read("sunrise-mod.toml").decode()
+        self.assertIn('id = "gem_api"\n', nested)
+        self.assertNotIn("namespaces", nested)
+        rows = {row["id"]: row for row in report["jars"][0]["packages"]}
+        self.assertEqual(rows["ruby_mod"]["declarations"], {"blocks": 1, "items": 2})
+        self.assertEqual(rows["gem_api"]["files"], 0)
+        self.assertIsNone(report["jars"][0]["error"])
+
+    def test_an_items_component_patch_is_baked_for_sunrise(self):
+        """BUGS-3d34-round2 #4: the runtime's `components` (the lore an `Item.Properties` set)
+        is the Sunrise declaration's, byte for byte as the probe wrote it."""
+        lore = {"minecraft:lore": [{"translate": "item.ruby_mod.ruby.hint", "color": "gray"}]}
+        self.probe = fake_probe(
+            self.root, declarations(items=[{"id": "ruby_mod:ruby", "file": {**ITEM, "components": lore}}])
+        )
+        make_jar(self.mods / "ruby_mod.jar", ruby_jar())
+        self.bake()
+        with zipfile.ZipFile(self.game / "sunrise-mods" / "ruby_mod.smod") as archive:
+            item = json.loads(archive.read("data/ruby_mod/sunrise/item/ruby.json"))
+        self.assertEqual(item["components"], lore)
+
+    def test_a_jars_component_types_are_served_and_its_items_name_only_registered_ones(self):
+        """docs/java-item-parts.md steps 1 and 2: the probe's `component_types` are the jar's own
+        NBT component types, which the mod registers through `Hooks::component_types`. The package
+        owning each one's namespace names the mod in `served_by` (a manifest-only nested mod's
+        included), and an item keeps its default for such a type; a component of a type no one
+        registered is left out with a reason, since Sunrise would refuse the whole package."""
+        pouch = {"content": [], "size_multiplier": 4}
+        lore = [{"translate": "item.ruby_mod.pouch.hint", "color": "gray"}]
+        report_text = json.loads(
+            declarations(
+                items=[
+                    {
+                        "id": "ruby_mod:pouch",
+                        "file": {
+                            **ITEM,
+                            "components": {
+                                "gem_api:pouch_contents": pouch,
+                                "minecraft:lore": lore,
+                                "other_api:missing": {"x": 1},
+                            },
+                        },
+                    }
+                ]
+            )
+        )
+        report_text["content"]["mods"] = ["ruby_mod", "gem_api"]
+        report_text["content"]["component_types"] = ["gem_api:pouch_contents"]
+        self.probe = fake_probe(self.root, json.dumps(report_text))
+        make_jar(self.mods / "ruby_mod.jar", ruby_jar())
+        report = self.bake()
+
+        mods_dir = self.game / "sunrise-mods"
+        with zipfile.ZipFile(mods_dir / "gem_api.smod") as archive:
+            self.assertEqual(archive.namelist(), ["sunrise-mod.toml"])
+            nested = tomllib.loads(archive.read("sunrise-mod.toml").decode())
+        self.assertEqual(nested["served_by"], "horizon_java")
+        with zipfile.ZipFile(mods_dir / "ruby_mod.smod") as archive:
+            own = tomllib.loads(archive.read("sunrise-mod.toml").decode())
+            item = json.loads(archive.read("data/ruby_mod/sunrise/item/pouch.json"))
+        # Every package is served (`SERVE_EVERY_PACKAGE`), the jar's own included.
+        self.assertEqual(own["served_by"], "horizon_java")
+        self.assertEqual(
+            item["components"], {"gem_api:pouch_contents": pouch, "minecraft:lore": lore}
+        )
+        skipped = {entry["reason"]: entry["paths"] for entry in report["jars"][0]["skipped"]}
+        self.assertEqual(
+            skipped["item component other_api:missing: no registered component type of that id"],
+            ["ruby_mod:pouch"],
+        )
+
+    def test_a_component_types_namespace_without_files_still_gets_a_served_package(self):
+        """Without the probe's `mods` (one package per namespace), a component type's namespace
+        that holds no file of the jar's is still a package, so the mod is told to serve it."""
+        report_text = json.loads(
+            declarations(
+                items=[
+                    {
+                        "id": "ruby_mod:pouch",
+                        "file": {**ITEM, "components": {"gem_api:pouch_contents": {"content": []}}},
+                    }
+                ]
+            )
+        )
+        report_text["content"]["component_types"] = ["gem_api:pouch_contents", "minecraft:bad"]
+        self.probe = fake_probe(self.root, json.dumps(report_text))
+        make_jar(self.mods / "ruby_mod.jar", ruby_jar())
+        self.bake()
+        mods_dir = self.game / "sunrise-mods"
+        self.assertEqual(
+            sorted(path.name for path in mods_dir.iterdir()), ["gem_api.smod", "ruby_mod.smod"]
+        )
+        with zipfile.ZipFile(mods_dir / "gem_api.smod") as archive:
+            manifest = tomllib.loads(archive.read("sunrise-mod.toml").decode())
+        self.assertEqual(manifest["served_by"], "horizon_java")
+        with zipfile.ZipFile(mods_dir / "ruby_mod.smod") as archive:
+            own = tomllib.loads(archive.read("sunrise-mod.toml").decode())
+        self.assertEqual(own["served_by"], "horizon_java")
+
+    def test_every_package_names_the_mod_that_serves_it(self):
+        """A jar with no component type at all: each package it bakes (one per namespace here,
+        without the probe's `mods`) names `horizon_java` in `served_by`, so the mod owns its
+        namespaces (its attachment types get keys, its menus' `menu_removed` reaches the mod).
+        With the switch off, only a component type's namespace is served, as before."""
+        report_text = json.loads(
+            declarations(items=[{"id": "ruby_mod:ruby", "file": ITEM}])
+        )
+        self.probe = fake_probe(self.root, json.dumps(report_text))
+        make_jar(self.mods / "ruby_mod.jar", ruby_jar())
+        self.bake()
+        package = self.game / "sunrise-mods" / "ruby_mod.smod"
+        with zipfile.ZipFile(package) as archive:
+            served = tomllib.loads(archive.read("sunrise-mod.toml").decode())
+        self.assertEqual(served["served_by"], "horizon_java")
+        with mock.patch.object(BAKE_MODULE, "SERVE_EVERY_PACKAGE", False):
+            self.bake()
+        with zipfile.ZipFile(package) as archive:
+            unserved = tomllib.loads(archive.read("sunrise-mod.toml").decode())
+        self.assertNotIn("served_by", unserved)
+        self.assertEqual({**unserved, "served_by": "horizon_java"}, served)
+
+    def test_the_horizon_target_keeps_an_item_without_its_component_patch(self):
+        lore = {"minecraft:lore": ["Ruby"]}
+        self.probe = fake_probe(
+            self.root, declarations(items=[{"id": "ruby_mod:ruby", "file": {**ITEM, "components": lore}}])
+        )
+        make_jar(self.mods / "ruby_mod.jar", ruby_jar())
+        report = BAKE_MODULE.bake_directory(
+            self.mods, self.game, probe=self.probe, target=BAKE_MODULE.HORIZON
+        ).as_json()
+        with zipfile.ZipFile(self.game / "horizon-mods" / "ruby_mod.hmod") as archive:
+            item = json.loads(archive.read("data/ruby_mod/horizon/item/ruby.json"))
+        self.assertEqual(item, ITEM)
+        skipped = {entry["reason"]: entry["paths"] for entry in report["jars"][0]["skipped"]}
+        self.assertEqual(skipped["item components (not established, left out)"], ["ruby_mod:ruby"])
+
+    def test_a_provides_alias_the_runtime_loaded_is_a_manifest_only_package(self):
+        """#668 review: Fabric's `isModLoaded` finds a `provides` alias, and Sunrise's `mod_loaded`
+        reads package ids only, so the alias the probe names gets a package of its own."""
+        self.loaded_mods_probe(["ruby_mod", "ruby_compat"])
+        make_jar(self.mods / "ruby_mod.jar", ruby_jar())
+        report = self.bake()
+        self.assertEqual(report["enabled"], ["ruby_mod", "ruby_compat"])
+        with zipfile.ZipFile(self.game / "sunrise-mods" / "ruby_compat.smod") as archive:
+            self.assertEqual(archive.namelist(), ["sunrise-mod.toml"])
+            self.assertIn('id = "ruby_compat"\n', archive.read("sunrise-mod.toml").decode())
+
+    def test_a_loaded_mod_that_cannot_be_a_package_is_named(self):
+        """A Fabric id may hold `-`; a Sunrise package id may not, so that mod can't be loaded
+        there, and the report says so. The jar's other mods still get their packages."""
+        self.loaded_mods_probe(["ruby_mod", "gem-api"])
+        make_jar(self.mods / "ruby_mod.jar", ruby_jar())
+        report = self.bake()
+        self.assertEqual([row["id"] for row in report["jars"][0]["packages"]], ["ruby_mod"])
+        skipped = {entry["reason"]: entry["paths"] for entry in report["jars"][0]["skipped"]}
+        self.assertEqual(
+            skipped[
+                "loaded mod whose id is not a Sunrise package id ([a-z0-9_], not reserved): "
+                "Sunrise cannot count it as loaded"
+            ],
+            ["gem-api"],
+        )
+
+    def test_a_namespace_another_jar_baked_refuses_the_package_that_would_carry_it(self):
+        make_jar(self.mods / "a_mod.jar", {"fabric.mod.json": b'{"id":"a_mod"}',
+                                           "assets/shared_ns/lang/en_us.json": b"{}"})
+        make_jar(self.mods / "b_mod.jar", {"fabric.mod.json": b'{"id":"b_mod"}',
+                                           "assets/shared_ns/lang/en_us.json": b"{}"})
+        report_a = json.loads(declarations(blocks=[], items=[]))
+        report_a["content"]["mods"] = ["a_mod"]
+        # One probe for both jars: each names itself by the jar it is given.
+        path = self.root / "horizon-native-java"
+        path.write_text(
+            "#!/usr/bin/env python3\nimport json, sys, pathlib\n"
+            f"report = json.loads({json.dumps(report_a)!r})\n"
+            "report['content']['mods'] = [pathlib.Path(sys.argv[2]).stem]\n"
+            "print(json.dumps(report))\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+        self.probe = path
+        report = self.bake()
+        jars = {row["jar"]: row for row in report["jars"]}
+        self.assertEqual([p["id"] for p in jars["a_mod.jar"]["packages"]], ["a_mod"])
+        self.assertEqual(jars["b_mod.jar"]["packages"], [])
+        self.assertEqual(
+            jars["b_mod.jar"]["error"],
+            "namespace shared_ns is already baked from a_mod.jar; "
+            "two content mods may not own one namespace",
+        )
+
+    def test_without_the_probes_mods_each_namespace_is_its_own_package(self):
+        make_jar(
+            self.mods / "ruby_mod.jar",
+            ruby_jar({"data/quiver_mod/tags/item/quivers.json": b'{"values":[]}'}),
+        )
+        self.bake()
+        self.assertEqual(
+            sorted(path.name for path in (self.game / "sunrise-mods").iterdir()),
+            ["quiver_mod.smod", "ruby_mod.smod"],
+        )
+
     def test_assets_data_and_declarations_bake_into_the_namespace_package(self):
         make_jar(self.mods / "ruby_mod.jar", ruby_jar())
         report = self.bake()
@@ -455,8 +737,15 @@ class HorizonTargetTests(unittest.TestCase):
         # the horizon target, for an input that carries every horizon-only rule's trigger.
         golden = json.loads(bake_golden.GOLDEN.read_text())
         self.assertEqual(golden.pop("generated_by"), "tools/bake.py at 91040874")
+        # The one Sunrise change since, on purpose: every package names the mod that serves it
+        # (`SERVE_EVERY_PACKAGE`, which `test_every_package_names_the_mod_that_serves_it` checks
+        # differs in that line alone). Off, the output must still be the original's.
         for arguments in ((), ("--target", "sunrise")):
-            with self.subTest(arguments=arguments), tempfile.TemporaryDirectory() as scratch:
+            with (
+                self.subTest(arguments=arguments),
+                tempfile.TemporaryDirectory() as scratch,
+                mock.patch.object(BAKE_MODULE, "SERVE_EVERY_PACKAGE", False),
+            ):
                 self.assertEqual(bake_golden.run(BAKE_MODULE, Path(scratch), *arguments), golden)
 
     def test_an_explicit_out_is_kept_for_the_horizon_target(self):
@@ -801,10 +1090,8 @@ class HorizonTargetTests(unittest.TestCase):
                 {"template": "minecraft:stick", "bogus_key": 1},
                 "item key the official game refuses (unknown field, 3.3)",
             ),
-            "components": (
-                {"template": "minecraft:stick", "components": {}},
-                "item key components (not established, left out)",
-            ),
+            # `components` is not here: the item is kept without it
+            # (`test_the_horizon_target_keeps_an_item_without_its_component_patch`).
             "arm_pose": (
                 {"template": "minecraft:stick", "arm_pose": "bow"},
                 "item key arm_pose (not established, left out)",

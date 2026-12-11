@@ -328,7 +328,46 @@ impl<H: Host> Runtime<'_, H> {
         })
     }
 
+    #[inline(never)]
+    #[cold]
+    fn count_uncertain_hash(&mut self, value: &Value) -> Result<bool, NativeError> {
+        let hash_ref = MethodRef {
+            owner: "java/lang/Object".into(),
+            name: "hashCode".into(),
+            descriptor: HASH_CODE.into(),
+        };
+        if self.uncertain_reachable(value, &hash_ref).is_some() {
+            self.host.unknown_operand_call(&hash_ref)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[inline(never)]
+    #[cold]
+    fn count_uncertain_equals(&mut self, a: &Value, b: &Value) -> Result<bool, NativeError> {
+        if identical(a, b) {
+            return Ok(false);
+        }
+        let eq_ref = MethodRef {
+            owner: "java/lang/Object".into(),
+            name: "equals".into(),
+            descriptor: EQUALS.into(),
+        };
+        if self.uncertain_reachable(a, &eq_ref).is_some()
+            || self.uncertain_reachable(b, &eq_ref).is_some()
+        {
+            self.host.unknown_operand_call(&eq_ref)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(crate) fn java_hash(&mut self, value: &Value) -> Result<Option<i32>, NativeError> {
+        crate::unknown_observation::value(&*self.host, value)?;
+        if self.has_any_uncertain_collection() && self.count_uncertain_hash(value)? {
+            return Ok(None);
+        }
         // A stream's marker is an internal capability, not a Java String. Its
         // Object.hashCode is an identity hash no run can reproduce, so any
         // collection/table path must stay unknown and be counted by its caller.
@@ -430,6 +469,9 @@ impl<H: Host> Runtime<'_, H> {
         let Some(kind) = self.host_collection_kind(value) else {
             return Ok(None);
         };
+        if !self.sync_sub_list_hash(value)? {
+            return Ok(None);
+        }
         let elements = self.collection_elements(value)?;
         match kind {
             CollectionKind::List => {
@@ -555,6 +597,11 @@ impl<H: Host> Runtime<'_, H> {
 
     /// `a.equals(b)` for a non-null `a`, as the JVM runs it.
     pub(crate) fn java_equals(&mut self, a: &Value, b: &Value) -> Result<bool, NativeError> {
+        crate::unknown_observation::value(&*self.host, a)?;
+        crate::unknown_observation::value(&*self.host, b)?;
+        if self.has_any_uncertain_collection() && self.count_uncertain_equals(a, b)? {
+            return Ok(false);
+        }
         if matches!(a, Value::Host(h) if h.kind() == crate::host_ref::HostKind::ShapeProbe)
             || matches!(b, Value::Host(h) if h.kind() == crate::host_ref::HostKind::ShapeProbe)
         {
@@ -741,10 +788,15 @@ impl<H: Host> Runtime<'_, H> {
                 )? {
                     return Ok(equal);
                 }
-                if self.host_collection_kind(a) == Some(CollectionKind::List)
-                    && self.host_collection_kind(b) == Some(CollectionKind::List)
-                {
-                    return self.list_equals(a, b);
+                if self.host_collection_kind(a) == Some(CollectionKind::List) {
+                    if self.host_collection_kind(b) == Some(CollectionKind::List) {
+                        return self.list_equals(a, b);
+                    }
+                    if *b == Value::Ref(None)
+                        || self.known_instance_of(b, "java/util/List") == Some(false)
+                    {
+                        return Ok(false);
+                    }
                 }
                 if self.host_collection_kind(a) == Some(CollectionKind::Set)
                     && self.host_collection_kind(b) == Some(CollectionKind::Set)
@@ -971,6 +1023,8 @@ impl<H: Host> Runtime<'_, H> {
 
     /// `Objects.equals(a, b)`: `a == b || a != null && a.equals(b)`.
     pub(crate) fn objects_equals(&mut self, a: &Value, b: &Value) -> Result<bool, NativeError> {
+        crate::unknown_observation::value(&*self.host, a)?;
+        crate::unknown_observation::value(&*self.host, b)?;
         if matches!(a, Value::Host(h) if h.kind() == crate::host_ref::HostKind::ShapeProbe)
             || matches!(b, Value::Host(h) if h.kind() == crate::host_ref::HostKind::ShapeProbe)
         {
@@ -1163,13 +1217,24 @@ impl<H: Host> Runtime<'_, H> {
         };
         match (name, captured.len()) {
             ("toString", 1) => {
+                let to_string = crate::jar_text::object_to_string();
+                if self.has_any_uncertain_collection()
+                    && self.uncertain_reachable(receiver, &to_string).is_some()
+                {
+                    return self.counted_unknown(&to_string).map(Some);
+                }
                 let text = self.record_text(file, class, receiver, &components)?;
                 Ok(Some(Value::Ref(Some(text))))
             }
-            ("hashCode", 1) => match self.record_hash(receiver, &components)? {
-                Some(hash) => Ok(Some(Value::Int(hash))),
-                None => self.count_identity_hash().map(Some),
-            },
+            ("hashCode", 1) => {
+                if self.has_any_uncertain_collection() && self.count_uncertain_hash(receiver)? {
+                    return Ok(Some(Value::Int(0)));
+                }
+                match self.record_hash(receiver, &components)? {
+                    Some(hash) => Ok(Some(Value::Int(hash))),
+                    None => self.count_identity_hash().map(Some),
+                }
+            }
             ("equals", 2) => {
                 let other = captured.get(1).cloned().unwrap_or(Value::Ref(None));
                 let equal = self.record_equals(class, receiver, &other, &components)?;
@@ -1364,11 +1429,12 @@ impl<H: Host> Runtime<'_, H> {
         // and a text answered (`callback_marker::CALLBACK_TEXT`), never the
         // `null` a jar would dereference where Java never fails.
         if handle.kind() == crate::host_ref::HostKind::Callback {
-            self.host.unknown_operand_call(&MethodRef {
+            let unknown = self.host.unknown_operand_call(&MethodRef {
                 owner: "java/lang/Object".into(),
                 name: "toString".into(),
                 descriptor: "()Ljava/lang/String;".into(),
             })?;
+            crate::refuse_unknown_value(&unknown)?;
             return Ok(Some(crate::callback_marker::CALLBACK_TEXT.into()));
         }
         if let Some(text) = self.host.registry_text(&Value::Host(handle.clone())) {
@@ -1740,8 +1806,8 @@ impl<H: Host> Runtime<'_, H> {
         // A jar subclass: the first JDK class up its chain.
         for _ in 0..MAX_SUPERCLASS_WALK {
             match self.class(&class) {
-                Some(file) => class = file.super_name.clone(),
-                None => break,
+                Some(file) if !file.super_name.is_empty() => class = file.super_name.clone(),
+                _ => break,
             }
         }
         (class.starts_with("java/util/") && self.host.holds_collection(value)).then_some(class)
@@ -2009,7 +2075,7 @@ impl<H: Host> host_ref::Nested for RuntimeNested<'_, '_, '_, H> {
     fn map_entry_parts(&mut self, value: &Value) -> Option<(Value, Value)> {
         if self
             .runtime
-            .uncertain_identity_root(value, &crate::jar_text::object_to_string())
+            .uncertain_reachable(value, &crate::jar_text::object_to_string())
             .is_some()
         {
             return None;

@@ -205,7 +205,8 @@ fn oracle_of(prefix: &str) -> Vec<String> {
 #[test]
 fn messages_cross_jars_in_fmls_order_and_suppliers_run_when_the_receiver_calls_them() {
     let (lines, failures, sender, receiver) = load();
-    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].contains("unknown value from counted host call java/util/function/Supplier#get()Ljava/lang/Object;"), "{failures:?}");
     // Each host's own output, step by step, is the oracle's lines of that jar in that step: the
     // sender's suppliers print in "Process IMC", where the receiver calls them (twice for
     // `count`, whose sender-side counter keeps its value), and never for the unread message.
@@ -216,11 +217,17 @@ fn messages_cross_jars_in_fmls_order_and_suppliers_run_when_the_receiver_calls_t
         .unwrap()
         + 1;
     assert_eq!(lines[..split], oracle_of("S ")[..]);
-    assert_eq!(lines[split..], oracle_of("R ")[..]);
+    let mut receiver_oracle = oracle_of("R ");
+    let refused_at = receiver_oracle
+        .iter()
+        .position(|line| line == "R object-is-string false")
+        .unwrap();
+    receiver_oracle.truncate(refused_at);
+    assert_eq!(lines[split..], receiver_oracle[..]);
     assert_eq!(sender.unknown_host_calls(), []);
     // Departure, not FML's behaviour: the `object` message's value is a `StringBuilder` of the
-    // sender's runtime, which does not cross jars here. Its `get()` is counted and answers `null`
-    // (the JVM answers the builder; the fixture only asks `instanceof String`, false either way).
+    // sender's runtime, which does not cross jars here. Its counted `get()` is opaque:
+    // instanceof refuses before printing its answer or consuming the remaining late message.
     assert_eq!(
         receiver.unknown_host_calls(),
         [(

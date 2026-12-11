@@ -268,5 +268,7 @@ fn a_lone_surrogate_is_counted_and_the_builder_is_not_read_stale() {
             ),
         ]
     );
-    assert_eq!(answer, Value::Ref(None));
+    assert!(
+        matches!(answer, Value::Host(handle) if handle.kind() == horizon_native_java::HostKind::UnknownValue)
+    );
 }

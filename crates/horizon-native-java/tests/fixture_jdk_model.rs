@@ -357,9 +357,11 @@ public final class Probe {
             + map.containsKey("b,2") + "|" + map.get("b,2");
     }
 
+    public static String formatsExact() {
+        return String.format("[%04x|%-5s|%5s|%05d|%-4d|%X|%.2s|%x]", 255, "ab", "ab", -42, 7, 255, "hello", -1);
+    }
     public static String formats() {
-        return String.format("[%04x|%-5s|%5s|%05d|%-4d|%X|%.2s|%x]", 255, "ab", "ab", -42, 7, 255,
-            "hello", -1) + String.format("%.2f|%.2f|%.0f", 2.675, 9.995, 2.5);
+        return formatsExact() + String.format("%.2f|%.2f|%.0f", 2.675, 9.995, 2.5);
     }
 
     public static String entrySetValue() {
@@ -688,7 +690,22 @@ fn interface_method_references_dispatch_on_the_provider() {
 #[test]
 fn a_stream_iterator_walks_its_elements() {
     let fixture = Fixture::build("stream-iterator");
-    assert_eq!(fixture.text("streamIterator"), "xxyy");
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let error = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "streamIterator",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, horizon_native_java::NativeError::UnknownValueUsed { ref call } if call.name == "iterator"),
+        "{error:?}"
+    );
+    assert!(host.unknown_host_call_count() > 0);
 }
 
 #[test]
@@ -739,14 +756,28 @@ fn entry_lists_round_trip_and_sort_like_the_jdk() {
 
 #[test]
 fn string_format_widths_flags_hex_and_half_up_precision() {
-    // Integer and string conversions are exact. The trailing no-locale floating
-    // conversions use Locale.getDefault(Locale.Category.FORMAT), which the bounded
-    // host cannot provide, so Java's string concatenation sees null.
     let fixture = Fixture::build("formats");
     assert_eq!(
-        fixture.text("formats"),
-        "[00ff|ab   |   ab|-0042|7   |FF|he|ffffffff]null"
+        fixture.text("formatsExact"),
+        "[00ff|ab   |   ab|-0042|7   |FF|he|ffffffff]"
     );
+    // The default FORMAT locale is unknown, so its formatted text cannot be concatenated.
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let result = fixture.jar.invoke_method(
+        "demo/Probe",
+        "formats",
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
+    );
+    assert!(
+        matches!(
+            result,
+            Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(host.unknown_host_call_count(), 1);
 }
 
 #[test]

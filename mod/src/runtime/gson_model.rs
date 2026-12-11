@@ -832,6 +832,13 @@ impl<H: Host> Runtime<'_, H> {
         // One level of a nested value (#250): Gson recurses through a cycle until a
         // `StackOverflowError`, and so does this writer.
         let _level = crate::runtime::host_recursion::enter()?;
+        if self.has_any_uncertain_collection()
+            && self
+                .uncertain_reachable(value, &crate::runtime::jar_text::object_to_string())
+                .is_some()
+        {
+            return Ok(None);
+        }
         // A `JsonElement` is written by its own adapter (`gson_tree.rs`).
         if let Some(text) = self.gson_tree_json(value, &style.tree_style(), depth)? {
             return Ok(text);
@@ -1160,8 +1167,8 @@ impl<H: Host> Runtime<'_, H> {
                 }
                 fields.push((
                     current.clone(),
-                    field.name.clone(),
-                    field.descriptor.clone(),
+                    field.name.to_string(),
+                    field.descriptor.to_string(),
                     field.access,
                 ));
             }

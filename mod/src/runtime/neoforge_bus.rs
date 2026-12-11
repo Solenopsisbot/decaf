@@ -142,6 +142,32 @@ pub struct BusState {
     pub(crate) server: bool,
 }
 
+impl BusState {
+    pub(crate) fn root_texts<'a>(&'a self, out: &mut Vec<&'a str>) {
+        let mut push = |v: &'a Value| crate::runtime::heap::visit_value_texts(v, |t| out.push(t));
+        for listener in &self.listeners {
+            push(&listener.consumer);
+            push(&listener.bus);
+            match &listener.callback {
+                ListenerCallback::Indy { captures, .. } => {
+                    for capture in captures {
+                        push(capture);
+                    }
+                }
+                ListenerCallback::Object { receiver, .. } => push(receiver),
+                ListenerCallback::Static { .. } => {}
+            }
+        }
+        for (bus, target) in &self.registered {
+            push(bus);
+            push(target);
+        }
+        for task in &self.deferred {
+            push(&task.work);
+        }
+    }
+}
+
 /// What the runtime knows about one event class: the generated table's facts for NeoForge's own,
 /// the class file's for a jar's.
 pub(crate) struct EventFacts {
@@ -294,9 +320,7 @@ impl<H: Host> Runtime<'_, H> {
 
     pub(crate) fn count_bus_call(&mut self, r: &MethodRef, why: &str) {
         if let Some((_, unknown)) = self.host.neoforge_bus() {
-            *unknown
-                .entry(format!("{}#{}{} ({why})", r.owner, r.name, r.descriptor))
-                .or_default() += 1;
+            unknown.count(format!("{}#{}{} ({why})", r.owner, r.name, r.descriptor));
         }
     }
 
@@ -420,6 +444,9 @@ impl<H: Host> Runtime<'_, H> {
             return Some(facts);
         }
         let file = self.class(class)?;
+        if file.super_name.is_empty() {
+            return None;
+        }
         let parent = self.event_facts(&file.super_name)?;
         let access = crate::runtime::jdk_model::class_access_flags(file)?;
         Some(EventFacts {
@@ -479,7 +506,9 @@ impl<H: Host> Runtime<'_, H> {
         let (bounds, superclass, interfaces) = match parsed {
             Some((bounds, superclass, interfaces)) => (bounds, superclass, interfaces),
             None => {
-                if file.interface_names().iter().any(|name| name == CONSUMER) {
+                if file.interface_names().iter().any(|name| name == CONSUMER)
+                    || file.super_name.is_empty()
+                {
                     return None;
                 }
                 return self.resolve_consumer_class(&file.super_name, BTreeMap::new(), depth + 1);
@@ -542,6 +571,9 @@ impl<H: Host> Runtime<'_, H> {
             if file.method(&method.name, &method.descriptor).is_some() {
                 return Some(at);
             }
+            if file.super_name.is_empty() {
+                return None;
+            }
             at = file.super_name.clone();
         }
         None
@@ -574,6 +606,9 @@ impl<H: Host> Runtime<'_, H> {
                             descriptor: descriptor.into(),
                         },
                     });
+                }
+                if file.super_name.is_empty() {
+                    break;
                 }
                 at = file.super_name.clone();
             }

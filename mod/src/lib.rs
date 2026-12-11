@@ -7,9 +7,9 @@
 //! # Milestone 0: the shell
 //!
 //! `server_about_to_start` and `client_setup` each log one line, and the server start writes
-//! this mod's report, `config/horizon_java/java-runtime.json`, through the mod API's own config
-//! service (`Host::config_files`), so the game files it beside every other mod's config under
-//! `config/`. With no jars to run the report is the empty form:
+//! this mod's report, `config/horizon_java/java-runtime.json`, in the game's config folder
+//! (`Host::config_dir`, with `std::fs`), beside every other mod's config under `config/`. With
+//! no jars to run the report is the empty form:
 //!
 //! ```json
 //! {"schema":1,"jars":[]}
@@ -20,7 +20,7 @@
 //! Every `.jar` in `config/horizon_java/java-mods/` is read as bytes, loaded by the runtime from
 //! memory, and run with its own [`StdHost`]: no game bindings yet, so a call the runtime does not
 //! model is counted, not answered by the world. (Milestone 3 moved the read before the content
-//! phase, where `config_files` does not exist yet; [`content`] explains why it is `std::fs`.)
+//! phase, where no host exists yet; [`content`] explains where it finds the folder.)
 //! Each jar logs one line and gets one row in the report:
 //!
 //! * `ran-clean`: every server entrypoint stage ran and no host call was unmodelled;
@@ -85,18 +85,18 @@ use mod_api::{
     AttackEntityEvent, Authority, BlockState, BlocksEvent, BreakBlockEvent, ClientHost,
     ClientLevelLoadEvent, ClientLevelUnloadEvent, ClientPlayerCloneEvent,
     ClientPlayerLoggingOutEvent, ClientSetupContext, ClientSetupEvent, ClientStoppingEvent,
-    Command, CommandArgumentValue, CommandInvocation, CommandSource, ConfigFileError, ConfigPath,
+    Command, CommandArgumentValue, CommandInvocation, CommandSource, ComponentTypesEvent,
     DamageContainerView, DimensionKey, EntityInteractEvent, EntityJoinLevelEvent,
     EntityLeaveLevelEvent, EntityRef, Flow, GameRuleChangedEvent, Hand, HitHost, Hooks, Host,
     HostSide, HurtSource, InteractionResult, ItemsEvent, LeftClickBlockEvent, LevelDimension,
     LevelLoadEvent, LevelRef, LevelSide, LevelTickPostEvent, LevelTickPreEvent, LevelUnloadEvent,
     LivingDamagePostEvent, LivingDeathEvent, LivingDeathPostEvent, LivingIncomingDamageEvent,
-    PlayerChangedDimensionEvent, PlayerCloneEvent, PlayerDestroyedBlockEvent, PlayerDiedEvent,
-    PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerRef, PlayerRespawnedEvent,
-    PlayerTickPostEvent, PlayerTickPreEvent, RegisterCommandsEvent, Registrar, RegistrationContext,
-    RightClickBlockEvent, RightClickItemEvent, ServerAboutToStartEvent, ServerHost,
-    ServerStartedEvent, ServerStartingEvent, ServerStoppedEvent, ServerStoppingEvent,
-    ServerTickEvent, ServerTickPhase, StateForPlacementEvent, Text,
+    PlayerChangedDimensionEvent, PlayerCloneEvent, PlayerDestroyedBlockEvent, PlayerLoggedInEvent,
+    PlayerLoggedOutEvent, PlayerRef, PlayerRespawnedEvent, PlayerTickPostEvent, PlayerTickPreEvent,
+    RegisterCommandsEvent, Registrar, RegistrationContext, RightClickBlockEvent,
+    RightClickItemEvent, ServerAboutToStartEvent, ServerHost, ServerStartedEvent,
+    ServerStartingEvent, ServerStoppedEvent, ServerStoppingEvent, ServerTickEvent, ServerTickPhase,
+    StateForPlacementEvent, Text,
 };
 use runtime::brigadier::{
     self, ArgumentKind, CommandInvocation as RuntimeInvocation, CommandMessage, CommandOutcome,
@@ -149,7 +149,7 @@ fn answer_state_for_placement(
 
 fn answer_state_for_placement_snapshot(
     state: &mut State,
-    mut level: LevelSide<'_>,
+    level: LevelSide<'_>,
     current_state: BlockState,
     context: &mod_api::PlacementContext,
 ) -> Option<Option<BlockState>> {
@@ -158,22 +158,15 @@ fn answer_state_for_placement_snapshot(
             host.state_block(current_state)?.to_owned()
         }
     };
-    // Sunrise's pinned `StateForPlacementEvent`/`PlacementContext` (d404b5f02f) does not yet carry
-    // whether a player or dispenser/non-player placed the block. Until the SDK exposes the placer,
-    // pass `Placer::Unknown` so any player- or rotation-dependent accessor is counted as unknown
-    // rather than guessed.
+    let (clicked_pos, can_place, placer) = placement_source(context);
     let data = runtime::BlockPlaceContextData {
-        clicked_pos: if context.replace_clicked {
-            [context.hit_pos.x, context.hit_pos.y, context.hit_pos.z]
-        } else {
-            [context.pos.x, context.pos.y, context.pos.z]
-        },
+        clicked_pos,
         clicked_face: placement_direction(context.face),
         click_location: context.hit,
         inside: context.inside,
         replacing_clicked_on_block: context.replace_clicked,
-        can_place: true,
-        placer: runtime::Placer::Unknown,
+        can_place,
+        placer,
         item_in_hand: match context.item {
             Some(item) => runtime::Value::Host(runtime::HostRef::new(
                 runtime::HostKind::ItemStack,
@@ -199,6 +192,18 @@ fn answer_state_for_placement_snapshot(
     };
     let returned = match outcome {
         content::PlacementContentOutcome::Refused => return Some(None),
+        // Java's `getStateForPlacement` threw out of the call (with no counted call before it),
+        // e.g. the NullPointerException `getNearestLookingVerticalDirection` throws under a
+        // `DirectionalPlaceContext`, which has no player. Vanilla places nothing then and keeps
+        // the stack; Sunrise's own rule for that case is a refusal
+        // (`PlacementStateError::NoVerticalLook`), so the answer is the same refusal. Leaving
+        // it unclaimed would let the block's template rule place a state Java never chose.
+        content::PlacementContentOutcome::Threw(class) => {
+            log::warn!(
+                "{LOG}: {block_id}: placement override threw {class}; refusing the placement as vanilla's throw does"
+            );
+            return Some(None);
+        }
         content::PlacementContentOutcome::State(returned_block, properties) => {
             (returned_block, properties)
         }
@@ -213,8 +218,77 @@ fn answer_state_for_placement_snapshot(
             return None;
         }
     };
+    finish_placement_state(level, &block_id, current_state, returned)
+}
+
+/// The `BlockPlaceContext` inputs that depend on who placed the block (`getClickedPos`,
+/// `canPlace` and the placer), from the hook's `PlacementContext::source` (#4334,
+/// `state_for_placement` v4).
+///
+/// * `PlacementSource::Player { yaw, pitch, sneaking }` is a `BlockPlaceContext` whose
+///   `getPlayer()` is non-null: `Placer::Player` with those angles and `isSecondaryUseActive`.
+///   The hook doesn't lend the `PlayerRef` (only `placement_context`'s `PlacementPlacer` does),
+///   so `getPlayer()` is an opaque entity handle: comparing it with `null` is exact, and any
+///   call on it is counted. `getClickedPos` is the clicked block when it is replaced, else the
+///   resolved `pos`, and `replacingClickedOnBlock` is the value the context was built with.
+/// * `PlacementSource::Directional { direction }` is vanilla's `DirectionalPlaceContext`:
+///   `Placer::None { direction }`, whose accessors the runtime answers with that class's
+///   overrides (oracle-tested in #626). Its `getClickedPos` is the context's own `pos`, and
+///   its `canPlace()` and `replacingClickedOnBlock()` are both the clicked block's
+///   `canBeReplaced(this)`, which Sunrise works out before asking and passes as
+///   `replace_clicked` (a value a mod writes there is never read).
+/// * A source this SDK doesn't know yet (`PlacementSource` is non-exhaustive): `Placer::Unknown`,
+///   so every placer-dependent accessor is counted rather than guessed.
+fn placement_source(context: &mod_api::PlacementContext) -> ([i32; 3], bool, runtime::Placer) {
+    let pos = [context.pos.x, context.pos.y, context.pos.z];
+    let player_clicked_pos = if context.replace_clicked {
+        [context.hit_pos.x, context.hit_pos.y, context.hit_pos.z]
+    } else {
+        pos
+    };
+    match context.source {
+        mod_api::PlacementSource::Player {
+            yaw,
+            pitch,
+            sneaking,
+        } => (
+            player_clicked_pos,
+            // `BlockItem.place` asks only after `canPlace()` admitted the placement, so `true`
+            // is vanilla's answer there. A `LevelRef::state_for_placement` query doesn't check
+            // it, and the hook doesn't say which of the two it is (unchanged from before).
+            true,
+            runtime::Placer::Player {
+                player: runtime::Value::Host(runtime::HostRef::new(
+                    runtime::HostKind::GameEntity,
+                    "placement/player",
+                )),
+                yaw,
+                pitch,
+                secondary_use: sneaking,
+            },
+        ),
+        mod_api::PlacementSource::Directional { direction } => (
+            pos,
+            context.replace_clicked,
+            runtime::Placer::None {
+                direction: Some(placement_direction(direction)),
+            },
+        ),
+        _ => (player_clicked_pos, true, runtime::Placer::Unknown),
+    }
+}
+
+/// The `BlockState` the hook answers for Java's decoded `(block, properties)` result: the
+/// returned block's state (`current_state` when it is the placed block itself) with each
+/// property set, or `None` (unclaimed) when Sunrise can't name the block or refuses a property.
+fn finish_placement_state(
+    mut level: LevelSide<'_>,
+    block_id: &str,
+    current_state: BlockState,
+    returned: (String, BTreeMap<String, String>),
+) -> Option<Option<BlockState>> {
     let Some(Some((returned_block, properties))) =
-        placement_conversion(&block_id, true, Some(returned))
+        placement_conversion(block_id, true, Some(returned))
     else {
         log::warn!("{LOG}: {block_id}: placement override selected an unknown state");
         return None;
@@ -271,12 +345,22 @@ mod client;
 mod content;
 pub mod game_dispatch;
 mod game_hooks;
+mod item_parts;
+mod level_random;
+mod live_menu;
+#[cfg(test)]
+mod live_menu_tests;
+#[cfg(test)]
+mod menu_screen_tests;
 mod runtime;
 mod server_facts;
 mod sound;
 
 #[cfg(test)]
 mod client_dispatch_tests;
+
+#[cfg(test)]
+mod test_log;
 
 /// This mod's report, in its own `config/horizon_java/` folder.
 const REPORT: &str = "horizon_java/java-runtime.json";
@@ -295,7 +379,8 @@ const LOG: &str = "Horizon Java";
 #[derive(Default)]
 pub struct HorizonJava {
     state: Arc<Mutex<State>>,
-    client: Mutex<client::State>,
+    /// Shared with the menu screen factories (`client/menu_screen.rs`), which the window calls.
+    client: Arc<Mutex<client::State>>,
     /// Serializes state access with top-level Java dispatches while allowing same-thread access
     /// through the thread-local frame owned by `game_dispatch`.
     pub(crate) dispatch_gate: Arc<Mutex<()>>,
@@ -344,11 +429,21 @@ struct State {
     leavers: Vec<FacadePlayer>,
     /// `MinecraftServer.getTickCount()` as the last server tick reported it.
     tick_count: i32,
+    /// What the live Java menu bridge keeps between calls (`live_menu.rs`).
+    live_menus: live_menu::Bridge,
     /// Whether the open server is a dedicated one, from `server_about_to_start`.
     dedicated: bool,
+    /// Whether `server_stopping` was told for the server now stopping (reset when it starts).
+    /// Since sdk-814d486 it is not told after a failed start or a failed tick loop, where
+    /// Fabric's `SERVER_STOPPING` and `MinecraftServer.stopServer` still run: `server_stopped`
+    /// counts the callbacks that would have run there.
+    stopping_told: bool,
     /// The world folder and registries the host gives (`server_facts.rs`), read at
     /// `server_about_to_start` and again as each level loads.
     server: Arc<ServerFacts>,
+    /// Servers this process has started ([`State::reset_server`]): the first keeps the counted
+    /// calls made since the jars' start, a later one counts from its own start.
+    servers_started: u32,
 }
 
 /// What one game event's listeners decided, for the hook that fired it.
@@ -602,7 +697,16 @@ impl Hooks for HorizonJava {
         let mut state = self.lock();
         content::register_placement_parts(&mut state, context, registrar, Arc::clone(&self.state));
         drop(state);
-        content::register_block_parts(&self.state, registrar, context);
+        content::register_block_parts(
+            &self.state,
+            &game_dispatch::StateHandle::new(self),
+            registrar,
+            context,
+            &self.client,
+        );
+        // The jars ran (and registered their NeoForge attachment types) in the parts above.
+        content::register_attachment_keys(&self.lock(), registrar, context);
+        content::register_item_parts(&self.state, registrar, context, &self.client);
         self.refresh_game_hook_plan_bits();
     }
 
@@ -613,6 +717,16 @@ impl Hooks for HorizonJava {
     fn blocks(&self, context: &RegistrationContext, event: &mut BlocksEvent<'_>) {
         let mut state = self.lock();
         content::declare_blocks(&mut state, context, event);
+        drop(state);
+        self.refresh_game_hook_plan_bits();
+    }
+
+    /// The data component types the jars built and registered with a persistent codec, as
+    /// Sunrise's NBT component types (`content::declare_component_types`). Asked once before
+    /// content loads, so a baked package's item may name one in its default `components`.
+    fn component_types(&self, context: &RegistrationContext, event: &mut ComponentTypesEvent<'_>) {
+        let mut state = self.lock();
+        content::declare_component_types(&mut state, context, event);
         drop(state);
         self.refresh_game_hook_plan_bits();
     }
@@ -639,6 +753,28 @@ impl Hooks for HorizonJava {
         self.lock_client().build_creative_tab(host, event);
     }
 
+    /// The numeric `range_dispatch` item model properties the client jars' Java code put into
+    /// `RangeSelectItemModelProperties.ID_MAPPER` (`client::item_models`). Asked once at client
+    /// start, before resources load: the client jars load (and bootstrap) first if they have not.
+    fn register_range_select_item_model_property(
+        &self,
+        context: &RegistrationContext,
+        event: &mut mod_api::RegisterRangeSelectItemModelPropertyEvent<'_>,
+    ) {
+        self.lock_client()
+            .ensure_loaded_with_version(content::registration_game_version(context));
+        client::item_models::register_range_select_properties(&self.client, event);
+    }
+
+    /// The factory that draws a Java item's tooltip image (`client::item_models::JavaTooltip`).
+    fn register_client_tooltip_component_factories(
+        &self,
+        _context: &RegistrationContext,
+        event: &mut mod_api::RegisterClientTooltipComponentFactoriesEvent<'_>,
+    ) {
+        client::item_models::register_tooltip_factory(event.factories);
+    }
+
     /// Run a jar Item's `appendHoverText` before Sunrise's global tooltip listeners.  The
     /// runtime returns structured Components, so translatable text and style cross the native
     /// API boundary without flattening them.
@@ -659,6 +795,7 @@ impl Hooks for HorizonJava {
         self.ensure_jars(host.game_version());
         let mut state = self.lock();
         state.dedicated = event.dedicated;
+        state.stopping_told = false;
         state.players.clear();
         state.levels.clear();
         state.tick_count = 0;
@@ -678,15 +815,13 @@ impl Hooks for HorizonJava {
                 .count()
         };
         let total = state.jars.len() + state.refused.len();
-        match write_report(host, &state, &self.lock_client()) {
+        let [clean, hollow, partial, refused] =
+            ["ran-clean", "ran-hollow", "ran-partial", "refused"].map(count);
+        match write_report(host, &mut state, &self.lock_client()) {
             Ok(path) => log::info!(
-                "{LOG} {}: server about to start (dedicated={}); {total} jar(s) in config/{JARS}: {} ran-clean, {} ran-hollow, {} ran-partial, {} refused; report in {path}",
+                "{LOG} {}: server about to start (dedicated={}); {total} jar(s) in config/{JARS}: {clean} ran-clean, {hollow} ran-hollow, {partial} ran-partial, {refused} refused; report in {path}",
                 env!("CARGO_PKG_VERSION"),
                 event.dedicated,
-                count("ran-clean"),
-                count("ran-hollow"),
-                count("ran-partial"),
-                count("refused"),
             ),
             Err(error) => log::warn!(
                 "{LOG}: server about to start (dedicated={}), {total} jar(s) ran, but {REPORT} could not be written: {error}",
@@ -706,8 +841,10 @@ impl Hooks for HorizonJava {
         );
     }
 
-    /// Immediately after `server_about_to_start`, before the server accepts play (NeoForge's
-    /// `ServerStartingEvent`). The runtime records that event on `server_started` with the
+    /// After the levels loaded, the spawn was prepared and the first save ran, before the server
+    /// accepts play: NeoForge's `ServerStartingEvent` at the end of `initServer`, where v3 of the
+    /// hook tells it on both servers (v2 told an integrated server's right after
+    /// `server_about_to_start`). The runtime records that event on `server_started` with the
     /// Fabric field; its source keeps the two apart.
     fn server_starting(&self, host: &mut dyn ServerHost, event: &mut ServerStartingEvent) {
         self.fire_bridged(
@@ -748,13 +885,16 @@ impl Hooks for HorizonJava {
         self.game_hooks(Some(&mut *host), "server_stopping", |state| {
             Some((Some(GameObject::server(state.dedicated)), Vec::new()))
         });
-        let state = self.lock();
+        let mut state = self.lock();
+        state.stopping_told = true;
         // One line per jar with the counts the report now holds: the report is the authority, but
-        // the log must never make a jar with failing listeners look like a clean one.
+        // the log must never make a jar with failing listeners, or one that leaned on a counted
+        // call since its start, look like a clean one.
+        state.sync_counted();
         for row in state.rows() {
             log::info!("{LOG}: {row}");
         }
-        if let Err(error) = write_report(host, &state, &self.lock_client()) {
+        if let Err(error) = write_report(host, &mut state, &self.lock_client()) {
             log::warn!("{LOG}: {REPORT} could not be updated at server stopping: {error}");
         }
     }
@@ -763,6 +903,7 @@ impl Hooks for HorizonJava {
     /// state stays: the entrypoints ran at the content phase, and the next world this process
     /// hosts reuses it.
     fn server_stopped(&self, host: &mut dyn ServerHost, event: &mut ServerStoppedEvent) {
+        self.count_untold_stopping();
         self.fire_bridged(
             Some(&mut *host),
             Lifecycle::None,
@@ -915,6 +1056,29 @@ impl Hooks for HorizonJava {
         self.on_player_tick_post(host, event.player);
     }
 
+    /// A player is about to tick (`tickNonPassenger`): its held Java menu's `broadcastChanges`
+    /// and first `stillValid` (`ServerPlayer.tick` offsets 38-65). `entity_tick_pre` v5 is told
+    /// for every observed entity, one per call (the `entity_tick_listened` opt-in and the
+    /// `entity_tick_each` filter are gone), so `live_menu` checks the kind first. Never cancels.
+    fn entity_tick_pre(
+        &self,
+        host: HostSide<'_>,
+        event: &mut mod_api::EntityTickPreEvent<'_>,
+    ) -> Flow {
+        if let HostSide::Server(host) = host {
+            live_menu::entity_tick_pre(self, host, event.entity, event.kind);
+        }
+        Flow::Continue
+    }
+
+    /// A player ticked: whether its menu's first check ran before a block change it would have
+    /// seen (`live_menu.rs`).
+    fn entity_tick_post(&self, host: HostSide<'_>, event: &mut mod_api::EntityTickPostEvent<'_>) {
+        if let HostSide::Server(host) = host {
+            live_menu::entity_tick_post(self, host, event.entity, event.kind);
+        }
+    }
+
     /// A server level's tick starts (Fabric's `START_LEVEL_TICK`, NeoForge's
     /// `LevelTickEvent.Pre`).
     fn level_tick_pre(&self, mut host: HostSide<'_>, event: &mut LevelTickPreEvent) {
@@ -1035,6 +1199,42 @@ impl Hooks for HorizonJava {
     /// A player joined (Fabric's `ServerPlayConnectionEvents.JOIN` and
     /// `ServerPlayerEvents.JOIN`, NeoForge's `PlayerLoggedInEvent`).
     fn player_logged_in(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedInEvent<'_>) {
+        // A Java menu of this player's last `ServerPlayer` whose close Sunrise never told after
+        // their logout: it closes now, as a disconnect's, before the new `ServerPlayer` exists,
+        // and is counted (the moment is not vanilla's).
+        let untold: Vec<String> = {
+            let state = self.lock();
+            if state.live_menus.disconnecting.contains_key(&event.player) {
+                (state.jars.iter())
+                    .filter(|jar| jar.host.player_open_menu(event.player).is_some())
+                    .map(|jar| jar.row.id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        if self
+            .lock()
+            .live_menus
+            .disconnecting
+            .contains_key(&event.player)
+        {
+            live_menu::close_for_removal(
+                self,
+                &mut *host,
+                event.player,
+                live_menu::Removal::Disconnected,
+                None,
+            );
+            let mut state = self.lock();
+            for jar in &mut state.jars {
+                if untold.contains(&jar.row.id) {
+                    jar.host
+                        .note_unknown_game_hook("sunrise#live_menu:removal_not_told");
+                }
+            }
+            live_menu::finish_disconnect(&mut state, event.player);
+        }
         // A login is a new `ServerPlayer`: its session. An entry left from an earlier session
         // that never heard its logout is not this player.
         self.lock().forget_leaver(event.player);
@@ -1078,24 +1278,35 @@ impl Hooks for HorizonJava {
     }
 
     /// A player left (Fabric's `ServerPlayConnectionEvents.DISCONNECT` and
-    /// `ServerPlayerEvents.LEAVE`, NeoForge's `PlayerLoggedOutEvent`). The player is already off
-    /// the list when a listener hears it, as the hook says.
+    /// `ServerPlayerEvents.LEAVE`, NeoForge's `PlayerLoggedOutEvent`), told at `PlayerList.remove`
+    /// entry, before `Player.remove` closes their menu. While the listeners run, the façade has
+    /// them off its online list and as the departing player (`departed`).
     fn player_logged_out(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedOutEvent<'_>) {
         // The leaver's last entry, taken before the refresh drops them (or kept by an earlier
         // refresh that already did): the same `ServerPlayer`.
         let leaving = {
             let mut state = self.lock();
             let leaving = state.take_leaver(event.player);
-            // The leaver's `ServerPlayer` is gone: what callbacks kept on it is dropped, and so
-            // is any Java menu a jar held as its `containerMenu`.
-            for object in leaving
+            let objects: Vec<GameObject> = leaving
                 .iter()
                 .filter_map(|entry| game_hooks::player_of(entry, 0))
-            {
-                game_hooks::forget(&mut state, &object);
-            }
-            for jar in &mut state.jars {
-                jar.host.server_player_removed(event.player);
+                .collect();
+            if live_menu::held_window(&state, event.player).is_some() {
+                // `PlayerList.remove` posts the logout first and `Player.remove` closes the menu
+                // after (sdk-814d486's `player_logged_out` v3 is told at `PlayerList.remove`
+                // entry): the listeners below still see the Java menu held, and its close runs
+                // from the removal hooks that follow, which then forget the old `ServerPlayer`
+                // (`live_menu::close_held`, `finish_disconnect`).
+                state.live_menus.disconnecting.insert(event.player, objects);
+            } else {
+                // The leaver's `ServerPlayer` is gone: what callbacks kept on it is dropped, and
+                // so is anything a jar kept as its `containerMenu`.
+                for object in &objects {
+                    game_hooks::forget(&mut state, object);
+                }
+                for jar in &mut state.jars {
+                    jar.host.server_player_removed(event.player);
+                }
             }
             leaving
         };
@@ -1136,28 +1347,63 @@ impl Hooks for HorizonJava {
         );
     }
 
-    /// A window a mod opened closed (the player closed it, something replaced it, or the
-    /// player left). A jar holding the Java menu behind it runs its close, and what that close
-    /// opens goes out on Sunrise (`block_use.rs`).
-    fn menu_closed(&self, host: &mut dyn ServerHost, event: &mut mod_api::MenuClosedEvent) {
-        block_use::menu_closed(self, host, event.uuid, event.window);
-    }
-
-    /// A menu opened for a player, by anything. Its container id is the `ServerPlayer`'s
-    /// `containerCounter` now, which every jar's block-use model follows (`block_use.rs`).
+    /// A menu opened for a player, by anything: the `ServerPlayer`'s `containerCounter` moved,
+    /// which every jar's block-use model follows (`block_use.rs`). It is read from the player
+    /// (`PlayerRef::container_counter`), not from the menu: Sunrise has no handle for some menus
+    /// (crafting tables, merchants, workstations, lecterns, mounts), whose opens move it all the
+    /// same. Each Java call reads it again before it may open a menu (`live_menu.rs`).
     fn player_container_open(
         &self,
         host: &mut dyn ServerHost,
         event: &mut mod_api::PlayerContainerOpenEvent<'_>,
     ) {
-        let container_id = event.menu.and_then(|menu| menu.container_id(&*host));
+        let container_id = host
+            .player(event.player)
+            .and_then(|player| player.container_counter(&*host));
         let mut state = self.lock();
         block_use::container_opened(&mut state, event.player, container_id);
+    }
+
+    /// A menu closed for a player (`ServerPlayer.doCloseContainer`, after the menu's `removed`):
+    /// a Java menu a jar holds behind that window runs its close (`block_use::menu_closed`).
+    ///
+    /// The pinned SDK told this through the global `menu_closed` hook, which sdk-814d486 removed.
+    /// Its replacement for a menu's own teardown, `MenuPart::menu_removed`, reaches only the
+    /// part of the package that owns the menu type: this mod's part (`live_menu::JavaMenuPart`)
+    /// only when the jar's baked package is `served_by` this mod. This hook is told for every
+    /// close, so it carries the close for the rest. Running the close is idempotent: once one
+    /// hook ran it, no jar holds the window any more and the other does nothing.
+    fn player_container_close(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerContainerCloseEvent<'_>,
+    ) {
+        // `None` for menus Sunrise has no handle for (crafting tables, merchants...), which are
+        // never a jar's mod menu.
+        let Some(window) = event.menu.and_then(|menu| menu.container_id(&*host)) else {
+            return;
+        };
+        block_use::menu_closed(self, host, event.player.uuid(), window);
     }
 
     /// A player's data was copied to their new player (Fabric's `COPY_FROM`, NeoForge's
     /// `PlayerEvent.Clone`); `was_death` says a death caused it.
     fn player_clone(&self, host: &mut dyn ServerHost, event: &mut PlayerCloneEvent<'_>) {
+        // The old `ServerPlayer` goes (`PlayerList.respawn` removes it before it builds the new
+        // one: `KILLED` after a death, `CHANGED_DIMENSION` for the End's return): a Java menu
+        // still held for it closes first (`live_menu.rs`), as that old player, in its level and
+        // where it stood (`event.original`: Sunrise's handle names the new one). A death's close
+        // drops there; the End's return places back into the inventory the new player kept.
+        let removal = if event.was_death {
+            live_menu::Removal::Killed
+        } else {
+            live_menu::Removal::ChangedDimension
+        };
+        let original = event
+            .original
+            .level()
+            .map(|level| (level, event.original.position()));
+        live_menu::close_for_removal(self, &mut *host, event.player, removal, original);
         // `PlayerList.respawn` built a new `ServerPlayer` with the old id: its life.
         self.next_life(event.player, false);
         // The old player is lent for this hook (`getOriginal()`); its reads need no host.
@@ -1200,18 +1446,6 @@ impl Hooks for HorizonJava {
         if let Some(old) = game_hooks::player(&state, uuid, 1) {
             game_hooks::forget(&mut state, &old);
         }
-    }
-
-    /// A player is about to die (`ServerPlayer.die` HEAD): the game-class callbacks bound there.
-    fn player_died(&self, host: &mut dyn ServerHost, event: &mut PlayerDiedEvent<'_>) {
-        let (uuid, cause) = (event.player, event.cause.unwrap_or("unknown").to_owned());
-        self.game_hooks(Some(host), "player_died", |state| {
-            let source = game_hooks::damage_source(state, &cause);
-            Some((
-                Some(game_hooks::player(state, uuid, 0)?),
-                vec![Arg::Object(source)],
-            ))
-        });
     }
 
     /// A player moved to another dimension (Fabric's `AFTER_PLAYER_CHANGE_LEVEL`, NeoForge's
@@ -1260,7 +1494,14 @@ impl Hooks for HorizonJava {
 
     /// An entity left a server level (Fabric's `ServerEntityEvents.ENTITY_UNLOAD`, NeoForge's
     /// `EntityLeaveLevelEvent`).
-    fn entity_leave_level(&self, host: &mut dyn ServerHost, event: &mut EntityLeaveLevelEvent<'_>) {
+    ///
+    /// `entity_leave_level` v4 is told on both sides; the bridge hears the server's, as Fabric's
+    /// `ServerEntityEvents.ENTITY_UNLOAD` (a client level's untracking was never told before
+    /// this version, and no client event is bridged from it).
+    fn entity_leave_level(&self, host: HostSide<'_>, event: &mut EntityLeaveLevelEvent<'_>) {
+        let HostSide::Server(host) = host else {
+            return;
+        };
         let context = EventContext {
             level: Some(event.dimension.to_owned()),
             entity: Some(FacadeEntity {
@@ -1322,11 +1563,13 @@ impl Hooks for HorizonJava {
     /// `Level.removeBlock` succeeded; NeoForge has no event here). The level is the acting
     /// player's (`destroyBlock`'s `this.level`), and the `BlockEntity` argument is `null` when no
     /// block entity stood there.
-    fn player_destroyed_block(
-        &self,
-        host: &mut dyn ServerHost,
-        event: &mut PlayerDestroyedBlockEvent,
-    ) {
+    ///
+    /// v2 is also told on the breaking client (its predicted removal); Fabric's `AFTER` is
+    /// server-side (`ServerPlayerGameMode.destroyBlock`), so only the server's is bridged.
+    fn player_destroyed_block(&self, host: HostSide<'_>, event: &mut PlayerDestroyedBlockEvent) {
+        let HostSide::Server(host) = host else {
+            return;
+        };
         let level = host
             .players()
             .acting_player()
@@ -1534,7 +1777,9 @@ impl Hooks for HorizonJava {
         let context = EventContext {
             entity: Some(FacadeEntity {
                 id: event.entity as i32,
-                // The hook names the dead entity and the killing blow, not its type.
+                // The type stays unnamed, as v1 of the hook gave none. v2 names it
+                // (`event.kind`): using it changes what a listener's type reads answer, which
+                // needs its own fixture first (a follow-up, not part of the SDK bump).
                 kind: String::new(),
                 level: None,
             }),
@@ -1551,8 +1796,19 @@ impl Hooks for HorizonJava {
         );
     }
 
-    /// A living entity is about to die (Fabric's `ServerLivingEntityEvents.ALLOW_DEATH`, NeoForge's
-    /// `LivingDeathEvent`).
+    /// A living entity is about to die. The three Java moments of a death, in vanilla's order:
+    ///
+    /// 1. Fabric's `ServerLivingEntityEvents.ALLOW_DEATH`, in `LivingEntity.hurtServer` before
+    ///    `die` is called: a cancel there means `die` never runs, nor anything in it;
+    /// 2. the `die(DamageSource)` HEAD callbacks a jar's Mixins inject (`ServerPlayer.die` for a
+    ///    server player, `LivingEntity.die` for a mob: `ServerPlayer.die` does not call it);
+    /// 3. NeoForge's `LivingDeathEvent`, which `CommonHooks.onLivingDeath` posts at the start of
+    ///    `die`'s own body, after its HEAD injections: a cancel returns from `die`.
+    ///
+    /// The bridged event is one runtime event for both loaders (`GameEvent::LivingAllowDeath`),
+    /// so it fires twice, split by loader around the HEAD callbacks: a NeoForge listener sees
+    /// what a HEAD callback did, and its cancel no longer keeps that callback from running.
+    /// Either cancel is the hook's (`Flow::Cancel`): Sunrise then skips the death.
     fn living_death(&self, host: &mut dyn ServerHost, event: &mut LivingDeathEvent<'_>) -> Flow {
         let context = EventContext {
             entity: Some(FacadeEntity {
@@ -1563,34 +1819,29 @@ impl Hooks for HorizonJava {
             damage: Some(event.source.damage_type.to_owned()),
             ..EventContext::default()
         };
-        let fired = self.fire_bridged(
+        let fabric =
+            |listener: &GameListener| listener.loader == runtime::events::EventLoader::Fabric;
+        let allowed = self.fire_bridged(
+            Some(&mut *host),
+            Lifecycle::None,
+            GameEvent::LivingAllowDeath,
+            self.dedicated(),
+            context.clone(),
+            fabric,
+        );
+        if allowed.cancelled {
+            return Flow::Cancel;
+        }
+        self.run_die_head(host, event);
+        let posted = self.fire_bridged(
             Some(&mut *host),
             Lifecycle::None,
             GameEvent::LivingAllowDeath,
             self.dedicated(),
             context,
-            |_| true,
+            |listener| !fabric(listener),
         );
-        // `LivingEntity.die(DamageSource)` HEAD, for a mob: `ServerPlayer.die` does not call it.
-        // The hook's cancel keeps the mob alive, a Mixin's skips only `die`'s body: a jar with a
-        // cancellable callback here is not run (`game_hooks.rs`).
-        // Fabric's `ALLOW_DEATH` runs in `hurtServer` before `die`: a cancel there means `die`,
-        // and its HEAD callbacks, never run. (NeoForge runs them first, then `LivingDeathEvent`:
-        // a departure for NeoForge jars.) Vanilla subclasses that work before `super.die`
-        // (Villager, Wolf, Raider...) do it after these callbacks here: a named departure.
-        if event.kind != "minecraft:player" && !fired.cancelled {
-            let (id, kind) = (event.entity as i32, event.kind.to_owned());
-            let damage = event.source.damage_type.to_owned();
-            self.game_hooks(Some(host), "living_death", |state| {
-                let source = game_hooks::damage_source(state, &damage);
-                let mut mob = GameObject::entity(id, &kind, true);
-                if let Some(incarnation) = state.entity_incarnation(id) {
-                    mob = mob.with_entity_incarnation(incarnation);
-                }
-                Some((Some(mob), vec![Arg::Object(source)]))
-            });
-        }
-        if fired.cancelled {
+        if posted.cancelled {
             Flow::Cancel
         } else {
             Flow::Continue
@@ -1636,7 +1887,7 @@ impl Hooks for HorizonJava {
         host: &mut dyn ServerHost,
         event: &mut EntityJoinLevelEvent<'_>,
     ) -> Flow {
-        let entity_id = event.entity as i32;
+        let entity_id = event.subject.id() as i32;
         if event.kind != "minecraft:player" {
             self.lock().begin_entity(entity_id);
         }
@@ -1750,7 +2001,7 @@ impl HorizonJava {
                 .ok()
                 .flatten()
                 .unwrap_or(true);
-        self.game_hooks(Some(host), "java_base_player_tick_tail", |state| {
+        self.game_hooks(Some(&mut *host), "java_base_player_tick_tail", |state| {
             Some((
                 Some(game_hooks::player(state, player.uuid(), 0)?),
                 Vec::new(),
@@ -1758,6 +2009,74 @@ impl HorizonJava {
         });
         if spectator {
             game_hooks::note_spectator(&mut self.lock(), "java_base_player_tick_tail");
+        }
+        // The player's held Java menu: `ServerPlayer.tick`'s `broadcastChanges` and
+        // `stillValid`, then `doTick`'s second `stillValid` (`live_menu.rs`).
+        live_menu::player_tick(self, host, player);
+    }
+
+    /// The `die(DamageSource)` HEAD callbacks of a death no Fabric `ALLOW_DEATH` listener
+    /// cancelled ([`Hooks::living_death`] step 2).
+    ///
+    /// A server player runs the `player_died` site (`ServerPlayer.die` HEAD): Sunrise's own
+    /// `player_died` hook is gone from the pinned SDK, and `living_death` is told at the same
+    /// death. A mob runs the `living_death` site (`LivingEntity.die` HEAD). A cancellable callback
+    /// at either site is refused when it registers (`game_hooks.rs`): a Mixin's cancel would skip
+    /// only `die`'s body, which the hook cannot carry. Vanilla subclasses that work before
+    /// `super.die` (Villager, Wolf, Raider...) do it after these callbacks here: a named
+    /// departure.
+    fn run_die_head(&self, host: &mut dyn ServerHost, event: &LivingDeathEvent<'_>) {
+        let damage = event.source.damage_type.to_owned();
+        if event.kind == "minecraft:player" {
+            let player = host
+                .players()
+                .server_players()
+                .into_iter()
+                .find(|player| player.entity().id() == event.entity)
+                .map(|player| player.uuid());
+            match player {
+                Some(uuid) => self.game_hooks(Some(host), "player_died", |state| {
+                    let source = game_hooks::damage_source(state, &damage);
+                    Some((
+                        Some(game_hooks::player(state, uuid, 0)?),
+                        vec![Arg::Object(source)],
+                    ))
+                }),
+                // A player entity the server does not list: no object to run the callbacks on,
+                // counted as unlisted like any other firing with no player.
+                None => self.game_hooks(Some(host), "player_died", |_| None),
+            };
+        } else {
+            let (id, kind) = (event.entity as i32, event.kind.to_owned());
+            self.game_hooks(Some(host), "living_death", |state| {
+                let source = game_hooks::damage_source(state, &damage);
+                let mut mob = GameObject::entity(id, &kind, true);
+                if let Some(incarnation) = state.entity_incarnation(id) {
+                    mob = mob.with_entity_incarnation(incarnation);
+                }
+                Some((Some(mob), vec![Arg::Object(source)]))
+            });
+        }
+    }
+
+    /// `server_stopping` v2 is NeoForge's `ServerStoppingEvent` exactly: not told when the
+    /// start failed or the tick loop ended in an error. Fabric's `SERVER_STOPPING` and a Mixin
+    /// at `MinecraftServer.stopServer` HEAD run on those paths all the same, so a jar with one
+    /// that never ran is counted (`sunrise#server_stopping:not_told`) instead of looking clean.
+    pub(crate) fn count_untold_stopping(&self) {
+        let mut state = self.lock();
+        if std::mem::replace(&mut state.stopping_told, false) {
+            return;
+        }
+        for jar in &mut state.jars {
+            let fabric = jar.listeners.iter().any(|listener| {
+                listener.event == GameEvent::ServerStopping
+                    && listener.loader == runtime::events::EventLoader::Fabric
+            });
+            if fabric || !jar.hooks.entries("server_stopping").is_empty() {
+                jar.host
+                    .note_unknown_game_hook("sunrise#server_stopping:not_told");
+            }
         }
     }
 
@@ -1800,10 +2119,15 @@ impl HorizonJava {
     }
 
     fn on_client_stopping(&self, host: &mut dyn ClientHost) {
-        let state = self.lock();
+        let mut state = self.lock();
         let mut client = self.lock_client();
         let rows = client.report_rows().count();
-        if let Err(error) = write_report(host, &state, &client) {
+        // One line per client jar, as the server's stop logs its rows: the counted calls and
+        // failures by name, which the report holds too.
+        for line in client.row_lines() {
+            log::info!("{LOG}: {line}");
+        }
+        if let Err(error) = write_report(host, &mut state, &client) {
             log::warn!("{LOG}: {REPORT} could not be flushed at client stopping: {error}");
         }
         let dropped = client.teardown();
@@ -1994,10 +2318,13 @@ impl HorizonJava {
         } else {
             // No Sunrise host to play them on (seeds were not deferred, so these carry
             // explicit seeds): counted, never dropped.
-            for (jar_idx, _) in &recorded_sounds {
-                state.jars[*jar_idx]
-                    .host
-                    .note_unknown_game_hook("level sound without a Sunrise host to play it");
+            for (jar_idx, record) in &recorded_sounds {
+                sound::count_undelivered_sounds(
+                    std::slice::from_ref(record),
+                    &mut sound_streams,
+                    |reason| state.jars[*jar_idx].host.note_unknown_game_hook(reason),
+                    "level sound without a Sunrise host to play it",
+                );
             }
         }
         // Streams the listeners' calls or the delivery above found unknown reach every jar.
@@ -2118,9 +2445,7 @@ impl HorizonJava {
     /// clocks the host does not give is left out: a level in `getAllLevels()` with a made-up
     /// time would answer `getGameTime()` with a value nobody read.
     fn refresh_levels(&self, host: &dyn ServerHost) {
-        let levels: Vec<FacadeLevel> = host
-            .levels()
-            .list_levels()
+        let levels: Vec<FacadeLevel> = server_levels(host)
             .into_iter()
             .filter_map(|level| level_entry(host, level))
             .collect();
@@ -2209,8 +2534,10 @@ impl HorizonJava {
                             let _ = target.tell(host, Text::literal(text));
                         }
                     }
-                    GameHookEffect::PlaySound(effect) => {
-                        sound::apply_server_sounds(host, &[effect], &mut sound_streams, |reason| {
+                    sound @ (GameHookEffect::PlaySound(_)
+                    | GameHookEffect::SoundSeedDrawn { .. }) => {
+                        let records: Vec<_> = sound.sound_record().into_iter().collect();
+                        sound::apply_server_sounds(host, &records, &mut sound_streams, |reason| {
                             unbridged.push((jar_idx, reason.to_owned()));
                         });
                     }
@@ -2219,11 +2546,13 @@ impl HorizonJava {
         } else {
             // No Sunrise host to play them on: counted, never dropped.
             for (jar_idx, effect) in fired.effects {
-                if let GameHookEffect::PlaySound(_) = effect {
-                    unbridged.push((
-                        jar_idx,
-                        "level sound without a Sunrise host to play it".to_owned(),
-                    ));
+                if let Some(record) = effect.sound_record() {
+                    sound::count_undelivered_sounds(
+                        &[record],
+                        &mut sound_streams,
+                        |reason| unbridged.push((jar_idx, reason.to_owned())),
+                        "level sound without a Sunrise host to play it",
+                    );
                 }
             }
         }
@@ -2464,7 +2793,7 @@ fn run_listeners_with_sounds(
     jars: &mut [LoadedJar],
     order: &[(usize, usize)],
     firing: &mut EventFiring,
-) -> (Vec<(usize, usize)>, Vec<(usize, runtime::LevelSoundEffect)>) {
+) -> (Vec<(usize, usize)>, Vec<(usize, runtime::SoundRecord)>) {
     let mut counts = vec![(0, 0); jars.len()];
     let mut recorded_sounds = Vec::new();
     let event = firing.event;
@@ -2672,7 +3001,7 @@ fn run_java_command(
     );
     loaded.host.set_host_deferred_server_sound_seeds(false);
     loaded.host.clear_entity_sound_facts();
-    let played_sounds = loaded.host.take_played_sounds();
+    let played_sounds = loaded.host.take_sound_records();
     sound::apply_server_sounds(host, &played_sounds, &mut sound_streams, |reason| {
         loaded.host.note_unknown_game_hook(reason);
     });
@@ -2709,9 +3038,63 @@ fn run_java_command(
         host,
         &loaded.row.id,
         &command.usage,
+        system_message_route(source, invocation),
         run.outcome.clone(),
         &run.messages,
+        |reason| {
+            // A reply with no exact route is counted on the jar, never sent somewhere else.
+            loaded.host.note_unknown_game_hook(reason);
+            loaded.row.command_unknown_host_calls += 1;
+        },
     )
+}
+
+/// Where vanilla's `CommandSourceStack.sendSystemMessage(text)` puts a line for this source,
+/// as far as the executor can tell. Vanilla (26.3 bytecode): nothing when the stack is
+/// `silent`; else `getPlayer()` (the player it executes as, after `execute as`) gets
+/// `ServerPlayer.sendSystemMessage`; else the origin's `CommandSource.sendSystemMessage`. It
+/// never reads `sendCommandFeedback`, so `Commands::feedback` (which does) is not a route.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SystemRoute {
+    /// The stack is `silent`, so vanilla sends nothing.
+    Silent,
+    /// `ServerPlayer.sendSystemMessage` on this player: `PlayerRef::tell`.
+    Player(PlayerRef),
+    /// No exact route: each such line is counted, with this reason.
+    Unknown(&'static str),
+}
+
+/// [`SystemRoute`] for a command's origin and invocation.
+///
+/// * A function's commands run on a suppressed stack: `/function` and `execute ... run function`
+///   use `FunctionCommand.modifySenderForExecution` (`withSuppressedOutput`), tick and load
+///   functions `ServerFunctionManager.getGameLoopSender` (same), and advancement rewards
+///   suppress theirs. So a `Function` origin is silent and the line goes nowhere, uncounted.
+/// * A command block or minecart never suppresses its stack (`BaseCommandBlock.performCommand`;
+///   one that doesn't track output gets `CommandSource.NULL`, still not silent). With a player
+///   to execute as, the line is that player's `sendSystemMessage`: exact. Without one it is the
+///   block's own `sendSystemMessage`, which sets its `lastOutput` to `[HH:mm:ss] text` when it
+///   tracks output; no API writes that, so it is counted.
+/// * A `Player` or `Console` origin can be silent where the executor can't see it: another
+///   mod's `EntityRef::run_command(.., suppress_output = true)` reaches a command as `Player`
+///   (a player) or `Console` (another entity), and `Commands::run_command` runs as a console
+///   with no output. Neither the source nor the invocation says so, so these are counted rather
+///   than sent to a player or the log that vanilla might not send to.
+fn system_message_route(source: &CommandSource, invocation: &CommandInvocation) -> SystemRoute {
+    match source {
+        CommandSource::Function { .. } => SystemRoute::Silent,
+        CommandSource::CommandBlock { .. } | CommandSource::CommandBlockMinecart { .. } => {
+            match invocation.player() {
+                Some(player) => SystemRoute::Player(player),
+                None => SystemRoute::Unknown(
+                    "command sendSystemMessage: a command block's lastOutput has no API",
+                ),
+            }
+        }
+        _ => SystemRoute::Unknown(
+            "command sendSystemMessage: whether the source is silent is not visible to the executor",
+        ),
+    }
 }
 
 /// A command the bridge could not map or run: logged, and the failure text the executor
@@ -2723,9 +3106,11 @@ fn refuse(usage: &str, reason: String) -> Box<Text> {
     )))
 }
 
-/// Puts a finished Java command's replies where a mod command's feedback goes: the originating
-/// source for `sendSuccess`/`sendFailure`/`sendSystemMessage`, a named player for a direct
-/// `ServerPlayer.sendSystemMessage`. Answers the command's result for the executor:
+/// Puts a finished Java command's replies where vanilla puts them: the originating source for
+/// `sendSuccess`/`sendFailure`, `system` (see [`system_message_route`]) for
+/// `source.sendSystemMessage`, a named player for a direct `ServerPlayer.sendSystemMessage`.
+/// A reply with no exact route goes to `on_unbridged` (counted) and is not sent. Answers the
+/// command's result for the executor:
 ///
 /// * `Command.run` returned: that `int`, as vanilla's executor result;
 /// * a `CommandSyntaxException`: a failure with its message, which the game sends as vanilla's
@@ -2737,18 +3122,41 @@ fn deliver(
     host: &mut dyn ServerHost,
     id: &str,
     usage: &str,
+    system: SystemRoute,
     outcome: CommandOutcome,
     messages: &[CommandMessage],
+    mut on_unbridged: impl FnMut(&str),
 ) -> Result<i32, Box<Text>> {
     for message in messages {
         let text = mod_text(&message.text);
-        if let MessageKind::Player(uuid) = message.kind
-            && let Some(player) = host.player(uuid)
-        {
-            let _ = player.tell(host, text);
-            continue;
+        // Each reply goes through the call that is vanilla's own method: `sendSuccess(text,
+        // broadcastToAdmins)` is `feedback` with the same flag (its `broadcast_to_admins` since
+        // 3d34bbe63d: `true` also tells operators and the log), `sendFailure` is `failure`
+        // (red, shown regardless of `sendCommandFeedback`), and a `sendSystemMessage` is a
+        // player's `tell` where vanilla's goes to a player.
+        match message.kind {
+            MessageKind::Success { broadcast } => {
+                let _ = host.commands().feedback(text, broadcast);
+            }
+            MessageKind::Failure => {
+                let _ = host.commands().failure(text);
+            }
+            MessageKind::System => match system {
+                SystemRoute::Silent => {}
+                SystemRoute::Player(player) => {
+                    let _ = player.tell(host, text);
+                }
+                SystemRoute::Unknown(reason) => on_unbridged(reason),
+            },
+            MessageKind::Player(uuid) => match host.player(uuid) {
+                Some(player) => {
+                    let _ = player.tell(host, text);
+                }
+                // Java holds that `ServerPlayer`; this host can't name it, and the source is
+                // not where Java sent the line.
+                None => on_unbridged("ServerPlayer.sendSystemMessage: the player is not on"),
+            },
         }
-        let _ = host.commands().feedback(text);
     }
     match outcome {
         CommandOutcome::Returned(result) => {
@@ -2800,6 +3208,18 @@ fn level_entry(host: &dyn Host, level: LevelRef) -> Option<FacadeLevel> {
     })
 }
 
+/// The loaded server levels (`MinecraftServer.getAllLevels`), Overworld first, from the levels
+/// service's visit. A service that cannot answer (no world) lists none, so every read that
+/// needs a level refuses instead of guessing one.
+pub(crate) fn server_levels(host: &dyn ServerHost) -> Vec<LevelRef> {
+    let mut levels = Vec::new();
+    let _ = host.levels().visit_levels(&mut |level| {
+        levels.push(level);
+        std::ops::ControlFlow::Continue(())
+    });
+    levels
+}
+
 /// The runtime's view of the command source.
 ///
 /// Every source's level is the fact the mod API names, and unknown when it names none. A
@@ -2811,7 +3231,7 @@ fn level_entry(host: &dyn Host, level: LevelRef) -> Option<FacadeLevel> {
 /// the level the host names for the player's entity, or unknown when it names none.
 fn runtime_source(source: &CommandSource, host: &dyn ServerHost) -> RuntimeSource {
     let level = source.permission().level();
-    let levels = host.levels().list_levels();
+    let levels = server_levels(host);
     let dimension_of = |key: DimensionKey| {
         levels
             .iter()
@@ -3106,10 +3526,30 @@ impl State {
             .chain(self.refused.iter())
     }
 
+    /// Bring each run jar's [`JarRow::counted_since_start`] up to date from its host, the one
+    /// counter every counted call lands in: the runtime's unmodelled host calls (entrypoints,
+    /// listeners, commands, game hooks, block uses, live menus, placements) and each bridge's
+    /// `note_unknown_game_hook` tag (`sunrise#live_menu:menu_slot_take_not_dispatched`, ...).
+    /// The log line and the report read the row, so both call this first.
+    fn sync_counted(&mut self) {
+        for jar in &mut self.jars {
+            jar.row.counted_since_start = counted_since(&jar.host, &jar.row.counted_baseline);
+        }
+    }
+
     /// Counters are per server: the jars ran once at the content phase, and a second world this
     /// process hosts starts its own report with zero callbacks and commands.
     fn reset_server(&mut self) {
+        let later_server = self.servers_started > 0;
+        self.servers_started = self.servers_started.saturating_add(1);
         for jar in &mut self.jars {
+            // A later server's report counts only its own calls; the first one's counts every
+            // call since the jar's start (nothing runs Java between the two but the game's
+            // content and command registration, whose calls belong in this report).
+            if later_server {
+                jar.row.counted_baseline = counted_by_name(&jar.host);
+            }
+            jar.row.counted_since_start.clear();
             jar.row.callbacks_ran = 0;
             jar.row.callbacks_failed = 0;
             jar.row.callback_unknown_host_calls = 0;
@@ -3128,6 +3568,7 @@ impl State {
             // start fresh.
             jar.host.forget_unknown_server_sound_streams();
         }
+        self.live_menus.reset_server();
         self.leavers.clear();
     }
 }
@@ -3173,9 +3614,42 @@ struct JarRow {
     game_hooks: game_hooks::Tally,
     /// Block-use hooks (`use_item_on` / `use_without_item`) and `openMenu` bridge outcomes (`block_use.rs`).
     block_use: block_use::Tally,
+    /// The jar host's counted calls by name when its start finished (`unknown_host_calls` is
+    /// their total): what the verdict read.
+    counted_at_start: BTreeMap<String, usize>,
+    /// The host's counted calls by name the current server counts from: the start's, or a later
+    /// server's own start ([`State::reset_server`]).
+    counted_baseline: BTreeMap<String, usize>,
+    /// Every call counted since then, by name ([`State::sync_counted`]): the bridges' too,
+    /// whose own tallies (`block_use`, `callbacks`) count only some.
+    counted_since_start: BTreeMap<String, usize>,
+}
+
+/// A host's counted calls by name.
+fn counted_by_name(host: &StdHost) -> BTreeMap<String, usize> {
+    host.unknown_host_calls().into_iter().collect()
+}
+
+/// The calls `host` counted since `baseline` (a snapshot of [`counted_by_name`]), by name.
+fn counted_since(host: &StdHost, baseline: &BTreeMap<String, usize>) -> BTreeMap<String, usize> {
+    host.unknown_host_calls()
+        .into_iter()
+        .filter_map(|(name, count)| {
+            let since = count.saturating_sub(baseline.get(&name).copied().unwrap_or(0));
+            (since > 0).then_some((name, since))
+        })
+        .collect()
 }
 
 impl JarRow {
+    /// The jar's start is over (its entrypoints, then its loading stages): what its host counted
+    /// so far is the start's, and the first server counts from here.
+    pub(crate) fn start_counting(&mut self, host: &StdHost) {
+        self.counted_at_start = counted_by_name(host);
+        self.counted_baseline = self.counted_at_start.clone();
+        self.counted_since_start.clear();
+    }
+
     fn refused(file: &str, id: String, reason: String) -> Self {
         Self {
             file: file.to_owned(),
@@ -3199,6 +3673,9 @@ impl JarRow {
             content_skipped: BTreeMap::new(),
             game_hooks: game_hooks::Tally::default(),
             block_use: block_use::Tally::default(),
+            counted_at_start: BTreeMap::new(),
+            counted_baseline: BTreeMap::new(),
+            counted_since_start: BTreeMap::new(),
         }
     }
 
@@ -3206,17 +3683,41 @@ impl JarRow {
     /// the entrypoint's (Fabric's and NeoForge's own loaders do not fail a load for a listener
     /// that throws); the summary is what the log line and the report show, so a jar with failing
     /// listeners never reads as an unqualified clean run.
+    ///
+    /// A failed block use or live-menu call, and any call counted since the start (a bridge's
+    /// tag or an unmodelled host call: a live menu's `Level#getRandom()`), qualify it the same
+    /// way, so a jar that leaned on something it couldn't know never reads `ran-clean` alone.
     fn summary(&self) -> String {
-        if self.callbacks_failed == 0 {
-            return self.verdict.to_owned();
-        }
-        let failures = self.callbacks_failed;
-        let noun = if failures == 1 {
-            "listener failure"
-        } else {
-            "listener failures"
+        let plural = |count: usize, one: &str, many: &str| {
+            format!("{count} {}", if count == 1 { one } else { many })
         };
-        format!("{}, {failures} {noun}", self.verdict)
+        let mut summary = self.verdict.to_owned();
+        if self.callbacks_failed > 0 {
+            summary.push_str(", ");
+            summary.push_str(&plural(
+                self.callbacks_failed,
+                "listener failure",
+                "listener failures",
+            ));
+        }
+        if self.block_use.uses_failed > 0 {
+            summary.push_str(", ");
+            summary.push_str(&plural(
+                self.block_use.uses_failed,
+                "block-use/menu failure",
+                "block-use/menu failures",
+            ));
+        }
+        let counted: usize = self.counted_since_start.values().sum();
+        if counted > 0 {
+            summary.push_str(", ");
+            summary.push_str(&plural(
+                counted,
+                "counted call since start",
+                "counted calls since start",
+            ));
+        }
+        summary
     }
 
     fn json(&self) -> serde_json::Value {
@@ -3245,6 +3746,13 @@ impl JarRow {
             "entity_interact_try_empty_hand": self.entity_interact_try_empty_hand,
             "game_hooks": self.game_hooks.json(),
             "block_use": self.block_use.json(),
+            // By name: the start's (`unknown_host_call_count` above is their total) and every
+            // one since, whichever bridge or runtime path counted it.
+            "counted": {
+                "at_start": self.counted_at_start,
+                "since_start": self.counted_since_start,
+                "since_start_count": self.counted_since_start.values().sum::<usize>(),
+            },
             "content": {
                 "blocks": self.content_blocks,
                 "items": self.content_items,
@@ -3270,6 +3778,13 @@ impl std::fmt::Display for JarRow {
         if let Some(reason) = &self.reason {
             write!(f, ", reason: {reason}")?;
         }
+        if !self.counted_since_start.is_empty() {
+            f.write_str("; counted since start:")?;
+            for (index, (name, count)) in self.counted_since_start.iter().enumerate() {
+                let separator = if index == 0 { " " } else { ", " };
+                write!(f, "{separator}{name} x{count}")?;
+            }
+        }
         f.write_str(")")
     }
 }
@@ -3294,7 +3809,14 @@ pub(crate) fn jar_id(jar: &NativeJar, file: &str) -> String {
 /// runs inside [`caught`], so an interpreter panic is that stage failing like any other error,
 /// never a crashed game. The jar is refused only when every stage failed; a partial run is
 /// `ran-partial` and its `reason` names the failed stages.
+///
+/// `load_jar` is a game of this jar alone: a loader with several jars seeds them all with
+/// [`prepare_jar`], runs the game's bootstrap over all of them at once with [`bootstrap_jars`]
+/// (Mixin's callbacks into game classes' static initializers: one global order, before any jar's
+/// entrypoint), and only then runs each with [`run_prepared`].
 // The `Err` is the refused jar's report row, built once per jar at load: boxing it buys nothing.
+// The game loads every jar at once (`content::State::ensure_loaded`); a one-jar game is the tests'.
+#[cfg(test)]
 #[allow(clippy::result_large_err)]
 fn load_jar(
     file: String,
@@ -3303,6 +3825,51 @@ fn load_jar(
     imc: &runtime::neoforge_imc::ImcBus,
     game_version: Option<&str>,
 ) -> Result<LoadedJar, JarRow> {
+    let mut prepared = [prepare_jar(file, jar, links, imc, game_version)?];
+    let boot = bootstrap_jars(&mut prepared);
+    let [prepared] = prepared;
+    run_prepared(prepared, boot.as_deref())
+}
+
+/// A jar whose host is seeded and linked, before the game's bootstrap and its entrypoints.
+pub(crate) struct PreparedJar {
+    file: String,
+    id: String,
+    jar: Arc<NativeJar>,
+    host: StdHost,
+}
+
+/// Runs the game's bootstrap Mixin callbacks of every prepared jar in one pass
+/// (`runtime::run_bootstrap_injectors`), each on its own host. `Some` is the callback that threw:
+/// the game does not start, so no jar may run an entrypoint ([`run_prepared`] refuses each).
+pub(crate) fn bootstrap_jars(prepared: &mut [PreparedJar]) -> Option<String> {
+    let outcome = caught("bootstrap Mixin callbacks", || {
+        let mut units: Vec<runtime::BootstrapUnit<'_>> = prepared
+            .iter_mut()
+            .map(|jar| runtime::BootstrapUnit {
+                runner: jar.jar.as_ref(),
+                host: &mut jar.host,
+                sources: vec![jar.jar.as_ref()],
+            })
+            .collect();
+        runtime::run_bootstrap_injectors(&mut units, &runtime::ExecutionBudget::within(JAR_BUDGET))
+    });
+    match outcome {
+        Ok(failures) => failures.into_iter().next(),
+        Err(panic) => Some(format!("bootstrap Mixin callbacks panicked: {panic}")),
+    }
+}
+
+/// Seeds one jar's host (its game version, its nested jars, the IMC bus) and links its
+/// dependencies, refusing the jar when it has no server entrypoint or cannot be seeded.
+#[allow(clippy::result_large_err)]
+pub(crate) fn prepare_jar(
+    file: String,
+    jar: Arc<NativeJar>,
+    links: &[(String, Arc<NativeJar>)],
+    imc: &runtime::neoforge_imc::ImcBus,
+    game_version: Option<&str>,
+) -> Result<PreparedJar, JarRow> {
     let id = jar_id(&jar, &file);
     let entrypoints = jar.role_entrypoints(false);
     if entrypoints.is_empty() {
@@ -3315,7 +3882,7 @@ fn load_jar(
     }
     // The game's own version, when it gave one, answers `minecraft`'s container and
     // `DetectedVersion` (`State::ensure_loaded`).
-    let mut seed = StdHost::new().with_environment_type("SERVER");
+    let mut seed = StdHost::with_counted_history().with_environment_type("SERVER");
     if let Some(version) = game_version {
         seed = seed.with_game_version(version);
     }
@@ -3336,11 +3903,35 @@ fn load_jar(
             ));
         }
     }
+    Ok(PreparedJar {
+        file,
+        id,
+        jar,
+        host,
+    })
+}
+
+/// Runs a prepared jar's server entrypoints (see [`load_jar`]) once the game's bootstrap ran
+/// ([`bootstrap_jars`]). `boot` is the bootstrap's failure, if any: the game did not start, so
+/// the jar runs nothing and is refused with that reason, whichever jar's callback threw.
+#[allow(clippy::result_large_err)]
+pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<LoadedJar, JarRow> {
+    let PreparedJar {
+        file,
+        id,
+        jar,
+        mut host,
+    } = prepared;
+    let entrypoints = jar.role_entrypoints(false);
     let mut calls = 0;
     let mut ran = 0;
-    let mut failures = Vec::new();
     let mut failed_classes = Vec::new();
-    for (kind, entry) in &entrypoints {
+    let mut failures: Vec<String> = boot
+        .map(|failure| format!("the game did not start: {failure}"))
+        .into_iter()
+        .collect();
+    let booted = failures.is_empty();
+    for (kind, entry) in entrypoints.iter().filter(|_| booted) {
         if let Some(adapter) = entry.adapter.as_deref() {
             failures.push(format!(
                 "{}: entrypoint adapter {adapter} is not supported by the native path",
@@ -3415,6 +4006,9 @@ fn load_jar(
             content_skipped: BTreeMap::new(),
             game_hooks: game_hooks::Tally::default(),
             block_use: block_use::Tally::default(),
+            counted_at_start: BTreeMap::new(),
+            counted_baseline: BTreeMap::new(),
+            counted_since_start: BTreeMap::new(),
         });
     }
     let unknown = host.unknown_host_call_count();
@@ -3446,6 +4040,9 @@ fn load_jar(
             content_skipped: BTreeMap::new(),
             game_hooks: game_hooks::Tally::default(),
             block_use: block_use::Tally::default(),
+            counted_at_start: BTreeMap::new(),
+            counted_baseline: BTreeMap::new(),
+            counted_since_start: BTreeMap::new(),
         },
         jar,
         host,
@@ -3461,6 +4058,7 @@ fn load_jar(
     })
     .map(|mut loaded| {
         loaded.row.game_hooks = tally;
+        loaded.row.start_counting(&loaded.host);
         loaded
     })
 }
@@ -3490,33 +4088,54 @@ fn report_json(state: &State, client: &client::State) -> serde_json::Value {
     })
 }
 
+/// Write the report to `config/horizon_java/java-runtime.json` in the game's config folder
+/// (`ConfigHost::config_dir`, NeoForge's `FMLPaths.CONFIGDIR`). The SDK's config-file service
+/// is gone: mods write their own files there with `std::fs`, creating the folder themselves.
 fn write_report(
     host: &dyn Host,
-    state: &State,
+    state: &mut State,
     client: &client::State,
-) -> Result<String, ConfigFileError> {
-    let path = ConfigPath::new(REPORT)?;
+) -> std::io::Result<String> {
+    let path = host.config_dir().join(REPORT);
+    state.sync_counted();
     let report = report_json(state, client);
     let mut bytes = serde_json::to_vec_pretty(&report).unwrap_or_default();
     bytes.push(b'\n');
-    host.config_files().write(&path, &bytes)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, &bytes)?;
     Ok(format!("config/{REPORT}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mod_api::{
-        ConfigEntry, ConfigFileError, ConfigFiles, ConfigPath, Dist, EntityRef, Identifier,
-        PermissionLevel, WorldEpoch,
-    };
-    use std::path::PathBuf;
+    use mod_api::{Dist, EntityRef, Identifier, PermissionLevel, WorldEpoch};
+    use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
-    static REPORT_BYTES: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
+    /// The test host's `config/` folder: one per test process, so the report the code under
+    /// test writes there with `std::fs` is read back from disk.
+    fn report_config_dir() -> &'static Path {
+        static DIR: OnceLock<PathBuf> = OnceLock::new();
+        DIR.get_or_init(|| {
+            std::env::temp_dir()
+                .join(format!("horizon-java-report-test-{}", std::process::id()))
+                .join("config")
+        })
+    }
 
-    fn report_bytes() -> &'static Mutex<Option<Vec<u8>>> {
-        REPORT_BYTES.get_or_init(|| Mutex::new(None))
+    /// Remove the report a previous test wrote.
+    fn clear_report() {
+        let _ = std::fs::remove_file(report_config_dir().join(REPORT));
+    }
+
+    /// The report as written, parsed.
+    fn read_report() -> serde_json::Value {
+        let bytes =
+            std::fs::read(report_config_dir().join(REPORT)).expect("the report was written");
+        serde_json::from_slice(&bytes).unwrap()
     }
 
     /// The tests that read `REPORT_BYTES` back hold this for their whole run: each clears the
@@ -3528,37 +4147,6 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-
-    struct ReportFiles;
-    impl ConfigFiles for ReportFiles {
-        fn read(&self, _file: &ConfigPath) -> Result<Vec<u8>, ConfigFileError> {
-            report_bytes()
-                .lock()
-                .unwrap()
-                .clone()
-                .ok_or(ConfigFileError::NotFound)
-        }
-        fn write(&self, _file: &ConfigPath, bytes: &[u8]) -> Result<(), ConfigFileError> {
-            *report_bytes().lock().unwrap() = Some(bytes.to_vec());
-            Ok(())
-        }
-        fn list(
-            &self,
-            _folder: &ConfigPath,
-            _after: Option<&str>,
-            _limit: u32,
-        ) -> Result<Vec<ConfigEntry>, ConfigFileError> {
-            Ok(Vec::new())
-        }
-        fn stat(&self, _path: &ConfigPath) -> Result<Option<mod_api::ConfigStat>, ConfigFileError> {
-            Ok(None)
-        }
-        fn remove(&self, _file: &ConfigPath) -> Result<bool, ConfigFileError> {
-            Ok(report_bytes().lock().unwrap().take().is_some())
-        }
-    }
-
-    static REPORT_FILES: ReportFiles = ReportFiles;
 
     struct ReportHost;
     impl Host for ReportHost {}
@@ -3575,12 +4163,8 @@ mod tests {
         fn on(&self, _mod_id: &str) -> bool {
             true
         }
-        fn setting(&self, _mod_id: &str, _key: &str) -> Option<String> {
-            None
-        }
-        fn set_setting(&self, _mod_id: &str, _key: &str, _value: &str) {}
-        fn config_files(&self) -> &'static dyn ConfigFiles {
-            &REPORT_FILES
+        fn config_dir(&self) -> &Path {
+            report_config_dir()
         }
         fn dimension(&self) -> &'static str {
             "minecraft:overworld"
@@ -3594,18 +4178,6 @@ mod tests {
     }
     impl mod_api::prelude::ConfigClientHost for ReportHost {
         fn translate(&self, _key: &str) -> Option<String> {
-            None
-        }
-        fn setting_bool(&self, _key: &str) -> Option<bool> {
-            None
-        }
-        fn setting_choice(&self, _key: &str) -> Option<u32> {
-            None
-        }
-        fn setting_f64(&self, _key: &str) -> Option<f64> {
-            None
-        }
-        fn setting_color(&self, _key: &str) -> Option<u32> {
             None
         }
     }
@@ -3622,7 +4194,7 @@ mod tests {
     #[test]
     fn client_setup_leave_rejoin_stop_and_second_setup_keep_one_listener() {
         let _serial = report_test_guard();
-        *report_bytes().lock().unwrap() = None;
+        clear_report();
         let java = HorizonJava::default();
         install_client_fixture(&java);
         let mut host = ReportHost;
@@ -3640,8 +4212,7 @@ mod tests {
         java.on_client_stopping(&mut host);
         assert_eq!(java.lock_client().resident_count(), 0);
         assert!(!java.lock_client().world_loaded());
-        let report: serde_json::Value =
-            serde_json::from_slice(report_bytes().lock().unwrap().as_ref().unwrap()).unwrap();
+        let report = read_report();
         assert_eq!(report["client_jars"].as_array().unwrap().len(), 1);
         java.on_client_setup();
         let client = java.lock_client();
@@ -3652,14 +4223,13 @@ mod tests {
     #[test]
     fn client_stages_run_and_persist_success_failure_counters() {
         let _serial = report_test_guard();
-        *report_bytes().lock().unwrap() = None;
+        clear_report();
         let java = HorizonJava::default();
         install_client_fixture(&java);
         let mut host = ReportHost;
         java.on_client_setup();
         java.on_client_stopping(&mut host);
-        let report: serde_json::Value =
-            serde_json::from_slice(report_bytes().lock().unwrap().as_ref().unwrap()).unwrap();
+        let report = read_report();
         let row = &report["client_jars"][0];
         assert_eq!(row["verdict"], "ran-partial");
         assert_eq!(row["client"]["entrypoints_ran"], 2);
@@ -4414,6 +4984,7 @@ mod tests {
             damage_type: "minecraft:player_attack",
             causing: 3,
             direct: 3,
+            direct_type: Some("minecraft:player"),
             position: None,
         };
         // A fresh hit has an original and nothing else set, so the context takes the base from
@@ -4765,6 +5336,9 @@ mod tests {
     struct PlacementTestLevel {
         by_state: std::collections::HashMap<BlockState, String>,
         by_id: BTreeMap<String, BlockState>,
+        /// Every `state_with_property` call, in order: the test states carry no properties, so
+        /// this is how a test sees which ones the answer set.
+        properties: std::cell::RefCell<Vec<(String, String)>>,
     }
 
     impl PlacementTestLevel {
@@ -4779,7 +5353,15 @@ mod tests {
                 by_state.insert(state, id.to_owned());
                 by_id.insert(id.to_owned(), state);
             }
-            Self { by_state, by_id }
+            Self {
+                by_state,
+                by_id,
+                properties: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        fn take_properties(&self) -> Vec<(String, String)> {
+            std::mem::take(&mut *self.properties.borrow_mut())
         }
 
         fn state_of(&self, id: &str) -> BlockState {
@@ -4805,12 +5387,17 @@ mod tests {
         fn state_with_property(
             &self,
             state: BlockState,
-            _key: &str,
-            _value: &str,
+            key: &str,
+            value: &str,
         ) -> Option<BlockState> {
+            self.properties
+                .borrow_mut()
+                .push((key.to_owned(), value.to_owned()));
             Some(state)
         }
     }
+
+    static PLACEMENT_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     fn build_placement_test_state() -> State {
         use std::io::Write;
@@ -4839,7 +5426,11 @@ mod tests {
             ),
             (
                 "net/minecraft/world/item/context/BlockPlaceContext.java",
-                "package net.minecraft.world.item.context; import net.minecraft.core.Direction; public class BlockPlaceContext { public Direction getHorizontalDirection(){return null;} public Direction getClickedFace(){return null;} public boolean isSecondaryUseActive(){return false;} }",
+                "package net.minecraft.world.item.context; import net.minecraft.core.Direction; import net.minecraft.world.entity.player.Player; public class BlockPlaceContext { public Direction getHorizontalDirection(){return null;} public Direction getClickedFace(){return null;} public boolean isSecondaryUseActive(){return false;} public Player getPlayer(){return null;} public Direction getNearestLookingVerticalDirection(){return null;} public boolean replacingClickedOnBlock(){return false;} public boolean canPlace(){return false;} }",
+            ),
+            (
+                "net/minecraft/world/entity/player/Player.java",
+                "package net.minecraft.world.entity.player; public class Player { public boolean isCreative(){return false;} }",
             ),
             (
                 "net/minecraft/world/level/block/Block.java",
@@ -4847,7 +5438,7 @@ mod tests {
             ),
             (
                 "net/minecraft/world/level/block/Blocks.java",
-                "package net.minecraft.world.level.block; public final class Blocks { public static final Block STONE = null; }",
+                "package net.minecraft.world.level.block; public final class Blocks { public static final Block STONE = null; public static final Block DIRT = null; public static final Block GRANITE = null; public static final Block DIORITE = null; }",
             ),
             (
                 "demoprobe/StoneBlock.java",
@@ -4869,16 +5460,44 @@ mod tests {
                 "demoprobe/RefusingBlock.java",
                 "package demoprobe; import net.minecraft.core.Direction; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.BlockState; public class RefusingBlock extends Block { @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return c.getClickedFace() == Direction.DOWN ? null : defaultBlockState(); } }",
             ),
+            // One block per placer-dependent `BlockPlaceContext` question, each answering a
+            // different vanilla block for each answer it can get (no enum `switch`, which would
+            // need a synthetic `$1` class in the jar).
+            (
+                "demoprobe/HorizontalBlock.java",
+                "package demoprobe; import net.minecraft.core.Direction; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.BlockState; public class HorizontalBlock extends Block { @Override public BlockState getStateForPlacement(BlockPlaceContext c) { Direction d = c.getHorizontalDirection(); if (d == Direction.NORTH) return Blocks.STONE.defaultBlockState(); if (d == Direction.SOUTH) return Blocks.DIRT.defaultBlockState(); if (d == Direction.EAST) return Blocks.GRANITE.defaultBlockState(); if (d == Direction.WEST) return Blocks.DIORITE.defaultBlockState(); return null; } }",
+            ),
+            (
+                "demoprobe/PlayerProbeBlock.java",
+                "package demoprobe; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.BlockState; public class PlayerProbeBlock extends Block { @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return c.getPlayer() == null ? Blocks.DIRT.defaultBlockState() : Blocks.STONE.defaultBlockState(); } }",
+            ),
+            (
+                "demoprobe/PlayerCallBlock.java",
+                "package demoprobe; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.BlockState; public class PlayerCallBlock extends Block { @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return c.getPlayer().isCreative() ? Blocks.STONE.defaultBlockState() : defaultBlockState(); } }",
+            ),
+            (
+                "demoprobe/VerticalBlock.java",
+                "package demoprobe; import net.minecraft.core.Direction; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.BlockState; public class VerticalBlock extends Block { @Override public BlockState getStateForPlacement(BlockPlaceContext c) { return c.getNearestLookingVerticalDirection() == Direction.UP ? Blocks.STONE.defaultBlockState() : Blocks.DIRT.defaultBlockState(); } }",
+            ),
+            (
+                "demoprobe/ReplaceBlock.java",
+                "package demoprobe; import net.minecraft.world.item.context.BlockPlaceContext; import net.minecraft.world.level.block.*; import net.minecraft.world.level.block.state.BlockState; public class ReplaceBlock extends Block { @Override public BlockState getStateForPlacement(BlockPlaceContext c) { if (c.replacingClickedOnBlock()) return c.canPlace() ? Blocks.STONE.defaultBlockState() : Blocks.GRANITE.defaultBlockState(); return c.canPlace() ? Blocks.DIRT.defaultBlockState() : Blocks.DIORITE.defaultBlockState(); } }",
+            ),
             (
                 "demoprobe/Main.java",
-                "package demoprobe; import net.minecraft.core.Registry; import net.minecraft.core.registries.BuiltInRegistries; import net.minecraft.resources.Identifier; public final class Main { public void onInitialize() { Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"stone_placer\"), new StoneBlock()); Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"unregistered_placer\"), new UnregisteredBlock()); Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"missing_in_engine\"), MissingEngineBlock.TARGET); Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"missing_engine_placer\"), new MissingEngineBlock()); Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"player_dep\"), new PlayerDependentBlock()); Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"refusing\"), new RefusingBlock()); } }",
+                "package demoprobe; import net.minecraft.core.Registry; import net.minecraft.core.registries.BuiltInRegistries; import net.minecraft.resources.Identifier; public final class Main { public void onInitialize() { Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"stone_placer\"), new StoneBlock()); Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"unregistered_placer\"), new UnregisteredBlock()); Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"missing_in_engine\"), MissingEngineBlock.TARGET); Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"missing_engine_placer\"), new MissingEngineBlock()); Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"player_dep\"), new PlayerDependentBlock()); Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"refusing\"), new RefusingBlock()); Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"horizontal\"), new HorizontalBlock()); Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"player_probe\"), new PlayerProbeBlock()); Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"player_call\"), new PlayerCallBlock()); Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"vertical\"), new VerticalBlock()); Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"demo\", \"replace\"), new ReplaceBlock()); } }",
             ),
         ];
 
         let root = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
-            .join(format!("horizon-java-mod-placement-{}", std::process::id()));
+            .join(format!(
+                "horizon-java-mod-placement-{}-{}",
+                std::process::id(),
+                // Several tests build this jar at once: each gets its own folder.
+                PLACEMENT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
         let _ = std::fs::remove_dir_all(&root);
         let (src, classes) = (root.join("src"), root.join("classes"));
         let mut paths = Vec::new();
@@ -4915,6 +5534,11 @@ mod tests {
             "MissingEngineBlock",
             "PlayerDependentBlock",
             "RefusingBlock",
+            "HorizontalBlock",
+            "PlayerProbeBlock",
+            "PlayerCallBlock",
+            "VerticalBlock",
+            "ReplaceBlock",
         ] {
             let path = classes.join(format!("demoprobe/{name}.class"));
             zip.start_file(format!("demoprobe/{name}.class"), options)
@@ -4946,6 +5570,89 @@ mod tests {
             jars: vec![loaded],
             ..State::default()
         }
+    }
+
+    /// #659's placement part never reached a baked package's block (BUGS-3d34 #1: Runes' altar
+    /// always placed `facing=north`): `register_placement_parts` accepted only this mod's own
+    /// namespaces, where `register_block_parts` also accepts an installed content package's.
+    ///
+    /// This runs the mod's real `Hooks::register` through the mod API's parts fixture (Sunrise's
+    /// own registrar and installation) with the package inventory a baked jar has in game:
+    /// `horizon_java` (code, its own namespace only) and the jar's `demo` content package. The
+    /// installation then has a `state_for_placement` part (the only part of this mod that
+    /// answers that hook), and every jar block was requested from the game's block keys; without
+    /// the content package (a jar nothing declares) it has none. The answer the part gives for a
+    /// placement is `answer_state_for_placement_places_vanilla_stone_and_rejects_unregistered_or_unknown`'s.
+    #[test]
+    fn register_attaches_the_placement_part_to_a_baked_packages_blocks() {
+        use crate::content::MOD_ID;
+        use mod_api::{HookId, ModEntry, PackageInfo, PackageKind, Side};
+        let package = |id: &str, kind: PackageKind| {
+            PackageInfo::new(
+                id.to_owned(),
+                "1".to_owned(),
+                kind,
+                Side::Both,
+                vec![id.to_owned()],
+                vec![],
+            )
+        };
+        let register = |packages: Vec<PackageInfo>| {
+            let state = build_placement_test_state();
+            let blocks: Vec<String> = state.jars[0]
+                .host
+                .registrations()
+                .iter()
+                .filter(|entry| entry.registry == "minecraft:block")
+                .map(|entry| entry.id.clone())
+                .collect();
+            assert!(
+                blocks.iter().all(|id| id.starts_with("demo:")),
+                "{blocks:?}"
+            );
+            let java = HorizonJava::default();
+            {
+                let mut guard = java.state.lock().unwrap();
+                *guard = state;
+                // The jars ran at the content phase already; `register` reads no folder.
+                guard.loaded = true;
+            }
+            let mods: mod_api::Mods = vec![ModEntry::new(MOD_ID, Box::new(java))].into();
+            mod_api::__private::with_test_package_inventory(packages, || {
+                mod_api::testing::with_mods(mods.clone(), || {
+                    mod_api::__private::part_tests::install_parts_fixture(&mods)
+                        .expect("install the parts");
+                    let requested = blocks
+                        .iter()
+                        .filter(|id| {
+                            mod_api::__private::parts_installation::requested_block_key(id)
+                                .is_some()
+                        })
+                        .count();
+                    (
+                        mod_api::__private::has_part_hook(HookId::StateForPlacement),
+                        mod_api::__private::has_part_hook(HookId::UseWithoutItem),
+                        requested,
+                        blocks.len(),
+                    )
+                })
+            })
+        };
+        // Baked: the `demo` package declares the jar's content, and this mod runs it.
+        let (placement, block_use, requested, blocks) = register(vec![
+            package(MOD_ID, PackageKind::Code),
+            package("demo", PackageKind::Content),
+        ]);
+        assert!(placement, "the placement part is installed");
+        assert!(block_use, "the block-use part is installed");
+        assert_eq!(requested, blocks);
+        // Nothing declares `demo`: Sunrise would refuse its keys, so neither part attaches.
+        let (placement, block_use, requested, _) = register(vec![
+            package(MOD_ID, PackageKind::Code),
+            package("other", PackageKind::Content),
+        ]);
+        assert!(!placement && !block_use);
+        assert_eq!(requested, 0);
     }
 
     #[test]
@@ -5016,22 +5723,605 @@ mod tests {
         assert_eq!(refused, Some(None));
         assert_eq!(state.jars[0].host.unknown_host_call_count(), 0);
 
-        // 5. Player-dependent placement (`isSecondaryUseActive`) counts under `Placer::Unknown`
-        //    and refuses to guess a state (`None`).
-        let unknown = answer_state_for_placement_snapshot(
+        // 5. Player-dependent placement (`isSecondaryUseActive`) reads the source's sneak state
+        //    since `state_for_placement` v4 carries it: `PlacementContext::new` is a player who
+        //    isn't sneaking (the block's own default state), and a sneaking one gets stone.
+        let standing = answer_state_for_placement_snapshot(
             &mut state,
             LevelSide::Server(&level),
             player_dep,
             &ctx_up,
         );
-        assert_eq!(unknown, None);
+        assert_eq!(standing, Some(Some(player_dep)));
+        let sneaking = answer_state_for_placement_snapshot(
+            &mut state,
+            LevelSide::Server(&level),
+            player_dep,
+            &player_placement(0.0, 0.0, true),
+        );
+        assert_eq!(sneaking, Some(Some(stone)));
+        assert_eq!(state.jars[0].host.unknown_host_call_count(), 0);
+        assert_eq!(state.jars[0].row.callback_unknown_host_calls, 0);
+
+        // 6. Each placement's `BlockPlaceContext` snapshot ended with its call (#635): six
+        //    placements, a refusal among them, leave the jar's host holding no context and no
+        //    direction array.
+        assert_eq!(state.jars[0].host.block_place_context_count(), 0);
+        assert_eq!(state.jars[0].host.placement_array_count(), 0);
+    }
+
+    /// A player's placement at (1, 2, 3) clicking the top of the block below, as
+    /// `BlockItem.place` hands it to the hook.
+    fn player_placement(yaw: f32, pitch: f32, sneaking: bool) -> mod_api::PlacementContext {
+        let mut context = mod_api::PlacementContext::new(
+            mod_api::BlockPos::new(1, 2, 3),
+            mod_api::Direction::Up,
+            None,
+        );
+        context.source = mod_api::PlacementSource::Player {
+            yaw,
+            pitch,
+            sneaking,
+        };
+        context
+    }
+
+    /// A `DirectionalPlaceContext` placement (a dispenser) at (1, 2, 3) along `direction`, with
+    /// the `replace_clicked` Sunrise settled from the clicked block (its `canPlace()`).
+    fn directional_placement(
+        direction: mod_api::Direction,
+        replace_clicked: bool,
+    ) -> mod_api::PlacementContext {
+        let mut context = mod_api::PlacementContext::directional(
+            mod_api::BlockPos::new(1, 2, 3),
+            direction,
+            mod_api::Direction::Up,
+            None,
+        );
+        context.replace_clicked = replace_clicked;
+        context
+    }
+
+    #[test]
+    fn placement_source_maps_player_and_directional_contexts_to_the_java_placer() {
+        let mut state = build_placement_test_state();
+        let level = PlacementTestLevel::new(&[
+            ("minecraft:stone", 1),
+            ("minecraft:dirt", 7),
+            ("minecraft:granite", 8),
+            ("minecraft:diorite", 9),
+            ("demo:player_dep", 5),
+            ("demo:horizontal", 10),
+            ("demo:player_probe", 11),
+            ("demo:player_call", 12),
+            ("demo:vertical", 13),
+            ("demo:replace", 14),
+        ]);
+        let [stone, dirt, granite, diorite] = [
+            "minecraft:stone",
+            "minecraft:dirt",
+            "minecraft:granite",
+            "minecraft:diorite",
+        ]
+        .map(|id| level.state_of(id));
+        let mut place = |block: &str, context: &mod_api::PlacementContext| {
+            answer_state_for_placement_snapshot(
+                &mut state,
+                LevelSide::Server(&level),
+                level.state_of(block),
+                context,
+            )
+        };
+        use mod_api::Direction::{Down, East, North, South, Up, West};
+
+        // `getHorizontalDirection`: a player's `Direction.fromYRot(yaw)` (yaw 0 faces south);
+        // a `DirectionalPlaceContext`'s own direction, or NORTH for a vertical one (its
+        // override).
+        for (context, expected) in [
+            (player_placement(0.0, 0.0, false), dirt),
+            (player_placement(90.0, 0.0, false), diorite),
+            (player_placement(180.0, 0.0, false), stone),
+            (player_placement(-90.0, 0.0, false), granite),
+            (player_placement(-135.0, 80.0, false), granite),
+            (directional_placement(East, true), granite),
+            (directional_placement(West, true), diorite),
+            (directional_placement(South, true), dirt),
+            (directional_placement(North, true), stone),
+            (directional_placement(Up, true), stone),
+            (directional_placement(Down, true), stone),
+        ] {
+            assert_eq!(
+                place("demo:horizontal", &context),
+                Some(Some(expected)),
+                "{:?}",
+                context.source
+            );
+        }
+
+        // `getPlayer() == null` only for a directional context.
+        assert_eq!(
+            place("demo:player_probe", &player_placement(0.0, 0.0, false)),
+            Some(Some(stone))
+        );
+        assert_eq!(
+            place("demo:player_probe", &directional_placement(South, true)),
+            Some(Some(dirt))
+        );
+
+        // `isSecondaryUseActive` is the player's sneak state, and always false for a
+        // `DirectionalPlaceContext`.
+        assert_eq!(
+            place("demo:player_dep", &player_placement(0.0, 0.0, true)),
+            Some(Some(stone))
+        );
+        assert_eq!(
+            place("demo:player_dep", &directional_placement(South, true)),
+            Some(Some(level.state_of("demo:player_dep")))
+        );
+
+        // `getNearestLookingVerticalDirection`: UP for a player looking up (negative pitch),
+        // DOWN otherwise.
+        assert_eq!(
+            place("demo:vertical", &player_placement(0.0, -30.0, false)),
+            Some(Some(stone))
+        );
+        assert_eq!(
+            place("demo:vertical", &player_placement(0.0, 30.0, false)),
+            Some(Some(dirt))
+        );
+
+        // `replacingClickedOnBlock` / `canPlace`: a player's context keeps the value it was built
+        // with and was admitted by `canPlace()`; a directional context answers both with
+        // `canPlace()`, which Sunrise settled from the clicked block into `replace_clicked`.
+        let mut replacing = player_placement(0.0, 0.0, false);
+        replacing.replace_clicked = true;
+        assert_eq!(place("demo:replace", &replacing), Some(Some(stone)));
+        assert_eq!(
+            place("demo:replace", &player_placement(0.0, 0.0, false)),
+            Some(Some(dirt))
+        );
+        assert_eq!(
+            place("demo:replace", &directional_placement(South, true)),
+            Some(Some(stone))
+        );
+        assert_eq!(
+            place("demo:replace", &directional_placement(South, false)),
+            Some(Some(diorite))
+        );
+        drop(place);
+        assert_eq!(state.jars[0].host.unknown_host_call_count(), 0);
+
+        // A `DirectionalPlaceContext` has no player, so `getNearestLookingVerticalDirection`
+        // throws vanilla's NullPointerException (Sunrise's `PlacementStateError::NoVerticalLook`
+        // for its own blocks). It escapes `getStateForPlacement`, and the placement is refused
+        // as vanilla's throw leaves it: no block, stack kept, nothing counted.
+        let vertical = level.state_of("demo:vertical");
+        for direction in [Down, Up, North, South, West, East] {
+            assert_eq!(
+                answer_state_for_placement_snapshot(
+                    &mut state,
+                    LevelSide::Server(&level),
+                    vertical,
+                    &directional_placement(direction, true),
+                ),
+                Some(None),
+                "{direction:?}"
+            );
+        }
+        // The same for `getPlayer().isCreative()` with no player.
+        let player_call = level.state_of("demo:player_call");
+        assert_eq!(
+            answer_state_for_placement_snapshot(
+                &mut state,
+                LevelSide::Server(&level),
+                player_call,
+                &directional_placement(South, true),
+            ),
+            Some(None)
+        );
+        assert_eq!(state.jars[0].host.unknown_host_call_count(), 0);
+
+        // The hook names no `PlayerRef`, so the player `getPlayer()` answers is opaque: a call on
+        // it is counted, and the placement is left unclaimed rather than answered from a guess.
+        assert_eq!(
+            answer_state_for_placement_snapshot(
+                &mut state,
+                LevelSide::Server(&level),
+                player_call,
+                &player_placement(0.0, 0.0, false),
+            ),
+            None
+        );
         assert_eq!(state.jars[0].host.unknown_host_call_count(), 1);
         assert_eq!(state.jars[0].row.callback_unknown_host_calls, 1);
 
-        // 6. Each placement's `BlockPlaceContext` snapshot ended with its call (#635): five
-        //    placements, a refusal and a counted one among them, leave the jar's host holding
-        //    no context and no direction array.
         assert_eq!(state.jars[0].host.block_place_context_count(), 0);
         assert_eq!(state.jars[0].host.placement_array_count(), 0);
+        assert!(level.take_properties().is_empty());
+    }
+
+    /// The real Runes jar's crafting altar through the Sunrise placement hook: its
+    /// `getStateForPlacement` sets `FACING` to `getHorizontalDirection().getOpposite()`, so the
+    /// altar faces the player. Before `state_for_placement` v4 the bridge passed
+    /// `Placer::Unknown`, and that one call was counted; now nothing is.
+    #[test]
+    fn real_runes_altar_placement_faces_the_placer_with_no_unknown_calls() {
+        let Some(jar_path) = std::env::var_os("RUNES_JAR") else {
+            eprintln!("RUNES_JAR is unset; real Runes placement test skipped");
+            return;
+        };
+        std::thread::Builder::new()
+            .name("mod-runes-placement".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || run_runes_placement_test(std::path::Path::new(&jar_path)))
+            .expect("spawn test thread")
+            .join()
+            .unwrap();
+    }
+
+    fn run_runes_placement_test(jar_path: &std::path::Path) {
+        let _ = mod_api::__private::initialize();
+        let jar = Arc::new(NativeJar::from_path(jar_path).expect("load RUNES_JAR"));
+        let mut host = jar
+            .try_seed_host(StdHost::new().with_game_version("26.3"))
+            .expect("seed Runes host");
+        for entry in jar.discover_entrypoints("main") {
+            jar.execute(&entry.class, entry.method.as_deref(), "main", &mut host)
+                .expect("run Runes main");
+        }
+        assert_eq!(
+            host.unknown_host_call_count(),
+            0,
+            "Runes main: {:?}",
+            host.unknown_host_calls()
+        );
+        let mut state = State {
+            jars: vec![LoadedJar {
+                row: JarRow::refused("runes.jar", "runes".to_owned(), String::new()),
+                jar,
+                host,
+                listeners: Vec::new(),
+                orderings: Vec::new(),
+                commands: Vec::new(),
+                native_commands: Vec::new(),
+                commands_registered: false,
+                stages_ran: 1,
+                failures: Vec::new(),
+                hooks: runtime::GameHookRegistrations::default(),
+                hook_state: runtime::GameHookState::default(),
+            }],
+            ..State::default()
+        };
+        let level = PlacementTestLevel::new(&[("runes:crafting_altar", 1)]);
+        let altar = level.state_of("runes:crafting_altar");
+        use mod_api::Direction::{East, North, South, West};
+
+        // Before: the old bridge's `Placer::Unknown` counts Runes' `getHorizontalDirection`.
+        let mut unknown = placement_source(&player_placement(0.0, 0.0, false));
+        unknown.2 = runtime::Placer::Unknown;
+        let before = state.jars[0].host.unknown_host_call_count();
+        let outcome = content::state_for_placement_content(
+            &mut state.jars[0],
+            "runes:crafting_altar",
+            runtime::BlockPlaceContextData {
+                clicked_pos: unknown.0,
+                clicked_face: placement_direction(mod_api::Direction::Up),
+                click_location: [1.0, 2.0, 3.0],
+                inside: false,
+                replacing_clicked_on_block: false,
+                can_place: unknown.1,
+                placer: unknown.2,
+                item_in_hand: StdHost::empty_item_stack(),
+                level: runtime::Value::Host(runtime::HostRef::new(
+                    runtime::HostKind::GameLevel,
+                    "placement/level",
+                )),
+            },
+        )
+        .expect("Runes placement runs");
+        assert!(matches!(
+            outcome,
+            content::PlacementContentOutcome::CountedUnknown(1)
+        ));
+        assert_eq!(state.jars[0].host.unknown_host_call_count() - before, 1);
+        let counted_before = state.jars[0].host.unknown_host_call_count();
+
+        // After: a player's yaw (0 faces south) and a dispenser's direction both reach
+        // `getHorizontalDirection`, and the altar faces the opposite way, with nothing counted.
+        for (context, facing) in [
+            (player_placement(0.0, 0.0, false), "north"),
+            (player_placement(90.0, 0.0, false), "east"),
+            (player_placement(180.0, 0.0, false), "south"),
+            (player_placement(-90.0, 0.0, false), "west"),
+            (player_placement(30.0, 60.0, true), "north"),
+            (directional_placement(East, true), "west"),
+            (directional_placement(West, true), "east"),
+            (directional_placement(North, true), "south"),
+            (directional_placement(South, true), "north"),
+        ] {
+            let answer = answer_state_for_placement_snapshot(
+                &mut state,
+                LevelSide::Server(&level),
+                altar,
+                &context,
+            );
+            assert_eq!(answer, Some(Some(altar)), "{:?}", context.source);
+            assert_eq!(
+                level.take_properties(),
+                vec![("facing".to_owned(), facing.to_owned())],
+                "{:?}",
+                context.source
+            );
+        }
+        assert_eq!(
+            state.jars[0].host.unknown_host_call_count(),
+            counted_before,
+            "{:?}",
+            state.jars[0].host.unknown_host_calls()
+        );
+        assert_eq!(state.jars[0].host.block_place_context_count(), 0);
+        assert_eq!(state.jars[0].host.placement_array_count(), 0);
+    }
+
+    /// A server host whose `Commands` records each line it is handed, whose players' `tell` is
+    /// recorded, and which knows one online player.
+    struct CommandLinesHost {
+        lines: CommandLines,
+        none: NoServices,
+        told: Vec<(u128, Text)>,
+        online: PlayerRef,
+    }
+
+    /// The one player `CommandLinesHost` knows.
+    fn online_player() -> PlayerRef {
+        mod_api::__private::game::player_ref(EntityRef::new(WorldEpoch::new(1), 7), 0x2a)
+    }
+
+    impl CommandLinesHost {
+        fn new(send_command_feedback: bool) -> Self {
+            Self {
+                lines: CommandLines {
+                    send_command_feedback,
+                    sent: Vec::new(),
+                },
+                none: NoServices,
+                told: Vec::new(),
+                online: online_player(),
+            }
+        }
+    }
+
+    /// `(channel, text, broadcast_to_admins)` per line that reached a player source; `failure`
+    /// has no broadcast flag. With `send_command_feedback` off a success line reaches no one,
+    /// as the game's `feedback` does for a player source.
+    struct CommandLines {
+        send_command_feedback: bool,
+        sent: Vec<(&'static str, Text, bool)>,
+    }
+
+    impl mod_api::Commands for CommandLines {
+        fn feedback(
+            &mut self,
+            line: Text,
+            broadcast_to_admins: bool,
+        ) -> Result<(), mod_api::TextFormError> {
+            if self.send_command_feedback {
+                self.sent.push(("feedback", line, broadcast_to_admins));
+            }
+            Ok(())
+        }
+
+        fn failure(&mut self, line: Text) -> Result<(), mod_api::TextFormError> {
+            self.sent.push(("failure", line, false));
+            Ok(())
+        }
+    }
+
+    /// The services this test never reaches: every method keeps the trait's default.
+    #[derive(Default)]
+    struct NoServices;
+    impl mod_api::Levels for NoServices {}
+    impl mod_api::Messages for NoServices {}
+    impl mod_api::Players for NoServices {}
+    impl mod_api::Profiles for NoServices {}
+    impl mod_api::RuntimeLevels for NoServices {}
+
+    impl mod_api::Host for CommandLinesHost {
+        fn backend(&self) -> Option<mod_api::BackendRef<'_>> {
+            None
+        }
+    }
+    impl mod_api::prelude::PlayersHost for CommandLinesHost {
+        fn player(&self, uuid: u128) -> Option<PlayerRef> {
+            (uuid == self.online.uuid()).then_some(self.online)
+        }
+    }
+    mod_api::impl_host_areas!(CommandLinesHost, except(players));
+    impl mod_api::ServerHost for CommandLinesHost {
+        fn backend_mut(&mut self) -> Option<mod_api::BackendMutRef<'_>> {
+            use mod_api::__private::game::BackendMutRefOf;
+            Some(mod_api::BackendMutRef::of(self))
+        }
+    }
+    impl mod_api::prelude::ServicesServerHost for CommandLinesHost {
+        fn commands(&mut self) -> &mut dyn mod_api::Commands {
+            &mut self.lines
+        }
+        fn levels(&self) -> &dyn mod_api::Levels {
+            &NoServices
+        }
+        fn messages(&self) -> &dyn mod_api::Messages {
+            &NoServices
+        }
+        fn players(&self) -> &dyn mod_api::Players {
+            &NoServices
+        }
+        fn profiles(&self) -> &dyn mod_api::Profiles {
+            &NoServices
+        }
+        fn runtime_levels(&mut self) -> &mut dyn mod_api::RuntimeLevels {
+            &mut self.none
+        }
+    }
+    mod_api::impl_server_host_areas!(CommandLinesHost, except(services));
+    impl mod_api::prelude::PlayerMessagesBackendMut for CommandLinesHost {
+        fn player_tell(
+            &mut self,
+            player: PlayerRef,
+            line: Text,
+        ) -> Result<bool, mod_api::TextFormError> {
+            self.told.push((player.uuid(), line));
+            Ok(true)
+        }
+    }
+    mod_api::impl_backend_mut_areas!(CommandLinesHost, except(player_messages));
+    impl mod_api::BackendMut for CommandLinesHost {}
+
+    fn command_line(kind: MessageKind, text: &str) -> CommandMessage {
+        CommandMessage {
+            kind,
+            text: CommandText {
+                text: text.to_owned(),
+                translate: false,
+                component: None,
+            },
+        }
+    }
+
+    /// Runs `deliver` for `messages` on a host with `sendCommandFeedback` as given, returning
+    /// the host and the reasons it counted.
+    fn deliver_lines(
+        send_command_feedback: bool,
+        system: SystemRoute,
+        messages: &[CommandMessage],
+    ) -> (CommandLinesHost, Vec<String>) {
+        let mut host = CommandLinesHost::new(send_command_feedback);
+        let mut counted = Vec::new();
+        let result = deliver(
+            &mut host,
+            "demo",
+            "demo",
+            system,
+            CommandOutcome::Returned(0),
+            messages,
+            |reason| counted.push(reason.to_owned()),
+        );
+        assert_eq!(result, Ok(0));
+        (host, counted)
+    }
+
+    /// Each Java reply reaches the source through vanilla's own method's service call:
+    /// `sendSuccess(text, broadcastToAdmins)` keeps its flag (`Commands::feedback`'s
+    /// `broadcast_to_admins`), and `sendFailure` is the source's red failure line
+    /// (`Commands::failure`), not a success line.
+    #[test]
+    fn command_replies_keep_the_broadcast_flag_and_failures_go_out_as_failures() {
+        let messages = [
+            command_line(MessageKind::Success { broadcast: false }, "listed"),
+            command_line(MessageKind::Success { broadcast: true }, "changed"),
+            command_line(MessageKind::Failure, "refused"),
+        ];
+        let (host, counted) = deliver_lines(true, SystemRoute::Silent, &messages);
+        assert_eq!(
+            host.lines.sent,
+            vec![
+                ("feedback", Text::literal("listed"), false),
+                ("feedback", Text::literal("changed"), true),
+                ("failure", Text::literal("refused"), false),
+            ]
+        );
+        assert!(counted.is_empty());
+    }
+
+    /// `source.sendSystemMessage` never reads `sendCommandFeedback` (26.3: `silent`, then
+    /// `getPlayer()`, then the origin), so it never goes through `Commands::feedback`, and with
+    /// the gamerule off it is neither lost nor sent there: it reaches the executing player,
+    /// goes nowhere for a silent function, or is counted.
+    #[test]
+    fn a_system_message_ignores_send_command_feedback_and_is_counted_where_its_route_is_unknown() {
+        let system = || [command_line(MessageKind::System, "info")];
+        let player = online_player();
+        let invocation = || {
+            CommandInvocation::new(
+                vec!["demo".to_owned()],
+                Vec::new(),
+                DimensionKey::OVERWORLD,
+                [0.0; 3],
+                [0.0; 2],
+            )
+        };
+        let as_player = || invocation().with_player(player);
+        let block = CommandSource::CommandBlock {
+            position: [1, 2, 3],
+            level: DimensionKey::OVERWORLD,
+            permission: PermissionLevel::Gamemasters,
+        };
+        let cart = CommandSource::CommandBlockMinecart {
+            entity: EntityRef::new(WorldEpoch::new(1), 9),
+            permission: PermissionLevel::Gamemasters,
+        };
+        let function = CommandSource::Function {
+            id: Identifier::parse("demo:probe").unwrap(),
+            permission: PermissionLevel::Gamemasters,
+        };
+        let player_source = CommandSource::Player {
+            player,
+            permission: PermissionLevel::All,
+        };
+        let console = CommandSource::Console {
+            permission: PermissionLevel::Owners,
+        };
+
+        for send_command_feedback in [false, true] {
+            // A command block or minecart running `execute as <player>`: that player's system
+            // line, exactly.
+            for source in [&block, &cart] {
+                let (host, counted) = deliver_lines(
+                    send_command_feedback,
+                    system_message_route(source, &as_player()),
+                    &system(),
+                );
+                assert_eq!(host.told, vec![(0x2a, Text::literal("info"))]);
+                assert!(host.lines.sent.is_empty() && counted.is_empty());
+            }
+
+            // A function's stack is silent: nothing, and nothing counted.
+            let (host, counted) = deliver_lines(
+                send_command_feedback,
+                system_message_route(&function, &as_player()),
+                &system(),
+            );
+            assert!(host.told.is_empty() && host.lines.sent.is_empty() && counted.is_empty());
+
+            // A player's or the console's command may be another mod's suppressed run, and a
+            // command block with no player writes its own `lastOutput`: counted, sent nowhere.
+            for route in [
+                system_message_route(&player_source, &invocation()),
+                system_message_route(&player_source, &as_player()),
+                system_message_route(&console, &invocation()),
+                system_message_route(&console, &as_player()),
+                system_message_route(&block, &invocation()),
+                system_message_route(&cart, &invocation()),
+            ] {
+                assert!(matches!(route, SystemRoute::Unknown(_)), "{route:?}");
+                let (host, counted) = deliver_lines(send_command_feedback, route, &system());
+                assert!(host.told.is_empty() && host.lines.sent.is_empty());
+                assert_eq!(counted.len(), 1, "{counted:?}");
+            }
+
+            // A direct `ServerPlayer.sendSystemMessage` goes to that player whatever the
+            // gamerule; one this host can't name is counted, not sent to the source.
+            let (host, counted) = deliver_lines(
+                send_command_feedback,
+                SystemRoute::Silent,
+                &[
+                    command_line(MessageKind::Player(0x2a), "direct"),
+                    command_line(MessageKind::Player(0x99), "gone"),
+                ],
+            );
+            assert_eq!(host.told, vec![(0x2a, Text::literal("direct"))]);
+            assert!(host.lines.sent.is_empty());
+            assert_eq!(counted.len(), 1);
+        }
     }
 }

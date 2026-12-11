@@ -749,8 +749,7 @@ impl<H: Host> Runtime<'_, H> {
     ) -> Result<(), NativeError> {
         let marker = expect_array_key(array)?;
         let array = self
-            .arrays
-            .get_mut(marker)
+            .array_data_mut(marker)
             .ok_or_else(|| NativeError::Metadata("array is not owned by this invocation".into()))?;
         let length = array.len();
         if index >= length {

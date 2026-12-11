@@ -288,6 +288,34 @@ pub(crate) fn instance_call(
             let comp_id = crate::runtime::recipe_models::resolve_data_component_type_id(host, type_arg)?;
             stack_component_get(host, &data.item_id, &data.patch, &comp_id).map(Ok)
         }
+        // 26.3 `DataComponentGetter.getOrDefault` (default method) offsets 0-17:
+        // `T v = get(type); return v != null ? v : defaultValue`.
+        (
+            "getOrDefault",
+            "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Ljava/lang/Object;",
+        ) => {
+            let type_arg = args.first()?;
+            if matches!(type_arg, Value::Ref(None)) {
+                return Some(Err(npe()));
+            }
+            let comp_id = crate::runtime::recipe_models::resolve_data_component_type_id(host, type_arg)?;
+            let value = stack_component_get(host, &data.item_id, &data.patch, &comp_id)?;
+            Some(Ok(if matches!(value, Value::Ref(None)) {
+                args.get(1)?.clone()
+            } else {
+                value
+            }))
+        }
+        // 26.3 `ItemInstance.getMaxStackSize` (default method) offsets 0-19:
+        // `getOrDefault(DataComponents.MAX_STACK_SIZE, 1).intValue()`.
+        ("getMaxStackSize", "()I") => {
+            match stack_component_get(host, &data.item_id, &data.patch, "minecraft:max_stack_size")?
+            {
+                Value::Ref(None) => Some(Ok(Value::Int(1))),
+                Value::Boxed(crate::runtime::Boxed::Integer(n)) | Value::Int(n) => Some(Ok(Value::Int(n))),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }

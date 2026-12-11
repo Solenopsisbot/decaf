@@ -77,6 +77,8 @@ fn fastutil_sorted_entry_set_leaves_the_rest_counted() {
     let object_hash = String::from("java/lang/Object#hashCode()I");
     let objects_hash = String::from("java/util/Objects#hashCode(Ljava/lang/Object;)I");
     let if_acmp = String::from("java/lang/Object#if_acmp(Ljava/lang/Object;Ljava/lang/Object;)Z");
+    // A String constant holding a lone surrogate is counted where it is loaded.
+    let ldc_surrogate = String::from("java/lang/String#ldc()Ljava/lang/String;");
     let map_put =
         String::from("java/util/Map#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
     let tree = |class: &str| {
@@ -320,17 +322,17 @@ fn fastutil_sorted_entry_set_leaves_the_rest_counted() {
         (
             "surrogateKeys",
             "KEYS.surrogate-pair-merged",
-            vec![iterator.clone()],
+            vec![ldc_surrogate.clone()],
         ),
         (
             "fffdAndSurrogateKeys",
             "KEYS.fffd-and-surrogate",
-            vec![iterator.clone()],
+            vec![ldc_surrogate.clone()],
         ),
         (
             "surrogateRemove",
             "KEYS.surrogate-removed",
-            vec![iterator.clone()],
+            vec![ldc_surrogate.clone()],
         ),
         ("fffdKey", "KEYS.fffd-genuine", vec![iterator.clone()]),
         (
@@ -343,12 +345,12 @@ fn fastutil_sorted_entry_set_leaves_the_rest_counted() {
         (
             "compute",
             "MUTATE.compute-if-absent",
-            vec![iterator.clone()],
+            vec!["java/util/Map#computeIfAbsent(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;".into()],
         ),
         (
             "methodRefPut",
             "MUTATE.method-ref-put",
-            vec![iterator.clone()],
+            vec![ldc_surrogate.clone()],
         ),
         // A map the host table does not mirror: a strategy, constructors with arguments, keys the
         // host compares by identity or boxes.
@@ -387,24 +389,41 @@ fn fastutil_sorted_entry_set_leaves_the_rest_counted() {
         .collect();
     let case_rows: Vec<&str> = cases.iter().map(|(_, row, _)| *row).collect();
     assert_eq!(case_rows, oracle_rows);
+    let mut failures = Vec::new();
     for (method, row, expected) in cases {
         let mut host = fixture.jar.seed_host(horizon_native_java::StdHost::new());
-        fixture.text_on(&mut host, method);
+        // A row whose text needs a counted answer stops there (`UnknownValueUsed`); one that
+        // only counts on the way returns its text. Either way nothing is invented.
+        let answer = fixture
+            .jar
+            .invoke_method_with_args(
+                "demo/Probe",
+                method,
+                "()Ljava/lang/String;",
+                None,
+                &[],
+                &mut host,
+            )
+            .map_err(|error| format!("{error:?}"));
+        assert!(
+            matches!(&answer, Ok(_))
+                || matches!(&answer, Err(error) if error.starts_with("UnknownValueUsed")),
+            "{row} ({method}): {answer:?}"
+        );
         let counted: Vec<String> = host
             .unknown_host_calls()
             .into_iter()
             .map(|(call, _)| call)
             .collect();
         eprintln!("{row}: {counted:?}");
-        assert!(
-            !counted.is_empty(),
-            "{row} ({method}) answered, none counted"
-        );
+        if counted.is_empty() {
+            failures.push(format!("{row} ({method}) answered, none counted"));
+        }
         for call in expected {
-            assert!(
-                counted.contains(&call),
-                "{row} ({method}): {call} not counted: {counted:?}"
-            );
+            if !counted.contains(&call) {
+                failures.push(format!("{row} ({method}): {call} not counted: {counted:?}"));
+            }
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

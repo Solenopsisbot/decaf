@@ -278,8 +278,10 @@ fn the_open_options_are_the_jdk_enum() {
 #[test]
 fn an_append_open_is_counted_not_answered_as_a_truncation() {
     let fixture = Fixture::build("appends");
-    let (text, counted) = fixture.text("appends");
-    assert_eq!(text, "true");
+    let mut host = StdHost::new();
+    let error = fixture.call("appends", &mut host).unwrap_err();
+    assert!(matches!(error, NativeError::UnknownValueUsed { .. }));
+    let counted = host.unknown_host_calls();
     assert_eq!(
         counted,
         vec![(

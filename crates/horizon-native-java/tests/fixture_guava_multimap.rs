@@ -6,29 +6,18 @@
 mod javac_fixture;
 
 use javac_fixture::Fixture;
-use std::path::PathBuf;
 
 const AS_MAP_ORACLE: &str = include_str!("fixtures/guava_multimap/java25.txt");
 const PROBE: &str = include_str!("fixtures/guava_multimap/Probe.java");
 
-fn guava_jar() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(path) = std::env::var("GUAVA_26_JAR").or_else(|_| std::env::var("GUAVA_JAR")) {
-        candidates.push(PathBuf::from(path));
-    }
-    candidates.extend([
-        PathBuf::from("/Users/sparks/ava/scratch/game-pure-values/mc/libraries/server/com/google/guava/guava/33.6.0-jre/guava-33.6.0-jre.jar"),
-        PathBuf::from("/home/solenopsisbot/ava/hj-tools/guava-33.6.0-jre.jar"),
-    ]);
-    candidates.into_iter().find(|path| path.is_file())
+fn guava_jar() -> std::path::PathBuf {
+    javac_fixture::required_real_jar(&["GUAVA_26_JAR", "GUAVA_JAR"])
 }
 
 #[test]
+#[ignore = "requires the real Guava jar in GUAVA_26_JAR or GUAVA_JAR"]
 fn real_guava_multimaps_match_java25() {
-    let Some(guava) = guava_jar() else {
-        eprintln!("GUAVA_JAR is unavailable; real-Guava fixture is arcweld-only");
-        return;
-    };
+    let guava = guava_jar();
     let fixture =
         Fixture::build_with_classpath("guava-multimap", &[("demo/Probe.java", PROBE)], &guava);
     let mut host = fixture.jar.seed_host(horizon_native_java::StdHost::new());
@@ -48,12 +37,29 @@ fn real_guava_multimaps_match_java25() {
         );
     }
     assert_eq!(fixture.text_on(&mut host, "sync"), "true");
+    // Every excluded member is counted exactly once. (Since #705 the probe no
+    // longer iterates their counted views: those answers are opaque and
+    // observing one refuses; `excluded_views_refuse_on_their_counted_answer`
+    // covers that.)
     assert_eq!(fixture.text_on(&mut host, "excluded"), "done");
+    let multimap = |member: &str| (format!("com/google/common/collect/Multimap#{member}"), 1);
     assert_eq!(
-        host.unknown_host_call_count(),
-        16,
-        "{:?}",
-        host.unknown_host_calls()
+        host.unknown_host_calls(),
+        vec![
+            multimap("containsEntry(Ljava/lang/Object;Ljava/lang/Object;)Z"),
+            multimap("containsKey(Ljava/lang/Object;)Z"),
+            multimap("entries()Ljava/util/Collection;"),
+            multimap("equals(Ljava/lang/Object;)Z"),
+            multimap("get(Ljava/lang/Object;)Ljava/util/Collection;"),
+            multimap("keySet()Ljava/util/Set;"),
+            multimap("keys()Lcom/google/common/collect/Multiset;"),
+            multimap("put(Ljava/lang/Object;Ljava/lang/Object;)Z"),
+            multimap("remove(Ljava/lang/Object;Ljava/lang/Object;)Z"),
+            multimap("removeAll(Ljava/lang/Object;)Ljava/util/Collection;"),
+            multimap("replaceValues(Ljava/lang/Object;Ljava/lang/Iterable;)Ljava/util/Collection;"),
+            multimap("toString()Ljava/lang/String;"),
+            multimap("values()Ljava/util/Collection;"),
+        ]
     );
     for method in [
         "asMapIdentity",
@@ -244,15 +250,77 @@ fn real_guava_multimaps_match_java25() {
     }
 }
 
+/// Iterating or removing through an excluded member's counted view, each on a
+/// fresh host. Since #705 a counted reference answer is opaque: observing it
+/// refuses (`UnknownValueUsed`, naming the counted call) where it used to be a
+/// null that threw a catchable `NullPointerException`. `keySet()` and
+/// `removeAll` of an untainted multimap are modelled, so those two probes run
+/// to the end (the key set's `iterator()` is counted; `removeAll`'s is not).
+#[test]
+#[ignore = "requires the real Guava jar in GUAVA_26_JAR or GUAVA_JAR"]
+fn excluded_views_refuse_on_their_counted_answer() {
+    let guava = guava_jar();
+    let fixture = Fixture::build_with_classpath(
+        "guava-multimap-excluded-views",
+        &[("demo/Probe.java", PROBE)],
+        &guava,
+    );
+    let replace_values = "com/google/common/collect/Multimap#replaceValues(Ljava/lang/Object;Ljava/lang/Iterable;)Ljava/util/Collection;";
+    let entries = "com/google/common/collect/Multimap#entries()Ljava/util/Collection;";
+    let as_map = "com/google/common/collect/Multimap#asMap()Ljava/util/Map;";
+    let rows: [(&str, Option<&str>, &[(&str, usize)]); 4] = [
+        ("excludedEntriesIterator", Some(entries), &[(entries, 1)]),
+        (
+            "excludedKeySetIterator",
+            None,
+            &[("java/util/Set#iterator()Ljava/util/Iterator;", 1)],
+        ),
+        (
+            "excludedAsMapRemove",
+            Some(as_map),
+            &[(as_map, 1), (replace_values, 1)],
+        ),
+        ("excludedRemoveAllIterator", None, &[]),
+    ];
+    for (method, refused_on, expected) in rows {
+        let mut host = fixture.jar.seed_host(horizon_native_java::StdHost::new());
+        let answer = fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        );
+        match (refused_on, &answer) {
+            (
+                Some(call),
+                Err(horizon_native_java::NativeError::UnknownValueUsed { call: used }),
+            ) => assert_eq!(
+                format!("{}#{}{}", used.owner, used.name, used.descriptor),
+                call,
+                "{method}"
+            ),
+            (None, Ok(horizon_native_java::Value::Ref(Some(text)))) => {
+                assert_eq!(text, "done", "{method}")
+            }
+            _ => panic!("{method}: unexpected {answer:?}"),
+        }
+        let expected: Vec<(String, usize)> = expected
+            .iter()
+            .map(|(call, count)| ((*call).to_owned(), *count))
+            .collect();
+        assert_eq!(host.unknown_host_calls(), expected, "{method}");
+    }
+}
+
 /// Removing the first of two values through a wrapped iterator leaves the
 /// second one next. Java 25 + Guava 33.6.0 print `1|true|2|1` for every kind
 /// (`ArrayList$Itr.remove` sets `cursor = lastRet`; hash iterators advance).
 #[test]
+#[ignore = "requires the real Guava jar in GUAVA_26_JAR or GUAVA_JAR"]
 fn wrapped_iterator_remove_keeps_the_next_value() {
-    let Some(guava) = guava_jar() else {
-        eprintln!("GUAVA_JAR is unavailable; real-Guava fixture is arcweld-only");
-        return;
-    };
+    let guava = guava_jar();
     let fixture = Fixture::build_with_classpath(
         "guava-multimap-remove",
         &[("demo/Probe.java", PROBE)],
@@ -269,11 +337,9 @@ fn wrapped_iterator_remove_keeps_the_next_value() {
 /// Java 25 + Guava 33.6.0: remove-all `123|NSEE|0|false`, remove-last
 /// `false|NSEE|1`, for every kind.
 #[test]
+#[ignore = "requires the real Guava jar in GUAVA_26_JAR or GUAVA_JAR"]
 fn wrapped_iterator_remove_walks_to_exhaustion() {
-    let Some(guava) = guava_jar() else {
-        eprintln!("GUAVA_JAR is unavailable; real-Guava fixture is arcweld-only");
-        return;
-    };
+    let guava = guava_jar();
     let fixture = Fixture::build_with_classpath(
         "guava-multimap-exhaust",
         &[("demo/Probe.java", PROBE)],

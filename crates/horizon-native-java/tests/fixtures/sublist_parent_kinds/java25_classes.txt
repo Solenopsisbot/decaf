@@ -1,0 +1,9 @@
+0=java.util.ArrayList$SubList|true|java.util.ArrayList$SubList|true
+1=java.util.AbstractList$SubList|false|java.util.AbstractList$SubList|false
+2=java.util.Collections$SynchronizedRandomAccessList|true|java.util.Collections$SynchronizedRandomAccessList|true
+3=java.util.concurrent.CopyOnWriteArrayList$COWSubList|true|java.util.concurrent.CopyOnWriteArrayList$COWSubList|true
+4=java.util.AbstractList$RandomAccessSubList|true|java.util.AbstractList$RandomAccessSubList|true
+5=java.util.Collections$SynchronizedRandomAccessList|true|java.util.Collections$SynchronizedRandomAccessList|true
+6=java.util.Collections$SynchronizedRandomAccessList|true|java.util.Collections$SynchronizedRandomAccessList|true
+7=java.util.Collections$SynchronizedList|false|java.util.Collections$SynchronizedList|false
+8=java.util.Collections$SynchronizedRandomAccessList|true|java.util.Collections$SynchronizedRandomAccessList|true

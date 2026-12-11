@@ -1233,8 +1233,8 @@ pub fn creative_tab_listeners(
 
 /// Collect and phase-sort creative-tab listeners for `target`, following Fabric's
 /// `ArrayBackedEvent.update()` / `NodeSorting.sort` (`fabric-api-base` 2.0.6 offsets 0..662).
-fn sorted_creative_tab_listeners(
-    invocations: &[HostInvocation],
+fn sorted_creative_tab_listeners<'a>(
+    invocations: impl Iterator<Item = (usize, &'a HostInvocation)>,
     jar: &NativeJar,
     target: &CreativeTabEventTarget,
 ) -> Vec<(usize, ListenerCallback)> {
@@ -1248,7 +1248,7 @@ fn sorted_creative_tab_listeners(
     };
     let mut entries: Vec<(usize, String, ListenerCallback)> = Vec::new();
     let mut orderings: Vec<(String, String)> = Vec::new();
-    for (invocation_index, invocation) in invocations.iter().enumerate() {
+    for (invocation_index, invocation) in invocations {
         if invocation.method.owner != FABRIC_EVENT {
             continue;
         }
@@ -1368,7 +1368,7 @@ impl NativeJar {
         // callback (`CreativeModeTabMixin.getStacks` offsets 119..145; `ArrayBackedEvent.invoker()`
         // captures its `handlers[]` array before invocation).
         let per_tab = sorted_creative_tab_listeners(
-            host.invocations(),
+            host.invocations.indexed(),
             self,
             &CreativeTabEventTarget::Tab(event_key.clone()),
         );
@@ -1395,8 +1395,11 @@ impl NativeJar {
         // Snapshot `MODIFY_OUTPUT_ALL` AFTER the per-tab loop: `CreativeModeTabMixin.getStacks`
         // reads `MODIFY_OUTPUT_ALL.invoker()` at offsets 146..162, so an all-tabs listener
         // registered by a per-tab callback runs in this same firing.
-        let all_tabs =
-            sorted_creative_tab_listeners(host.invocations(), self, &CreativeTabEventTarget::All);
+        let all_tabs = sorted_creative_tab_listeners(
+            host.invocations.indexed(),
+            self,
+            &CreativeTabEventTarget::All,
+        );
         for (invocation_index, callback) in all_tabs {
             host.mark_creative_tab_registration_fired(invocation_index);
             if let Err(error) = self.invoke_listener_callback(
@@ -1575,14 +1578,21 @@ pub struct EventFiring {
     /// The first non-`PASS` `InteractionResult` a Fabric listener returned
     /// (`SUCCESS`, `FAIL`...).
     pub interaction: Option<String>,
-    /// Level/entity sounds recorded during this firing, in call order.
-    pub sounds: Vec<crate::runtime::level_sound::LevelSoundEffect>,
+    /// Level/entity sounds recorded during this firing, and server seed draws
+    /// deferred to the live host that played nothing, in call order.
+    pub sounds: Vec<crate::runtime::level_sound::SoundRecord>,
     /// The event objects this firing handed its NeoForge/Forge listeners, one
     /// per event class: every listener of one firing gets the same object.
     objects: Vec<(String, Value)>,
 }
 
 impl EventFiring {
+    pub(crate) fn root_texts<'a>(&'a self, out: &mut Vec<&'a str>) {
+        for (_, object) in &self.objects {
+            crate::runtime::heap::visit_value_texts(object, |t| out.push(t));
+        }
+    }
+
     pub fn new(event: GameEvent, facade: Arc<EventFacade>, context: EventContext) -> Self {
         Self {
             event,
@@ -2422,7 +2432,7 @@ impl StdHost {
     /// them (`neoforge_inject.rs`).
     pub fn game_listeners(&self, jar: &NativeJar, server: bool) -> GameListeners {
         let mut out = GameListeners::default();
-        for (index, invocation) in self.invocations.iter().enumerate() {
+        for (index, invocation) in self.invocations.indexed() {
             listeners_from(
                 index,
                 invocation,
@@ -2447,26 +2457,6 @@ impl StdHost {
             }
         }
         out
-    }
-
-    /// How many host calls the log holds, to roll a listener's calls back
-    /// once it ran: a listener fired every tick must not grow the log for the
-    /// life of the server.
-    pub(crate) fn call_log_marks(&self) -> (usize, usize, usize) {
-        (
-            self.calls.len(),
-            self.invocations.len(),
-            self.posted_events.len(),
-        )
-    }
-
-    pub(crate) fn truncate_call_log(
-        &mut self,
-        (calls, invocations, posted): (usize, usize, usize),
-    ) {
-        self.calls.truncate(calls);
-        self.invocations.truncate(invocations);
-        self.posted_events.truncate(posted);
     }
 }
 
@@ -2547,6 +2537,9 @@ pub(crate) fn resolve_method(
                 name: name.into(),
                 descriptor: descriptor.into(),
             });
+        }
+        if file.super_name.is_empty() {
+            return None;
         }
         current = file.super_name.clone();
     }
@@ -2902,8 +2895,8 @@ fn subscribe_methods(
         };
         let target = MethodRef {
             owner: class.to_owned(),
-            name: method.name.clone(),
-            descriptor: method.descriptor.clone(),
+            name: method.name.to_string(),
+            descriptor: method.descriptor.to_string(),
         };
         out.listeners.push(GameListener {
             event,
@@ -3169,7 +3162,7 @@ impl NativeJar {
             Some(shape) => fabric_arguments(shape, firing)?,
             None => vec![firing.event_object(&listener.source)],
         };
-        let marks = host.call_log_marks();
+        let marks = host.call_log_mark();
         host.note_firing_levels(firing);
         host.game_event = Some(Box::new(firing.clone()));
         let result = self.invoke_listener_callback(&listener.callback, event_args, host, budget);
@@ -3177,7 +3170,7 @@ impl NativeJar {
             firing.cancelled = after.cancelled;
             firing.sounds = after.sounds;
         }
-        host.truncate_call_log(marks);
+        host.rewind_call_log(marks);
         let (target, result) = result?;
         let mut run = ListenerRun {
             ran: true,

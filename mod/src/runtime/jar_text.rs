@@ -22,9 +22,12 @@
 //!
 //! Any other object (`new Object()`, a platform class's instance) goes to the
 //! host's `Object.toString`, which prints the objects it models and counts the
-//! rest. A jar object inside a host collection or optional is printed by the
-//! host, which cannot run jar code: it is counted there too, never passed off
-//! as Java's text.
+//! rest. A host collection holding a jar object is printed by the runtime
+//! (`Runtime::collection_to_string`), each element by its own `toString()`, as
+//! `AbstractCollection.toString` does (#670); the host prints the collections
+//! that hold only values it knows. A jar object inside a host optional is
+//! printed by the host, which cannot run jar code: counted there, never passed
+//! off as Java's text.
 
 use super::*;
 
@@ -78,15 +81,17 @@ impl<H: Host> Runtime<'_, H> {
         class: &str,
         method: &str,
     ) -> Result<Option<String>, NativeError> {
+        refuse_unknown_value(value)?;
         if self.is_counted_string(value)
             || self
-                .uncertain_identity_root(value, &object_to_string())
+                .uncertain_reachable(value, &object_to_string())
                 .is_some()
         {
             return Ok(None);
         }
         if matches!(value, Value::Ref(Some(_))) || crate::runtime::jar_object::is_object(value) {
             if let Some(result) = self.runtime_value_of(value, class, method)? {
+                refuse_unknown_value(&result)?;
                 if self.is_counted_string(&result) {
                     return Ok(None);
                 }
@@ -110,7 +115,7 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     /// The jar class of an object this run built from a jar's own class.
-    fn jar_object_class(&self, value: &Value) -> Option<String> {
+    pub(crate) fn jar_object_class(&self, value: &Value) -> Option<String> {
         let class = crate::runtime::jar_object::packaged_object_class(value)?;
         (!self.host.models_class(class) && self.class(class).is_some()).then(|| class.to_owned())
     }
@@ -194,7 +199,8 @@ impl<H: Host> Runtime<'_, H> {
             descriptor: TO_STRING.into(),
         };
         if let Some(counted) = self.concrete_subclass_callback(&typed, value) {
-            self.host.unknown_operand_call(&counted)?;
+            let unknown = self.host.unknown_operand_call(&counted)?;
+            refuse_unknown_value(&unknown)?;
         }
         // `Object.toString()` (an identity hash), an enum constant this run
         // has no name for, or a platform superclass's method: the host answers
@@ -222,7 +228,7 @@ impl<H: Host> Runtime<'_, H> {
         method: &str,
     ) -> Result<Option<Value>, NativeError> {
         if self
-            .uncertain_identity_root(value, &object_to_string())
+            .uncertain_reachable(value, &object_to_string())
             .is_some()
         {
             return self
@@ -256,20 +262,14 @@ impl<H: Host> Runtime<'_, H> {
         // A stream's `toString` is its stage class and identity hash: counted,
         // and its marker never printed (`stream_pipeline::STREAM_TEXT`).
         if self.is_live_stream(marker) {
-            self.host.unknown_operand_call(&object_to_string())?;
-            return Ok(Some(Value::Ref(Some(
-                crate::runtime::stream_pipeline::STREAM_TEXT.into(),
-            ))));
+            return self
+                .host
+                .unknown_operand_call(&object_to_string())
+                .map(Some);
         }
-        if let Some(text) = self.invoke_enum_set_text(
-            &crate::runtime::MethodRef {
-                owner: "java/util/EnumSet".into(),
-                name: "toString".into(),
-                descriptor: "()Ljava/lang/String;".into(),
-            },
-            Some(value),
-        )? {
-            return Ok(Some(text));
+        // A host collection holding objects only the runtime can print (#670).
+        if let Some(text) = self.collection_to_string(value, false, class, method)? {
+            return Ok(Some(Value::Ref(Some(text))));
         }
         // A host map entry prints `key=value` (`host_entry.rs`).
         if let Some(text) = self.host_entry_text(value, class, method)? {
@@ -323,11 +323,17 @@ impl<H: Host> Runtime<'_, H> {
         class: &str,
         method: &str,
     ) -> Result<String, NativeError> {
+        refuse_unknown_value(value)?;
         if self
-            .uncertain_identity_root(value, &object_to_string())
+            .uncertain_reachable(value, &object_to_string())
             .is_some()
         {
-            self.host.unknown_operand_call(&object_to_string())?;
+            let unknown = self.host.unknown_operand_call(&object_to_string())?;
+            refuse_unknown_value(&unknown)?;
+            return Ok("null".into());
+        }
+        if let Some(result) = self.sync_sub_list_read(&object_to_string(), value)? {
+            refuse_unknown_value(&result)?;
             return Ok("null".into());
         }
         if let Value::Host(handle) = value
@@ -336,12 +342,16 @@ impl<H: Host> Runtime<'_, H> {
             if let Some(text) = self.host_ref_text(handle, class, method)? {
                 return Ok(text);
             }
-            self.host.unknown_operand_call(&object_to_string())?;
+            let unknown = self.host.unknown_operand_call(&object_to_string())?;
+            refuse_unknown_value(&unknown)?;
         }
         if matches!(value, Value::Ref(Some(_))) || crate::runtime::jar_object::is_object(value) {
             match self.runtime_value_of(value, class, method)? {
                 Some(Value::Ref(Some(text))) => return Ok(text),
-                Some(_) => return Ok("null".into()),
+                Some(result) => {
+                    refuse_unknown_value(&result)?;
+                    return Ok("null".into());
+                }
                 None => {}
             }
             if let Some(text) = self.host.modelled_to_string_checked(value)? {
@@ -352,7 +362,8 @@ impl<H: Host> Runtime<'_, H> {
             // as its key without a count.
             if !matches!(value, Value::Ref(Some(text)) if crate::runtime::value_class::is_plain_string(text))
             {
-                self.host.unknown_operand_call(&object_to_string())?;
+                let unknown = self.host.unknown_operand_call(&object_to_string())?;
+                refuse_unknown_value(&unknown)?;
             }
         }
         java_value_text(&mut *self.host, value, desc)
@@ -469,7 +480,7 @@ impl<H: Host> Runtime<'_, H> {
         }
         if self.is_counted_string(value)
             || self
-                .uncertain_identity_root(value, &object_to_string())
+                .uncertain_reachable(value, &object_to_string())
                 .is_some()
         {
             return self.counted_unknown(r).map(Some);

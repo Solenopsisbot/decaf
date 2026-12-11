@@ -260,12 +260,19 @@ impl StdHost {
 }
 
 impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
+    /// Mutable access to a reference array invalidates the static graph
+    /// before any store. This also covers partial writes followed by a throw.
+    #[inline(never)]
+    pub(crate) fn array_data_mut(&mut self, key: &str) -> Option<&mut ArrayData> {
+        crate::runtime::array_data::for_write(&mut self.arrays, &mut self.fields, key)
+    }
+
     /// Bring every array a view or window was written through up to date
     /// ([`StdHost::changed_array_views`]); one comparison while none was.
     pub(crate) fn pull_array_views(&mut self) {
         for (array, offset, values) in self.host.changed_array_views() {
             // A view is only ever of a reference array (`Arrays.asList(T...)`).
-            if let Some(slots) = self.arrays.get_mut(&array).and_then(ArrayData::refs_mut)
+            if let Some(slots) = self.array_data_mut(&array).and_then(ArrayData::refs_mut)
                 && let Some(part) = slots.get_mut(offset..offset + values.len())
             {
                 part.clone_from_slice(&values);
@@ -308,8 +315,28 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
         }
     }
 
+    /// A counted write through an array view also invalidates raw aaloads.
+    /// Keep real bounds failures, since such a write cannot resize the array.
+    #[inline(never)]
+    pub(crate) fn uncertain_array_load(
+        &mut self,
+        array: &Value,
+        loaded: Result<Value, NativeError>,
+    ) -> Result<Value, NativeError> {
+        if loaded.is_ok() && self.collection_uncertain(array) {
+            self.host.unknown_operand_call(&MethodRef {
+                owner: "java/lang/reflect/Array".into(),
+                name: "get".into(),
+                descriptor: "(Ljava/lang/Object;I)Ljava/lang/Object;".into(),
+            })
+        } else {
+            loaded
+        }
+    }
+
     /// A view's or window's own members, answered on its array (see the
     /// module doc); `None` for any other receiver or member.
+    #[inline(never)]
     pub(crate) fn invoke_array_view(
         &mut self,
         r: &MethodRef,
@@ -322,6 +349,9 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
         else {
             return Ok(None);
         };
+        if let Some(answer) = self.count_if_uncertain_identity_operand(r, 0xb9, receiver, args)? {
+            return Ok(Some(answer));
+        }
         self.pull_array_views();
         let elements = |this: &Self| -> Vec<Value> {
             this.arrays
@@ -379,8 +409,7 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
                 let array = crate::runtime::host_array::handle(key.clone());
                 self.check_array_store(&array, value)?;
                 let old = self
-                    .arrays
-                    .get_mut(&key)
+                    .array_data_mut(&key)
                     .and_then(|array| array.refs_mut()?.get_mut(at))
                     .map(|element| std::mem::replace(element, value.clone()));
                 self.push_array_views(&key);

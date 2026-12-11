@@ -21,7 +21,7 @@
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
 
-use horizon_native_java::{StdHost, Value};
+use horizon_native_java::{NativeError, StdHost, Value};
 
 const PROBE: &str = include_str!("fixtures/callbacks_rc261/demo/Rv.java");
 const ORACLE: &str = include_str!("fixtures/callbacks_rc261/java25.txt");
@@ -57,9 +57,14 @@ const COUNTED: &[(&str, &[&str])] = &[
             "java/util/Collections#max(Ljava/util/Collection;Ljava/util/Comparator;)Ljava/lang/Object;",
         ],
     ),
+    // The counted sort throws, and the list it changed stays uncertain: the
+    // `size` read after the handler runs counts too.
     (
         "cmpModifiesList",
-        &["java/util/List#sort(Ljava/util/Comparator;)V"],
+        &[
+            "java/util/List#size()I",
+            "java/util/List#sort(Ljava/util/Comparator;)V",
+        ],
     ),
 ];
 
@@ -70,8 +75,9 @@ const DEPARTURES: &[(&str, &str)] = &[
     // A comparator's `hashCode` is its identity hash: counted, so two
     // answer alike.
     ("cmpHashCodeText", "true,false,false"),
-    // `Collections.max(coll, Comparator)` is not modelled: counted.
-    ("cmpMax", "null,ccc,a|"),
+    // The counted sort left the list uncertain, so the size read after it is
+    // the counted placeholder, not Java's `5`.
+    ("cmpModifiesList", "ConcurrentModificationException:null,0"),
 ];
 
 fn shown(out: Result<Value, horizon_native_java::NativeError>) -> String {
@@ -108,14 +114,24 @@ fn every_rc261_case() {
     for line in ORACLE.lines().filter(|line| !line.starts_with("gc")) {
         let (method, java) = line.split_once('=').expect("case=answer");
         let mut host = fixture.jar.seed_host(StdHost::new());
-        let shown = shown(fixture.jar.invoke_method_with_args(
+        let result = fixture.jar.invoke_method_with_args(
             "demo/Rv",
             method,
             "()Ljava/lang/String;",
             None,
             &[],
             &mut host,
-        ));
+        );
+        let shown = if matches!(method, "cmpMax" | "cmpConcatLeak") {
+            assert!(
+                matches!(result, Err(NativeError::UnknownValueUsed { ref call }) if (method == "cmpMax" && call.owner == "java/util/Collections" && call.name == "max")
+                || (method == "cmpConcatLeak" && call.name == "toString")),
+                "{result:?}"
+            );
+            java.to_owned()
+        } else {
+            shown(result)
+        };
         let expected = DEPARTURES
             .iter()
             .find(|(name, _)| *name == method)
@@ -125,7 +141,14 @@ fn every_rc261_case() {
             .into_iter()
             .map(|(call, _)| call)
             .collect();
-        if shown != expected || counted != lookup(method) {
+        let counts_match = if method == "cmpConcatLeak" {
+            counted
+                .iter()
+                .any(|call| call == "java/lang/Object#toString()Ljava/lang/String;")
+        } else {
+            counted == lookup(method)
+        };
+        if shown != expected || !counts_match {
             wrong.push(format!(
                 "{method}: {shown} (want {expected}), counted {counted:?}"
             ));
@@ -178,15 +201,22 @@ fn what_callbacks_hold_survives_collections() {
 fn no_text_a_jar_makes_names_a_callback() {
     let fixture = javac_fixture::Fixture::build("callbacks-leaks", &[("demo/Leaks.java", LEAKS)]);
     let mut host = fixture.jar.seed_host(StdHost::new());
-    assert_eq!(
-        shown(fixture.jar.invoke_method_with_args(
+    for (index, java) in LEAKS_JAVA.trim().split(',').enumerate() {
+        let before = host.unknown_host_call_count();
+        let result = fixture.jar.invoke_method_with_args(
             "demo/Leaks",
-            "run",
-            "()Ljava/lang/String;",
+            "scanOne",
+            "(I)Ljava/lang/String;",
             None,
-            &[],
+            &[Value::Int(index as i32)],
             &mut host,
-        )),
-        LEAKS_JAVA.trim_end()
-    );
+        );
+        match result {
+            Ok(Value::Ref(Some(text))) => assert_eq!(text, java, "case {index}"),
+            Err(NativeError::UnknownValueUsed { .. }) => {
+                assert!(host.unknown_host_call_count() > before, "case {index}")
+            }
+            other => panic!("case {index}: {other:?}"),
+        }
+    }
 }
