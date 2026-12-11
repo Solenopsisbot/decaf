@@ -1186,6 +1186,52 @@ fn write_binary_cache(
     Ok(())
 }
 
+/// Shim releases this runtime refuses to run, by the surface digest in their `facts.txt`
+/// header, with the release and artifact they are.
+///
+/// `70d9b323f` predates `4cb0b2114`: its stubs call `Bridge.refuse` and
+/// `Bridge.refuseConstructor` as returning `RuntimeException`, and the runtime's return
+/// `decaf.rt.Refused`. So every refuse site throws `NoSuchMethodError` instead of counting.
+/// Uncaught, that fails the stage; but a mod that catches `Throwable`, `Error` or
+/// `LinkageError` swallows it, the bridge never records the refusal, and the launch can end
+/// ran-clean on a call it never answered. A run on such a surface cannot be trusted, so every
+/// launch path refuses it before the VM or the pack ([`Facts::stale_release`]). Regenerating
+/// a release with `build.py --abi boxed` gives it a new digest (`fdcd7c055` for Fabric and
+/// Servux; docs/hotspot/shims.md, "Pinned releases"). The digests are the `# decaf-shims 1`
+/// headers of `decaf-hotspot-shims/70d9b323f/{fabric,servux,neoforge}.tgz` (r21 review F5).
+pub const STALE_SURFACES: &[(&str, &str)] = &[
+    (
+        "a38186c5b7f1b00e3ddecb61dd7ab89ddba1a742c1daade72d90b2c68ef4a436",
+        "Fabric shim release 70d9b323f",
+    ),
+    (
+        "8ac2c32df81e63a3679abd9ed39280c7c182db2cf682417e79a884eeb63fcef9",
+        "Servux shim release 70d9b323f",
+    ),
+    (
+        "b8440b0423862e692c5784b8fa4811f7eeeaeee5658c04484d25a1314ba47b10",
+        "NeoForge shim release 70d9b323f",
+    ),
+];
+
+/// The stage a refused census names for a stale surface (`hotspot_parity.py` keeps it).
+pub const STALE_SURFACE_STAGE: &str = "shims";
+
+/// Why a launch on the stale `release` is refused.
+pub fn stale_surface_reason(release: &str) -> String {
+    format!(
+        "stale {release}: its refuse sites throw NoSuchMethodError instead of \
+         counting; regenerate it with build.py --abi boxed (docs/hotspot/shims.md, \
+         \"Pinned releases\")"
+    )
+}
+
+/// The stale release the facts file at `path` was generated as, if it is one. A file that
+/// cannot be read is none: the launch reports that where it reads the facts itself.
+pub fn stale_release_at(path: &str) -> Option<&'static str> {
+    Facts::read(path).ok()?.stale_release()
+}
+
 impl Facts {
     pub fn read(path: &str) -> Result<Self, String> {
         let src = Path::new(path);
@@ -1371,6 +1417,15 @@ impl Facts {
             FactsRepr::Owned(o) => o.full_surface_digest.as_deref(),
             FactsRepr::Mapped(m) => m.full_surface_digest(),
         }
+    }
+
+    /// The stale release these facts were generated as, if they are one ([`STALE_SURFACES`]).
+    pub fn stale_release(&self) -> Option<&'static str> {
+        let digest = self.full_surface_digest()?;
+        STALE_SURFACES
+            .iter()
+            .find(|&&(stale, _)| stale == digest)
+            .map(|&(_, release)| release)
     }
 
     pub fn class(&self, name: &str) -> Option<ShimRef<'_>> {

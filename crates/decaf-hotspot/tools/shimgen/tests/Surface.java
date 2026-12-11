@@ -15,6 +15,41 @@ public class Surface<T extends Number> {
         public Data(String text) { super(text, true); }
     }
     public static class ExternalThread extends Thread {}
+
+    // Constructor prologues the shim runs itself (ShimGen.prologue): a pure allow-listed static,
+    // a constant string concatenation, a library constructor that forwards to a JDK throwable,
+    // a shim superclass's own constructor, a JDK constructor that only fills its own fields, and
+    // this(...) with a pure allocation.
+    public static class EscapedFailure extends RuntimeException {
+        public EscapedFailure(String message) { super(org.apache.commons.lang3.StringEscapeUtils.escapeJava(message)); }
+    }
+    public static class IndexFailure extends RuntimeException {
+        public IndexFailure(int index) { super("Missing entry " + index + "."); }
+    }
+    public static class ForwardedFailure extends lib.LibraryFailure {
+        public ForwardedFailure(String message) { super(message); }
+    }
+    public static class ChainedFailure extends ExternalFailure {
+        public ChainedFailure(String message) { super(message); }
+    }
+    public static class Offers extends java.util.ArrayList<String> {
+        public Offers() { super(); }
+        public Offers(int capacity) { super(capacity); }
+    }
+    public static final class Tags extends java.util.AbstractList<String> {
+        private final List<String> items;
+        public Tags() { this(new java.util.ArrayList<>()); }
+        Tags(List<String> items) { this.items = items; }
+        @Override public String get(int index) { return items.get(index); }
+        @Override public int size() { return items.size(); }
+    }
+    // Still refused: an operand whose own toString() would run, and a virtual call.
+    public static class ObjectConcatFailure extends RuntimeException {
+        public ObjectConcatFailure(Object value) { super("value " + value); }
+    }
+    public static class CallFailure extends RuntimeException {
+        public CallFailure(String message) { super(message.trim()); }
+    }
     public int inheritedNumber() { return 17; }
     public static class Overrides extends Middle {
         @Override public int inheritedNumber() { return 18; }

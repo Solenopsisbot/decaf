@@ -17,6 +17,18 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     if args.facts_json && args.kind == "decaf" {
         return crate::parity::warm(args, None);
     }
+    // The shim surface first (r21 review F5): on a stale Fabric or Servux release nothing of
+    // the pack is selected, opened or run, and no VM is created, as on NeoForge.
+    if let Some(release) = facts::stale_release_at(&args.facts) {
+        let reason = facts::stale_surface_reason(release);
+        if args.facts_json {
+            return Ok(json!({"schema_version":2, "verdict":"refused",
+                "stage":facts::STALE_SURFACE_STAGE, "reason":reason, "nested_entrypoints":false,
+                "phases":[],"registrations":[],"counted_calls":{},"events":{"events":{},"unsupported":{}},
+                "timings_ms":{"wall":ms(t_all)},"peak_rss_kib":rss().1}));
+        }
+        return Err(format!("refused: {reason}"));
+    }
 
     // 1. The real Fabric Loader 0.20.1 selects the mods (`loader::real`), before any mod code:
     // in the launch's own JVM, created first for it, or, for `DECAF_RESOLVE_ONLY` (no JVM), in
@@ -376,4 +388,68 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     })?;
     attachment.detach().map_err(|e| e.to_string())?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod stale_surface_tests {
+    //! A Fabric or Servux run on the stale `70d9b323f` shim surface is refused before anything
+    //! of the pack runs (r21 review F5): the jar is never opened (it does not exist here), the
+    //! real loader never selects, and no VM is created. A surface with any other digest goes
+    //! on to the launch.
+
+    use super::{Args, run};
+
+    fn args(dir: &std::path::Path, digest: &str, facts_json: bool) -> Args {
+        let facts = dir.join(format!("facts-{digest}.txt"));
+        std::fs::write(&facts, format!("# decaf-shims 1 {digest}\n")).unwrap();
+        Args {
+            cmd: "run".into(),
+            report_file: None,
+            facts: facts.display().to_string(),
+            cp: String::new(),
+            kind: "main".into(),
+            facts_json,
+            bench_listener: None,
+            crossings: false,
+            tick_loop: None,
+            n: 1,
+            jars: vec![dir.join("absent-mod.jar").display().to_string()],
+            links: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_fabric_or_servux_run_on_the_stale_70d9b323f_surface_is_refused_before_the_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        for (stale, release) in [
+            (
+                "a38186c5b7f1b00e3ddecb61dd7ab89ddba1a742c1daade72d90b2c68ef4a436",
+                "Fabric",
+            ),
+            (
+                "8ac2c32df81e63a3679abd9ed39280c7c182db2cf682417e79a884eeb63fcef9",
+                "Servux",
+            ),
+        ] {
+            let mut owner = None;
+            let refused = run(&args(dir.path(), stale, false), &mut owner);
+            let expected = format!("refused: stale {release} shim release 70d9b323f:");
+            assert!(
+                refused.as_ref().is_err_and(|e| e.starts_with(&expected)),
+                "{refused:?}"
+            );
+            assert!(owner.is_none(), "a VM was created");
+            let census = run(&args(dir.path(), stale, true), &mut owner).unwrap();
+            assert_eq!(census["verdict"], "refused", "{census}");
+            assert_eq!(census["stage"], "shims", "{census}");
+            assert!(
+                census["reason"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("stale {release} shim release 70d9b323f:")),
+                "{census}"
+            );
+            assert!(owner.is_none(), "a VM was created");
+        }
+    }
 }

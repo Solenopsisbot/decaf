@@ -139,6 +139,11 @@ pub struct Prepared {
 /// and config plugins it runs are Decaf's interpreter.
 pub fn prepare_fabric(launch: &FabricLaunch<'_>, selection: Selection) -> Result<Prepared, String> {
     let facts = facts::Facts::read(launch.facts)?;
+    // A stale shim surface throws where it should count (r21 review F5): refused before any
+    // of the pack is seeded, as `decaf-hotspot run` refuses it.
+    if let Some(release) = facts.stale_release() {
+        return Err(format!("refused: {}", facts::stale_surface_reason(release)));
+    }
     let game_classes = facts.minecraft_classes();
     let loader_exact = crate::loader::exact::loader_exact_shims_present(&facts);
     let (jar, mut host, plan) = fabric::prepare(

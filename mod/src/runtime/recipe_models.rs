@@ -999,14 +999,11 @@ pub(crate) fn resolve_data_component_type_id(host: &StdHost, value: &Value) -> O
     {
         return Some(id.to_owned());
     }
-    if let Some(entry) =
-        host.registrations().iter().rev().find(|entry| {
-            entry.registry == "minecraft:data_component_type" && entry.value == *value
-        })
-    {
-        return Some(entry.id.clone());
+    // The registered object itself, as `BuiltInRegistries.DATA_COMPONENT_TYPE.getKey` finds it.
+    match host.registration_holding("minecraft:data_component_type", value) {
+        crate::runtime::Holding::Entry(entry) => Some(entry.id.clone()),
+        crate::runtime::Holding::NotSeen | crate::runtime::Holding::Unknown => None,
     }
-    None
 }
 
 /// The builder record of the jar item `item_id`: `None` when no jar registered it, `Some(None)`

@@ -9,7 +9,11 @@ public class Bridge {
     static int unknown;
     static final List<String> refused = new ArrayList<>();
     static int statics;
+    /** Every constructor route the shims took, as its facts row. */
+    static final List<String> constructors = new ArrayList<>();
     public static Object arg(Object o) { return o; }
+    /** No native shim index in the recording transport: ShimFields reads the jar's own index. */
+    static int tryIsShim(String digest, String internalName) { return -1; }
     public static int alias(int declaration, String owner) {
         String[] row = rows.get(declaration).split(" ");
         row[2] = owner;
@@ -29,7 +33,7 @@ public class Bridge {
     public static int unI(Object o) { return (int)o; }
     public static Object call(int id, Object receiver, Object[] args) {
         String[] row = rows.get(id).split(" ");
-        if (row[3].equals("<init>") && receiver != null) return null;
+        if (row[3].equals("<init>") && receiver != null) { constructors.add(rows.get(id)); return null; }
         if (row[2].equals("net/minecraft/shimtest/Surface") && row[3].equals("absent") && row[4].equals("(I)I")
                 && receiver == null && Arrays.equals(args, new Object[]{826})) { unknown++; return 43; }
         if (row[3].equals("inheritedNumber") && receiver != null)
@@ -59,7 +63,9 @@ public class Bridge {
 
     /** A constructor lane: like `call`, it initializes the receiver and answers nothing. */
     private static boolean constructor(int id, long recv) {
-        return recv == 61 && rows.get(id).contains(" <init> ");
+        boolean init = recv == 61 && rows.get(id).contains(" <init> ");
+        if (init) constructors.add(rows.get(id));
+        return init;
     }
 
     public static long linkHandle(Object o) { return o == null ? 0 : 61; }

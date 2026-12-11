@@ -543,6 +543,11 @@ describes the earlier board. The non-MATCH jars fall into these clusters:
   moves from MATCH to DIVERGENT, because the two sides refused for different reasons that the old label hid. See
   [Why a launch refuses](fabric.md#why-a-launch-refuses-and-in-which-stage). Owner: H5a (done); the interpreter
   probe needs an issue on main.
+  **Since gamemodels r21 `normalize` fails closed** (review F2). A refused HotSpot run with no stops must name its
+  stage and reason, or the harness raises instead of grading it. `stage: discover` (or a refusal with no reason from
+  the interpreter, whose single-jar probe has no stage) is still `no entrypoint`; any other stage keeps HotSpot's
+  reason as the stop. NeoForge's stale-surface refusal (`stage: shims`) once had no stage and read as `no entrypoint`,
+  so 30 jars HotSpot never opened graded against the interpreter's discovery refusals.
 - **File I/O (8 jars), fixed on `hotspot-fileio`.** The interpreter answers JDK file I/O through its modelled file
   system. HotSpot used to refuse `FileOutputStream`, `FileInputStream` and `FileWriter` and count
   `Files.newOutputStream`. Those classes and both `Files` stream factories now go to the session's own model
