@@ -5036,3 +5036,663 @@ public final class RefuseDecafFuzzTest {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// Guava's `public final ThreadFactoryBuilder` passes its exact 7 builder methods without creating
+/// threads (allowing `Executors.new*` / `new ScheduledThreadPoolExecutor` construction with zero
+/// counts), while calling `ThreadFactory#newThread` directly on the built factory stays counted.
+#[test]
+fn guava_thread_factory_builder_passes_while_new_thread_stays_gated() {
+    let work = work("guava-tfb");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    rt.compile_with(
+        &[(
+            "tfb/Main.java",
+            r#"package tfb;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
+import java.util.concurrent.*;
+public class Main {
+    public static Object kept;
+    public static void buildOnly() {
+        ThreadFactory tf = new ThreadFactoryBuilder()
+                .setNameFormat("mod-worker-%d")
+                .setDaemon(true)
+                .setPriority(Thread.NORM_PRIORITY)
+                .setUncaughtExceptionHandler((t, e) -> {})
+                .build();
+        if (tf == null) throw new AssertionError("null factory");
+        ThreadFactory backed = new ThreadFactoryBuilder()
+                .setThreadFactory(Executors.defaultThreadFactory())
+                .setNameFormat("backed-%d")
+                .build();
+        kept = Executors.newFixedThreadPool(1, tf);
+        kept = new ScheduledThreadPoolExecutor(1, backed);
+    }
+    public static void callNewThread() {
+        ThreadFactory tf = new ThreadFactoryBuilder()
+                .setNameFormat("mod-worker-%d")
+                .setDaemon(true)
+                .build();
+        kept = tf.newThread(() -> {});
+    }
+}"#,
+        )],
+        &extra,
+    );
+    let ok_jar = rt.jar(
+        "tfb-ok.jar",
+        json!({"schemaVersion":1,"id":"tfb_ok","version":"1","entrypoints":{"main":["tfb.Main::buildOnly"]}}),
+        &["tfb/Main"],
+        vec![],
+    );
+    let cwd_ok = work.0.join("cwd-ok");
+    fs::create_dir_all(&cwd_ok).unwrap();
+    let report = rt.launch_with(&cwd_ok, &[&ok_jar], "main", &extra, "");
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(report["unknown_host_call_count"], 0, "{report}");
+
+    let new_thread_jar = rt.jar(
+        "tfb-newthread.jar",
+        json!({"schemaVersion":1,"id":"tfb_nt","version":"1","entrypoints":{"main":["tfb.Main::callNewThread"]}}),
+        &["tfb/Main"],
+        vec![],
+    );
+    let cwd_nt = work.0.join("cwd-nt");
+    fs::create_dir_all(&cwd_nt).unwrap();
+    let report = rt.launch_with(&cwd_nt, &[&new_thread_jar], "main", &extra, "");
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert!(
+        report["unknown_host_calls"].to_string().contains(
+            "java/util/concurrent/ThreadFactory#newThread(Ljava/lang/Runnable;)Ljava/lang/Thread;"
+        ),
+        "{report}"
+    );
+}
+
+/// Exact-member `setAccessible` into real parent-loaded `sponge-mixin` classes (`Extensions`,
+/// `TargetClassContext`, `MixinInfo`, `MixinInfo$State`) passes with zero counts (mixinsquared
+/// pattern), while reflection into a Decaf shim (`game.FakeShim`), a JDK/stand-in class
+/// (`FileInputStream#fd`), `decaf.rt` (`Bridge` via a parent class), or a non-allow-listed Mixin
+/// field (`Extensions#generators`) stays refused on `Field#setAccessible(Z)V`.
+#[test]
+fn real_mixin_set_accessible_allows_exact_members_and_refuses_shims_standins_and_others() {
+    let work = work("mixin-setacc");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    // Place a real Decaf shim class on the parent classpath and register it in facts.txt.
+    let shim_src = work.0.join("src/game/FakeShim.java");
+    fs::create_dir_all(shim_src.parent().unwrap()).unwrap();
+    fs::write(
+        &shim_src,
+        "package game; public class FakeShim { private static int secret = 7; }",
+    )
+    .unwrap();
+    javac(&[], &[shim_src], &rt.classes);
+    fs::write(&rt.facts, "C 0x0021 game/FakeShim java/lang/Object\n").unwrap();
+
+    rt.compile(&[
+        (
+            "sa/Dummy.java",
+            "package sa; public class Dummy { public static int v() { return 1; } }",
+        ),
+        (
+            "sa/mixin/DummyMixin.java",
+            "package sa.mixin; @org.spongepowered.asm.mixin.Mixin(sa.Dummy.class) public class DummyMixin {}",
+        ),
+        (
+            "sa/Main.java",
+            r#"package sa;
+import java.io.FileInputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.List;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.transformer.IMixinTransformer;
+import org.spongepowered.asm.mixin.transformer.ext.Extensions;
+public class Main {
+    public static Object kept;
+    public static void allowed() throws Exception {
+        Extensions ext = (Extensions) ((IMixinTransformer) MixinEnvironment.getDefaultEnvironment()
+                .getActiveTransformer()).getExtensions();
+        Field fExt = Extensions.class.getDeclaredField("extensions");
+        fExt.setAccessible(true);
+        List<?> list = (List<?>) fExt.get(ext);
+        if (list == null) throw new AssertionError("extensions null");
+        Field fAct = Extensions.class.getDeclaredField("activeExtensions");
+        fAct.setAccessible(true);
+        if (ext.getActiveExtensions() == null) throw new AssertionError("activeExtensions null");
+        Field fMixins = Class.forName("org.spongepowered.asm.mixin.transformer.TargetClassContext")
+                .getDeclaredField("mixins");
+        fMixins.setAccessible(true);
+        Method mState = Class.forName("org.spongepowered.asm.mixin.transformer.MixinInfo")
+                .getDeclaredMethod("getState");
+        mState.setAccessible(true);
+        Method mRemap = Class.forName("org.spongepowered.asm.mixin.transformer.MixinInfo")
+                .getDeclaredMethod("remapClassName", String.class);
+        mRemap.setAccessible(true);
+        Field fNode = Class.forName("org.spongepowered.asm.mixin.transformer.MixinInfo$State")
+                .getDeclaredField("classNode");
+        fNode.setAccessible(true);
+        kept = list.size();
+    }
+    public static void otherMixinField() throws Exception {
+        Field f = Extensions.class.getDeclaredField("generators");
+        f.setAccessible(true);
+        kept = f;
+    }
+    public static void shimField() throws Exception {
+        Field f = Class.forName("game.FakeShim").getDeclaredField("secret");
+        f.setAccessible(true);
+        kept = f;
+    }
+    public static void standInOrJdkField() throws Exception {
+        Field f = FileInputStream.class.getDeclaredField("fd");
+        f.setAccessible(true);
+        kept = f;
+    }
+    public static void otherJdkField() throws Exception {
+        Field f = String.class.getDeclaredField("value");
+        f.setAccessible(true);
+        kept = f;
+    }
+    public static void setReadOnlyMixinsField() throws Exception {
+        Field f = Class.forName("org.spongepowered.asm.mixin.transformer.TargetClassContext")
+                .getDeclaredField("mixins");
+        f.setAccessible(true);
+        f.set(null, null);
+    }
+    public static void setReadOnlyExtensionsField() throws Exception {
+        Extensions ext = (Extensions) ((IMixinTransformer) MixinEnvironment.getDefaultEnvironment()
+                .getActiveTransformer()).getExtensions();
+        Field f = Extensions.class.getDeclaredField("extensions");
+        f.setAccessible(true);
+        f.set(ext, f.get(ext));
+    }
+}"#,
+        ),
+    ]);
+    let make_jar = |name: &str, entry: &str| {
+        rt.jar(
+            name,
+            json!({"schemaVersion":1,"id":"sa","version":"1","mixins":["sa.mixins.json"],
+                   "entrypoints":{"main":[entry]}}),
+            &["sa/Main", "sa/Dummy", "sa/mixin/DummyMixin"],
+            vec![(
+                "sa.mixins.json",
+                br#"{"package":"sa.mixin","mixins":["DummyMixin"]}"#.to_vec(),
+            )],
+        )
+    };
+
+    let ok_jar = make_jar("sa-ok.jar", "sa.Main::allowed");
+    let report = rt.launch(&[&ok_jar], "main", true, "");
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(report["unknown_host_call_count"], 0, "{report}");
+
+    for (jar_name, entry, expected) in [
+        (
+            "sa-other-mixin.jar",
+            "sa.Main::otherMixinField",
+            "java/lang/reflect/Field#setAccessible(Z)V",
+        ),
+        (
+            "sa-shim.jar",
+            "sa.Main::shimField",
+            "java/lang/reflect/Field#setAccessible(Z)V",
+        ),
+        (
+            "sa-standin.jar",
+            "sa.Main::standInOrJdkField",
+            "java/lang/reflect/Field#setAccessible(Z)V",
+        ),
+        (
+            "sa-jdk.jar",
+            "sa.Main::otherJdkField",
+            "java/lang/reflect/Field#setAccessible(Z)V",
+        ),
+        (
+            "sa-set-mixins.jar",
+            "sa.Main::setReadOnlyMixinsField",
+            "org/spongepowered/asm/mixin/transformer/TargetClassContext#mixins",
+        ),
+        (
+            "sa-set-extensions.jar",
+            "sa.Main::setReadOnlyExtensionsField",
+            "org/spongepowered/asm/mixin/transformer/ext/Extensions#extensions",
+        ),
+    ] {
+        let bad = make_jar(jar_name, entry);
+        let report = rt.launch(&[&bad], "main", true, "");
+        assert_eq!(report["verdict"], "refused", "{jar_name}: {report}");
+        assert!(
+            report["bridge_refusals"].to_string().contains(expected),
+            "{jar_name}: expected {expected} in {report}"
+        );
+    }
+}
+
+/// Exact-class `MethodHandles#privateLookupIn` and exact-member `Lookup.{findGetter,findSetter,
+/// findVirtual}` into real parent-loaded `sponge-mixin` classes (`Extensions`, `TargetClassContext`,
+/// `MixinInfo`, `MixinInfo$State`) pass with zero counts (mixinconstraints `MixinHacks` pattern),
+/// while lookups into a Decaf shim (`game.FakeShim`), a JDK/stand-in class (`FileInputStream`),
+/// a non-allow-listed Mixin class (`MixinEnvironment`), or a non-allow-listed member/setter
+/// (`Extensions#generators`, `findSetter` on `TargetClassContext#mixins`) stay refused.
+#[test]
+fn real_mixin_private_lookup_allows_exact_members_and_refuses_shims_standins_and_others() {
+    let work = work("mixin-privlookup");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let shim_src = work.0.join("src/game/FakeShim.java");
+    fs::create_dir_all(shim_src.parent().unwrap()).unwrap();
+    fs::write(
+        &shim_src,
+        "package game; public class FakeShim { private int secret = 9; }",
+    )
+    .unwrap();
+    javac(&[], &[shim_src], &rt.classes);
+    fs::write(&rt.facts, "C 0x0021 game/FakeShim java/lang/Object\n").unwrap();
+
+    rt.compile(&[
+        (
+            "pl/Dummy.java",
+            "package pl; public class Dummy { public static int v() { return 1; } }",
+        ),
+        (
+            "pl/mixin/DummyMixin.java",
+            "package pl.mixin; @org.spongepowered.asm.mixin.Mixin(pl.Dummy.class) public class DummyMixin {}",
+        ),
+        (
+            "pl/Main.java",
+            r#"package pl;
+import java.io.FileInputStream;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.util.List;
+import java.util.SortedSet;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.transformer.IMixinTransformer;
+import org.spongepowered.asm.mixin.transformer.ext.Extensions;
+public class Main {
+    public static Object kept;
+    public static void allowed() throws Throwable {
+        Class<?> tcc = Class.forName("org.spongepowered.asm.mixin.transformer.TargetClassContext");
+        MethodHandle hMixins = MethodHandles.privateLookupIn(tcc, MethodHandles.lookup())
+                .findGetter(tcc, "mixins", SortedSet.class);
+        Class<?> info = Class.forName("org.spongepowered.asm.mixin.transformer.MixinInfo");
+        Class<?> state = Class.forName("org.spongepowered.asm.mixin.transformer.MixinInfo$State");
+        MethodHandle hGetState = MethodHandles.privateLookupIn(info, MethodHandles.lookup())
+                .findVirtual(info, "getState", MethodType.methodType(state));
+        MethodHandle hClassNode = MethodHandles.privateLookupIn(state, MethodHandles.lookup())
+                .findGetter(state, "classNode", ClassNode.class);
+        MethodHandles.Lookup extLookup = MethodHandles.privateLookupIn(Extensions.class, MethodHandles.lookup());
+        MethodHandle hExt = extLookup.findGetter(Extensions.class, "extensions", List.class);
+        MethodHandle hActGet = extLookup.findGetter(Extensions.class, "activeExtensions", List.class);
+        MethodHandle hActSet = extLookup.findSetter(Extensions.class, "activeExtensions", List.class);
+        Extensions ext = (Extensions) ((IMixinTransformer) MixinEnvironment.getDefaultEnvironment()
+                .getActiveTransformer()).getExtensions();
+        List<?> all = (List<?>) hExt.invokeExact(ext);
+        List<?> active = (List<?>) hActGet.invokeExact(ext);
+        if (all == null || active == null || hMixins == null || hGetState == null
+                || hClassNode == null || hActSet == null) {
+            throw new AssertionError("missing handle");
+        }
+        kept = all.size() + active.size();
+    }
+    public static void shimLookup() throws Throwable {
+        Class<?> shim = Class.forName("game.FakeShim");
+        kept = MethodHandles.privateLookupIn(shim, MethodHandles.lookup());
+    }
+    public static void standInOrJdkLookup() throws Throwable {
+        kept = MethodHandles.privateLookupIn(FileInputStream.class, MethodHandles.lookup());
+    }
+    public static void otherMixinClassLookup() throws Throwable {
+        kept = MethodHandles.privateLookupIn(MixinEnvironment.class, MethodHandles.lookup());
+    }
+    public static void otherMixinMemberGetter() throws Throwable {
+        MethodHandles.Lookup extLookup = MethodHandles.privateLookupIn(Extensions.class, MethodHandles.lookup());
+        kept = extLookup.findGetter(Extensions.class, "generators", List.class);
+    }
+    public static void disallowedMixinSetter() throws Throwable {
+        Class<?> tcc = Class.forName("org.spongepowered.asm.mixin.transformer.TargetClassContext");
+        kept = MethodHandles.privateLookupIn(tcc, MethodHandles.lookup())
+                .findSetter(tcc, "mixins", SortedSet.class);
+    }
+    public static void unreflectGetterGenerators() throws Throwable {
+        MethodHandles.Lookup extLookup = MethodHandles.privateLookupIn(Extensions.class, MethodHandles.lookup());
+        kept = extLookup.unreflectGetter(Extensions.class.getDeclaredField("generators"));
+    }
+    public static void unreflectGetterClassNode() throws Throwable {
+        Class<?> tcc = Class.forName("org.spongepowered.asm.mixin.transformer.TargetClassContext");
+        MethodHandles.Lookup tccLookup = MethodHandles.privateLookupIn(tcc, MethodHandles.lookup());
+        kept = tccLookup.unreflectGetter(tcc.getDeclaredField("classNode"));
+    }
+    public static void unreflectSetterMixins() throws Throwable {
+        Class<?> tcc = Class.forName("org.spongepowered.asm.mixin.transformer.TargetClassContext");
+        MethodHandles.Lookup tccLookup = MethodHandles.privateLookupIn(tcc, MethodHandles.lookup());
+        kept = tccLookup.unreflectSetter(tcc.getDeclaredField("mixins"));
+    }
+    public static void unreflectVarHandleMixins() throws Throwable {
+        Class<?> tcc = Class.forName("org.spongepowered.asm.mixin.transformer.TargetClassContext");
+        MethodHandles.Lookup tccLookup = MethodHandles.privateLookupIn(tcc, MethodHandles.lookup());
+        kept = tccLookup.unreflectVarHandle(tcc.getDeclaredField("mixins"));
+    }
+    public static void unreflectVarHandleActiveExtensions() throws Throwable {
+        MethodHandles.Lookup extLookup = MethodHandles.privateLookupIn(Extensions.class, MethodHandles.lookup());
+        kept = extLookup.unreflectVarHandle(Extensions.class.getDeclaredField("activeExtensions"));
+    }
+    public static void lookupInEscape() throws Throwable {
+        MethodHandles.Lookup extLookup = MethodHandles.privateLookupIn(Extensions.class, MethodHandles.lookup());
+        kept = extLookup.in(MixinEnvironment.class);
+    }
+    public static void lookupFindClassEscape() throws Throwable {
+        MethodHandles.Lookup extLookup = MethodHandles.privateLookupIn(Extensions.class, MethodHandles.lookup());
+        kept = extLookup.findClass("org.spongepowered.asm.mixin.transformer.MixinProcessor");
+    }
+    public static void lookupAccessClassEscape() throws Throwable {
+        MethodHandles.Lookup extLookup = MethodHandles.privateLookupIn(Extensions.class, MethodHandles.lookup());
+        kept = extLookup.accessClass(MixinEnvironment.class);
+    }
+    public static void lookupBindEscape() throws Throwable {
+        Extensions ext = (Extensions) ((IMixinTransformer) MixinEnvironment.getDefaultEnvironment()
+                .getActiveTransformer()).getExtensions();
+        MethodHandles.Lookup extLookup = MethodHandles.privateLookupIn(Extensions.class, MethodHandles.lookup());
+        kept = extLookup.bind(ext, "getActiveExtensions", MethodType.methodType(List.class));
+    }
+}"#,
+        ),
+    ]);
+    let make_jar = |name: &str, entry: &str| {
+        rt.jar(
+            name,
+            json!({"schemaVersion":1,"id":"pl","version":"1","mixins":["pl.mixins.json"],
+                   "entrypoints":{"main":[entry]}}),
+            &["pl/Main", "pl/Dummy", "pl/mixin/DummyMixin"],
+            vec![(
+                "pl.mixins.json",
+                br#"{"package":"pl.mixin","mixins":["DummyMixin"]}"#.to_vec(),
+            )],
+        )
+    };
+
+    let ok_jar = make_jar("pl-ok.jar", "pl.Main::allowed");
+    let report = rt.launch(&[&ok_jar], "main", true, "");
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(report["unknown_host_call_count"], 0, "{report}");
+
+    for (jar_name, entry, expected) in [
+        (
+            "pl-shim.jar",
+            "pl.Main::shimLookup",
+            "java/lang/invoke/MethodHandles#privateLookupIn(",
+        ),
+        (
+            "pl-standin.jar",
+            "pl.Main::standInOrJdkLookup",
+            "java/lang/invoke/MethodHandles#privateLookupIn(",
+        ),
+        (
+            "pl-other-mixin-cls.jar",
+            "pl.Main::otherMixinClassLookup",
+            "java/lang/invoke/MethodHandles#privateLookupIn(",
+        ),
+        (
+            "pl-other-mixin-field.jar",
+            "pl.Main::otherMixinMemberGetter",
+            "org/spongepowered/asm/mixin/transformer/ext/Extensions#generators",
+        ),
+        (
+            "pl-disallowed-setter.jar",
+            "pl.Main::disallowedMixinSetter",
+            "org/spongepowered/asm/mixin/transformer/TargetClassContext#mixins",
+        ),
+        (
+            "pl-unreflect-generators.jar",
+            "pl.Main::unreflectGetterGenerators",
+            "org/spongepowered/asm/mixin/transformer/ext/Extensions#generators",
+        ),
+        (
+            "pl-unreflect-classnode.jar",
+            "pl.Main::unreflectGetterClassNode",
+            "org/spongepowered/asm/mixin/transformer/TargetClassContext#classNode",
+        ),
+        (
+            "pl-unreflect-setter-mixins.jar",
+            "pl.Main::unreflectSetterMixins",
+            "org/spongepowered/asm/mixin/transformer/TargetClassContext#mixins",
+        ),
+        (
+            "pl-unreflect-vh-mixins.jar",
+            "pl.Main::unreflectVarHandleMixins",
+            "org/spongepowered/asm/mixin/transformer/TargetClassContext#mixins",
+        ),
+        (
+            "pl-unreflect-vh-active.jar",
+            "pl.Main::unreflectVarHandleActiveExtensions",
+            "org/spongepowered/asm/mixin/transformer/ext/Extensions#activeExtensions",
+        ),
+        (
+            "pl-lookup-in.jar",
+            "pl.Main::lookupInEscape",
+            "java/lang/invoke/MethodHandles$Lookup#in(",
+        ),
+        (
+            "pl-lookup-findclass.jar",
+            "pl.Main::lookupFindClassEscape",
+            "java/lang/invoke/MethodHandles$Lookup#findClass(",
+        ),
+        (
+            "pl-lookup-accessclass.jar",
+            "pl.Main::lookupAccessClassEscape",
+            "java/lang/invoke/MethodHandles$Lookup#accessClass(",
+        ),
+        (
+            "pl-lookup-bind.jar",
+            "pl.Main::lookupBindEscape",
+            "org/spongepowered/asm/mixin/transformer/ext/Extensions#getActiveExtensions",
+        ),
+    ] {
+        let bad = make_jar(jar_name, entry);
+        let report = rt.launch(&[&bad], "main", true, "");
+        assert_eq!(report["verdict"], "refused", "{jar_name}: {report}");
+        assert!(
+            report["bridge_refusals"].to_string().contains(expected),
+            "{jar_name}: {report}"
+        );
+    }
+}
+
+/// B1 (calls-r1 review): a mod registering a non-builtin `IExtension` (simulating MixinSquared's
+/// canceller/adjuster or mixinconstraints) paired with another jar whose mixin targets a game
+/// class (`left_to_h5a > 0`) must count once so the launch never reports `ran-clean`. When no
+/// game-target mixin is left to H5a (`left_to_h5a == 0`), the canceller jar alone still runs clean.
+#[test]
+fn non_builtin_mixin_extension_with_game_target_mixin_is_counted() {
+    let work = work("mixin-ext-h5a");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        (
+            "cx/Dummy.java",
+            "package cx; public class Dummy { public static int v() { return 1; } }",
+        ),
+        (
+            "cx/mixin/DummyMixin.java",
+            "package cx.mixin; @org.spongepowered.asm.mixin.Mixin(cx.Dummy.class) public class DummyMixin {}",
+        ),
+        (
+            "cx/CancellerExt.java",
+            r#"package cx;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.transformer.ext.IExtension;
+import org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext;
+public class CancellerExt implements IExtension {
+    @Override public boolean checkActive(MixinEnvironment env) { return true; }
+    @Override public void preApply(ITargetClassContext context) {}
+    @Override public void postApply(ITargetClassContext context) {}
+    @Override public void export(MixinEnvironment env, String name, boolean force, org.objectweb.asm.tree.ClassNode classNode) {}
+}"#,
+        ),
+        (
+            "cx/CancellerReg.java",
+            r#"package cx;
+import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.List;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.transformer.IMixinTransformer;
+import org.spongepowered.asm.mixin.transformer.ext.Extensions;
+import org.spongepowered.asm.mixin.transformer.ext.IExtension;
+public class CancellerReg {
+    @SuppressWarnings("unchecked")
+    public static void install() {
+        try {
+            Extensions ext = (Extensions) ((IMixinTransformer) MixinEnvironment.getDefaultEnvironment()
+                    .getActiveTransformer()).getExtensions();
+            Field fExt = Extensions.class.getDeclaredField("extensions");
+            fExt.setAccessible(true);
+            List<IExtension> all = (List<IExtension>) fExt.get(ext);
+            CancellerExt custom = new CancellerExt();
+            all.add(custom);
+            Field fAct = Extensions.class.getDeclaredField("activeExtensions");
+            fAct.setAccessible(true);
+            List<IExtension> active = new ArrayList<>(ext.getActiveExtensions());
+            active.add(custom);
+            fAct.set(ext, active);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+}"#,
+        ),
+        (
+            "cx/CancellerPlugin.java",
+            r#"package cx;
+import java.util.List;
+import java.util.Set;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
+import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
+public class CancellerPlugin implements IMixinConfigPlugin {
+    @Override public void onLoad(String mixinPackage) { CancellerReg.install(); }
+    @Override public String getRefMapperConfig() { return null; }
+    @Override public boolean shouldApplyMixin(String t, String m) { return true; }
+    @Override public void acceptTargets(Set<String> my, Set<String> other) {}
+    @Override public List<String> getMixins() { return null; }
+    @Override public void preApply(String t, ClassNode tc, String m, IMixinInfo i) {}
+    @Override public void postApply(String t, ClassNode tc, String m, IMixinInfo i) {}
+}"#,
+        ),
+        (
+            "cx/Main.java",
+            "package cx; public class Main { public static void run() { Dummy.v(); } }",
+        ),
+        (
+            "cx/EpMain.java",
+            "package cx; public class EpMain { public static void run() { CancellerReg.install(); Dummy.v(); } }",
+        ),
+        (
+            "gm/mixin/GameTargetMixin.java",
+            r#"package gm.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+@Mixin(targets = "net.minecraft.client.KeyMapping")
+public class GameTargetMixin {}"#,
+        ),
+        (
+            "gm/Main.java",
+            "package gm; public class Main { public static void run() {} }",
+        ),
+    ]);
+
+    // Entrypoint-registered extension (no config plugin, so no interpreter shadow run; the
+    // mod-target DummyMixin bootstraps real Mixin with left_to_h5a == 0): only B1's count
+    // separates ran-hollow from ran-clean, so reverting B1 flips `paired_ep` straight to ran-clean.
+    let canceller_ep_jar = rt.jar(
+        "canceller-ep.jar",
+        json!({"schemaVersion":1,"id":"canceller_ep","version":"1","mixins":["cx-ep.mixins.json"],
+               "entrypoints":{"main":["cx.EpMain::run"]}}),
+        &[
+            "cx/EpMain",
+            "cx/Dummy",
+            "cx/mixin/DummyMixin",
+            "cx/CancellerExt",
+            "cx/CancellerReg",
+        ],
+        vec![(
+            "cx-ep.mixins.json",
+            br#"{"package":"cx.mixin","mixins":["DummyMixin"]}"#.to_vec(),
+        )],
+    );
+    // Config-plugin-registered extension (MixinSquared / mixinconstraints onLoad path).
+    let canceller_plugin_jar = rt.jar(
+        "canceller-plugin.jar",
+        json!({"schemaVersion":1,"id":"canceller_plugin","version":"1","mixins":["cx.mixins.json"],
+               "entrypoints":{"main":["cx.Main::run"]}}),
+        &[
+            "cx/Main",
+            "cx/Dummy",
+            "cx/CancellerExt",
+            "cx/CancellerReg",
+            "cx/CancellerPlugin",
+        ],
+        vec![(
+            "cx.mixins.json",
+            br#"{"package":"cx.mixin","plugin":"cx.CancellerPlugin","mixins":[]}"#.to_vec(),
+        )],
+    );
+    let game_mixin_jar = rt.jar(
+        "gamemixin.jar",
+        json!({"schemaVersion":1,"id":"gamemixin","version":"1","mixins":["gm.mixins.json"],
+               "entrypoints":{"main":["gm.Main::run"]}}),
+        &["gm/Main", "gm/mixin/GameTargetMixin"],
+        vec![(
+            "gm.mixins.json",
+            br#"{"package":"gm.mixin","mixins":["GameTargetMixin"]}"#.to_vec(),
+        )],
+    );
+
+    let expected_key = "org/spongepowered/asm/mixin/transformer/ext/Extensions#preApply(Mixin extension may cancel or adjust mixins H5a applies)V";
+    let has_b1 = |report: &serde_json::Value| {
+        report["unknown_host_calls"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r[0] == expected_key && r[1] == 1))
+    };
+
+    // 1. Entrypoint registration + game-target mixin (left_to_h5a > 0): counted once, never ran-clean.
+    let paired_ep = rt.launch(&[&canceller_ep_jar, &game_mixin_jar], "main", true, "");
+    assert_ne!(paired_ep["verdict"], "ran-clean", "{paired_ep}");
+    assert_eq!(paired_ep["verdict"], "ran-hollow", "{paired_ep}");
+    assert_eq!(paired_ep["unknown_host_call_count"], 1, "{paired_ep}");
+    assert!(
+        has_b1(&paired_ep),
+        "expected B1 H5a extension count {expected_key} in {paired_ep}"
+    );
+
+    // 2. Control: entrypoint registration alone with no game-target mixin (left_to_h5a == 0) stays ran-clean.
+    let alone_ep = rt.launch(&[&canceller_ep_jar], "main", true, "");
+    assert_eq!(alone_ep["verdict"], "ran-clean", "{alone_ep}");
+    assert_eq!(alone_ep["unknown_host_call_count"], 0, "{alone_ep}");
+
+    // 3. Config-plugin onLoad registration + game-target mixin: B1 count is present.
+    let paired_plugin = rt.launch(&[&canceller_plugin_jar, &game_mixin_jar], "main", true, "");
+    assert_ne!(paired_plugin["verdict"], "ran-clean", "{paired_plugin}");
+    assert!(
+        has_b1(&paired_plugin),
+        "expected B1 H5a extension count {expected_key} in {paired_plugin}"
+    );
+
+    // 4. Control: config-plugin registration alone with no game-target mixin has no B1 count.
+    let alone_plugin = rt.launch(&[&canceller_plugin_jar], "main", true, "");
+    assert!(
+        !has_b1(&alone_plugin),
+        "unexpected B1 H5a extension count when left_to_h5a == 0: {alone_plugin}"
+    );
+}

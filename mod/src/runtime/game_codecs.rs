@@ -271,6 +271,17 @@ pub(crate) fn vanilla_stream_codec_class(
         ("net/minecraft/core/GlobalPos", "STREAM_CODEC", _) => {
             Some("net/minecraft/network/codec/StreamCodec$8")
         }
+        ("net/minecraft/world/item/crafting/Recipe$CommonInfo", "STREAM_CODEC", _) => {
+            Some("net/minecraft/network/codec/StreamCodec$7")
+        }
+        (
+            "net/minecraft/world/item/crafting/Ingredient",
+            "CONTENTS_STREAM_CODEC" | "OPTIONAL_CONTENTS_STREAM_CODEC",
+            _,
+        ) => Some("net/minecraft/network/codec/StreamCodec$4"),
+        ("net/minecraft/world/item/ItemStackTemplate", "STREAM_CODEC", _) => {
+            Some("net/minecraft/network/codec/StreamCodec$9")
+        }
         (
             "net/minecraft/network/chat/ComponentSerialization",
             "STREAM_CODEC" | "TRUSTED_STREAM_CODEC",
@@ -456,6 +467,54 @@ mod tests {
                 before + 1,
                 "{owner}#{name}:{desc} must stay counted"
             );
+        }
+    }
+
+    #[test]
+    fn recipe_ingredient_item_stack_template_stream_codec_classes() {
+        const STREAM_CODEC_DESC: &str = "Lnet/minecraft/network/codec/StreamCodec;";
+        let cases = [
+            (
+                "net/minecraft/world/item/crafting/Recipe$CommonInfo",
+                "STREAM_CODEC",
+                "net/minecraft/network/codec/StreamCodec$7",
+            ),
+            (
+                "net/minecraft/world/item/crafting/Ingredient",
+                "CONTENTS_STREAM_CODEC",
+                "net/minecraft/network/codec/StreamCodec$4",
+            ),
+            (
+                "net/minecraft/world/item/crafting/Ingredient",
+                "OPTIONAL_CONTENTS_STREAM_CODEC",
+                "net/minecraft/network/codec/StreamCodec$4",
+            ),
+            (
+                "net/minecraft/world/item/ItemStackTemplate",
+                "STREAM_CODEC",
+                "net/minecraft/network/codec/StreamCodec$9",
+            ),
+        ];
+        for neoforge in [false, true] {
+            let mut host = StdHost::new().with_neoforge_game_classes(neoforge);
+            for (owner, name, expected_class) in cases {
+                let val = host
+                    .get_static(&field(owner, name, STREAM_CODEC_DESC))
+                    .unwrap();
+                assert!(
+                    host.unknown_host_calls().is_empty(),
+                    "{owner}#{name} (neoforge={neoforge}) counted: {:?}",
+                    host.unknown_host_calls()
+                );
+                let Value::Host(handle) = val else {
+                    panic!("{owner}#{name} must be a host handle");
+                };
+                assert_eq!(
+                    handle.class(),
+                    Some(expected_class),
+                    "{owner}#{name} (neoforge={neoforge}) exact class"
+                );
+            }
         }
     }
 }

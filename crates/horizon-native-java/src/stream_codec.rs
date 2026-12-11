@@ -490,8 +490,8 @@ fn codec(class: &str, args: &[Value]) -> Value {
 }
 
 /// Pure `StreamCodec` and `StreamCodec$CodecOperation` instance combinators (`cast`, `map`,
-/// `apply` with modelled `CodecOperation`s). Calls with unmodelled operations or buffers stay
-/// counted.
+/// `dispatch`, `apply` with modelled `CodecOperation`s). Calls with unmodelled operations or
+/// buffers stay counted.
 pub(crate) fn instance_call(
     r: &MethodRef,
     receiver: &Value,
@@ -565,18 +565,29 @@ pub(crate) fn instance_call(
     {
         return apply_codec_operation(op, receiver, neoforge).map(Ok);
     }
-    if r.owner != STREAM_CODEC
-        || r.name != "map"
-        || r.descriptor
-            != "(Ljava/util/function/Function;Ljava/util/function/Function;)Lnet/minecraft/network/codec/StreamCodec;"
-        || args.len() != 2
+    if r.owner == STREAM_CODEC
+        && r.name == "map"
+        && r.descriptor
+            == "(Ljava/util/function/Function;Ljava/util/function/Function;)Lnet/minecraft/network/codec/StreamCodec;"
+        && args.len() == 2
     {
-        return None;
+        let mut values = Vec::with_capacity(3);
+        values.push(receiver.clone());
+        values.extend_from_slice(args);
+        return Some(Ok(codec(&format!("{STREAM_CODEC_PREFIX}4"), &values)));
     }
-    let mut values = Vec::with_capacity(3);
-    values.push(receiver.clone());
-    values.extend_from_slice(args);
-    Some(Ok(codec(&format!("{STREAM_CODEC_PREFIX}4"), &values)))
+    if r.owner == STREAM_CODEC
+        && r.name == "dispatch"
+        && r.descriptor
+            == "(Ljava/util/function/Function;Ljava/util/function/Function;)Lnet/minecraft/network/codec/StreamCodec;"
+        && args.len() == 2
+    {
+        let mut values = Vec::with_capacity(3);
+        values.push(receiver.clone());
+        values.extend_from_slice(args);
+        return Some(Ok(codec(&format!("{STREAM_CODEC_PREFIX}6"), &values)));
+    }
+    None
 }
 
 /// Exact MC 26.3 `StreamCodec$3.encode(buf, value)` (`StreamCodec.unit(expected)`):

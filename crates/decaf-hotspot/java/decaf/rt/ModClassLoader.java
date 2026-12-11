@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.classfile.ClassBuilder;
 import java.lang.classfile.ClassElement;
+import java.lang.classfile.ClassFileVersion;
 import java.lang.classfile.ClassTransform;
 import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.ClassFile;
@@ -21,6 +22,7 @@ import java.lang.classfile.CodeModel;
 import java.lang.classfile.Instruction;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.Opcode;
+import java.lang.classfile.instruction.DiscontinuedInstruction;
 import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
@@ -366,10 +368,10 @@ public class ModClassLoader extends URLClassLoader {
         URL url = findResource(path);
         if (url == null) {
             // H7 (docs/hotspot/mixin.md): a class Mixin generates has no resource.
-            byte[] generated = generateClass(name);
-            if (generated == null) throw new ClassNotFoundException(name);
-            generated = timedTransform(generated);
-            return timedDefine(name, generated);
+            byte[] rawGen = generateClass(name);
+            if (rawGen == null) throw new ClassNotFoundException(name);
+            byte[] generated = timedTransform(rawGen);
+            return timedDefine(name, generated, generated != rawGen);
         }
         byte[] bytes;
         try (InputStream in = openResource(url)) {
@@ -405,7 +407,7 @@ public class ModClassLoader extends URLClassLoader {
             Scale.end(Scale.REWRITE);
         }
         transformNanos += System.nanoTime() - t0;
-        return timedDefine(name, bytes);
+        return timedDefine(name, bytes, bytes != woven);
     }
 
     /** H9: {@link #transform(byte[])} as the REWRITE phase. */
@@ -419,10 +421,13 @@ public class ModClassLoader extends URLClassLoader {
     }
 
     /** H9: {@code defineClass} as the DEFINE phase; superclasses it loads are charged to their own phases. */
-    private Class<?> timedDefine(String name, byte[] bytes) {
+    private Class<?> timedDefine(String name, byte[] bytes, boolean rewritten) {
         Scale.begin();
         try {
             return defineClass(name, bytes, 0, bytes.length);
+        } catch (VerifyError | ClassFormatError e) {
+            if (rewritten) throw Bridge.refuse(name.replace('.', '/') + ": " + e);
+            throw e;
         } finally {
             Scale.end(Scale.DEFINE);
         }
@@ -618,36 +623,80 @@ public class ModClassLoader extends URLClassLoader {
         String cls = cm.thisClass().asInternalName();
         // Stack maps are regenerated; the hierarchy comes from this loader's cached resolver
         // (the mod, the shims, the JDK), recording every queried type as a rewrite dependency.
-        Rewrite.Pass sandboxPass = sandbox.forClass(cm);
-        return rewriteClassFile.transformClass(cm, new ClassTransform() {
-            @Override
-            public void accept(ClassBuilder clb, ClassElement ce) {
-                if (ce instanceof MethodModel mm && methods.contains(methodKey(mm))) {
-                    String source = cls + "#" + mm.methodName().stringValue();
-                    int[] offset = {0};
-                    clb.transformMethod(mm, (mb, me) -> {
-                        if (me instanceof CodeModel code) {
-                            mb.transformCode(code, (cob, coe) -> {
-                                int siteOffset = offset[0];
-                                if (coe instanceof Instruction ins) {
-                                    offset[0] = advanceOffset(siteOffset, ins);
-                                }
-                                rewrite(cob, coe, source, siteOffset, sandboxPass);
-                            });
-                        } else {
-                            mb.with(me);
-                        }
-                    });
-                } else {
-                    clb.with(ce);
+        // Pre-Java-7 classes (e.g. typetools-0.6.3, major version 50) cannot carry invokedynamic
+        // (constant pool tags 15/18) unless upgraded to version 51 with StackMapTables on all
+        // code-bearing methods.
+        boolean bumpVersion = cm.majorVersion() < ClassFile.JAVA_7_VERSION;
+        if (bumpVersion) {
+            for (MethodModel mm : cm.methods()) {
+                var opt = mm.code();
+                if (opt.isEmpty()) continue;
+                for (CodeElement ce : opt.get()) {
+                    if (ce instanceof DiscontinuedInstruction) {
+                        throw Bridge.refuse(cls + ": pre-Java-7 classfile contains jsr/ret instruction");
+                    }
                 }
             }
+        }
+        ClassFile cf = bumpVersion
+                ? rewriteClassFile.withOptions(ClassFile.StackMapsOption.GENERATE_STACK_MAPS)
+                : rewriteClassFile;
+        Rewrite.Pass sandboxPass = sandbox.forClass(cm);
+        byte[] out;
+        try {
+            out = cf.transformClass(cm, new ClassTransform() {
+                @Override
+                public void accept(ClassBuilder clb, ClassElement ce) {
+                    if (bumpVersion && ce instanceof ClassFileVersion) {
+                        clb.withVersion(ClassFile.JAVA_7_VERSION, 0);
+                    } else if (ce instanceof MethodModel mm && methods.contains(methodKey(mm))) {
+                        String source = cls + "#" + mm.methodName().stringValue();
+                        int[] offset = {0};
+                        clb.transformMethod(mm, (mb, me) -> {
+                            if (me instanceof CodeModel code) {
+                                mb.transformCode(code, (cob, coe) -> {
+                                    int siteOffset = offset[0];
+                                    if (coe instanceof Instruction ins) {
+                                        offset[0] = advanceOffset(siteOffset, ins);
+                                    }
+                                    rewrite(cob, coe, source, siteOffset, sandboxPass);
+                                });
+                            } else {
+                                mb.with(me);
+                            }
+                        });
+                    } else if (bumpVersion && ce instanceof MethodModel mm && mm.code().isPresent()) {
+                        clb.transformMethod(mm, (mb, me) -> {
+                            if (me instanceof CodeModel code) {
+                                mb.transformCode(code, CodeBuilder::with);
+                            } else {
+                                mb.with(me);
+                            }
+                        });
+                    } else {
+                        clb.with(ce);
+                    }
+                }
 
-            @Override
-            public void atEnd(ClassBuilder clb) {
-                sandboxPass.finish(clb);
+                @Override
+                public void atEnd(ClassBuilder clb) {
+                    sandboxPass.finish(clb);
+                }
+            });
+            if (bumpVersion) {
+                List<VerifyError> errors = cf.verify(out);
+                if (!errors.isEmpty()) {
+                    throw Bridge.refuse(cls + ": VerifyError after pre-Java-7 upgrade: "
+                            + errors.get(0).getMessage());
+                }
             }
-        });
+            return out;
+        } catch (Refused e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw Bridge.refuse(cls + ": bytecode rewrite failed ("
+                    + e.getClass().getSimpleName() + ": " + e.getMessage() + ")");
+        }
     }
 
     protected static String methodKey(MethodModel method) {

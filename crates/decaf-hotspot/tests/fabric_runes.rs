@@ -19,9 +19,16 @@ use sha2::{Digest, Sha512};
 use std::path::Path;
 use std::process::Command;
 
+/// The one bridge refusal the launch may make: `RuneCraftingScreenHandler.<clinit>` builds its
+/// `MenuType` with `FeatureFlags.VANILLA_SET`, and Decaf has no `FeatureFlagSet` shim class to
+/// hand it as (a carrier is r23 work). An honest refusal, never a wrong answer; any other
+/// refusal fails the test.
+const FEATURE_FLAG_SET_REFUSAL: &str = "encoding an answer: Host(HostRef { kind: FeatureFlagSet, \
+     key: \"vanilla:1\" }) declared Lnet/minecraft/world/flag/FeatureFlagSet;: no shim class";
+
 #[test]
 #[ignore = "requires external Runes jar, runtime libraries and matching generated shims"]
-fn runes_launches_with_fabric_api_and_stops_only_on_counted_calls() {
+fn runes_stops_only_on_counted_calls_and_the_feature_flag_set_refusal() {
     // `--include-ignored` runs this without the external inputs; say why instead of failing.
     let (Some(jar), Some(cp)) = (
         std::env::var_os("RUNES_JAR"),
@@ -100,8 +107,19 @@ fn runes_launches_with_fabric_api_and_stops_only_on_counted_calls() {
         );
     }
     // bundle-api registers its component and predicate types exactly, then stops on a game
-    // value Decaf counts. Runes registers its crafting sound, then stops on a counted recipe
-    // codec. Both stops are refusals that name the counted call, never a wrong answer.
+    // value Decaf counts. Runes registers its crafting sound, recipe type and recipe serializer,
+    // then stops on the `FeatureFlagSet` refusal. Both stops name what Decaf cannot answer,
+    // never a wrong answer.
+    //
+    // The recipe type and serializer (hotspot-merge-gm21, r21's exact registries with codecs-r3's
+    // recipe codecs): `RunesMod.registerRecipeType()` is `RuneCrafting.registerRecipe()`, which
+    // is `Registry.register(BuiltInRegistries.RECIPE_TYPE, ID, RuneCraftingRecipe.TYPE)` then
+    // `Registry.register(BuiltInRegistries.RECIPE_SERIALIZER, ID, RuneCraftingRecipe.SERIALIZER)`,
+    // with no condition (javap, same jar). `RuneCraftingRecipe.<clinit>` builds `SERIALIZER`
+    // from the recipe codecs codecs-r3 answers, so both registrations are made, as in the real
+    // game. The next call, `registerScreenHandler()`, reads `RuneCraftingScreenHandler
+    // .HANDLER_TYPE`, whose `<clinit>` is `new MenuType(supplier, FeatureFlags.VANILLA_SET)`:
+    // the refusal ([`FEATURE_FLAG_SET_REFUSAL`]), before `runes:crafting` reaches `MENU`.
     //
     // The sound (gamemodels r21, review F3): `BuiltInRegistries.SOUND_EVENT` crosses as its
     // exact `MappedRegistry` since r21, so the registration that real 26.3 + Fabric makes is
@@ -149,6 +167,8 @@ fn runes_launches_with_fabric_api_and_stops_only_on_counted_calls() {
                 None
             ),
             ("minecraft:sound_event", "runes:crafting", false, None),
+            ("minecraft:recipe_type", "runes:crafting", false, None),
+            ("minecraft:recipe_serializer", "runes:crafting", false, None),
         ],
         "{report}"
     );
@@ -158,8 +178,12 @@ fn runes_launches_with_fabric_api_and_stops_only_on_counted_calls() {
         .iter()
         .map(|f| f.as_str().unwrap())
         .collect();
-    // realpack-r12: exactly four entrypoints stop. Fabric API's 18 others run, as on the board;
-    // with the spike shims most of them threw `NoSuchMethodError` on `$g$` accessors.
+    // codecs-r1: Fabric API's BiomeModifiersImpl now runs cleanly (all 19 Fabric API main
+    // entrypoints succeed). Runes clears all recipe codec/StreamCodec construction stops
+    // (Recipe$CommonInfo#MAP_CODEC, Ingredient#CODEC, ItemStackTemplate#CODEC, and their
+    // STREAM_CODECs + StreamCodec.composite(4)) and stops at Registry#register for RECIPE_TYPE;
+    // nested bundle-api clears ItemStackTemplate#CODEC and STREAM_CODEC and stops at
+    // StreamCodec#apply(ByteBufCodecs.list()).
     assert!(
         failed.iter().all(|f| !f.contains("NoSuchMethodError")),
         "{report}"
@@ -171,38 +195,52 @@ fn runes_launches_with_fabric_api_and_stops_only_on_counted_calls() {
             .collect::<Vec<_>>(),
         [
             "main com.github.theredbrain.fabric.FabricMod",
-            "main net.fabricmc.fabric.impl.biome.modification.data.BiomeModifiersImpl",
             "main net.runes.fabric.FabricMod",
-            "main net.runes.fabric.compat.jei.JeiRecipeSync",
         ],
         "{report}"
     );
-    // Runes' JEI sync reads the serializer its main entrypoint never got to register.
+    // bundle-api stops on a counted codec operation.
+    let counted = "net/minecraft/network/codec/StreamCodec#apply(Lnet/minecraft/network/codec/StreamCodec$CodecOperation;)Lnet/minecraft/network/codec/StreamCodec;";
     assert!(
-        failed[3].contains("NullPointerException: serializer can't be null!"),
+        failed[0].contains(&format!(
+            "unknown value from counted host call {counted} was used"
+        )),
+        "{}",
+        failed[0]
+    );
+    // Runes stops on exactly the one refusal this test allows, and it is the launch's only
+    // bridge refusal.
+    assert_eq!(
+        failed[1],
+        format!("main net.runes.fabric.FabricMod: {FEATURE_FLAG_SET_REFUSAL}"),
         "{report}"
     );
-    for (entrypoint, counted) in [
-        (
-            "com.github.theredbrain.fabric.FabricMod",
-            "net/minecraft/world/item/ItemStackTemplate#CODECLcom/mojang/serialization/Codec;",
-        ),
-        (
-            "net.runes.fabric.FabricMod",
-            "net/minecraft/world/item/crafting/Recipe$CommonInfo#MAP_CODECLcom/mojang/serialization/MapCodec;",
-        ),
-    ] {
-        let stop = failed
-            .iter()
-            .find(|f| f.starts_with(&format!("main {entrypoint}: ")))
-            .unwrap_or_else(|| panic!("{entrypoint} did not stop: {report}"));
-        assert!(
-            stop.contains(&format!(
-                "unknown value from counted host call {counted} was used"
-            )),
-            "{stop}"
-        );
-    }
+    assert_eq!(
+        report["bridge_refusals"],
+        json!([FEATURE_FLAG_SET_REFUSAL]),
+        "{report}"
+    );
+    assert_eq!(report["bridge_poisoned"], Value::Null, "{report}");
+    assert_eq!(report["outside_context_refusals"], 0, "{report}");
+    assert_eq!(report["reentrant_bridge_refusals"], 0, "{report}");
+    // Every `Registry.register` Runes and bundle-api reach is answered exactly: none counted.
+    assert!(
+        !calls.iter().any(|c| c[0]
+            .as_str()
+            .unwrap()
+            .starts_with("net/minecraft/core/Registry#register(")),
+        "{report}"
+    );
+    // Runes' JEI sync now finds its serializer registered (it threw `serializer can't be null!`
+    // while `registerRecipe` stopped first) and hands it to Fabric API's
+    // `RecipeSynchronization`, a counted call, so it runs to the end.
+    assert!(
+        calls.contains(&json!([
+            "net/fabricmc/fabric/api/recipe/v1/sync/RecipeSynchronization#synchronizeRecipeSerializer(Lnet/minecraft/world/item/crafting/RecipeSerializer;)V",
+            1
+        ])),
+        "{report}"
+    );
 }
 
 /// Fabric API 0.168.0+26.3's `main` entrypoints, in the order the resolver gives them.

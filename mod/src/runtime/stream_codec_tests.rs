@@ -111,11 +111,11 @@ fn codec_members_remain_counted() {
         matches!(answer, Ok(Value::Ref(Some(ref text))) if text == "done"),
         "{answer:?}"
     );
-    // `toString`, `hashCode` and `dispatch` on a modelled codec remain counted
-    // (no host model answers them). `apply` is no longer counted here:
-    // `apply(null)` now throws the modelled NPE (see `runtime_instance_call`),
-    // and `apply` with a modelled `CodecOperation` is answered exactly.
-    for name in ["toString", "hashCode", "dispatch"] {
+    // `toString` and `hashCode` on a modelled codec remain counted (no host model answers them).
+    // `apply` is no longer counted here: `apply(null)` now throws the modelled NPE (see
+    // `runtime_instance_call`), and `apply` with a modelled `CodecOperation` is answered exactly.
+    // `dispatch` is now answered exactly as `StreamCodec$6` (verified against MC 26.3).
+    for name in ["toString", "hashCode"] {
         assert!(
             host.unknown_host_calls()
                 .iter()
@@ -124,6 +124,66 @@ fn codec_members_remain_counted() {
             host.unknown_host_calls()
         );
     }
+    assert!(
+        !host
+            .unknown_host_calls()
+            .iter()
+            .any(|(call, _)| call.contains("#dispatch")),
+        "dispatch must no longer be counted: {:?}",
+        host.unknown_host_calls()
+    );
+}
+
+#[test]
+fn stream_codec_dispatch_constructs_exact_stream_codec_6_and_counts_use() {
+    use crate::runtime::Host;
+    let mut host = StdHost::new();
+    let base = crate::runtime::stream_codec::static_call(
+        &crate::runtime::MethodRef {
+            owner: crate::runtime::stream_codec::STREAM_CODEC.into(),
+            name: "unit".into(),
+            descriptor: "(Ljava/lang/Object;)Lnet/minecraft/network/codec/StreamCodec;".into(),
+        },
+        &[Value::Ref(Some("k".into()))],
+        false,
+    )
+    .unwrap();
+    let dispatch = crate::runtime::MethodRef {
+        owner: crate::runtime::stream_codec::STREAM_CODEC.into(),
+        name: "dispatch".into(),
+        descriptor:
+            "(Ljava/util/function/Function;Ljava/util/function/Function;)Lnet/minecraft/network/codec/StreamCodec;"
+                .into(),
+    };
+    let dispatched = crate::runtime::stream_codec::instance_call(
+        &dispatch,
+        &base,
+        &[Value::Ref(None), Value::Ref(None)],
+        false,
+    )
+    .expect("dispatch must be modelled")
+    .unwrap();
+    let Value::Host(handle) = &dispatched else {
+        panic!("expected Host StreamCodec, got {dispatched:?}");
+    };
+    assert_eq!(
+        handle.class(),
+        Some("net/minecraft/network/codec/StreamCodec$6")
+    );
+    // Calling decode/encode on a dispatched codec stays unmodelled (counted on StdHost).
+    let decode = crate::runtime::MethodRef {
+        owner: crate::runtime::stream_codec::STREAM_CODEC.into(),
+        name: "decode".into(),
+        descriptor: "(Ljava/lang/Object;)Ljava/lang/Object;".into(),
+    };
+    assert!(
+        crate::runtime::stream_codec::instance_call(&decode, &dispatched, &[Value::Ref(None)], false)
+            .is_none(),
+        "decode on StreamCodec$6 must remain unmodelled"
+    );
+    let before = host.unknown_host_call_count();
+    let _ = host.invoke_instance(&decode, &dispatched, &[Value::Ref(None)]);
+    assert_eq!(host.unknown_host_call_count(), before + 1);
 }
 
 #[test]

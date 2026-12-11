@@ -33,7 +33,7 @@ use jni::objects::{
     JThrowable, JValue,
 };
 use jni::sys::{jboolean, jint, jlong, jobject};
-use routes::{Keeps, Route, Routes};
+use routes::{DfuCodecCall, Keeps, Route, Routes};
 pub use routes::{RouteKind, RouteSpec};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -135,6 +135,10 @@ pub struct State {
     /// NeoForge's `DeferredWorkQueue.tasks` deque so `.thenRun` chains survive GC without ever
     /// removing entries from `self.handles`).
     deferred_pins: BTreeMap<usize, DeferredPin>,
+    /// Per-session pinned JVM-side DFU static `final` `Codec`/`MapCodec` constants
+    /// materialized by `decaf.rt.DfuCodecs.build(owner, name)` so repeated reads keep exact
+    /// reference identity (`==`) under GC and are released when `State` drops.
+    dfu_static_codecs: HashMap<(String, String), GlobalRef>,
     /// Shim classes whose initializer has already run on the owning thread,
     /// outside any state borrow.
     initialized: HashSet<String>,
@@ -177,6 +181,9 @@ pub struct State {
     /// leave with its handle (`handle_released`), so the table stays as large as the live
     /// receivers that were read.
     stored_strings: HashMap<i64, Vec<(i32, String, GlobalRef)>>,
+    /// The Java `Double` each stored-double route last answered (`CustomValueImpl#getAsNumber()`),
+    /// by receiver handle and route: `(route, bits, double)`.
+    stored_doubles: HashMap<i64, Vec<(i32, u64, GlobalRef)>>,
     /// H6 review round 2 (docs/hotspot/sandbox.md, "File streams"): the streams one of whose
     /// calls was counted, by marker, with the file each may write. What such a stream holds
     /// (its position, its buffer, whether it is open) is unknown, so every later call on it
@@ -872,6 +879,7 @@ impl State {
             player_pins: BTreeMap::new(),
             server_stopped: false,
             deferred_pins: BTreeMap::new(),
+            dfu_static_codecs: HashMap::new(),
             initialized: HashSet::new(),
             carriers: HashMap::new(),
             jclasses: HashMap::new(),
@@ -885,6 +893,7 @@ impl State {
             poison_counts: BTreeMap::new(),
             report_refused: None,
             stored_strings: HashMap::new(),
+            stored_doubles: HashMap::new(),
             counted_streams: HashMap::new(),
             stream_session: STREAM_SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
@@ -1535,6 +1544,7 @@ impl State {
     fn handle_released(&mut self, id: i64) {
         self.live_lambdas.remove(&id);
         self.stored_strings.remove(&id);
+        self.stored_doubles.remove(&id);
         self.attachment_handlers
             .retain(|(builder, _), _| *builder != id);
     }
@@ -1560,6 +1570,29 @@ impl State {
         let global = env.new_global_ref(&object)?;
         entries.retain(|(r, _, _)| *r != route);
         entries.push((route, text.to_owned(), global));
+        Ok(object)
+    }
+
+    /// The Java `Double` for a stored-double route's answer (`Route::stored_double`) on `receiver`.
+    fn stored_double<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        value: f64,
+        receiver: i64,
+        route: i32,
+    ) -> Result<JObject<'l>, Fail> {
+        let bits = value.to_bits();
+        if let Some(entries) = self.stored_doubles.get(&receiver)
+            && let Some((_, kept, object)) = entries.iter().find(|(r, _, _)| *r == route)
+            && *kept == bits
+        {
+            return Ok(env.new_local_ref(object.as_obj())?);
+        }
+        let object = self.boxed(env, Upcall::DoubleValueOf, JValue::Double(value).as_jni())?;
+        let global = env.new_global_ref(&object)?;
+        let entries = self.stored_doubles.entry(receiver).or_default();
+        entries.retain(|(r, _, _)| *r != route);
+        entries.push((route, bits, global));
         Ok(object)
     }
 
@@ -2281,6 +2314,167 @@ impl State {
             .map(|_| exact)
     }
 
+    /// Whether `decaf.rt.DfuCodecs.isAvailable(owner, name)` reports the exact DFU/shim codec
+    /// can be materialized in this JVM/session without initializing any shim class.
+    fn is_dfu_codec_available(
+        &mut self,
+        env: &mut JNIEnv,
+        owner: &str,
+        name: &str,
+    ) -> Result<bool, Fail> {
+        let j_owner = env.new_string(owner)?;
+        let j_name = env.new_string(name)?;
+        let available = env
+            .call_static_method(
+                "decaf/rt/DfuCodecs",
+                "isAvailable",
+                "(Ljava/lang/String;Ljava/lang/String;)Z",
+                &[JValue::Object(&j_owner), JValue::Object(&j_name)],
+            )?
+            .z()?;
+        env.delete_local_ref(j_owner)?;
+        env.delete_local_ref(j_name)?;
+        Ok(available)
+    }
+
+    /// Whether `decaf.rt.DfuCodecs.isFactoryAvailable(kind)` reports the named JVM-side DFU
+    /// factory can run in this JVM/session without initializing any shim class.
+    fn is_dfu_factory_available(&mut self, env: &mut JNIEnv, kind: &str) -> Result<bool, Fail> {
+        let j_kind = env.new_string(kind)?;
+        let available = env
+            .call_static_method(
+                "decaf/rt/DfuCodecs",
+                "isFactoryAvailable",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&j_kind)],
+            )?
+            .z()?;
+        env.delete_local_ref(j_kind)?;
+        Ok(available)
+    }
+
+    /// Refuses if `obj` is a #705 counted-call placeholder.
+    fn refuse_if_placeholder_jobject(
+        &mut self,
+        env: &mut JNIEnv,
+        obj: &JObject,
+    ) -> Result<(), Fail> {
+        if obj.is_null() {
+            return Ok(());
+        }
+        let key_obj = match self.upcall(
+            env,
+            Upcall::PlaceholdersKey,
+            &[JValue::Object(obj).as_jni()],
+        )? {
+            Answer::Object(o) => o,
+            Answer::Long(_) => return Err(Fail::Jni),
+        };
+        if key_obj.is_null() {
+            return Ok(());
+        }
+        let key: String = env.get_string(&JString::from(key_obj))?.into();
+        Err(Fail::Placeholder(placeholder_member(&key)))
+    }
+
+    /// Validates lane-ABI arguments for a JVM-side DFU factory call and returns the deferred
+    /// operation to execute after releasing `STATE`.
+    fn prepare_dfu_call_lane<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        call: DfuCodecCall,
+        route: &Route,
+        args: &[i64],
+    ) -> Result<DfuCodecCallOp<'l>, Fail> {
+        if args.len() != route.param_codes.len() {
+            return Err(Fail::Refuse("wrong argument count for DFU factory".into()));
+        }
+        let mut objs = Vec::new();
+        let mut ints = Vec::new();
+        let mut bools = Vec::new();
+        for (&code, &raw) in route.param_codes.iter().zip(args.iter()) {
+            match code {
+                b'L' => {
+                    if let Some(member) = self.handles.get(raw).and_then(placeholder_call) {
+                        return Err(Fail::Placeholder(member));
+                    }
+                    let obj = if raw == 0 {
+                        JObject::null()
+                    } else {
+                        let o = object_for_id(env, raw)?;
+                        if o.is_null() {
+                            return Err(Fail::Refuse("stale DFU factory argument handle".into()));
+                        }
+                        self.refuse_if_placeholder_jobject(env, &o)?;
+                        o
+                    };
+                    objs.push(obj);
+                }
+                b'I' => ints.push(raw as i32),
+                b'Z' => bools.push(raw != 0),
+                _ => {
+                    return Err(Fail::Refuse(format!(
+                        "unsupported DFU factory param code {}",
+                        code as char
+                    )));
+                }
+            }
+        }
+        Ok(DfuCodecCallOp::from_parts(call, objs, ints, bools))
+    }
+
+    /// Validates boxed-ABI arguments for a JVM-side DFU factory call and returns the deferred
+    /// operation to execute after releasing `STATE`.
+    fn prepare_dfu_call_boxed<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        call: DfuCodecCall,
+        route: &Route,
+        args: Option<&JObjectArray>,
+    ) -> Result<DfuCodecCallOp<'l>, Fail> {
+        let args = args.ok_or_else(|| Fail::Refuse("missing DFU factory arguments".into()))?;
+        let count = usize::try_from(env.get_array_length(args)?)
+            .map_err(|_| Fail::Refuse("negative DFU factory argument array".into()))?;
+        if count != route.params.len() {
+            return Err(Fail::Refuse("wrong argument count for DFU factory".into()));
+        }
+        let mut objs = Vec::new();
+        let mut ints = Vec::new();
+        let mut bools = Vec::new();
+        for (index, param) in route.params.iter().enumerate() {
+            let elem = env.get_object_array_element(args, index as i32)?;
+            match param.as_str() {
+                "I" => {
+                    if elem.is_null() {
+                        return Err(Fail::Refuse("null boxed int for DFU factory".into()));
+                    }
+                    let v = env.call_method(&elem, "intValue", "()I", &[])?.i()?;
+                    env.delete_local_ref(elem)?;
+                    ints.push(v);
+                }
+                "Z" => {
+                    if elem.is_null() {
+                        return Err(Fail::Refuse("null boxed boolean for DFU factory".into()));
+                    }
+                    let v = env.call_method(&elem, "booleanValue", "()Z", &[])?.z()?;
+                    env.delete_local_ref(elem)?;
+                    bools.push(v);
+                }
+                _ if param.starts_with('L') => {
+                    self.refuse_if_placeholder_jobject(env, &elem)?;
+                    objs.push(elem);
+                }
+                _ => {
+                    env.delete_local_ref(elem)?;
+                    return Err(Fail::Refuse(format!(
+                        "unsupported DFU factory param {param}"
+                    )));
+                }
+            }
+        }
+        Ok(DfuCodecCallOp::from_parts(call, objs, ints, bools))
+    }
+
     /// Whether `handle` is an exact parent-loader DFU static `final` `Codec` constant that
     /// `decaf.rt.DfuCodecs.build` can materialize identically to MC 26.3 / DFU in this session.
     fn is_exact_dfu_codec(&mut self, env: &mut JNIEnv, handle: &HostRef) -> Result<bool, Fail> {
@@ -2291,6 +2485,12 @@ impl State {
             (owner.as_str(), name.as_str()),
             ("net/minecraft/resources/Identifier", "CODEC")
                 | ("net/minecraft/core/BlockPos", "CODEC")
+                | (
+                    "net/minecraft/world/item/crafting/Recipe$CommonInfo",
+                    "MAP_CODEC"
+                )
+                | ("net/minecraft/world/item/crafting/Ingredient", "CODEC")
+                | ("net/minecraft/world/item/ItemStackTemplate", "CODEC")
                 | (
                     "net/minecraft/util/ExtraCodecs",
                     "NON_NEGATIVE_INT" | "POSITIVE_INT"
@@ -2315,19 +2515,7 @@ impl State {
         if !allowed {
             return Ok(false);
         }
-        let j_owner = env.new_string(&owner)?;
-        let j_name = env.new_string(&name)?;
-        let available = env
-            .call_static_method(
-                "decaf/rt/DfuCodecs",
-                "isAvailable",
-                "(Ljava/lang/String;Ljava/lang/String;)Z",
-                &[JValue::Object(&j_owner), JValue::Object(&j_name)],
-            )?
-            .z()?;
-        env.delete_local_ref(j_owner)?;
-        env.delete_local_ref(j_name)?;
-        Ok(available)
+        self.is_dfu_codec_available(env, &owner, &name)
     }
 
     /// Exact-class-or-placeholder downgrade shared by both `boxed_answer` and `lanes.rs`:
@@ -2391,7 +2579,10 @@ impl State {
             ("J" | "Ljava/lang/Object;" | "Ljava/lang/Long;", Value::Long(l)) => {
                 return self.boxed(env, Upcall::LongValueOf, JValue::Long(*l).as_jni());
             }
-            ("F" | "D" | "Ljava/lang/Object;" | "Ljava/lang/Double;", Value::Float(f)) => {
+            (
+                "F" | "D" | "Ljava/lang/Object;" | "Ljava/lang/Double;" | "Ljava/lang/Number;",
+                Value::Float(f),
+            ) => {
                 return self.boxed(env, Upcall::DoubleValueOf, JValue::Double(*f).as_jni());
             }
             (t, v) if t.len() == 1 => return Err(Fail::Refuse(format!("{v:?} as {t}"))),
@@ -2656,7 +2847,9 @@ impl State {
         if let Value::Host(handle) = &answer
             && matches!(
                 handle.kind(),
-                HostKind::FabricExactMetadata | HostKind::FabricExactOrigin
+                HostKind::FabricExactMetadata
+                    | HostKind::FabricExactOrigin
+                    | HostKind::FabricExactCustomValue
             )
             && !(self.loader_exact
                 && crate::loader::exact::loader_exact_class(
@@ -2877,12 +3070,125 @@ impl State {
                     Answer::Long(_) => return Err(Fail::Jni),
                 }
             }
-            // `BuiltinModMetadata.getCustomValues()` is `Collections.emptyMap()` (Fabric Loader
-            // 0.20.1 bytecode): the JDK's own singleton, so a mod's `==` against its own
-            // `Collections.emptyMap()`, the class and every method are exact (realpack-r5b).
-            // A mod's map (one id) stays a carrier of `Map`.
-            HostKind::FabricExactCustomValues if handle.key().is_empty() => {
-                match self.upcall(env, Upcall::EmptyMap, &[])? {
+            // `V1ModMetadata.getCustomValues()` is `Collections.unmodifiableMap(HashMap)` in
+            // document insertion order, holding the exact session-pinned `CustomValueImpl$*`
+            // shim objects; `BuiltinModMetadata.getCustomValues()` is `Collections.emptyMap()`.
+            HostKind::FabricExactCustomValues => {
+                let answer = match self
+                    .backend
+                    .host()
+                    .fabric_exact_custom_values_entries(handle)
+                {
+                    Some(None) => self.upcall(env, Upcall::EmptyMap, &[])?,
+                    Some(Some(entries)) => {
+                        let len = i32::try_from(entries.len()).map_err(|_| {
+                            Fail::Refuse("getCustomValues(): too many entries".into())
+                        })?;
+                        let keys =
+                            env.new_object_array(len, "java/lang/String", JObject::null())?;
+                        let values =
+                            env.new_object_array(len, "java/lang/Object", JObject::null())?;
+                        for (i, (k, v)) in (0..len).zip(entries) {
+                            let jk = env.new_string(&k)?;
+                            let jv = self.encode_value(
+                                env,
+                                v,
+                                "Lnet/fabricmc/loader/api/metadata/CustomValue;",
+                            )?;
+                            env.set_object_array_element(&keys, i, &jk)?;
+                            env.set_object_array_element(&values, i, &jv)?;
+                            env.delete_local_ref(jk)?;
+                            env.delete_local_ref(jv)?;
+                        }
+                        let res = self.upcall(
+                            env,
+                            Upcall::CustomValuesMap,
+                            &[
+                                JValue::Object(&keys).as_jni(),
+                                JValue::Object(&values).as_jni(),
+                            ],
+                        );
+                        env.delete_local_ref(keys)?;
+                        env.delete_local_ref(values)?;
+                        res?
+                    }
+                    None => {
+                        return Err(Fail::Refuse(format!(
+                            "{handle:?}: not a getCustomValues() handle"
+                        )));
+                    }
+                };
+                match answer {
+                    Answer::Object(o) => o,
+                    Answer::Long(_) => return Err(Fail::Jni),
+                }
+            }
+            // `CustomValueImpl$ArrayImpl.iterator()` and `ObjectImpl.iterator()` return the real
+            // JDK unmodifiable list / LinkedHashMap entrySet iterator over the session-pinned
+            // `CustomValueImpl$*` shim objects.
+            HostKind::FabricExactCustomIter => {
+                let answer = match self.backend.host().fabric_exact_custom_iter_entries(handle) {
+                    Some(horizon_native_java::FabricExactCustomIterEntries::Array(items)) => {
+                        let len = i32::try_from(items.len()).map_err(|_| {
+                            Fail::Refuse("CvArray.iterator(): too many elements".into())
+                        })?;
+                        let arr = env.new_object_array(len, "java/lang/Object", JObject::null())?;
+                        for (i, v) in (0..len).zip(items) {
+                            let jv = self.encode_value(
+                                env,
+                                v,
+                                "Lnet/fabricmc/loader/api/metadata/CustomValue;",
+                            )?;
+                            env.set_object_array_element(&arr, i, &jv)?;
+                            env.delete_local_ref(jv)?;
+                        }
+                        let res = self.upcall(
+                            env,
+                            Upcall::CustomArrayIter,
+                            &[JValue::Object(&arr).as_jni()],
+                        );
+                        env.delete_local_ref(arr)?;
+                        res?
+                    }
+                    Some(horizon_native_java::FabricExactCustomIterEntries::Object(entries)) => {
+                        let len = i32::try_from(entries.len()).map_err(|_| {
+                            Fail::Refuse("CvObject.iterator(): too many entries".into())
+                        })?;
+                        let keys =
+                            env.new_object_array(len, "java/lang/String", JObject::null())?;
+                        let values =
+                            env.new_object_array(len, "java/lang/Object", JObject::null())?;
+                        for (i, (k, v)) in (0..len).zip(entries) {
+                            let jk = env.new_string(&k)?;
+                            let jv = self.encode_value(
+                                env,
+                                v,
+                                "Lnet/fabricmc/loader/api/metadata/CustomValue;",
+                            )?;
+                            env.set_object_array_element(&keys, i, &jk)?;
+                            env.set_object_array_element(&values, i, &jv)?;
+                            env.delete_local_ref(jk)?;
+                            env.delete_local_ref(jv)?;
+                        }
+                        let res = self.upcall(
+                            env,
+                            Upcall::CustomObjectIter,
+                            &[
+                                JValue::Object(&keys).as_jni(),
+                                JValue::Object(&values).as_jni(),
+                            ],
+                        );
+                        env.delete_local_ref(keys)?;
+                        env.delete_local_ref(values)?;
+                        res?
+                    }
+                    None => {
+                        return Err(Fail::Refuse(format!(
+                            "{handle:?}: not a CustomValue iterator handle"
+                        )));
+                    }
+                };
+                match answer {
                     Answer::Object(o) => o,
                     Answer::Long(_) => return Err(Fail::Jni),
                 }
@@ -2975,6 +3281,12 @@ impl State {
                 let Some((owner, name)) = hotspot_api::dfu_codec_static_constant(handle) else {
                     return Ok(None);
                 };
+                if let Some(cached) = self.dfu_static_codecs.get(&(owner.clone(), name.clone())) {
+                    return Ok(Some(env.new_local_ref(cached.as_obj())?));
+                }
+                if owner == "net/minecraft/world/item/crafting/Ingredient" && name == "CODEC" {
+                    self.require_initialized("net/minecraft/core/registries/codec/HolderSetCodec")?;
+                }
                 let j_owner = env.new_string(&owner)?;
                 let j_name = env.new_string(&name)?;
                 let res = self.upcall(
@@ -2987,10 +3299,15 @@ impl State {
                 );
                 env.delete_local_ref(j_owner)?;
                 env.delete_local_ref(j_name)?;
-                match res? {
+                let obj = match res? {
                     Answer::Object(o) => o,
                     Answer::Long(_) => return Err(Fail::Jni),
+                };
+                if !obj.is_null() {
+                    let global = env.new_global_ref(&obj)?;
+                    self.dfu_static_codecs.insert((owner, name), global);
                 }
+                obj
             }
             HostKind::JarObject
                 if handle
@@ -3113,6 +3430,24 @@ impl State {
             }
             _ => None,
         };
+        if route.dfu_static_codec {
+            let key = (route.member.owner.clone(), route.member.name.clone());
+            if let Some(cached) = self.dfu_static_codecs.get(&key) {
+                return Ok(Produced::GlobalObject(env.new_local_ref(cached.as_obj())?));
+            }
+            if self.is_dfu_codec_available(env, &key.0, &key.1)? {
+                return Ok(Produced::DfuStaticCodec {
+                    owner: key.0,
+                    name: key.1,
+                });
+            }
+        }
+        if let Some(dfu_call) = route.dfu_codec_call
+            && self.is_dfu_factory_available(env, dfu_call.factory_name())?
+        {
+            let op = self.prepare_dfu_call_boxed(env, dfu_call, &route, args)?;
+            return Ok(Produced::DfuCodecCall(op));
+        }
         if route.configure_spec {
             if let Some(call) = receiver.as_ref().and_then(placeholder_call) {
                 return Err(Fail::Placeholder(call));
@@ -3176,7 +3511,7 @@ impl State {
         }
         // A stored field's `String` keeps its identity per receiver; finding the receiver's
         // handle is a reverse-index lookup, which only those routes pay for.
-        let stored = match (&receiver, route.stored_string) {
+        let stored = match (&receiver, route.stored_string || route.stored_double) {
             (_, false) => None,
             (None, true) => Some(0),
             (Some(value), true) => self.handles.id(value),
@@ -3337,6 +3672,9 @@ enum Upcall {
     EmptyMap,
     EmptyList,
     Provides,
+    CustomValuesMap,
+    CustomArrayIter,
+    CustomObjectIter,
     BuildDfuCodec,
     JarRoots,
 }
@@ -3391,6 +3729,21 @@ impl Upcall {
                 "decaf/rt/fabric/Provides",
                 "of",
                 "([Ljava/lang/String;)Ljava/util/Collection;",
+            ),
+            Self::CustomValuesMap => (
+                "decaf/rt/fabric/CustomValues",
+                "map",
+                "([Ljava/lang/String;[Ljava/lang/Object;)Ljava/util/Map;",
+            ),
+            Self::CustomArrayIter => (
+                "decaf/rt/fabric/CustomValues",
+                "arrayIterator",
+                "([Ljava/lang/Object;)Ljava/util/Iterator;",
+            ),
+            Self::CustomObjectIter => (
+                "decaf/rt/fabric/CustomValues",
+                "objectIterator",
+                "([Ljava/lang/String;[Ljava/lang/Object;)Ljava/util/Iterator;",
             ),
             Self::JarRoots => (
                 "decaf/rt/sandbox/JarRoots",
@@ -3824,11 +4177,21 @@ impl Backend {
             .get(model)
             .ok_or_else(|| Fail::Refuse("model route is not in the session's table".into()))?;
         let mut context = self.session().enter();
+        // `Recipe$CommonInfo` is backed by a `HostKind::RecipeCommonInfo` handle allocated by
+        // `recipe_models::random_new`; passing `None` lets `Access::Constructor` allocate that
+        // handle, run `<init>(Z)V`, and return it for `State::install_constructor` to bind.
+        let model_receiver = if route.is_constructor
+            && route.member.owner == "net/minecraft/world/item/crafting/Recipe$CommonInfo"
+        {
+            None
+        } else {
+            receiver
+        };
         if arrays.is_empty() {
             // The operands as they are: no copy of each value for a call that
             // imports no array.
             return context
-                .call_keeping_placeholder(id, receiver, args)
+                .call_keeping_placeholder(id, model_receiver, args)
                 .map_err(native_fail);
         }
         let mut call = args.to_vec();
@@ -3972,10 +4335,25 @@ pub(crate) enum Produced<'l> {
         receiver: i64,
         route: i32,
     },
+    StoredDouble {
+        value: f64,
+        receiver: i64,
+        route: i32,
+    },
     Imc(ImcRead<'l>),
     /// `ModConfigSpec.Builder#configure(Function)`: runs the mod's Java `Function` on HotSpot
     /// with the state released, calls `builder.build()`, and returns `Pair.of(left, spec)`.
     ConfigureSpec(ConfigureSpec<'l>),
+    /// A cached per-session Java object already materialized and pinned in `State`.
+    GlobalObject(JObject<'l>),
+    /// Static `final` DFU `Codec`/`MapCodec` field to materialize via `DfuCodecs.build` with the
+    /// bridge lock released, then pin in `State::dfu_static_codecs`.
+    DfuStaticCodec {
+        owner: String,
+        name: String,
+    },
+    /// JVM-side DFU codec factory call to run via `DfuCodecs` with the bridge lock released.
+    DfuCodecCall(DfuCodecCallOp<'l>),
     /// An interned `String` constant's text (`Route::interned_string`): encoded by
     /// `String#intern`, so it is the JVM's one canonical object for that text.
     Interned(String),
@@ -3995,14 +4373,19 @@ fn intern_string<'l>(env: &mut JNIEnv<'l>, text: &str) -> Result<JObject<'l>, Fa
 /// field) when the route answers a stored field's `String` and the receiver has a handle; that
 /// answer is then encoded once per receiver, so repeated reads are one Java object.
 fn produced<'l>(route: &Route, id: i32, receiver: Option<i64>, answer: Value) -> Produced<'l> {
-    match (route.stored_string, receiver, answer) {
-        (_, _, Value::Ref(Some(text))) if route.interned_string => Produced::Interned(text),
-        (true, Some(receiver), Value::Ref(Some(text))) => Produced::Stored {
+    match (route.stored_string, route.stored_double, receiver, answer) {
+        (_, _, _, Value::Ref(Some(text))) if route.interned_string => Produced::Interned(text),
+        (true, _, Some(receiver), Value::Ref(Some(text))) => Produced::Stored {
             text,
             receiver,
             route: id,
         },
-        (_, _, answer) => Produced::Value(answer, Arc::clone(&route.result)),
+        (_, true, Some(receiver), Value::Float(value)) => Produced::StoredDouble {
+            value,
+            receiver,
+            route: id,
+        },
+        (_, _, _, answer) => Produced::Value(answer, Arc::clone(&route.result)),
     }
 }
 
@@ -4060,6 +4443,229 @@ impl<'l> ConfigureSpec<'l> {
         env.delete_local_ref(spec)?;
         env.delete_local_ref(pair_cls)?;
         Ok(pair)
+    }
+}
+
+/// A JVM-side DFU codec factory invocation executed on HotSpot with `STATE` released so real DFU
+/// combinators and mod/shim arguments can re-enter the bridge cleanly.
+pub(crate) struct DfuCodecCallOp<'l> {
+    call: DfuCodecCall,
+    objs: Vec<JObject<'l>>,
+    ints: Vec<i32>,
+    bools: Vec<bool>,
+}
+
+impl<'l> DfuCodecCallOp<'l> {
+    fn from_parts(
+        call: DfuCodecCall,
+        objs: Vec<JObject<'l>>,
+        ints: Vec<i32>,
+        bools: Vec<bool>,
+    ) -> Self {
+        Self {
+            call,
+            objs,
+            ints,
+            bools,
+        }
+    }
+
+    fn run(self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, Fail> {
+        if !matches!(self.call, DfuCodecCall::HolderSet { .. }) && !self.bools.is_empty() {
+            return Err(Fail::Refuse(format!(
+                "unexpected boolean argument(s) for DFU factory {:?}",
+                self.call
+            )));
+        }
+        let obj = match self.call {
+            DfuCodecCall::IdResolverCodec => {
+                let [codec, from_id, to_id] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse("idResolverCodec expects 3 object args".into()));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "idResolverCodec",
+                    "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[
+                        JValue::Object(codec),
+                        JValue::Object(from_id),
+                        JValue::Object(to_id),
+                    ],
+                )?
+                .l()?
+            }
+            DfuCodecCall::IdResolverCodecInt => {
+                let [to_int, from_int] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "idResolverCodec(int) expects 2 object args".into(),
+                    ));
+                };
+                let [unknown_id] = self.ints.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "idResolverCodec(int) expects 1 int arg".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "idResolverCodecInt",
+                    "(Ljava/lang/Object;Ljava/lang/Object;I)Ljava/lang/Object;",
+                    &[
+                        JValue::Object(to_int),
+                        JValue::Object(from_int),
+                        JValue::Int(*unknown_id),
+                    ],
+                )?
+                .l()?
+            }
+            DfuCodecCall::IntRange => {
+                let [min, max] = self.ints.as_slice() else {
+                    return Err(Fail::Refuse("intRange expects 2 int args".into()));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "intRange",
+                    "(II)Ljava/lang/Object;",
+                    &[JValue::Int(*min), JValue::Int(*max)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::IntProvidersCodec => {
+                let [min, max] = self.ints.as_slice() else {
+                    return Err(Fail::Refuse("IntProviders.codec expects 2 int args".into()));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "intProvidersCodec",
+                    "(II)Ljava/lang/Object;",
+                    &[JValue::Int(*min), JValue::Int(*max)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::IntProvidersValidateCodec => {
+                let [min, max] = self.ints.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "IntProviders.validateCodec expects 2 int args".into(),
+                    ));
+                };
+                let [codec] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "IntProviders.validateCodec expects 1 object arg".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "intProvidersValidateCodec",
+                    "(IILjava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Int(*min), JValue::Int(*max), JValue::Object(codec)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::Vec3iOffsetCodec => {
+                let [max_offset] = self.ints.as_slice() else {
+                    return Err(Fail::Refuse("Vec3i.offsetCodec expects 1 int arg".into()));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "vec3iOffsetCodec",
+                    "(I)Ljava/lang/Object;",
+                    &[JValue::Int(*max_offset)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::NonEmptyList => {
+                let [list_codec] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "ExtraCodecs.nonEmptyList expects 1 object arg".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "nonEmptyList",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(list_codec)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::ResourceKeyCodec => {
+                let [registry_key] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "ResourceKey.codec expects 1 object arg".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "resourceKeyCodec",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(registry_key)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::WeightedFromMapCodec => {
+                let [map_codec] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "Weighted.codec(MapCodec) expects 1 object arg".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "weightedCodecFromMapCodec",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(map_codec)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::WeightedFromCodec => {
+                let [codec] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "Weighted.codec(Codec) expects 1 object arg".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "weightedCodecFromCodec",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(codec)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::HolderSet { mode } => {
+                if self.bools.len() > 1 {
+                    return Err(Fail::Refuse(
+                        "holderSetCodec expects at most 1 boolean arg".into(),
+                    ));
+                }
+                let disallow_inline = self.bools.first().copied().unwrap_or(false);
+                let null_obj = JObject::null();
+                let elem = match mode {
+                    routes::HolderSetMode::RegistryFixed => &null_obj,
+                    routes::HolderSetMode::RegistryWithCodec | routes::HolderSetMode::Create => {
+                        self.objs.get(1).ok_or_else(|| {
+                            Fail::Refuse("holderSetCodec expects elementCodec arg".into())
+                        })?
+                    }
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "holderSetCodec",
+                    "(ILjava/lang/Object;Z)Ljava/lang/Object;",
+                    &[
+                        JValue::Int(mode.code()),
+                        JValue::Object(elem),
+                        JValue::Bool(u8::from(disallow_inline)),
+                    ],
+                )?
+                .l()?
+            }
+        };
+        for o in self.objs {
+            if !o.is_null() {
+                let _ = env.delete_local_ref(o);
+            }
+        }
+        if obj.is_null() {
+            return Err(Fail::Refuse("DfuCodecs factory returned null".into()));
+        }
+        Ok(obj)
     }
 }
 
@@ -4172,6 +4778,21 @@ fn native_object<'l>(
                     }
                 };
             }
+            Ok(Produced::StoredDouble {
+                value,
+                receiver,
+                route,
+            }) => {
+                return match retrying(env, |state, env| {
+                    state.stored_double(env, value, receiver, route)
+                }) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Ok(Produced::Interned(text)) => {
                 return match intern_string(env, &text) {
                     Ok(object) => object.into_raw(),
@@ -4195,6 +4816,51 @@ fn native_object<'l>(
             Ok(Produced::ConfigureSpec(cfg)) => {
                 return match cfg.run(env) {
                     Ok(pair) => pair.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::GlobalObject(obj)) => return obj.into_raw(),
+            Ok(Produced::DfuStaticCodec { owner, name }) => {
+                let built = (|| -> Result<JObject<'l>, Fail> {
+                    let j_owner = env.new_string(&owner)?;
+                    let j_name = env.new_string(&name)?;
+                    let obj = env
+                        .call_static_method(
+                            "decaf/rt/DfuCodecs",
+                            "build",
+                            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
+                            &[JValue::Object(&j_owner), JValue::Object(&j_name)],
+                        )?
+                        .l()?;
+                    env.delete_local_ref(j_owner)?;
+                    env.delete_local_ref(j_name)?;
+                    if obj.is_null() {
+                        return Err(Fail::Refuse(format!(
+                            "DfuCodecs.build({owner}, {name}) returned null"
+                        )));
+                    }
+                    let global = env.new_global_ref(&obj)?;
+                    let canonical = with_active_state(|s| {
+                        let entry = s.dfu_static_codecs.entry((owner, name)).or_insert(global);
+                        Ok(env.new_local_ref(entry.as_obj())?)
+                    })?;
+                    env.delete_local_ref(obj)?;
+                    Ok(canonical)
+                })();
+                return match built {
+                    Ok(obj) => obj.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::DfuCodecCall(op)) => {
+                return match op.run(env) {
+                    Ok(obj) => obj.into_raw(),
                     Err(fail) => {
                         native_failure(env, fail, encoding_site);
                         std::ptr::null_mut()
@@ -4390,22 +5056,29 @@ pub(crate) struct ExactShimEntry {
 }
 
 /// Explicit allow-list of exact concrete shim classes permitted to be bare-allocated via
-/// `env.alloc_object` (the ONE gate for every bare allocation in the bridge).
+/// `env.alloc_object` (the ONE gate for every bare allocation in the bridge, spanning
+/// [`EXACT_SHIM_OBJECT_OVERRIDDEN`], [`EXACT_SHIM_IDENTITY_OBJECT`], and
+/// [`EXACT_SHIM_DFU_CODEC`]).
 ///
 /// Every entry is verified against vanilla 26.3, NeoForge 26.3.0.101, Fabric Loader 0.20.1,
 /// and the frozen `70d9b323f` shim packs (`javap` + live-JVM scan):
 /// - all-shim superclass chain up to `Object` (or `Record` with shim-declared bridge stubs for
 ///   `toString`/`equals`/`hashCode`, never javac `ObjectMethods`);
-/// - ZERO unguarded non-shim interface `default` methods, except the ones the real class
-///   inherits too ([`REAL_INHERITED_DEFAULTS`]): `MappedRegistry` and `DefaultedMappedRegistry`
-///   inherit `Iterable#forEach` and `Iterable#spliterator` from the JDK in 26.3 exactly as their
-///   shims do, so those two run the same JDK bodies on both (gamemodels r21);
+/// - ZERO unguarded non-shim interface `default` methods on [`EXACT_SHIM_OBJECT_OVERRIDDEN`] and
+///   [`EXACT_SHIM_IDENTITY_OBJECT`], except the ones the real class inherits too
+///   ([`REAL_INHERITED_DEFAULTS`]): `MappedRegistry` and `DefaultedMappedRegistry` inherit
+///   `Iterable#forEach` and `Iterable#spliterator` from the JDK in 26.3 exactly as their shims do,
+///   so those two run the same JDK bodies on both (gamemodels r21);
+/// - [`EXACT_SHIM_DFU_CODEC`] admits only audited DFU `Codec` shim classes whose non-shim
+///   interface defaults come exclusively from parent-loaded DFU `Codec`/`Encoder`/`Decoder`,
+///   bare-allocated exclusively through [`allocate_exact_dfu_shim`] (`Bridge.allocateExactDfuShim`)
+///   after verifying real DFU is present on the parent loader;
 /// - exact `Object` method semantics (`toString`/`equals`/`hashCode` either all shim bridge stubs,
 ///   or verified on `javap` to genuinely inherit `Object`'s identity semantics in the real game)
 ///   paired with an explicit [`PinPolicy`].
 ///
-/// Any class not listed here (including `StringRepresentable$EnumCodec`, unverified `Record`
-/// shims, and every `ClassRule::Unknown` kind) is NEVER bare-allocated. The registries are on
+/// Any class not listed in these three tables (including unverified `Record` shims and every
+/// `ClassRule::Unknown` kind) is NEVER bare-allocated. The registries are on
 /// [`EXACT_SHIM_IDENTITY_OBJECT`].
 pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
@@ -4440,6 +5113,13 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
         class: "net/minecraft/tags/TagKey",
         pin: PinPolicy::WhenHostStronglyReachable(
             "pinned iff a real static final EntityTypeTags.* field (interned via TagKey.VALUES weak interner); all other TagKeys are unpinned",
+        ),
+        why: "final record; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods)",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/world/item/crafting/Recipe$CommonInfo",
+        pin: PinPolicy::ValueObject(
+            "not pinned: value-semantics record (boolean showNotification)",
         ),
         why: "final record; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods)",
     },
@@ -4539,6 +5219,48 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
             "pinned: reachable from ModContainerImpl.origin in FabricLoaderImpl for JVM lifetime",
         ),
         why: "final, Fabric Loader 0.20.1 mod origin impl (loader/exact.rs); toString is host-answered, equals/hashCode are Object's, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/metadata/CustomValueImpl$ObjectImpl",
+        pin: PinPolicy::Always(
+            "pinned: reachable from V1ModMetadata.customValues in FabricLoaderImpl for JVM lifetime",
+        ),
+        why: "final, Fabric Loader 0.20.1 CvObject impl (loader/exact.rs); inherits Object toString/equals/hashCode; Iterable#forEach/spliterator delegate strictly to exact iterator()",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/metadata/CustomValueImpl$ArrayImpl",
+        pin: PinPolicy::Always(
+            "pinned: reachable from V1ModMetadata.customValues in FabricLoaderImpl for JVM lifetime",
+        ),
+        why: "final, Fabric Loader 0.20.1 CvArray impl (loader/exact.rs); inherits Object toString/equals/hashCode; Iterable#forEach/spliterator delegate strictly to exact iterator()",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/metadata/CustomValueImpl$StringImpl",
+        pin: PinPolicy::Always(
+            "pinned: reachable from V1ModMetadata.customValues in FabricLoaderImpl for JVM lifetime",
+        ),
+        why: "final, Fabric Loader 0.20.1 String CustomValue impl (loader/exact.rs); inherits Object toString/equals/hashCode, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/metadata/CustomValueImpl$NumberImpl",
+        pin: PinPolicy::Always(
+            "pinned: reachable from V1ModMetadata.customValues in FabricLoaderImpl for JVM lifetime",
+        ),
+        why: "final, Fabric Loader 0.20.1 Number CustomValue impl (loader/exact.rs); inherits Object toString/equals/hashCode, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/metadata/CustomValueImpl$BooleanImpl",
+        pin: PinPolicy::Always(
+            "pinned: static final CustomValueImpl.BOOLEAN_TRUE / BOOLEAN_FALSE singletons for JVM lifetime",
+        ),
+        why: "final, Fabric Loader 0.20.1 Boolean CustomValue impl (loader/exact.rs); inherits Object toString/equals/hashCode, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: "net/fabricmc/loader/impl/metadata/CustomValueImpl$NullImpl",
+        pin: PinPolicy::Always(
+            "pinned: static final CustomValueImpl.NULL singleton for JVM lifetime",
+        ),
+        why: "final, Fabric Loader 0.20.1 Null CustomValue impl (loader/exact.rs); inherits Object toString/equals/hashCode, 0 non-shim defaults",
     },
     ExactShimEntry {
         class: "net/neoforged/fml/loading/FMLLoader",
@@ -5038,6 +5760,40 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
         why: "javap 26.3 server jar: super=PlayerList -> Object, both shims; no interfaces anywhere; no toString/equals/hashCode on either",
     },
 ];
+
+/// Audited DFU `Codec` shim classes whose non-shim interface `default` methods come exclusively
+/// from parent-loaded DFU `Codec`/`Encoder`/`Decoder`, and whose own `decode`/`encode`/`byName`
+/// methods are shim bridge stubs (so every use beyond DFU combinator construction counts and
+/// refuses). Bare-allocated ONLY via [`allocate_exact_dfu_shim`] once real DFU is verified on the
+/// parent loader; never admitted to [`is_verified_exact_shim`] so non-DFU surfaces keep them as
+/// counted `#705` placeholders.
+pub(crate) const EXACT_SHIM_DFU_CODEC: &[ExactShimEntry] = &[
+    ExactShimEntry {
+        class: "net/minecraft/core/registries/codec/HolderSetCodec",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned inside Ingredient.CODEC; freshly allocated per RegistryCodecs.holderSet / HolderSetCodec.create call",
+        ),
+        why: "implements DFU Codec with audited Codec/Encoder/Decoder defaults only; super=Object, Object equals/hashCode/toString, decode/encode are shim bridge stubs",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/util/StringRepresentable$EnumCodec",
+        pin: PinPolicy::Always("pinned for static final GenerationStep$Decoration.CODEC"),
+        why: "implements DFU Codec with audited Codec/Encoder/Decoder defaults only; super chain StringRepresentableCodec -> Object, all shim; Object equals/hashCode/toString, decode/encode/byName are shim bridge stubs",
+    },
+];
+
+/// Look up an exact-shim entry in [`EXACT_SHIM_DFU_CODEC`] by exact string equality.
+pub(crate) fn exact_dfu_codec_shim_entry(class: &str) -> Option<&'static ExactShimEntry> {
+    EXACT_SHIM_DFU_CODEC
+        .iter()
+        .find(|entry| entry.class == class)
+}
+
+/// Exact-string membership check for audited DFU-codec shims allocated via
+/// [`allocate_exact_dfu_shim`].
+fn is_verified_dfu_codec_shim(class: &str) -> bool {
+    exact_dfu_codec_shim_entry(class).is_some()
+}
 
 /// Non-shim interface defaults an allow-listed class may inherit, because the real class
 /// inherits the very same default: the method resolves to the JDK interface's own body in the
@@ -5901,6 +6657,100 @@ extern "system" fn refuse<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>, what: JString
     })
 }
 
+/// `Bridge.countAndRefuse(owner, name, desc, site)`: record a counted host call for
+/// `owner#name desc` and hand back a `decaf.rt.Refused` with `#705` unknown-value wording.
+extern "system" fn count_and_refuse<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    owner: JString<'l>,
+    name: JString<'l>,
+    desc: JString<'l>,
+    site: JString<'l>,
+) -> jobject {
+    decaf_hotspot::native::boundary(&mut env, std::ptr::null_mut(), |env| {
+        let text = retrying(env, |s, env| {
+            let owner: String = env.get_string(&owner)?.into();
+            let name: String = env.get_string(&name)?.into();
+            let desc: String = env.get_string(&desc)?.into();
+            let site: String = env.get_string(&site)?.into();
+            let member = MethodRef {
+                owner: owner.clone(),
+                name: name.clone(),
+                descriptor: desc.clone(),
+            };
+            s.backend
+                .session()
+                .enter()
+                .record_unknown_host_call(&member)
+                .map_err(native_fail)?;
+            Ok(format!(
+                "{site}: unknown value from counted host call {owner}#{name}{desc} was used"
+            ))
+        });
+        let text = match text {
+            Ok(text) => text,
+            Err(fail) => {
+                native_failure(env, fail, |_| "countAndRefuse".into());
+                return std::ptr::null_mut();
+            }
+        };
+        ALREADY_COUNTED.set(true);
+        match refused(env, &text) {
+            Ok(object) => object.into_raw(),
+            Err(fail) => {
+                ALREADY_COUNTED.set(false);
+                native_failure(env, fail, |_| "countAndRefuse".into());
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// `Bridge.allocateExactDfuShim(internal)`: the single Rust bare-allocation gate for audited
+/// DFU codec shims ([`EXACT_SHIM_DFU_CODEC`]). Refuses any class not on that table.
+extern "system" fn allocate_exact_dfu_shim<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    internal: JString<'l>,
+) -> jobject {
+    decaf_hotspot::native::boundary(&mut env, std::ptr::null_mut(), |env| {
+        let result: Result<jobject, Fail> = (|| {
+            let name: String = env.get_string(&internal)?.into();
+            if !is_verified_dfu_codec_shim(&name) {
+                return Err(Fail::Refuse(format!(
+                    "allocateExactDfuShim: {name} is not in EXACT_SHIM_DFU_CODEC"
+                )));
+            }
+            let jname = env.new_string(&name)?;
+            let cls_obj = env
+                .call_static_method(
+                    "decaf/rt/Driver",
+                    "classFor",
+                    "(Ljava/lang/String;)Ljava/lang/Class;",
+                    &[JValue::Object(&jname)],
+                )?
+                .l()?;
+            let _ = env.delete_local_ref(jname);
+            if cls_obj.is_null() {
+                return Err(Fail::Refuse(format!(
+                    "allocateExactDfuShim: class {name} not loadable"
+                )));
+            }
+            let cls = JClass::from(cls_obj);
+            let allocated = env.alloc_object(&cls);
+            let _ = env.delete_local_ref(cls);
+            Ok(allocated?.into_raw())
+        })();
+        match result {
+            Ok(obj) => obj,
+            Err(fail) => {
+                native_failure(env, fail, |_| "allocateExactDfuShim".into());
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
 extern "system" fn alias(
     mut env: JNIEnv,
     _class: JClass,
@@ -6261,6 +7111,16 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             refuse as *mut std::ffi::c_void,
         ),
         native(
+            "countAndRefuse",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ldecaf/rt/Refused;",
+            count_and_refuse as *mut std::ffi::c_void,
+        ),
+        native(
+            "allocateExactDfuShim",
+            "(Ljava/lang/String;)Ljava/lang/Object;",
+            allocate_exact_dfu_shim as *mut std::ffi::c_void,
+        ),
+        native(
             "alias",
             "(ILjava/lang/String;)I",
             alias as *mut std::ffi::c_void,
@@ -6603,10 +7463,11 @@ mod lock_tests {
                 shim.class
             );
         }
-        // Every allow-list entry carries a non-empty justification and pin annotation.
+        // Every allow-list entry across all three tables carries a non-empty justification and pin annotation.
         for entry in super::EXACT_SHIM_OBJECT_OVERRIDDEN
             .iter()
             .chain(super::EXACT_SHIM_IDENTITY_OBJECT.iter())
+            .chain(super::EXACT_SHIM_DFU_CODEC.iter())
         {
             assert!(!entry.why.is_empty(), "{}", entry.class);
             let pin_why = match entry.pin {
@@ -6616,6 +7477,26 @@ mod lock_tests {
             };
             assert!(!pin_why.is_empty(), "{}", entry.class);
         }
+        // EXACT_SHIM_DFU_CODEC admits only audited DFU codec shims (never on the zero-default table).
+        for dfu_shim in [
+            "net/minecraft/core/registries/codec/HolderSetCodec",
+            "net/minecraft/util/StringRepresentable$EnumCodec",
+        ] {
+            assert!(
+                super::is_verified_dfu_codec_shim(dfu_shim),
+                "{dfu_shim} should be in EXACT_SHIM_DFU_CODEC"
+            );
+            assert!(
+                !super::is_verified_exact_shim(dfu_shim),
+                "{dfu_shim} must stay off the zero-default table (requires parent DFU)"
+            );
+        }
+        assert!(!super::is_verified_dfu_codec_shim(
+            "net/minecraft/core/MappedRegistry"
+        ));
+        assert!(!super::is_verified_dfu_codec_shim(
+            "net/minecraft/world/level/storage/LevelResource"
+        ));
         // The registries are verified (r21): the only non-shim defaults they inherit are the
         // ones the real classes inherit too, and each is listed. The list is exactly what
         // reflection over the real 26.3 classes resolves to Iterable's own defaults; anything

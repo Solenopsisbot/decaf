@@ -124,6 +124,15 @@ The call is counted already, so a verdict is never clean. What still answers wit
 - **No placeholder.** Types without one still refuse at return. Where a mod drops the answer (CrashAssistant's Mixin plugin drops `System.setProperty`'s `String`), the interpreter goes on and HotSpot stops. A later guard could let a call whose result is immediately `pop`ped return `null`, since nothing can observe it. `throw` cannot happen: a `Throwable` has fields, so it has no placeholder.
 - **Data back to the host.** A placeholder that Java hands back to the host as data, such as a supplier's answer or an argument a model stores, decodes to the same unknown value, and the host keeps it as the interpreter would. Its first use on the host side is then the interpreter's refusal.
 - **A forged mark.** A mod class cannot be a placeholder: `decaf.rt.*` is refused at define time, and a final shim's mark lives in the runtime's own table.
+- **Reflection-only differences on modelled codecs.** Codecs materialized by `decaf.rt.DfuCodecs` and `stream_codec.rs` match Minecraft 26.3 on runtime class, `toString()` shape and cross-codec instance identity, `equals`/`hashCode`, combinators, error messages, and counted refusal on unmodelled decode/encode, with two reflection-only caveats:
+  1. `StreamCodec#dispatch` (`StreamCodec$6`) stores its captured `(receiver, type, codec)` in the host model rather than synthetic Java fields named `val$codec`, `val$type`, `this$0`.
+  2. Lazy-refusing inner codec leaves (`EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL`, `MobSpawnSettings$SpawnerData.CODEC`, `ComponentSerialization.CODEC`, `WithLifecycle` in `IntProviders.CODEC`/`ItemStackTemplate.CODEC`) use a `java.lang.reflect.Proxy` reachable only through reflection on wrapper fields. Owner-named hidden lambdas (`Owner$$Lambda/0x...`, defined via `MethodHandles.privateLookupIn(owner)` + `ClassOption.NESTMATE`) match real `LambdaMetafactory` on name shape, loader, package, modifiers (`0x1010` `final synthetic`), `isHidden`/`isSynthetic`/`getEnclosingClass`/`Serializable`, `getNestHost()` (including `Recipe` for `Recipe$CommonInfo`), and `ProtectionDomain`, differing only under deep reflection (`setAccessible` on DFU private fields):
+
+     | Property | Real `LambdaMetafactory` | `DfuCodecs` hidden lambda |
+     |---|---|---|
+     | Declared fields | none (non-capturing) | `private final delegate` / `body` |
+     | Declared constructor | `private ()` | `private (Function)` / `private (BiFunction)` / `private (Supplier)` / `private (Runnable)` |
+     | Stack frames when shim ctor throws | `Owner.<init>` ← (hidden) ← DFU | visible `DfuCodecs.lambda$…` / `newInstanceUnwrapped` / `Constructor.newInstance` frames between DFU and `Owner.<init>` |
 
 `tests/placeholders.rs` runs each kind on both runtimes from a synthetic surface (`tests/placeholders/`; its `Token` shim is made final, as the full ShimGen keeps it). Each kind is stored, passed to jar code and to another host route, captured by a lambda, and held in a `static final`. It is then used through each of the following:
 

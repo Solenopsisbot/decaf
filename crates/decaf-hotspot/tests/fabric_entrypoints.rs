@@ -1423,6 +1423,689 @@ public class Main {{
     );
 }
 
+/// Exact-descriptor boot-loader-guarded `CharsetDecoder` methods (NightConfig 3.8.4's
+/// `InputStreamReader(in, charset.newDecoder().onMalformedInput(...))`) and pure `CoderResult`
+/// / `CodingErrorAction` value types answer identically to the plain JDK 25 oracle with zero
+/// counts; a mod `CharsetDecoder` subclass is still refused at `<init>`.
+#[test]
+fn charset_decoder_transcoding_and_config_pass_on_jdk_decoders() {
+    let work = work("charset-decoder-fixture");
+    let rt = runtime(&work);
+    let decodes = write(
+        &work.0.join("n/Decodes.java"),
+        r#"package n;
+import java.io.*;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.*;
+public class Decodes {
+    public static String answers() throws Exception {
+        StringBuilder out = new StringBuilder();
+        byte[] good = "key = \"héllo ☃\"\n".getBytes(StandardCharsets.UTF_8);
+        byte[] bad = new byte[] { 'a', (byte) 0xff, 'b' };
+
+        CharsetDecoder d = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(CodingErrorAction.IGNORE)
+                .replaceWith("?");
+        out.append(d.charset().name()).append('|')
+                .append(d.replacement()).append('|')
+                .append(d.averageCharsPerByte()).append('|')
+                .append(d.maxCharsPerByte()).append('|');
+        out.append(d.decode(ByteBuffer.wrap(good)).toString()).append('|');
+        d.reset();
+        out.append(d.decode(ByteBuffer.wrap(bad)).toString()).append('|');
+
+        // Incremental decode + flush + CoderResult inspection.
+        d.reset();
+        CharBuffer cb = CharBuffer.allocate(4);
+        ByteBuffer bb = ByteBuffer.wrap(good);
+        StringBuilder inc = new StringBuilder();
+        while (true) {
+            CoderResult r = d.decode(bb, cb, true);
+            cb.flip();
+            inc.append(cb);
+            cb.clear();
+            if (r.isUnderflow()) break;
+            if (!r.isOverflow()) throw new AssertionError("unexpected " + r);
+        }
+        CoderResult fl = d.flush(cb);
+        cb.flip();
+        inc.append(cb);
+        out.append(fl.isUnderflow()).append(':').append(inc).append('|');
+
+        // REPORT mode catches MalformedInputException and verifies CoderResult error state.
+        CharsetDecoder strict = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
+        CharBuffer small = CharBuffer.allocate(16);
+        CoderResult err = strict.decode(ByteBuffer.wrap(bad), small, true);
+        out.append(err.isError()).append(',').append(err.isMalformed()).append(',')
+                .append(err.length()).append(',').append(err.toString()).append('|');
+
+        // NightConfig 3.8.4 pattern: InputStreamReader(in, decoder).
+        CharsetDecoder readerDec = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(CodingErrorAction.REPLACE);
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(new ByteArrayInputStream(good), readerDec))) {
+            out.append(br.readLine());
+        }
+        return out.toString();
+    }
+    public static void main(String[] args) throws Exception { System.out.println(answers()); }
+}"#,
+    );
+    javac(&["--release", "25"], &[decodes], &rt.fixture);
+    let oracle = Command::new("java")
+        .env("LC_ALL", "C.UTF-8")
+        .args(["-Dfile.encoding=UTF-8", "-Dsun.stdout.encoding=UTF-8"])
+        .arg("-cp")
+        .arg(&rt.fixture)
+        .arg("n.Decodes")
+        .output()
+        .unwrap();
+    assert!(
+        oracle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    let expected = String::from_utf8(oracle.stdout).unwrap().trim().to_string();
+    assert!(expected.starts_with("UTF-8|?|1.0|1.0|"), "{expected}");
+    assert!(expected.contains("|a?b|"), "{expected}");
+    assert!(
+        expected.contains("|true,true,1,MALFORMED[1]|"),
+        "{expected}"
+    );
+
+    let main = write(
+        &work.0.join("n/Main.java"),
+        &format!(
+            r#"package n;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.*;
+public class Main {{
+    public static Object kept;
+    public static void run() throws Exception {{
+        String got = Decodes.answers();
+        if (!got.equals({expected:?})) throw new AssertionError(got);
+    }}
+    static final class ModDecoder extends CharsetDecoder {{
+        ModDecoder() {{ super(StandardCharsets.UTF_8, 1.0f, 1.0f); }}
+        @Override protected CoderResult decodeLoop(ByteBuffer in, CharBuffer out) {{
+            return CoderResult.UNDERFLOW;
+        }}
+    }}
+    public static void modDecoder() {{ kept = new ModDecoder(); }}
+}}"#
+        ),
+    );
+    javac(&["-cp", rt.fixture.to_str().unwrap()], &[main], &rt.fixture);
+    let classes = || {
+        ["n/Main.class", "n/Main$ModDecoder.class", "n/Decodes.class"]
+            .into_iter()
+            .map(|name| (name, class(&rt.fixture, name)))
+            .collect::<Vec<_>>()
+    };
+    let mod_jar = |file: &str, entry: &str| {
+        let path = work.0.join(file);
+        fs::write(
+            &path,
+            jar(
+                json!({"schemaVersion":1,"id":"decoders","version":"1","entrypoints":{"main":[entry]}}),
+                classes(),
+            ),
+        )
+        .unwrap();
+        path
+    };
+
+    let exact = mod_jar("exact.jar", "n.Main::run");
+    let census = launch(&rt, &[&exact], "main", true);
+    assert_eq!(census["verdict"], "ran-clean", "{census}");
+    assert_eq!(census["counted_calls"], json!({}), "{census}");
+
+    let modded = mod_jar("mod-decoder.jar", "n.Main::modDecoder");
+    let census = launch(&rt, &[&modded], "main", true);
+    assert_eq!(census["verdict"], "refused", "{census}");
+    assert_eq!(census["counted_calls"], json!({}), "{census}");
+    assert!(
+        census["bridge_diagnostics"]
+            .to_string()
+            .contains("java/nio/charset/CharsetDecoder#<init>(Ljava/nio/charset/Charset;FF)V"),
+        "{census}"
+    );
+}
+
+/// `ScheduledThreadPoolExecutor` policy flag getters/setters pass on the exact JDK class (0
+/// counts); mod subclasses stay counted, and task scheduling (`schedule`) stays counted.
+#[test]
+fn scheduled_thread_pool_executor_policy_accessors_pass_on_exact_class() {
+    let work = work("stpe-policy-fixture");
+    let rt = runtime(&work);
+    let main = write(
+        &work.0.join("n/Stpe.java"),
+        r#"package n;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+public class Stpe {
+    public static Object kept;
+    public static void exact() {
+        ScheduledThreadPoolExecutor pool = new ScheduledThreadPoolExecutor(1);
+        if (!pool.getExecuteExistingDelayedTasksAfterShutdownPolicy()) throw new AssertionError("delayed default");
+        if (pool.getContinueExistingPeriodicTasksAfterShutdownPolicy()) throw new AssertionError("periodic default");
+        if (pool.getRemoveOnCancelPolicy()) throw new AssertionError("remove default");
+        pool.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+        pool.setContinueExistingPeriodicTasksAfterShutdownPolicy(true);
+        pool.setRemoveOnCancelPolicy(true);
+        if (pool.getExecuteExistingDelayedTasksAfterShutdownPolicy()) throw new AssertionError("delayed false");
+        if (!pool.getContinueExistingPeriodicTasksAfterShutdownPolicy()) throw new AssertionError("periodic true");
+        if (!pool.getRemoveOnCancelPolicy()) throw new AssertionError("remove true");
+    }
+    static final class SubPool extends ScheduledThreadPoolExecutor {
+        SubPool() { super(1); }
+    }
+    public static void subclass() {
+        SubPool pool = new SubPool();
+        pool.setRemoveOnCancelPolicy(true);
+        kept = pool.getRemoveOnCancelPolicy();
+    }
+    public static void schedule() {
+        ScheduledThreadPoolExecutor pool = new ScheduledThreadPoolExecutor(1);
+        kept = pool.schedule(() -> {}, 1L, TimeUnit.SECONDS);
+    }
+}"#,
+    );
+    javac(&["--release", "25"], &[main], &rt.fixture);
+    let classes = || {
+        ["n/Stpe.class", "n/Stpe$SubPool.class"]
+            .into_iter()
+            .map(|name| (name, class(&rt.fixture, name)))
+            .collect::<Vec<_>>()
+    };
+    let mod_jar = |file: &str, entry: &str| {
+        let path = work.0.join(file);
+        fs::write(
+            &path,
+            jar(
+                json!({"schemaVersion":1,"id":"stpe","version":"1","entrypoints":{"main":[entry]}}),
+                classes(),
+            ),
+        )
+        .unwrap();
+        path
+    };
+
+    let exact = mod_jar("exact.jar", "n.Stpe::exact");
+    let census = launch(&rt, &[&exact], "main", true);
+    assert_eq!(census["verdict"], "ran-clean", "{census}");
+    assert_eq!(census["counted_calls"], json!({}), "{census}");
+
+    // A mod subclass does not match `receiver.getClass() == ScheduledThreadPoolExecutor.class`,
+    // so both policy calls stay counted.
+    let sub = mod_jar("sub.jar", "n.Stpe::subclass");
+    let census = launch(&rt, &[&sub], "main", true);
+    assert_eq!(census["verdict"], "hollow", "{census}");
+    assert_eq!(
+        census["counted_calls"],
+        json!({
+            "java/util/concurrent/ScheduledThreadPoolExecutor#setRemoveOnCancelPolicy(Z)V": 1,
+            "java/util/concurrent/ScheduledThreadPoolExecutor#getRemoveOnCancelPolicy()Z": 1,
+        }),
+        "{census}"
+    );
+
+    // Scheduling a task on the exact class still counts.
+    let sched = mod_jar("sched.jar", "n.Stpe::schedule");
+    let census = launch(&rt, &[&sched], "main", true);
+    assert_eq!(census["verdict"], "hollow", "{census}");
+    assert_eq!(
+        census["counted_calls"],
+        json!({
+            "java/util/concurrent/ScheduledThreadPoolExecutor#schedule(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;": 1,
+        }),
+        "{census}"
+    );
+}
+
+/// A Java 6 (`majorVersion = 50`) classfile with ZERO `invokedynamic` / `MethodHandle` entries
+/// (such as `typetools-0.6.3` in GlitchCore) whose rewrite introduces `invokedynamic` must be
+/// upgraded to Java 7 (`majorVersion = 51`) with StackMapTables regenerated on both rewritten and
+/// unrewritten methods, avoiding `ClassFormatError: Invalid constant pool entry type 15`.
+#[test]
+fn java_6_classfile_rewritten_with_invokedynamic_loads_cleanly() {
+    let work = work("java6-classfile-fixture");
+    let rt = runtime(&work);
+    // Write a strictly indy-free Java 6-compatible class (no string concat, no lambdas) with one
+    // method containing a rewritten call (`System.lineSeparator`) and another branchy unrewritten
+    // method (no StackMapTable after downgrade).
+    let target = write(
+        &work.0.join("n/Java6.java"),
+        r#"package n;
+public class Java6 {
+    public static int branchy(int n) {
+        int sum = 0;
+        for (int i = 0; i < n; i++) {
+            if ((i & 1) == 0) sum += i;
+            else sum += i * 2;
+        }
+        return sum;
+    }
+    public static void run() {
+        String sep = System.lineSeparator();
+        if (sep == null || sep.isEmpty()) throw new AssertionError("lineSeparator");
+        if (branchy(6) != 24) throw new AssertionError("branchy");
+    }
+}"#,
+    );
+    // Helper that verifies n/Java6.class has ZERO InvokeDynamic / MethodHandle / BootstrapMethods
+    // entries (m4), then rewrites it to major version 50 with StackMapTable attributes stripped,
+    // reproducing a javac -target 6 classfile (typetools-0.6.3).
+    let downgrade = write(
+        &work.0.join("n/Downgrade.java"),
+        r#"package n;
+import java.lang.classfile.*;
+import java.lang.classfile.attribute.*;
+import java.lang.classfile.constantpool.*;
+import java.nio.file.*;
+public class Downgrade {
+    public static void main(String[] args) throws Exception {
+        Path path = Path.of(args[0]);
+        ClassFile cf = ClassFile.of(ClassFile.StackMapsOption.DROP_STACK_MAPS);
+        ClassModel cm = cf.parse(Files.readAllBytes(path));
+        ConstantPool cp = cm.constantPool();
+        for (int i = 1; i < cp.size(); ) {
+            PoolEntry e = cp.entryByIndex(i);
+            if (e instanceof InvokeDynamicEntry || e instanceof MethodHandleEntry || e instanceof MethodTypeEntry) {
+                throw new AssertionError("fixture already contains Java 7+ CP entry: " + e);
+            }
+            i += e.width();
+        }
+        if (cm.findAttribute(Attributes.bootstrapMethods()).isPresent()) {
+            throw new AssertionError("fixture already contains BootstrapMethods");
+        }
+        byte[] out = cf.transformClass(cm, (clb, ce) -> {
+            if (ce instanceof ClassFileVersion) {
+                clb.withVersion(50, 0);
+            } else if (ce instanceof MethodModel mm && mm.code().isPresent()) {
+                clb.transformMethod(mm, (mb, me) -> {
+                    if (me instanceof CodeModel code) {
+                        mb.transformCode(code, (cob, coe) -> {
+                            if (!(coe instanceof StackMapTableAttribute)) cob.with(coe);
+                        });
+                    } else {
+                        mb.with(me);
+                    }
+                });
+            } else {
+                clb.with(ce);
+            }
+        });
+        Files.write(path, out);
+    }
+}"#,
+    );
+    javac(&["--release", "25"], &[target, downgrade], &rt.fixture);
+    let class_path = rt.fixture.join("n/Java6.class");
+    let status = Command::new("java")
+        .arg("-cp")
+        .arg(&rt.fixture)
+        .arg("n.Downgrade")
+        .arg(&class_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let bytes = fs::read(&class_path).unwrap();
+    // Verify the classfile really is Java 6 (major = 50, bytes 6..8).
+    assert_eq!(u16::from_be_bytes([bytes[6], bytes[7]]), 50);
+
+    let mod_path = work.0.join("java6.jar");
+    fs::write(
+        &mod_path,
+        jar(
+            json!({"schemaVersion":1,"id":"java6","version":"1","entrypoints":{"main":["n.Java6::run"]}}),
+            vec![("n/Java6.class", bytes)],
+        ),
+    )
+    .unwrap();
+
+    let census = launch(&rt, &[&mod_path], "main", true);
+    assert_eq!(census["verdict"], "ran-clean", "{census}");
+    assert_eq!(census["counted_calls"], json!({}), "{census}");
+}
+
+/// M2 (calls-r1 review): a pre-Java-7 (`majorVersion < 51`) classfile containing `jsr`/`ret`
+/// whose rewrite triggers the Java 7 upgrade must fail closed as a recorded refusal attributed
+/// to the class (not a raw `IllegalArgumentException` that mod code could catch and swallow).
+#[test]
+fn pre_java_7_classfile_with_jsr_ret_is_recorded_refusal() {
+    let work = work("java6-jsr-ret-fixture");
+    let rt = runtime(&work);
+    let caller = write(
+        &work.0.join("n/Caller.java"),
+        r#"package n;
+public class Caller {
+    public static void run() {
+        try {
+            Class.forName("n.JsrHolder", true, Caller.class.getClassLoader());
+        } catch (Throwable ignored) {
+            // A mod catching Throwable around an optional class must not hide a refusal.
+        }
+    }
+}"#,
+    );
+    let generator = write(
+        &work.0.join("n/GenJsr.java"),
+        r#"package n;
+import java.lang.classfile.*;
+import java.lang.classfile.instruction.DiscontinuedInstruction;
+import java.lang.constant.*;
+import java.nio.file.*;
+public class GenJsr {
+    public static void main(String[] args) throws Exception {
+        byte[] bytes = ClassFile.of(ClassFile.StackMapsOption.DROP_STACK_MAPS).build(
+            ClassDesc.of("n.JsrHolder"),
+            cb -> {
+                cb.withVersion(49, 0);
+                cb.withFlags(ClassFile.ACC_PUBLIC);
+                cb.withMethodBody("sub", MethodTypeDesc.of(ConstantDescs.CD_void),
+                    ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, code -> {
+                        Label sub = code.newLabel();
+                        Label end = code.newLabel();
+                        code.invokestatic(ClassDesc.of("java.lang.System"), "lineSeparator",
+                            MethodTypeDesc.of(ConstantDescs.CD_String));
+                        code.pop();
+                        code.with(DiscontinuedInstruction.JsrInstruction.of(sub));
+                        code.goto_(end);
+                        code.labelBinding(sub);
+                        code.astore(0);
+                        code.with(DiscontinuedInstruction.RetInstruction.of(0));
+                        code.labelBinding(end);
+                        code.return_();
+                    });
+            });
+        Files.write(Path.of(args[0]), bytes);
+    }
+}"#,
+    );
+    javac(&["--release", "25"], &[caller, generator], &rt.fixture);
+    let jsr_path = rt.fixture.join("n/JsrHolder.class");
+    let status = Command::new("java")
+        .arg("-cp")
+        .arg(&rt.fixture)
+        .arg("n.GenJsr")
+        .arg(&jsr_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let jsr_bytes = fs::read(&jsr_path).unwrap();
+    assert_eq!(u16::from_be_bytes([jsr_bytes[6], jsr_bytes[7]]), 49);
+
+    let mod_path = work.0.join("jsr-mod.jar");
+    fs::write(
+        &mod_path,
+        jar(
+            json!({"schemaVersion":1,"id":"jsrmod","version":"1","entrypoints":{"main":["n.Caller::run"]}}),
+            vec![
+                (
+                    "n/Caller.class",
+                    fs::read(rt.fixture.join("n/Caller.class")).unwrap(),
+                ),
+                ("n/JsrHolder.class", jsr_bytes),
+            ],
+        ),
+    )
+    .unwrap();
+
+    let census = launch(&rt, &[&mod_path], "main", true);
+    assert_eq!(census["verdict"], "refused", "{census}");
+    let refusals = census["bridge_diagnostics"].to_string();
+    assert!(
+        refusals.contains("n/JsrHolder") && refusals.contains("jsr/ret"),
+        "expected recorded refusal attributed to n/JsrHolder in {census}"
+    );
+}
+
+/// M2 (calls-r1 review): when regenerating StackMapTables for a pre-Java-7 classfile produces a
+/// frame that fails verification (for example, merging two missing optional subclasses that fall
+/// back to `Object` before a typed call), the failure must be a recorded refusal attributed to
+/// the class rather than an unrecorded lazy `VerifyError`.
+#[test]
+fn pre_java_7_regenerated_frame_verify_error_is_recorded_refusal() {
+    let work = work("java6-verify-error-fixture");
+    let rt = runtime(&work);
+    let caller = write(
+        &work.0.join("n/Caller.java"),
+        r#"package n;
+public class Caller {
+    public static void run() {
+        try {
+            Class<?> c = Class.forName("n.BadMerge", false, Caller.class.getClassLoader());
+            c.getDeclaredMethods();
+        } catch (Throwable ignored) {
+            // Even when mod code catches VerifyError/Throwable, the refusal must stay recorded.
+        }
+    }
+}"#,
+    );
+    let generator = write(
+        &work.0.join("n/GenBadMerge.java"),
+        r#"package n;
+import java.lang.classfile.*;
+import java.lang.constant.*;
+import java.nio.file.*;
+public class GenBadMerge {
+    public static void main(String[] args) throws Exception {
+        ClassDesc subA = ClassDesc.of("opt.SubA");
+        ClassDesc subB = ClassDesc.of("opt.SubB");
+        ClassDesc number = ClassDesc.of("java.lang.Number");
+        byte[] bytes = ClassFile.of(ClassFile.StackMapsOption.DROP_STACK_MAPS).build(
+            ClassDesc.of("n.BadMerge"),
+            cb -> {
+                cb.withVersion(50, 0);
+                cb.withFlags(ClassFile.ACC_PUBLIC);
+                cb.withMethodBody("triggerRewrite", MethodTypeDesc.of(ConstantDescs.CD_String),
+                    ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, code -> {
+                        code.invokestatic(ClassDesc.of("java.lang.System"), "lineSeparator",
+                            MethodTypeDesc.of(ConstantDescs.CD_String));
+                        code.areturn();
+                    });
+                cb.withMethodBody("pick",
+                    MethodTypeDesc.of(ConstantDescs.CD_int, ConstantDescs.CD_boolean, subA, subB),
+                    ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, code -> {
+                        Label lElse = code.newLabel();
+                        Label lMerge = code.newLabel();
+                        code.iload(0);
+                        code.ifeq(lElse);
+                        code.aload(1);
+                        code.goto_(lMerge);
+                        code.labelBinding(lElse);
+                        code.aload(2);
+                        code.labelBinding(lMerge);
+                        code.invokevirtual(number, "intValue", MethodTypeDesc.of(ConstantDescs.CD_int));
+                        code.ireturn();
+                    });
+            });
+        Files.write(Path.of(args[0]), bytes);
+    }
+}"#,
+    );
+    javac(&["--release", "25"], &[caller, generator], &rt.fixture);
+    let bad_path = rt.fixture.join("n/BadMerge.class");
+    let status = Command::new("java")
+        .arg("-cp")
+        .arg(&rt.fixture)
+        .arg("n.GenBadMerge")
+        .arg(&bad_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let bad_bytes = fs::read(&bad_path).unwrap();
+    assert_eq!(u16::from_be_bytes([bad_bytes[6], bad_bytes[7]]), 50);
+
+    let mod_path = work.0.join("bad-merge.jar");
+    fs::write(
+        &mod_path,
+        jar(
+            json!({"schemaVersion":1,"id":"badmerge","version":"1","entrypoints":{"main":["n.Caller::run"]}}),
+            vec![
+                (
+                    "n/Caller.class",
+                    fs::read(rt.fixture.join("n/Caller.class")).unwrap(),
+                ),
+                ("n/BadMerge.class", bad_bytes),
+            ],
+        ),
+    )
+    .unwrap();
+
+    let census = launch(&rt, &[&mod_path], "main", true);
+    assert_eq!(census["verdict"], "refused", "{census}");
+    let refusals = census["bridge_diagnostics"].to_string();
+    assert!(
+        refusals.contains("n/BadMerge") && refusals.contains("VerifyError"),
+        "expected recorded VerifyError refusal attributed to n/BadMerge in {census}"
+    );
+}
+
+/// `Module#addReads` passes on the mod loader's own unnamed module (matching Fabric Knot, where
+/// all mod/JiJ classes share one unnamed module and JDK 25 `addReads` is a no-op after
+/// `requireNonNull`), including dazzleconf's `addReads` + `privateLookupIn` + `unreflectSpecial`
+/// default-method pattern. Named modules, shim/parent unnamed modules (as receiver OR target),
+/// stand-in modules, and `addOpens`/`addExports` must stay refused.
+#[test]
+fn module_add_reads_allows_own_unnamed_module_and_refuses_shims_and_named_modules() {
+    let work = work("module-addreads-fixture");
+    let rt = runtime(&work);
+    let src = write(
+        &work.0.join("n/ModReads.java"),
+        r#"package n;
+import java.io.FileInputStream;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import net.fabricmc.loader.api.FabricLoader;
+public class ModReads {
+    public interface Cfg {
+        default String greeting() { return "hello-dazzle"; }
+    }
+    public static Object kept;
+    public static void allowed() throws Throwable {
+        Module mine = ModReads.class.getModule();
+        if (mine.addReads(Cfg.class.getModule()) != mine) throw new AssertionError("self");
+        if (mine.addReads(Object.class.getModule()) != mine) throw new AssertionError("java.base");
+        // Null target throws JDK NullPointerException.
+        try {
+            mine.addReads(null);
+            throw new AssertionError("expected NPE");
+        } catch (NullPointerException expected) {}
+        // Dazzleconf Java11DefaultMethodProvider pattern on a mod config interface.
+        Method m = Cfg.class.getMethod("greeting");
+        Class<?> decl = m.getDeclaringClass();
+        mine.addReads(decl.getModule());
+        MethodHandle mh = MethodHandles.privateLookupIn(decl, MethodHandles.lookup())
+                .unreflectSpecial(m, decl);
+        Cfg proxy = (Cfg) Proxy.newProxyInstance(
+                Cfg.class.getClassLoader(),
+                new Class<?>[] { Cfg.class },
+                (p, method, args) -> mh.bindTo(p).invokeWithArguments(args));
+        if (!"hello-dazzle".equals(proxy.greeting())) throw new AssertionError("greeting");
+    }
+    public static void namedReceiver() {
+        kept = Object.class.getModule().addReads(ModReads.class.getModule());
+    }
+    public static void shimReceiver() {
+        kept = FabricLoader.class.getModule().addReads(ModReads.class.getModule());
+    }
+    public static void shimTarget() {
+        kept = ModReads.class.getModule().addReads(FabricLoader.class.getModule());
+    }
+    public static void standInReceiver() throws Exception {
+        // FileInputStream is replaced by a FileStreams stand-in; its getClass() maps to JDK FileInputStream (java.base).
+        try (FileInputStream in = new FileInputStream("missing-addreads-test.txt")) {
+            kept = in.getClass().getModule().addReads(ModReads.class.getModule());
+        } catch (java.io.FileNotFoundException expected) {
+            kept = FileInputStream.class.getModule().addReads(ModReads.class.getModule());
+        }
+    }
+    public static void addOpensRefused() {
+        kept = ModReads.class.getModule().addOpens("n", Object.class.getModule());
+    }
+}"#,
+    );
+    javac(
+        &[
+            "--release",
+            "25",
+            "-cp",
+            &format!("{}:{}", rt.fixture.display(), rt.classes.display()),
+        ],
+        &[src],
+        &rt.fixture,
+    );
+    let classes = || {
+        ["n/ModReads.class", "n/ModReads$Cfg.class"]
+            .into_iter()
+            .map(|name| (name, class(&rt.fixture, name)))
+            .collect::<Vec<_>>()
+    };
+    let mod_jar = |file: &str, entry: &str| {
+        let path = work.0.join(file);
+        fs::write(
+            &path,
+            jar(
+                json!({"schemaVersion":1,"id":"modreads","version":"1","entrypoints":{"main":[entry]}}),
+                classes(),
+            ),
+        )
+        .unwrap();
+        path
+    };
+
+    let ok = mod_jar("ok.jar", "n.ModReads::allowed");
+    let census = launch(&rt, &[&ok], "main", true);
+    assert_eq!(census["verdict"], "ran-clean", "{census}");
+    assert_eq!(census["counted_calls"], json!({}), "{census}");
+
+    for (file, entry, expected) in [
+        (
+            "named.jar",
+            "n.ModReads::namedReceiver",
+            "java/lang/Module#addReads(Ljava/lang/Module;)Ljava/lang/Module;",
+        ),
+        (
+            "shim-recv.jar",
+            "n.ModReads::shimReceiver",
+            "java/lang/Module#addReads(Ljava/lang/Module;)Ljava/lang/Module;",
+        ),
+        (
+            "shim-tgt.jar",
+            "n.ModReads::shimTarget",
+            "java/lang/Module#addReads(Ljava/lang/Module;)Ljava/lang/Module;",
+        ),
+        (
+            "standin.jar",
+            "n.ModReads::standInReceiver",
+            "java/lang/Module#addReads(Ljava/lang/Module;)Ljava/lang/Module;",
+        ),
+        (
+            "opens.jar",
+            "n.ModReads::addOpensRefused",
+            "java/lang/Module#addOpens(Ljava/lang/String;Ljava/lang/Module;)Ljava/lang/Module;",
+        ),
+    ] {
+        let refused = mod_jar(file, entry);
+        let census = launch(&rt, &[&refused], "main", true);
+        assert_eq!(census["verdict"], "refused", "{file}: {census}");
+        assert!(
+            census["bridge_diagnostics"].to_string().contains(expected),
+            "{file}: {census}"
+        );
+    }
+}
+
 /// B1 regression: `LinkedClassTable` intentionally skips `PLATFORM_CLASS_ROOTS` (`kotlin/`,
 /// `net/fabricmc/`, `org/slf4j/`, `org/apache/logging/log4j/`). When a non-primary jar's Mixin
 /// config plugin initializes a shaded unrelocated `kotlin/...` class on the interpreter host,

@@ -854,3 +854,13 @@ GlitchCore and Biomes O' Plenty need this: their mixins target their own classes
 - **Arrays from counted calls.** H2's array placeholders (CrashAssistant's `getLaunchArguments`).
 - **Lithium.** The real loader answers Lithium's `mixinextras` dependency with its own 0.5.5; Lithium reaches its
   Mixin config plugin on HotSpot ([fabric.md](fabric.md)).
+- **Non-builtin Mixin extensions vs H5a (B1 follow-up).** MixinSquared (`ExtensionCancelApplication`,
+  `ExtensionAnnotationAdjust`) and mixinconstraints (`ConstraintsMixinExtension`) mutate
+  `TargetClassContext.mixins` and `MixinInfo$State.classNode` inside real Mixin's `preApply`. Because game-target
+  mixins are routed to H5a (`configs.excluded` / `left_to_h5a > 0`) rather than real Mixin, H5a never observes those
+  cancellations or annotation/member edits (e.g. DABR's `DABRMixinCanceller` cancelling Equipment Compare's
+  `KeyMappingMixin`). Today `MixinWeaver` counts once per launch
+  (`org/spongepowered/asm/mixin/transformer/ext/Extensions#preApply(Mixin extension may cancel or adjust mixins H5a applies)V`)
+  whenever any non-builtin `IExtension` is present in `Extensions` and `left_to_h5a > 0`, so such a launch never
+  reports `ran-clean`. The exact follow-up fix is for H5a to take its game-target mixin set from real Mixin after
+  extensions have run (not built yet).

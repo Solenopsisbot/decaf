@@ -34,6 +34,8 @@ const UNIT: &str = "dfu-unit";
 const UNIT_CODEC: &str = "dfu-unit-codec";
 const MAP_TO_CODEC: &str = "dfu-map-to-codec";
 const INT_RANGE: &str = "dfu-int-range";
+const FLOAT_RANGE: &str = "dfu-float-range";
+const INT_PROVIDER_CODEC: &str = "dfu-int-provider-codec";
 const LIST: &str = "dfu-list";
 const FLAT_XMAP: &str = "dfu-flat-xmap";
 const COMAP_FLAT_MAP: &str = "dfu-comap-flat-map";
@@ -138,6 +140,8 @@ fn codec_receiver(value: &Value) -> bool {
             | UNIT_CODEC
             | MAP_TO_CODEC
             | INT_RANGE
+            | FLOAT_RANGE
+            | INT_PROVIDER_CODEC
             | LIST
             | RECORD
             | COLLECTION_PREDICATE
@@ -526,6 +530,10 @@ pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
         ) | (
             "net/minecraft/advancements/predicates/ItemPredicate",
             "CODEC",
+            "Lcom/mojang/serialization/Codec;"
+        ) | (
+            "net/minecraft/util/valueproviders/IntProviders",
+            "CODEC" | "NON_NEGATIVE_CODEC" | "POSITIVE_CODEC",
             "Lcom/mojang/serialization/Codec;"
         )
     ) {
@@ -1576,6 +1584,53 @@ pub(crate) fn invoke(
                 return None;
             };
             build(host, r, INT_RANGE, vec![Value::Int(*min), Value::Int(*max)])
+        }
+        (CODEC, "floatRange", "(FF)Lcom/mojang/serialization/Codec;") => {
+            let (Some(Value::Float(min)), Some(Value::Float(max))) = (args.first(), args.get(1))
+            else {
+                return None;
+            };
+            build(
+                host,
+                r,
+                FLOAT_RANGE,
+                vec![Value::Float(*min), Value::Float(*max)],
+            )
+        }
+        (
+            "net/minecraft/util/valueproviders/IntProviders",
+            "codec",
+            "(II)Lcom/mojang/serialization/Codec;",
+        ) => {
+            let (Some(Value::Int(min)), Some(Value::Int(max))) = (args.first(), args.get(1)) else {
+                return None;
+            };
+            build(
+                host,
+                r,
+                INT_PROVIDER_CODEC,
+                vec![Value::Int(*min), Value::Int(*max)],
+            )
+        }
+        (
+            "net/minecraft/util/valueproviders/IntProviders",
+            "validateCodec",
+            "(IILcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+        ) => {
+            let (Some(Value::Int(min)), Some(Value::Int(max)), Some(inner)) =
+                (args.first(), args.get(1), args.get(2))
+            else {
+                return None;
+            };
+            if !codec_receiver(inner) {
+                return None;
+            }
+            build(
+                host,
+                r,
+                INT_PROVIDER_CODEC,
+                vec![Value::Int(*min), Value::Int(*max), inner.clone()],
+            )
         }
         (MAP_CODEC, "unit", "(Ljava/lang/Object;)Lcom/mojang/serialization/MapCodec;")
         | (
@@ -4282,5 +4337,123 @@ mod tests {
         assert_eq!(held3.get(5), Some(&Value::Boxed(crate::runtime::Boxed::Integer(9))));
         assert_eq!(held3.get(6), Some(&lifecycle("experimental")));
         assert_eq!(held3.get(7), Some(&field_lc));
+    }
+
+    #[test]
+    fn int_providers_and_float_range_build_and_keep_use_counted() {
+        let mut host = crate::runtime::StdHost::new();
+        for field in ["CODEC", "NON_NEGATIVE_CODEC", "POSITIVE_CODEC"] {
+            let static_ref = method(
+                "net/minecraft/util/valueproviders/IntProviders",
+                field,
+                "Lcom/mojang/serialization/Codec;",
+            );
+            let c = static_field(&static_ref).unwrap_or_else(|| panic!("missing {field}"));
+            assert!(codec_receiver(&c), "{field} must be a codec receiver");
+            assert_eq!(codec_type(&c), Some(CODEC));
+        }
+
+        let ip_codec = invoke(
+            &mut host,
+            &method(
+                "net/minecraft/util/valueproviders/IntProviders",
+                "codec",
+                "(II)Lcom/mojang/serialization/Codec;",
+            ),
+            None,
+            &[Value::Int(0), Value::Int(16)],
+        )
+        .expect("IntProviders.codec(0, 16)");
+        assert_eq!(tag(&ip_codec).as_deref(), Some(INT_PROVIDER_CODEC));
+        assert!(codec_receiver(&ip_codec));
+
+        let validated = invoke(
+            &mut host,
+            &method(
+                "net/minecraft/util/valueproviders/IntProviders",
+                "validateCodec",
+                "(IILcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+            ),
+            None,
+            &[Value::Int(1), Value::Int(8), ip_codec.clone()],
+        )
+        .expect("IntProviders.validateCodec");
+        assert_eq!(tag(&validated).as_deref(), Some(INT_PROVIDER_CODEC));
+        assert!(codec_receiver(&validated));
+
+        // Invalid/null inner codec must stay unmodelled (counted).
+        assert!(
+            invoke(
+                &mut host,
+                &method(
+                    "net/minecraft/util/valueproviders/IntProviders",
+                    "validateCodec",
+                    "(IILcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+                ),
+                None,
+                &[Value::Int(1), Value::Int(8), Value::Ref(None)],
+            )
+            .is_none()
+        );
+
+        let flt = invoke(
+            &mut host,
+            &method(CODEC, "floatRange", "(FF)Lcom/mojang/serialization/Codec;"),
+            None,
+            &[Value::Float(0.0), Value::Float(1.0)],
+        )
+        .expect("Codec.floatRange(0.0f, 1.0f)");
+        assert_eq!(tag(&flt).as_deref(), Some(FLOAT_RANGE));
+        assert!(codec_receiver(&flt));
+
+        // Combinators (CherryFoliagePlacer.<clinit> pattern) accept both codecs with zero counts.
+        let field_of = method(
+            CODEC,
+            "fieldOf",
+            "(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;",
+        );
+        let ip_field = invoke(
+            &mut host,
+            &field_of,
+            Some(&ip_codec),
+            &[Value::Ref(Some("height".into()))],
+        )
+        .expect("IntProviders.codec.fieldOf");
+        assert_eq!(tag(&ip_field).as_deref(), Some(FIELD));
+
+        let flt_field = invoke(
+            &mut host,
+            &field_of,
+            Some(&flt),
+            &[Value::Ref(Some("corner_hole_chance".into()))],
+        )
+        .expect("Codec.floatRange.fieldOf");
+        assert_eq!(tag(&flt_field).as_deref(), Some(FIELD));
+
+        // Decode/encode remain unmodelled (counted).
+        let decode = method(
+            CODEC,
+            "decode",
+            "(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;",
+        );
+        assert!(
+            invoke(
+                &mut host,
+                &decode,
+                Some(&ip_codec),
+                &[Value::Ref(None), Value::Ref(None)],
+            )
+            .is_none()
+        );
+        assert!(
+            invoke(
+                &mut host,
+                &decode,
+                Some(&flt),
+                &[Value::Ref(None), Value::Ref(None)],
+            )
+            .is_none()
+        );
+        assert!(host.unknown_host_calls().is_empty());
     }
 }

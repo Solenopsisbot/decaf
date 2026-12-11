@@ -93,6 +93,18 @@ public final class Bridge {
     /** Count an exact-translation refusal in Rust and return the exception to throw. */
     public static native Refused refuse(String what);
 
+    /**
+     * Record a counted host call for {@code owner#name desc} and return a {@link Refused}
+     * carrying the #705 unknown-value text for {@code site}.
+     */
+    public static native Refused countAndRefuse(String owner, String name, String desc, String site);
+
+    /**
+     * Allocate a bare instance of an audited DFU codec shim class listed in Rust's
+     * {@code EXACT_SHIM_DFU_CODEC} gate (never bypassing the bridge's single allow-list).
+     */
+    public static native Object allocateExactDfuShim(String internal);
+
     /** Bind the same member kind and descriptor under a mod instruction's symbolic owner. */
     public static native int alias(int declaration, String owner);
 

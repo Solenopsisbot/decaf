@@ -110,8 +110,8 @@ mod fabric_builtin_pack;
 mod fabric_creative_tab;
 mod fabric_exact;
 pub use fabric_exact::{
-    FabricExactJar, FabricExactMod, FabricExactOrigin, FabricExactRoot, fabric_exact_provides,
-    fabric_exact_root, fabric_version_display_class,
+    FabricExactCustomIterEntries, FabricExactJar, FabricExactMod, FabricExactOrigin,
+    FabricExactRoot, fabric_exact_provides, fabric_exact_root, fabric_version_display_class,
 };
 mod fabric_json;
 pub use fabric_json::fabric_mod_json;
@@ -4734,6 +4734,9 @@ pub struct StdHost {
     /// The HotSpot launcher's exact Fabric Loader 0.20.1 containers (`fabric_exact.rs`). `None`
     /// on the interpreter, whose answers stay those of `fabric_mods.rs` and `mod_origin.rs`.
     fabric_exact: Option<BTreeMap<String, FabricExactMod>>,
+    /// Exact builtin versions handed over by HotSpot's `RealResolver` (`java` -> `"25"`,
+    /// `minecraft` -> `"26.3"`), used for `BuiltinMetadataWrapper` and `getRawGameVersion()`.
+    fabric_exact_builtins: BTreeMap<String, String>,
     /// realpack-r7: a serial for each exact `findPath`/`getPath` answer, so that two calls are two
     /// handles, as Fabric's `Optional.of(path)` and `root.resolve(..)` are two objects.
     fabric_exact_paths: u64,
@@ -5326,6 +5329,7 @@ impl StdHost {
             loaded_nested_hashes: BTreeSet::new(),
             fabric_origins: BTreeMap::new(),
             fabric_exact: None,
+            fabric_exact_builtins: BTreeMap::new(),
             fabric_exact_paths: 0,
             environment_type: "CLIENT".into(),
             game_version: None,
