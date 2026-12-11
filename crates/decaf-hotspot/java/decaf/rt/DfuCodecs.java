@@ -13,6 +13,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
+import java.util.WeakHashMap;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.IntFunction;
@@ -31,8 +32,17 @@ import java.util.stream.IntStream;
  * to compile; when DFU or the target game shim is absent at runtime, {@link #isAvailable} /
  * {@link #isFactoryAvailable} returns {@code false} and the bridge falls back to the counted #705
  * placeholder.
+ * <p>Identity rule: anything MC 26.3 creates once per JVM run (a static {@code final} base codec
+ * such as {@code IntProviders.CODEC}, {@code Vec3i.CODEC}, {@code Identifier.CODEC}, or
+ * {@code ExtraCodecs.NON_NEGATIVE_INT}, or a non-capturing method reference / lambda such as
+ * {@code Weighted::new}) is created at most once per {@link ModClassLoader} session inside
+ * {@link SessionState} and never cached across sessions. Every owner-named hidden lambda is
+ * defined via {@code MethodHandles.privateLookupIn(ownerCls, MethodHandles.lookup())
+ * .defineHiddenClass(bytes, false, ClassOption.NESTMATE)} with no synthetic named host class.
  */
 public final class DfuCodecs {
+    private static final String REGISTRY = "net/minecraft/core/Registry";
+    private static final String DATA_COMPONENT_PATCH = "net/minecraft/core/component/DataComponentPatch";
     private static final String COMMON_INFO = "net/minecraft/world/item/crafting/Recipe$CommonInfo";
     private static final String INGREDIENT = "net/minecraft/world/item/crafting/Ingredient";
     private static final String ITEM_STACK_TEMPLATE = "net/minecraft/world/item/ItemStackTemplate";
@@ -49,7 +59,34 @@ public final class DfuCodecs {
     private static final String VEC3I = "net/minecraft/core/Vec3i";
     private static final String RESOURCE_KEY = "net/minecraft/resources/ResourceKey";
 
+    private static final class SessionState {
+        Object identifierCodec;
+        Object vec3iCodec;
+        Object nonNegativeIntCodec;
+        Object intProvidersCodec;
+        BiFunction<Object, Object, Object> weightedMaker;
+    }
+
+    private static final WeakHashMap<ClassLoader, SessionState> SESSIONS = new WeakHashMap<>();
+
     private DfuCodecs() {}
+
+    /** Drop all per-session cached codecs and owner lambdas when a new launch opens. */
+    public static void resetSession() {
+        synchronized (SESSIONS) {
+            SESSIONS.clear();
+        }
+    }
+
+    private static SessionState session() {
+        ClassLoader key = Driver.loader;
+        if (key == null) {
+            return new SessionState();
+        }
+        synchronized (SESSIONS) {
+            return SESSIONS.computeIfAbsent(key, ignored -> new SessionState());
+        }
+    }
 
     /**
      * Returns whether {@link #build(String, String)} can materialize the exact parent-loader DFU
@@ -134,6 +171,7 @@ public final class DfuCodecs {
             }
             if (ENV_ATTR_MAP.equals(owner) && "CODEC_ONLY_POSITIONAL".equals(name)) {
                 if (Driver.loader == null) return false;
+                if (Driver.classFor(ENV_ATTR_MAP) == null) return false;
                 codecCls.getMethod("lazyInitialized", Supplier.class);
                 codecCls.getMethod("validate", Function.class);
                 return true;
@@ -265,15 +303,14 @@ public final class DfuCodecs {
             Class<?> dataResultCls = Class.forName("com.mojang.serialization.DataResult", true, parent);
             if ("net/minecraft/util/ExtraCodecs".equals(owner)) {
                 return switch (name) {
-                    case "NON_NEGATIVE_INT" -> boundedIntCodec(
-                            codecCls, dataResultCls, 0, Integer.MAX_VALUE, "Value must be non-negative: ");
+                    case "NON_NEGATIVE_INT" -> getOrBuildNonNegativeIntCodec(codecCls, dataResultCls);
                     case "POSITIVE_INT" -> boundedIntCodec(
                             codecCls, dataResultCls, 1, Integer.MAX_VALUE, "Value must be positive: ");
                     default -> null;
                 };
             }
             if ("net/minecraft/resources/Identifier".equals(owner) && "CODEC".equals(name)) {
-                return buildIdentifierCodec(codecCls, dataResultCls);
+                return getOrBuildIdentifierCodec(codecCls, dataResultCls);
             }
             if ("net/minecraft/core/BlockPos".equals(owner) && "CODEC".equals(name)) {
                 return buildBlockPosCodec(codecCls, dataResultCls);
@@ -307,14 +344,14 @@ public final class DfuCodecs {
             }
             if (INT_PROVIDERS.equals(owner)) {
                 return switch (name) {
-                    case "CODEC" -> buildIntProvidersCodec(codecCls, dataResultCls, parent);
+                    case "CODEC" -> getOrBuildIntProvidersCodec(codecCls, dataResultCls, parent);
                     case "NON_NEGATIVE_CODEC" -> intProvidersCodec(0, Integer.MAX_VALUE);
                     case "POSITIVE_CODEC" -> intProvidersCodec(1, Integer.MAX_VALUE);
                     default -> null;
                 };
             }
             if (VEC3I.equals(owner) && "CODEC".equals(name)) {
-                return buildVec3iCodec(codecCls, dataResultCls);
+                return getOrBuildVec3iCodec(codecCls, dataResultCls);
             }
             return null;
         } catch (Throwable unavailable) {
@@ -480,14 +517,12 @@ public final class DfuCodecs {
         Method forGetter = mapCodecCls.getMethod("forGetter", Function.class);
         Method fieldOf = codecCls.getMethod("fieldOf", String.class);
 
-        Object nonNegInt = boundedIntCodec(
-                codecCls, dataResultCls, 0, Integer.MAX_VALUE, "Value must be non-negative: ");
+        Object nonNegInt = getOrBuildNonNegativeIntCodec(codecCls, dataResultCls);
         Object weightMapCodec = invokeUnwrapped(fieldOf, nonNegInt, "weight");
 
         Function<Object, Object> getValue = raw -> invokeUnwrapped(valueMethod, weightedCls.cast(raw));
         Function<Object, Object> getWeight = raw -> invokeUnwrapped(weightMethod, weightedCls.cast(raw));
-        BiFunction<Object, Object, Object> makeWeighted = ownerBiFunction(
-                WEIGHTED, (val, weight) -> newInstanceUnwrapped(ctor, val, ((Integer) weight).intValue()));
+        BiFunction<Object, Object, Object> makeWeighted = getOrBuildWeightedMaker(ctor);
 
         Function<Object, Object> builder = instance -> {
             Object f1 = invokeUnwrapped(forGetter, elementCodec, getValue);
@@ -509,7 +544,9 @@ public final class DfuCodecs {
      *       {@code elementCodec.toString()}).</li>
      *   <li>{@code mode == 1} ({@code RegistryCodecs.holderSet(key, elementCodec[, disallowInline])}):
      *       when {@code !disallowInline && elementCodec != null}, evaluates
-     *       {@code elementCodec.toString()} (matching {@code RegistryFileCodec#toString}).</li>
+     *       {@code elementCodec.toString()} twice (matching {@code RegistryFileCodec#toString}
+     *       inside {@code ListCodec} and {@code EitherCodec} in
+     *       {@code ExtraCodecs.compactListCodec}).</li>
      *   <li>{@code mode == 0} ({@code RegistryCodecs.holderSet(key[, disallowInline])}): uses
      *       {@code RegistryFixedCodec} internally with no mod-supplied {@code elementCodec}.</li>
      * </ul>
@@ -531,7 +568,11 @@ public final class DfuCodecs {
                 invokeUnwrapped(xmap, eitherCodec, Function.identity(), Function.identity());
             }
         } else if (mode == 1 && !disallowInline && elementCodec != null) {
-            elementCodec.toString();
+            // Real RegistryCodecs.holderSet wraps elementCodec in RegistryFileCodec, then
+            // HolderSetCodec.<init> runs ExtraCodecs.compactListCodec(fileCodec, fileCodec.listOf())
+            // which formats EitherCodec[first=ListCodec[fileCodec], second=fileCodec] -> 2 toStrings.
+            String.valueOf(elementCodec);
+            String.valueOf(elementCodec);
         }
         return allocateShimCodec(HOLDER_SET_CODEC, codecCls, parent);
     }
@@ -544,7 +585,7 @@ public final class DfuCodecs {
         ClassLoader parent = DfuCodecs.class.getClassLoader();
         Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
         Class<?> dataResultCls = Class.forName("com.mojang.serialization.DataResult", true, parent);
-        Object base = buildIntProvidersCodec(codecCls, dataResultCls, parent);
+        Object base = getOrBuildIntProvidersCodec(codecCls, dataResultCls, parent);
         return intProvidersValidateCodec(minInclusive, maxInclusive, base);
     }
 
@@ -595,6 +636,7 @@ public final class DfuCodecs {
 
     private static boolean isRegistryByNameLazyAvailable(Class<?> codecCls, ClassLoader parent) throws Exception {
         if (Driver.loader == null) return false;
+        if (Driver.classFor(REGISTRY) == null) return false;
         Class<?> idCls = Driver.classFor("net/minecraft/resources/Identifier");
         if (idCls == null) return false;
         idCls.getMethod("parse", String.class);
@@ -630,6 +672,8 @@ public final class DfuCodecs {
 
     private static boolean isItemStackTemplateCodecAvailable(Class<?> codecCls, ClassLoader parent) throws Exception {
         if (!isRegistryByNameLazyAvailable(codecCls, parent)) return false;
+        if (Driver.classFor(ITEM_STACK_TEMPLATE) == null) return false;
+        if (Driver.classFor(DATA_COMPONENT_PATCH) == null) return false;
         codecCls.getField("INT");
         codecCls.getMethod("validate", Function.class);
         codecCls.getMethod("flatXmap", Function.class, Function.class);
@@ -656,7 +700,7 @@ public final class DfuCodecs {
             String owner,
             String name,
             String desc) throws Throwable {
-        Object idCodec = buildIdentifierCodec(codecCls, dataResultCls);
+        Object idCodec = getOrBuildIdentifierCodec(codecCls, dataResultCls);
         if (idCodec == null) return null;
         Method comapFlatMap = codecCls.getMethod("comapFlatMap", Function.class, Function.class);
         Method flatComapMap = codecCls.getMethod("flatComapMap", Function.class, Function.class);
@@ -837,7 +881,7 @@ public final class DfuCodecs {
         Method validate = codecCls.getMethod("validate", Function.class);
         Method drSuccess = dataResultCls.getMethod("success", Object.class);
         Method drError = dataResultCls.getMethod("error", Supplier.class);
-        Object base = buildVec3iCodec(codecCls, dataResultCls);
+        Object base = getOrBuildVec3iCodec(codecCls, dataResultCls);
 
         Function<Object, Object> checker = raw -> {
             Object v = vecCls.cast(raw);
@@ -893,7 +937,7 @@ public final class DfuCodecs {
         Method create = rkCls.getMethod("create", rkCls, idCls);
         Method identifier = rkCls.getMethod("identifier");
         Method xmap = codecCls.getMethod("xmap", Function.class, Function.class);
-        Object idCodec = buildIdentifierCodec(codecCls, dataResultCls);
+        Object idCodec = getOrBuildIdentifierCodec(codecCls, dataResultCls);
 
         Function<Object, Object> toKey = id -> invokeUnwrapped(create, null, registryKey, id);
         Function<Object, Object> fromKey = rk -> invokeUnwrapped(identifier, rkCls.cast(rk));
@@ -1147,27 +1191,82 @@ public final class DfuCodecs {
 
     // ---- Owner-named hidden lambda generators (exact Owner$$Lambda/0x...@hash toString) ----
 
-    private static MethodHandles.Lookup ownerPackageLookup(String ownerInternal) throws Throwable {
+    private static Object getOrBuildNonNegativeIntCodec(Class<?> codecCls, Class<?> dataResultCls) throws Exception {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.nonNegativeIntCodec == null) {
+                st.nonNegativeIntCodec = boundedIntCodec(
+                        codecCls, dataResultCls, 0, Integer.MAX_VALUE, "Value must be non-negative: ");
+            }
+            return st.nonNegativeIntCodec;
+        }
+    }
+
+    private static Object getOrBuildIdentifierCodec(Class<?> codecCls, Class<?> dataResultCls) throws Exception {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.identifierCodec == null) {
+                st.identifierCodec = buildIdentifierCodec(codecCls, dataResultCls);
+            }
+            return st.identifierCodec;
+        }
+    }
+
+    private static Object getOrBuildVec3iCodec(Class<?> codecCls, Class<?> dataResultCls) throws Exception {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.vec3iCodec == null) {
+                st.vec3iCodec = buildVec3iCodec(codecCls, dataResultCls);
+            }
+            return st.vec3iCodec;
+        }
+    }
+
+    private static Object getOrBuildIntProvidersCodec(
+            Class<?> codecCls, Class<?> dataResultCls, ClassLoader parent) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.intProvidersCodec == null) {
+                st.intProvidersCodec = buildIntProvidersCodec(codecCls, dataResultCls, parent);
+            }
+            return st.intProvidersCodec;
+        }
+    }
+
+    private static BiFunction<Object, Object, Object> getOrBuildWeightedMaker(Constructor<?> ctor) throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.weightedMaker == null) {
+                st.weightedMaker = ownerBiFunction(
+                        WEIGHTED, (val, weight) -> newInstanceUnwrapped(ctor, val, ((Integer) weight).intValue()));
+            }
+            return st.weightedMaker;
+        }
+    }
+
+    private static MethodHandles.Lookup ownerLookup(String ownerInternal) throws Throwable {
         if (Driver.loader == null) {
             throw new IllegalStateException("Driver.loader is null");
         }
-        int slash = ownerInternal.lastIndexOf('/');
-        String pkg = slash > 0 ? ownerInternal.substring(0, slash) : "";
-        return Driver.loader.packageLookup(pkg);
+        Class<?> ownerCls = Driver.classFor(ownerInternal);
+        if (ownerCls == null) {
+            throw new IllegalStateException("Owner shim class not found: " + ownerInternal);
+        }
+        return MethodHandles.privateLookupIn(ownerCls, MethodHandles.lookup());
     }
 
     @SuppressWarnings("unchecked")
     private static Function<Object, Object> ownerFunction(
             String ownerInternal, Function<Object, Object> delegate) throws Throwable {
-        MethodHandles.Lookup pkgLookup = ownerPackageLookup(ownerInternal);
+        MethodHandles.Lookup lookup = ownerLookup(ownerInternal);
         ClassDesc selfDesc = ClassDesc.ofInternalName(ownerInternal + "$$Lambda");
         ClassDesc fnDesc = ClassDesc.of("java.util.function.Function");
         ClassDesc objDesc = ConstantDescs.CD_Object;
         byte[] bytes = ClassFile.of().build(selfDesc, cb -> {
-            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL | ClassFile.ACC_SUPER | ClassFile.ACC_SYNTHETIC);
+            cb.withFlags(ClassFile.ACC_FINAL | ClassFile.ACC_SUPER | ClassFile.ACC_SYNTHETIC);
             cb.withInterfaceSymbols(fnDesc);
             cb.withField("delegate", fnDesc, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL);
-            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, fnDesc), ClassFile.ACC_PUBLIC, mb -> {
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, fnDesc), ClassFile.ACC_PRIVATE, mb -> {
                 mb.aload(0);
                 mb.invokespecial(objDesc, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void));
                 mb.aload(0);
@@ -1183,7 +1282,7 @@ public final class DfuCodecs {
                 mb.areturn();
             });
         });
-        MethodHandles.Lookup hidden = pkgLookup.defineHiddenClass(bytes, false);
+        MethodHandles.Lookup hidden = lookup.defineHiddenClass(bytes, false, MethodHandles.Lookup.ClassOption.NESTMATE);
         MethodHandle ctor = hidden.findConstructor(hidden.lookupClass(), MethodType.methodType(void.class, Function.class));
         return (Function<Object, Object>) ctor.invoke(delegate);
     }
@@ -1191,15 +1290,15 @@ public final class DfuCodecs {
     @SuppressWarnings("unchecked")
     private static BiFunction<Object, Object, Object> ownerBiFunction(
             String ownerInternal, BiFunction<Object, Object, Object> delegate) throws Throwable {
-        MethodHandles.Lookup pkgLookup = ownerPackageLookup(ownerInternal);
+        MethodHandles.Lookup lookup = ownerLookup(ownerInternal);
         ClassDesc selfDesc = ClassDesc.ofInternalName(ownerInternal + "$$Lambda");
         ClassDesc fnDesc = ClassDesc.of("java.util.function.BiFunction");
         ClassDesc objDesc = ConstantDescs.CD_Object;
         byte[] bytes = ClassFile.of().build(selfDesc, cb -> {
-            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL | ClassFile.ACC_SUPER | ClassFile.ACC_SYNTHETIC);
+            cb.withFlags(ClassFile.ACC_FINAL | ClassFile.ACC_SUPER | ClassFile.ACC_SYNTHETIC);
             cb.withInterfaceSymbols(fnDesc);
             cb.withField("delegate", fnDesc, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL);
-            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, fnDesc), ClassFile.ACC_PUBLIC, mb -> {
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, fnDesc), ClassFile.ACC_PRIVATE, mb -> {
                 mb.aload(0);
                 mb.invokespecial(objDesc, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void));
                 mb.aload(0);
@@ -1216,7 +1315,7 @@ public final class DfuCodecs {
                 mb.areturn();
             });
         });
-        MethodHandles.Lookup hidden = pkgLookup.defineHiddenClass(bytes, false);
+        MethodHandles.Lookup hidden = lookup.defineHiddenClass(bytes, false, MethodHandles.Lookup.ClassOption.NESTMATE);
         MethodHandle ctor = hidden.findConstructor(
                 hidden.lookupClass(), MethodType.methodType(void.class, BiFunction.class));
         return (BiFunction<Object, Object, Object>) ctor.invoke(delegate);
@@ -1225,15 +1324,15 @@ public final class DfuCodecs {
     @SuppressWarnings("unchecked")
     private static Supplier<Object> ownerSupplier(
             String ownerInternal, Supplier<Object> delegate) throws Throwable {
-        MethodHandles.Lookup pkgLookup = ownerPackageLookup(ownerInternal);
+        MethodHandles.Lookup lookup = ownerLookup(ownerInternal);
         ClassDesc selfDesc = ClassDesc.ofInternalName(ownerInternal + "$$Lambda");
         ClassDesc supDesc = ClassDesc.of("java.util.function.Supplier");
         ClassDesc objDesc = ConstantDescs.CD_Object;
         byte[] bytes = ClassFile.of().build(selfDesc, cb -> {
-            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL | ClassFile.ACC_SUPER | ClassFile.ACC_SYNTHETIC);
+            cb.withFlags(ClassFile.ACC_FINAL | ClassFile.ACC_SUPER | ClassFile.ACC_SYNTHETIC);
             cb.withInterfaceSymbols(supDesc);
             cb.withField("delegate", supDesc, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL);
-            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, supDesc), ClassFile.ACC_PUBLIC, mb -> {
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, supDesc), ClassFile.ACC_PRIVATE, mb -> {
                 mb.aload(0);
                 mb.invokespecial(objDesc, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void));
                 mb.aload(0);
@@ -1248,23 +1347,23 @@ public final class DfuCodecs {
                 mb.areturn();
             });
         });
-        MethodHandles.Lookup hidden = pkgLookup.defineHiddenClass(bytes, false);
+        MethodHandles.Lookup hidden = lookup.defineHiddenClass(bytes, false, MethodHandles.Lookup.ClassOption.NESTMATE);
         MethodHandle ctor = hidden.findConstructor(hidden.lookupClass(), MethodType.methodType(void.class, Supplier.class));
         return (Supplier<Object>) ctor.invoke(delegate);
     }
 
     private static Object ownerFunction3(
             String ownerInternal, Supplier<Object> body) throws Throwable {
-        MethodHandles.Lookup pkgLookup = ownerPackageLookup(ownerInternal);
+        MethodHandles.Lookup lookup = ownerLookup(ownerInternal);
         ClassDesc selfDesc = ClassDesc.ofInternalName(ownerInternal + "$$Lambda");
         ClassDesc fn3Desc = ClassDesc.ofInternalName("com/mojang/datafixers/util/Function3");
         ClassDesc supDesc = ClassDesc.of("java.util.function.Supplier");
         ClassDesc objDesc = ConstantDescs.CD_Object;
         byte[] bytes = ClassFile.of().build(selfDesc, cb -> {
-            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL | ClassFile.ACC_SUPER | ClassFile.ACC_SYNTHETIC);
+            cb.withFlags(ClassFile.ACC_FINAL | ClassFile.ACC_SUPER | ClassFile.ACC_SYNTHETIC);
             cb.withInterfaceSymbols(fn3Desc);
             cb.withField("body", supDesc, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL);
-            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, supDesc), ClassFile.ACC_PUBLIC, mb -> {
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, supDesc), ClassFile.ACC_PRIVATE, mb -> {
                 mb.aload(0);
                 mb.invokespecial(objDesc, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void));
                 mb.aload(0);
@@ -1283,7 +1382,7 @@ public final class DfuCodecs {
                         mb.areturn();
                     });
         });
-        MethodHandles.Lookup hidden = pkgLookup.defineHiddenClass(bytes, false);
+        MethodHandles.Lookup hidden = lookup.defineHiddenClass(bytes, false, MethodHandles.Lookup.ClassOption.NESTMATE);
         MethodHandle ctor = hidden.findConstructor(hidden.lookupClass(), MethodType.methodType(void.class, Supplier.class));
         return ctor.invoke(body);
     }

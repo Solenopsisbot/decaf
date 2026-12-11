@@ -5025,7 +5025,7 @@ pub(crate) const EXACT_SHIM_DFU_CODEC: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: "net/minecraft/util/StringRepresentable$EnumCodec",
         pin: PinPolicy::Always("pinned for static final GenerationStep$Decoration.CODEC"),
-        why: "implements DFU Codec with audited Codec/Encoder/Decoder defaults only; super=Object, Object equals/hashCode/toString, decode/encode/byName are shim bridge stubs",
+        why: "implements DFU Codec with audited Codec/Encoder/Decoder defaults only; super chain StringRepresentableCodec -> Object, all shim; Object equals/hashCode/toString, decode/encode/byName are shim bridge stubs",
     },
 ];
 

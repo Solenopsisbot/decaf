@@ -66,6 +66,7 @@ public final class Entrypoints {
         resetLaunchState();
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
                 pluginCounted, side, mixinRows);
+        decaf.rt.DfuCodecs.resetSession();
         Driver.loader = loader;
         Thread.currentThread().setContextClassLoader(loader);
         // H7: Mixin selects every config (and runs plugin onLoad) before the first mod class.

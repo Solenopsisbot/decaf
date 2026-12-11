@@ -5758,6 +5758,18 @@ import net.minecraft.util.ExtraCodecs;
 import net.minecraft.util.random.Weighted;
 
 public class FactoriesExact {
+    static void checkNoDecaf(String label, Codec<?> c) {
+        String[] forms = {
+            c.toString(),
+            c.listOf().toString(),
+            c.fieldOf("x").toString(),
+            c.optionalFieldOf("x").toString(),
+            c.fieldOf("x").codec().toString()
+        };
+        for (String s : forms) {
+            check(!s.contains("decaf."), label + " leaked decaf.: " + s);
+        }
+    }
     interface Mod { MapCodec<? extends Mod> codec(); }
     record AddMod(String tag) implements Mod {
         static final MapCodec<AddMod> CODEC = Codec.STRING.fieldOf("tag").xmap(AddMod::new, AddMod::tag);
@@ -5807,15 +5819,18 @@ public class FactoriesExact {
         check("Cannot invoke \"java.util.function.Function.apply(Object)\" because \"toId\" is null".equals(nullToNpe),
             "idResolver null toId NPE=" + nullToNpe);
 
-        // Derived combinator toString (M3)
+        // Derived combinator toString (M3) + generic no-decaf check
         check("ListCodec[String[comapFlatMapped][flatXmapped]]".equals(idCodec.listOf().toString()),
             "idResolver listOf toString=" + idCodec.listOf());
+        checkNoDecaf("idResolverCodec", idCodec);
+        checkNoDecaf("idResolverCodec.dispatch", dispatched);
 
         // 2. ExtraCodecs.idResolverCodec(ToIntFunction, IntFunction, int)
         Codec<String> intRes = ExtraCodecs.idResolverCodec(s -> "A".equals(s) ? 7 : -1, i -> i == 7 ? "A" : null, -1);
         check("com.mojang.serialization.Codec$2".equals(intRes.getClass().getName()), "idResolverInt class");
         check("Int[flatXmapped]".equals(intRes.toString()), "idResolverInt toString=" + intRes);
         check("ListCodec[Int[flatXmapped]]".equals(intRes.listOf().toString()), "idResolverInt listOf toString=" + intRes.listOf());
+        checkNoDecaf("idResolverCodecInt", intRes);
         check("A".equals(intRes.parse(JsonOps.INSTANCE, new JsonPrimitive(7)).getOrThrow()), "idResolverInt decode hit");
         check("Unknown element id: 2".equals(intRes.parse(JsonOps.INSTANCE, new JsonPrimitive(2)).error().orElseThrow().message()), "idResolverInt decode miss");
         check(intRes.encodeStart(JsonOps.INSTANCE, "A").getOrThrow().getAsInt() == 7, "idResolverInt encode hit");
@@ -5839,21 +5854,32 @@ public class FactoriesExact {
         check("Value must be within range [1;15]: 0".equals(range.parse(JsonOps.INSTANCE, new JsonPrimitive(0)).error().orElseThrow().message()), "intRange lo");
         check("Value must be within range [1;15]: 16".equals(range.parse(JsonOps.INSTANCE, new JsonPrimitive(16)).error().orElseThrow().message()), "intRange hi");
         check(range.optionalFieldOf("level", 1) != null, "intRange optionalFieldOf");
+        checkNoDecaf("intRange", range);
 
-        // 4. Weighted.codec(MapCodec) and Weighted.codec(Codec) — exact Weighted$$Lambda/0x...@... shape (B5 + M3)
+        // 4. Weighted.codec(MapCodec) and Weighted.codec(Codec) — exact shared Weighted$$Lambda (B5 + B2' + M3 + M3')
         Codec<Weighted<String>> wMap = Weighted.codec(Codec.STRING.fieldOf("v"));
         Codec<Weighted<String>> wCod = Weighted.codec(Codec.STRING);
+        Codec<Weighted<String>> wCod2 = Weighted.codec(Codec.STRING);
+        Codec<Weighted<Integer>> wInt = Weighted.codec(Codec.INT);
         check("com.mojang.serialization.MapCodec$MapCodecCodec".equals(wMap.getClass().getName()), "Weighted(MapCodec) class=" + wMap.getClass().getName());
         check("com.mojang.serialization.MapCodec$MapCodecCodec".equals(wCod.getClass().getName()), "Weighted(Codec) class=" + wCod.getClass().getName());
         String wMapStr = wMap.toString();
         String wCodStr = wCod.toString();
+        String wCod2Str = wCod2.toString();
+        String wIntStr = wInt.toString();
         check(wMapStr.matches("RecordCodec\\[UnitDecoder\\[net\\.minecraft\\.util\\.random\\.Weighted\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\] \\* Field\\[v: String\\] \\* Field\\[weight: Int\\[flatXmapped\\]\\]\\]"),
             "Weighted(MapCodec) toString=" + wMapStr);
         check(wCodStr.matches("RecordCodec\\[UnitDecoder\\[net\\.minecraft\\.util\\.random\\.Weighted\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\] \\* Field\\[data: String\\] \\* Field\\[weight: Int\\[flatXmapped\\]\\]\\]"),
             "Weighted(Codec) toString=" + wCodStr);
+        // B2': Weighted::new is one shared non-capturing lambda instance per run across all calls and element codecs
+        check(wCodStr.equals(wCod2Str), "Weighted.codec(STRING) repeat equality: w1=" + wCodStr + " w2=" + wCod2Str);
+        String wTok = wCodStr.substring(wCodStr.indexOf("UnitDecoder[") + 12, wCodStr.indexOf("] *"));
+        check(wMapStr.contains("UnitDecoder[" + wTok + "]"), "Weighted(MapCodec) shares Weighted$$Lambda: " + wMapStr);
+        check(wIntStr.contains("UnitDecoder[" + wTok + "]"), "Weighted(INT) shares Weighted$$Lambda: " + wIntStr);
         check(("ListCodec[" + wCodStr + "]").equals(wCod.listOf().toString()),
             "Weighted(Codec) listOf toString=" + wCod.listOf());
-        check(!wCodStr.contains("decaf.rt"), "Weighted toString must never leak decaf.rt: " + wCodStr);
+        checkNoDecaf("Weighted(MapCodec)", wMap);
+        checkNoDecaf("Weighted(Codec)", wCod);
         String wMapNpe = null;
         try { Weighted.codec((MapCodec<String>) null); } catch (NullPointerException e) { wMapNpe = e.getMessage(); }
         check("Cannot invoke \"com.mojang.serialization.MapCodec.forGetter(java.util.function.Function)\" because \"elementCodec\" is null".equals(wMapNpe),
@@ -6069,6 +6095,18 @@ import net.minecraft.world.level.biome.MobSpawnSettings;
 import net.minecraft.world.level.levelgen.GenerationStep;
 
 public class BiomeExact {
+    static void checkNoDecaf(String label, Codec<?> c) {
+        String[] forms = {
+            c.toString(),
+            c.listOf().toString(),
+            c.fieldOf("x").toString(),
+            c.optionalFieldOf("x").toString(),
+            c.fieldOf("x").codec().toString()
+        };
+        for (String s : forms) {
+            check(!s.contains("decaf."), label + " leaked decaf.: " + s);
+        }
+    }
     static final class TrackingCodec implements Codec<String> {
         int listOfCalls = 0;
         int toStringCalls = 0;
@@ -6126,15 +6164,21 @@ public class BiomeExact {
         HolderSetCodec.create(null, tForceList, true);
         check(tForceList.listOfCalls == 1 && tForceList.toStringCalls == 0,
             "HolderSetCodec.create(disallowInline=true) calls: listOf=" + tForceList.listOfCalls + " toString=" + tForceList.toStringCalls);
-        // RegistryCodecs.holderSet(key, elementCodec, disallowInline): toString iff !disallowInline, never elementCodec.listOf
+        // M2 / M2': RegistryCodecs.holderSet(key, elementCodec[, false]) wraps elementCodec in RegistryFileCodec
+        // and compactListCodec formats EitherCodec[first=ListCodec[fileCodec], second=fileCodec] -> 2 toString calls.
         TrackingCodec tRegInline = new TrackingCodec();
         RegistryCodecs.holderSet(null, tRegInline, false);
-        check(tRegInline.listOfCalls == 0 && tRegInline.toStringCalls == 1,
+        check(tRegInline.listOfCalls == 0 && tRegInline.toStringCalls == 2,
             "RegistryCodecs.holderSet(disallowInline=false) calls: listOf=" + tRegInline.listOfCalls + " toString=" + tRegInline.toStringCalls);
+        TrackingCodec tReg2Arg = new TrackingCodec();
+        RegistryCodecs.holderSet(null, tReg2Arg);
+        check(tReg2Arg.listOfCalls == 0 && tReg2Arg.toStringCalls == 2,
+            "RegistryCodecs.holderSet(2-arg) calls: listOf=" + tReg2Arg.listOfCalls + " toString=" + tReg2Arg.toStringCalls);
         TrackingCodec tRegForce = new TrackingCodec();
         RegistryCodecs.holderSet(null, tRegForce, true);
         check(tRegForce.listOfCalls == 0 && tRegForce.toStringCalls == 0,
             "RegistryCodecs.holderSet(disallowInline=true) calls: listOf=" + tRegForce.listOfCalls + " toString=" + tRegForce.toStringCalls);
+        checkNoDecaf("HolderSetCodec", hs1);
 
         // 2. GenerationStep.Decoration.CODEC (M3 toString + derived combinator)
         Codec<GenerationStep.Decoration> dec = GenerationStep.Decoration.CODEC;
@@ -6146,6 +6190,7 @@ public class BiomeExact {
             "Decoration fieldOf toString=" + dec.fieldOf("step"));
         check(("ListCodec[" + dec + "]").equals(dec.listOf().toString()),
             "Decoration listOf toString=" + dec.listOf());
+        checkNoDecaf("Decoration.CODEC", dec);
 
         // 3. MobSpawnSettings.SpawnerData.CODEC
         MapCodec<MobSpawnSettings.SpawnerData> sp = MobSpawnSettings.SpawnerData.CODEC;
@@ -6154,18 +6199,18 @@ public class BiomeExact {
         List<String> keys = sp.keys(JsonOps.INSTANCE).map(JsonElement::getAsString).toList();
         check(List.of("type", "type", "count", "count").equals(keys), "SpawnerData keys=" + keys);
 
-        // 4. EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL (B3 exact EnvironmentAttributeMap$$Lambda + M3 derived toString)
+        // 4. EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL (B3 exact EnvironmentAttributeMap$$Lambda + M3 + M3')
         Codec<EnvironmentAttributeMap> env = EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL;
         check(env == EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL, "CODEC_ONLY_POSITIONAL pinned");
         check("com.mojang.serialization.Codec$2".equals(env.getClass().getName()), "CODEC_ONLY_POSITIONAL class=" + env.getClass().getName());
         String envStr = env.toString();
         check(envStr.matches("RecursiveCodec\\[net\\.minecraft\\.world\\.attribute\\.EnvironmentAttributeMap\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\]\\[flatXmapped\\]"),
             "CODEC_ONLY_POSITIONAL toString=" + envStr);
-        check(!envStr.contains("decaf.rt"), "CODEC_ONLY_POSITIONAL must never leak decaf.rt: " + envStr);
         check(("Field[attributes: " + envStr + "]").equals(env.fieldOf("attributes").toString()),
             "CODEC_ONLY_POSITIONAL fieldOf toString=" + env.fieldOf("attributes"));
         check(("ListCodec[" + envStr + "]").equals(env.listOf().toString()),
             "CODEC_ONLY_POSITIONAL listOf toString=" + env.listOf());
+        checkNoDecaf("EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL", env);
     }
 } // end"#,
     );
@@ -6305,6 +6350,14 @@ fn codecs_r1_runes_common_info_ingredient_item_stack_template_and_component_code
         return;
     };
     let mut api_files = vec![
+        (
+            "net/minecraft/core/Registry.java".into(),
+            "package net.minecraft.core; public interface Registry<T> {} // end".into(),
+        ),
+        (
+            "net/minecraft/core/component/DataComponentPatch.java".into(),
+            "package net.minecraft.core.component; public final class DataComponentPatch {} // end".into(),
+        ),
         (
             "net/minecraft/resources/Identifier.java".into(),
             r#"package net.minecraft.resources;
@@ -6456,6 +6509,18 @@ public class RunesExact {
     static void check(boolean ok, String msg) {
         if (!ok) throw new IllegalStateException("assertion failed: " + msg);
     }
+    static void checkNoDecaf(String label, Codec<?> c) {
+        String[] forms = {
+            c.toString(),
+            c.listOf().toString(),
+            c.fieldOf("x").toString(),
+            c.optionalFieldOf("x").toString(),
+            c.fieldOf("x").codec().toString()
+        };
+        for (String s : forms) {
+            check(!s.contains("decaf."), label + " leaked decaf.: " + s);
+        }
+    }
     public void onInitialize() {
         // 1. Recipe$CommonInfo.MAP_CODEC: exact RecordCodecBuilder$2, oracle toString (B4), keys, round-trip, Object methods
         MapCodec<Recipe.CommonInfo> ciCodec = Recipe.CommonInfo.MAP_CODEC;
@@ -6471,6 +6536,8 @@ public class RunesExact {
             "CommonInfo listOf toString=" + ciCodec.codec().listOf());
         check(("Field[info: " + ciStr + "]").equals(ciCodec.codec().fieldOf("info").toString()),
             "CommonInfo fieldOf toString=" + ciCodec.codec().fieldOf("info"));
+        check(!ciStr.contains("decaf."), "CommonInfo.MAP_CODEC leaked decaf.: " + ciStr);
+        checkNoDecaf("CommonInfo.MAP_CODEC.codec()", ciCodec.codec());
         List<String> keys = ciCodec.keys(JsonOps.INSTANCE).map(JsonElement::getAsString).toList();
         check(List.of("show_notification", "show_notification").equals(keys), "CommonInfo keys=" + keys);
 
@@ -6508,24 +6575,28 @@ public class RunesExact {
             "Ingredient.CODEC fieldOf toString=" + ing.fieldOf("ingredient"));
         check(("ListCodec[" + ingStr + "]").equals(ing.listOf().toString()),
             "Ingredient.CODEC listOf toString=" + ing.listOf());
+        checkNoDecaf("Ingredient.CODEC", ing);
 
         Codec<ItemStackTemplate> ist = ItemStackTemplate.CODEC;
         check(ist == ItemStackTemplate.CODEC, "ItemStackTemplate.CODEC pinned");
         check("com.mojang.serialization.Codec$2".equals(ist.getClass().getName()), "ItemStackTemplate.CODEC class");
         String istStr = ist.toString();
-        String itemRegex = "String\\[comapFlatMapped\\]\\[comapFlatMapped\\]\\[mapResult WithLifecycle\\[net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+ net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\]\\]\\[flatComapMapped\\]\\[flatXmapped\\]";
+        // m4': backreference \1 pins that all four Registry$$Lambda tokens in WithLifecycle[a a] (both first and second) are identical
+        String itemFirstRegex = "String\\[comapFlatMapped\\]\\[comapFlatMapped\\]\\[mapResult WithLifecycle\\[(net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+) \\1\\]\\]\\[flatComapMapped\\]\\[flatXmapped\\]";
+        String itemSecondRegex = "String\\[comapFlatMapped\\]\\[comapFlatMapped\\]\\[mapResult WithLifecycle\\[\\1 \\1\\]\\]\\[flatComapMapped\\]\\[flatXmapped\\]";
         String istRegex = "EitherCodec\\[first=RecordCodec\\[UnitDecoder\\[net\\.minecraft\\.world\\.item\\.ItemStackTemplate\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\] \\* Field\\[id: "
-            + itemRegex
+            + itemFirstRegex
             + "\\] \\* OptionalFieldCodec\\[count: Int\\[flatXmapped\\]\\]\\[xmapped\\] \\* OptionalFieldCodec\\[components: DispatchedMapCodec\\[keyCodec=String\\[flatXmapped\\], valueCodecFunction=net\\.minecraft\\.core\\.component\\.DataComponentPatch\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\]\\[xmapped\\]\\]\\[xmapped\\]\\], second="
-            + itemRegex
+            + itemSecondRegex
             + "\\]\\[xmapped\\]";
         check(istStr.matches(istRegex), "ItemStackTemplate.CODEC toString=" + istStr);
-        check(!istStr.contains("decaf.rt") && !istStr.contains("#CODEC"),
+        check(!istStr.contains("#CODEC"),
             "ItemStackTemplate.CODEC must not leak internal text: " + istStr);
         check(("Field[result: " + istStr + "]").equals(ist.fieldOf("result").toString()),
             "ItemStackTemplate.CODEC fieldOf toString=" + ist.fieldOf("result"));
         check(("ListCodec[" + istStr + "]").equals(ist.listOf().toString()),
             "ItemStackTemplate.CODEC listOf toString=" + ist.listOf());
+        checkNoDecaf("ItemStackTemplate.CODEC", ist);
 
         Codec<Object> comp = ComponentSerialization.CODEC;
         check(comp == ComponentSerialization.CODEC, "ComponentSerialization.CODEC pinned");
@@ -6535,6 +6606,7 @@ public class RunesExact {
             "ComponentSerialization.CODEC fieldOf toString=" + comp.fieldOf("name"));
         check("ListCodec[RecursiveCodec[Component]]".equals(comp.listOf().toString()),
             "ComponentSerialization.CODEC listOf toString=" + comp.listOf());
+        checkNoDecaf("ComponentSerialization.CODEC", comp);
 
         // 3. StreamCodecs (Runes + shogi pattern)
         StreamCodec<Object, Recipe.CommonInfo> ciSc = Recipe.CommonInfo.STREAM_CODEC;
@@ -6745,6 +6817,10 @@ fn codecs_r1_wover_int_providers_vec3i_non_empty_list_and_resource_key() {
     };
     let api_files: Vec<(String, String)> = vec![
         (
+            "net/minecraft/core/Registry.java".into(),
+            "package net.minecraft.core; public interface Registry<T> {} // end".into(),
+        ),
+        (
             "net/minecraft/resources/Identifier.java".into(),
             r#"package net.minecraft.resources;
 import com.mojang.serialization.Codec;
@@ -6864,6 +6940,18 @@ public class WoverExact {
     static void check(boolean ok, String msg) {
         if (!ok) throw new IllegalStateException("assertion failed: " + msg);
     }
+    static void checkNoDecaf(String label, Codec<?> c) {
+        String[] forms = {
+            c.toString(),
+            c.listOf().toString(),
+            c.fieldOf("x").toString(),
+            c.optionalFieldOf("x").toString(),
+            c.fieldOf("x").codec().toString()
+        };
+        for (String s : forms) {
+            check(!s.contains("decaf."), label + " leaked decaf.: " + s);
+        }
+    }
 
     public void onInitialize() {
         // 1. IntProviders static codecs + IntProviders.codec(int, int) (B1 exact oracle toString + M3 derived combinators)
@@ -6877,28 +6965,39 @@ public class WoverExact {
         check("com.mojang.serialization.Codec$2".equals(nonNeg.getClass().getName()), "NON_NEGATIVE_CODEC class");
         check("com.mojang.serialization.Codec$2".equals(pos.getClass().getName()), "POSITIVE_CODEC class");
 
-        String ipBaseRegex = "EitherCodec\\[first=Int, second=KeyDispatchCodec\\[Field\\[type: String\\[comapFlatMapped\\]\\[comapFlatMapped\\]\\[mapResult WithLifecycle\\[net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+ net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\]\\]\\[flatComapMapped\\]\\] java\\.util\\.function\\.Function\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+ java\\.util\\.function\\.Function\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\]\\]\\[xmapped\\]";
+        // m4': backreference \1 pins identical Registry$$Lambda inside WithLifecycle[a a]
+        String ipBaseRegex = "EitherCodec\\[first=Int, second=KeyDispatchCodec\\[Field\\[type: String\\[comapFlatMapped\\]\\[comapFlatMapped\\]\\[mapResult WithLifecycle\\[(net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+) \\1\\]\\]\\[flatComapMapped\\]\\] java\\.util\\.function\\.Function\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+ java\\.util\\.function\\.Function\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\]\\]\\[xmapped\\]";
         String baseStr = base.toString();
         String nonNegStr = nonNeg.toString();
         String posStr = pos.toString();
         check(baseStr.matches(ipBaseRegex), "IntProviders.CODEC toString=" + baseStr);
-        check(!baseStr.contains("decaf.rt") && !baseStr.contains("IntProviderType"),
+        check(!baseStr.contains("IntProviderType"),
             "IntProviders.CODEC must not leak invented text: " + baseStr);
-        check(nonNegStr.matches(ipBaseRegex + "\\[flatXmapped\\]"),
-            "IntProviders.NON_NEGATIVE_CODEC toString=" + nonNegStr);
-        check(posStr.matches(ipBaseRegex + "\\[flatXmapped\\]"),
-            "IntProviders.POSITIVE_CODEC toString=" + posStr);
+        // B1': NON_NEGATIVE_CODEC, POSITIVE_CODEC, and every IntProviders.codec(a,b) wrap the ONE IntProviders.CODEC
+        check(nonNegStr.equals(baseStr + "[flatXmapped]"),
+            "NON_NEGATIVE_CODEC must equal CODEC+[flatXmapped]: base=" + baseStr + " nonNeg=" + nonNegStr);
+        check(posStr.equals(nonNegStr),
+            "POSITIVE_CODEC must equal NON_NEGATIVE_CODEC: pos=" + posStr + " nonNeg=" + nonNegStr);
 
         Codec<IntProvider> r1 = IntProviders.codec(0, 16);
         Codec<IntProvider> r2 = IntProviders.codec(0, 16);
+        Codec<IntProvider> r3 = IntProviders.codec(1, 5);
         check(r1 != r2, "IntProviders.codec returns fresh instance per call");
         check("com.mojang.serialization.Codec$2".equals(r1.getClass().getName()), "codec(0,16) class=" + r1.getClass().getName());
         String r1Str = r1.toString();
-        check(r1Str.matches(ipBaseRegex + "\\[flatXmapped\\]"), "IntProviders.codec(0,16) toString=" + r1Str);
+        String r2Str = r2.toString();
+        String r3Str = r3.toString();
+        check(r1Str.equals(nonNegStr), "codec(0,16) must equal NON_NEGATIVE_CODEC: r1=" + r1Str + " nonNeg=" + nonNegStr);
+        check(r1Str.equals(r2Str), "codec(0,16) repeat equality: r1=" + r1Str + " r2=" + r2Str);
+        check(r3Str.equals(r1Str), "codec(1,5) must equal codec(0,16): r3=" + r3Str + " r1=" + r1Str);
         check(("Field[height: " + r1Str + "]").equals(r1.fieldOf("height").toString()),
             "IntProviders.codec fieldOf toString=" + r1.fieldOf("height"));
         check(("ListCodec[" + baseStr + "]").equals(base.listOf().toString()),
             "IntProviders.CODEC listOf toString=" + base.listOf());
+        checkNoDecaf("IntProviders.CODEC", base);
+        checkNoDecaf("IntProviders.NON_NEGATIVE_CODEC", nonNeg);
+        checkNoDecaf("IntProviders.POSITIVE_CODEC", pos);
+        checkNoDecaf("IntProviders.codec(0,16)", r1);
 
         // 2. IntProviders.validateCodec(0, 16, null) exact NPE
         boolean gotValidateNpe = false;
@@ -6917,6 +7016,7 @@ public class WoverExact {
         check("IntStream[comapFlatMapped]".equals(vCodec.toString()), "Vec3i.CODEC toString=" + vCodec);
         check("ListCodec[IntStream[comapFlatMapped]]".equals(vCodec.listOf().toString()), "Vec3i.CODEC listOf toString");
         check("Field[pos: IntStream[comapFlatMapped]]".equals(vCodec.fieldOf("pos").toString()), "Vec3i.CODEC fieldOf toString");
+        checkNoDecaf("Vec3i.CODEC", vCodec);
 
         JsonArray arrOk = new JsonArray();
         arrOk.add(1); arrOk.add(-2); arrOk.add(3);
@@ -6930,6 +7030,7 @@ public class WoverExact {
         check("IntStream[comapFlatMapped][flatXmapped]".equals(off16.toString()), "Vec3i.offsetCodec toString=" + off16);
         check("Field[offset: IntStream[comapFlatMapped][flatXmapped]]".equals(off16.fieldOf("offset").toString()),
             "Vec3i.offsetCodec fieldOf toString");
+        checkNoDecaf("Vec3i.offsetCodec", off16);
         Vec3i offOk = off16.parse(JsonOps.INSTANCE, arrOk).getOrThrow();
         check(offOk.getX() == 1 && offOk.getY() == -2 && offOk.getZ() == 3, "offsetCodec in-range");
         JsonArray arrBad = new JsonArray();
@@ -6944,6 +7045,7 @@ public class WoverExact {
         check("ListCodec[String][flatXmapped]".equals(nel.toString()), "nonEmptyList toString=" + nel);
         check("Field[items: ListCodec[String][flatXmapped]]".equals(nel.fieldOf("items").toString()),
             "nonEmptyList fieldOf toString");
+        checkNoDecaf("ExtraCodecs.nonEmptyList", nel);
         JsonArray oneStr = new JsonArray();
         oneStr.add("a");
         List<String> parsedL = nel.parse(JsonOps.INSTANCE, oneStr).getOrThrow();
@@ -6967,6 +7069,7 @@ public class WoverExact {
         check("String[comapFlatMapped][xmapped]".equals(rkCodec.toString()), "ResourceKey.codec toString=" + rkCodec);
         check("ListCodec[String[comapFlatMapped][xmapped]]".equals(rkCodec.listOf().toString()),
             "ResourceKey.codec listOf toString");
+        checkNoDecaf("ResourceKey.codec", rkCodec);
         ResourceKey<Object> rkParsed = rkCodec.parse(JsonOps.INSTANCE, new JsonPrimitive("betterend:crystal_mountains")).getOrThrow();
         check("betterend:crystal_mountains".equals(rkParsed.identifier().toString()), "ResourceKey.codec decode id=" + rkParsed.identifier());
         check("minecraft:worldgen/biome".equals(rkParsed.registry().toString()), "ResourceKey.codec decode reg=" + rkParsed.registry());
@@ -6996,6 +7099,48 @@ public class WoverExact {
         hotspot_counts(&hs).is_empty(),
         "wover codecs counted unexpectedly: {:?}\nhs={hs}",
         hotspot_counts(&hs)
+    );
+
+    // M3': owner-named hidden lambdas must NOT define any named `$DecafLambdaHost` class in game
+    // packages; `Class.forName` from mod code must throw `ClassNotFoundException`, matching MC 26.3.
+    let no_host_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r1-wover"),
+        "codecs_r1_wover_no_lambda_host",
+        &mod_cp,
+        "fabric",
+        "probe/NoLambdaHost.java",
+        r#"package probe;
+import net.minecraft.util.valueproviders.IntProviders;
+public class NoLambdaHost {
+    public void onInitialize() {
+        // Trigger owner-named hidden lambda definition in net.minecraft.core first.
+        if (IntProviders.CODEC.toString().isEmpty()) {
+            throw new IllegalStateException("empty toString");
+        }
+        boolean threwCnfe = false;
+        try {
+            Class.forName("net.minecraft.core.$DecafLambdaHost");
+        } catch (ClassNotFoundException expected) {
+            threwCnfe = true;
+        }
+        if (!threwCnfe) {
+            throw new IllegalStateException("assertion failed: Class.forName(net.minecraft.core.$DecafLambdaHost) must throw ClassNotFoundException");
+        }
+    }
+} // end"#,
+    );
+    let hs_nh = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &no_host_jar,
+    );
+    assert_eq!(
+        hs_nh["failed"],
+        serde_json::json!([]),
+        "M3' no-lambda-host check failed: {hs_nh}"
     );
 
     // IntProviders.validateCodec(int, int, Codec) exact bounds and error messages on a concrete
