@@ -86,14 +86,26 @@ fn inputs() -> Option<Inputs> {
         "{} is not the audited shim release (fabric_api_audit.rs pins its digest)",
         facts.display()
     );
-    let cp = std::iter::once(shims.join("shims.jar").to_str().unwrap().to_owned())
-        .chain(
-            cp.split(':')
-                .filter(|entry| !entry.is_empty() && !entry.ends_with("shims-fabric.jar"))
-                .map(str::to_owned),
-        )
+    // The build's own shim jar swapped for the release's in its place (realpack-r20): Decaf's
+    // runtime classes stay ahead of every shim, since the release has a stub of the Mixin
+    // service's name (`MixinServiceKnot`) and Decaf's own must be the one found.
+    let release_jar = shims.join("shims.jar").to_str().unwrap().to_owned();
+    let cp = cp
+        .split(':')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            if entry.ends_with("shims-fabric.jar") {
+                release_jar.clone()
+            } else {
+                entry.to_owned()
+            }
+        })
         .collect::<Vec<_>>()
         .join(":");
+    assert!(
+        cp.split(':').any(|entry| entry == release_jar),
+        "the build's class path has no shims-fabric.jar to swap: {cp}"
+    );
     Some(Inputs {
         api: api.into(),
         facts,
