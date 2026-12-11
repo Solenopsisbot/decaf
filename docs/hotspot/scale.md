@@ -3020,3 +3020,112 @@ python3 $V table OUT/result.json
 ```
 
 `--decaf-cp` was an explicit list of jars (rt.jar, shims.jar, the pinned libs); a glob was not tried. `JAVA_HOME` must point at JDK 25 for the Decaf binary (the script sets it from `JAVA`). The settled run takes about 50 minutes, the common-set run about 25.
+
+---
+
+## In-game tick speed (MSPT) and refreshed real-pack comparison (`213e34230`)
+
+*Measured 2026-12-11 on cytonic (Ryzen 7 3700X, 16 threads, 32 GB, shared with other sessions; load averages below). Decaf is `origin/hotspot` `213e34230` (release binary + `rt.jar` built in agentbox `decaf-dev` and pulled back; H3's pinned `70d9b323f` shims/facts + pinned Log4j/LogUtils jars + real Fabric Loader 0.20.1 resolver). Vanilla Fabric 0.20.1 runs the local Mojang 26.3 dedicated server jar on JDK 25.0.4.1. Sunrise is the prebuilt developer dedicated server `7a489357` (`sunrise-server` + headless `sunrise-client`, `low_memory=false`, unmodded, using `prepared-3d34` read-only). Every game-side process ran under `unshare -rn`. Raw results: [`realpack-results/vanilla/result-mspt-213e34230.json`](realpack-results/vanilla/result-mspt-213e34230.json); driver: [`crates/decaf-hotspot/tools/scale/vanilla/mspt_bench.py`](../../crates/decaf-hotspot/tools/scale/vanilla/mspt_bench.py).*
+
+> **Honesty caveat (read before every table below):**
+> 1. **Decaf mods do not tick inside Sunrise yet.** On `213e34230`, the in-game HotSpot engine ([`mod-integration.md`](mod-integration.md)) is still a single-jar, entrypoint-only skeleton: multi-jar packs, tick-listener dispatch, and game-class Mixin hooks are not wired into Sunrise. Sunrise (`7a489357`, 0 mods) and Decaf (`213e34230`, standalone process that runs entrypoints and exits) are **separate processes doing different work and are NEVER summed into a combined total, not even as an estimate**.
+> 2. **Decaf skips failed entrypoints and counts unanswered game calls.** On `settled-186` (the common set), Decaf runs 194 entrypoints and **110 fail (57%)**, with 997 counted host calls and 40 bridge refusals (`greedy-188`: 197 ep, 112 failed [57%], 1,000 counted, 41 refused; compare `fca5aff28` 166-mod baseline: 124/171 [72%] failed). Unanswered Minecraft calls return placeholders and game-class Mixins are not woven. Vanilla Fabric boots all 186 / 198 mods with 0 failed entrypoints and weaves all server Mixins into real Minecraft classes.
+> 3. **Different server engines and 0-player workload scope.** Sunrise is a Rust reimplementation of MC 26.3, not Mojang's server. The 0-player workload (`pause-when-empty-seconds=0`, seed `1234`, view/simulation distance `10`) tests Phase A (idle spawn chunks) and Phase B (9×9 = 81 `/forceload` chunks): it exercises the server tick loop, mod `ServerTickEvents`, chunk management, block entities, scheduled ticks, and existing entities, but **not** player-radius random block ticks, player-driven mob spawning, or player network/chunk streaming.
+> 4. **Shared machine noise.** Cytonic ran other sessions concurrently (1-min load averages `4.44`, `8.84`, `7.94` across the 3 interleaved reps); treat differences under ~10% as noise.
+
+### Method & workload
+
+- **MSPT instrumentation (zero extra mods, zero Sunrise patches):** Both Vanilla 26.3 and Sunrise (`7a489357`, `cmd_tick` in `extra.rs` backed by `clock.rs` `SAMPLES = 100`) implement `/tick query` over the same 100-tick rolling window (5.0 s at 20 TPS), printing `Average time per tick:` and `P50 / P95 / P99`. Sunrise was also cross-checked via `sunrise-server status --json` inside the same `unshare -rn` loopback-only network namespace (confirming `paused: false`, `tps: 20.00`, and loaded chunk/entity counts).
+- **Mandatory `pause-when-empty-seconds=0`:** MC 26.3 and Sunrise both default `pause-when-empty-seconds=60`, which pauses empty servers after 60 s. Setting `0` kept both servers ticking throughout.
+- **Two phases per measured launch** (1 unrecorded priming rep to `Done`, then 3 interleaved measured reps; cells show `median (min–max)`):
+  - **Phase A (idle, 0 players):** 20 s warmup after `Done`, then 10 × 5 s `/tick query` samples (**1,000 ticks**), plus RSS/HWM at `Done` and `Done + 60 s`.
+  - **Phase B (forceloaded 9×9 = 81 chunks):** `forceload add -64 -64 64 64`, 20 s warmup, `forceload query`, then 10 × 5 s `/tick query` samples (**1,000 ticks**), plus end-of-phase RSS/HWM.
+- **Mod sets:** `settled-186` (`vanilla/greedy-settled-r14.json`, exact intersection `greedy-188 ∩ settled-198`, the new common set replacing 166), `greedy-188` (`greedy-r14.json`, adds `justenoughbreeding` and `krypton` which vanilla refuses), and `settled-198` (`vanilla/settle.json`, full vanilla-bootable set). Pre-benchmark census gate confirmed `213e34230` boots both `settled-186` and `greedy-188`.
+
+### In-game tick speed (MSPT): Vanilla Fabric vs Sunrise (unmodded)
+
+| **Note: Decaf mods do not tick inside Sunrise yet — the in-game HotSpot engine is still a single-jar entrypoint-only skeleton (docs/hotspot/mod-integration.md). Sunrise (0 mods) and Decaf (standalone) are shown separately and must NOT be summed.** | | | | | | | | | |
+| Engine & pack | Phase A avg ms | Phase A P50 | Phase A P95 | Phase A P99 (worst) | Phase B avg ms | Phase B P50 | Phase B P95 | Phase B P99 (worst) | Chunks (B) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Vanilla Fabric 0-mod (`lowmem768`) | 0.10 (0.10–0.11) | 0.10 (0.10–0.10) | 0.10 (0.10–0.11) | 1.76 (1.06–2.24) (14.30) | 0.42 (0.41–1.25) | 0.40 (0.40–1.11) | 0.63 (0.60–2.30) | 1.59 (1.59–7.05) (23.80) | 81 |
+| Vanilla Fabric 0-mod (`default`) | 0.13 (0.10–0.13) | 0.10 (0.10–0.12) | 0.19 (0.10–0.21) | 1.30 (1.06–1.45) (4.30) | 0.40 (0.33–0.51) | 0.35 (0.30–0.41) | 0.60 (0.50–0.79) | 2.43 (1.36–3.61) (19.50) | 81 |
+| Vanilla Fabric `settled-186` (`lowmem768`) | stalled / Watchdog (0/3 answered `/tick query`; 2/3 OOM) | | | | | | | | – |
+| Vanilla Fabric `settled-186` (`default`) | 0.90 (0.86–1.06) | 0.76 (0.73–0.97) | 1.75 (1.57–1.82) | 3.95 (3.73–4.77) (15.70) | 1.43 (1.30–1.48) | 1.26 (1.16–1.28) | 2.22 (1.98–2.32) | 9.69 (9.14–9.91) (16.60) | 81 |
+| Vanilla Fabric `settled-198` (`lowmem768`) | stalled / Watchdog (0/3 answered `/tick query`; 0/3 OOM) | | | | | | | | – |
+| Vanilla Fabric `settled-198` (`default`) | 0.61 (0.49–0.78) | 0.58 (0.45–0.65) | 1.00 (0.85–1.46) | 2.18 (1.78–4.80) (17.20) | 1.31 (1.16–2.00) | 1.22 (1.13–1.63) | 1.86 (1.62–3.96) | 3.61 (3.52–9.10) (19.40) | 81 |
+| Sunrise 0-mod (`7a489357`, `low_memory=false`) | 0.41 (0.40–0.46) | 0.40 (0.40–0.45) | 0.50 (0.48–0.69) | 0.65 (0.62–1.50) (6.40) | 0.60 (0.52–0.67) | 0.60 (0.50–0.64) | 0.76 (0.63–0.90) | 1.04 (0.83–1.41) (3.70) | 81 forced / 169 loaded |
+
+Sunrise `status --json` cross-check (3 reps): Phase A `chunks=0`, `entities=0`, `paused=false`, `tps=20.00`, `mspt.average=0.41 / 0.41 / 0.42 ms`; Phase B `chunks=169` (81 forced + border halo), `entities=7`, `paused=false`, `tps=20.00`, `mspt.average=0.53 / 0.63 / 0.57 ms`.
+
+### Startup time & memory (side by side — Sunrise and Decaf are separate processes, NOT summed)
+
+| **Note: Decaf mods do not tick inside Sunrise yet — the in-game HotSpot engine is still a single-jar entrypoint-only skeleton (docs/hotspot/mod-integration.md). Sunrise (0 mods) and Decaf (standalone) are shown separately and must NOT be summed.** | | | | | | |
+| Engine & pack | Init ms | Ready / Done ms | RSS at ready MiB | RSS at Done+60 s / GC-RSS MiB | End / Peak RSS MiB | Mods / Census |
+|---|---:|---:|---:|---:|---:|---|
+| Vanilla Fabric 0-mod (`lowmem768`) | 7543 (7238–7681) | 9698 (9521–9795) | 337.5 (336.4–340.0) | 341.5 (340.5–344.1) | 607.6 (549.0–681.0) / 681.0 (607.6–694.1) | 44 Fabric mods loaded |
+| Vanilla Fabric 0-mod (`default`) | 5979 (5942–7754) | 7799 (7654–10801) | 751.6 (728.8–803.6) | 851.3 (816.9–876.4) | 1068.3 (1051.9–1098.1) / 1068.3 (1052.1–1098.1) | 44 Fabric mods loaded |
+| Vanilla Fabric `settled-186` (`lowmem768`) | 41735 (39436–44530) | 54635 (48367–58665) | 938.5 (938.4–941.0) | 1211.8 (1193.4–1217.3) | 1210.2 / 1210.9 *(stalled after Done)* | 303 Fabric mods loaded |
+| Vanilla Fabric `settled-186` (`default`) | 23104 (22274–30706) | 29450 (27806–37376) | 2320.3 (2194.5–2389.8) | 2857.3 (2836.3–2918.1) | 3155.4 (3002.6–3527.5) / 3171.2 (3017.8–3842.4) | 303 Fabric mods loaded |
+| Vanilla Fabric `settled-198` (`lowmem768`) | 48150 (46933–57376) | 60257 (59400–70445) | 1122.5 (1118.6–1125.0) | 1281.6 (1280.1–1283.1) | 1253.1 / 1287.7 *(stalled after Done)* | 368 Fabric mods loaded |
+| Vanilla Fabric `settled-198` (`default`) | 29284 (25824–33778) | 37060 (32653–44306) | 2360.6 (2235.6–2740.2) | 3895.3 (3099.9–3990.4) | 3923.7 (3320.2–4017.8) / 4017.8 (3320.2–4131.1) | 368 Fabric mods loaded |
+| Sunrise 0-mod (`7a489357`, engine proc) | n/a | 3066 (3008–3179) | 399.9 (397.5–399.9) (Done+1s) | 400.1 (397.9–400.2) *(PSS 396.6, anon 327.2)* | 462.9 (460.7–464.8) / 488.3 (487.6–491.2) | 0 mods (headless engine) |
+| Decaf standalone (`fabric-api`), `cold` | – | 1076 (1046–1190) | 133.2 (133.0–134.1) | 119.4 (119.1–121.2) (GC-RSS) | 134.4 (134.2–135.6) (peak) | 19 ep, 1 failed (5%), 42 counted, 0 refused |
+| Decaf standalone (`fabric-api`), `warm` | – | 1036 (961–1060) | 133.1 (132.9–134.8) | 119.3 (119.3–121.0) (GC-RSS) | 134.7 (133.9–136.0) (peak) | 19 ep, 1 failed (5%), 42 counted, 0 refused |
+| Decaf standalone (`settled-186`), `cold` | – | 10897 (9921–15901) | 376.0 (365.7–408.5) | 289.0 (277.7–312.6) (GC-RSS) | 388.0 (382.7–413.7) (peak) | 194 ep, 110 failed (57%), 997 counted, 40 refused |
+| Decaf standalone (`settled-186`), `warm` | – | 10308 (9705–11964) | 381.6 (373.4–387.6) | 294.5 (286.0–300.9) (GC-RSS) | 390.3 (384.1–398.1) (peak) | 194 ep, 110 failed (57%), 997 counted, 40 refused |
+| Decaf standalone (`greedy-188`), `cold` | – | 10843 (9959–11500) | 387.5 (385.0–397.2) | 300.6 (298.3–310.0) (GC-RSS) | 398.6 (397.1–400.4) (peak) | 197 ep, 112 failed (57%), 1000 counted, 41 refused |
+| Decaf standalone (`greedy-188`), `warm` | – | 11079 (10330–11202) | 382.0 (378.0–383.2) | 295.2 (291.7–296.2) (GC-RSS) | 391.5 (390.7–402.8) (peak) | 197 ep, 112 failed (57%), 1000 counted, 41 refused |
+| Decaf standalone (`settled-198`), `cold` | – | refused (`Mixin selection`) | – | – | – | `booted=false` (229 ep declared, 0 ran; `axiom.mixins.json` `MethodHandles#privateLookupIn`) |
+| Decaf standalone (`settled-198`), `warm` | – | refused (`Mixin selection`) | – | – | – | `booted=false` (229 ep declared, 0 ran; `axiom.mixins.json` `MethodHandles#privateLookupIn`) |
+
+### Decaf standalone `--bench-listener` bridge floor (microbenchmark, NOT in-game multi-mod ticking)
+
+Measured on `collective-26.3.0-8.88.jar` + `fabric-api-0.168.0+26.3.jar` (`lowmem`, 3 reps, `--bench-listener StartLevelTick --tick-loop 1000,1,0,0,0`):
+
+| **Note: Decaf mods do not tick inside Sunrise yet — the in-game HotSpot engine is still a single-jar entrypoint-only skeleton (docs/hotspot/mod-integration.md). Sunrise (0 mods) and Decaf (standalone) are shown separately and must NOT be summed.** | | | | |
+| Listener | Java warm median (ns/call) | Fired from Rust JNI (ns/call) | Fired from Rust + `collection_point()` (ns/call) | `--tick-loop` P50 / P99 / max (ms) |
+|---|---:|---:|---:|---:|
+| `StartLevelTick` (`event_facade`, 3.0 host calls/tick: 1 answered + 2 counted) | 21735.6 (21003.4–21812.2) | 21659.3 (21568.5–23852.4) | 25200.4 (23773.6–25484.0) | 0.0208 (0.0200–0.0209) / 0.0367 (0.0284–0.0382) / 0.1794 (0.1786–0.2380) |
+
+Single answered clock call (`ServerLevel#getGameTime`, `clock_call_ns`, medians of 3): `1,299.7 ns` through the adapter, `1,098.8 ns` stub called directly, `220.7 ns` native with cached handle (declared route). The `bridge::collection_point()` tick boundary adds `~3.5 µs` per tick on this two-jar session.
+
+### Key findings
+
+- **`lowmem768` (`-Xmx768m` + SerialGC + C1) cannot actually tick the realpack on Vanilla Fabric.** Both `settled-186/lowmem768` and `settled-198/lowmem768` reach `Done` (54.6 s / 60.3 s, 938.5 / 1,122.5 MiB RSS) and then stall after `Done` before answering any `/tick query`: `ServerWatchdog` logs `A single server tick took 60.17 seconds (should be max 0.05)` and saves a crash report while background threads (`modernfix` DFU cleaner, `spark-monitoring`) throw `OutOfMemoryError: Java heap space`. This also explains why the 2026-12-09 `lowmem768` common-set runs hung on `stop` until killed at 600 s. To tick 186–198 real mods cleanly on Vanilla Fabric requires a larger heap (`default` flags: **2.86–3.92 GiB RSS** during Phase A/B).
+- **Tick speed under `default` flags vs unmodded Sunrise:**
+  - At **0 mods**, Vanilla Fabric ticks at `0.10–0.13 ms` (Phase A idle) and `0.40–0.42 ms` (Phase B, 81 forceloaded chunks), with P99 spikes of `1.59–2.43 ms` (worst `19.5–23.8 ms`). Unmodded Sunrise (`7a489357`) has a higher idle floor (`0.41 ms` vs `0.10–0.13 ms`) and `0.60 ms` in Phase B (81 forced / 169 loaded chunks), but noticeably tighter tail latency: Phase B P99 `1.04 ms` (worst `3.70 ms`).
+  - Adding **`settled-186`** to Vanilla (`default`) raises Phase A from `0.13 → 0.90 ms` and Phase B from `0.40 → 1.43 ms` (P99 `9.69 ms`, worst `16.60 ms`), at `2.86 GiB` (60 s) → `3.16 GiB` (Phase B end).
+  - Adding **`settled-198`** to Vanilla (`default`) ticks *slightly faster* than `settled-186` (`0.61 ms` Phase A, `1.31 ms` Phase B, P99 `3.61 ms`) while using ~1 GiB more RAM (`3.90 GiB` at 60 s, `3.92 GiB` end): the 12 mods in `settled-198 \ settled-186` include server performance mods (`c2me-fabric`, `vmp-fabric`, `servercore`) alongside memory-heavy `distanthorizons`.
+- **Refreshed Decaf (`213e34230`) vs `fca5aff28` (2026-12-09):** Coverage on the vanilla-settled set grew from **166 → 186 mods** (+20 mods), and entrypoint failure rate dropped from **72% (124/171) → 57% (110/194)** (with `fabric-api` dropping from 18/18 failed to 1/19 failed). That extra work raised Decaf standalone cost on the common set from `8.5 s / 315 MiB` (166 mods, `fca5aff28`) to `10.9 s cold / 10.3 s warm` and `376–382 MiB` after entry (`289–295 MiB` GC-RSS) on 186 mods (`213e34230`).
+- **Why Sunrise and Decaf numbers cannot be summed:** Sunrise (`400 MiB` idle, `463 MiB` with 81 forced chunks, `0.41 / 0.60 ms` MSPT) ran zero mods; Decaf (`376 MiB` after entry, `289 MiB` GC-RSS) ran entrypoints only and exited. Combining them inside one process changes allocator arenas, JVM heap retention across ticks, GC pause interaction with the server tick loop, and adds actual mod tick work that neither process ran here.
+
+### Services & offline network audit
+
+Every server launch ran inside `unshare -rn` (Sunrise with `ip link set lo up` for its local control socket only). All **28 / 28** server logs (24 Vanilla Fabric + 4 Sunrise across priming + 3 measured reps) passed the mandatory `services` audit (`all_ok: true`, zero successful connections to any Mojang host):
+- **Vanilla Fabric (24/24 launches):** blocked offline at `com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com` / `Caused by: java.net.UnknownHostException: discovery.minecraftservices.com` / `Services are unavailable, unable to fetch uri for AUTHENTICATION/getPublicKeys`.
+- **Sunrise (4/4 launches):** blocked offline with exactly one line per log: `Failed to request Minecraft Services public key`.
+
+### Rerun when integration lands
+
+Once the in-game HotSpot integration lane lands (multi-jar pack loading + tick-listener dispatch + game-class Mixin hooks inside Sunrise), rerun the identical workload with **one additional flag** (`--integrated-sunrise-dir`, plus any `--integrated-env KEY=VAL` required by the embedded runtime):
+
+```bash
+python3 crates/decaf-hotspot/tools/scale/vanilla/mspt_bench.py bench \
+  --reps 3 --warmup-s 20 --samples 10 --interval-s 5 \
+  --out /path/to/scratch \
+  --result docs/hotspot/realpack-results/vanilla/result-mspt-integrated.json \
+  --server-jar /home/solenopsisbot/.cache/server-26.3.jar \
+  --lib /path/to/fabric-libs \
+  --jars /path/to/realpack-jars \
+  --manifest crates/decaf-hotspot/scripts/realpack.manifest.json \
+  --sunrise-dir /path/to/unmodded-sunrise \
+  --sunrise-resources /path/to/prepared-resources \
+  --integrated-sunrise-dir /path/to/integrated-sunrise-with-decaf \
+  --integrated-env DECAF_ENGINE=hotspot \
+  --decaf-bin /path/to/decaf-hotspot \
+  --decaf-facts /path/to/facts.txt \
+  --decaf-cp "$DECAF_CP" \
+  --resolver-cp "$DECAF_FABRIC_RESOLVER_CP"
+```
+
+That runs the integrated Sunrise+Decaf server (`settled-186` jars symlinked into its `mods/` dir) interleaved in the same Phase A (idle) + Phase B (9×9 forceload) matrix alongside Vanilla Fabric and unmodded Sunrise, with the same `services` audit and Markdown table renderer.
