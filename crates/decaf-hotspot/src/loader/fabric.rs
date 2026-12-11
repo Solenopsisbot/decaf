@@ -366,38 +366,42 @@ fn move_or_copy_nested_bytes(src: &Path, dst: &Path, try_rename: bool) -> Result
     }
 }
 
-/// reporting and provider ordering are identical to the serial loop.
+/// One nested jar's parse result: the extracted file and its parsed jar, or why it was refused.
+type NestedParse = Result<(PathBuf, NativeJar), Refusal>;
+
+/// Parse the nested jars Fabric selected, in parallel when there are several. Results come
+/// back in input order, so error reporting and provider ordering are identical to the serial
+/// loop.
 fn parse_nested(
     nested: &[super::real::Nested],
     url_base: usize,
     archives_dir: &Path,
     archives: &std::sync::Arc<Archives>,
-) -> Vec<Result<(PathBuf, NativeJar), Refusal>> {
+) -> Vec<NestedParse> {
     if nested.is_empty() {
         return Vec::new();
     }
     let lazy = lazy_jars();
-    let parse_one =
-        |i: usize, item: &super::real::Nested| -> Result<(PathBuf, NativeJar), Refusal> {
-            let file = archives_dir.join(format!("{}.jar", url_base + i));
-            // `item.file` lives in `RealResolver`'s ephemeral 0700 folder on the same temp
-            // filesystem and is dropped right after this loop. Moving it avoids writing all
-            // nested jar bytes a second time; fall back to read+write if rename fails (e.g. EXDEV).
-            let bytes = move_or_copy_nested_bytes(&item.file, &file, true)?;
-            // lazyjars: the jar is read from the private copy so its entries stay on disk there;
-            // the copy lives in `archives`, which the plan keeps through the last callback and the
-            // jar's file source keeps until its last entry is dropped.
-            let jar = if lazy {
-                let keep: std::sync::Arc<dyn std::any::Any + Send + Sync> = archives.clone();
-                NativeJar::from_bytes_on_disk(&bytes, &file, Some(keep))
-            } else {
-                NativeJar::from_bytes(&bytes)
-            }
-            .map_err(|e| Refusal::at("load", format!("{}: {e}", item.origin)))?;
-            drop(bytes);
-            same_mod(&jar, &item.id, &item.version, &item.origin)?;
-            Ok((file, jar))
-        };
+    let parse_one = |i: usize, item: &super::real::Nested| -> NestedParse {
+        let file = archives_dir.join(format!("{}.jar", url_base + i));
+        // `item.file` lives in `RealResolver`'s ephemeral 0700 folder on the same temp
+        // filesystem and is dropped right after this loop. Moving it avoids writing all
+        // nested jar bytes a second time; fall back to read+write if rename fails (e.g. EXDEV).
+        let bytes = move_or_copy_nested_bytes(&item.file, &file, true)?;
+        // lazyjars: the jar is read from the private copy so its entries stay on disk there;
+        // the copy lives in `archives`, which the plan keeps through the last callback and the
+        // jar's file source keeps until its last entry is dropped.
+        let jar = if lazy {
+            let keep: std::sync::Arc<dyn std::any::Any + Send + Sync> = archives.clone();
+            NativeJar::from_bytes_on_disk(&bytes, &file, Some(keep))
+        } else {
+            NativeJar::from_bytes(&bytes)
+        }
+        .map_err(|e| Refusal::at("load", format!("{}: {e}", item.origin)))?;
+        drop(bytes);
+        same_mod(&jar, &item.id, &item.version, &item.origin)?;
+        Ok((file, jar))
+    };
     let workers = resolve_worker_count(nested.len());
     if workers <= 1 {
         return nested
@@ -409,8 +413,7 @@ fn parse_nested(
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
     let next = AtomicUsize::new(0);
-    let slots: Vec<Mutex<Option<Result<(PathBuf, NativeJar), Refusal>>>> =
-        nested.iter().map(|_| Mutex::new(None)).collect();
+    let slots: Vec<Mutex<Option<NestedParse>>> = nested.iter().map(|_| Mutex::new(None)).collect();
     let run_worker = || loop {
         let i = next.fetch_add(1, Ordering::Relaxed);
         let Some(item) = nested.get(i) else { break };
