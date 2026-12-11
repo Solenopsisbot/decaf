@@ -22,7 +22,8 @@ import org.spongepowered.asm.logging.LoggerAdapterAbstract;
  * <li>{@code getType}: {@code ldc "Fabric Mixin Logger"}.</li>
  * <li>{@code toString}, {@code hashCode}, {@code equals}: {@code Object}'s (MixinLogger
  *     overrides none), so {@code toString} names MixinLogger with the identity hash.
- *     {@code getClass} is counted ({@code FileStreams.jdkClass}: any {@code decaf.} class).</li>
+ *     {@code getClass} is counted ({@code FileStreams.jdkClass}: the {@code decaf.rt.mixin.impl}
+ *     classes).</li>
  * <li>{@code catching(Level, Throwable)}: {@code log(level, "Catching ".concat(t.toString()), t)};
  *     {@code throwing(T)}: the same at {@code ERROR} with "Throwing ", returning {@code t}. Both
  *     call the throwable's {@code toString} whether or not the level is logged.</li>
@@ -34,13 +35,25 @@ import org.spongepowered.asm.logging.LoggerAdapterAbstract;
  *     consumed argument's {@code toString} (arrays through {@code Arrays.deepToString}) and takes a
  *     trailing unconsumed {@code Throwable} as the exception.</li>
  * <li>{@code log(Level, String, Throwable)}: straight to Fabric's {@code Log.log}.</li>
+ * <li>A null message at a logged level (review r19 B1'): Fabric's
+ *     {@code Log.log(LogHandler, LogLevel, LogCategory, String, Throwable)} calls
+ *     {@code msg.trim()} first (offset 7), so it throws the JVM's helpful
+ *     {@code NullPointerException}, "Cannot invoke "String.trim()" because "msg" is null" (Loader
+ *     is compiled with its local names, and neither launch turns
+ *     {@code -XX:ShowCodeDetailsInExceptionMessages} off). Below the logged levels nothing runs.</li>
  * </ul>
  * The other {@code ILogger} members ({@code debug}, {@code info}, ... and {@code catching(Throwable)})
  * are {@code LoggerAdapterAbstract}'s, shared code that calls these. What Fabric's Log4j handler
  * then does with a logged exception (rendering its stack trace, causes and suppressed
- * exceptions) can run a mod's overrides; a logged exception whose chain has a mod's class (one
- * neither the JDK nor the host's libraries define) is counted instead, as is a null throwable to {@code catching} or
- * {@code throwing} (the JDK's NullPointerException text names Fabric's frame).
+ * exceptions through each of the three appenders of Mojang's {@code log4j2.xml}, whose
+ * {@code AppenderControl} swallows what a callback throws) can run a mod's code. Review r19 B2':
+ * so a logged exception is written only when every throwable in its cause and suppressed graph
+ * is trusted ({@link #trustedClass}: its whole class chain is the JDK's boot classes or Mixin's own
+ * {@code org.spongepowered.asm} classes), and counted otherwise. A game library's exception
+ * (Brigadier's {@code CommandSyntaxException} renders a mod's {@code Message}, Commons Lang's
+ * {@code ContextedRuntimeException} a mod's context value) is not trusted. A null throwable to
+ * {@code catching} or {@code throwing} is counted too (the JDK's NullPointerException text names
+ * Fabric's frame).
  *
  * <p>Warnings and errors go to the host console sink ({@link Boundary#console}), never the
  * process's own stderr, as every other log line a mod set produces does. The last {@value #KEPT}
@@ -103,41 +116,39 @@ final class Log extends LoggerAdapterAbstract {
     @Override
     public void log(Level level, String message, Object... params) {
         if (!logged(level)) return;
+        if (message == null) throw nullMessage();
         String msg = message;
         Throwable exc = null;
-        // MixinLogger#log(Level, String, Object...), offsets 19-309.
+        // MixinLogger#log(Level, String, Object...), offsets 19-309 (a null message is Fabric's
+        // NullPointerException above, whatever the parameters).
         if (params != null && params.length > 0) {
-            if (msg == null) {
-                if (params[0] instanceof Throwable t) exc = t;
-            } else {
-                StringBuilder sb = new StringBuilder(msg.length() + 20);
-                int paramIdx = 0;
-                boolean escaped = false;
-                for (int i = 0, max = msg.length(); i < max; i++) {
-                    char c = msg.charAt(i);
-                    if (escaped) {
-                        sb.append(c);
-                        escaped = false;
-                    } else if (c == '\\' && i + 1 < max) {
-                        escaped = true;
-                    } else if (c == '{' && i + 1 < max && msg.charAt(i + 1) == '}' && paramIdx < params.length) {
-                        Object param = params[paramIdx++];
-                        if (param == null) {
-                            sb.append("null");
-                        } else if (param.getClass().isArray()) {
-                            String text = java.util.Arrays.deepToString(new Object[] {param});
-                            sb.append(text, 1, text.length() - 1);
-                        } else {
-                            sb.append(param);
-                        }
-                        i++;
+            StringBuilder sb = new StringBuilder(msg.length() + 20);
+            int paramIdx = 0;
+            boolean escaped = false;
+            for (int i = 0, max = msg.length(); i < max; i++) {
+                char c = msg.charAt(i);
+                if (escaped) {
+                    sb.append(c);
+                    escaped = false;
+                } else if (c == '\\' && i + 1 < max) {
+                    escaped = true;
+                } else if (c == '{' && i + 1 < max && msg.charAt(i + 1) == '}' && paramIdx < params.length) {
+                    Object param = params[paramIdx++];
+                    if (param == null) {
+                        sb.append("null");
+                    } else if (param.getClass().isArray()) {
+                        String text = java.util.Arrays.deepToString(new Object[] {param});
+                        sb.append(text, 1, text.length() - 1);
                     } else {
-                        sb.append(c);
+                        sb.append(param);
                     }
+                    i++;
+                } else {
+                    sb.append(c);
                 }
-                msg = sb.toString();
-                if (paramIdx < params.length && params[params.length - 1] instanceof Throwable t) exc = t;
             }
+            msg = sb.toString();
+            if (paramIdx < params.length && params[params.length - 1] instanceof Throwable t) exc = t;
         }
         emit(level, msg, exc, "(Lorg/spongepowered/asm/logging/Level;Ljava/lang/String;[Ljava/lang/Object;)V");
     }
@@ -145,7 +156,16 @@ final class Log extends LoggerAdapterAbstract {
     @Override
     public void log(Level level, String message, Throwable t) {
         if (!logged(level)) return;
+        if (message == null) throw nullMessage();
         emit(level, message, t, "(Lorg/spongepowered/asm/logging/Level;Ljava/lang/String;Ljava/lang/Throwable;)V");
+    }
+
+    /**
+     * Review r19 B1': what Fabric's {@code Log.log} throws for a null message at a logged level,
+     * the JVM's helpful text for its {@code msg.trim()} (the class comment).
+     */
+    private static NullPointerException nullMessage() {
+        return new NullPointerException("Cannot invoke \"String.trim()\" because \"msg\" is null");
     }
 
     /** Whether Fabric logs {@code level} for the Mixin category (see the class comment). */
@@ -162,21 +182,33 @@ final class Log extends LoggerAdapterAbstract {
         write(level == null ? Level.INFO : level, message, t);
     }
 
+    /** The loader that defined Mixin's own classes (the parent's {@code sponge-mixin} jar). */
+    private static final ClassLoader MIXIN = Level.class.getClassLoader();
+
     /**
-     * Whether {@code t}, its causes and suppressed exceptions are all of trusted classes: the
-     * JDK's, or the host's own libraries (Mixin logs its own exceptions here), defined by this
-     * class's loader or one of its parents. A mod's class is defined by a mod loader below it.
+     * Review r19 B2': whether rendering an instance of {@code type} runs only code Decaf trusts
+     * not to reach a mod: every class from {@code type} up to {@code Throwable} is either the
+     * JDK's own (the boot loader's) or Mixin's ({@code org.spongepowered.asm.}, defined by the
+     * loader that defined Mixin). Anything else, a game library's or a mod's, is not.
      */
-    private static boolean trusted(ClassLoader loader) {
-        for (ClassLoader l = Log.class.getClassLoader(); l != null; l = l.getParent()) {
-            if (l == loader) return true;
+    static boolean trustedClass(Class<?> type) {
+        for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+            ClassLoader loader = c.getClassLoader();
+            if (loader == null) continue;
+            if (loader == MIXIN && c.getName().startsWith("org.spongepowered.asm.")) continue;
+            return false;
         }
-        return loader == null;
+        return true;
     }
 
+    /**
+     * Whether {@code t} and every throwable its cause and suppressed graph reaches are of trusted
+     * classes. A node's class is checked before its {@code getCause} or {@code getSuppressed} runs,
+     * so no untrusted override is ever called here.
+     */
     private static boolean bootChain(Throwable t, java.util.Set<Throwable> seen) {
         if (t == null || !seen.add(t)) return true;
-        if (!trusted(t.getClass().getClassLoader())) return false;
+        if (!trustedClass(t.getClass())) return false;
         if (!bootChain(t.getCause(), seen)) return false;
         for (Throwable s : t.getSuppressed()) {
             if (!bootChain(s, seen)) return false;
