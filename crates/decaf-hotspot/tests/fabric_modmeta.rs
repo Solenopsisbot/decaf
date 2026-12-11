@@ -1662,3 +1662,176 @@ public class GatherMod implements ModInitializer {{
     assert_eq!(rep["verdict"], "ran-clean", "{rep}");
     assert_eq!(counted(&rep), BTreeMap::new(), "{rep}");
 }
+
+/// hotspot-calls-r3: `FabricLoader` mod-set, side, dev-flag, and directory queries answer from
+/// real Fabric Loader 0.20.1's selection on BOTH `net.fabricmc.loader.api.FabricLoader` and
+/// legacy `net.fabricmc.loader.FabricLoader.INSTANCE`, including `getModContainer(null)` returning
+/// `Optional.empty()` (never `null`), side-disabled mods absent on server and present on client,
+/// and `getGameDirectory`/`getConfigDirectory`/`getModsDirectory` returning lexical `File`s.
+/// `getLaunchArguments(boolean)` stays counted.
+#[test]
+fn fabric_loader_mod_set_and_side_resolution_on_api_and_legacy_owners() {
+    let Some(inputs) = inputs() else { return };
+    let work = work("loader-modset-side");
+    let loader = inputs.loader.to_str().unwrap();
+    let src = work.0.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("LoaderProbe.java"),
+        r#"package probe;
+import java.io.File;
+import java.util.Collection;
+import java.util.Optional;
+import net.fabricmc.api.EnvType;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
+import net.fabricmc.loader.api.ModContainer;
+
+@SuppressWarnings("deprecation")
+public final class LoaderProbe implements ModInitializer {
+    private static void check(boolean ok, String msg) {
+        if (!ok) throw new AssertionError(msg);
+    }
+
+    private static void verifyBoth(EnvType expectedSide, boolean expectClientMod) {
+        FabricLoader api = FabricLoader.getInstance();
+        net.fabricmc.loader.FabricLoader legacy = net.fabricmc.loader.FabricLoader.INSTANCE;
+        check(api == legacy, "api == legacy INSTANCE");
+
+        for (int pass = 0; pass < 2; pass++) {
+            String tag = pass == 0 ? "api" : "legacy";
+            boolean loadedSelf = pass == 0 ? api.isModLoaded("loader_probe") : legacy.isModLoaded("loader_probe");
+            boolean loadedAlias = pass == 0 ? api.isModLoaded("probe_alias") : legacy.isModLoaded("probe_alias");
+            boolean loadedMc = pass == 0 ? api.isModLoaded("minecraft") : legacy.isModLoaded("minecraft");
+            boolean loadedJava = pass == 0 ? api.isModLoaded("java") : legacy.isModLoaded("java");
+            boolean loadedLoader = pass == 0 ? api.isModLoaded("fabricloader") : legacy.isModLoaded("fabricloader");
+            boolean loadedClient = pass == 0 ? api.isModLoaded("client_only_mod") : legacy.isModLoaded("client_only_mod");
+            boolean loadedMissing = pass == 0 ? api.isModLoaded("no_such_mod") : legacy.isModLoaded("no_such_mod");
+            boolean loadedNull = pass == 0 ? api.isModLoaded(null) : legacy.isModLoaded(null);
+            check(loadedSelf, tag + " self");
+            check(loadedAlias, tag + " alias");
+            check(loadedMc, tag + " minecraft");
+            check(loadedJava, tag + " java");
+            check(loadedLoader, tag + " fabricloader");
+            check(loadedClient == expectClientMod, tag + " client_only_mod=" + loadedClient);
+            check(!loadedMissing, tag + " missing");
+            check(!loadedNull, tag + " null");
+
+            Optional<ModContainer> cSelf = pass == 0 ? api.getModContainer("loader_probe") : legacy.getModContainer("loader_probe");
+            Optional<ModContainer> cAlias = pass == 0 ? api.getModContainer("probe_alias") : legacy.getModContainer("probe_alias");
+            Optional<ModContainer> cClient = pass == 0 ? api.getModContainer("client_only_mod") : legacy.getModContainer("client_only_mod");
+            Optional<ModContainer> cMissing = pass == 0 ? api.getModContainer("no_such_mod") : legacy.getModContainer("no_such_mod");
+            Optional<ModContainer> cNull = pass == 0 ? api.getModContainer(null) : legacy.getModContainer(null);
+            check(cSelf.isPresent() && "loader_probe".equals(cSelf.get().getMetadata().getId()), tag + " cSelf");
+            check(cAlias.isPresent() && "loader_probe".equals(cAlias.get().getMetadata().getId()), tag + " cAlias");
+            check(cClient.isPresent() == expectClientMod, tag + " cClient");
+            check(cMissing != null && cMissing.isEmpty(), tag + " cMissing");
+            check(cNull != null && cNull.isEmpty(), tag + " cNull must be Optional.empty(), not null");
+
+            EnvType env = pass == 0 ? api.getEnvironmentType() : legacy.getEnvironmentType();
+            check(env == expectedSide, tag + " env=" + env);
+            boolean dev = pass == 0 ? api.isDevelopmentEnvironment() : legacy.isDevelopmentEnvironment();
+            check(!dev, tag + " dev");
+
+            Collection<ModContainer> all = pass == 0 ? api.getAllMods() : legacy.getAllMods();
+            boolean sawSelf = false, sawClient = false;
+            for (ModContainer m : all) {
+                String id = m.getMetadata().getId();
+                if ("loader_probe".equals(id)) sawSelf = true;
+                if ("client_only_mod".equals(id)) sawClient = true;
+            }
+            check(sawSelf, tag + " allMods self");
+            check(sawClient == expectClientMod, tag + " allMods client=" + sawClient);
+
+            String gameDir = (pass == 0 ? api.getGameDir() : legacy.getGameDir()).toString();
+            String cfgDir = (pass == 0 ? api.getConfigDir() : legacy.getConfigDir()).toString();
+            check("/horizon/game".equals(gameDir), tag + " gameDir=" + gameDir);
+            check("/horizon/game/config".equals(cfgDir), tag + " cfgDir=" + cfgDir);
+
+            File gameFile = pass == 0 ? api.getGameDirectory() : legacy.getGameDirectory();
+            File cfgFile = pass == 0 ? api.getConfigDirectory() : legacy.getConfigDirectory();
+            check("/horizon/game".equals(gameFile.getPath()), tag + " gameFile=" + gameFile);
+            check("/horizon/game/config".equals(cfgFile.getPath()), tag + " cfgFile=" + cfgFile);
+        }
+
+        File modsFile = legacy.getModsDirectory();
+        check("/horizon/game/mods".equals(modsFile.getPath()), "modsFile=" + modsFile);
+    }
+
+    @Override
+    public void onInitialize() {
+        EnvType env = FabricLoader.getInstance().getEnvironmentType();
+        verifyBoth(env, env == EnvType.CLIENT);
+    }
+
+    public static void checkLaunchArgsCounted() {
+        String[] args = FabricLoader.getInstance().getLaunchArguments(true);
+        if (args.length < 0) throw new AssertionError("unreachable");
+    }
+}
+"#,
+    )
+    .unwrap();
+    let classes = work.0.join("classes");
+    javac(&["-cp", loader], &[src.join("LoaderProbe.java")], &classes);
+    let probe_bytes = fs::read(classes.join("probe/LoaderProbe.class")).unwrap();
+
+    let probe_jar = work.0.join("loader-probe.jar");
+    fs::write(
+        &probe_jar,
+        jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"loader_probe","version":"1.0.0","provides":["probe_alias"],"entrypoints":{"main":["probe.LoaderProbe"]}}"#.to_vec(),
+            ),
+            ("probe/LoaderProbe.class", probe_bytes.clone()),
+        ]),
+    )
+    .unwrap();
+    let client_only_jar = work.0.join("client-only.jar");
+    fs::write(
+        &client_only_jar,
+        jar(&[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"client_only_mod","version":"1.0.0","environment":"client"}"#
+                .to_vec(),
+        )]),
+    )
+    .unwrap();
+
+    // 1. Server side: client_only_mod is skipped by RealResolver; both API & legacy owners answer cleanly.
+    let srv = launch(
+        &inputs,
+        "main",
+        &[probe_jar.clone(), client_only_jar.clone()],
+    );
+    assert_eq!(srv["verdict"], "ran-clean", "{srv}");
+    assert_eq!(counted(&srv), BTreeMap::new(), "{srv}");
+
+    // 2. Client side: client_only_mod IS loaded; EnvType.CLIENT on both API & legacy owners.
+    let cli = launch(&inputs, "fabric-client", &[probe_jar, client_only_jar]);
+    assert_eq!(cli["verdict"], "ran-clean", "{cli}");
+    assert_eq!(counted(&cli), BTreeMap::new(), "{cli}");
+
+    // 3. Control: getLaunchArguments(boolean) stays counted and refuses at return.
+    let args_jar = work.0.join("launch-args.jar");
+    fs::write(
+        &args_jar,
+        jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"launch_args","version":"1.0.0","entrypoints":{"main":["probe.LoaderProbe::checkLaunchArgsCounted"]}}"#.to_vec(),
+            ),
+            ("probe/LoaderProbe.class", probe_bytes),
+        ]),
+    )
+    .unwrap();
+    let args_rep = launch(&inputs, "main", &[args_jar]);
+    assert_eq!(args_rep["verdict"], "refused", "{args_rep}");
+    assert!(
+        counted(&args_rep).contains_key(
+            "net/fabricmc/loader/api/FabricLoader#getLaunchArguments(Z)[Ljava/lang/String;"
+        ),
+        "{args_rep}"
+    );
+}

@@ -2083,7 +2083,7 @@ impl State {
                 }
                 return Ok(future);
             }
-            if let Some(obj) = self.encode_jdk_value(env, handle, &value)? {
+            if let Some(obj) = self.encode_jdk_value(env, handle, &value, declared)? {
                 if !self.is_instance_of(env, &obj, declared)? {
                     return Err(Fail::Refuse(format!("{handle:?} does not implement {ty}")));
                 }
@@ -2448,6 +2448,7 @@ impl State {
         env: &mut JNIEnv<'l>,
         handle: &HostRef,
         value: &Value,
+        declared: &str,
     ) -> Result<Option<JObject<'l>>, Fail> {
         let object = match handle.kind() {
             HostKind::Class => {
@@ -2464,18 +2465,28 @@ impl State {
                 }
             }
             HostKind::Path => {
-                // Same lexical Path carrier as the VFS adapter. It never opens the path.
+                // Same lexical Path/File carrier as the VFS adapter. Neither constructor opens disk.
                 let text = env.new_string(handle.key())?;
-                let rest = self.empty_string_array(env)?.as_raw();
-                let res = self.upcall(
-                    env,
-                    Upcall::PathOf,
-                    &[JValue::Object(&text).as_jni(), jni::sys::jvalue { l: rest }],
-                );
-                env.delete_local_ref(text)?;
-                match res? {
-                    Answer::Object(o) => o,
-                    Answer::Long(_) => return Err(Fail::Jni),
+                if declared == "java/io/File" {
+                    let obj = env.new_object(
+                        "java/io/File",
+                        "(Ljava/lang/String;)V",
+                        &[JValue::Object(&text)],
+                    );
+                    env.delete_local_ref(text)?;
+                    obj?
+                } else {
+                    let rest = self.empty_string_array(env)?.as_raw();
+                    let res = self.upcall(
+                        env,
+                        Upcall::PathOf,
+                        &[JValue::Object(&text).as_jni(), jni::sys::jvalue { l: rest }],
+                    );
+                    env.delete_local_ref(text)?;
+                    match res? {
+                        Answer::Object(o) => o,
+                        Answer::Long(_) => return Err(Fail::Jni),
+                    }
                 }
             }
             // `V1ModMetadata.getCustomValues()` is `Collections.unmodifiableMap(HashMap)` in

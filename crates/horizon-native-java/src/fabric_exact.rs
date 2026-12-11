@@ -865,12 +865,10 @@ impl StdHost {
         if self.fabric_exact_mode()
             && matches!(receiver, Value::Host(h) if h.kind() == HostKind::FabricLoaderInstance)
             && LOADER_OWNERS.contains(&r.owner.as_str())
-            && r.name == "getRawGameVersion"
-            && r.descriptor == "()Ljava/lang/String;"
-            && args.is_empty()
-            && let Some(ver) = self.fabric_exact_builtins.get("minecraft").cloned()
         {
-            return Some(Ok(text(&ver)));
+            if let Some(answer) = self.exact_loader_call(r, args) {
+                return Some(answer);
+            }
         }
         if !self.fabric_exact_mode() || !CONTAINER_OWNERS.contains(&r.owner.as_str()) {
             return None;
@@ -907,6 +905,79 @@ impl StdHost {
             }
             _ => return None,
         })
+    }
+
+    /// Exact answers for `FabricLoader` (both `net/fabricmc/loader/api/FabricLoader` and legacy
+    /// `net/fabricmc/loader/FabricLoader` / `FabricLoaderImpl`) backed by the real Fabric Loader
+    /// 0.20.1 selection on HotSpot (`fabric_exact_mode()`).
+    fn exact_loader_call(
+        &mut self,
+        r: &MethodRef,
+        args: &[Value],
+    ) -> Option<Result<Value, NativeError>> {
+        match (r.name.as_str(), r.descriptor.as_str()) {
+            ("getRawGameVersion", "()Ljava/lang/String;") if args.is_empty() => self
+                .fabric_exact_builtins
+                .get("minecraft")
+                .cloned()
+                .map(|ver| Ok(text(&ver))),
+            ("isModLoaded", "(Ljava/lang/String;)Z") => {
+                let present = match args.first() {
+                    Some(Value::Ref(Some(id))) => self.fabric_mod_present(id),
+                    _ => false,
+                };
+                Some(Ok(Value::Int(present as i32)))
+            }
+            ("getModContainer", "(Ljava/lang/String;)Ljava/util/Optional;") => {
+                let Some(Value::Ref(Some(id))) = args.first() else {
+                    // FabricLoaderImpl.getModContainer(null) is Optional.ofNullable(modMap.get(null))
+                    // == Optional.empty(), never null.
+                    return Some(Ok(empty_optional()));
+                };
+                if self.fabric_mod_present(id) {
+                    let id = id.clone();
+                    Some(Ok(optional_wrap(self.fabric_container(&id))))
+                } else {
+                    Some(Ok(empty_optional()))
+                }
+            }
+            ("getAllMods", "()Ljava/util/Collection;") if args.is_empty() => {
+                let containers = self.fabric_containers();
+                let source = self.fresh_list(containers);
+                Some(Ok(self
+                    .unmodifiable_view("list", &source)
+                    .expect("fresh list is a host collection")))
+            }
+            ("getEnvironmentType", "()Lnet/fabricmc/api/EnvType;") if args.is_empty() => {
+                Some(Ok(host_fabric_runtime::env_type(&self.environment_type)
+                    .unwrap_or(Value::Ref(None))))
+            }
+            ("isDevelopmentEnvironment", "()Z") if args.is_empty() => {
+                Some(Ok(Value::Int(self.development_environment as i32)))
+            }
+            ("getGameDir", "()Ljava/nio/file/Path;") | ("getGameDirectory", "()Ljava/io/File;")
+                if args.is_empty() =>
+            {
+                Some(Ok(path_value("/horizon/game")))
+            }
+            ("getConfigDir", "()Ljava/nio/file/Path;")
+            | ("getConfigDirectory", "()Ljava/io/File;")
+                if args.is_empty() =>
+            {
+                Some(Ok(path_value("/horizon/game/config")))
+            }
+            ("getModsDir", "()Ljava/nio/file/Path;") | ("getModsDirectory", "()Ljava/io/File;")
+                if args.is_empty() =>
+            {
+                Some(Ok(path_value("/horizon/game/mods")))
+            }
+            ("getMappingResolver", "()Lnet/fabricmc/loader/api/MappingResolver;")
+                if args.is_empty() =>
+            {
+                Some(Ok(host_fabric_runtime::mapping_resolver()))
+            }
+            _ => None,
+        }
     }
 
     /// realpack-r7: an exact mod's root answer ([`FabricExactRoot`]), or `None` (counted): a mod
