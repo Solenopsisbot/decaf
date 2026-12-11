@@ -312,7 +312,7 @@ public final class DumpPlugin implements IMixinConfigPlugin {
     );
     let cp = format!("{}:{}", inputs.cp, inputs.api.display());
     let plain = work.0.join("plain");
-    javac(&cp, &[main.clone()], &plain);
+    javac(&cp, std::slice::from_ref(&main), &plain);
     let with_mixin = work.0.join("with-mixin");
     javac(&cp, &[main.clone(), mixin], &with_mixin);
     let with_plugin = work.0.join("with-plugin");

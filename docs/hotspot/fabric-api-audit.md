@@ -262,6 +262,16 @@ classes (`MappedRegistry`, `Identifier`, `BlockItem`, `ArrayBackedEvent`, `VarIn
 `ResourceLoaderImpl`), so in big packs the entries do not apply, and the call counts as before.
 docs/hotspot/scale.md (realpack-r20) has the measured effect.
 
+**The epoch still comes during Fabric API's entrypoints.** The 17 audited members are host shims:
+Decaf counts them and runs none of them. Fabric API's other two `main` entrypoints are not shims,
+so Decaf runs them: `BiomeModifiersImpl` and `ModProtocolInit`. `BiomeModifiersImpl` is second in
+resolver order, right after `ApiLookupImpl`. It builds its codecs with
+`ExtraCodecs#idResolverCodec`, which Decaf counts (a game value with no model: the game-models lane).
+That count sets the epoch. So in every Fabric API launch, even one where all 17 entries apply, a
+mod's file calls after Fabric API's entrypoints are counted until that codec is modelled. The
+real-launch fixture (`tests/fabric_api_audit.rs`, baseline) pins this: no audited member sets the
+epoch, and the first epoch is not an audited member's.
+
 ## Residual assumptions
 
 - **Fabric API's own mixins are the audited ones.** The exemption in condition 4 rests on the
