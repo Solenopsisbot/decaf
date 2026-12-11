@@ -369,6 +369,7 @@ final class SystemProperties {
 
         @Override public boolean remove(Object key, Object value) {
             if (key == null) throw new NullPointerException();
+            if (value == null) return false;
             synchronized (state) {
                 if (blockedWrite(key)) {
                     return (boolean) Boundary.counted("java/util/Properties", "remove",
@@ -580,6 +581,7 @@ final class SystemProperties {
         }
 
         @Override public boolean containsValue(Object value) {
+            if (value == null) throw new NullPointerException();
             synchronized (state) {
                 if (anyTainted()) {
                     return (boolean) Boundary.counted("java/util/Properties", "containsValue",
@@ -761,7 +763,7 @@ final class SystemProperties {
             @Override public boolean contains(Object o) { return OverlayProperties.this.containsKey(o); }
 
             @Override public boolean remove(Object o) {
-                if (o == null) return false;
+                if (o == null) throw new NullPointerException();
                 synchronized (state) {
                     if (blockedWrite(o)) {
                         return (boolean) Boundary.counted("java/util/Set", "remove",
@@ -863,7 +865,7 @@ final class SystemProperties {
             @Override public boolean remove(Object o) {
                 if (!(o instanceof Map.Entry<?, ?> entry)) return false;
                 Object k = entry.getKey();
-                if (k == null) return false;
+                if (k == null || entry.getValue() == null) return false;
                 synchronized (state) {
                     if (blockedWrite(k)) {
                         return (boolean) Boundary.counted("java/util/Set", "remove",

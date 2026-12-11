@@ -125,6 +125,12 @@ public final class FileStreams {
      */
     public static Class<?> jdkClass(Class<?> type) {
         if (type == SystemProperties.OverlayProperties.class) return java.util.Properties.class;
+        if (type != null && type.getName().startsWith("decaf.rt.sandbox.SystemProperties$")) {
+            // calls-r3 review M2: guarded views, entries, and iterators stand in for JDK private
+            // classes (Collections$SynchronizedSet, ConcurrentHashMap$MapEntry, ...), so count
+            // getClass() rather than leaking decaf.rt.sandbox.* class names.
+            return (Class<?>) Boundary.counted("java/lang/Object", "getClass", "()Ljava/lang/Class;", Class.class);
+        }
         if (type == null || type.getEnclosingClass() != FileStreams.class) return type;
         if (type == Output.class) return FileOutputStream.class;
         if (type == Input.class) return FileInputStream.class;

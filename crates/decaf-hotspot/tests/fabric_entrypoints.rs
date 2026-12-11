@@ -3178,3 +3178,177 @@ public class MemProbe {
         "maxMemory() must not be counted: {report}"
     );
 }
+
+#[test]
+fn overlay_properties_views_hide_decaf_classes_and_match_jdk_null_handling() {
+    let work = work("sysprops-m2");
+    let rt = runtime(&work);
+    let src_file = write(
+        &work.0.join("src/p/ViewAudit.java"),
+        r#"
+package p;
+
+import java.util.*;
+
+public class ViewAudit {
+    static String runS(java.util.function.Supplier<Object> s) {
+        try { return "RET=" + s.get(); }
+        catch (Throwable t) { return t.getClass().getSimpleName(); }
+    }
+
+    public static String nullChecks() {
+        Properties p = System.getProperties();
+        p.setProperty("m2.k", "1");
+        return String.join("|",
+                runS(() -> p.get(null)),
+                runS(() -> p.getOrDefault(null, "x")),
+                runS(() -> p.containsKey(null)),
+                runS(() -> p.containsValue(null)),
+                runS(() -> p.contains(null)),
+                runS(() -> p.remove(null)),
+                runS(() -> p.remove(null, "1")),
+                runS(() -> p.remove("m2.k", null)),
+                runS(() -> p.put(null, "1")),
+                runS(() -> p.put("m2.k", null)),
+                runS(() -> p.replace("missing", null)),
+                runS(() -> p.keySet().contains(null)),
+                runS(() -> p.keySet().remove(null)),
+                runS(() -> p.keySet().removeAll(Collections.singleton(null))),
+                runS(() -> p.values().contains(null)),
+                runS(() -> p.values().remove(null)),
+                runS(() -> p.entrySet().contains(null)),
+                runS(() -> p.entrySet().remove(null)),
+                runS(() -> p.entrySet().contains(new AbstractMap.SimpleEntry<>(null, "1"))),
+                runS(() -> p.entrySet().remove(new AbstractMap.SimpleEntry<>("m2.k", null))));
+    }
+
+    public static void checkNullsAgainstOracle() {
+        String expected = String.join("|",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "RET=false",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "RET=false",
+                "RET=false",
+                "RET=false",
+                "RET=false",
+                "RET=false");
+        String actual = nullChecks();
+        if (!expected.equals(actual)) {
+            throw new AssertionError("null audit mismatch:\nexpected=" + expected + "\nactual  =" + actual);
+        }
+    }
+
+    public static void keySetGetClassCounted() {
+        Class<?> c = System.getProperties().keySet().getClass();
+        if (c.getName().contains("decaf")) throw new AssertionError("leaked: " + c.getName());
+    }
+
+    public static void valuesGetClassCounted() {
+        Class<?> c = System.getProperties().values().getClass();
+        if (c.getName().contains("decaf")) throw new AssertionError("leaked: " + c.getName());
+    }
+
+    public static void entrySetGetClassCounted() {
+        Class<?> c = System.getProperties().entrySet().getClass();
+        if (c.getName().contains("decaf")) throw new AssertionError("leaked: " + c.getName());
+    }
+
+    public static void main(String[] args) {
+        System.out.println(nullChecks());
+    }
+}
+"#,
+    );
+    let classes = work.0.join("classes");
+    fs::create_dir_all(&classes).unwrap();
+    javac(&["--release", "25"], &[src_file], &classes);
+
+    // Real JDK 25 oracle check for nullChecks().
+    let oracle = Command::new("java")
+        .arg("-cp")
+        .arg(&classes)
+        .arg("p.ViewAudit")
+        .output()
+        .unwrap();
+    assert!(
+        oracle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    let oracle_out = String::from_utf8(oracle.stdout).unwrap();
+    assert_eq!(
+        oracle_out.trim(),
+        "NullPointerException|NullPointerException|NullPointerException|NullPointerException|\
+NullPointerException|NullPointerException|NullPointerException|RET=false|\
+NullPointerException|NullPointerException|NullPointerException|NullPointerException|\
+NullPointerException|NullPointerException|NullPointerException|RET=false|\
+RET=false|RET=false|RET=false|RET=false",
+        "JDK 25 oracle drifted"
+    );
+
+    let mod_jar = |file: &str, id: &str, entry: &str| {
+        let p = work.0.join(file);
+        let meta = json!({
+            "schemaVersion": 1,
+            "id": id,
+            "version": "1.0",
+            "entrypoints": { "main": [entry] }
+        });
+        let files = vec![("p/ViewAudit.class", class(&classes, "p/ViewAudit.class"))];
+        fs::write(&p, jar(meta, files)).unwrap();
+        p
+    };
+
+    let null_jar = mod_jar(
+        "m2-nulls.jar",
+        "m2_nulls",
+        "p.ViewAudit::checkNullsAgainstOracle",
+    );
+    let report = launch(&rt, &[&null_jar], "main", true);
+    assert_eq!(report["verdict"], "ran-clean", "M2 null checks: {report}");
+    assert_eq!(
+        report["counted_calls"],
+        json!({}),
+        "M2 null checks: {report}"
+    );
+
+    for (file, id, entry) in [
+        (
+            "m2-ks-cls.jar",
+            "m2_ks_cls",
+            "p.ViewAudit::keySetGetClassCounted",
+        ),
+        (
+            "m2-vs-cls.jar",
+            "m2_vs_cls",
+            "p.ViewAudit::valuesGetClassCounted",
+        ),
+        (
+            "m2-es-cls.jar",
+            "m2_es_cls",
+            "p.ViewAudit::entrySetGetClassCounted",
+        ),
+    ] {
+        let j = mod_jar(file, id, entry);
+        let report = launch(&rt, &[&j], "main", true);
+        assert_eq!(report["verdict"], "refused", "{file}: {report}");
+        assert!(
+            report["counted_calls"]
+                .get("java/lang/Object#getClass()Ljava/lang/Class;")
+                .is_some(),
+            "{file}: expected Object#getClass counted: {report}"
+        );
+    }
+}
