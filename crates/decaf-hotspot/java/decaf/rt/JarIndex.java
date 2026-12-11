@@ -129,17 +129,20 @@ final class JarIndex {
     static JarIndex of(URL[] urls) {
         if (MODE.equals("off")) return null;
         try {
-            var order = new ArrayList<URL>();
-            var paths = new ArrayList<Path>();
-            var packages = new HashMap<String, List<Integer>>();
-            var scanned = new HashMap<Path, Scanned>();
-            var opened = new HashSet<String>();
-            var pending = new ArrayList<URL>(Arrays.asList(urls));
+            var order = new ArrayList<URL>(urls.length);
+            var paths = new ArrayList<Path>(urls.length);
+            var packages = new HashMap<String, List<Integer>>(2048);
+            var scanned = new HashMap<Path, Scanned>(urls.length * 2);
+            var opened = new HashSet<String>(urls.length * 2);
+            var pending = new java.util.ArrayDeque<URL>(urls.length);
+            for (URL u : urls) pending.addLast(u);
+            byte[] nameBuf = new byte[256];
             // URLClassPath keeps its unopened URLs in a stack: a jar's Class-Path URLs are pushed
             // in front of what was there, in their own order.
             while (!pending.isEmpty()) {
-                URL url = pending.remove(0);
-                if (!opened.add(noFragment(url))) continue;
+                URL url = pending.removeFirst();
+                String key = noFragment(url);
+                if (!opened.add(key)) continue;
                 if (!url.getProtocol().equals("file")) return null;
                 Path path;
                 try {
@@ -153,27 +156,38 @@ final class JarIndex {
                 if (!Files.exists(path)) {
                     // URLClassPath skips a jar it cannot open (and opens it again if a later
                     // URL names it, which fails the same way).
-                    opened.remove(noFragment(url));
+                    opened.remove(key);
                     continue;
                 }
                 if (order.size() == MAX_JARS) return null;
                 Path normalized = path.toAbsolutePath().normalize();
                 int position = order.size();
+                Integer boxedPos = position;
                 order.add(url);
                 paths.add(normalized);
                 List<URL> classPath;
                 try (var jar = new JarFile(path.toFile(), false)) {
                     var names = new CRC32();
                     long hash = Files.size(path);
+                    String lastPkg = null;
                     for (var entries = jar.entries(); entries.hasMoreElements();) {
                         var entry = entries.nextElement();
                         String name = entry.getName();
-                        add(packages, name, position);
-                        if (name.startsWith(VERSIONS)) {
-                            int slash = name.indexOf('/', VERSIONS.length());
-                            if (slash > 0) add(packages, name.substring(slash + 1), position);
+                        int slash = name.lastIndexOf('/');
+                        if (lastPkg == null || lastPkg.length() != slash + 1
+                                || !name.regionMatches(0, lastPkg, 0, slash + 1)) {
+                            lastPkg = slash < 0 ? "" : name.substring(0, slash + 1);
+                            addPackage(packages, lastPkg, boxedPos);
                         }
-                        names.update(name.getBytes(StandardCharsets.UTF_8));
+                        if (slash == name.length() - 1 && slash >= 0) {
+                            // A directory entry also answers its name without the slash (ZipFile.getEntry).
+                            addPackage(packages, packageOf(name.substring(0, slash)), boxedPos);
+                        }
+                        if (name.startsWith(VERSIONS)) {
+                            int vSlash = name.indexOf('/', VERSIONS.length());
+                            if (vSlash > 0) add(packages, name.substring(vSlash + 1), boxedPos);
+                        }
+                        nameBuf = updateCrcUtf8(names, name, nameBuf);
                         hash = hash * 31 + entry.getCrc();
                         hash = hash * 31 + entry.getSize();
                     }
@@ -185,10 +199,17 @@ final class JarIndex {
                     classPath = classPath(url, rawClassPath);
                 }
                 if (classPath == null) return null;
-                pending.addAll(0, classPath);
+                for (int i = classPath.size() - 1; i >= 0; i--) {
+                    pending.addFirst(classPath.get(i));
+                }
             }
             var frozen = new HashMap<String, int[]>(packages.size() * 2);
-            packages.forEach((pkg, list) -> frozen.put(pkg, list.stream().mapToInt(Integer::intValue).toArray()));
+            for (var entry : packages.entrySet()) {
+                List<Integer> list = entry.getValue();
+                int[] arr = new int[list.size()];
+                for (int i = 0; i < arr.length; i++) arr[i] = list.get(i);
+                frozen.put(entry.getKey(), arr);
+            }
             return new JarIndex(order, paths, frozen, scanned);
         } catch (IOException | RuntimeException unreadable) {
             return null;
@@ -204,15 +225,30 @@ final class JarIndex {
         return new String(text);
     }
 
-    private static void add(Map<String, List<Integer>> packages, String entry, int position) {
+    private static byte[] updateCrcUtf8(CRC32 crc, String name, byte[] buf) {
+        int len = name.length();
+        if (len > buf.length) buf = new byte[Math.max(len, buf.length * 2)];
+        for (int i = 0; i < len; i++) {
+            char c = name.charAt(i);
+            if (c >= 0x80) {
+                crc.update(name.getBytes(StandardCharsets.UTF_8));
+                return buf;
+            }
+            buf[i] = (byte) c;
+        }
+        crc.update(buf, 0, len);
+        return buf;
+    }
+
+    private static void add(Map<String, List<Integer>> packages, String entry, Integer position) {
         addPackage(packages, packageOf(entry), position);
         // A directory entry also answers its name without the slash (ZipFile.getEntry).
         if (entry.endsWith("/")) addPackage(packages, packageOf(entry.substring(0, entry.length() - 1)), position);
     }
 
-    private static void addPackage(Map<String, List<Integer>> packages, String pkg, int position) {
+    private static void addPackage(Map<String, List<Integer>> packages, String pkg, Integer position) {
         List<Integer> jars = packages.computeIfAbsent(pkg, k -> new ArrayList<>(1));
-        if (jars.isEmpty() || jars.get(jars.size() - 1) != position) jars.add(position);
+        if (jars.isEmpty() || !jars.get(jars.size() - 1).equals(position)) jars.add(position);
     }
 
     private static String packageOf(String name) {

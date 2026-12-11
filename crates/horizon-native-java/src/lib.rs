@@ -24477,7 +24477,7 @@ const PLATFORM_CLASS_ROOTS: &[&str] = &[
 ];
 
 /// Whether `name` belongs to a package the platform provides.
-fn is_platform_class(name: &str) -> bool {
+pub fn is_platform_class(name: &str) -> bool {
     PLATFORM_CLASS_ROOTS
         .iter()
         .any(|root| name.starts_with(root))
@@ -24693,17 +24693,94 @@ impl LinkedClassTable {
             self.link_services(jar);
             return Ok(0);
         }
+        let configs = jar.mixin_configs();
+        let has_configs = !configs.is_empty();
         // lazyparse: the jar's slots, shared, so linking parses nothing.
-        let added = self.link_slots(
-            id.clone(),
-            jar.classes
-                .slots()
-                .map(|(name, class)| (Arc::clone(name), class.clone())),
-        )?;
+        // Fast single-pass insert when `jar.classes` fits comfortably under `MAX_CLASSES`
+        // (unique keys from `jar.classes` avoid building a temporary Vec + FxHashMap and
+        // fold `in_mixin_config_jar` + `@Mixin` collection into the same BTreeMap lookup).
+        let (added, mixin_classes) = if self.class_count() + jar.classes.len() <= Self::MAX_CLASSES
+            && self.compact_classes.is_none()
+        {
+            if self.jars.contains(&id) {
+                return Err(NativeError::Metadata(format!(
+                    "linked jar {id} is already registered; register each jar once"
+                )));
+            }
+            if self.jars.len() + 1 > Self::MAX_JARS {
+                return Err(NativeError::Metadata(format!(
+                    "linked class table cannot hold more than {} jars",
+                    Self::MAX_JARS
+                )));
+            }
+            let mut added = 0usize;
+            let mut mixin_classes = BTreeSet::new();
+            for (name, class) in jar.classes.slots() {
+                if is_platform_class(name) {
+                    if has_configs {
+                        self.platform_mixin_config_classes.insert(name.to_string());
+                    }
+                    continue;
+                }
+                let entry = self.classes.entry(Arc::clone(name));
+                let linked = match entry {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        added += 1;
+                        let mut linked = LinkedClass::new(class.clone());
+                        linked.in_mixin_config_jar = has_configs;
+                        slot.insert(linked)
+                    }
+                    std::collections::btree_map::Entry::Occupied(slot) => {
+                        let linked = slot.into_mut();
+                        if has_configs {
+                            linked.in_mixin_config_jar = true;
+                        }
+                        linked
+                    }
+                };
+                if has_configs && linked.class.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR) {
+                    mixin_classes.insert(Arc::clone(name));
+                }
+            }
+            self.jars.insert(id.clone());
+            self.bump_cache_id();
+            (added, mixin_classes)
+        } else {
+            let added = self.link_slots(
+                id.clone(),
+                jar.classes
+                    .slots()
+                    .map(|(name, class)| (Arc::clone(name), class.clone())),
+            )?;
+            let mut mixin_classes = BTreeSet::new();
+            if has_configs {
+                for name in jar.classes.keys() {
+                    if let Some(entry) = self.classes.get_mut(&**name) {
+                        entry.in_mixin_config_jar = true;
+                        if entry.class.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR) {
+                            mixin_classes.insert(Arc::clone(name));
+                        }
+                    } else if self
+                        .compact_classes
+                        .as_mut()
+                        .is_some_and(|compact| compact.mark_in_mixin_config_jar(name))
+                    {
+                        if self
+                            .slot(name)
+                            .is_some_and(|slot| slot.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR))
+                        {
+                            mixin_classes.insert(Arc::clone(name));
+                        }
+                    } else {
+                        self.platform_mixin_config_classes.insert(name.to_string());
+                    }
+                }
+            }
+            (added, mixin_classes)
+        };
         self.link_resources_with_markers(&id, jar, use_jar_markers);
         self.link_services(jar);
-        let configs = jar.mixin_configs();
-        if !configs.is_empty() {
+        if has_configs {
             let has_plugins = configs.iter().any(|c| c.plugin.is_some());
             let (server_plugins, client_plugins) = if has_plugins {
                 (
@@ -24716,33 +24793,6 @@ impl LinkedClassTable {
                     mixin_plugins::ConfigPlugins::default(),
                 )
             };
-            for name in jar.classes.keys() {
-                if let Some(entry) = self.classes.get_mut(&**name) {
-                    entry.in_mixin_config_jar = true;
-                } else if self
-                    .compact_classes
-                    .as_mut()
-                    .is_some_and(|compact| compact.mark_in_mixin_config_jar(name))
-                {
-                    // Updated in-place on the compact table.
-                } else {
-                    self.platform_mixin_config_classes.insert(name.to_string());
-                }
-            }
-            // `LinkedMixinIndex::build` only consults `set.classes` for names that carry
-            // `@Mixin` on the winning (first-wins) class in this table. Because `link_slots`
-            // already locked in the winning class for every non-platform name in `jar`, keeping
-            // only those `@Mixin` names here is exact while avoiding a ~55k-entry BTreeSet at
-            // 200 mods.
-            let mixin_classes: BTreeSet<Arc<str>> = jar
-                .classes
-                .keys()
-                .filter(|name| {
-                    self.slot(name)
-                        .is_some_and(|slot| slot.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR))
-                })
-                .cloned()
-                .collect();
             self.mixin_configs.push(LinkedMixinConfigSet {
                 configs,
                 config_sides: jar.mixin_config_sides(),
@@ -24764,11 +24814,10 @@ impl LinkedClassTable {
         // Only service files are read: a jar keeps most payloads deflated
         // until first read (`jar_bytes`), and `link_service_file` ignores
         // every other name, so touching them would only inflate them.
-        for name in jar
-            .resources
-            .keys()
-            .filter(|name| name.starts_with("META-INF/services/"))
-        {
+        for (name, _) in jar.resources.range::<str, _>((
+            std::ops::Bound::Included("META-INF/services/"),
+            std::ops::Bound::Excluded("META-INF/services0"),
+        )) {
             if let Some(bytes) = jar.resource_bytes.get(name) {
                 self.link_service_file(name, bytes);
             }
@@ -64419,6 +64468,222 @@ mandatory = true
             table.jar_count(),
             1,
             "a jar whose classes are all platform still has its row"
+        );
+    }
+
+    #[test]
+    fn linked_jar_single_pass_precedence_and_mixin_slots() {
+        // Build two jars with overlapping classes where only jar2 carries a mixin config:
+        // - `m2/SharedPlain`: plain in jar1 (wins), annotated `@Mixin` in jar2 (shadowed).
+        //   Winning slot has no `@Mixin`, so `mixin_classes` must NOT contain `m2/SharedPlain`,
+        //   yet `in_mixin_config_jar` must be set to `true`.
+        // - `m2/SharedMixin`: annotated `@Mixin` in jar1 (wins), plain in jar2 (shadowed).
+        //   Winning slot HAS `@Mixin`, so `mixin_classes` MUST contain `m2/SharedMixin`.
+        // - `kotlin/m2/Helper` and `net/fabricmc/m2/Tool`: platform-rooted in jar2 -> skipped
+        //   from `classes`, recorded in `platform_mixin_config_classes`.
+        let make_mixin_cf = |name: &str, super_name: &str, with_mixin: bool| -> ClassFile {
+            let mut cf = ClassFile::parse(&weavable_class_bytes(name)).unwrap();
+            let data = Arc::make_mut(&mut cf.0);
+            data.super_name = super_name.into();
+            if with_mixin {
+                data.annotations.push(Annotation {
+                    descriptor: MIXIN_ANNOTATION_DESCRIPTOR.into(),
+                    values: AnnotationEntries::default(),
+                });
+            }
+            cf
+        };
+
+        let jar1 = NativeJar::from_classes([
+            make_mixin_cf("m2/SharedPlain", "m2/V1Super", false),
+            make_mixin_cf("m2/SharedMixin", "m2/V1Super", true),
+            make_mixin_cf("m2/Only1", "java/lang/Object", false),
+        ]);
+        let mut jar2 = NativeJar::from_classes([
+            make_mixin_cf("m2/SharedPlain", "m2/V2Super", true),
+            make_mixin_cf("m2/SharedMixin", "m2/V2Super", false),
+            make_mixin_cf("m2/Only2", "java/lang/Object", true),
+            make_mixin_cf("kotlin/m2/Helper", "java/lang/Object", false),
+            make_mixin_cf("net/fabricmc/m2/Tool", "java/lang/Object", false),
+        ]);
+        let cfg_bytes = br#"{"package":"m2","mixins":["SharedPlain","SharedMixin","Only2"]}"#;
+        jar2.resources.insert(
+            "m2.mixins.json".into(),
+            "jar-resource/m2.mixins.json".into(),
+        );
+        jar2.resource_bytes
+            .insert("m2.mixins.json".into(), ResourceBytes::from(&cfg_bytes[..]));
+        let fmj_bytes =
+            br#"{"schemaVersion":1,"id":"jar2","version":"1","mixins":["m2.mixins.json"]}"#;
+        jar2.resources.insert(
+            "fabric.mod.json".into(),
+            "jar-resource/fabric.mod.json".into(),
+        );
+        jar2.resource_bytes.insert(
+            "fabric.mod.json".into(),
+            ResourceBytes::from(&fmj_bytes[..]),
+        );
+        assert_eq!(jar2.mixin_configs().len(), 1);
+
+        let check_table = |table: &LinkedClassTable, label: &str| {
+            // First-wins across jars.
+            let plain = table.get("m2/SharedPlain").expect("SharedPlain linked");
+            assert_eq!(
+                plain.super_name, "m2/V1Super",
+                "{label}: jar1 must win m2/SharedPlain"
+            );
+            let mixed = table.get("m2/SharedMixin").expect("SharedMixin linked");
+            assert_eq!(
+                mixed.super_name, "m2/V1Super",
+                "{label}: jar1 must win m2/SharedMixin"
+            );
+            assert!(table.contains_key("m2/Only1"), "{label}");
+            assert!(table.contains_key("m2/Only2"), "{label}");
+            // `in_mixin_config_jar` is set on shadowed winning slots.
+            assert!(
+                table
+                    .classes
+                    .get("m2/SharedPlain")
+                    .unwrap()
+                    .in_mixin_config_jar,
+                "{label}: shadowed SharedPlain marked"
+            );
+            assert!(
+                table
+                    .classes
+                    .get("m2/SharedMixin")
+                    .unwrap()
+                    .in_mixin_config_jar,
+                "{label}: shadowed SharedMixin marked"
+            );
+            assert!(
+                !table.classes.get("m2/Only1").unwrap().in_mixin_config_jar,
+                "{label}: unshadowed Only1 stays unmarked"
+            );
+            // `mixin_classes` checks the WINNING slot's `@Mixin` annotation.
+            let cfg_set = table.mixin_configs.first().expect("mixin config set");
+            assert!(
+                !cfg_set.classes.contains("m2/SharedPlain"),
+                "{label}: winning slot has no @Mixin"
+            );
+            assert!(
+                cfg_set.classes.contains("m2/SharedMixin"),
+                "{label}: winning slot has @Mixin"
+            );
+            assert!(cfg_set.classes.contains("m2/Only2"), "{label}");
+            // Platform classes never enter `classes`, and go to `platform_mixin_config_classes`.
+            assert!(!table.contains_key("kotlin/m2/Helper"), "{label}");
+            assert!(!table.contains_key("net/fabricmc/m2/Tool"), "{label}");
+            assert!(
+                table
+                    .platform_mixin_config_classes
+                    .contains("kotlin/m2/Helper"),
+                "{label}"
+            );
+            assert!(
+                table
+                    .platform_mixin_config_classes
+                    .contains("net/fabricmc/m2/Tool"),
+                "{label}"
+            );
+        };
+
+        // 1) Fast single-pass path (`compact_classes.is_none()` and `class_count + len <= MAX_CLASSES`).
+        let mut fast = LinkedClassTable::default();
+        assert_eq!(fast.link_jar_with_markers("jar1", &jar1, true).unwrap(), 3);
+        assert_eq!(fast.link_jar_with_markers("jar2", &jar2, true).unwrap(), 1);
+        check_table(&fast, "fast-path");
+
+        // 2) Fallback `link_slots` path when `compact_classes.is_some()` produces the exact same
+        //    first-wins, `in_mixin_config_jar`, `mixin_classes`, and platform-class results.
+        let mut fallback = LinkedClassTable::default();
+        fallback.link_jar_with_markers("jar1", &jar1, true).unwrap();
+        // Put one dormant class into `compact_classes` so `link_jar_with_markers` takes the
+        // fallback `link_slots` branch for `jar2`.
+        let tmp_dir = scratch_root("m2-compact-fallback");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let tmp_jar = tmp_dir.join("pad.class");
+        let pad_bytes = weavable_class_bytes("m2/CompactPad");
+        std::fs::write(&tmp_jar, &pad_bytes).unwrap();
+        let source = Arc::new(jar_bytes::JarSource::open(&tmp_jar).unwrap());
+        let pad_slice = jar_bytes::FileSlice {
+            source,
+            offset: 0,
+            stored: pad_bytes.len() as u32,
+            len: pad_bytes.len() as u32,
+            crc32: 0,
+            deflated: false,
+        };
+        let mut cb = compact_linked::CompactClassesBuilder::with_capacity(1);
+        assert!(cb.try_push("m2/CompactPad", &pad_slice, false, true));
+        fallback.compact_classes = cb.finish();
+        assert!(fallback.compact_classes.is_some());
+        assert_eq!(
+            fallback.link_jar_with_markers("jar2", &jar2, true).unwrap(),
+            1
+        );
+        check_table(&fallback, "fallback-path");
+    }
+
+    #[test]
+    fn link_resources_with_markers_lockstep_merge_equivalence() {
+        let mut jar1 = NativeJar::default();
+        // Interleaved marker-only (`a.txt`, `c.txt`) and payload (`b.txt`, `d.txt`) entries.
+        jar1.resources.insert("a.txt".into(), "m-a1".into());
+        jar1.resources.insert("b.txt".into(), "m-b1".into());
+        jar1.resources.insert("c.txt".into(), "m-c1".into());
+        jar1.resources.insert("d.txt".into(), "m-d1".into());
+        jar1.resource_bytes
+            .insert("b.txt".into(), ResourceBytes::from(&b"b1"[..]));
+        jar1.resource_bytes
+            .insert("d.txt".into(), ResourceBytes::from(&b"d1"[..]));
+
+        let mut jar2 = NativeJar::default();
+        jar2.resources.insert("a.txt".into(), "m-a2".into());
+        jar2.resources.insert("b.txt".into(), "m-b2".into());
+        jar2.resources.insert("e.class".into(), "m-e".into());
+        jar2.resource_bytes
+            .insert("a.txt".into(), ResourceBytes::from(&b"a2"[..]));
+        jar2.resource_bytes
+            .insert("b.txt".into(), ResourceBytes::from(&b"b2"[..]));
+        jar2.resource_bytes
+            .insert("e.class".into(), ResourceBytes::from(&b"cls"[..]));
+
+        let mut table = LinkedClassTable::default();
+        table.link_resources_with_markers("jar1", &jar1, true);
+        table.link_resources_with_markers("jar2", &jar2, true);
+
+        // Earlier marker-only `a.txt` consumed by jar2's payload while preserving jar1's marker.
+        assert_eq!(table.resource_marker("a.txt"), Some("m-a1"));
+        assert_eq!(table.resource_payload("a.txt").as_deref(), Some(&b"a2"[..]));
+        assert!(!table.marker_only_resources.contains_key("a.txt"));
+        // Earlier payload `b.txt` wins over jar2's payload.
+        assert_eq!(table.resource_marker("b.txt"), Some("m-b1"));
+        assert_eq!(table.resource_payload("b.txt").as_deref(), Some(&b"b1"[..]));
+        // `c.txt` remains marker-only; `d.txt` keeps its payload.
+        assert_eq!(table.resource_marker("c.txt"), Some("m-c1"));
+        assert!(table.resource_payload("c.txt").is_none());
+        assert_eq!(table.resource_marker("d.txt"), Some("m-d1"));
+        assert_eq!(table.resource_payload("d.txt").as_deref(), Some(&b"d1"[..]));
+        // With `use_jar_markers = true`, `.class` payload is retained.
+        assert_eq!(table.resource_marker("e.class"), Some("m-e"));
+        assert_eq!(
+            table.resource_payload("e.class").as_deref(),
+            Some(&b"cls"[..])
+        );
+
+        // With `use_jar_markers = false`, `.class` payloads are skipped and others use synthetic markers.
+        let mut no_markers = LinkedClassTable::default();
+        no_markers.link_resources_with_markers("jar2", &jar2, false);
+        assert_eq!(no_markers.resource_marker("e.class"), None);
+        assert!(no_markers.resource_payload("e.class").is_none());
+        assert_eq!(
+            no_markers.resource_marker("a.txt"),
+            Some("resource-bytes/a.txt")
+        );
+        assert_eq!(
+            no_markers.resource_payload("a.txt").as_deref(),
+            Some(&b"a2"[..])
         );
     }
 

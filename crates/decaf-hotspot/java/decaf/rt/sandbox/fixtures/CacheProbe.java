@@ -7,6 +7,7 @@ import static java.lang.constant.ConstantDescs.CD_void;
 import decaf.rt.sandbox.ClassInputs;
 import decaf.rt.sandbox.RewriteCache;
 import java.lang.classfile.ClassFile;
+import java.lang.classfile.attribute.SourceFileAttribute;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.constant.ClassDesc;
@@ -22,7 +23,10 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
 import java.util.jar.JarOutputStream;
+import java.util.zip.CRC32;
+import java.util.zip.ZipEntry;
 
 public final class CacheProbe {
     // Realpack-r13: this fixture's loaders read an empty, headerless facts file, which is
@@ -166,6 +170,14 @@ public final class CacheProbe {
             if (!Arrays.equals(initial, transform(mod, facts, caller, 1))) {
                 throw new AssertionError("absent class-path entry must cache");
             }
+            // A nested jar extracted into a fresh per-launch temp directory with an absent
+            // Class-Path entry must still hit the warm cache across launches.
+            Path movedDir = Files.createDirectory(root.resolve("ephemeral-dir"));
+            Files.copy(dep, movedDir.resolve("dep.jar"));
+            Path movedMod = Files.copy(mod, movedDir.resolve("mod.jar"));
+            if (!Arrays.equals(initial, transform(movedMod, facts, caller, 1))) {
+                throw new AssertionError("absent class-path entry in new temp dir must hit warm cache");
+            }
             // Once that file exists, its bytes can decide a rewrite: the old entries no longer apply.
             byte[] unused = classFile.build(ClassDesc.of("cacheprobe.Unused"), cb -> {});
             makeJar(root.resolve("missing.jar"), null, "cacheprobe/Unused.class", unused);
@@ -293,6 +305,7 @@ public final class CacheProbe {
         try {
             checkNestedPidAndSameNameNoCollision(root);
             checkWovenVsUnwovenAndReleaseThenStore(root);
+            checkSpoofedCrcMisses(root);
             checkConcurrentForSource(root);
             checkLazyShimFieldsAndWeakParent(root);
             checkBigPackAndIntegrity(root);
@@ -831,6 +844,168 @@ public final class CacheProbe {
         }
         tempParent.close();
         return new WeakReference<?>[] {new WeakReference<>(tempParent), new WeakReference<>(idx)};
+    }
+
+    /**
+     * M1 regression: a jar that lies about a STORED entry's CRC in its zip headers keeps the exact
+     * same JarIndex fingerprint and .jarcache filename as v1 while delivering different class bytes.
+     * RewriteCache must hash the actual original class bytes on lookup and treat a mismatch as a
+     * miss, rewriting the new bytes rather than returning a stale UNCHANGED or rewritten entry.
+     */
+    private static void checkSpoofedCrcMisses(Path root) throws Exception {
+        Path dir = Files.createDirectories(root.resolve("spoof-crc"));
+        Path facts = Files.writeString(dir.resolve("facts"), "");
+        var cf = ClassFile.of();
+        ClassDesc victim = ClassDesc.of("spoof.Victim");
+        ClassDesc fileDesc = ClassDesc.of("java.io.File");
+        var methodType = MethodTypeDesc.of(CD_boolean, fileDesc);
+
+        byte[] benign0 = buildVictim(cf, victim, methodType, fileDesc, false, "A");
+        byte[] gated0 = buildVictim(cf, victim, methodType, fileDesc, true, "A");
+        int padBenign = Math.max(0, gated0.length - benign0.length);
+        int padGated = Math.max(0, benign0.length - gated0.length);
+        byte[] benign = buildVictim(cf, victim, methodType, fileDesc, false, "A".repeat(1 + padBenign));
+        byte[] gated = buildVictim(cf, victim, methodType, fileDesc, true, "A".repeat(1 + padGated));
+        if (benign.length != gated.length) {
+            throw new AssertionError("expected equal class lengths, got " + benign.length + " vs " + gated.length);
+        }
+
+        // 1) Warm the cache with benign v1 (stored as UNCHANGED).
+        Path v1 = dir.resolve("mod-v1.jar");
+        makeStoredJar(v1, "spoof/Victim.class", benign);
+        long v1Crc = crcOf(benign);
+        try (var l1 = new ModClassLoader(new String[] {v1.toString()}, facts.toString(),
+                CacheProbe.class.getClassLoader())) {
+            URL u = l1.findResource("spoof/Victim.class");
+            byte[] raw = readUrl(u);
+            byte[] out = l1.transform(raw, u);
+            if (l1.cacheHits != 0 || !Arrays.equals(out, benign)) {
+                throw new AssertionError("expected cold UNCHANGED pass-through for v1, hits=" + l1.cacheHits);
+            }
+        }
+        // Confirm normal warm hit on untouched v1.
+        try (var l1Warm = new ModClassLoader(new String[] {v1.toString()}, facts.toString(),
+                CacheProbe.class.getClassLoader())) {
+            URL u = l1Warm.findResource("spoof/Victim.class");
+            byte[] raw = readUrl(u);
+            byte[] out = l1Warm.transform(raw, u);
+            if (l1Warm.cacheHits != 1 || !Arrays.equals(out, benign)) {
+                throw new AssertionError("expected warm hit for untouched v1, hits=" + l1Warm.cacheHits);
+            }
+        }
+
+        // 2) Craft v2 with gated bytecode (calls File.exists) but spoof its zip CRC to v1's CRC.
+        // Same total file size, same entry size, same claimed CRC -> identical JarIndex fingerprint.
+        Path v2 = dir.resolve("mod-v2.jar");
+        makeStoredJar(v2, "spoof/Victim.class", gated);
+        patchZipCrc(v2, crcOf(gated), v1Crc);
+        if (Files.size(v2) != Files.size(v1)) {
+            throw new AssertionError("spoofed jar size must match v1: " + Files.size(v2) + " vs " + Files.size(v1));
+        }
+        try (var jf = new JarFile(v2.toFile(), false)) {
+            JarEntry entry = jf.getJarEntry("spoof/Victim.class");
+            if (entry.getCrc() != v1Crc || entry.getSize() != benign.length) {
+                throw new AssertionError("spoofed central-directory metadata mismatch");
+            }
+            byte[] readBack = jf.getInputStream(entry).readAllBytes();
+            if (!Arrays.equals(readBack, gated)) {
+                throw new AssertionError("expected STORED entry to deliver gated bytes despite spoofed CRC");
+            }
+        }
+        byte[] rewrittenGated;
+        try (var l2 = new ModClassLoader(new String[] {v2.toString()}, facts.toString(),
+                CacheProbe.class.getClassLoader())) {
+            URL u = l2.findResource("spoof/Victim.class");
+            byte[] raw = readUrl(u);
+            rewrittenGated = l2.transform(raw, u);
+            if (l2.cacheHits != 0) {
+                throw new AssertionError("spoofed-CRC v2 must miss the UNCHANGED cache entry, got hits=" + l2.cacheHits);
+            }
+            if (Arrays.equals(rewrittenGated, gated)) {
+                throw new AssertionError("spoofed-CRC v2 bypassed sandbox rewrite (File.exists left unrewritten)");
+            }
+        }
+
+        // 3) Reverse case: now the cache file holds rewrittenGated for (v1Crc). Loading v1 (benign)
+        // must also miss the rewritten entry rather than serving stale rewrittenGated bytes.
+        try (var l3 = new ModClassLoader(new String[] {v1.toString()}, facts.toString(),
+                CacheProbe.class.getClassLoader())) {
+            URL u = l3.findResource("spoof/Victim.class");
+            byte[] raw = readUrl(u);
+            byte[] out = l3.transform(raw, u);
+            if (l3.cacheHits != 0 || !Arrays.equals(out, benign)) {
+                throw new AssertionError("v1 after spoofed v2 must miss stale rewritten entry, hits=" + l3.cacheHits);
+            }
+        }
+    }
+
+    private static byte[] buildVictim(ClassFile cf, ClassDesc victim, MethodTypeDesc methodType,
+            ClassDesc fileDesc, boolean callExists, String sourceFile) {
+        return cf.build(victim, cb -> cb
+                .withFlags(ClassFile.ACC_PUBLIC)
+                .with(SourceFileAttribute.of(sourceFile))
+                .withMethodBody("check", methodType, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, code -> {
+                    if (callExists) {
+                        code.aload(0)
+                                .invokevirtual(fileDesc, "exists", MethodTypeDesc.of(CD_boolean))
+                                .ireturn();
+                    } else {
+                        code.iconst_0().ireturn();
+                    }
+                }));
+    }
+
+    private static long crcOf(byte[] bytes) {
+        var crc = new CRC32();
+        crc.update(bytes);
+        return crc.getValue();
+    }
+
+    private static byte[] readUrl(URL url) throws Exception {
+        try (var in = url.openStream()) {
+            return in.readAllBytes();
+        }
+    }
+
+    private static void makeStoredJar(Path file, String entryName, byte[] payload) throws Exception {
+        try (var jar = new JarOutputStream(Files.newOutputStream(file))) {
+            var entry = new JarEntry(entryName);
+            entry.setMethod(ZipEntry.STORED);
+            entry.setSize(payload.length);
+            entry.setCompressedSize(payload.length);
+            entry.setCrc(crcOf(payload));
+            entry.setTime(0L);
+            jar.putNextEntry(entry);
+            jar.write(payload);
+            jar.closeEntry();
+        }
+    }
+
+    /** Overwrite the 4-byte little-endian CRC32 in both Local File Header and Central Directory. */
+    private static void patchZipCrc(Path file, long oldCrc, long newCrc) throws Exception {
+        byte[] zip = Files.readAllBytes(file);
+        int patched = 0;
+        for (int i = 0; i + 30 <= zip.length; i++) {
+            int sig = (zip[i] & 0xFF) | ((zip[i + 1] & 0xFF) << 8)
+                    | ((zip[i + 2] & 0xFF) << 16) | ((zip[i + 3] & 0xFF) << 24);
+            int crcOff = sig == 0x04034b50 ? i + 14 : (sig == 0x02014b50 ? i + 16 : -1);
+            if (crcOff >= 0 && crcOff + 4 <= zip.length) {
+                long found = Integer.toUnsignedLong(
+                        (zip[crcOff] & 0xFF) | ((zip[crcOff + 1] & 0xFF) << 8)
+                        | ((zip[crcOff + 2] & 0xFF) << 16) | ((zip[crcOff + 3] & 0xFF) << 24));
+                if (found == oldCrc) {
+                    zip[crcOff] = (byte) (newCrc & 0xFF);
+                    zip[crcOff + 1] = (byte) ((newCrc >>> 8) & 0xFF);
+                    zip[crcOff + 2] = (byte) ((newCrc >>> 16) & 0xFF);
+                    zip[crcOff + 3] = (byte) ((newCrc >>> 24) & 0xFF);
+                    patched++;
+                }
+            }
+        }
+        if (patched != 2) {
+            throw new AssertionError("expected to patch 2 zip CRC headers (LFH + CDH), patched " + patched);
+        }
+        Files.write(file, zip);
     }
 
     private static void makeMultiJar(Path file, String[] names, byte[][] payloads) throws Exception {

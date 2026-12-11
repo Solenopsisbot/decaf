@@ -164,9 +164,12 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     let mut env = unsafe { attachment.raw_env() };
     // H6's natives. The bridge registers its own when the session opens.
     sandbox::register(&mut env)?;
+    crate::scale::bridge_prof::reset();
     // One bridge session for the whole load: the natives, the state and its teardown.
     let report = bridge::scope(&mut env, |env| -> Result<serde_json::Value, String> {
+        let t_bridge = Instant::now();
         let _session = bridge::install(bridge::State::try_new(host, facts)?);
+        let bridge_init_ms = ms(t_bridge);
 
         let t = Instant::now();
         let (mut open_ms, mut rss_after_open) = (0.0, (0, 0));
@@ -231,14 +234,22 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                 Err(e) => failures.push(format!("{kind} {}: {e}", entry.class)),
             }
         }
+        let t_ep_end = Instant::now();
         if let Some(plan) = &fabric {
             fabric::record_refused_loads(env, plan)?;
         }
         fabric::record_missing_loads(env)?;
+        let t_rel = Instant::now();
         env.call_static_method("decaf/rt/Driver", "releaseStartupCaches", "()V", &[])
             .map_err(|_| java_error(env))?;
+        let release_caches_ms = ms(t_rel);
+        let t_ver = Instant::now();
         bridge::verify_rewrite_cache(env)?;
+        let verify_cache_ms = ms(t_ver);
+        let t_trim = Instant::now();
         crate::scale::trim_malloc();
+        let trim_ms = ms(t_trim);
+        let post_entry_ms = ms(t_ep_end);
         let entry_ms = ms(t);
         let rss_after_entry = rss();
         if args.facts_json {
@@ -313,8 +324,15 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                 "lambdas_live": s.live_lambdas(),
                 "model_pins": s.model_pin_count(),
                 "timing": {
-                    "seed_ms": seed_ms, "real_select_ms": select_ms, "jvm_create_ms": create_ms, "load_and_entry_ms": entry_ms,
-                    "open_ms": open_ms, "total_ms": ms(t_all), "classes_transformed": transformed,
+                    "seed_ms": seed_ms, "real_select_ms": select_ms, "jvm_create_ms": create_ms,
+                    "bridge_init_ms": bridge_init_ms,
+                    "game_logging_ms": fabric.as_ref().map(|p| p.game_logging_ms),
+                    "load_and_entry_ms": entry_ms,
+                    "open_ms": open_ms, "post_entry_ms": post_entry_ms,
+                    "release_caches_ms": release_caches_ms,
+                    "verify_cache_ms": verify_cache_ms,
+                    "trim_ms": trim_ms,
+                    "total_ms": ms(t_all), "classes_transformed": transformed,
                     "resolve_steps": fabric.as_ref().map(|p| p.steps.json()),
                     // Scale-2: classes resolve left dormant, and how many were parsed again.
                     "linked_dormant": fabric.as_ref().map(|p| p.dormant),
