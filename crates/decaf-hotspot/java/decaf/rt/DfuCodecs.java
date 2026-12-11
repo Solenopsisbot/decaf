@@ -1,5 +1,12 @@
 package decaf.rt;
 
+import java.lang.classfile.ClassFile;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.ConstantDescs;
+import java.lang.constant.MethodTypeDesc;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
@@ -126,13 +133,13 @@ public final class DfuCodecs {
                 return true;
             }
             if (ENV_ATTR_MAP.equals(owner) && "CODEC_ONLY_POSITIONAL".equals(name)) {
+                if (Driver.loader == null) return false;
                 codecCls.getMethod("lazyInitialized", Supplier.class);
                 codecCls.getMethod("validate", Function.class);
                 return true;
             }
             if (ITEM_STACK_TEMPLATE.equals(owner) && "CODEC".equals(name)) {
-                codecCls.getMethod("xmap", Function.class, Function.class);
-                return true;
+                return isItemStackTemplateCodecAvailable(codecCls, parent);
             }
             if (COMPONENT_SERIALIZATION.equals(owner) && "CODEC".equals(name)) {
                 codecCls.getMethod("recursive", String.class, Function.class);
@@ -161,7 +168,11 @@ public final class DfuCodecs {
             ClassLoader parent = DfuCodecs.class.getClassLoader();
             Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
             if ("holderSetCodec".equals(kind)) {
-                return isShimCodecAvailable(HOLDER_SET_CODEC, codecCls, parent);
+                if (!isShimCodecAvailable(HOLDER_SET_CODEC, codecCls, parent)) return false;
+                codecCls.getMethod("listOf");
+                codecCls.getMethod("either", codecCls, codecCls);
+                codecCls.getMethod("xmap", Function.class, Function.class);
+                return true;
             }
             Class<?> dataResultCls = Class.forName("com.mojang.serialization.DataResult", true, parent);
             dataResultCls.getMethod("success", Object.class);
@@ -284,8 +295,7 @@ public final class DfuCodecs {
                         codecCls, ENV_ATTR_MAP, "CODEC_ONLY_POSITIONAL", "Lcom/mojang/serialization/Codec;");
             }
             if (ITEM_STACK_TEMPLATE.equals(owner) && "CODEC".equals(name)) {
-                return buildLazyXmappedCodec(
-                        codecCls, ITEM_STACK_TEMPLATE, "CODEC", "Lcom/mojang/serialization/Codec;");
+                return buildItemStackTemplateCodec(codecCls, dataResultCls, parent);
             }
             if (COMPONENT_SERIALIZATION.equals(owner) && "CODEC".equals(name)) {
                 return buildLazyRecursiveCodec(
@@ -297,7 +307,7 @@ public final class DfuCodecs {
             }
             if (INT_PROVIDERS.equals(owner)) {
                 return switch (name) {
-                    case "CODEC" -> buildIntProvidersCodec(codecCls, parent);
+                    case "CODEC" -> buildIntProvidersCodec(codecCls, dataResultCls, parent);
                     case "NON_NEGATIVE_CODEC" -> intProvidersCodec(0, Integer.MAX_VALUE);
                     case "POSITIVE_CODEC" -> intProvidersCodec(1, Integer.MAX_VALUE);
                     default -> null;
@@ -333,6 +343,10 @@ public final class DfuCodecs {
         Function<Object, Object> toId = (Function<Object, Object>) toIdObj;
 
         Function<Object, Object> to = id -> {
+            if (fromId == null) {
+                throw new NullPointerException(
+                        "Cannot invoke \"java.util.function.Function.apply(Object)\" because \"fromId\" is null");
+            }
             Object element = fromId.apply(id);
             if (element == null) {
                 Supplier<String> msg = () -> "Unknown element id: " + id;
@@ -341,6 +355,10 @@ public final class DfuCodecs {
             return invokeUnwrapped(drSuccess, null, element);
         };
         Function<Object, Object> from = element -> {
+            if (toId == null) {
+                throw new NullPointerException(
+                        "Cannot invoke \"java.util.function.Function.apply(Object)\" because \"toId\" is null");
+            }
             Object id = toId.apply(element);
             if (id == null) {
                 Supplier<String> msg = () -> "Element with unknown id: " + element;
@@ -367,6 +385,10 @@ public final class DfuCodecs {
         IntFunction<Object> fromInt = (IntFunction<Object>) fromIntObj;
 
         Function<Object, Object> to = raw -> {
+            if (fromInt == null) {
+                throw new NullPointerException(
+                        "Cannot invoke \"java.util.function.IntFunction.apply(int)\" because \"fromInt\" is null");
+            }
             Integer id = (Integer) raw;
             Object element = fromInt.apply(id.intValue());
             if (element == null) {
@@ -376,6 +398,10 @@ public final class DfuCodecs {
             return invokeUnwrapped(drSuccess, null, element);
         };
         Function<Object, Object> from = element -> {
+            if (toInt == null) {
+                throw new NullPointerException(
+                        "Cannot invoke \"java.util.function.ToIntFunction.applyAsInt(Object)\" because \"toInt\" is null");
+            }
             int id = toInt.applyAsInt(element);
             if (id == unknownId) {
                 Supplier<String> msg = () -> "Element with unknown id: " + element;
@@ -411,7 +437,7 @@ public final class DfuCodecs {
     /**
      * Exact MC 26.3 {@code Weighted.codec(Codec<E>)}: {@code codec(elementCodec.fieldOf("data"))}.
      */
-    public static Object weightedCodecFromCodec(Object elementCodec) throws Exception {
+    public static Object weightedCodecFromCodec(Object elementCodec) throws Throwable {
         if (elementCodec == null) {
             throw new NullPointerException(
                     "Cannot invoke \"com.mojang.serialization.Codec.fieldOf(String)\" because \"elementCodec\" is null");
@@ -427,7 +453,7 @@ public final class DfuCodecs {
      * Exact MC 26.3 {@code Weighted.codec(MapCodec<E>)}:
      * {@code RecordCodecBuilder.create(i -> i.group(elementCodec.forGetter(Weighted::value), ExtraCodecs.NON_NEGATIVE_INT.fieldOf("weight").forGetter(Weighted::weight)).apply(i, Weighted::new))}.
      */
-    public static Object weightedCodecFromMapCodec(Object elementCodec) throws Exception {
+    public static Object weightedCodecFromMapCodec(Object elementCodec) throws Throwable {
         if (elementCodec == null) {
             throw new NullPointerException(
                     "Cannot invoke \"com.mojang.serialization.MapCodec.forGetter(java.util.function.Function)\" because \"elementCodec\" is null");
@@ -460,8 +486,8 @@ public final class DfuCodecs {
 
         Function<Object, Object> getValue = raw -> invokeUnwrapped(valueMethod, weightedCls.cast(raw));
         Function<Object, Object> getWeight = raw -> invokeUnwrapped(weightMethod, weightedCls.cast(raw));
-        BiFunction<Object, Object, Object> makeWeighted = (val, weight) ->
-                newInstanceUnwrapped(ctor, val, ((Integer) weight).intValue());
+        BiFunction<Object, Object, Object> makeWeighted = ownerBiFunction(
+                WEIGHTED, (val, weight) -> newInstanceUnwrapped(ctor, val, ((Integer) weight).intValue()));
 
         Function<Object, Object> builder = instance -> {
             Object f1 = invokeUnwrapped(forGetter, elementCodec, getValue);
@@ -473,16 +499,40 @@ public final class DfuCodecs {
     }
 
     /**
-     * Allocates a fresh verified bare shim instance of {@code HolderSetCodec} for
-     * {@code RegistryCodecs.holderSet(...)} and {@code HolderSetCodec.create(...)}.
+     * Allocates a fresh verified bare shim instance of {@code HolderSetCodec} via Rust's
+     * {@code EXACT_SHIM_DFU_CODEC} gate, reproducing MC 26.3's eager calls into a mod-supplied
+     * {@code elementCodec}:
+     * <ul>
+     *   <li>{@code mode == 2} ({@code HolderSetCodec.create}): runs {@code elementCodec.listOf()}
+     *       (throwing the exact NPE on null) and, when {@code !disallowInline},
+     *       {@code Codec.either(list, elementCodec).xmap(id, id)} (which eagerly evaluates
+     *       {@code elementCodec.toString()}).</li>
+     *   <li>{@code mode == 1} ({@code RegistryCodecs.holderSet(key, elementCodec[, disallowInline])}):
+     *       when {@code !disallowInline && elementCodec != null}, evaluates
+     *       {@code elementCodec.toString()} (matching {@code RegistryFileCodec#toString}).</li>
+     *   <li>{@code mode == 0} ({@code RegistryCodecs.holderSet(key[, disallowInline])}): uses
+     *       {@code RegistryFixedCodec} internally with no mod-supplied {@code elementCodec}.</li>
+     * </ul>
      */
-    public static Object holderSetCodec(boolean requireElementCodec, Object elementCodec) throws Throwable {
-        if (requireElementCodec && elementCodec == null) {
-            throw new NullPointerException(
-                    "Cannot invoke \"com.mojang.serialization.Codec.listOf()\" because \"elementCodec\" is null");
-        }
+    public static Object holderSetCodec(int mode, Object elementCodec, boolean disallowInline) throws Throwable {
         ClassLoader parent = DfuCodecs.class.getClassLoader();
         Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
+        if (mode == 2) {
+            if (elementCodec == null) {
+                throw new NullPointerException(
+                        "Cannot invoke \"com.mojang.serialization.Codec.listOf()\" because \"elementCodec\" is null");
+            }
+            Method listOf = codecCls.getMethod("listOf");
+            Object listCodec = invokeUnwrapped(listOf, elementCodec);
+            if (!disallowInline) {
+                Method either = codecCls.getMethod("either", codecCls, codecCls);
+                Method xmap = codecCls.getMethod("xmap", Function.class, Function.class);
+                Object eitherCodec = invokeUnwrapped(either, null, listCodec, elementCodec);
+                invokeUnwrapped(xmap, eitherCodec, Function.identity(), Function.identity());
+            }
+        } else if (mode == 1 && !disallowInline && elementCodec != null) {
+            elementCodec.toString();
+        }
         return allocateShimCodec(HOLDER_SET_CODEC, codecCls, parent);
     }
 
@@ -490,10 +540,11 @@ public final class DfuCodecs {
      * Exact MC 26.3 {@code IntProviders.codec(int, int)}:
      * {@code validateCodec(minInclusive, maxInclusive, IntProviders.CODEC)}.
      */
-    public static Object intProvidersCodec(int minInclusive, int maxInclusive) throws Exception {
+    public static Object intProvidersCodec(int minInclusive, int maxInclusive) throws Throwable {
         ClassLoader parent = DfuCodecs.class.getClassLoader();
         Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
-        Object base = buildIntProvidersCodec(codecCls, parent);
+        Class<?> dataResultCls = Class.forName("com.mojang.serialization.DataResult", true, parent);
+        Object base = buildIntProvidersCodec(codecCls, dataResultCls, parent);
         return intProvidersValidateCodec(minInclusive, maxInclusive, base);
     }
 
@@ -542,8 +593,22 @@ public final class DfuCodecs {
         return invokeUnwrapped(validate, codec, checker);
     }
 
-    private static boolean isIntProvidersCodecAvailable(Class<?> codecCls, ClassLoader parent) throws Exception {
+    private static boolean isRegistryByNameLazyAvailable(Class<?> codecCls, ClassLoader parent) throws Exception {
         if (Driver.loader == null) return false;
+        Class<?> idCls = Driver.classFor("net/minecraft/resources/Identifier");
+        if (idCls == null) return false;
+        idCls.getMethod("parse", String.class);
+        codecCls.getField("STRING");
+        codecCls.getMethod("comapFlatMap", Function.class, Function.class);
+        codecCls.getMethod("stable");
+        codecCls.getMethod("flatComapMap", Function.class, Function.class);
+        Class<?> resultFnCls = Class.forName("com.mojang.serialization.Codec$ResultFunction", true, parent);
+        codecCls.getMethod("mapResult", resultFnCls);
+        return true;
+    }
+
+    private static boolean isIntProvidersCodecAvailable(Class<?> codecCls, ClassLoader parent) throws Exception {
+        if (!isRegistryByNameLazyAvailable(codecCls, parent)) return false;
         Class<?> ipCls = Driver.classFor(INT_PROVIDER);
         Class<?> ciCls = Driver.classFor(CONSTANT_INT);
         if (ipCls == null || ciCls == null) return false;
@@ -553,6 +618,7 @@ public final class DfuCodecs {
         ciCls.getMethod("value");
         codecCls.getField("INT");
         codecCls.getMethod("either", codecCls, codecCls);
+        codecCls.getMethod("dispatch", Function.class, Function.class);
         codecCls.getMethod("xmap", Function.class, Function.class);
         codecCls.getMethod("validate", Function.class);
         Class<?> eitherCls = Class.forName("com.mojang.datafixers.util.Either", true, parent);
@@ -562,13 +628,77 @@ public final class DfuCodecs {
         return true;
     }
 
+    private static boolean isItemStackTemplateCodecAvailable(Class<?> codecCls, ClassLoader parent) throws Exception {
+        if (!isRegistryByNameLazyAvailable(codecCls, parent)) return false;
+        codecCls.getField("INT");
+        codecCls.getMethod("validate", Function.class);
+        codecCls.getMethod("flatXmap", Function.class, Function.class);
+        codecCls.getMethod("xmap", Function.class, Function.class);
+        codecCls.getMethod("fieldOf", String.class);
+        codecCls.getMethod("optionalFieldOf", String.class, Object.class);
+        codecCls.getMethod("dispatchedMap", codecCls, Function.class);
+        codecCls.getMethod("either", codecCls, codecCls);
+        Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+        mapCodecCls.getMethod("codec");
+        requireRecordCodecBuilderP3(parent);
+        return true;
+    }
+
+    /**
+     * Builds the exact MC 26.3 {@code Registry.byNameCodec()} / {@code holderByNameCodec()} DFU
+     * wrapper chain ({@code Identifier.CODEC.comapFlatMap(...).mapResult(WithLifecycle[Registry$$Lambda ...]).flatComapMap(...)})
+     * whose decode/encode callbacks count and refuse {@code owner#name desc}.
+     */
+    private static Object buildRegistryByNameLazyCodec(
+            Class<?> codecCls,
+            Class<?> dataResultCls,
+            ClassLoader parent,
+            String owner,
+            String name,
+            String desc) throws Throwable {
+        Object idCodec = buildIdentifierCodec(codecCls, dataResultCls);
+        if (idCodec == null) return null;
+        Method comapFlatMap = codecCls.getMethod("comapFlatMap", Function.class, Function.class);
+        Method flatComapMap = codecCls.getMethod("flatComapMap", Function.class, Function.class);
+        Class<?> resultFnCls = Class.forName("com.mojang.serialization.Codec$ResultFunction", true, parent);
+        Method mapResult = codecCls.getMethod("mapResult", resultFnCls);
+
+        Function<Object, Object> refuseDecode = raw -> {
+            throw Bridge.countAndRefuse(owner, name, desc, "com/mojang/serialization/Decoder#decode");
+        };
+        Function<Object, Object> refuseEncode = raw -> {
+            throw Bridge.countAndRefuse(owner, name, desc, "com/mojang/serialization/Encoder#encode");
+        };
+        Function<Object, Object> regLc = ownerFunction("net/minecraft/core/Registry", refuseDecode);
+        InvocationHandler withLcHandler = (proxy, method, args) -> {
+            String mn = method.getName();
+            if ("toString".equals(mn) && method.getParameterCount() == 0) {
+                return "WithLifecycle[" + regLc + " " + regLc + "]";
+            }
+            if ("equals".equals(mn) && method.getParameterCount() == 1) {
+                return proxy == args[0];
+            }
+            if ("hashCode".equals(mn) && method.getParameterCount() == 0) {
+                return System.identityHashCode(proxy);
+            }
+            throw Bridge.countAndRefuse(owner, name, desc, "com/mojang/serialization/Codec$ResultFunction#" + mn);
+        };
+        Object withLifecycle = Proxy.newProxyInstance(
+                resultFnCls.getClassLoader(), new Class<?>[] {resultFnCls}, withLcHandler);
+        Object refCodec = invokeUnwrapped(comapFlatMap, idCodec, refuseDecode, refuseEncode);
+        Object lcCodec = invokeUnwrapped(mapResult, refCodec, withLifecycle);
+        return invokeUnwrapped(flatComapMap, lcCodec, refuseDecode, refuseEncode);
+    }
+
     /**
      * Exact MC 26.3 {@code IntProviders.CODEC}:
-     * {@code Codec.either(Codec.INT, dispatch).xmap(e -> e.map(ConstantInt::of, id), p -> p instanceof ConstantInt c ? left(c.value()) : right(p))}.
-     * Non-constant dispatch decode/encode hits the lazy-refusing leaf and counts+refuses
-     * {@code IntProviders#CODEC}.
+     * {@code Codec.either(Codec.INT, BuiltInRegistries.INT_PROVIDER_TYPE.byNameCodec().dispatch(...)).xmap(...)}.
+     * Produces the exact MC 26.3 {@code Codec$2} and {@code toString()} shape (including
+     * {@code Registry$$Lambda} and {@code java.util.function.Function$$Lambda}); non-constant
+     * registry lookup/encode counts and refuses {@code IntProviders#CODEC}.
      */
-    private static Object buildIntProvidersCodec(Class<?> codecCls, ClassLoader parent) throws Exception {
+    private static Object buildIntProvidersCodec(
+            Class<?> codecCls, Class<?> dataResultCls, ClassLoader parent) throws Throwable {
         Class<?> ciCls = Driver.classFor(CONSTANT_INT);
         if (ciCls == null) return null;
         Method ciOf = ciCls.getMethod("of", int.class);
@@ -579,31 +709,116 @@ public final class DfuCodecs {
         Method eitherMap = eitherCls.getMethod("map", Function.class, Function.class);
         Object intCodec = codecCls.getField("INT").get(null);
         Method codecEither = codecCls.getMethod("either", codecCls, codecCls);
+        Method dispatch = codecCls.getMethod("dispatch", Function.class, Function.class);
         Method xmap = codecCls.getMethod("xmap", Function.class, Function.class);
 
-        boolean[] building = {true};
-        try {
-            Object dispatchLeaf = lazyRefusingCodec(
-                    codecCls,
-                    INT_PROVIDERS,
+        Object byName = buildRegistryByNameLazyCodec(
+                codecCls, dataResultCls, parent, INT_PROVIDERS, "CODEC", "Lcom/mojang/serialization/Codec;");
+        if (byName == null) return null;
+        Function<Object, Object> refuseDispatch = raw -> {
+            throw Bridge.countAndRefuse(
+                    INT_PROVIDERS, "CODEC", "Lcom/mojang/serialization/Codec;", "com/mojang/serialization/Codec#dispatch");
+        };
+        Object dispatchCodec = invokeUnwrapped(dispatch, byName, refuseDispatch, refuseDispatch);
+        Object eitherCodec = invokeUnwrapped(codecEither, null, intCodec, dispatchCodec);
+        Function<Object, Object> makeConst = i -> invokeUnwrapped(ciOf, null, ((Integer) i).intValue());
+        Function<Object, Object> toProvider = e -> invokeUnwrapped(eitherMap, e, makeConst, Function.identity());
+        Function<Object, Object> fromProvider = p -> {
+            if (ciCls.isInstance(p)) {
+                Object v = invokeUnwrapped(ciValue, p);
+                return invokeUnwrapped(eitherLeft, null, v);
+            }
+            return invokeUnwrapped(eitherRight, null, p);
+        };
+        return invokeUnwrapped(xmap, eitherCodec, toProvider, fromProvider);
+    }
+
+    /**
+     * Exact MC 26.3 {@code ItemStackTemplate.CODEC}:
+     * {@code Codec.withAlternative(MAP_CODEC.codec(), Item.CODEC, ItemStackTemplate::new)}.
+     * Produces the exact MC 26.3 {@code Codec$2} and {@code toString()} shape
+     * ({@code EitherCodec[first=RecordCodec[UnitDecoder[ItemStackTemplate$$Lambda/...] * Field[id: ...] * OptionalFieldCodec[count: ...] * OptionalFieldCodec[components: DispatchedMapCodec[... DataComponentPatch$$Lambda/...]]], second=...][xmapped]})
+     * while counting and refusing {@code ItemStackTemplate#CODEC} on decode/encode.
+     */
+    private static Object buildItemStackTemplateCodec(
+            Class<?> codecCls, Class<?> dataResultCls, ClassLoader parent) throws Throwable {
+        Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+        Class<?> rcbCls = Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder", true, parent);
+        Class<?> instCls = Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder$Instance", true, parent);
+        Class<?> appCls = Class.forName("com.mojang.datafixers.kinds.App", true, parent);
+        Class<?> applicativeCls = Class.forName("com.mojang.datafixers.kinds.Applicative", true, parent);
+        Class<?> p3Cls = Class.forName("com.mojang.datafixers.Products$P3", true, parent);
+        Class<?> fn3Cls = Class.forName("com.mojang.datafixers.util.Function3", true, parent);
+
+        Method validate = codecCls.getMethod("validate", Function.class);
+        Method flatXmap = codecCls.getMethod("flatXmap", Function.class, Function.class);
+        Method xmap = codecCls.getMethod("xmap", Function.class, Function.class);
+        Method fieldOf = codecCls.getMethod("fieldOf", String.class);
+        Method optFieldOf = codecCls.getMethod("optionalFieldOf", String.class, Object.class);
+        Method dispatchedMap = codecCls.getMethod("dispatchedMap", codecCls, Function.class);
+        Method codecEither = codecCls.getMethod("either", codecCls, codecCls);
+        Method mapToCodec = mapCodecCls.getMethod("codec");
+        Method forGetter = mapCodecCls.getMethod("forGetter", Function.class);
+        Method rcbMapCodec = rcbCls.getMethod("mapCodec", Function.class);
+        Method instGroup = instCls.getMethod("group", appCls, appCls, appCls);
+        Method p3Apply = p3Cls.getMethod("apply", applicativeCls, fn3Cls);
+
+        Function<Object, Object> refuseDecode = raw -> {
+            throw Bridge.countAndRefuse(
+                    ITEM_STACK_TEMPLATE,
                     "CODEC",
                     "Lcom/mojang/serialization/Codec;",
-                    building,
-                    "KeyDispatchCodec[IntProviderType]");
-            Object eitherCodec = invokeUnwrapped(codecEither, null, intCodec, dispatchLeaf);
-            Function<Object, Object> makeConst = i -> invokeUnwrapped(ciOf, null, ((Integer) i).intValue());
-            Function<Object, Object> toProvider = e -> invokeUnwrapped(eitherMap, e, makeConst, Function.identity());
-            Function<Object, Object> fromProvider = p -> {
-                if (ciCls.isInstance(p)) {
-                    Object v = invokeUnwrapped(ciValue, p);
-                    return invokeUnwrapped(eitherLeft, null, v);
-                }
-                return invokeUnwrapped(eitherRight, null, p);
-            };
-            return invokeUnwrapped(xmap, eitherCodec, toProvider, fromProvider);
-        } finally {
-            building[0] = false;
-        }
+                    "com/mojang/serialization/Decoder#decode");
+        };
+        Function<Object, Object> refuseEncode = raw -> {
+            throw Bridge.countAndRefuse(
+                    ITEM_STACK_TEMPLATE,
+                    "CODEC",
+                    "Lcom/mojang/serialization/Codec;",
+                    "com/mojang/serialization/Encoder#encode");
+        };
+
+        Object holderByName = buildRegistryByNameLazyCodec(
+                codecCls,
+                dataResultCls,
+                parent,
+                ITEM_STACK_TEMPLATE,
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;");
+        if (holderByName == null) return null;
+        Object itemCodec = invokeUnwrapped(validate, holderByName, refuseDecode);
+
+        Object countCodec = boundedIntCodec(
+                codecCls, dataResultCls, 1, 99, "Value must be within range [1;99]: ");
+        Object idField = invokeUnwrapped(fieldOf, itemCodec, "id");
+        Object countField = invokeUnwrapped(optFieldOf, countCodec, "count", Integer.valueOf(1));
+
+        Object stringCodec = codecCls.getField("STRING").get(null);
+        Object patchKeyCodec = invokeUnwrapped(flatXmap, stringCodec, refuseDecode, refuseEncode);
+        Function<Object, Object> valueCodecFn = ownerFunction(
+                "net/minecraft/core/component/DataComponentPatch", refuseDecode);
+        Object rawPatchCodec = invokeUnwrapped(dispatchedMap, null, patchKeyCodec, valueCodecFn);
+        Object patchCodec = invokeUnwrapped(xmap, rawPatchCodec, refuseDecode, refuseEncode);
+        Object componentsField = invokeUnwrapped(optFieldOf, patchCodec, "components", new Object());
+
+        Object ctorFn3 = ownerFunction3(ITEM_STACK_TEMPLATE, () -> {
+            throw Bridge.countAndRefuse(
+                    ITEM_STACK_TEMPLATE,
+                    "CODEC",
+                    "Lcom/mojang/serialization/Codec;",
+                    "com/mojang/serialization/Decoder#decode");
+        });
+        Function<Object, Object> builder = instance -> {
+            Object f1 = invokeUnwrapped(forGetter, idField, refuseEncode);
+            Object f2 = invokeUnwrapped(forGetter, countField, refuseEncode);
+            Object f3 = invokeUnwrapped(forGetter, componentsField, refuseEncode);
+            Object p3 = invokeUnwrapped(instGroup, instance, f1, f2, f3);
+            return invokeUnwrapped(p3Apply, p3, instance, ctorFn3);
+        };
+        Object mapCodec = invokeUnwrapped(rcbMapCodec, null, builder);
+        Object primaryCodec = invokeUnwrapped(mapToCodec, mapCodec);
+        Object eitherCodec = invokeUnwrapped(codecEither, null, primaryCodec, itemCodec);
+        return invokeUnwrapped(xmap, eitherCodec, refuseDecode, refuseEncode);
     }
 
     /**
@@ -747,7 +962,7 @@ public final class DfuCodecs {
      * Exact MC 26.3 {@code Recipe$CommonInfo.MAP_CODEC}:
      * {@code RecordCodecBuilder.mapCodec(i -> i.group(Codec.BOOL.optionalFieldOf("show_notification", true).forGetter(CommonInfo::showNotification)).apply(i, CommonInfo::new))}.
      */
-    private static Object buildCommonInfoMapCodec(Class<?> codecCls, ClassLoader parent) throws Exception {
+    private static Object buildCommonInfoMapCodec(Class<?> codecCls, ClassLoader parent) throws Throwable {
         if (Driver.loader == null) return null;
         Class<?> ciCls = Driver.classFor(COMMON_INFO);
         if (ciCls == null) return null;
@@ -770,7 +985,8 @@ public final class DfuCodecs {
 
         Object showNotifField = invokeUnwrapped(optFieldOf, boolCodec, "show_notification", Boolean.TRUE);
         Function<Object, Object> getter = raw -> invokeUnwrapped(showNotification, ciCls.cast(raw));
-        Function<Object, Object> maker = raw -> newInstanceUnwrapped(ctor, ((Boolean) raw).booleanValue());
+        Function<Object, Object> maker = ownerFunction(
+                COMMON_INFO, raw -> newInstanceUnwrapped(ctor, ((Boolean) raw).booleanValue()));
 
         Function<Object, Object> builder = instance -> {
             Object f1 = invokeUnwrapped(forGetter, showNotifField, getter);
@@ -830,9 +1046,9 @@ public final class DfuCodecs {
         boolean[] building = {true};
         try {
             Object typeLeaf = lazyRefusingCodec(
-                    codecCls, SPAWNER_DATA, "CODEC", "Lcom/mojang/serialization/MapCodec;", building, null);
+                    codecCls, SPAWNER_DATA, "CODEC", "Lcom/mojang/serialization/MapCodec;", building);
             Object countLeaf = lazyRefusingCodec(
-                    codecCls, SPAWNER_DATA, "CODEC", "Lcom/mojang/serialization/MapCodec;", building, null);
+                    codecCls, SPAWNER_DATA, "CODEC", "Lcom/mojang/serialization/MapCodec;", building);
             Object typeField = invokeUnwrapped(fieldOf, typeLeaf, "type");
             Object countField = invokeUnwrapped(fieldOf, countLeaf, "count");
             Function<Object, Object> refuseGet = raw -> {
@@ -862,37 +1078,23 @@ public final class DfuCodecs {
     }
 
     /**
-     * Exact {@code Codec$2} via {@code Codec.lazyInitialized(...).validate(...)} matching MC 26.3's
-     * {@code EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL}; every {@code decode} or {@code encode}
-     * hits the lazy-refusing leaf and counts+refuses {@code owner#name desc}.
+     * Exact {@code Codec$2} via {@code Codec.lazyInitialized(ownerSupplier).validate(...)}
+     * matching MC 26.3's {@code EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL}; produces exact
+     * {@code RecursiveCodec[net.minecraft.world.attribute.EnvironmentAttributeMap$$Lambda/0x...@...][flatXmapped]}
+     * while counting and refusing {@code owner#name desc} on decode/encode.
      */
     private static Object buildLazyValidatedCodec(
-            Class<?> codecCls, String owner, String name, String desc) throws Exception {
+            Class<?> codecCls, String owner, String name, String desc) throws Throwable {
         Method lazyInit = codecCls.getMethod("lazyInitialized", Supplier.class);
         Method validate = codecCls.getMethod("validate", Function.class);
         boolean[] closed = {false};
-        Supplier<Object> supplier = () -> lazyRefusingCodec(codecCls, owner, name, desc, closed, null);
+        Supplier<Object> supplier = ownerSupplier(
+                owner, () -> lazyRefusingCodec(codecCls, owner, name, desc, closed));
         Object lazy = invokeUnwrapped(lazyInit, null, supplier);
         Function<Object, Object> refuse = raw -> {
             throw Bridge.countAndRefuse(owner, name, desc, "com/mojang/serialization/Codec#validate");
         };
         return invokeUnwrapped(validate, lazy, refuse);
-    }
-
-    /**
-     * Exact {@code Codec$2} via {@code leaf.xmap(...)} where every {@code decode} or {@code encode}
-     * hits the lazy-refusing leaf and counts+refuses {@code owner#name desc}.
-     */
-    private static Object buildLazyXmappedCodec(
-            Class<?> codecCls, String owner, String name, String desc) throws Exception {
-        Method xmap = codecCls.getMethod("xmap", Function.class, Function.class);
-        boolean[] building = {true};
-        try {
-            Object leaf = lazyRefusingCodec(codecCls, owner, name, desc, building, owner + "#" + name);
-            return invokeUnwrapped(xmap, leaf, Function.identity(), Function.identity());
-        } finally {
-            building[0] = false;
-        }
     }
 
     /**
@@ -904,7 +1106,7 @@ public final class DfuCodecs {
             Class<?> codecCls, String recursiveName, String owner, String name, String desc) throws Exception {
         Method recursive = codecCls.getMethod("recursive", String.class, Function.class);
         boolean[] closed = {false};
-        Function<Object, Object> factory = self -> lazyRefusingCodec(codecCls, owner, name, desc, closed, null);
+        Function<Object, Object> factory = self -> lazyRefusingCodec(codecCls, owner, name, desc, closed);
         return invokeUnwrapped(recursive, null, recursiveName, factory);
     }
 
@@ -912,21 +1114,17 @@ public final class DfuCodecs {
      * Dynamic-proxy {@code Codec} leaf that only allows DFU combinator construction while
      * {@code building[0]} is {@code true}; every other call (including {@code decode}, {@code encode},
      * {@code toString}, {@code equals}, {@code hashCode}) records the counted host call for
-     * {@code owner#name desc} and throws {@link Refused}.
+     * {@code owner#name desc} and throws {@link Refused}. Never invents {@code toString()} text.
      */
     private static Object lazyRefusingCodec(
             Class<?> codecCls,
             String owner,
             String name,
             String desc,
-            boolean[] building,
-            String buildingToString) {
+            boolean[] building) {
         InvocationHandler handler = (proxy, method, args) -> {
             if (building[0]) {
                 String mn = method.getName();
-                if ("toString".equals(mn) && method.getParameterCount() == 0 && buildingToString != null) {
-                    return buildingToString;
-                }
                 if (method.isDefault()
                         && ("validate".equals(mn)
                                 || "xmap".equals(mn)
@@ -945,6 +1143,149 @@ public final class DfuCodecs {
             throw Bridge.countAndRefuse(owner, name, desc, site);
         };
         return Proxy.newProxyInstance(codecCls.getClassLoader(), new Class<?>[] {codecCls}, handler);
+    }
+
+    // ---- Owner-named hidden lambda generators (exact Owner$$Lambda/0x...@hash toString) ----
+
+    private static MethodHandles.Lookup ownerPackageLookup(String ownerInternal) throws Throwable {
+        if (Driver.loader == null) {
+            throw new IllegalStateException("Driver.loader is null");
+        }
+        int slash = ownerInternal.lastIndexOf('/');
+        String pkg = slash > 0 ? ownerInternal.substring(0, slash) : "";
+        return Driver.loader.packageLookup(pkg);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Function<Object, Object> ownerFunction(
+            String ownerInternal, Function<Object, Object> delegate) throws Throwable {
+        MethodHandles.Lookup pkgLookup = ownerPackageLookup(ownerInternal);
+        ClassDesc selfDesc = ClassDesc.ofInternalName(ownerInternal + "$$Lambda");
+        ClassDesc fnDesc = ClassDesc.of("java.util.function.Function");
+        ClassDesc objDesc = ConstantDescs.CD_Object;
+        byte[] bytes = ClassFile.of().build(selfDesc, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL | ClassFile.ACC_SUPER | ClassFile.ACC_SYNTHETIC);
+            cb.withInterfaceSymbols(fnDesc);
+            cb.withField("delegate", fnDesc, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, fnDesc), ClassFile.ACC_PUBLIC, mb -> {
+                mb.aload(0);
+                mb.invokespecial(objDesc, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void));
+                mb.aload(0);
+                mb.aload(1);
+                mb.putfield(selfDesc, "delegate", fnDesc);
+                mb.return_();
+            });
+            cb.withMethodBody("apply", MethodTypeDesc.of(objDesc, objDesc), ClassFile.ACC_PUBLIC, mb -> {
+                mb.aload(0);
+                mb.getfield(selfDesc, "delegate", fnDesc);
+                mb.aload(1);
+                mb.invokeinterface(fnDesc, "apply", MethodTypeDesc.of(objDesc, objDesc));
+                mb.areturn();
+            });
+        });
+        MethodHandles.Lookup hidden = pkgLookup.defineHiddenClass(bytes, false);
+        MethodHandle ctor = hidden.findConstructor(hidden.lookupClass(), MethodType.methodType(void.class, Function.class));
+        return (Function<Object, Object>) ctor.invoke(delegate);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static BiFunction<Object, Object, Object> ownerBiFunction(
+            String ownerInternal, BiFunction<Object, Object, Object> delegate) throws Throwable {
+        MethodHandles.Lookup pkgLookup = ownerPackageLookup(ownerInternal);
+        ClassDesc selfDesc = ClassDesc.ofInternalName(ownerInternal + "$$Lambda");
+        ClassDesc fnDesc = ClassDesc.of("java.util.function.BiFunction");
+        ClassDesc objDesc = ConstantDescs.CD_Object;
+        byte[] bytes = ClassFile.of().build(selfDesc, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL | ClassFile.ACC_SUPER | ClassFile.ACC_SYNTHETIC);
+            cb.withInterfaceSymbols(fnDesc);
+            cb.withField("delegate", fnDesc, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, fnDesc), ClassFile.ACC_PUBLIC, mb -> {
+                mb.aload(0);
+                mb.invokespecial(objDesc, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void));
+                mb.aload(0);
+                mb.aload(1);
+                mb.putfield(selfDesc, "delegate", fnDesc);
+                mb.return_();
+            });
+            cb.withMethodBody("apply", MethodTypeDesc.of(objDesc, objDesc, objDesc), ClassFile.ACC_PUBLIC, mb -> {
+                mb.aload(0);
+                mb.getfield(selfDesc, "delegate", fnDesc);
+                mb.aload(1);
+                mb.aload(2);
+                mb.invokeinterface(fnDesc, "apply", MethodTypeDesc.of(objDesc, objDesc, objDesc));
+                mb.areturn();
+            });
+        });
+        MethodHandles.Lookup hidden = pkgLookup.defineHiddenClass(bytes, false);
+        MethodHandle ctor = hidden.findConstructor(
+                hidden.lookupClass(), MethodType.methodType(void.class, BiFunction.class));
+        return (BiFunction<Object, Object, Object>) ctor.invoke(delegate);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Supplier<Object> ownerSupplier(
+            String ownerInternal, Supplier<Object> delegate) throws Throwable {
+        MethodHandles.Lookup pkgLookup = ownerPackageLookup(ownerInternal);
+        ClassDesc selfDesc = ClassDesc.ofInternalName(ownerInternal + "$$Lambda");
+        ClassDesc supDesc = ClassDesc.of("java.util.function.Supplier");
+        ClassDesc objDesc = ConstantDescs.CD_Object;
+        byte[] bytes = ClassFile.of().build(selfDesc, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL | ClassFile.ACC_SUPER | ClassFile.ACC_SYNTHETIC);
+            cb.withInterfaceSymbols(supDesc);
+            cb.withField("delegate", supDesc, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, supDesc), ClassFile.ACC_PUBLIC, mb -> {
+                mb.aload(0);
+                mb.invokespecial(objDesc, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void));
+                mb.aload(0);
+                mb.aload(1);
+                mb.putfield(selfDesc, "delegate", supDesc);
+                mb.return_();
+            });
+            cb.withMethodBody("get", MethodTypeDesc.of(objDesc), ClassFile.ACC_PUBLIC, mb -> {
+                mb.aload(0);
+                mb.getfield(selfDesc, "delegate", supDesc);
+                mb.invokeinterface(supDesc, "get", MethodTypeDesc.of(objDesc));
+                mb.areturn();
+            });
+        });
+        MethodHandles.Lookup hidden = pkgLookup.defineHiddenClass(bytes, false);
+        MethodHandle ctor = hidden.findConstructor(hidden.lookupClass(), MethodType.methodType(void.class, Supplier.class));
+        return (Supplier<Object>) ctor.invoke(delegate);
+    }
+
+    private static Object ownerFunction3(
+            String ownerInternal, Supplier<Object> body) throws Throwable {
+        MethodHandles.Lookup pkgLookup = ownerPackageLookup(ownerInternal);
+        ClassDesc selfDesc = ClassDesc.ofInternalName(ownerInternal + "$$Lambda");
+        ClassDesc fn3Desc = ClassDesc.ofInternalName("com/mojang/datafixers/util/Function3");
+        ClassDesc supDesc = ClassDesc.of("java.util.function.Supplier");
+        ClassDesc objDesc = ConstantDescs.CD_Object;
+        byte[] bytes = ClassFile.of().build(selfDesc, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL | ClassFile.ACC_SUPER | ClassFile.ACC_SYNTHETIC);
+            cb.withInterfaceSymbols(fn3Desc);
+            cb.withField("body", supDesc, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, supDesc), ClassFile.ACC_PUBLIC, mb -> {
+                mb.aload(0);
+                mb.invokespecial(objDesc, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void));
+                mb.aload(0);
+                mb.aload(1);
+                mb.putfield(selfDesc, "body", supDesc);
+                mb.return_();
+            });
+            cb.withMethodBody(
+                    "apply",
+                    MethodTypeDesc.of(objDesc, objDesc, objDesc, objDesc),
+                    ClassFile.ACC_PUBLIC,
+                    mb -> {
+                        mb.aload(0);
+                        mb.getfield(selfDesc, "body", supDesc);
+                        mb.invokeinterface(supDesc, "get", MethodTypeDesc.of(objDesc));
+                        mb.areturn();
+                    });
+        });
+        MethodHandles.Lookup hidden = pkgLookup.defineHiddenClass(bytes, false);
+        MethodHandle ctor = hidden.findConstructor(hidden.lookupClass(), MethodType.methodType(void.class, Supplier.class));
+        return ctor.invoke(body);
     }
 
     // ---- Audited codec-shim verification and allocation -----------------------------------
@@ -989,8 +1330,7 @@ public final class DfuCodecs {
     private static Object allocateShimCodec(
             String internal, Class<?> codecCls, ClassLoader parent) throws Throwable {
         if (!isShimCodecAvailable(internal, codecCls, parent)) return null;
-        Class<?> cls = Driver.classFor(internal);
-        return Placeholders.allocateBare(cls);
+        return Bridge.allocateExactDfuShim(internal);
     }
 
     private static boolean hasMarkerConstructor(Class<?> cls) {
@@ -1027,6 +1367,20 @@ public final class DfuCodecs {
         rcbCls.getMethod("create", Function.class);
         instCls.getMethod("group", appCls, appCls);
         p2Cls.getMethod("apply", applicativeCls, BiFunction.class);
+    }
+
+    private static void requireRecordCodecBuilderP3(ClassLoader parent) throws Exception {
+        Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+        Class<?> rcbCls = Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder", true, parent);
+        Class<?> instCls = Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder$Instance", true, parent);
+        Class<?> appCls = Class.forName("com.mojang.datafixers.kinds.App", true, parent);
+        Class<?> applicativeCls = Class.forName("com.mojang.datafixers.kinds.Applicative", true, parent);
+        Class<?> p3Cls = Class.forName("com.mojang.datafixers.Products$P3", true, parent);
+        Class<?> fn3Cls = Class.forName("com.mojang.datafixers.util.Function3", true, parent);
+        mapCodecCls.getMethod("forGetter", Function.class);
+        rcbCls.getMethod("mapCodec", Function.class);
+        instCls.getMethod("group", appCls, appCls, appCls);
+        p3Cls.getMethod("apply", applicativeCls, fn3Cls);
     }
 
     // ---- Existing exact codec builders (R10) ----------------------------------------------

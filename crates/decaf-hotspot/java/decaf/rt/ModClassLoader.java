@@ -104,6 +104,8 @@ public class ModClassLoader extends URLClassLoader {
     };
     /** Scale-2: package to jars, so a lookup asks only the jars that can answer (null: off). */
     private final JarIndex index;
+    private final java.util.concurrent.ConcurrentHashMap<String, java.lang.invoke.MethodHandles.Lookup> packageLookups =
+            new java.util.concurrent.ConcurrentHashMap<>();
     public int cacheHits;
     public int transformed;
     public long transformNanos;
@@ -811,5 +813,40 @@ public class ModClassLoader extends URLClassLoader {
             return;
         }
         cob.with(coe);
+    }
+
+    /**
+     * Full-privilege {@link java.lang.invoke.MethodHandles.Lookup} in package {@code pkgInternal}
+     * (slash-separated), cached per {@link ModClassLoader} session. Used by {@link DfuCodecs} to
+     * define hidden lambda classes with exact MC 26.3 owner names ({@code Owner$$Lambda/0x...}).
+     */
+    java.lang.invoke.MethodHandles.Lookup packageLookup(String pkgInternal) throws Throwable {
+        java.lang.invoke.MethodHandles.Lookup cached = packageLookups.get(pkgInternal);
+        if (cached != null) return cached;
+        String helperInternal = pkgInternal + "/$DecafLambdaHost";
+        String binaryName = helperInternal.replace('/', '.');
+        synchronized (getClassLoadingLock(binaryName)) {
+            cached = packageLookups.get(pkgInternal);
+            if (cached != null) return cached;
+            ClassDesc selfDesc = ClassDesc.ofInternalName(helperInternal);
+            ClassDesc lookupDesc = ClassDesc.of("java.lang.invoke.MethodHandles$Lookup");
+            ClassDesc mhDesc = ClassDesc.of("java.lang.invoke.MethodHandles");
+            byte[] bytes = plainClassFile.build(selfDesc, cb -> {
+                cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL | ClassFile.ACC_SUPER | ClassFile.ACC_SYNTHETIC);
+                cb.withMethodBody(
+                        "lookup",
+                        MethodTypeDesc.of(lookupDesc),
+                        ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC,
+                        mb -> {
+                            mb.invokestatic(mhDesc, "lookup", MethodTypeDesc.of(lookupDesc));
+                            mb.areturn();
+                        });
+            });
+            Class<?> helper = defineClass(binaryName, bytes, 0, bytes.length);
+            java.lang.invoke.MethodHandles.Lookup lookup =
+                    (java.lang.invoke.MethodHandles.Lookup) helper.getMethod("lookup").invoke(null);
+            packageLookups.put(pkgInternal, lookup);
+            return lookup;
+        }
     }
 }

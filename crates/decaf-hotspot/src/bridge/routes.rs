@@ -78,6 +78,29 @@ pub(super) struct Route {
     pub(super) interned_string: bool,
 }
 
+/// How a `HolderSetCodec` factory call handles an incoming `elementCodec` argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HolderSetMode {
+    /// `RegistryCodecs.holderSet(ResourceKey[, boolean])`: no mod-supplied `elementCodec`.
+    RegistryFixed,
+    /// `RegistryCodecs.holderSet(ResourceKey, Codec[, boolean])`: wraps `elementCodec` in
+    /// `RegistryFileCodec`, invoking `elementCodec.toString()` eagerly when inline is allowed.
+    RegistryWithCodec,
+    /// `HolderSetCodec.create(ResourceKey, Codec, boolean)`: eagerly invokes `elementCodec.listOf()`
+    /// (throwing NPE if null) and, when inline is allowed, `elementCodec.toString()` via `EitherCodec`.
+    Create,
+}
+
+impl HolderSetMode {
+    pub(super) const fn code(self) -> i32 {
+        match self {
+            Self::RegistryFixed => 0,
+            Self::RegistryWithCodec => 1,
+            Self::Create => 2,
+        }
+    }
+}
+
 /// A JVM-side DFU codec factory routed to `decaf.rt.DfuCodecs` with the bridge lock released.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DfuCodecCall {
@@ -91,7 +114,7 @@ pub(super) enum DfuCodecCall {
     ResourceKeyCodec,
     WeightedFromMapCodec,
     WeightedFromCodec,
-    HolderSet { require_element_codec: bool },
+    HolderSet { mode: HolderSetMode },
 }
 
 impl DfuCodecCall {
@@ -167,18 +190,24 @@ fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
             "net/minecraft/core/registries/codec/RegistryCodecs",
             "holderSet",
             "(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;"
-            | "(Lnet/minecraft/resources/ResourceKey;Z)Lcom/mojang/serialization/Codec;"
-            | "(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;"
+            | "(Lnet/minecraft/resources/ResourceKey;Z)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::HolderSet {
+            mode: HolderSetMode::RegistryFixed,
+        }),
+        (
+            "net/minecraft/core/registries/codec/RegistryCodecs",
+            "holderSet",
+            "(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;"
             | "(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Codec;Z)Lcom/mojang/serialization/Codec;",
         ) => Some(DfuCodecCall::HolderSet {
-            require_element_codec: false,
+            mode: HolderSetMode::RegistryWithCodec,
         }),
         (
             "net/minecraft/core/registries/codec/HolderSetCodec",
             "create",
             "(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Codec;Z)Lcom/mojang/serialization/Codec;",
         ) => Some(DfuCodecCall::HolderSet {
-            require_element_codec: true,
+            mode: HolderSetMode::Create,
         }),
         _ => None,
     }

@@ -1937,6 +1937,7 @@ impl State {
         }
         let mut objs = Vec::new();
         let mut ints = Vec::new();
+        let mut bools = Vec::new();
         for (&code, &raw) in route.param_codes.iter().zip(args.iter()) {
             match code {
                 b'L' => {
@@ -1956,7 +1957,7 @@ impl State {
                     objs.push(obj);
                 }
                 b'I' => ints.push(raw as i32),
-                b'Z' => {}
+                b'Z' => bools.push(raw != 0),
                 _ => {
                     return Err(Fail::Refuse(format!(
                         "unsupported DFU factory param code {}",
@@ -1965,7 +1966,7 @@ impl State {
                 }
             }
         }
-        Ok(DfuCodecCallOp::from_parts(call, objs, ints))
+        Ok(DfuCodecCallOp::from_parts(call, objs, ints, bools))
     }
 
     /// Validates boxed-ABI arguments for a JVM-side DFU factory call and returns the deferred
@@ -1985,6 +1986,7 @@ impl State {
         }
         let mut objs = Vec::new();
         let mut ints = Vec::new();
+        let mut bools = Vec::new();
         for (index, param) in route.params.iter().enumerate() {
             let elem = env.get_object_array_element(args, index as i32)?;
             match param.as_str() {
@@ -1997,7 +1999,12 @@ impl State {
                     ints.push(v);
                 }
                 "Z" => {
+                    if elem.is_null() {
+                        return Err(Fail::Refuse("null boxed boolean for DFU factory".into()));
+                    }
+                    let v = env.call_method(&elem, "booleanValue", "()Z", &[])?.z()?;
                     env.delete_local_ref(elem)?;
+                    bools.push(v);
                 }
                 _ if param.starts_with('L') => {
                     self.refuse_if_placeholder_jobject(env, &elem)?;
@@ -2011,7 +2018,7 @@ impl State {
                 }
             }
         }
-        Ok(DfuCodecCallOp::from_parts(call, objs, ints))
+        Ok(DfuCodecCallOp::from_parts(call, objs, ints, bools))
     }
 
     /// Whether `handle` is an exact parent-loader DFU static `final` `Codec` constant that
@@ -3814,14 +3821,31 @@ pub(crate) struct DfuCodecCallOp<'l> {
     call: DfuCodecCall,
     objs: Vec<JObject<'l>>,
     ints: Vec<i32>,
+    bools: Vec<bool>,
 }
 
 impl<'l> DfuCodecCallOp<'l> {
-    fn from_parts(call: DfuCodecCall, objs: Vec<JObject<'l>>, ints: Vec<i32>) -> Self {
-        Self { call, objs, ints }
+    fn from_parts(
+        call: DfuCodecCall,
+        objs: Vec<JObject<'l>>,
+        ints: Vec<i32>,
+        bools: Vec<bool>,
+    ) -> Self {
+        Self {
+            call,
+            objs,
+            ints,
+            bools,
+        }
     }
 
     fn run(self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, Fail> {
+        if !matches!(self.call, DfuCodecCall::HolderSet { .. }) && !self.bools.is_empty() {
+            return Err(Fail::Refuse(format!(
+                "unexpected boolean argument(s) for DFU factory {:?}",
+                self.call
+            )));
+        }
         let obj = match self.call {
             DfuCodecCall::IdResolverCodec => {
                 let [codec, from_id, to_id] = self.objs.as_slice() else {
@@ -3973,22 +3997,30 @@ impl<'l> DfuCodecCallOp<'l> {
                 )?
                 .l()?
             }
-            DfuCodecCall::HolderSet {
-                require_element_codec,
-            } => {
+            DfuCodecCall::HolderSet { mode } => {
+                if self.bools.len() > 1 {
+                    return Err(Fail::Refuse(
+                        "holderSetCodec expects at most 1 boolean arg".into(),
+                    ));
+                }
+                let disallow_inline = self.bools.first().copied().unwrap_or(false);
                 let null_obj = JObject::null();
-                let elem = if require_element_codec {
-                    self.objs.get(1).unwrap_or(&null_obj)
-                } else {
-                    &null_obj
+                let elem = match mode {
+                    routes::HolderSetMode::RegistryFixed => &null_obj,
+                    routes::HolderSetMode::RegistryWithCodec | routes::HolderSetMode::Create => {
+                        self.objs.get(1).ok_or_else(|| {
+                            Fail::Refuse("holderSetCodec expects elementCodec arg".into())
+                        })?
+                    }
                 };
                 env.call_static_method(
                     "decaf/rt/DfuCodecs",
                     "holderSetCodec",
-                    "(ZLjava/lang/Object;)Ljava/lang/Object;",
+                    "(ILjava/lang/Object;Z)Ljava/lang/Object;",
                     &[
-                        JValue::Bool(u8::from(require_element_codec)),
+                        JValue::Int(mode.code()),
                         JValue::Object(elem),
+                        JValue::Bool(u8::from(disallow_inline)),
                     ],
                 )?
                 .l()?
@@ -4331,22 +4363,29 @@ pub(crate) struct ExactShimEntry {
 }
 
 /// Explicit allow-list of exact concrete shim classes permitted to be bare-allocated via
-/// `env.alloc_object` (the ONE gate for every bare allocation in the bridge).
+/// `env.alloc_object` (the ONE gate for every bare allocation in the bridge, spanning
+/// [`EXACT_SHIM_OBJECT_OVERRIDDEN`], [`EXACT_SHIM_IDENTITY_OBJECT`], and
+/// [`EXACT_SHIM_DFU_CODEC`]).
 ///
 /// Every entry is verified against vanilla 26.3, NeoForge 26.3.0.101, Fabric Loader 0.20.1,
 /// and the frozen `70d9b323f` shim packs (`javap` + live-JVM scan):
 /// - all-shim superclass chain up to `Object` (or `Record` with shim-declared bridge stubs for
 ///   `toString`/`equals`/`hashCode`, never javac `ObjectMethods`);
-/// - ZERO unguarded non-shim interface `default` methods (no exceptions: `MappedRegistry` and
-///   `DefaultedMappedRegistry` were removed because their frozen `70d9b323f` shims inherit
-///   `Iterable#spliterator` and `Iterable#forEach` defaults);
+/// - ZERO unguarded non-shim interface `default` methods on [`EXACT_SHIM_OBJECT_OVERRIDDEN`] and
+///   [`EXACT_SHIM_IDENTITY_OBJECT`] (`MappedRegistry` and `DefaultedMappedRegistry` were removed
+///   because their frozen `70d9b323f` shims inherit `Iterable#spliterator` and `Iterable#forEach`
+///   defaults);
+/// - [`EXACT_SHIM_DFU_CODEC`] admits only audited DFU `Codec` shim classes whose non-shim
+///   interface defaults come exclusively from parent-loaded DFU `Codec`/`Encoder`/`Decoder`,
+///   bare-allocated exclusively through [`allocate_exact_dfu_shim`] (`Bridge.allocateExactDfuShim`)
+///   after verifying real DFU is present on the parent loader;
 /// - exact `Object` method semantics (`toString`/`equals`/`hashCode` either all shim bridge stubs,
 ///   or verified on `javap` to genuinely inherit `Object`'s identity semantics in the real game)
 ///   paired with an explicit [`PinPolicy`].
 ///
-/// Any class not listed here (including `MappedRegistry`, `DefaultedMappedRegistry`,
-/// `StringRepresentable$EnumCodec`, unverified `Record` shims, and every `ClassRule::Unknown`
-/// kind) is NEVER bare-allocated.
+/// Any class not listed in these three tables (including `MappedRegistry`,
+/// `DefaultedMappedRegistry`, unverified `Record` shims, and every `ClassRule::Unknown` kind) is
+/// NEVER bare-allocated.
 pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: "net/minecraft/resources/Identifier",
@@ -4937,6 +4976,40 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
     },
 ];
 
+/// Audited DFU `Codec` shim classes whose non-shim interface `default` methods come exclusively
+/// from parent-loaded DFU `Codec`/`Encoder`/`Decoder`, and whose own `decode`/`encode`/`byName`
+/// methods are shim bridge stubs (so every use beyond DFU combinator construction counts and
+/// refuses). Bare-allocated ONLY via [`allocate_exact_dfu_shim`] once real DFU is verified on the
+/// parent loader; never admitted to [`is_verified_exact_shim`] so non-DFU surfaces keep them as
+/// counted `#705` placeholders.
+pub(crate) const EXACT_SHIM_DFU_CODEC: &[ExactShimEntry] = &[
+    ExactShimEntry {
+        class: "net/minecraft/core/registries/codec/HolderSetCodec",
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned inside Ingredient.CODEC; freshly allocated per RegistryCodecs.holderSet / HolderSetCodec.create call",
+        ),
+        why: "implements DFU Codec with audited Codec/Encoder/Decoder defaults only; super=Object, Object equals/hashCode/toString, decode/encode are shim bridge stubs",
+    },
+    ExactShimEntry {
+        class: "net/minecraft/util/StringRepresentable$EnumCodec",
+        pin: PinPolicy::Always("pinned for static final GenerationStep$Decoration.CODEC"),
+        why: "implements DFU Codec with audited Codec/Encoder/Decoder defaults only; super=Object, Object equals/hashCode/toString, decode/encode/byName are shim bridge stubs",
+    },
+];
+
+/// Look up an exact-shim entry in [`EXACT_SHIM_DFU_CODEC`] by exact string equality.
+pub(crate) fn exact_dfu_codec_shim_entry(class: &str) -> Option<&'static ExactShimEntry> {
+    EXACT_SHIM_DFU_CODEC
+        .iter()
+        .find(|entry| entry.class == class)
+}
+
+/// Exact-string membership check for audited DFU-codec shims allocated via
+/// [`allocate_exact_dfu_shim`].
+fn is_verified_dfu_codec_shim(class: &str) -> bool {
+    exact_dfu_codec_shim_entry(class).is_some()
+}
+
 /// Look up an exact-shim entry by exact string equality (rejects non-canonical spellings such as
 /// `$+1` or `$01`).
 pub(crate) fn exact_shim_entry(class: &str) -> Option<&'static ExactShimEntry> {
@@ -5351,6 +5424,51 @@ extern "system" fn count_and_refuse<'l>(
     })
 }
 
+/// `Bridge.allocateExactDfuShim(internal)`: the single Rust bare-allocation gate for audited
+/// DFU codec shims ([`EXACT_SHIM_DFU_CODEC`]). Refuses any class not on that table.
+extern "system" fn allocate_exact_dfu_shim<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    internal: JString<'l>,
+) -> jobject {
+    decaf_hotspot::native::boundary(&mut env, std::ptr::null_mut(), |env| {
+        let result: Result<jobject, Fail> = (|| {
+            let name: String = env.get_string(&internal)?.into();
+            if !is_verified_dfu_codec_shim(&name) {
+                return Err(Fail::Refuse(format!(
+                    "allocateExactDfuShim: {name} is not in EXACT_SHIM_DFU_CODEC"
+                )));
+            }
+            let jname = env.new_string(&name)?;
+            let cls_obj = env
+                .call_static_method(
+                    "decaf/rt/Driver",
+                    "classFor",
+                    "(Ljava/lang/String;)Ljava/lang/Class;",
+                    &[JValue::Object(&jname)],
+                )?
+                .l()?;
+            let _ = env.delete_local_ref(jname);
+            if cls_obj.is_null() {
+                return Err(Fail::Refuse(format!(
+                    "allocateExactDfuShim: class {name} not loadable"
+                )));
+            }
+            let cls = JClass::from(cls_obj);
+            let allocated = env.alloc_object(&cls);
+            let _ = env.delete_local_ref(cls);
+            Ok(allocated?.into_raw())
+        })();
+        match result {
+            Ok(obj) => obj,
+            Err(fail) => {
+                native_failure(env, fail, |_| "allocateExactDfuShim".into());
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
 extern "system" fn alias(
     mut env: JNIEnv,
     _class: JClass,
@@ -5708,6 +5826,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             count_and_refuse as *mut std::ffi::c_void,
         ),
         native(
+            "allocateExactDfuShim",
+            "(Ljava/lang/String;)Ljava/lang/Object;",
+            allocate_exact_dfu_shim as *mut std::ffi::c_void,
+        ),
+        native(
             "alias",
             "(ILjava/lang/String;)I",
             alias as *mut std::ffi::c_void,
@@ -6050,10 +6173,11 @@ mod lock_tests {
                 shim.class
             );
         }
-        // Every allow-list entry carries a non-empty justification and pin annotation.
+        // Every allow-list entry across all three tables carries a non-empty justification and pin annotation.
         for entry in super::EXACT_SHIM_OBJECT_OVERRIDDEN
             .iter()
             .chain(super::EXACT_SHIM_IDENTITY_OBJECT.iter())
+            .chain(super::EXACT_SHIM_DFU_CODEC.iter())
         {
             assert!(!entry.why.is_empty(), "{}", entry.class);
             let pin_why = match entry.pin {
@@ -6063,6 +6187,26 @@ mod lock_tests {
             };
             assert!(!pin_why.is_empty(), "{}", entry.class);
         }
+        // EXACT_SHIM_DFU_CODEC admits only audited DFU codec shims (never on the zero-default table).
+        for dfu_shim in [
+            "net/minecraft/core/registries/codec/HolderSetCodec",
+            "net/minecraft/util/StringRepresentable$EnumCodec",
+        ] {
+            assert!(
+                super::is_verified_dfu_codec_shim(dfu_shim),
+                "{dfu_shim} should be in EXACT_SHIM_DFU_CODEC"
+            );
+            assert!(
+                !super::is_verified_exact_shim(dfu_shim),
+                "{dfu_shim} must stay off the zero-default table (requires parent DFU)"
+            );
+        }
+        assert!(!super::is_verified_dfu_codec_shim(
+            "net/minecraft/core/MappedRegistry"
+        ));
+        assert!(!super::is_verified_dfu_codec_shim(
+            "net/minecraft/world/level/storage/LevelResource"
+        ));
         // Unverified, non-canonical ($+1 / $01), or unguarded-default classes (including
         // MappedRegistry/DefaultedMappedRegistry, whose frozen 70d9b323f shims inherit
         // Iterable#spliterator and Iterable#forEach defaults) must be rejected.
