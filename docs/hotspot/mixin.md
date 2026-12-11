@@ -497,7 +497,9 @@ name and shape is Decaf's: declared members and their order, the loader, the pro
 module, the nest and resources. So every `java/lang/Class` member outside `Policy.serviceClassExact` (name, modifiers,
 supertypes, kind predicates, `isInstance`/`cast`/`asSubclass`, annotations, `toString`) is a GUARD site. It runs as
 written on any other class, through a constant `guardWithTest` on the receiver, and counts on the service's.
-`getResource` and `getResourceAsStream` on it are counted in their model.
+`getResource` and `getResourceAsStream` on it are counted in their model. One residual: a parent library's own
+reflection runs unrewritten (`LibraryGen` treats these GUARDs as passing, as they did before). So a mod that hands the
+service's class to, say, Guava's `TypeToken` or `Enums` sees what that library reads of it uncounted.
 
 The logger stays Decaf's `decaf.rt.mixin.impl.Log`, Fabric's `MixinLogger` in behaviour (review r19 B2 above), with
 `getClass` counted.

@@ -2982,6 +2982,21 @@ public class ArgsMixin {
 }"#,
     ),
     (
+        // Realpack-r20: compile-time only (the jar never holds it): a mod compiles against
+        // Fabric Loader's `MixinServiceKnot`; at run time the name links to Decaf's service.
+        "net/fabricmc/loader/impl/launch/knot/MixinServiceKnot.java",
+        r#"package net.fabricmc.loader.impl.launch.knot;
+public class MixinServiceKnot {
+    public String getName() { throw new AssertionError(); }
+    public org.objectweb.asm.tree.ClassNode getClassNode(String name) throws ClassNotFoundException, java.io.IOException {
+        throw new AssertionError();
+    }
+    public byte[] getClassBytes(String name, boolean runTransformers) throws ClassNotFoundException, java.io.IOException {
+        throw new AssertionError();
+    }
+}"#,
+    ),
+    (
         "demo/ModApi.java",
         r#"package demo;
 import org.spongepowered.asm.mixin.MixinEnvironment;
