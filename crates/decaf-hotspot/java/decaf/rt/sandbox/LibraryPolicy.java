@@ -331,7 +331,16 @@ final class LibraryPolicy {
                     ? Action.PASS : Action.COUNT;
         }
         if (rest.equals("mixin/transformer/ext/Extensions")) {
-            return name.equals("add") && type.equals("(Lorg/spongepowered/asm/mixin/transformer/ext/IExtension;)V")
+            return (name.equals("add") && type.equals("(Lorg/spongepowered/asm/mixin/transformer/ext/IExtension;)V")
+                    || name.equals("getActiveExtensions") && type.equals("()Ljava/util/List;"))
+                    ? Action.PASS : Action.COUNT;
+        }
+        // Real sponge-mixin state queries used by mixinsquared / mixinconstraints extensions
+        // (docs/hotspot/sandbox.md, "Reflection and module reads"): pure field/refmap reads on
+        // Decaf's real MixinInfo instances.
+        if (rest.equals("mixin/transformer/MixinInfo")) {
+            return (name.equals("getState") && type.equals("()Lorg/spongepowered/asm/mixin/transformer/MixinInfo$State;")
+                    || name.equals("remapClassName") && type.equals("(Ljava/lang/String;)Ljava/lang/String;"))
                     ? Action.PASS : Action.COUNT;
         }
         if (rest.startsWith("mixin/MixinEnvironment$")) return Action.PASS;

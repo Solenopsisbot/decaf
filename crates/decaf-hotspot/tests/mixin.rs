@@ -4969,3 +4969,129 @@ public class Main {
         "{report}"
     );
 }
+
+/// Exact-member `setAccessible` into real parent-loaded `sponge-mixin` classes (`Extensions`,
+/// `TargetClassContext`, `MixinInfo`, `MixinInfo$State`) passes with zero counts (mixinsquared
+/// pattern), while reflection into a Decaf shim (`game.FakeShim`), a JDK/stand-in class
+/// (`FileInputStream#fd`), `decaf.rt` (`Bridge` via a parent class), or a non-allow-listed Mixin
+/// field (`Extensions#generators`) stays refused on `Field#setAccessible(Z)V`.
+#[test]
+fn real_mixin_set_accessible_allows_exact_members_and_refuses_shims_standins_and_others() {
+    let work = work("mixin-setacc");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    // Place a real Decaf shim class on the parent classpath and register it in facts.txt.
+    let shim_src = work.0.join("src/game/FakeShim.java");
+    fs::create_dir_all(shim_src.parent().unwrap()).unwrap();
+    fs::write(
+        &shim_src,
+        "package game; public class FakeShim { private static int secret = 7; }",
+    )
+    .unwrap();
+    javac(&[], &[shim_src], &rt.classes);
+    fs::write(&rt.facts, "C 0x0021 game/FakeShim java/lang/Object\n").unwrap();
+
+    rt.compile(&[
+        (
+            "sa/Dummy.java",
+            "package sa; public class Dummy { public static int v() { return 1; } }",
+        ),
+        (
+            "sa/mixin/DummyMixin.java",
+            "package sa.mixin; @org.spongepowered.asm.mixin.Mixin(sa.Dummy.class) public class DummyMixin {}",
+        ),
+        (
+            "sa/Main.java",
+            r#"package sa;
+import java.io.FileInputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.List;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.transformer.IMixinTransformer;
+import org.spongepowered.asm.mixin.transformer.ext.Extensions;
+public class Main {
+    public static Object kept;
+    public static void allowed() throws Exception {
+        Extensions ext = (Extensions) ((IMixinTransformer) MixinEnvironment.getDefaultEnvironment()
+                .getActiveTransformer()).getExtensions();
+        Field fExt = Extensions.class.getDeclaredField("extensions");
+        fExt.setAccessible(true);
+        List<?> list = (List<?>) fExt.get(ext);
+        if (list == null) throw new AssertionError("extensions null");
+        Field fAct = Extensions.class.getDeclaredField("activeExtensions");
+        fAct.setAccessible(true);
+        if (ext.getActiveExtensions() == null) throw new AssertionError("activeExtensions null");
+        Field fMixins = Class.forName("org.spongepowered.asm.mixin.transformer.TargetClassContext")
+                .getDeclaredField("mixins");
+        fMixins.setAccessible(true);
+        Method mState = Class.forName("org.spongepowered.asm.mixin.transformer.MixinInfo")
+                .getDeclaredMethod("getState");
+        mState.setAccessible(true);
+        Method mRemap = Class.forName("org.spongepowered.asm.mixin.transformer.MixinInfo")
+                .getDeclaredMethod("remapClassName", String.class);
+        mRemap.setAccessible(true);
+        Field fNode = Class.forName("org.spongepowered.asm.mixin.transformer.MixinInfo$State")
+                .getDeclaredField("classNode");
+        fNode.setAccessible(true);
+        kept = list.size();
+    }
+    public static void otherMixinField() throws Exception {
+        Field f = Extensions.class.getDeclaredField("generators");
+        f.setAccessible(true);
+        kept = f;
+    }
+    public static void shimField() throws Exception {
+        Field f = Class.forName("game.FakeShim").getDeclaredField("secret");
+        f.setAccessible(true);
+        kept = f;
+    }
+    public static void standInOrJdkField() throws Exception {
+        Field f = FileInputStream.class.getDeclaredField("fd");
+        f.setAccessible(true);
+        kept = f;
+    }
+    public static void otherJdkField() throws Exception {
+        Field f = String.class.getDeclaredField("value");
+        f.setAccessible(true);
+        kept = f;
+    }
+}"#,
+        ),
+    ]);
+    let make_jar = |name: &str, entry: &str| {
+        rt.jar(
+            name,
+            json!({"schemaVersion":1,"id":"sa","version":"1","mixins":["sa.mixins.json"],
+                   "entrypoints":{"main":[entry]}}),
+            &["sa/Main", "sa/Dummy", "sa/mixin/DummyMixin"],
+            vec![(
+                "sa.mixins.json",
+                br#"{"package":"sa.mixin","mixins":["DummyMixin"]}"#.to_vec(),
+            )],
+        )
+    };
+
+    let ok_jar = make_jar("sa-ok.jar", "sa.Main::allowed");
+    let report = rt.launch(&[&ok_jar], "main", true, "");
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(report["unknown_host_call_count"], 0, "{report}");
+
+    for (jar_name, entry) in [
+        ("sa-other-mixin.jar", "sa.Main::otherMixinField"),
+        ("sa-shim.jar", "sa.Main::shimField"),
+        ("sa-standin.jar", "sa.Main::standInOrJdkField"),
+        ("sa-jdk.jar", "sa.Main::otherJdkField"),
+    ] {
+        let bad = make_jar(jar_name, entry);
+        let report = rt.launch(&[&bad], "main", true, "");
+        assert_eq!(report["verdict"], "refused", "{jar_name}: {report}");
+        assert!(
+            report["bridge_refusals"]
+                .to_string()
+                .contains("java/lang/reflect/Field#setAccessible(Z)V"),
+            "{jar_name}: {report}"
+        );
+    }
+}

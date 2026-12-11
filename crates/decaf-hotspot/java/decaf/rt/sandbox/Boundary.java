@@ -586,7 +586,9 @@ public final class Boundary {
             Object receiver = isStatic ? null : args[0];
             if (receiver instanceof AccessibleObject && receiver instanceof Member member) {
                 if (name.equals("setAccessible") || name.equals("trySetAccessible")) {
-                    if (name.equals("trySetAccessible") || Boolean.TRUE.equals(args[1])) requireLocal(member.getDeclaringClass());
+                    if (name.equals("trySetAccessible") || Boolean.TRUE.equals(args[1])) {
+                        if (!realMixinAccessibleMember(member)) requireLocal(member.getDeclaringClass());
+                    }
                 } else if (args.length > 1 && FileStreams.standIn(args[1])) {
                     // H6 review round 2: reflection on a stand-in stream would see the
                     // stand-in's own class and members. Counted. Review round 3: the call may
@@ -606,7 +608,8 @@ public final class Boundary {
             } else if (isStatic && owner.startsWith("java/lang/reflect/") && name.equals("setAccessible")) {
                 if (Boolean.TRUE.equals(args[1])) {
                     for (AccessibleObject target : (AccessibleObject[]) args[0]) {
-                        requireLocal(((Member) target).getDeclaringClass());
+                        Member member = (Member) target;
+                        if (!realMixinAccessibleMember(member)) requireLocal(member.getDeclaringClass());
                     }
                 }
             } else if (receiver instanceof MethodHandles.Lookup) {
@@ -796,6 +799,47 @@ public final class Boundary {
                     Policy.direct(internal(target), "", "") != Action.PASS) {
                 throw Bridge.refuse(owner + "#" + name + desc);
             }
+        }
+
+        /**
+         * Whether {@code target} is a real parent-loaded {@code sponge-mixin} class backing Decaf's
+         * Mixin transformer (never a Decaf shim, stand-in, {@code decaf.rt.*}, or JDK boot class).
+         */
+        private boolean isRealParentMixinClass(Class<?> target) {
+            ClassLoader modLoader = lookup.lookupClass().getClassLoader();
+            ClassLoader targetLoader = target.getClassLoader();
+            return modLoader != null && targetLoader != null && targetLoader == modLoader.getParent()
+                    && !shim(target) && !Policy.internal(internal(target));
+        }
+
+        /**
+         * Exact-class, exact-member allow-list for {@code setAccessible}/{@code trySetAccessible}
+         * into real parent-loaded {@code sponge-mixin} state (docs/hotspot/sandbox.md, "Reflection
+         * and module reads"). Every other Mixin member, shim, stand-in, JDK, and {@code decaf.rt}
+         * member stays refused.
+         */
+        private boolean realMixinAccessibleMember(Member member) {
+            Class<?> declaring = member.getDeclaringClass();
+            if (!isRealParentMixinClass(declaring)) return false;
+            String cls = internal(declaring);
+            String m = member.getName();
+            if (member instanceof Field) {
+                return switch (cls) {
+                    case "org/spongepowered/asm/mixin/transformer/ext/Extensions" ->
+                            m.equals("extensions") || m.equals("activeExtensions");
+                    case "org/spongepowered/asm/mixin/transformer/TargetClassContext" ->
+                            m.equals("mixins");
+                    case "org/spongepowered/asm/mixin/transformer/MixinInfo$State" ->
+                            m.equals("classNode");
+                    default -> false;
+                };
+            }
+            if (member instanceof Method method && cls.equals("org/spongepowered/asm/mixin/transformer/MixinInfo")) {
+                String d = descriptor(method);
+                return m.equals("getState") && d.equals("()Lorg/spongepowered/asm/mixin/transformer/MixinInfo$State;")
+                        || m.equals("remapClassName") && d.equals("(Ljava/lang/String;)Ljava/lang/String;");
+            }
+            return false;
         }
     }
 
