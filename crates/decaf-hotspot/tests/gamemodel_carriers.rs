@@ -8863,7 +8863,10 @@ public class B12ValProbe {{
         "probe/B1SafetyClean.java",
         r#"package probe;
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonIOException;
 import com.google.gson.JsonPrimitive;
+import com.google.gson.ReflectionAccessFilter;
 import com.mojang.serialization.JsonOps;
 import java.util.Map;
 import java.util.function.Supplier;
@@ -8871,6 +8874,7 @@ import net.minecraft.network.codec.ByteBufCodecs;
 import net.minecraft.resources.Identifier;
 import org.apache.commons.lang3.reflect.FieldUtils;
 public class B1SafetyClean {
+    static final class BlockedTarget { final int x = 1; }
     public void onInitialize() {
         // Normal class and verified-shape hidden lambda pass direct and library reflection with 0 counts.
         if (String.class.getDeclaredFields().length == 0) throw new IllegalStateException("String fields");
@@ -8885,8 +8889,24 @@ public class B1SafetyClean {
         if (sup.getClass().getName().contains("decaf.") || !sup.get().startsWith("Not a valid resource location: BAD:ID ")) {
             throw new IllegalStateException("unexpected supplier: " + sup + " / " + sup.get());
         }
-        // Normal DTO still passes Gson even after an unverified hidden class exists in the session.
-        if (!"{\"b\":2}".equals(new Gson().toJson(Map.of("b", 2)))) throw new IllegalStateException("Gson normal DTO after unverified");
+        // Composition with Gson ReflectionAccessFilter: mod's Gson keeps exact identity, normal DTOs
+        // pass with 0 counts even after an unverified hidden class exists, and ReflectionAccessFilter
+        // still blocks filtered classes with JsonIOException at 0 counts.
+        Gson filtered = new GsonBuilder()
+            .addReflectionAccessFilter(raw -> raw == BlockedTarget.class
+                ? ReflectionAccessFilter.FilterResult.BLOCK_ALL
+                : ReflectionAccessFilter.FilterResult.INDECISIVE)
+            .create();
+        Gson ref = filtered;
+        if (filtered != ref || filtered.getClass() != Gson.class) throw new IllegalStateException("Gson identity");
+        if (!"{\"b\":2}".equals(filtered.toJson(Map.of("b", 2)))) throw new IllegalStateException("Gson normal DTO after unverified");
+        boolean blocked = false;
+        try {
+            filtered.toJson(new BlockedTarget());
+        } catch (JsonIOException expected) {
+            blocked = expected.getMessage() != null && expected.getMessage().contains("ReflectionAccessFilter");
+        }
+        if (!blocked) throw new IllegalStateException("ReflectionAccessFilter must still block BlockedTarget");
     }
 } // end"#,
     );
@@ -8954,6 +8974,11 @@ public class B1SafetyClean {
             "b1_safety_gson_to_json_nested",
             "com/google/gson/Gson#toJson",
             "new com.google.gson.Gson().toJson(java.util.List.of(sup));",
+        ),
+        (
+            "b1_safety_gson_filtered_composed",
+            "com/google/gson/Gson#toJson",
+            "com.google.gson.Gson g = new com.google.gson.GsonBuilder().addReflectionAccessFilter(raw -> raw == Object.class ? com.google.gson.ReflectionAccessFilter.FilterResult.BLOCK_ALL : com.google.gson.ReflectionAccessFilter.FilterResult.INDECISIVE).create(); g.toJson(java.util.List.of(sup, new Object()));",
         ),
     ] {
         let jar = build_mod_jar_with_cp(

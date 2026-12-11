@@ -260,9 +260,17 @@ final class LibraryPolicy {
      * their {@code PASS} members to {@code GUARD} lets {@code Boundary} pass normal classes and
      * oracle-verified hidden classes at zero count while still counting any read of an unverified
      * Decaf hidden class (e.g. {@code FieldUtils.getAllFields} or {@code new Gson().toJson(sup)}).
+     *
+     * <p>Composition contract: callers only consult this when {@code LibraryMembers.action} (and
+     * any earlier {@code LibraryPolicy} rule) returned {@code Action.PASS}, and {@code <init>} is
+     * always excluded, so any {@code MODEL}/{@code COUNT}/{@code REFUSE} rule on constructors or
+     * factories (such as ingame's {@code GameGson} / {@code ReflectionAccessFilter} hooks on
+     * {@code GsonBuilder#create}, {@code ReflectiveTypeAdapterFactory#<init>}, and
+     * {@code ReflectionHelper#makeAccessible}) takes precedence cleanly.
      */
     static boolean unverifiedHiddenClassReader(String owner, String name) {
         if (name.equals("<init>")) return false;
+        if (gsonUnverifiedHiddenReader(owner, name)) return true;
         return switch (owner) {
             case "org/apache/commons/lang3/reflect/FieldUtils",
                     "org/apache/commons/lang3/reflect/MethodUtils",
@@ -274,15 +282,36 @@ final class LibraryPolicy {
                     "org/apache/commons/lang3/builder/HashCodeBuilder",
                     "org/apache/commons/lang3/builder/CompareToBuilder",
                     "org/apache/commons/lang3/builder/ReflectionDiffBuilder",
-                    "com/google/gson/Gson",
-                    "com/google/gson/reflect/TypeToken",
-                    "com/google/gson/internal/bind/ReflectiveTypeAdapterFactory",
                     "com/google/common/reflect/TypeToken",
                     "com/google/common/reflect/Invokable",
                     "com/google/common/reflect/TypeResolver",
                     "com/electronwill/nightconfig/core/conversion/ObjectConverter",
                     "com/electronwill/nightconfig/core/serde/ObjectSerializer",
                     "com/electronwill/nightconfig/core/serde/ObjectDeserializer" -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * B1″(b) Gson-specific {@code GUARD} entries (kept separate for mechanical rebase with
+     * ingame's {@code GameGson} / {@code ReflectionAccessFilter} rules):
+     * <ul>
+     *   <li>{@code com/google/gson/Gson} (all non-{@code <init>} {@code PASS} methods: {@code toJson},
+     *       {@code toJsonTree}, {@code getAdapter}, {@code getDelegateAdapter}, {@code fromJson}, etc.)</li>
+     *   <li>{@code com/google/gson/reflect/TypeToken} (all non-{@code <init>} {@code PASS} methods)</li>
+     *   <li>{@code com/google/gson/internal/bind/ReflectiveTypeAdapterFactory} (all non-{@code <init>}
+     *       {@code PASS} methods; {@code <init>} is never upgraded here)</li>
+     * </ul>
+     * {@code Boundary} preserves the caller's exact {@code Gson} instance identity and only counts
+     * calls whose arguments reach an unverified Decaf hidden class; all other calls run directly on
+     * the caller's {@code Gson} so any installed {@code ReflectionAccessFilter} runs unchanged.
+     */
+    private static boolean gsonUnverifiedHiddenReader(String owner, String name) {
+        if (name.equals("<init>")) return false;
+        return switch (owner) {
+            case "com/google/gson/Gson",
+                    "com/google/gson/reflect/TypeToken",
+                    "com/google/gson/internal/bind/ReflectiveTypeAdapterFactory" -> true;
             default -> false;
         };
     }
