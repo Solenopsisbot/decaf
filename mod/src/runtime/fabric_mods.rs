@@ -834,7 +834,9 @@ impl StdHost {
     /// `java.specification.version`; its name is `java.vm.name`, which
     /// depends on the JDK's vendor, so it is counted. `minecraft`'s name is
     /// `Minecraft` and its version the game version a caller seeded (counted
-    /// without one).
+    /// without one, and when it is not a release id: the loader normalizes the
+    /// game's own version id before parsing it, see
+    /// [`crate::runtime::fabric_version::game_version_value`]).
     fn builtin_metadata(
         &mut self,
         r: &MethodRef,
@@ -855,7 +857,7 @@ impl StdHost {
                 } else {
                     self.game_version
                         .as_deref()
-                        .and_then(crate::runtime::fabric_version::version_value)
+                        .and_then(crate::runtime::fabric_version::game_version_value)
                 }
             }
             ("getName", "()Ljava/lang/String;") if id == "minecraft" => Some(text("Minecraft")),

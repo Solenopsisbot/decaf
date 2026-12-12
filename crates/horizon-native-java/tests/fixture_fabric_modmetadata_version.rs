@@ -126,15 +126,26 @@ fn the_oracle_holds_what_the_runtime_answers() {
     }
 }
 
-/// A mod's own `version`, read through `ModMetadata.getVersion()`, against the game version:
-/// friendly string, `toString`, `instanceof`, components, `compareTo` both ways, `equals`,
-/// `hashCode`.
+/// Whether a seeded game version is a release id (ASCII digits and dots), the only kind Fabric
+/// Loader's `McVersionLookup.normalizeVersion` leaves with the same `Version`.
+fn release_id(game: &str) -> bool {
+    !game.is_empty()
+        && game
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+}
+
+/// A mod's own `version`, read through `ModMetadata.getVersion()`, against a release game
+/// version: friendly string, `toString`, `instanceof`, components, `compareTo` both ways,
+/// `equals`, `hashCode`. The rows against a pre-release game version are the loader's answer
+/// for a parsed text; the game's own version is normalized first, so the runtime counts those
+/// (`a_non_release_game_version_is_counted`).
 #[test]
 fn a_mods_version_and_its_comparisons_are_java25s() {
     let mut answered = 0;
     let mut fixtures = std::collections::BTreeMap::new();
     for (text, game, row) in describes() {
-        if !text.is_ascii() {
+        if !text.is_ascii() || !release_id(&game) {
             continue;
         }
         let fixture = fixtures
@@ -153,7 +164,39 @@ fn a_mods_version_and_its_comparisons_are_java25s() {
         );
         answered += 1;
     }
-    assert!(answered > 150, "{answered}");
+    assert!(answered > 100, "{answered}");
+}
+
+/// Fabric Loader rewrites the game's own version id before it parses it (fabric-loader 0.20.1
+/// on Java 25: `1.21.1-pre1` gives `1.21.1-beta.1`, `26.3-snapshot-1` gives `26.3-alpha.1`,
+/// `26.3+v260915` gives `26.3.v.260915`), so a seeded game version that is not a release id is
+/// counted, never answered from its raw text.
+#[test]
+fn a_non_release_game_version_is_counted() {
+    let fixture = build("fabric-modmetadata-version-prerelease-game", "1.2.3");
+    for game in [
+        "1.21.1-pre1",
+        "1.20.5-rc1",
+        "26.3-snapshot-1",
+        "26.3+v260915",
+        "1.0.0-rc.1",
+        "0.4.0-beta.1+build.5",
+    ] {
+        let mut host = fixture.jar.seed_host(host(Some(game)));
+        let _ = fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            "mod",
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        );
+        assert!(
+            counted_get_version(&host),
+            "{game}: {:?}",
+            host.unknown_host_calls()
+        );
+    }
 }
 
 /// The same version alone (no game version read): every accessor of `single`.

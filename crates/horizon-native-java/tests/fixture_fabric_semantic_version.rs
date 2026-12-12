@@ -124,10 +124,20 @@ fn a_mods_own_semantic_version_is_java25s() {
     }
 }
 
+/// Whether a seeded game version is a release id (ASCII digits and dots): Fabric Loader's
+/// `McVersionLookup.normalizeVersion` rewrites any other game version id before parsing it
+/// (`26.3+v260915` gives `26.3.v.260915`), so only a release id is answered.
+fn release_id(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+}
+
 #[test]
-fn the_game_version_is_java25s_for_every_semantic_text() {
+fn the_game_version_is_java25s_for_every_release_id() {
     let fixture = build("fabric-semantic-version-game", "1.0");
-    for text in SEMANTIC {
+    for text in SEMANTIC.iter().filter(|text| release_id(text)) {
         let mut host = fixture.jar.seed_host(
             StdHost::new()
                 .with_environment_type("SERVER")
@@ -159,6 +169,28 @@ fn counted_get_version(host: &StdHost) -> bool {
 /// `fabric.mod.json`, the built-in `minecraft` mod, and a cast to `SemanticVersion`.
 #[test]
 fn other_texts_are_counted() {
+    // A semantic text that is no release id is answered for a mod, and counted as a game version.
+    for text in SEMANTIC.iter().filter(|text| !release_id(text)) {
+        let fixture = build("fabric-semantic-version-prerelease-game", "1.0");
+        let mut host = fixture.jar.seed_host(
+            StdHost::new()
+                .with_environment_type("SERVER")
+                .with_game_version(*text),
+        );
+        let _ = fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            "minecraft",
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        );
+        assert!(
+            counted_get_version(&host),
+            "{text} minecraft: {:?}",
+            host.unknown_host_calls()
+        );
+    }
     for text in STRING_VERSIONS.iter().chain(&["1.0.0-a..b", "x"]) {
         for method in ["mod", "count"] {
             let fixture = build("fabric-semantic-version-other", text);

@@ -12,7 +12,9 @@
 //! the parsed parts as the loader does (`01.2` is `1.2`, `1.0.0-` keeps its empty pre-release).
 //! Both oracle captures hold the loader's answer for every shape the parser tells apart (the core
 //! components, a pre-release and a build part, empty parts, leading zeros, the `int` bound, the
-//! texts it rejects); a unit test below runs `parse` over every row. For every other text
+//! texts it rejects); the fixture tests run every row and the unit tests below a few. The game's
+//! own version is the exception: the loader normalizes it before parsing, so only a release id is
+//! answered for it ([`game_version_value`]). For every other text
 //! `getVersion()` is counted (an unknown host call), never a plain `String`: the loader answers
 //! the texts it rejects (`v1.0.0`, `abc`, `1.x`, `2147483648`) with a `StringVersion`, a class this
 //! runtime does not model, so a cast, `instanceof`, `getClass()` or `toString` on a `String` would
@@ -239,6 +241,23 @@ fn compare_prerelease(a: &str, b: &str) -> i32 {
 /// where the text matches.
 pub(crate) fn version_value(text: &str) -> Option<Value> {
     parse(text).map(|_| Value::Host(HostRef::new(HostKind::FabricVersion, text)))
+}
+
+/// The `Version` of the built-in `minecraft` mod for a seeded game version `text`. Fabric Loader
+/// does not parse the game's own version id: `McVersionLookup.normalizeVersion` rewrites it first
+/// (`1.21.1-pre1` becomes `1.21.1-beta.1`, `26.3-snapshot-1` becomes `26.3-alpha.1`,
+/// `26.3+v260915` becomes `26.3.v.260915`, as fabric-loader 0.20.1 shows on Java 25). Only a
+/// release id, ASCII digits and dots, comes out of that rewrite with the same `Version`, so any
+/// other seed is `None` and the caller counts `getVersion()`.
+pub(crate) fn game_version_value(text: &str) -> Option<Value> {
+    if text.is_empty()
+        || !text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return None;
+    }
+    version_value(text)
 }
 
 /// The classes a version handle is declared as (`ClassRule::Unknown`): its class is the loader's
