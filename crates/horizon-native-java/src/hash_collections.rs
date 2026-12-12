@@ -416,6 +416,30 @@ impl<H: Host> Runtime<'_, H> {
         Ok(())
     }
 
+    /// `HashMap.removeNode(hash(key), key)`'s search: the bin is walked in order and
+    /// `key.equals(k)` runs for every earlier node of equal hash, so a jar key's `equals` is
+    /// called as the JDK calls it (`table_lookup`). `Ok(None)` when running those `equals`
+    /// counted a call: the walk's answer is then not Java's.
+    pub(crate) fn remove_node_walk(
+        &mut self,
+        table: &HashTable,
+        key: &Value,
+    ) -> Result<Option<String>, NativeError> {
+        let item = collection_item_marker(key);
+        let Some(stored) = table.stored_hash(&item) else {
+            return Ok(Some(item));
+        };
+        let counted = self.host.counted_unknown_calls();
+        let walked = self.table_lookup(table, key, Some(hash_table::spread(stored)))?;
+        if self.host.counted_unknown_calls() > counted {
+            return Ok(None);
+        }
+        Ok(Some(match walked {
+            Lookup::Found(node) => collection_item_marker(&node),
+            _ => item,
+        }))
+    }
+
     /// `HashMap.getNode`'s search for `key`, whose `hashCode()` is `hash`,
     /// calling `key.equals(k)` for each same-hash node of its bin in order.
     pub(crate) fn table_lookup(
@@ -1764,7 +1788,7 @@ impl<H: Host> Runtime<'_, H> {
         {
             return self.count_and_taint_collection(r, receiver);
         }
-        self.hash_remove_if(receiver, marker, kind, predicate)
+        self.hash_remove_if(receiver, marker, kind, predicate, r)
     }
 
     #[inline(never)]
@@ -1810,6 +1834,7 @@ impl<H: Host> Runtime<'_, H> {
         marker: &str,
         kind: TableKind,
         predicate: &Value,
+        counted: &MethodRef,
     ) -> Result<Value, NativeError> {
         if *predicate == Value::Ref(None) {
             return Err(NativeError::UncaughtException {
@@ -1818,15 +1843,16 @@ impl<H: Host> Runtime<'_, H> {
                 frame: None,
             });
         }
-        let elements = self.collection_elements(receiver)?;
+        // A map's key set walks the keys (`step`: its list holds key, value pairs).
+        let step = if kind.map { 2 } else { 1 };
+        let elements: Vec<Value> = self
+            .collection_elements(receiver)?
+            .into_iter()
+            .step_by(step)
+            .collect();
         let mut expected = self.mod_stamp(marker);
         let mut signature = self.key_signature(receiver, kind)?;
         let mut removed = false;
-        let counted = MethodRef {
-            owner: "java/util/Collection".into(),
-            name: "removeIf".into(),
-            descriptor: "(Ljava/util/function/Predicate;)Z".into(),
-        };
         for (index, element) in elements.iter().enumerate() {
             // `each.next()` (after the first) checks `modCount`.
             if index > 0 {
@@ -1834,7 +1860,7 @@ impl<H: Host> Runtime<'_, H> {
                     ModVerdict::Same => {}
                     ModVerdict::Changed => return Err(concurrent_modification()),
                     ModVerdict::Unknown => {
-                        return self.count_and_taint_collection(&counted, receiver);
+                        return self.count_and_taint_collection(counted, receiver);
                     }
                 }
             }
@@ -1849,7 +1875,7 @@ impl<H: Host> Runtime<'_, H> {
                     matches!(answer, Value::Int(flag) if flag != 0)
                 }
                 crate::map_compute::CallbackOutcome::Counted => {
-                    return self.count_and_taint_collection(&counted, receiver);
+                    return self.count_and_taint_collection(counted, receiver);
                 }
             };
             if !holds {
@@ -1861,20 +1887,16 @@ impl<H: Host> Runtime<'_, H> {
                 ModVerdict::Same => {}
                 ModVerdict::Changed => return Err(concurrent_modification()),
                 ModVerdict::Unknown => {
-                    return self.count_and_taint_collection(&counted, receiver);
+                    return self.count_and_taint_collection(counted, receiver);
                 }
             }
             let mut table = self.take_table(marker, kind);
-            let item = collection_item_marker(element);
-            let walked = match table.stored_hash(&item) {
-                Some(stored) => {
-                    self.table_lookup(&table, element, Some(hash_table::spread(stored)))
+            let node = match self.remove_node_walk(&table, element) {
+                Ok(Some(node)) => node,
+                Ok(None) => {
+                    self.host.store_hash_table(marker, table);
+                    return self.count_and_taint_collection(counted, receiver);
                 }
-                None => Ok(Lookup::Found(element.clone())),
-            };
-            let node = match walked {
-                Ok(Lookup::Found(node)) => collection_item_marker(&node),
-                Ok(_) => item.clone(),
                 Err(error) => {
                     self.host.store_hash_table(marker, table);
                     return Err(error);
@@ -1882,14 +1904,30 @@ impl<H: Host> Runtime<'_, H> {
             };
             table.remove(&node);
             self.host.store_hash_table(marker, table);
+            if kind.map {
+                // The live entry nodes keep what the removed one held (`host_map_entry.rs`).
+                self.host.entries_before_call(
+                    marker,
+                    "iterator_remove",
+                    std::slice::from_ref(element),
+                );
+            }
             let kept: Vec<Value> = self
                 .collection_elements(receiver)?
-                .into_iter()
-                .filter(|value| collection_item_marker(value) != node)
+                .chunks(step)
+                .filter(|chunk| collection_item_marker(&chunk[0]) != node)
+                .flatten()
+                .cloned()
                 .collect();
             self.host.replace_mutable_collection(receiver, kept);
             // `removeNode` bumps `modCount`; the iterator takes it.
             self.bump_mod_count(marker, false);
+            if kind.map {
+                self.host.entries_after_call(marker);
+                // A `keySet()`/`values()`/`entrySet()` kept from the map follows it, as the
+                // JDK's views do, so the predicate reads the key set as it now is.
+                self.refresh_map_views(marker);
+            }
             expected = self.mod_stamp(marker);
             signature = self.key_signature(receiver, kind)?;
             removed = true;
