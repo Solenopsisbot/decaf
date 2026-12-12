@@ -551,6 +551,9 @@ pub enum HostKind {
     Duration,
     /// `java.net.URI`: key its text (`host_jdk_value.rs`).
     Uri,
+    /// The `DecimalFormat` of `NumberFormat.get*Instance(Locale)`: key a serial, the factory
+    /// and the locale family (`number_format.rs`); its settings are kept by serial.
+    NumberFormat,
     /// A game entity (`ServerPlayer`, a mob, the client's `LocalPlayer`): key
     /// its marker (`game/player/<uuid>`, `game/entity/<id>`), one object per
     /// entity (`game_object.rs`, #156 P16).
@@ -2606,6 +2609,15 @@ const KINDS: &[KindInfo] = &[
         class: ClassRule::Fixed("java/net/URI"),
         canonical: never_canonical,
         methods: &crate::runtime::host_jdk_value::URI_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::NumberFormat,
+        tag: "nfmt",
+        // Every `get*Instance` makes a `DecimalFormat` (Java 25, for each locale held).
+        class: ClassRule::Fixed("java/text/DecimalFormat"),
+        // A serial per factory call.
+        canonical: always_canonical,
+        methods: &crate::runtime::number_format::METHODS,
     },
     KindInfo {
         kind: HostKind::GameEntity,
