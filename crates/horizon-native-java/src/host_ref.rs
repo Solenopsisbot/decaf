@@ -334,6 +334,14 @@ pub enum HostKind {
     Base64Encoder,
     /// A `java.util.Base64.Decoder`: key its variant (`basic`, `url`, `mime`).
     Base64Decoder,
+    /// A `CharsetEncoder` (`charset_coder.rs`): key its allocation key.
+    CharsetEncoder,
+    /// A `CharsetDecoder`: key its allocation key.
+    CharsetDecoder,
+    /// A `ByteBuffer` the model made (`ByteBuffer.wrap`, `allocate`, an encoder's answer).
+    ByteBuffer,
+    /// A `CharBuffer` the model made (`CharBuffer.wrap`, a decoder's answer).
+    CharBuffer,
     /// A `ServiceLoader`: key its service and load serial (`host_services.rs`).
     ServiceLoader,
     /// A `ServiceLoader` iterator: key its serial.
@@ -1808,6 +1816,43 @@ const KINDS: &[KindInfo] = &[
         // The three decoders are shared.
         canonical: always_canonical,
         methods: &crate::jdk_base64::OBJECT_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::CharsetEncoder,
+        tag: "csenc",
+        class: ClassRule::Unknown {
+            declared: crate::charset_coder::encoder_types,
+        },
+        // One per `newEncoder()` call.
+        canonical: always_canonical,
+        methods: &crate::charset_coder::CODER_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::CharsetDecoder,
+        tag: "csdec",
+        class: ClassRule::Unknown {
+            declared: crate::charset_coder::decoder_types,
+        },
+        canonical: always_canonical,
+        methods: &crate::charset_coder::CODER_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::ByteBuffer,
+        tag: "bbuf",
+        class: ClassRule::Unknown {
+            declared: crate::charset_coder::byte_buffer_types,
+        },
+        canonical: always_canonical,
+        methods: &crate::charset_coder::BUFFER_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::CharBuffer,
+        tag: "cbuf",
+        class: ClassRule::Unknown {
+            declared: crate::charset_coder::char_buffer_types,
+        },
+        canonical: always_canonical,
+        methods: &crate::charset_coder::BUFFER_METHODS,
     },
     KindInfo {
         kind: HostKind::ServiceLoader,

@@ -1,0 +1,525 @@
+utf8.name=UTF-8
+ascii.name=US-ASCII
+iso88591.name=ISO-8859-1
+utf16.name=UTF-16
+utf8.enc.charset=UTF-8
+ascii.enc.charset=US-ASCII
+iso88591.enc.charset=ISO-8859-1
+utf16.enc.charset=UTF-16
+utf8.dec.charset=UTF-8
+ascii.dec.charset=US-ASCII
+iso88591.dec.charset=ISO-8859-1
+utf16.dec.charset=UTF-16
+utf8.enc.maxBytes=3.0
+ascii.enc.maxBytes=1.0
+iso88591.enc.maxBytes=1.0
+utf16.enc.maxBytes=4.0
+utf8.enc.avgBytes=1.1
+ascii.enc.avgBytes=1.0
+iso88591.enc.avgBytes=1.0
+utf16.enc.avgBytes=2.0
+utf8.dec.maxChars=1.0
+ascii.dec.maxChars=1.0
+iso88591.dec.maxChars=1.0
+utf16.dec.maxChars=1.0
+utf8.dec.avgChars=1.0
+ascii.dec.avgChars=1.0
+iso88591.dec.avgChars=1.0
+utf16.dec.avgChars=0.5
+utf8.enc.replacement=3F
+ascii.enc.replacement=3F
+iso88591.enc.replacement=3F
+utf16.enc.replacement=FF FD
+utf8.dec.replacement=\uFFFD
+ascii.dec.replacement=\uFFFD
+iso88591.dec.replacement=\uFFFD
+utf16.dec.replacement=\uFFFD
+utf8.enc.malformedAction=REPORT
+utf8.enc.unmappableAction=REPORT
+utf8.dec.malformedAction=REPORT
+utf8.dec.unmappableAction=REPORT
+ascii.enc.malformedAction=REPORT
+ascii.enc.unmappableAction=REPORT
+ascii.dec.malformedAction=REPORT
+ascii.dec.unmappableAction=REPORT
+iso88591.enc.malformedAction=REPORT
+iso88591.enc.unmappableAction=REPORT
+iso88591.dec.malformedAction=REPORT
+iso88591.dec.unmappableAction=REPORT
+utf16.enc.malformedAction=REPORT
+utf16.dec.malformedAction=REPORT
+utf8.canEncode.A=true
+utf8.canEncode.NUL=true
+utf8.canEncode.7F=true
+utf8.canEncode.80=true
+utf8.canEncode.e9=true
+utf8.canEncode.FF=true
+utf8.canEncode.euro=true
+utf8.canEncode.CJK=true
+utf8.canEncode.highSurrogate=false
+utf8.canEncode.lowSurrogate=false
+utf8.canEncode.str.A=true
+utf8.canEncode.str.Ae9B=true
+utf8.canEncode.str.emoji=true
+utf8.canEncode.str.loneHigh=false
+utf8.canEncode.str.loneLow=false
+ascii.canEncode.A=true
+ascii.canEncode.NUL=true
+ascii.canEncode.7F=true
+ascii.canEncode.80=false
+ascii.canEncode.e9=false
+ascii.canEncode.FF=false
+ascii.canEncode.euro=false
+ascii.canEncode.CJK=false
+ascii.canEncode.highSurrogate=false
+ascii.canEncode.lowSurrogate=false
+ascii.canEncode.str.A=true
+ascii.canEncode.str.Ae9B=false
+ascii.canEncode.str.emoji=false
+ascii.canEncode.str.loneHigh=false
+ascii.canEncode.str.loneLow=false
+iso88591.canEncode.A=true
+iso88591.canEncode.NUL=true
+iso88591.canEncode.7F=true
+iso88591.canEncode.80=true
+iso88591.canEncode.e9=true
+iso88591.canEncode.FF=true
+iso88591.canEncode.100=false
+iso88591.canEncode.euro=false
+iso88591.canEncode.highSurrogate=false
+iso88591.canEncode.lowSurrogate=false
+iso88591.canEncode.str.A=true
+iso88591.canEncode.str.Ae9B=true
+iso88591.canEncode.str.emoji=false
+iso88591.canEncode.str.loneHigh=false
+iso88591.canEncode.str.loneLow=false
+utf16.canEncode.A=true
+utf16.canEncode.e9=true
+utf16.canEncode.euro=true
+utf16.canEncode.highSurrogate=false
+utf16.canEncode.lowSurrogate=false
+utf16.canEncode.str.A=true
+utf16.canEncode.str.emoji=true
+utf16.canEncode.str.loneHigh=false
+utf16.canEncode.str.loneLow=false
+utf16.canEncode.str.Ae9B=true
+utf8.encode.A=41
+utf8.encode.AB=41 42
+utf8.encode.empty=
+utf8.encode.e9=C3 A9
+utf8.encode.euro=E2 82 AC
+utf8.encode.CJK=E4 B8 AD
+utf8.encode.emoji=F0 9F 98 80
+utf8.encode.loneHigh=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf8.encode.loneLow=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf8.encode.loneHighInStr=EXC java.nio.charset.MalformedInputException: Input length = 1
+ascii.encode.A=41
+ascii.encode.AB=41 42
+ascii.encode.empty=
+ascii.encode.e9=EXC java.nio.charset.UnmappableCharacterException: Input length = 1
+ascii.encode.7F=7F
+ascii.encode.80=EXC java.nio.charset.UnmappableCharacterException: Input length = 1
+ascii.encode.loneHigh=EXC java.nio.charset.MalformedInputException: Input length = 1
+iso88591.encode.A=41
+iso88591.encode.empty=
+iso88591.encode.e9=E9
+iso88591.encode.FF=FF
+iso88591.encode.80=80
+iso88591.encode.100=EXC java.nio.charset.UnmappableCharacterException: Input length = 1
+iso88591.encode.euro=EXC java.nio.charset.UnmappableCharacterException: Input length = 1
+iso88591.encode.loneHigh=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf16.encode.A=FE FF 00 41
+utf16.encode.AB=FE FF 00 41 00 42
+utf16.encode.empty=
+utf16.encode.e9=FE FF 00 E9
+utf16.encode.euro=FE FF 20 AC
+utf16.encode.emoji=FE FF D8 3D DE 00
+utf16.encode.loneHigh=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf16.encode.loneLow=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf16.encode.loneHighInStr=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf8.decode.A=A
+utf8.decode.AB=AB
+utf8.decode.empty=
+utf8.decode.e9=\u00E9
+utf8.decode.euro=\u20AC
+utf8.decode.emoji=\uD83D\uDE00
+ascii.decode.A=A
+ascii.decode.empty=
+iso88591.decode.A=A
+iso88591.decode.e9=\u00E9
+iso88591.decode.FF=\u00FF
+utf8.dec.bad.80.default=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf8.dec.bad.C3only.default=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf8.dec.bad.E282only.default=EXC java.nio.charset.MalformedInputException: Input length = 2
+utf8.dec.bad.F09F98only.default=EXC java.nio.charset.MalformedInputException: Input length = 3
+utf8.dec.bad.FF.default=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf8.dec.bad.C080.overlong.default=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf8.dec.bad.EDA080.surrogate.default=EXC java.nio.charset.MalformedInputException: Input length = 3
+utf8.dec.bad.80.REPORT=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf8.dec.bad.80.REPLACE=\uFFFD
+utf8.dec.bad.80.IGNORE=
+utf8.dec.bad.C3only.REPORT=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf8.dec.bad.C3only.REPLACE=\uFFFD
+utf8.dec.bad.C3only.IGNORE=
+utf8.dec.bad.E282only.REPLACE=\uFFFD
+utf8.dec.bad.E282only.IGNORE=
+utf8.dec.bad.F09F98only.REPLACE=\uFFFD
+utf8.dec.bad.F09F98only.IGNORE=
+utf8.dec.bad.FF.REPLACE=\uFFFD
+utf8.dec.bad.FF.IGNORE=
+utf8.dec.bad.C080.REPLACE=\uFFFD\uFFFD
+utf8.dec.bad.EDA080.REPLACE=\uFFFD
+utf8.dec.bad.EDA080.IGNORE=
+ascii.dec.bad.80.default=EXC java.nio.charset.MalformedInputException: Input length = 1
+ascii.dec.bad.FF.default=EXC java.nio.charset.MalformedInputException: Input length = 1
+ascii.dec.bad.80.REPLACE=\uFFFD
+ascii.dec.bad.80.IGNORE=
+ascii.dec.bad.80.REPORT=EXC java.nio.charset.MalformedInputException: Input length = 1
+iso88591.dec.bad.80.default=\u0080
+iso88591.dec.bad.FF.REPLACE=\u00FF
+iso88591.dec.bad.FF.IGNORE=\u00FF
+utf16.dec.bad.41only.default=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf16.dec.bad.41only.REPLACE=\uFFFD
+utf16.dec.bad.41only.IGNORE=
+utf8.dec.validThenBad.41_80.REPLACE=A\uFFFD
+utf8.dec.validThenBad.41_80.IGNORE=A
+utf8.dec.badThenValid.80_41.REPLACE=\uFFFDA
+utf8.dec.badThenValid.80_41.IGNORE=A
+utf8.dec.bad.C3_41.truncatedThenAscii.REPLACE=\uFFFDA
+utf8.dec.bad.C3_41.truncatedThenAscii.IGNORE=A
+utf8.dec.bad.E2_82_41.truncated3ThenAscii.REPLACE=\uFFFDA
+ascii.enc.bad.e9.REPORT=EXC java.nio.charset.UnmappableCharacterException: Input length = 1
+ascii.enc.bad.e9.REPLACE=3F
+ascii.enc.bad.e9.IGNORE=
+iso88591.enc.bad.100.REPORT=EXC java.nio.charset.UnmappableCharacterException: Input length = 1
+iso88591.enc.bad.100.REPLACE=3F
+iso88591.enc.bad.100.IGNORE=
+utf8.enc.bad.loneHigh.REPORT=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf8.enc.bad.loneHigh.REPLACE=3F
+utf8.enc.bad.loneHigh.IGNORE=
+utf8.enc.bad.loneLow.REPLACE=3F
+utf8.enc.bad.loneLow.IGNORE=
+utf8.enc.bad.loneHighInStr.REPLACE=41 3F 42
+utf8.enc.bad.loneHighInStr.IGNORE=41 42
+utf8.enc.bad.loneHighInStr.REPORT=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf8.enc.bad.loneLowInStr.REPLACE=41 3F 42
+utf16.enc.bad.loneHigh.REPORT=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf16.enc.bad.loneHigh.REPLACE=FE FF FF FD
+utf16.enc.bad.loneHigh.IGNORE=FE FF
+utf16.enc.bad.loneLow.REPLACE=FE FF FF FD
+utf16.enc.bad.loneHighInStr.REPLACE=FE FF 00 41 FF FD 00 42
+utf16.enc.bad.loneHighInStr.IGNORE=FE FF 00 41 00 42
+ascii.enc.bad.loneHigh.REPLACE=3F
+ascii.enc.bad.loneHigh.IGNORE=
+iso88591.enc.bad.loneHigh.REPLACE=3F
+iso88591.enc.bad.loneHigh.IGNORE=
+utf8.dec.bad.C1BF.REPLACE=\uFFFD\uFFFD
+utf8.dec.bad.F5_80_80_80.REPLACE=\uFFFD\uFFFD\uFFFD\uFFFD
+utf8.dec.bad.ED_BF_BF.REPLACE=\uFFFD
+utf8.dec.bad.E0_80_80.REPLACE=\uFFFD\uFFFD\uFFFD
+utf8.dec.bad.F0_80_80_80.REPLACE=\uFFFD\uFFFD\uFFFD\uFFFD
+utf16.dec.A=A
+utf16.dec.empty=
+utf16.dec.noBOM.AB=AB
+utf16.dec.BE.BOM.A=A
+utf16.dec.LE.BOM.A=A
+utf8.enc.validThenBad.A_loneHigh_B.REPLACE=41 3F 42
+ascii.enc.validThenBad.A_e9_B.REPLACE=41 3F 42
+iso88591.enc.validThenBad.A_100_B.REPLACE=41 3F 42
+utf8.enc.bad.loneHigh.REPORT.msg=EXC java.nio.charset.MalformedInputException: Input length = 1
+ascii.enc.bad.e9.REPORT.msg=EXC java.nio.charset.UnmappableCharacterException: Input length = 1
+utf8.dec.bad.80.REPORT.msg=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf8.encode.surrogatePair=F0 9F 98 80
+ascii.encode.surrogatePair=EXC java.nio.charset.UnmappableCharacterException: Input length = 2
+iso88591.encode.surrogatePair=EXC java.nio.charset.UnmappableCharacterException: Input length = 2
+utf16.encode.surrogatePair=FE FF D8 3D DE 00
+utf8.canEncode.str.empty=true
+ascii.canEncode.str.empty=true
+iso88591.canEncode.str.empty=true
+utf16.canEncode.str.empty=true
+utf8.enc.replacementBytes=3F
+ascii.enc.replacementBytes=3F
+iso88591.enc.replacementBytes=3F
+utf16.enc.replacementBytes=FF FD
+utf8.dec.replacementStr=\uFFFD
+ascii.dec.replacementStr=\uFFFD
+iso88591.dec.replacementStr=\uFFFD
+utf16.dec.replacementStr=\uFFFD
+utf16.enc.bad.unpairedHighAtEnd.REPLACE=FE FF 00 41 FF FD
+utf8.enc.bad.unpairedHighAtEnd.REPLACE=41 3F
+ascii.enc.bad.unpairedHighAtEnd.REPLACE=41 3F
+utf8.isLegalRepl.3F=true
+ascii.isLegalRepl.3F=true
+iso88591.isLegalRepl.3F=true
+utf16.isLegalRepl.3F00=true
+utf16.isLegalRepl.FFFD=true
+utf8.isLegalRepl.empty=true
+ascii.isLegalRepl.80=false
+iso88591.isLegalRepl.80=true
+utf8.enc.customRepl.2A.loneHigh=2A
+ascii.enc.customRepl.2A.e9=2A
+iso88591.enc.customRepl.2A.100=2A
+utf8.dec.customRepl.X.80=X
+ascii.dec.customRepl.X.80=X
+utf8.canEncode.D7FF=true
+utf8.canEncode.E000=true
+utf8.canEncode.FFFF=true
+ascii.canEncode.D7FF=false
+iso88591.canEncode.D7FF=false
+iso88591.canEncode.E000=false
+iso88591.canEncode.FFFF=false
+utf16.canEncode.D7FF=true
+utf16.canEncode.E000=true
+utf16.canEncode.FFFF=true
+utf8.encode.D7FF=ED 9F BF
+utf8.encode.E000=EE 80 80
+utf8.encode.FFFF=EF BF BF
+iso88591.encode.D7FF=EXC java.nio.charset.UnmappableCharacterException: Input length = 1
+iso88591.encode.E000=EXC java.nio.charset.UnmappableCharacterException: Input length = 1
+iso88591.encode.FFFF=EXC java.nio.charset.UnmappableCharacterException: Input length = 1
+utf16.dec.bad.D800only.REPLACE=\uFFFD
+utf16.dec.bad.DC00only.REPLACE=\uFFFD
+utf16.dec.bad.D800_D800.REPLACE=\uFFFD
+utf16.dec.bad.DC00_D800.REPLACE=\uFFFD\uFFFD
+utf8.dec.bad.F4_90_80_80.REPLACE=\uFFFD\uFFFD\uFFFD\uFFFD
+utf8.dec.bad.F4_8F_BF_BF.REPLACE=\uDBFF\uDFFF
+utf8.dec.bad.E0_9F_BF.REPLACE=\uFFFD\uFFFD\uFFFD
+utf8.dec.bad.E0_A0_80.REPLACE=\u0800
+utf8.dec.bad.80_80.REPLACE=\uFFFD\uFFFD
+utf8.dec.bad.80_80.IGNORE=
+utf16.enc.malformedAction=REPORT
+utf16.enc.unmappableAction=REPORT
+utf16.dec.malformedAction=REPORT
+utf16.dec.unmappableAction=REPORT
+ascii.dec.replacementStr.hex=\uFFFD
+iso88591.dec.replacementStr.hex=\uFFFD
+utf8.dec.replacementStr.hex=\uFFFD
+utf16.dec.replacementStr.hex=\uFFFD
+utf16.encode.BMPmax=FE FF FF FF
+utf16.encode.D7FF=FE FF D7 FF
+utf16.encode.E000=FE FF E0 00
+utf8.enc.bad.loneHighThenA.REPLACE=3F 41
+utf8.enc.bad.loneLowThenA.REPLACE=3F 41
+utf8.enc.bad.A_loneLow_B.REPLACE=41 3F 42
+utf16.enc.bad.loneHighThenA.REPLACE=FE FF FF FD 00 41
+utf16.enc.bad.loneLowThenA.REPLACE=FE FF FF FD 00 41
+ascii.enc.bad.highChar.REPLACE=3F
+ascii.enc.bad.highChar.IGNORE=
+ascii.enc.bad.highChar.REPORT=EXC java.nio.charset.UnmappableCharacterException: Input length = 1
+iso88591.enc.bad.euro.REPLACE=3F
+iso88591.enc.bad.euro.IGNORE=
+iso88591.enc.bad.euro.REPORT=EXC java.nio.charset.UnmappableCharacterException: Input length = 1
+utf8.dec.bad.C2_41.REPLACE=\uFFFDA
+utf8.dec.bad.E1_80_41.REPLACE=\uFFFDA
+utf8.dec.bad.F1_80_80_41.REPLACE=\uFFFDA
+utf16.dec.BOMonly=
+utf16.dec.LEBOMonly=
+utf16.dec.noBOM.empty=
+utf16.dec.bad.odd.00.REPLACE=\uFFFD
+utf16.dec.bad.odd.00_41_00.REPLACE=A\uFFFD
+utf8.reset.encodeAfterBad=41
+ascii.reset.encodeAfterBad=41
+iso88591.reset.encodeAfterBad=41
+utf16.reset.encodeAfterBad=FE FF 00 41
+utf8.canEncode.str.loneHighLow=false
+utf16.canEncode.str.loneHighLow=false
+ascii.canEncode.str.loneHighLow=false
+iso88591.canEncode.str.loneHighLow=false
+utf8.encode.loneHighLow=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf16.encode.loneHighLow=EXC java.nio.charset.MalformedInputException: Input length = 1
+ascii.encode.loneHighLow=EXC java.nio.charset.MalformedInputException: Input length = 1
+iso88591.encode.loneHighLow=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf8.enc.bad.revPair.REPLACE=3F 3F
+utf16.enc.bad.revPair.REPLACE=FE FF FF FD FF FD
+utf8.decode.2byteMin=\u0080
+utf8.decode.2byteMax=\u07FF
+utf8.decode.3byteMin=\u0800
+utf8.decode.3byteMax=\uFFFF
+utf8.decode.4byteMin=\uD800\uDC00
+utf8.decode.4byteMax=\uDBFF\uDFFF
+utf16.dec.surrogatePair=\uD83D\uDE00
+utf16.dec.reversedSurrogates.REPLACE=\uFFFD\uFFFD
+utf8.canEncode.str.revPair=false
+utf16.canEncode.str.revPair=false
+ascii.canEncode.str.revPair=false
+iso88591.canEncode.str.revPair=false
+utf8.encode.revPair=EXC java.nio.charset.MalformedInputException: Input length = 1
+utf16.encode.revPair=EXC java.nio.charset.MalformedInputException: Input length = 1
+ascii.encode.00=00
+iso88591.encode.00=00
+utf8.encode.00=00
+x.props.UTF-8=UTF-8,UTF-8,enc 3.0 1.1,dec 1.0 1.0,repl 3F,\uFFFD,REPORTREPORTREPORTREPORT,falsefalsetruetrue
+x.props.US-ASCII=US-ASCII,US-ASCII,enc 1.0 1.0,dec 1.0 1.0,repl 3F,\uFFFD,REPORTREPORTREPORTREPORT,falsefalsetruetrue
+x.props.ISO-8859-1=ISO-8859-1,ISO-8859-1,enc 1.0 1.0,dec 1.0 1.0,repl 3F,\uFFFD,REPORTREPORTREPORTREPORT,falsefalsetruetrue
+x.props.UTF-16=UTF-16,UTF-16,enc 4.0 2.0,dec 1.0 0.5,repl FF FD,\uFFFD,REPORTREPORTREPORTREPORT,falsefalsetruetrue
+x.props.UTF-16BE=UTF-16BE,UTF-16BE,enc 2.0 2.0,dec 1.0 0.5,repl FF FD,\uFFFD,REPORTREPORTREPORTREPORT,falsefalsetruetrue
+x.props.UTF-16LE=UTF-16LE,UTF-16LE,enc 2.0 2.0,dec 1.0 0.5,repl FD FF,\uFFFD,REPORTREPORTREPORTREPORT,falsefalsetruetrue
+x.enc.shape.UTF-8.empty=pos=0 lim=0 cap=0 rem=0 arr=0 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=0 cap=0] bytes= after=0false in=0/0
+x.enc.shape.UTF-8.A=pos=0 lim=1 cap=1 rem=1 arr=1 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=1 cap=1] bytes=41 after=1false in=1/0
+x.enc.shape.UTF-8.e9=pos=0 lim=2 cap=3 rem=2 arr=3 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=2 cap=3] bytes=C3 A9 after=2false in=1/0
+x.enc.shape.UTF-8.euro=pos=0 lim=3 cap=3 rem=3 arr=3 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=3 cap=3] bytes=E2 82 AC after=3false in=1/0
+x.enc.shape.UTF-8.emoji=pos=0 lim=4 cap=5 rem=4 arr=5 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=4 cap=5] bytes=F0 9F 98 80 after=4false in=2/0
+x.enc.shape.UTF-8.AB_e9=pos=0 lim=4 cap=7 rem=4 arr=7 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=4 cap=7] bytes=41 42 C3 A9 after=4false in=3/0
+x.enc.shape.US-ASCII.empty=pos=0 lim=0 cap=0 rem=0 arr=0 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=0 cap=0] bytes= after=0false in=0/0
+x.enc.shape.US-ASCII.A=pos=0 lim=1 cap=1 rem=1 arr=1 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=1 cap=1] bytes=41 after=1false in=1/0
+x.enc.shape.US-ASCII.e9=EXC java.nio.charset.UnmappableCharacterException: Input length = 1 in=0/1
+x.enc.shape.US-ASCII.euro=EXC java.nio.charset.UnmappableCharacterException: Input length = 1 in=0/1
+x.enc.shape.US-ASCII.emoji=EXC java.nio.charset.UnmappableCharacterException: Input length = 2 in=0/2
+x.enc.shape.US-ASCII.AB_e9=EXC java.nio.charset.UnmappableCharacterException: Input length = 1 in=2/1
+x.enc.shape.ISO-8859-1.empty=pos=0 lim=0 cap=0 rem=0 arr=0 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=0 cap=0] bytes= after=0false in=0/0
+x.enc.shape.ISO-8859-1.A=pos=0 lim=1 cap=1 rem=1 arr=1 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=1 cap=1] bytes=41 after=1false in=1/0
+x.enc.shape.ISO-8859-1.e9=pos=0 lim=1 cap=1 rem=1 arr=1 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=1 cap=1] bytes=E9 after=1false in=1/0
+x.enc.shape.ISO-8859-1.euro=EXC java.nio.charset.UnmappableCharacterException: Input length = 1 in=0/1
+x.enc.shape.ISO-8859-1.emoji=EXC java.nio.charset.UnmappableCharacterException: Input length = 2 in=0/2
+x.enc.shape.ISO-8859-1.AB_e9=pos=0 lim=3 cap=3 rem=3 arr=3 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=3 cap=3] bytes=41 42 E9 after=3false in=3/0
+x.enc.shape.UTF-16.empty=pos=0 lim=0 cap=0 rem=0 arr=0 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=0 cap=0] bytes= after=0false in=0/0
+x.enc.shape.UTF-16.A=pos=0 lim=4 cap=5 rem=4 arr=5 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=4 cap=5] bytes=FE FF 00 41 after=4false in=1/0
+x.enc.shape.UTF-16.e9=pos=0 lim=4 cap=5 rem=4 arr=5 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=4 cap=5] bytes=FE FF 00 E9 after=4false in=1/0
+x.enc.shape.UTF-16.euro=pos=0 lim=4 cap=5 rem=4 arr=5 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=4 cap=5] bytes=FE FF 20 AC after=4false in=1/0
+x.enc.shape.UTF-16.emoji=pos=0 lim=6 cap=9 rem=6 arr=9 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=6 cap=9] bytes=FE FF D8 3D DE 00 after=6false in=2/0
+x.enc.shape.UTF-16.AB_e9=pos=0 lim=8 cap=13 rem=8 arr=13 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=8 cap=13] bytes=FE FF 00 41 00 42 00 E9 after=8false in=3/0
+x.enc.shape.UTF-16BE.empty=pos=0 lim=0 cap=0 rem=0 arr=0 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=0 cap=0] bytes= after=0false in=0/0
+x.enc.shape.UTF-16BE.A=pos=0 lim=2 cap=2 rem=2 arr=2 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=2 cap=2] bytes=00 41 after=2false in=1/0
+x.enc.shape.UTF-16BE.e9=pos=0 lim=2 cap=2 rem=2 arr=2 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=2 cap=2] bytes=00 E9 after=2false in=1/0
+x.enc.shape.UTF-16BE.euro=pos=0 lim=2 cap=2 rem=2 arr=2 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=2 cap=2] bytes=20 AC after=2false in=1/0
+x.enc.shape.UTF-16BE.emoji=pos=0 lim=4 cap=4 rem=4 arr=4 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=4 cap=4] bytes=D8 3D DE 00 after=4false in=2/0
+x.enc.shape.UTF-16BE.AB_e9=pos=0 lim=6 cap=6 rem=6 arr=6 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=6 cap=6] bytes=00 41 00 42 00 E9 after=6false in=3/0
+x.enc.shape.UTF-16LE.empty=pos=0 lim=0 cap=0 rem=0 arr=0 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=0 cap=0] bytes= after=0false in=0/0
+x.enc.shape.UTF-16LE.A=pos=0 lim=2 cap=2 rem=2 arr=2 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=2 cap=2] bytes=41 00 after=2false in=1/0
+x.enc.shape.UTF-16LE.e9=pos=0 lim=2 cap=2 rem=2 arr=2 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=2 cap=2] bytes=E9 00 after=2false in=1/0
+x.enc.shape.UTF-16LE.euro=pos=0 lim=2 cap=2 rem=2 arr=2 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=2 cap=2] bytes=AC 20 after=2false in=1/0
+x.enc.shape.UTF-16LE.emoji=pos=0 lim=4 cap=4 rem=4 arr=4 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=4 cap=4] bytes=3D D8 00 DE after=4false in=2/0
+x.enc.shape.UTF-16LE.AB_e9=pos=0 lim=6 cap=6 rem=6 arr=6 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=6 cap=6] bytes=41 00 42 00 E9 00 after=6false in=3/0
+x.enc.fail.UTF-8=EXC java.nio.charset.MalformedInputException: Input length = 1 in=2/3
+x.enc.fail.US-ASCII=EXC java.nio.charset.UnmappableCharacterException: Input length = 1 in=2/3
+x.enc.fail.ISO-8859-1=EXC java.nio.charset.UnmappableCharacterException: Input length = 1 in=2/3
+x.enc.fail.UTF-16=EXC java.nio.charset.MalformedInputException: Input length = 1 in=2/3
+x.enc.fail.UTF-16BE=EXC java.nio.charset.MalformedInputException: Input length = 1 in=2/4
+x.enc.fail.UTF-16LE=EXC java.nio.charset.MalformedInputException: Input length = 1 in=2/4
+x.enc.replace.UTF-8=pos=0 lim=3 cap=3 rem=3 arr=3 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=3 cap=3] bytes=61 3F 62 after=3false in=3/0
+x.enc.ignore.UTF-8=pos=0 lim=2 cap=3 rem=2 arr=3 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=2 cap=3] bytes=61 62 after=2false in=3/0
+x.enc.replace.US-ASCII=pos=0 lim=3 cap=3 rem=3 arr=3 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=3 cap=3] bytes=61 3F 62 after=3false in=3/0
+x.enc.ignore.US-ASCII=pos=0 lim=2 cap=3 rem=2 arr=3 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=2 cap=3] bytes=61 62 after=2false in=3/0
+x.enc.replace.ISO-8859-1=pos=0 lim=3 cap=3 rem=3 arr=3 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=3 cap=3] bytes=61 3F 62 after=3false in=3/0
+x.enc.ignore.ISO-8859-1=pos=0 lim=2 cap=3 rem=2 arr=3 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=2 cap=3] bytes=61 62 after=2false in=3/0
+x.enc.replace.UTF-16=pos=0 lim=8 cap=13 rem=8 arr=13 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=8 cap=13] bytes=FE FF 00 61 FF FD 00 62 after=8false in=3/0
+x.enc.ignore.UTF-16=pos=0 lim=6 cap=6 rem=6 arr=6 has=true off=0 ro=false str=java.nio.HeapByteBuffer[pos=0 lim=6 cap=6] bytes=FE FF 00 61 00 62 after=6false in=3/0
+x.dec.shape.UTF-8.empty=pos=0 lim=0 cap=0 rem=0 len=0 arr=0 has=true ro=false text= in=0/0
+x.dec.shape.UTF-8.A=pos=0 lim=1 cap=1 rem=1 len=1 arr=1 has=true ro=false text=A in=1/0
+x.dec.shape.UTF-8.ABC=pos=0 lim=3 cap=3 rem=3 len=3 arr=3 has=true ro=false text=ABC in=3/0
+x.dec.shape.UTF-8.C3A9=pos=0 lim=1 cap=2 rem=1 len=1 arr=2 has=true ro=false text=\u00E9 in=2/0
+x.dec.shape.UTF-8.FEFF0041=EXC java.nio.charset.MalformedInputException: Input length = 1 in=0/4
+x.dec.shape.UTF-8.FFFE4100=EXC java.nio.charset.MalformedInputException: Input length = 1 in=0/4
+x.dec.shape.UTF-8.80=EXC java.nio.charset.MalformedInputException: Input length = 1 in=0/1
+x.dec.shape.UTF-8.F09F9880=pos=0 lim=2 cap=4 rem=2 len=2 arr=4 has=true ro=false text=\uD83D\uDE00 in=4/0
+x.dec.shape.UTF-8.E282=EXC java.nio.charset.MalformedInputException: Input length = 2 in=0/2
+x.dec.shape.UTF-8.D83DDE00=EXC java.nio.charset.MalformedInputException: Input length = 1 in=0/4
+x.dec.shape.US-ASCII.empty=pos=0 lim=0 cap=0 rem=0 len=0 arr=0 has=true ro=false text= in=0/0
+x.dec.shape.US-ASCII.A=pos=0 lim=1 cap=1 rem=1 len=1 arr=1 has=true ro=false text=A in=1/0
+x.dec.shape.US-ASCII.ABC=pos=0 lim=3 cap=3 rem=3 len=3 arr=3 has=true ro=false text=ABC in=3/0
+x.dec.shape.US-ASCII.C3A9=EXC java.nio.charset.MalformedInputException: Input length = 1 in=0/2
+x.dec.shape.US-ASCII.FEFF0041=EXC java.nio.charset.MalformedInputException: Input length = 1 in=0/4
+x.dec.shape.US-ASCII.FFFE4100=EXC java.nio.charset.MalformedInputException: Input length = 1 in=0/4
+x.dec.shape.US-ASCII.80=EXC java.nio.charset.MalformedInputException: Input length = 1 in=0/1
+x.dec.shape.US-ASCII.F09F9880=EXC java.nio.charset.MalformedInputException: Input length = 1 in=0/4
+x.dec.shape.US-ASCII.E282=EXC java.nio.charset.MalformedInputException: Input length = 1 in=0/2
+x.dec.shape.US-ASCII.D83DDE00=EXC java.nio.charset.MalformedInputException: Input length = 1 in=0/4
+x.dec.shape.ISO-8859-1.empty=pos=0 lim=0 cap=0 rem=0 len=0 arr=0 has=true ro=false text= in=0/0
+x.dec.shape.ISO-8859-1.A=pos=0 lim=1 cap=1 rem=1 len=1 arr=1 has=true ro=false text=A in=1/0
+x.dec.shape.ISO-8859-1.ABC=pos=0 lim=3 cap=3 rem=3 len=3 arr=3 has=true ro=false text=ABC in=3/0
+x.dec.shape.ISO-8859-1.C3A9=pos=0 lim=2 cap=2 rem=2 len=2 arr=2 has=true ro=false text=\u00C3\u00A9 in=2/0
+x.dec.shape.ISO-8859-1.FEFF0041=pos=0 lim=4 cap=4 rem=4 len=4 arr=4 has=true ro=false text=\u00FE\u00FF\u0000A in=4/0
+x.dec.shape.ISO-8859-1.FFFE4100=pos=0 lim=4 cap=4 rem=4 len=4 arr=4 has=true ro=false text=\u00FF\u00FEA\u0000 in=4/0
+x.dec.shape.ISO-8859-1.80=pos=0 lim=1 cap=1 rem=1 len=1 arr=1 has=true ro=false text=\u0080 in=1/0
+x.dec.shape.ISO-8859-1.F09F9880=pos=0 lim=4 cap=4 rem=4 len=4 arr=4 has=true ro=false text=\u00F0\u009F\u0098\u0080 in=4/0
+x.dec.shape.ISO-8859-1.E282=pos=0 lim=2 cap=2 rem=2 len=2 arr=2 has=true ro=false text=\u00E2\u0082 in=2/0
+x.dec.shape.ISO-8859-1.D83DDE00=pos=0 lim=4 cap=4 rem=4 len=4 arr=4 has=true ro=false text=\u00D8=\u00DE\u0000 in=4/0
+x.dec.shape.UTF-16.empty=pos=0 lim=0 cap=0 rem=0 len=0 arr=0 has=true ro=false text= in=0/0
+x.dec.shape.UTF-16.A=EXC java.nio.charset.MalformedInputException: Input length = 1 in=0/1
+x.dec.shape.UTF-16.ABC=EXC java.nio.charset.MalformedInputException: Input length = 1 in=2/1
+x.dec.shape.UTF-16.C3A9=pos=0 lim=1 cap=1 rem=1 len=1 arr=1 has=true ro=false text=\uC3A9 in=2/0
+x.dec.shape.UTF-16.FEFF0041=pos=0 lim=1 cap=2 rem=1 len=1 arr=2 has=true ro=false text=A in=4/0
+x.dec.shape.UTF-16.FFFE4100=pos=0 lim=1 cap=2 rem=1 len=1 arr=2 has=true ro=false text=A in=4/0
+x.dec.shape.UTF-16.80=EXC java.nio.charset.MalformedInputException: Input length = 1 in=0/1
+x.dec.shape.UTF-16.F09F9880=pos=0 lim=2 cap=2 rem=2 len=2 arr=2 has=true ro=false text=\uF09F\u9880 in=4/0
+x.dec.shape.UTF-16.E282=pos=0 lim=1 cap=1 rem=1 len=1 arr=1 has=true ro=false text=\uE282 in=2/0
+x.dec.shape.UTF-16.D83DDE00=pos=0 lim=2 cap=2 rem=2 len=2 arr=2 has=true ro=false text=\uD83D\uDE00 in=4/0
+x.dec.shape.UTF-16BE.empty=pos=0 lim=0 cap=0 rem=0 len=0 arr=0 has=true ro=false text= in=0/0
+x.dec.shape.UTF-16BE.A=EXC java.nio.charset.MalformedInputException: Input length = 1 in=0/1
+x.dec.shape.UTF-16BE.ABC=EXC java.nio.charset.MalformedInputException: Input length = 1 in=2/1
+x.dec.shape.UTF-16BE.C3A9=pos=0 lim=1 cap=1 rem=1 len=1 arr=1 has=true ro=false text=\uC3A9 in=2/0
+x.dec.shape.UTF-16BE.FEFF0041=pos=0 lim=2 cap=2 rem=2 len=2 arr=2 has=true ro=false text=\uFEFFA in=4/0
+x.dec.shape.UTF-16BE.FFFE4100=pos=0 lim=2 cap=2 rem=2 len=2 arr=2 has=true ro=false text=\uFFFE\u4100 in=4/0
+x.dec.shape.UTF-16BE.80=EXC java.nio.charset.MalformedInputException: Input length = 1 in=0/1
+x.dec.shape.UTF-16BE.F09F9880=pos=0 lim=2 cap=2 rem=2 len=2 arr=2 has=true ro=false text=\uF09F\u9880 in=4/0
+x.dec.shape.UTF-16BE.E282=pos=0 lim=1 cap=1 rem=1 len=1 arr=1 has=true ro=false text=\uE282 in=2/0
+x.dec.shape.UTF-16BE.D83DDE00=pos=0 lim=2 cap=2 rem=2 len=2 arr=2 has=true ro=false text=\uD83D\uDE00 in=4/0
+x.dec.shape.UTF-16LE.empty=pos=0 lim=0 cap=0 rem=0 len=0 arr=0 has=true ro=false text= in=0/0
+x.dec.shape.UTF-16LE.A=EXC java.nio.charset.MalformedInputException: Input length = 1 in=0/1
+x.dec.shape.UTF-16LE.ABC=EXC java.nio.charset.MalformedInputException: Input length = 1 in=2/1
+x.dec.shape.UTF-16LE.C3A9=pos=0 lim=1 cap=1 rem=1 len=1 arr=1 has=true ro=false text=\uA9C3 in=2/0
+x.dec.shape.UTF-16LE.FEFF0041=pos=0 lim=2 cap=2 rem=2 len=2 arr=2 has=true ro=false text=\uFFFE\u4100 in=4/0
+x.dec.shape.UTF-16LE.FFFE4100=pos=0 lim=2 cap=2 rem=2 len=2 arr=2 has=true ro=false text=\uFEFFA in=4/0
+x.dec.shape.UTF-16LE.80=EXC java.nio.charset.MalformedInputException: Input length = 1 in=0/1
+x.dec.shape.UTF-16LE.F09F9880=pos=0 lim=2 cap=2 rem=2 len=2 arr=2 has=true ro=false text=\u9FF0\u8098 in=4/0
+x.dec.shape.UTF-16LE.E282=pos=0 lim=1 cap=1 rem=1 len=1 arr=1 has=true ro=false text=\u82E2 in=2/0
+x.dec.shape.UTF-16LE.D83DDE00=pos=0 lim=2 cap=2 rem=2 len=2 arr=2 has=true ro=false text=\u3DD8\u00DE in=4/0
+x.dec.fail.UTF-8=EXC java.nio.charset.MalformedInputException: Input length = 1 in=2/2
+x.dec.replace.UTF-8=pos=0 lim=4 cap=4 rem=4 len=4 arr=4 has=true ro=false text=ab\uFFFDc in=4/0
+x.dec.ignore.UTF-8=pos=0 lim=3 cap=4 rem=3 len=3 arr=4 has=true ro=false text=abc in=4/0
+x.dec.fail.US-ASCII=EXC java.nio.charset.MalformedInputException: Input length = 1 in=1/2
+x.dec.replace.US-ASCII=pos=0 lim=3 cap=3 rem=3 len=3 arr=3 has=true ro=false text=a\uFFFDb in=3/0
+x.dec.ignore.US-ASCII=pos=0 lim=2 cap=3 rem=2 len=2 arr=3 has=true ro=false text=ab in=3/0
+x.dec.fail.UTF-16=EXC java.nio.charset.MalformedInputException: Input length = 4 in=2/4
+x.dec.replace.UTF-16=pos=0 lim=2 cap=3 rem=2 len=2 arr=3 has=true ro=false text=a\uFFFD in=6/0
+x.dec.ignore.UTF-16=pos=0 lim=1 cap=3 rem=1 len=1 arr=3 has=true ro=false text=a in=6/0
+x.dec.fail.UTF-16LE=EXC java.nio.charset.MalformedInputException: Input length = 2 in=2/4
+x.dec.replace.UTF-16LE=pos=0 lim=3 cap=3 rem=3 len=3 arr=3 has=true ro=false text=a\uFFFDb in=6/0
+x.dec.ignore.UTF-16LE=pos=0 lim=2 cap=3 rem=2 len=2 arr=3 has=true ro=false text=ab in=6/0
+x.state.UTF-8=fresh=true;afterOk=true;bad=java.nio.charset.MalformedInputException;EXC java.lang.IllegalStateException: Current state = CODING_END, new state = CODING;char=true;EXC java.lang.IllegalStateException: Current state = CODING_END, new state = CODING;reset=truefalse;again=true;bad2;recover=true
+x.state.US-ASCII=fresh=true;afterOk=true;bad=java.nio.charset.MalformedInputException;EXC java.lang.IllegalStateException: Current state = CODING_END, new state = CODING;char=true;EXC java.lang.IllegalStateException: Current state = CODING_END, new state = CODING;reset=truefalse;again=true;bad2;recover=true
+x.state.ISO-8859-1=fresh=true;afterOk=true;bad=java.nio.charset.MalformedInputException;EXC java.lang.IllegalStateException: Current state = CODING_END, new state = CODING;char=true;EXC java.lang.IllegalStateException: Current state = CODING_END, new state = CODING;reset=truefalse;again=true;bad2;recover=true
+x.state.UTF-16=fresh=true;afterOk=true;bad=java.nio.charset.MalformedInputException;EXC java.lang.IllegalStateException: Current state = CODING_END, new state = CODING;char=true;EXC java.lang.IllegalStateException: Current state = CODING_END, new state = CODING;reset=truefalse;again=true;bad2;recover=true
+x.state.UTF-16BE=fresh=true;afterOk=true;bad=java.nio.charset.MalformedInputException;EXC java.lang.IllegalStateException: Current state = CODING_END, new state = CODING;char=true;EXC java.lang.IllegalStateException: Current state = CODING_END, new state = CODING;reset=truefalse;again=true;bad2;recover=true
+x.state.UTF-16LE=fresh=true;afterOk=true;bad=java.nio.charset.MalformedInputException;EXC java.lang.IllegalStateException: Current state = CODING_END, new state = CODING;char=true;EXC java.lang.IllegalStateException: Current state = CODING_END, new state = CODING;reset=truefalse;again=true;bad2;recover=true
+x.replaceWith.UTF-8=IllegalArgumentException:Null replacement;IllegalArgumentException:Empty replacement;ok41;ok00 41;ok41 42 43;IllegalArgumentException:Replacement too long;IllegalArgumentException:Replacement too long;IllegalArgumentException:Illegal replacement;IllegalArgumentException:Illegal replacement;okC3 A9;okE2 82 AC;IllegalArgumentException:Illegal replacement;
+x.replaceWith.US-ASCII=IllegalArgumentException:Null replacement;IllegalArgumentException:Empty replacement;ok41;IllegalArgumentException:Replacement too long;IllegalArgumentException:Replacement too long;IllegalArgumentException:Replacement too long;IllegalArgumentException:Replacement too long;IllegalArgumentException:Illegal replacement;IllegalArgumentException:Replacement too long;IllegalArgumentException:Replacement too long;IllegalArgumentException:Replacement too long;IllegalArgumentException:Replacement too long;
+x.replaceWith.ISO-8859-1=IllegalArgumentException:Null replacement;IllegalArgumentException:Empty replacement;ok41;IllegalArgumentException:Replacement too long;IllegalArgumentException:Replacement too long;IllegalArgumentException:Replacement too long;IllegalArgumentException:Replacement too long;ok80;IllegalArgumentException:Replacement too long;IllegalArgumentException:Replacement too long;IllegalArgumentException:Replacement too long;IllegalArgumentException:Replacement too long;
+x.replaceWith.UTF-16=IllegalArgumentException:Null replacement;IllegalArgumentException:Empty replacement;IllegalArgumentException:Illegal replacement;ok00 41;IllegalArgumentException:Illegal replacement;ok41 42 43 44;IllegalArgumentException:Replacement too long;IllegalArgumentException:Illegal replacement;okFF FD;okC3 A9;IllegalArgumentException:Illegal replacement;IllegalArgumentException:Illegal replacement;
+x.replaceWith.UTF-16BE=IllegalArgumentException:Null replacement;IllegalArgumentException:Empty replacement;IllegalArgumentException:Illegal replacement;ok00 41;IllegalArgumentException:Replacement too long;IllegalArgumentException:Replacement too long;IllegalArgumentException:Replacement too long;IllegalArgumentException:Illegal replacement;okFF FD;okC3 A9;IllegalArgumentException:Replacement too long;IllegalArgumentException:Illegal replacement;
+x.replaceWith.UTF-16LE=IllegalArgumentException:Null replacement;IllegalArgumentException:Empty replacement;IllegalArgumentException:Illegal replacement;ok00 41;IllegalArgumentException:Replacement too long;IllegalArgumentException:Replacement too long;IllegalArgumentException:Replacement too long;IllegalArgumentException:Illegal replacement;okFF FD;okC3 A9;IllegalArgumentException:Replacement too long;okD8 00;
+x.decoder.builders.UTF-8=IllegalArgumentException:Null replacement;IllegalArgumentException:Empty replacement;ok?;IllegalArgumentException:Replacement too long;ok\u00E9;ok\u20AC;IllegalArgumentException:Replacement too long;m:Null action;u:Null action;em:Null action;eu:Null action;
+x.decoder.builders.US-ASCII=IllegalArgumentException:Null replacement;IllegalArgumentException:Empty replacement;ok?;IllegalArgumentException:Replacement too long;ok\u00E9;ok\u20AC;IllegalArgumentException:Replacement too long;m:Null action;u:Null action;em:Null action;eu:Null action;
+x.decoder.builders.ISO-8859-1=IllegalArgumentException:Null replacement;IllegalArgumentException:Empty replacement;ok?;IllegalArgumentException:Replacement too long;ok\u00E9;ok\u20AC;IllegalArgumentException:Replacement too long;m:Null action;u:Null action;em:Null action;eu:Null action;
+x.decoder.builders.UTF-16=IllegalArgumentException:Null replacement;IllegalArgumentException:Empty replacement;ok?;IllegalArgumentException:Replacement too long;ok\u00E9;ok\u20AC;IllegalArgumentException:Replacement too long;m:Null action;u:Null action;em:Null action;eu:Null action;
+x.decoder.builders.UTF-16BE=IllegalArgumentException:Null replacement;IllegalArgumentException:Empty replacement;ok?;IllegalArgumentException:Replacement too long;ok\u00E9;ok\u20AC;IllegalArgumentException:Replacement too long;m:Null action;u:Null action;em:Null action;eu:Null action;
+x.decoder.builders.UTF-16LE=IllegalArgumentException:Null replacement;IllegalArgumentException:Empty replacement;ok?;IllegalArgumentException:Replacement too long;ok\u00E9;ok\u20AC;IllegalArgumentException:Replacement too long;m:Null action;u:Null action;em:Null action;eu:Null action;
+x.replacement.copies=false,3F,41,true
+x.builders.return.this=truetruetruetruetruetruetruetrue,REPLACEIGNOREREPLACEIGNORE
+x.canEncode.str.UTF-8=truetruetrue;truetruetrue;truetruetrue;truetruetrue;truetruetrue;truetruetrue;truetruetrue;truetruetrue;falsefalse;TTTTTTTTTFFFFTT
+x.canEncode.str.US-ASCII=truetruetrue;truetruetrue;falsefalsefalse;falsefalsefalse;falsefalsefalse;falsefalsefalse;falsefalsefalse;falsefalsefalse;falsefalse;TTTFFFFFFFFFFFF
+x.canEncode.str.ISO-8859-1=truetruetrue;truetruetrue;truetruetrue;truetruetrue;falsefalsefalse;falsefalsefalse;falsefalsefalse;falsefalsefalse;falsefalse;TTTTTTFFFFFFFFF
+x.canEncode.str.UTF-16=truetruetrue;truetruetrue;truetruetrue;truetruetrue;truetruetrue;truetruetrue;truetruetrue;truetruetrue;falsefalse;TTTTTTTTTFFFFTT
+x.canEncode.str.UTF-16BE=truetruetrue;truetruetrue;truetruetrue;truetruetrue;truetruetrue;truetruetrue;truetruetrue;truetruetrue;falsefalse;TTTTTTTTTFFFFTT
+x.canEncode.str.UTF-16LE=truetruetrue;truetruetrue;truetruetrue;truetruetrue;truetruetrue;truetruetrue;truetruetrue;truetruetrue;falsefalse;TTTTTTTTTFFFFTT
+x.canEncode.null=EXC java.lang.NullPointerException: Cannot invoke "java.lang.CharSequence.toString()" because "cs" is null | EXC java.lang.NullPointerException: Cannot invoke "java.lang.CharSequence.toString()" because "cs" is null
+x.canEncode.keeps.actions=falsetruefalse REPLACEIGNORE
+x.encode.null=EXC java.lang.NullPointerException: Cannot invoke "java.nio.CharBuffer.remaining()" because "in" is null
+x.decode.null=EXC java.lang.NullPointerException: Cannot invoke "java.nio.ByteBuffer.remaining()" because "in" is null
+x.encode.empty.keeps.state=bad;0;EXC java.lang.IllegalStateException: Current state = CODING_END, new state = CODING;0
+x.buffers.byte=EXC java.lang.IllegalArgumentException: capacity < 0: (-1 < 0);EXC java.lang.NullPointerException: Cannot read the array length because "array" is null;java.nio.HeapByteBuffer[pos=0 lim=3 cap=3]3true3truefalse;false0;0330false;
+x.buffers.char.string=55505falsetruetruefalsehello;EXC java.lang.UnsupportedOperationException: null;EXC java.lang.NullPointerException: Cannot invoke "java.lang.CharSequence.length()" because "csq" is null;false0[]
+x.buffers.char.array=33truefalseabctrue;aXc;EXC java.lang.NullPointerException: Cannot read the array length because "array" is null;
+x.buffers.alias.decode=AC0
+x.buffers.alias.get=true 09 02 03 04 40falsetrue
+x.buffers.get.underflow=EXC java.nio.BufferUnderflowException: null;0;EXC java.lang.NullPointerException: Cannot read the array length because "dst" is null;0;EXC java.nio.BufferUnderflowException: null3
+x.buffers.encode.consumes.string=30false[];3;20ab;0
+x.legal.UTF-8=TTTFFTTTFTFFFFFFT
+x.legal.US-ASCII=TTTFFTTFFFFFFFFFT
+x.legal.ISO-8859-1=TTTTTTTTTTTTTTTTT
+x.legal.UTF-16=TFFFFTTTTFFTTFTFT
+x.legal.UTF-16BE=TFFFFTTTTFFTTFTFT
+x.legal.UTF-16LE=TFFFFTTTTFFTTTTTT
+x.types=truetruetruetruetruetruetruetruefalsetruetrue
+x.jei.shape=1111111
+x.charset.of.coders=truetruetrueUTF-8

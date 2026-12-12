@@ -61,7 +61,8 @@ mod boxed;
 pub mod brigadier;
 mod call_log;
 mod callback_marker;
-mod charset_decoder;
+mod charset_codec;
+mod charset_coder;
 mod checkcast;
 mod class_init;
 mod class_precedence;
@@ -4640,8 +4641,6 @@ pub struct StdHost {
     /// ones (`java_immutable.rs`); `list_equality.rs` runs their
     /// null-hostile `List12`/`ListN` rules.
     jdk_list_of: std::collections::BTreeSet<String>,
-    /// UTF-8 decoders `Charset.newDecoder` made (`charset_decoder.rs`).
-    charset_decoders: BTreeMap<String, charset_decoder::DecoderState>,
     /// `Collections.synchronized*` views and the collection each wraps
     /// (`synchronized_views.rs`).
     synchronized_views: BTreeMap<String, Value>,
@@ -5075,7 +5074,6 @@ impl StdHost {
             voxel_shapes: BTreeMap::new(),
             array_views: Default::default(),
             jdk_list_of: std::collections::BTreeSet::new(),
-            charset_decoders: BTreeMap::new(),
             synchronized_views: BTreeMap::new(),
             reversed_views: BTreeMap::new(),
             hash_tables: BTreeMap::new(),
@@ -10780,8 +10778,8 @@ impl Host for StdHost {
         if let Some(value) = self.neoforge_loader_static(r) {
             return Ok(value);
         }
-        // `CodingErrorAction`'s constants (`charset_decoder.rs`).
-        if let Some(value) = Self::coding_error_action_static(r) {
+        // `CodingErrorAction`'s constants (`host_jdk_constant.rs`).
+        if let Some(value) = host_jdk_constant::coding_error_action_static(r) {
             return Ok(value);
         }
         // `Character.UnicodeBlock` constants (`jdk_character.rs`).
@@ -13152,10 +13150,6 @@ impl Host for StdHost {
         // The loading stages' event objects (`neoforge_lifecycle.rs`).
         if let Some(value) = self.neoforge_lifecycle_instance(r, receiver, args) {
             return Ok(value);
-        }
-        // UTF-8 decoders and their error actions (`charset_decoder.rs`).
-        if let Some(value) = self.charset_decoder_call(r, receiver, args) {
-            return value;
         }
         // A synchronized view runs every call on what it wraps
         // (`synchronized_views.rs`). For `subList`, delegate to the wrapped
@@ -19124,6 +19118,15 @@ fn jdk_exception_superclass(owner: &str) -> Option<&'static str> {
         gson_tree::parse::JSON_SYNTAX_EXCEPTION => "com/google/gson/JsonParseException",
         "com/google/gson/JsonParseException" => "java/lang/RuntimeException",
         gson_tree::parse::MALFORMED_JSON_EXCEPTION => "java/io/IOException",
+        // The coders' failures (`charset_coder.rs`).
+        "java/nio/charset/MalformedInputException"
+        | "java/nio/charset/UnmappableCharacterException" => {
+            "java/nio/charset/CharacterCodingException"
+        }
+        "java/nio/charset/CharacterCodingException" => "java/io/IOException",
+        "java/nio/BufferUnderflowException" | "java/nio/BufferOverflowException" => {
+            "java/lang/RuntimeException"
+        }
         "java/lang/NumberFormatException"
         | "java/nio/charset/UnsupportedCharsetException"
         | "java/nio/charset/IllegalCharsetNameException" => "java/lang/IllegalArgumentException",
@@ -31402,6 +31405,13 @@ impl<H: Host> Runtime<'_, H> {
             {
                 return Ok(Some(value));
             }
+            // `encoder::canEncode`: the coder's own model (`charset_coder.rs`).
+            if callback.target.owner.starts_with("java/nio/")
+                && let Some(value) =
+                    charset_coder::invoke(self, &callback.target, Some(&receiver), &rest)?
+            {
+                return Ok(Some(value));
+            }
             if let Some(value) =
                 dfu_codec::runtime_instance_call(self, &callback.target, Some(&receiver), &rest)?
             {
@@ -35902,6 +35912,18 @@ impl<H: Host> Runtime<'_, H> {
                 let Some(marker) = receiver_marker else {
                     return Ok(None);
                 };
+                // The reader decodes UTF-8 only: a decoder of another charset, or one whose state
+                // cannot be read, is left to the host, which counts it (`charset_coder.rs`).
+                // Named departure: the reader decodes invalid UTF-8 with replacement characters,
+                // where a `REPORT` decoder makes the JDK's read throw `MalformedInputException`.
+                // The files the model writes, and the jar resources a config ships, are valid
+                // UTF-8, where the two agree.
+                if args
+                    .get(1)
+                    .is_some_and(|decoder| charset_coder::is_not_utf8_decoder(self, decoder))
+                {
+                    return Ok(None);
+                }
                 let text = match args.first().and_then(expect_ref) {
                     Some(stream) => match self.string_readers.get(stream).cloned() {
                         Some(text) => text,
@@ -40777,6 +40799,17 @@ impl<H: Host> Runtime<'_, H> {
             && r.owner.starts_with("java/util/Base64")
             && let Some(value) =
                 invoke_or_catch!(at, jdk_base64::invoke(self, &r, receiver.as_ref(), &args))
+        {
+            dispatched = Some(value);
+        }
+        // `Charset.newEncoder()`/`newDecoder()`, the coders and the buffers they code through
+        // (`charset_coder.rs`).
+        if dispatched.is_none()
+            && r.owner.starts_with("java/nio/")
+            && let Some(value) = invoke_or_catch!(
+                at,
+                charset_coder::invoke(self, &r, receiver.as_ref(), &args)
+            )
         {
             dispatched = Some(value);
         }
