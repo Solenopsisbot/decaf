@@ -212,6 +212,7 @@ mod jdk_locale_thread;
 mod jdk_model;
 mod jdk_new_set_from_map;
 mod jdk_object_methods;
+mod jdk_public_methods;
 mod jdk_reflect_proxy;
 mod jdk_skeletons;
 mod jdk_spliterators;
@@ -3254,6 +3255,14 @@ pub trait Host {
 
     fn repeated_collection(&self, _value: &Value) -> Option<(usize, Value)> {
         None
+    }
+
+    /// Whether `value` is a `newSetFromMap` set over an `IdentityHashMap`
+    /// with two or more keys: its iteration order is the keys' identity
+    /// hashes', which no run reproduces. Only `random_order` reads this, and
+    /// only for the handle itself, so a view of the set is not covered here.
+    fn set_from_map_order_unknown_value(&self, _value: &Value) -> bool {
+        false
     }
 
     /// Whether a `Collections$SetFromMap` receiver must route through the
@@ -6306,13 +6315,40 @@ impl StdHost {
         self
     }
 
+    /// Whether `marker` is a `newSetFromMap` set over an `IdentityHashMap`
+    /// of two or more keys, whose iteration order is the keys' identity
+    /// hashes', which no run reproduces. The host still returns the keys in
+    /// insertion order from [`Self::set_from_map_values`]; only
+    /// `random_order` consults this flag.
+    fn set_from_map_order_unknown(&self, marker: &str) -> bool {
+        self.set_from_map_views.get(marker).is_some_and(|map| {
+            map.starts_with("java/util/IdentityHashMap#")
+                && self
+                    .mutable_collections
+                    .get(map)
+                    .is_some_and(|entries| entries.len() > 2)
+        })
+    }
+
+    /// Whether `value` is a `newSetFromMap` set over an `IdentityHashMap`,
+    /// whose members compare by `==`. The host's collection models compare
+    /// by value, so a call that reaches them with such a set (a
+    /// `MethodHandle` on a JDK receiver, which skips the runtime's identity
+    /// model) is counted instead.
+    pub(crate) fn is_identity_set_from_map(&self, value: &Value) -> bool {
+        let Value::Host(handle) = value else {
+            return false;
+        };
+        handle.kind() == HostKind::Collection
+            && self
+                .set_from_map_views
+                .get(handle.key())
+                .is_some_and(|map| map.starts_with("java/util/IdentityHashMap#"))
+    }
+
     /// The elements a host collection holds, as the `Value`s it stored (a
     /// handle keeps its origin, so identity survives the read), or `None` for
     /// a value the host keeps no elements for.
-    /// The marker of the list the host keeps for `marker` itself, as
-    /// [`Self::mutable_values`] reads it (through a synchronized wrapper),
-    /// or `None` for a view (whose values are another list's) and a marker
-    /// with no list.
     fn set_from_map_values(&self, marker: &str) -> Option<Vec<Value>> {
         let map = self.set_from_map_views.get(marker)?;
         let values = self.mutable_collections.get(map)?;
@@ -6326,6 +6362,10 @@ impl StdHost {
         )
     }
 
+    /// The marker of the list the host keeps for `marker` itself, as
+    /// [`Self::mutable_values`] reads it (through a synchronized wrapper),
+    /// or `None` for a view (whose values are another list's) and a marker
+    /// with no list.
     fn direct_collection<'a>(&'a self, marker: &'a str) -> Option<&'a str> {
         let marker = self.synchronized_target(marker);
         (self.view_values(marker).is_none()
@@ -9735,6 +9775,12 @@ impl Host for StdHost {
             .is_some_and(|(class, _)| class == "java/util/concurrent/ConcurrentHashMap")
     }
 
+    fn set_from_map_order_unknown_value(&self, value: &Value) -> bool {
+        matches!(value, Value::Host(handle)
+            if handle.kind() == HostKind::Collection
+                && self.set_from_map_order_unknown(handle.key()))
+    }
+
     fn is_set_from_map(&self, value: &Value) -> bool {
         let Value::Host(handle) = value else {
             return false;
@@ -12891,6 +12937,23 @@ impl Host for StdHost {
             fabric_version::Call::Other => {}
             fabric_version::Call::Counted => return self.unknown_host_call(r),
             fabric_version::Call::Answer(answer) => return answer,
+        }
+        // The host's collection models compare by value: an identity-backed
+        // `newSetFromMap` set, as receiver or as the collection a bulk call
+        // looks elements up in, is counted for everything but the map's own
+        // `size`/`isEmpty`/`clear` (`jdk_new_set_from_map.rs`).
+        if (self.is_identity_set_from_map(receiver)
+            && !matches!(
+                (r.name.as_str(), r.descriptor.as_str()),
+                ("size", "()I")
+                    | ("isEmpty", "()Z")
+                    | ("clear", "()V")
+                    | ("getClass", "()Ljava/lang/Class;")
+            ))
+            || (matches!(r.name.as_str(), "removeAll" | "retainAll")
+                && args.iter().any(|arg| self.is_identity_set_from_map(arg)))
+        {
+            return self.unknown_host_call(r);
         }
         if r.name == "equals"
             && r.descriptor == "(Ljava/lang/Object;)Z"
@@ -33602,7 +33665,9 @@ impl<H: Host> Runtime<'_, H> {
                     host_reflect::MethodLookup::Unknown => {}
                 }
             }
-            return Ok(Some(self.reflected_method(
+            // The lookup could not settle the declaring class: `class` is only
+            // the class it was asked on.
+            return Ok(Some(self.reflected_method_asked_on(
                 class,
                 name,
                 descriptor.as_deref(),
@@ -40741,6 +40806,17 @@ impl<H: Host> Runtime<'_, H> {
                 }
             };
         }
+        // An identity-backed `newSetFromMap` set handed to `removeAll`,
+        // `retainAll`, `Collections.disjoint` or a view factory: counted,
+        // never looked up by value (`count_identity_set_operand`).
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.count_identity_set_operand(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
         // SetFromMap inherits AbstractSet.equals. Handle it at
         // the runtime boundary so an argument whose class is a
         // jar implementation of Set is checked through its own
@@ -40916,6 +40992,18 @@ impl<H: Host> Runtime<'_, H> {
                 at,
                 format_java_string_call(self, &r, &args)
             ));
+        }
+        // A `newSetFromMap(new IdentityHashMap<>())` set is its map's identity
+        // view: `add`/`contains`/`remove` run the identity model and the
+        // calls that depend on identity hashes are counted.
+        if dispatched.is_none()
+            && let Some(set) = receiver.as_ref()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_identity_set_from_map(&r, set, &args, &identity_args)
+            )
+        {
+            dispatched = Some(value);
         }
         if dispatched.is_none()
             && let Some(set) = receiver.as_ref()

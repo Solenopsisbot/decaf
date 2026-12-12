@@ -40,11 +40,14 @@ impl StdHost {
         let class = map.split_once('#').map_or(map.as_str(), |(class, _)| class);
         // `SetFromMap` delegates every operation to the map. The bounded host
         // can prove the exact order/equality/mod-count contract only for these
-        // two map implementations; every other Map stays counted (#316).
+        // map implementations, and an `IdentityHashMap` for the calls the
+        // identity model answers (`invoke_identity_set_from_map`; the rest
+        // of its calls are counted); every other Map stays counted (#316).
         if !matches!(
             class,
             "java/util/HashMap"
                 | "java/util/LinkedHashMap"
+                | "java/util/IdentityHashMap"
                 | "java/util/concurrent/ConcurrentHashMap"
         ) {
             return None;
@@ -93,6 +96,10 @@ impl StdHost {
         }
         let marker = crate::jar_object::object_key(receiver)?.to_owned();
         let map = self.set_from_map_views.get(&marker)?.clone();
+        // Members of an `IdentityHashMap` compare by `==`, not by value.
+        if map.starts_with("java/util/IdentityHashMap#") {
+            return Some(self.unknown_host_call(r));
+        }
         let source = args.first()?;
         let retained = match crate::runtime_collection_values(self, source) {
             Ok(values) => values,
@@ -129,6 +136,13 @@ impl StdHost {
             return None;
         }
         let map = self.set_from_map_views.get(handle.key())?.clone();
+        // Members of an `IdentityHashMap` compare by `==`, not by value: the
+        // arms below that look a member up are counted for it.
+        if map.starts_with("java/util/IdentityHashMap#")
+            && matches!(r.name.as_str(), "add" | "remove" | "addAll" | "removeAll")
+        {
+            return Some(self.unknown_host_call(r));
+        }
         let chm = self.is_chm_set(receiver);
         let values = self.mutable_collections.get_mut(&map)?;
         let position = |values: &[Value], key: &Value| -> Option<Option<usize>> {
@@ -295,6 +309,68 @@ mod tests {
             name: "newSetFromMap".into(),
             descriptor: "(Ljava/util/Map;)Ljava/util/Set;".into(),
         }
+    }
+
+    fn call(name: &str, descriptor: &str) -> MethodRef {
+        MethodRef {
+            owner: "java/util/Set".into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        }
+    }
+
+    /// A `MethodHandle` call on a JDK receiver reaches the host directly,
+    /// skipping the runtime's identity model: the host's value comparison
+    /// must not answer for an `IdentityHashMap`-backed set.
+    #[test]
+    fn the_host_counts_what_it_would_compare_by_value_on_an_identity_backed_set() {
+        let mut host = StdHost::new();
+        let map_key = jar_object::collection_key_for(
+            "java/util/IdentityHashMap",
+            CollectionFamily::Neutral,
+            9002,
+        );
+        host.mutable_collections.insert(map_key.clone(), Vec::new());
+        let map = jar_object::collection(map_key.clone());
+        let set = host
+            .new_set_from_map(&factory(), std::slice::from_ref(&map))
+            .expect("IdentityHashMap is supported")
+            .expect("empty backing map succeeds");
+        assert!(host.is_identity_set_from_map(&set));
+        let key = Value::Ref(Some("k".into()));
+        let object = "(Ljava/lang/Object;)Z";
+        let collection = "(Ljava/util/Collection;)Z";
+        for (name, descriptor) in [
+            ("add", object),
+            ("contains", object),
+            ("remove", object),
+            ("removeAll", collection),
+            ("retainAll", collection),
+        ] {
+            let before = host.unknown_host_call_count();
+            let _ = host.invoke_instance(&call(name, descriptor), &set, std::slice::from_ref(&key));
+            assert_eq!(
+                host.unknown_host_call_count(),
+                before + 1,
+                "{name} on an identity-backed set must be counted"
+            );
+        }
+        assert!(host.mutable_collections.get(&map_key).unwrap().is_empty());
+        // The map's own calls stay answered, with nothing counted.
+        let before = host.unknown_host_call_count();
+        assert_eq!(
+            host.invoke_instance(&call("size", "()I"), &set, &[])
+                .expect("size"),
+            Value::Int(0)
+        );
+        assert_eq!(
+            host.invoke_instance(&call("isEmpty", "()Z"), &set, &[])
+                .expect("isEmpty"),
+            Value::Int(1)
+        );
+        host.invoke_instance(&call("clear", "()V"), &set, &[])
+            .expect("clear");
+        assert_eq!(host.unknown_host_call_count(), before);
     }
 
     #[test]
