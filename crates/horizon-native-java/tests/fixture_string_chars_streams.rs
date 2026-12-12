@@ -128,6 +128,41 @@ fn the_shapes_not_modelled_stay_counted() {
             "countedListChangedBetweenPulls",
             "java/util/Iterator#next()Ljava/lang/Object;",
         ),
+        // The JDK's `forEachRemaining` of an iterator that has not pulled yet
+        // pushes the whole pipeline into the action in one go; of a stage-less
+        // collection it runs the source's bulk loop (`modCount` checked once).
+        (
+            "countedForEachRemainingFresh",
+            "java/util/Iterator#forEachRemaining(Ljava/util/function/Consumer;)V",
+        ),
+        (
+            "countedForEachRemainingListChangedByAction",
+            "java/util/Iterator#forEachRemaining(Ljava/util/function/Consumer;)V",
+        ),
+        (
+            "countedForEachRemainingStageless",
+            "java/util/Iterator#forEachRemaining(Ljava/util/function/Consumer;)V",
+        ),
+        // A `sorted` that threw keeps its elements in the JDK's sink.
+        (
+            "countedSortedRetryAfterThrow",
+            "java/util/Iterator#hasNext()Z",
+        ),
+        // `sorted` does not pass `begin(size)` on: the generator's array is
+        // checked when the sort ends, after the upstream lambdas ran.
+        (
+            "countedSortedToArrayWrongSize",
+            "java/util/stream/Stream#toArray(Ljava/util/function/IntFunction;)[Ljava/lang/Object;",
+        ),
+        (
+            "countedSortedToArrayNull",
+            "java/util/stream/Stream#toArray(Ljava/util/function/IntFunction;)[Ljava/lang/Object;",
+        ),
+        // `DoubleStream.sum()` adds with compensation (ten `0.1`s are `1.0`).
+        (
+            "countedDoubleSumCompensated",
+            "java/util/stream/DoubleStream#sum()D",
+        ),
     ] {
         let (stopped, calls) = counted(&fixture, method);
         assert!(
@@ -135,4 +170,38 @@ fn the_shapes_not_modelled_stay_counted() {
             "{method} did not count {call}: {calls:?} ({stopped})"
         );
     }
+}
+
+/// A handle a run left in a static field is not an iterator of a later run:
+/// the later run's own first iterator must not answer to it.
+#[test]
+fn a_kept_iterator_handle_does_not_alias_a_later_runs_iterator() {
+    let fixture = fixture();
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let kept = fixture.jar.invoke_method(
+        "demo/Probe",
+        "keepIterator",
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
+    );
+    assert!(
+        matches!(kept, Ok(Value::Ref(Some(ref text))) if text == "kept"),
+        "{kept:?}"
+    );
+    let later = fixture.jar.invoke_method(
+        "demo/Probe",
+        "useKeptIterator",
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
+    );
+    // The kept iterator's `next()` is counted, never `7`'s neighbour.
+    let calls = host.unknown_host_calls();
+    assert!(
+        calls
+            .iter()
+            .any(|(call, _)| call == "java/util/Iterator#next()Ljava/lang/Object;"),
+        "the kept iterator's next() was answered: {later:?} {calls:?}"
+    );
 }

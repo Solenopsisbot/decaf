@@ -385,7 +385,6 @@ pub(crate) struct Pipelines {
     used: BTreeSet<String>,
     /// The `Stream.iterator()`s in flight (`stream_iterator.rs`).
     iterators: BTreeMap<String, stream_iterator::StreamIter>,
-    next_iterator: usize,
 }
 
 impl Pipelines {
@@ -606,18 +605,27 @@ pub(crate) fn value_list_terminal_modelled(r: &MethodRef, args: &[Value]) -> boo
 
 /// The optional a terminal's descriptor answers, holding `value`: an
 /// `OptionalInt`, `OptionalLong` or `OptionalDouble` for a primitive stream's
-/// `reduce`, an `Optional` otherwise.
-fn primitive_optional(descriptor: &str, value: Value) -> Value {
+/// `reduce`, an `Optional` otherwise. `None` for a primitive descriptor whose
+/// element is not that primitive's own value (an unwidened `int` in a
+/// `LongStream`, a boxed element): the JDK prints `OptionalLong[..]` there, so
+/// the caller counts the call rather than answer a plain `Optional`.
+fn primitive_optional(descriptor: &str, value: Value) -> Option<Value> {
     match (
         descriptor.rsplit_once(')').map_or("", |(_, ret)| ret),
         &value,
     ) {
-        ("Ljava/util/OptionalInt;", Value::Int(v)) => crate::host_optional::optional_int(*v),
-        ("Ljava/util/OptionalLong;", Value::Long(v)) => crate::host_optional::optional_long(*v),
-        ("Ljava/util/OptionalDouble;", Value::Float(v)) => {
-            crate::host_optional::optional_double(*v)
+        ("Ljava/util/OptionalInt;", Value::Int(v)) => Some(crate::host_optional::optional_int(*v)),
+        ("Ljava/util/OptionalLong;", Value::Long(v)) => {
+            Some(crate::host_optional::optional_long(*v))
         }
-        _ => crate::optional_wrap(value),
+        ("Ljava/util/OptionalDouble;", Value::Float(v)) => {
+            Some(crate::host_optional::optional_double(*v))
+        }
+        (
+            "Ljava/util/OptionalInt;" | "Ljava/util/OptionalLong;" | "Ljava/util/OptionalDouble;",
+            _,
+        ) => None,
+        _ => Some(crate::optional_wrap(value)),
     }
 }
 
@@ -1353,6 +1361,20 @@ impl<H: crate::Host> crate::Runtime<'_, H> {
                 if let Some(size) = size {
                     // `FixedNodeBuilder`'s constructor: `generator.apply(size)`.
                     let array = self.call_generator(&arg(0), size, "generator")?;
+                    // A `sorted` stage does not pass `begin(size)` on: the
+                    // `FixedNodeBuilder` checks its array when the sort ends,
+                    // after every upstream lambda ran, so a `null` or
+                    // wrong-sized array from the generator is counted rather
+                    // than thrown before the pipeline runs.
+                    let sorts = self.chain(stream).is_ok_and(|(_, stages)| {
+                        stages.iter().any(|stage| matches!(stage, Stage::Sorted(_)))
+                    });
+                    if sorts
+                        && (array == Value::Ref(None)
+                            || self.array(&array).map(|a| a.len() as i64).ok() != Some(size))
+                    {
+                        return self.host.unknown_operand_call(r).map(Some);
+                    }
                     if array == Value::Ref(None) {
                         return Err(NativeError::UncaughtException {
                             class: "java/lang/NullPointerException".into(),
@@ -1535,7 +1557,10 @@ impl<H: crate::Host> crate::Runtime<'_, H> {
             Terminal::Count(n) => Value::Long(n),
             Terminal::Find(found) | Terminal::Reduce(_, _, found) => match found {
                 Some(Value::Ref(None)) => return Err(npe()),
-                Some(value) => primitive_optional(&r.descriptor, value),
+                Some(value) => match primitive_optional(&r.descriptor, value) {
+                    Some(optional) => optional,
+                    None => return self.host.unknown_operand_call(r).map(Some),
+                },
                 None => primitive_empty(&r.descriptor),
             },
             Terminal::Extreme { best, .. } => match best {
@@ -2706,5 +2731,17 @@ mod tests {
         let replacement = if tag.as_bytes()[15] == 48 { '1' } else { '0' };
         let forged = format!("{prefix}~{}{}", &tag[..15], replacement);
         assert!(!is_stream_marker(&forged));
+    }
+
+    #[test]
+    fn a_primitive_optional_needs_its_own_primitive() {
+        let long = "(Ljava/util/function/LongBinaryOperator;)Ljava/util/OptionalLong;";
+        // An unwidened `int` or a boxed element is not `OptionalLong`'s: counted.
+        assert!(primitive_optional(long, Value::Int(1)).is_none());
+        assert!(primitive_optional(long, Value::Boxed(crate::Boxed::Integer(1))).is_none());
+        assert!(primitive_optional(long, Value::Long(1)).is_some());
+        // An `Optional` wraps any element.
+        let object = "(Ljava/util/function/BinaryOperator;)Ljava/util/Optional;";
+        assert!(primitive_optional(object, Value::Int(1)).is_some());
     }
 }

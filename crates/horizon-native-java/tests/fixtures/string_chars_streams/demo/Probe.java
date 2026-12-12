@@ -120,6 +120,11 @@ public final class Probe {
         add("codepoints-boxed-collect", () -> "ab".codePoints().boxed().collect(Collectors.toList()));
         add("codepoints-count-latin1", () -> "h\u00e9llo".codePoints().count());
         add("charsequence-chars", () -> { CharSequence cs = "xy"; return cs.chars().sum(); });
+        add("chars-asDoubleStream-sum", () -> "abc".chars().asDoubleStream().sum());
+        add("chars-empty-double-sum", () -> "".chars().asDoubleStream().sum());
+        add("chars-negzero-double-sum", () -> "ab".chars().mapToDouble(c -> -0.0).sum());
+        add("chars-negative-double-sum", () -> "abc".chars().mapToDouble(c -> c == 'a' ? -250.0 : 1.0).sum());
+        add("chars-mapToDouble-sum", () -> "abc".chars().mapToDouble(c -> c * 2.0).sum());
         add("chars-throwing-lambda", () -> "abc".chars().map(c -> { throw new IllegalStateException("boom" + c); }).sum());
     }
 
@@ -194,11 +199,6 @@ public final class Probe {
             return it.hasNext();
         });
         add("iter-hashset-source", () -> drain(new java.util.HashSet<>(List.of(1, 2, 3)).stream().iterator()));
-        add("iter-forEachRemaining-interleave", () -> {
-            Iterator<Integer> it = Stream.of(1, 2, 3).peek(x -> log("p" + x)).iterator();
-            it.forEachRemaining(x -> log("a" + x));
-            return "done";
-        });
         add("iter-limit-forEachRemaining", () -> {
             Iterator<Integer> it = Stream.of(1, 2, 3).limit(2).peek(x -> log("q" + x)).iterator();
             it.next();
@@ -214,6 +214,68 @@ public final class Probe {
         add("iter-limit-zero", () -> drain(Stream.of(1, 2).peek(x -> log("p" + x)).limit(0).iterator()));
         add("iter-skip-filter", () -> drain(Stream.of(1, 2, 3, 4, 5).skip(1).filter(x -> x % 2 == 1).peek(x -> log("k" + x)).iterator()));
         add("iter-flatMap-limit", () -> drain(Stream.of(1, 2).flatMap(x -> Stream.of(x, x * 10, x * 100)).limit(4).iterator()));
+        add("iter-forEachRemaining-null-staged", () -> { Stream.of(1, 2).map(x -> x).iterator().forEachRemaining(null); return "no"; });
+        add("iter-peek-hasNext-fer", () -> {
+            Iterator<Integer> it = Stream.of(1, 2, 3).peek(x -> log("p" + x)).iterator();
+            log("h" + it.hasNext());
+            it.forEachRemaining(x -> log("a" + x));
+            return it.hasNext();
+        });
+        add("iter-peek-next-fer", () -> {
+            Iterator<Integer> it = Stream.of(1, 2, 3).peek(x -> log("p" + x)).iterator();
+            log("n" + it.next());
+            it.forEachRemaining(x -> log("a" + x));
+            return it.hasNext();
+        });
+        add("iter-peek-hasNext-fer-throws", () -> {
+            Iterator<Integer> it = Stream.of(1, 2, 3).peek(x -> log("p" + x)).iterator();
+            it.hasNext();
+            try {
+                it.forEachRemaining(x -> { log("a" + x); if (x == 2) throw new IllegalStateException("act" + x); });
+            } catch (IllegalStateException e) {
+                log("caught");
+            }
+            return it.hasNext() + "," + it.next();
+        });
+        add("iter-peek-next-fer-throws", () -> {
+            Iterator<Integer> it = Stream.of(1, 2, 3).peek(x -> log("p" + x)).iterator();
+            it.next();
+            try {
+                it.forEachRemaining(x -> { log("a" + x); if (x == 2) throw new IllegalStateException("act" + x); });
+            } catch (IllegalStateException e) {
+                log("caught");
+            }
+            return it.hasNext() + "," + it.next();
+        });
+        add("iter-flatMap-next-fer", () -> {
+            Iterator<Integer> it = Stream.of(1, 2).flatMap(x -> Stream.of(x, x * 10).peek(y -> log("i" + y))).iterator();
+            log("n" + it.next());
+            it.forEachRemaining(x -> log("a" + x));
+            return it.hasNext();
+        });
+        add("iter-sorted-hasNext-fer", () -> {
+            Iterator<Integer> it = Stream.of(3, 1, 2).peek(x -> log("p" + x)).sorted().peek(x -> log("q" + x)).iterator();
+            log("h" + it.hasNext());
+            it.forEachRemaining(x -> log("a" + x));
+            return it.hasNext();
+        });
+        add("iter-limit-hasNext-fer", () -> {
+            Iterator<Integer> it = Stream.of(1, 2, 3).peek(x -> log("p" + x)).limit(2).iterator();
+            it.hasNext();
+            it.forEachRemaining(x -> log("a" + x));
+            return it.hasNext();
+        });
+        add("iter-exhausted-fer", () -> {
+            Iterator<Integer> it = Stream.of(1).map(x -> x).iterator();
+            drain(it);
+            it.forEachRemaining(x -> log("a" + x));
+            return it.hasNext();
+        });
+        add("iter-sorted-comparator-throws-first", () -> {
+            Iterator<Integer> it = Stream.of(2, 1).sorted((a, b) -> { throw new IllegalStateException("cmp"); }).iterator();
+            return it.hasNext();
+        });
+        add("iter-sorted-not-comparable-first", () -> Stream.<Object>of(new Object(), new Object()).sorted().iterator().hasNext());
         add("iter-reentrant-order", () -> {
             Iterator<String> it = Stream.of("a", "b").map(x -> { log("m" + x); return x + x; }).iterator();
             String first = it.next();
@@ -276,6 +338,9 @@ public final class Probe {
         add("array-generator-array-of-wrong-supertype", () -> Stream.of("a", "b").toArray(n -> new CharSequence[n]));
         add("array-limit-order", () -> Stream.of(1, 2, 3).peek(x -> log("p" + x)).limit(2).toArray(n -> { log("n" + n); return new Integer[n]; }));
         add("array-flatMap", () -> Stream.of(1, 2).flatMap(x -> Stream.of(x, x)).toArray(n -> { log("n" + n); return new Integer[n]; }));
+        add("array-sorted-peek-sized", () -> Stream.of(3, 1, 2).peek(x -> log("p" + x)).sorted().toArray(n -> { log("n" + n); return new Integer[n]; }));
+        add("array-sorted-peek-after-sized", () -> Stream.of(3, 1, 2).sorted().peek(x -> log("q" + x)).toArray(n -> { log("n" + n); return new Integer[n]; }));
+        add("array-sorted-wrong-type", () -> Stream.of(3, 1, 2).peek(x -> log("p" + x)).sorted().toArray(n -> new String[n]));
         add("array-reuse", () -> { Stream<Integer> st = Stream.of(1); st.toArray(Integer[]::new); return st.toArray(Integer[]::new); });
     }
 
@@ -326,6 +391,70 @@ public final class Probe {
         it.next();
         l.add(4);
         return String.valueOf(it.next());
+    }
+
+    /** An iterator that has not pulled hands the whole pipeline to {@code forEachRemaining}. */
+    public static String countedForEachRemainingFresh() {
+        Iterator<Integer> it = Stream.of(1, 2).flatMap(x -> Stream.of(x, x * 10).peek(y -> log("i" + y))).iterator();
+        it.forEachRemaining(x -> log("a" + x));
+        return LOG.toString();
+    }
+
+    /** The action changes the list between two pulls: what the JDK reads then is not modelled. */
+    public static String countedForEachRemainingListChangedByAction() {
+        List<Integer> l = new ArrayList<>(List.of(1, 2, 3));
+        Iterator<Integer> it = l.stream().peek(x -> log("p" + x)).iterator();
+        it.hasNext();
+        it.forEachRemaining(x -> { log("a" + x); if (x == 1) l.add(9); });
+        return LOG.toString();
+    }
+
+    /** A stage-less collection runs the source's bulk loop. */
+    public static String countedForEachRemainingStageless() {
+        List<Integer> l = new ArrayList<>(List.of(1, 2, 3));
+        Iterator<Integer> it = l.stream().iterator();
+        it.next();
+        it.forEachRemaining(x -> { log("a" + x); if (x == 2) l.add(9); });
+        return LOG.toString();
+    }
+
+    /** After a comparator threw, the sink still holds its elements: the next pull is not modelled. */
+    public static String countedSortedRetryAfterThrow() {
+        Iterator<Object> it = Stream.<Object>of(new Object(), new Object()).sorted().iterator();
+        try {
+            it.hasNext();
+        } catch (ClassCastException e) {
+            log("cce");
+        }
+        return String.valueOf(it.hasNext());
+    }
+
+    /** {@code sorted} checks the generator's array when it ends, after the upstream lambdas ran. */
+    public static String countedSortedToArrayWrongSize() {
+        return String.valueOf(Stream.of(3, 1, 2).peek(x -> log("p" + x)).sorted().toArray(n -> new Integer[n + 1]).length);
+    }
+
+    public static String countedSortedToArrayNull() {
+        return String.valueOf(Stream.of(3, 1, 2).peek(x -> log("p" + x)).sorted().toArray(n -> null).length);
+    }
+
+    /** {@code DoubleStream.sum()} adds with compensation: ten 0.1s are 1.0. */
+    public static String countedDoubleSumCompensated() {
+        return String.valueOf("aaaaaaaaaa".chars().mapToDouble(c -> 0.1).sum());
+    }
+
+    static Iterator<Integer> kept;
+
+    /** Leaves an iterator in a static field, as a mod's cache would. */
+    public static String keepIterator() {
+        kept = Stream.of(1, 2).map(x -> x).iterator();
+        return "kept";
+    }
+
+    /** A later run's own iterator must not answer to the kept one's handle. */
+    public static String useKeptIterator() {
+        Iterator<Integer> own = Stream.of(7, 8).map(x -> x).iterator();
+        return own.next() + "," + kept.next();
     }
 
     public static String rows() {

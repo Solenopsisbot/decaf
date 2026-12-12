@@ -31,6 +31,11 @@ Groups of rows (the prefix of each name):
   runs when the iterator first needs the element it makes), `hasNext` is idempotent, `next` at the
   end throws `NoSuchElementException` (no message), `remove` throws
   `UnsupportedOperationException: remove`, a used stream throws `IllegalStateException`.
+  `forEachRemaining` is only answered on an iterator with stages that has already pulled
+  (`hasNext`/`next` called): the JDK then finishes with the same pull loop (rows `iter-peek-*-fer*`,
+  `iter-flatMap-next-fer`, `iter-sorted-hasNext-fer`, `iter-limit-hasNext-fer`); a `null` action throws
+  `NullPointerException` first. A `sorted` comparator (or `Comparable` cast) that throws in the
+  first `hasNext` is `iter-sorted-*-first`.
 - `array-*`: `Stream.toArray(IntFunction)`. A sized pipeline (`SIZED` source through `map`,
   `peek`, `sorted`, `skip`, `limit`) calls the generator first, with the exact size, and a wrong
   size throws `IllegalStateException: Begin size N is not equal to fixed size M`, a wrong element
@@ -40,9 +45,20 @@ Groups of rows (the prefix of each name):
   wrong element type throws `System.arraycopy`'s `ArrayStoreException` after copying the
   elements before it, a `null` result throws `NullPointerException: Cannot read the array length
   because "array" is null` (the sized path says `"this.array"`), a `null` generator one naming
-  `generator` (sized) or `arrayFactory` (unsized).
+  `generator` (sized) or `arrayFactory` (unsized). A pipeline with a `sorted` stage calls the
+  generator first, then runs the upstream lambdas, then `sorted` checks the array when it ends
+  (`array-sorted-peek-sized`, `array-sorted-peek-after-sized`, `array-sorted-wrong-type`); a
+  wrong-sized or `null` array there throws only after the upstream lambdas ran, which the model does
+  not reproduce, so it is counted.
+- `chars-*double-sum`: `DoubleStream.sum()` over integer-valued doubles (`-0.0` elements sum to
+  `0.0`). The JDK adds with Kahan compensation, so any sum that is not made of integers the
+  doubles hold exactly (ten `0.1`s are `1.0`) is counted.
 
 `rows()` is the whole oracle (`java25.txt`). The `counted*` methods are not in it: they are the
 shapes the runtime does not answer (`Stream.concat(...).iterator()`, `IntStream.iterator()`, a
 parallel pipeline's iterator, `summaryStatistics()`, `DoubleStream.max()`, `StringBuilder.chars()`,
-and a list that changed between two pulls); the test checks each stays counted.
+a list that changed between two pulls, `forEachRemaining` of an iterator that has not pulled yet or
+has no stage or whose action changes the list, a `hasNext` after a `sorted` threw,
+`toArray(generator)` with a `sorted` stage and a wrong-sized or `null` array, and a compensated
+`DoubleStream.sum()`); the test checks each stays counted. A handle left in a static field by one run
+is not an iterator of the next (`keepIterator`/`useKeptIterator`: the test runs both on one host).

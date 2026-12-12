@@ -27,7 +27,9 @@
 //! The adapter (`Spliterators$1Adapter`) answers `hasNext` from its one-element
 //! lookahead (`valueReady`), `next` with a `NoSuchElementException` (no message)
 //! when there is none, `remove` with `UnsupportedOperationException("remove")`
-//! (`Iterator`'s default), and `forEachRemaining` as the default loop.
+//! (`Iterator`'s default). Its `forEachRemaining` hands the elements to the
+//! spliterator's own `forEachRemaining`: once a pull has run the stages that is
+//! the same `hasNext`/`next` loop, before one it is not (below).
 //!
 //! **A stream over a host collection** (`ArrayList`, `HashSet`, ...) binds late,
 //! at the first `hasNext`/`next`, and reads `modCount` as its spliterator does.
@@ -49,6 +51,13 @@
 //!   (the JDK's `ConcatSpliterator` and jar spliterators are pulled in
 //!   batches), or over a map view's copy;
 //! * a primitive stream's iterator (`PrimitiveIterator`);
+//! * `forEachRemaining` of an iterator that has not pulled yet, or that has no
+//!   stage: the JDK pushes the whole pipeline into the action in one go (a
+//!   `flatMap`'s or `sorted`'s upstream lambdas run before the action, an
+//!   action that throws leaves the stream consumed) or runs the collection's
+//!   bulk loop (its `modCount` is checked once, at the end);
+//! * a `hasNext`/`next` after the stages ended with an exception (a `sorted`
+//!   whose comparator threw): the JDK's sink still holds its elements;
 //! * an iterator called from inside one of its own stages' lambdas, or in a
 //!   later run than the one that made it (the pull state is the run's);
 //! * `getClass()`, `toString()` and `hashCode()` of the iterator.
@@ -99,6 +108,26 @@ pub(super) struct StreamIter {
     ready: Option<Value>,
     /// The stages' `end` has run.
     finished: bool,
+    /// The pipeline has stages (a `WrappingSpliterator`, not the source's own).
+    staged: bool,
+    /// A `sorted` (or what it pushed to) threw while the stages ended: the JDK's
+    /// sink still holds what it buffered and a later pull sorts and pushes it
+    /// again, which this model does not reproduce, so a later pull is counted.
+    poisoned: bool,
+}
+
+/// A key no earlier iterator of this process had: the iterator table is a
+/// run's, but its handle can outlive the run in a static field, and a later
+/// run's own iterators must never answer to it. The process tag keeps a handle
+/// from another process from resolving either.
+fn next_key() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "r:{:016x}:{}",
+        stream_tag(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 fn no_such_element() -> NativeError {
@@ -130,8 +159,7 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
         }
         self.consume(stream)?;
         let (_, drive) = self.open_drive(stream, Terminal::Collect(Vec::new()), None, true)?;
-        let key = format!("r:{}", self.pipelines.next_iterator);
-        self.pipelines.next_iterator += 1;
+        let key = next_key();
         self.pipelines.iterators.insert(
             key.clone(),
             StreamIter {
@@ -141,6 +169,8 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
                 pending: std::collections::VecDeque::new(),
                 ready: None,
                 finished: false,
+                staged: !stages.is_empty(),
+                poisoned: false,
             },
         );
         Ok(Some(Value::Host(HostRef::new(
@@ -179,12 +209,26 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
                 message: Some("remove".into()),
                 frame: None,
             }),
-            // `Iterator.forEachRemaining`'s default: `requireNonNull`, then
-            // `while (hasNext()) action.accept(next())`.
+            // `Spliterators$1Adapter.forEachRemaining`: `requireNonNull`, then
+            // the one-element lookahead, then the spliterator's own
+            // `forEachRemaining`. An iterator whose stages already ran for a
+            // pull (a `WrappingSpliterator` with its buffer) finishes as the
+            // `hasNext`/`next` loop does. One never pulled hands the whole
+            // pipeline to the action in one push (a `flatMap`'s or `sorted`'s
+            // elements run their upstream lambdas first, an action that throws
+            // leaves the source consumed), and a stage-less collection runs the
+            // source's bulk loop (one `modCount` check, at the end): neither is
+            // this loop, so those are counted.
             ("forEachRemaining", "(Ljava/util/function/Consumer;)V") => {
                 let action = args.first().cloned().unwrap_or(Value::Ref(None));
                 if action == Value::Ref(None) {
                     return Err(npe());
+                }
+                let loops = self.pipelines.iterators.get(&key).is_some_and(|iterator| {
+                    iterator.staged && (iterator.bound.is_some() || iterator.finished)
+                });
+                if !loops {
+                    return self.host.unknown_operand_call(r).map(Some);
                 }
                 loop {
                     match self.stream_iter_advance(&key)? {
@@ -239,6 +283,9 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
         if iterator.ready.is_some() {
             return Ok(Some(true));
         }
+        if iterator.poisoned {
+            return Ok(None);
+        }
         loop {
             // The buffer's elements go out one at a time, and the buffer is
             // refilled only once empty.
@@ -261,7 +308,10 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
                 .is_none_or(|bound| bound.next >= bound.values.len());
             if exhausted || self.cancelled(iterator.drive, 0) {
                 // `bufferSink.end()`: a `sorted` pushes its elements now.
-                self.flush(iterator.drive, 0)?;
+                if let Err(error) = self.flush(iterator.drive, 0) {
+                    iterator.poisoned = true;
+                    return Err(error);
+                }
                 iterator.finished = true;
             } else {
                 let Some(bound) = iterator.bound.as_mut() else {

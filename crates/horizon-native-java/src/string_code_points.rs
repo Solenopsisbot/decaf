@@ -21,17 +21,25 @@
 //! are the string's `char`s. `forEach(IntConsumer)` on that stream runs the
 //! consumer once per code point, in order.
 //!
-//! The runtime's streams are eager (#128 makes them lazy), which only matches
-//! the JDK when no stage runs between the source and the terminal operation.
-//! So `forEach`/`forEachOrdered` runs here only on a stream `codePoints` has
-//! just made; the stream's other operations go through the existing stream
-//! model, and a `forEach` after any stage stays counted.
+//! `String.chars()` and `CharSequence.chars()` (the UTF-16 units, a surrogate
+//! pair as its two halves, always `SIZED`) make the same kind of stream here;
+//! the stream's stages and terminals are the lazy pipeline's
+//! (`stream_pipeline.rs`), which runs each lambda as the JDK does.
+//!
+//! `forEach`/`forEachOrdered` is answered here only on a stream `codePoints`
+//! has just made, with no stage between: the consumer runs once per code
+//! point. Every other `forEach`, on `chars()` or after a stage, goes through
+//! the pipeline's own terminal.
 
 use super::*;
 
-/// The class and method a fresh `codePoints` stream's marker carries. A jar
+/// The class a fresh `chars`/`codePoints` stream's marker carries. A jar
 /// frame's own stages name the jar's class, never `java/lang/String`.
-const SOURCE: (&str, &str) = ("java/lang/String", "codePoints");
+const SOURCE_CLASS: &str = "java/lang/String";
+
+/// The method of a fresh `codePoints` stream's marker: the one `forEach`
+/// runs on directly.
+const CODE_POINTS: &str = "codePoints";
 
 impl<H: Host> Runtime<'_, H> {
     /// `String.codePoints()` and `forEach` on the stream it made; `Ok(None)`
@@ -67,7 +75,7 @@ impl<H: Host> Runtime<'_, H> {
                 } else {
                     text.chars().map(|c| Value::Int(c as i32)).collect()
                 };
-                let stream = self.new_stream(SOURCE.0, name, points);
+                let stream = self.new_stream(SOURCE_CLASS, name, points);
                 self.record_stream_kind(&stream, "Ljava/util/stream/IntStream;");
                 // `chars()` is always SIZED; a Latin-1 string's code points
                 // are its chars (SIZED), a UTF-16 one's
@@ -200,7 +208,7 @@ impl<H: Host> Runtime<'_, H> {
                 let Some(marker) = receiver.and_then(expect_ref) else {
                     return Ok(None);
                 };
-                if !marker.starts_with(&format!("stream/{}/{}/", SOURCE.0, SOURCE.1)) {
+                if !marker.starts_with(&format!("stream/{SOURCE_CLASS}/{CODE_POINTS}/")) {
                     return Ok(None);
                 }
                 let Some(points) = self.streams.get(marker).map(|entry| entry.values.clone())
