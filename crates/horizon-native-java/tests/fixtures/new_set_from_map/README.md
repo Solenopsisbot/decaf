@@ -12,9 +12,18 @@ What Horizon answers exactly, over a map it models:
   map does; every call that shows its iteration order is counted.
 - `IdentityHashMap` (rows `identity*`): `add` is `put(e, TRUE) == null`, `contains` is `containsKey`, `remove` is
   `remove(o) != null`, `size`, `isEmpty`, `clear`, `equals`, null elements, the write-through to the map and the
-  `IllegalArgumentException` for a non-empty map. Members compare by `==`. Everything that depends on identity
-  hash codes is counted: iteration, `toString`, `hashCode`, `forEach`, streams, `toArray`, the bulk calls, and
-  copying a set of two or more elements into another collection or string.
+  `IllegalArgumentException` for a non-empty map. Members compare by `==`, also through `Collections.synchronizedSet`
+  (row `identitySyncMembership`). `equals` is `AbstractSet.equals` over this model's `size` and `contains`, so an
+  element equal by value to a member but with no allocation token (one that came out of a collection) is counted.
+  Everything that depends on identity hash codes is counted: iteration, `toString`, `hashCode`, `forEach`, streams,
+  `toArray`, the bulk calls, and copying a set of two or more elements into another collection or string, also when
+  it goes through a synchronized view that grew after it was made (`identitySyncGrown`, `identitySyncIterator`).
+  Handing the set to code that looks elements up in it is counted, since the host collection models compare by
+  value: `removeAll`/`retainAll` with the set as argument (on a list or a hash set, also through a synchronized
+  view) and `Collections.disjoint` (`identityArg*`). An unmodifiable or checked view of the set is counted when it
+  is made, at any size, because a view made while the set held one key would iterate in identity hash order once it
+  grew (`identityViewGrown`, `identityViewCollection`). A `MethodHandle` call on the set reaches the host, which
+  counts everything except the map's own `size`, `isEmpty` and `clear`.
 
 Every other backing map (`WeakHashMap`, `TreeMap`, `ConcurrentSkipListMap`, `EnumMap`, `Hashtable`, a jar subclass)
 keeps `newSetFromMap` counted.

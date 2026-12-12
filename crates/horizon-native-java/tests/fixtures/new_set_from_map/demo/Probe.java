@@ -133,6 +133,36 @@ public final class Probe {
   public static String identityWrapped() { Set<Tag> u = Collections.unmodifiableSet(identitySet2()); return "counted-" + u.iterator().next().id(); }
   public static String identityValueOf() { return "counted-" + String.valueOf(identitySet2()).length(); }
   public static String identityConcat() { return "counted-" + identitySet2(); }
+  static List<Tag> equalList() { return new ArrayList<>(List.of(new Tag(1))); }
+  public static String identityArgRemoveAll() { List<Tag> l = equalList(); boolean r = l.removeAll(identitySet()); return "counted-" + r + l.size(); }
+  public static String identityArgRetainAll() { List<Tag> l = equalList(); boolean r = l.retainAll(identitySet()); return "counted-" + r + l.size(); }
+  public static String identityArgSetRemoveAll() { Set<Tag> s = new HashSet<>(equalList()); boolean r = s.removeAll(identitySet()); return "counted-" + r + s.size(); }
+  public static String identityArgSetRetainAll() { Set<Tag> s = new HashSet<>(equalList()); boolean r = s.retainAll(identitySet()); return "counted-" + r + s.size(); }
+  public static String identityArgDisjoint() { boolean d = Collections.disjoint(equalList(), identitySet()); return "counted-" + d; }
+  public static String identityArgSyncRemoveAll() { List<Tag> l = equalList(); boolean r = l.removeAll(Collections.synchronizedSet(identitySet())); return "counted-" + r + l.size(); }
+  public static String identityViewGrown() {
+    Set<Tag> id = identitySet(); Set<Tag> u = Collections.unmodifiableSet(id);
+    for (int i = 2; i < 30; i++) id.add(new Tag(i));
+    return "counted-" + u.size();
+  }
+  public static String identityViewCollection() { Collection<Tag> u = Collections.unmodifiableCollection(identitySet()); return "counted-" + u.size(); }
+  public static String identitySyncGrown() {
+    Set<Tag> id = identitySet(); Set<Tag> s = Collections.synchronizedSet(id);
+    for (int i = 2; i < 30; i++) id.add(new Tag(i));
+    return "counted-" + new ArrayList<>(s).size();
+  }
+  public static String identitySyncIterator() {
+    Set<Tag> id = identitySet(); Set<Tag> s = Collections.synchronizedSet(id);
+    for (int i = 2; i < 30; i++) id.add(new Tag(i));
+    return "counted-" + s.iterator().next().id();
+  }
+  public static String identitySyncMembership() {
+    Tag a = new Tag(1);
+    Set<Tag> id = Collections.newSetFromMap(new IdentityHashMap<>());
+    Set<Tag> s = Collections.synchronizedSet(id);
+    boolean x = s.add(a), y = s.contains(a), z = s.contains(new Tag(1));
+    return x+"|"+y+"|"+z+"|"+s.size()+"|"+id.size();
+  }
   public static void main(String[] args) {
     System.out.println("basic=" + basic());
     System.out.println("hashMapDifferential=" + hashMapDifferential());
@@ -150,6 +180,7 @@ public final class Probe {
     System.out.println("identityNullValue=" + identityNullValue());
     System.out.println("identityNonEmpty=" + identityNonEmpty());
     System.out.println("identityEquals=" + identityEquals());
+    System.out.println("identitySyncMembership=" + identitySyncMembership());
     System.out.println("identity=" + identity());
     System.out.println("weak=" + weak());
     System.out.println("concurrent=" + concurrent());

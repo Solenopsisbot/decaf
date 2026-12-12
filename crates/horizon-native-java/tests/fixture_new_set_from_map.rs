@@ -94,6 +94,7 @@ fn identity_map_view_answers_membership_and_writes_through() {
         "identityNullValue",
         "identityNonEmpty",
         "identityEquals",
+        "identitySyncMembership",
     ] {
         let mut host = fixture.jar.seed_host(StdHost::new());
         assert_eq!(
@@ -161,6 +162,24 @@ fn identity_map_view_order_and_bulk_calls_are_counted() {
         ("identityWrapped", "java/util/Collections#unmodifiableSet"),
         ("identityValueOf", "java/lang/String#valueOf"),
         ("identityConcat", "java/lang/String#valueOf"),
+        // An identity set handed to a call that looks elements up in it is
+        // asked `==`, which the host collection models do not run: counted,
+        // for the set itself and for a view over it.
+        ("identityArgRemoveAll", "java/util/List#removeAll"),
+        ("identityArgRetainAll", "java/util/List#retainAll"),
+        ("identityArgSetRemoveAll", "java/util/Set#removeAll"),
+        ("identityArgSetRetainAll", "java/util/Set#retainAll"),
+        ("identityArgDisjoint", "java/util/Collections#disjoint"),
+        ("identityArgSyncRemoveAll", "java/util/List#removeAll"),
+        // A live view made while the set held one key iterates in identity
+        // hash order once it grew.
+        ("identityViewGrown", "java/util/Collections#unmodifiableSet"),
+        (
+            "identityViewCollection",
+            "java/util/Collections#unmodifiableCollection",
+        ),
+        ("identitySyncGrown", "java/util/ArrayList#<init>"),
+        ("identitySyncIterator", "java/util/Set#iterator"),
     ] {
         let mut host = fixture.jar.seed_host(StdHost::new());
         let result = fixture.jar.invoke_method_with_args(
