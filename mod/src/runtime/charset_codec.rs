@@ -1,6 +1,6 @@
 //! The byte-level rules of `CharsetEncoder` and `CharsetDecoder` for UTF-8, US-ASCII,
 //! ISO-8859-1 and UTF-16 (with no runtime in them: `charset_coder.rs` is the model that answers
-//! the calls and `charset_buffers.rs` the buffers it reads and writes; this file is what they
+//! the calls and holds the buffers it reads and writes; this file is what they
 //! compute with, and it also compiles on its own for the differential run in
 //! `tests/fixtures/charset_encoder/differential`).
 //!

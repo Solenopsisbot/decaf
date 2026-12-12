@@ -35909,8 +35909,12 @@ impl<H: Host> Runtime<'_, H> {
                 let Some(marker) = receiver_marker else {
                     return Ok(None);
                 };
-                // The reader decodes UTF-8 only: a decoder of another charset is left to the host,
-                // which counts it (`charset_coder.rs`).
+                // The reader decodes UTF-8 only: a decoder of another charset, or one whose state
+                // cannot be read, is left to the host, which counts it (`charset_coder.rs`).
+                // Named departure: the reader decodes invalid UTF-8 with replacement characters,
+                // where a `REPORT` decoder makes the JDK's read throw `MalformedInputException`.
+                // The files the model writes, and the jar resources a config ships, are valid
+                // UTF-8, where the two agree.
                 if args
                     .get(1)
                     .is_some_and(|decoder| charset_coder::is_not_utf8_decoder(self, decoder))

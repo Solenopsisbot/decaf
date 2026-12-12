@@ -940,12 +940,12 @@ pub(super) fn invoke<H: Host>(
     }
 }
 
-/// Whether `value` is a decoder of a charset other than UTF-8: the `InputStreamReader` model
-/// reads UTF-8 only.
+/// Whether `value` is a decoder of a charset other than UTF-8, or one whose state cannot be read:
+/// the `InputStreamReader` model reads UTF-8 only.
 pub(super) fn is_not_utf8_decoder<H: Host>(rt: &Runtime<'_, H>, value: &Value) -> bool {
     matches!(value, Value::Host(handle)
         if handle.kind() == HostKind::CharsetDecoder
-            && load_coder(rt, handle.key()).is_some_and(|coder| coder.charset != Charset::Utf8))
+            && load_coder(rt, handle.key()).is_none_or(|coder| coder.charset != Charset::Utf8))
 }
 
 /// The types a `newEncoder()` object surely is, whatever its exact class.
