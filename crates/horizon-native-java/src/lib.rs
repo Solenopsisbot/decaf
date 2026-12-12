@@ -212,6 +212,7 @@ mod jdk_locale_thread;
 mod jdk_model;
 mod jdk_new_set_from_map;
 mod jdk_object_methods;
+mod jdk_public_methods;
 mod jdk_reflect_proxy;
 mod jdk_skeletons;
 mod jdk_spliterators;
@@ -3258,6 +3259,13 @@ pub trait Host {
 
     /// Whether a `Collections$SetFromMap` receiver must route through the
     /// backing map instead of the standalone identity-set helper.
+    /// A `newSetFromMap` set over an `IdentityHashMap` with two or more keys:
+    /// its iteration order is the keys' identity hashes', which no run
+    /// reproduces.
+    fn set_from_map_order_unknown_value(&self, _value: &Value) -> bool {
+        false
+    }
+
     fn is_set_from_map(&self, _value: &Value) -> bool {
         false
     }
@@ -6313,6 +6321,19 @@ impl StdHost {
     /// [`Self::mutable_values`] reads it (through a synchronized wrapper),
     /// or `None` for a view (whose values are another list's) and a marker
     /// with no list.
+    /// A `newSetFromMap` set over an `IdentityHashMap` with two or more keys:
+    /// its iteration order is the keys' identity hashes', which no run
+    /// reproduces, so the host hands out no elements to read in order.
+    fn set_from_map_order_unknown(&self, marker: &str) -> bool {
+        self.set_from_map_views.get(marker).is_some_and(|map| {
+            map.starts_with("java/util/IdentityHashMap#")
+                && self
+                    .mutable_collections
+                    .get(map)
+                    .is_some_and(|entries| entries.len() > 2)
+        })
+    }
+
     fn set_from_map_values(&self, marker: &str) -> Option<Vec<Value>> {
         let map = self.set_from_map_views.get(marker)?;
         let values = self.mutable_collections.get(map)?;
@@ -9733,6 +9754,12 @@ impl Host for StdHost {
         };
         map.split_once('#')
             .is_some_and(|(class, _)| class == "java/util/concurrent/ConcurrentHashMap")
+    }
+
+    fn set_from_map_order_unknown_value(&self, value: &Value) -> bool {
+        matches!(value, Value::Host(handle)
+            if handle.kind() == HostKind::Collection
+                && self.set_from_map_order_unknown(handle.key()))
     }
 
     fn is_set_from_map(&self, value: &Value) -> bool {
@@ -33602,7 +33629,9 @@ impl<H: Host> Runtime<'_, H> {
                     host_reflect::MethodLookup::Unknown => {}
                 }
             }
-            return Ok(Some(self.reflected_method(
+            // The lookup could not settle the declaring class: `class` is only
+            // the class it was asked on.
+            return Ok(Some(self.reflected_method_asked_on(
                 class,
                 name,
                 descriptor.as_deref(),
@@ -40916,6 +40945,18 @@ impl<H: Host> Runtime<'_, H> {
                 at,
                 format_java_string_call(self, &r, &args)
             ));
+        }
+        // A `newSetFromMap(new IdentityHashMap<>())` set is its map's identity
+        // view: `add`/`contains`/`remove` run the identity model and the
+        // calls that depend on identity hashes are counted.
+        if dispatched.is_none()
+            && let Some(set) = receiver.as_ref()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_identity_set_from_map(&r, set, &args, &identity_args)
+            )
+        {
+            dispatched = Some(value);
         }
         if dispatched.is_none()
             && let Some(set) = receiver.as_ref()

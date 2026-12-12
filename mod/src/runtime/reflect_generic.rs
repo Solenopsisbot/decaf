@@ -414,7 +414,25 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     fn method_generic(&mut self, r: &MethodRef, receiver: Option<&Value>) -> Option<Value> {
+        // A lookup that could not settle which class declares the method
+        // (it went on past a class the runtime does not hold) knows only the
+        // class it was asked on, which may be a subclass: counted.
+        if r.name == "getDeclaringClass" && host_reflect::method_of(receiver?)?.asked_on {
+            return None;
+        }
         let (class, name, descriptor) = method_marker(receiver)?;
+        // A JDK method (the class has no class file here) carries generic and
+        // annotated types the runtime cannot read: only its erased facts are
+        // answered.
+        if self.class(&class).is_none()
+            && crate::runtime::jdk_public_methods::declares(&class)
+            && matches!(
+                r.name.as_str(),
+                "getGenericReturnType" | "getGenericParameterTypes" | "getAnnotatedReturnType"
+            )
+        {
+            return None;
+        }
         let generic = || {
             let file = self.class(&class);
             file.and_then(|file| file.method_signature(&name, &descriptor))

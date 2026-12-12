@@ -14,7 +14,8 @@
 //! A key is a list of values in the one nested-key encoding (`value_marker`,
 //! separators escaped, as `HostRef::of_values`):
 //! `[class, name, descriptor|null, access|null, throws|null, flags]`, where
-//! `flags` (bit 0: the declaring class is an interface) is always last and
+//! `flags` (bit 0: the declaring class is an interface; bit 1: the class is
+//! only the one a `Method` lookup was asked on, see `Member::asked_on`) is always last and
 //! always the runtime's own number. A `Field` copy appends `#<copy>` after it.
 //! Every name and class a jar spells is an escaped string element, read back
 //! as that string and nothing else: a lookup of `"COUNT:I:25#0"` names a
@@ -47,6 +48,11 @@ pub(crate) const CONSTRUCTOR: &str = "java/lang/reflect/Constructor";
 /// `ACC_INTERFACE` of a class's access flags.
 const ACC_INTERFACE: u16 = 0x0200;
 
+/// Key `flags` bit 0: the declaring class is an interface.
+const FLAG_INTERFACE: i32 = 1;
+/// Key `flags` bit 1: the key's class is the class the lookup was asked on.
+const FLAG_ASKED_ON: i32 = 2;
+
 /// One reflected member, read from its handle's key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Member {
@@ -60,6 +66,12 @@ pub(crate) struct Member {
     pub(crate) access: Option<u16>,
     /// Whether the declaring class is an interface (methods only).
     pub(crate) interface: bool,
+    /// Whether `class` is only the class a lookup was asked on, which may be
+    /// a subclass of the declaring class (the lookup went on past a class the
+    /// runtime does not hold, or could not rank the candidates), not the
+    /// class a lookup found the member in. Such a handle does not answer
+    /// `getDeclaringClass`.
+    pub(crate) asked_on: bool,
     /// The `Exceptions` attribute's classes joined by `,` (executables).
     pub(crate) throws: String,
 }
@@ -240,7 +252,28 @@ impl<H: Host> Runtime<'_, H> {
         parameters: &str,
     ) -> MethodLookup {
         let Some(file) = self.class(class) else {
-            return MethodLookup::Unknown;
+            // A JDK value class of the public-method table: a public method
+            // the class itself declares is found (the lookup's class is its
+            // declaring class); anything else may be non-public, which the
+            // table does not list.
+            let rows = crate::runtime::jdk_public_methods::methods(class).unwrap_or_default();
+            let candidates: Vec<PublicMethod> = rows
+                .iter()
+                .filter(|(method, descriptor, declaring, _)| {
+                    *method == name && descriptor.starts_with(parameters) && *declaring == class
+                })
+                .map(|(method, descriptor, declaring, is_static)| PublicMethod {
+                    class: (*declaring).into(),
+                    name: (*method).into(),
+                    descriptor: (*descriptor).into(),
+                    is_static: *is_static,
+                })
+                .collect();
+            return if candidates.is_empty() {
+                MethodLookup::Unknown
+            } else {
+                self.most_specific(&candidates)
+            };
         };
         let candidates: Vec<PublicMethod> = file
             .methods
@@ -346,6 +379,25 @@ impl<H: Host> Runtime<'_, H> {
                 object_methods(Some(name))
                     .into_iter()
                     .filter(|method| method.parameters() == parameters)
+                    .collect(),
+            );
+        }
+        // A JDK value class the runtime holds no class file for: its public
+        // methods are the table's (read off Java 25), declaring class included.
+        if let Some(rows) = crate::runtime::jdk_public_methods::methods(class) {
+            return Some(
+                rows.iter()
+                    .filter(|(method, descriptor, _, is_static)| {
+                        *method == name
+                            && descriptor.starts_with(parameters)
+                            && (include_static || !is_static)
+                    })
+                    .map(|(method, descriptor, declaring, is_static)| PublicMethod {
+                        class: (*declaring).into(),
+                        name: (*method).into(),
+                        descriptor: (*descriptor).into(),
+                        is_static: *is_static,
+                    })
                     .collect(),
             );
         }
@@ -564,6 +616,20 @@ impl<H: Host> Runtime<'_, H> {
         method(class, name, descriptor, declared.as_ref())
     }
 
+    /// The `Method` a lookup hands out when it could not settle which class
+    /// declares it: `class` is the class it was asked on, and the handle
+    /// never answers `getDeclaringClass`.
+    pub(crate) fn reflected_method_asked_on(
+        &self,
+        class: &str,
+        name: &str,
+        descriptor: Option<&str>,
+    ) -> Value {
+        let declared =
+            descriptor.and_then(|descriptor| Declared::of(self.class(class)?, name, descriptor));
+        method_asked_on(class, name, descriptor, declared.as_ref())
+    }
+
     /// The `Constructor` a lookup hands out for `class.<init> descriptor`.
     pub(crate) fn reflected_constructor(&self, class: &str, descriptor: Option<&str>) -> Value {
         let declared = descriptor
@@ -574,7 +640,13 @@ impl<H: Host> Runtime<'_, H> {
 
 /// The key's facts, in the one nested-key encoding; `flags` (the runtime's
 /// own number) is always last, so no jar text ends a key.
-fn facts(class: &str, name: &str, descriptor: Option<&str>, declared: Option<&Declared>) -> String {
+fn facts(
+    class: &str,
+    name: &str,
+    descriptor: Option<&str>,
+    declared: Option<&Declared>,
+    asked_on: bool,
+) -> String {
     let text =
         |text: Option<&str>| text.map_or(Value::Ref(None), |text| Value::Ref(Some(text.into())));
     let throws = declared
@@ -588,9 +660,13 @@ fn facts(class: &str, name: &str, descriptor: Option<&str>, declared: Option<&De
             Value::Int(i32::from(declared.access))
         }),
         text(throws.as_deref()),
-        Value::Int(i32::from(
-            declared.is_some_and(|declared| declared.interface),
-        )),
+        Value::Int(
+            if declared.is_some_and(|declared| declared.interface) {
+                FLAG_INTERFACE
+            } else {
+                0
+            } | if asked_on { FLAG_ASKED_ON } else { 0 },
+        ),
     ]
     .iter()
     .map(crate::runtime::value_marker)
@@ -616,6 +692,7 @@ pub(crate) fn field(
         name,
         declared.map(|(descriptor, _)| descriptor),
         facts_of.as_ref(),
+        false,
     );
     if let (Some(_), Some(copy)) = (declared, copy) {
         key.push_str(&format!("#{copy}"));
@@ -633,7 +710,21 @@ pub(crate) fn method(
     let declared = declared.filter(|_| descriptor.is_some());
     Value::Host(HostRef::new(
         HostKind::ReflectMethod,
-        facts(class, name, descriptor, declared),
+        facts(class, name, descriptor, declared, false),
+    ))
+}
+
+/// A `Method` handle whose `class` is the class the lookup was asked on.
+fn method_asked_on(
+    class: &str,
+    name: &str,
+    descriptor: Option<&str>,
+    declared: Option<&Declared>,
+) -> Value {
+    let declared = declared.filter(|_| descriptor.is_some());
+    Value::Host(HostRef::new(
+        HostKind::ReflectMethod,
+        facts(class, name, descriptor, declared, true),
     ))
 }
 
@@ -646,7 +737,7 @@ pub(crate) fn constructor(
     let declared = declared.filter(|_| descriptor.is_some());
     Value::Host(HostRef::new(
         HostKind::ReflectConstructor,
-        facts(class, "<init>", descriptor, declared),
+        facts(class, "<init>", descriptor, declared, false),
     ))
 }
 
@@ -690,7 +781,8 @@ fn parse(key: &str) -> Option<Member> {
             Value::Int(access) => Some(u16::try_from(*access).ok()?),
             _ => None,
         },
-        interface: flags & 1 != 0,
+        interface: flags & FLAG_INTERFACE != 0,
+        asked_on: flags & FLAG_ASKED_ON != 0,
         throws: text(throws)?.unwrap_or_default(),
     })
 }
@@ -827,6 +919,7 @@ pub(crate) fn declared_field_text(
         descriptor: Some(descriptor.into()),
         access: Some(access),
         interface: false,
+        asked_on: false,
         throws: String::new(),
     })
     .unwrap_or_default()
@@ -846,6 +939,7 @@ pub(crate) fn method_text(
             descriptor: Some(descriptor.into()),
             access: Some(declared.access),
             interface: declared.interface,
+            asked_on: false,
             throws: declared.throws.join(","),
         },
         false,

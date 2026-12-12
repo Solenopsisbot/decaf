@@ -39,12 +39,16 @@ public final class Probe {
   public static String chmExact() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); boolean a=s.add("a"), d=s.add("a"), c=s.contains("a"), r=s.remove("a"), n=s.remove("z"); String e=ex(()->s.add(null)); return a+"|"+d+"|"+c+"|"+r+"|"+n+"|"+s.size()+"|"+s.isEmpty()+"|"+e; }
   public static String chmIterate() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); s.add("b"); s.add("a"); return s.toString(); }
   public static String chmToArray() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); s.add("a"); s.toArray(); return "counted"; }
+  public static String chmToArrayGenerator() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); s.add("a"); s.toArray(String[]::new); return "counted"; }
+  public static String chmForEach() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); s.add("a"); StringBuilder b=new StringBuilder(); s.forEach(b::append); return "counted"; }
+  public static String chmBulk() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); s.add("z"); s.add("a"); s.add("m"); boolean a1=s.addAll(List.of("a","b","c")); int n1=s.size(); boolean a2=s.addAll(List.of()); boolean r1=s.removeAll(List.of("z","q")); int n2=s.size(); boolean r2=s.removeAll(List.of("q")); return a1+"|"+n1+"|"+a2+"|"+r1+"|"+n2+"|"+r2+"|"+s.contains("b")+"|"+s.contains("z")+"|"+s.size(); }
+  public static String chmRemoveIf() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); s.add("z"); s.add("a"); s.removeIf(x -> x.equals("a")); return "counted"; }
   public static String chmStream() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); s.add("a"); s.stream(); return "counted"; }
   public static String chmParallelStream() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); s.parallelStream(); return "counted"; }
   public static String chmSpliterator() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); s.spliterator(); return "counted"; }
   public static String chmRemoveNull() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); return ex(() -> s.remove(null)); }
   public static String chmContainsNull() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); return ex(() -> s.contains(null)); }
-  public static String countedReads() { chmIterate(); chmToArray(); chmStream(); chmParallelStream(); chmSpliterator(); return "counted"; }
+  public static String countedReads() { chmIterate(); chmToArray(); chmToArrayGenerator(); chmForEach(); chmRemoveIf(); chmStream(); chmParallelStream(); chmSpliterator(); return "counted"; }
   public static String identity() { return ex(()->Collections.newSetFromMap(new IdentityHashMap<>())); }
   public static String weak() { return ex(()->Collections.newSetFromMap(new WeakHashMap<>())); }
   public static String concurrent() { return ex(()->Collections.newSetFromMap(new ConcurrentHashMap<>())); }
@@ -52,6 +56,83 @@ public final class Probe {
   public static String tree() { return ex(()->Collections.newSetFromMap(new TreeMap<>())); }
   public static String enumMap() { return ex(()->Collections.newSetFromMap(new EnumMap<Key,Boolean>(Key.class))); }
   public static String hashtable() { return ex(()->Collections.newSetFromMap(new Hashtable<>())); }
+  record Tag(int id) { }
+  public static String identityBasic() {
+    Tag a = new Tag(1), b = new Tag(2), equalToA = new Tag(1);
+    Map<Object,Boolean> m = new IdentityHashMap<>();
+    Set<Object> s = Collections.newSetFromMap(m);
+    boolean add1 = s.add(a), add2 = s.add(a), add3 = s.add(b), add4 = s.add(equalToA);
+    boolean has = s.contains(a), hasEqual = s.contains(new Tag(1)), hasEqualToA = s.contains(equalToA);
+    int size = s.size(); boolean empty = s.isEmpty();
+    boolean rem1 = s.remove(a), rem2 = s.remove(a), rem3 = s.remove(new Tag(2));
+    return s.getClass().getName()+"|"+add1+"|"+add2+"|"+add3+"|"+add4+"|"+has+"|"+hasEqual+"|"+hasEqualToA+"|"+size+"|"+empty+"|"+rem1+"|"+rem2+"|"+rem3+"|"+s.size()+"|"+m.size();
+  }
+  public static String identityStrings() {
+    String lit = "k", copy = new String("k");
+    Set<String> s = Collections.newSetFromMap(new IdentityHashMap<>());
+    boolean a = s.add(lit), b = s.add(copy), c = s.add("k"), d = s.contains(lit), e = s.contains(copy);
+    return a+"|"+b+"|"+c+"|"+s.size()+"|"+d+"|"+e;
+  }
+  public static String identityWriteThrough() {
+    Tag a = new Tag(1), b = new Tag(2);
+    Map<Tag,Boolean> m = new IdentityHashMap<>();
+    Set<Tag> s = Collections.newSetFromMap(m);
+    s.add(a);
+    String first = m.size()+"|"+m.get(a)+"|"+m.containsKey(a);
+    m.put(b, Boolean.TRUE);
+    String second = s.size()+"|"+s.contains(b)+"|"+s.contains(new Tag(2));
+    m.remove(a);
+    String third = s.contains(a)+"|"+s.size();
+    boolean removed = s.remove(b);
+    s.add(a); s.clear();
+    return first+"|"+second+"|"+third+"|"+removed+"|"+m.isEmpty()+"|"+s.isEmpty()+"|"+m.size();
+  }
+  public static String identityNulls() {
+    Set<Object> s = Collections.newSetFromMap(new IdentityHashMap<>());
+    boolean a = s.add(null), b = s.add(null), c = s.contains(null), d = s.remove(null), e = s.remove(null);
+    return a+"|"+b+"|"+c+"|"+d+"|"+e+"|"+s.size();
+  }
+  public static String identityNullValue() {
+    Map<Tag,Boolean> m = new IdentityHashMap<>();
+    Set<Tag> s = Collections.newSetFromMap(m);
+    Tag a = new Tag(1);
+    s.add(a); m.put(a, null);
+    boolean again = s.add(a);
+    boolean removed = s.remove(a);
+    m.put(a, null);
+    boolean removedNull = s.remove(a);
+    return again+"|"+removed+"|"+removedNull+"|"+m.size();
+  }
+  public static String identityNonEmpty() {
+    Map<Tag,Boolean> m = new IdentityHashMap<>();
+    m.put(new Tag(1), true);
+    return ex(()->Collections.newSetFromMap(m));
+  }
+  static Set<Tag> identitySet() { Set<Tag> s = Collections.newSetFromMap(new IdentityHashMap<>()); s.add(new Tag(1)); return s; }
+  public static String identityIterator() { identitySet().iterator(); return "counted"; }
+  public static String identityToString() { String t = identitySet().toString(); return "counted"; }
+  public static String identityHashCode() { int h = identitySet().hashCode(); return "counted"; }
+  public static String identityEquals() {
+    Tag a = new Tag(1);
+    Set<Tag> s = Collections.newSetFromMap(new IdentityHashMap<>());
+    s.add(a);
+    return s.equals(Set.of(new Tag(1))) + "|" + s.equals(Set.of(a)) + "|" + s.equals(s) + "|" + s.equals(Set.of()) + "|" + s.equals(null);
+  }
+  public static String identityContainsAll() { boolean e = identitySet().containsAll(List.of()); return "counted"; }
+  public static String identityAddAll() { Set<Tag> s = identitySet(); s.addAll(List.of(new Tag(2))); return "counted"; }
+  public static String identityRemoveAll() { Set<Tag> s = identitySet(); s.removeAll(List.of()); return "counted"; }
+  public static String identityRetainAll() { Set<Tag> s = identitySet(); s.retainAll(List.of()); return "counted"; }
+  public static String identityStream() { identitySet().stream(); return "counted"; }
+  public static String identityForEach() { identitySet().forEach(k -> {}); return "counted"; }
+  public static String identityToArray() { Object[] a = identitySet().toArray(); return "counted"; }
+  public static String identityRemoveIf() { identitySet().removeIf(k -> true); return "counted"; }
+  static Set<Tag> identitySet2() { Set<Tag> s = Collections.newSetFromMap(new IdentityHashMap<>()); s.add(new Tag(1)); s.add(new Tag(2)); return s; }
+  public static String identityCopyMany() { List<Tag> l = new ArrayList<>(identitySet2()); return "counted-" + l.get(0).id(); }
+  public static String identityHashSetCopy() { Set<Tag> l = new HashSet<>(identitySet2()); return "counted-" + l.size(); }
+  public static String identityAddAllInto() { List<Tag> l = new ArrayList<>(); l.addAll(identitySet2()); return "counted-" + l.get(0).id(); }
+  public static String identityWrapped() { Set<Tag> u = Collections.unmodifiableSet(identitySet2()); return "counted-" + u.iterator().next().id(); }
+  public static String identityValueOf() { return "counted-" + String.valueOf(identitySet2()).length(); }
+  public static String identityConcat() { return "counted-" + identitySet2(); }
   public static void main(String[] args) {
     System.out.println("basic=" + basic());
     System.out.println("hashMapDifferential=" + hashMapDifferential());
@@ -61,6 +142,14 @@ public final class Probe {
     System.out.println("chmExact=" + chmExact());
     System.out.println("chmRemoveNull=" + chmRemoveNull());
     System.out.println("chmContainsNull=" + chmContainsNull());
+    System.out.println("chmBulk=" + chmBulk());
+    System.out.println("identityBasic=" + identityBasic());
+    System.out.println("identityStrings=" + identityStrings());
+    System.out.println("identityWriteThrough=" + identityWriteThrough());
+    System.out.println("identityNulls=" + identityNulls());
+    System.out.println("identityNullValue=" + identityNullValue());
+    System.out.println("identityNonEmpty=" + identityNonEmpty());
+    System.out.println("identityEquals=" + identityEquals());
     System.out.println("identity=" + identity());
     System.out.println("weak=" + weak());
     System.out.println("concurrent=" + concurrent());

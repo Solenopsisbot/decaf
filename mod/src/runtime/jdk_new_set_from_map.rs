@@ -40,11 +40,14 @@ impl StdHost {
         let class = map.split_once('#').map_or(map.as_str(), |(class, _)| class);
         // `SetFromMap` delegates every operation to the map. The bounded host
         // can prove the exact order/equality/mod-count contract only for these
-        // two map implementations; every other Map stays counted (#316).
+        // map implementations, and an `IdentityHashMap` for the calls the
+        // identity model answers (`invoke_identity_set_from_map`; the rest
+        // of its calls are counted); every other Map stays counted (#316).
         if !matches!(
             class,
             "java/util/HashMap"
                 | "java/util/LinkedHashMap"
+                | "java/util/IdentityHashMap"
                 | "java/util/concurrent/ConcurrentHashMap"
         ) {
             return None;

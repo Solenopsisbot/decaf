@@ -319,6 +319,9 @@ impl<H: Host> Runtime<'_, H> {
             return Err(null_checks::invoke_on_null(&r));
         }
         let opcode = if kind == Site::Interface { 0xb9 } else { 0xb6 };
+        if let Some(value) = self.invoke_identity_set_from_map(&r, receiver, args, &[])? {
+            return Ok(value);
+        }
         if self.host.is_chm_set(receiver)
             && crate::jdk_new_set_from_map::chm_set_ordered_read(name, descriptor)
         {
