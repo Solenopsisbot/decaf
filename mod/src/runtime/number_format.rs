@@ -14,13 +14,17 @@
 //! is counted, and a format whose state this module cannot follow is counted from then on:
 //!
 //! * a locale the model has no symbols for, a `null` locale (Java's helpful `NullPointerException`
-//!   text names JDK code), and the no-argument factories (the default locale is the host's);
+//!   text names JDK code), and the four no-argument factories, `getIntegerInstance()` included
+//!   (the default locale is the host's: `Locale.getDefault()` is `it_IT` on some hosts, where
+//!   `getIntegerInstance().format(1234567)` is `1.234.567`);
 //! * a method of the format that is not listed below (`applyPattern`, `setCurrency`,
 //!   `setDecimalFormatSymbols`, `clone`...): it may change the format, so the format is
 //!   [`Tracked::Changed`] and every later call on it is counted;
 //! * a `null` rounding mode, or a setter argument that is not a plain `int`/`boolean`;
-//! * a double of 2^53 or more, a `format(Object)` of anything but a boxed primitive, a text the
-//!   parse model does not read;
+//! * a double of 2^53 or more, a double below 2^-23 whose digits `DecimalFormat` may print other
+//!   than the shortest ones (a subnormal, or a format keeping fraction digits up to the shortest
+//!   ones: `number_format_model.rs`), a `format(Object)` of anything but a boxed primitive, a text
+//!   the parse model does not read;
 //! * a format handed to a counted call: the callee may be anything, so the format is
 //!   [`Tracked::Changed`] ([`note_counted_call`]).
 
@@ -264,6 +268,10 @@ pub(crate) fn instance_call(
     ) {
         return None;
     }
+    // Load, compute and store are separate lock sections, which is safe: a format is reached only
+    // through its handle, a host runs one interpreter thread (`Thread.start` is counted and its
+    // body never runs), and a serial is handed out once process-wide, so no second thread can be
+    // inside a call on the same format.
     let state = table().load(serial, &default);
     let counted = |host: &mut StdHost| Some(host.unknown_host_call(r));
     let Tracked::Format(mut format) = state else {

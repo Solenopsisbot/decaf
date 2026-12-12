@@ -1252,12 +1252,14 @@ cannot judge (a non-ASCII field past the dash check, a null name) is counted.
 German, French, Italian or Japanese locale (or the language-only ones) answer what Java 25 answers for `format(long)`,
 `format(double)` (NaN, infinities, `-0`, ties decided by the exact binary value), `format(Object)` of the boxed numbers,
 `parse(String)`, the digit-count, grouping, parse-integer-only and rounding-mode setters and their getters (captured in
-`tests/fixtures/number_format_locale/java25.txt`). A locale outside that list, a null locale, a `BigDecimal`, a double
-whose scaled magnitude reaches 2^53, a `parse` text holding `E` or a non-ASCII digit, and every other `DecimalFormat`
-method (`applyPattern`, `setCurrency`, `clone`) are counted, and a format handed to a counted call is counted from
-then on. `Math.pow` is answered where its javadoc fixes the bits (a zero or one exponent, a zero, infinite or +-1
-base, an infinite exponent, two integers whose power a double holds exactly; `tests/fixtures/math_pow_specified/`) and
-counted elsewhere on x86-64. `Enum.valueOf`, `name`, `ordinal`, `equals`,
+`tests/fixtures/number_format_locale/java25.txt`). A locale outside that list, a null locale, the no-argument factories
+(the default locale is the host's), a `BigDecimal`, a double whose scaled magnitude reaches 2^53, a double below 2^-23
+whose `DecimalFormat` digits may not be the shortest ones (a subnormal, or a format keeping fraction digits up to the
+shortest digits: 2^-24 prints as `0.000000059604644775390625`), a `parse` text holding `E` or a non-ASCII digit, and
+every other `DecimalFormat` method (`applyPattern`, `setCurrency`, `clone`) are counted, and a format handed to a
+counted call is counted from then on. `Math.pow` is answered where its javadoc fixes the bits (a zero or one exponent,
+a zero, infinite or +-1 base, an infinite exponent, two integers whose power a double holds exactly, so not a base
+with a fraction such as 0.5; `tests/fixtures/math_pow_specified/`) and counted elsewhere on x86-64. `Enum.valueOf`, `name`, `ordinal`, `equals`,
 and `hashCode` preserve deterministic enum markers for loader and configuration branches. Collection `stream()` supports bounded `map`, `filter`, `distinct`,
 `limit`, `skip`, `count`, `toList`, `toArray`, `collect(Collectors.toList/toSet)`, `isEmpty`, `findFirst`, `findAny`, `anyMatch`, `allMatch`, `noneMatch`, and `forEach` chains using the same in-jar callback bridge. `Stream.toArray()` returns a runtime-owned object-array marker, and `Optional.stream()` produces a bounded zero-or-one-element stream, so optional registry lookups can enter those chains without a JVM.
 Native `ArrayList`, `HashMap`, `LinkedHashMap`, `HashSet`, and `LinkedHashSet` markers also retain bounded

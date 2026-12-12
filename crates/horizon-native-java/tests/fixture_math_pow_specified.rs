@@ -38,7 +38,7 @@ fn math_pow_specified_matches_java25() {
 }
 
 /// Where HotSpot computes `Math.pow` with a platform stub, an input the javadoc leaves to the
-/// algorithm (a root, a negative power of a non power of two, a power too large for a double to
+/// algorithm (a root, a base with a fraction, a negative power of a non power of two, a power too large for a double to
 /// hold exactly, an overflow or underflow, a `NaN`) is counted, never answered with a guess.
 #[cfg(not(target_arch = "aarch64"))]
 #[test]
@@ -65,6 +65,15 @@ public class Counted {
         (2.0, 1024.0),
         (2.0, -1075.0),
         (0.5, 1075.0),
+        // A base with a fraction is outside the javadoc's integer clause, even when its power is
+        // exact (a power of two): counted.
+        (0.5, 3.0),
+        (0.5, 10.0),
+        (0.5, 1074.0),
+        (0.25, -2.0),
+        (-0.5, 3.0),
+        (-0.125, 5.0),
+        (f64::from_bits(0x1ff0_0000_0000_0000), 2.0),
         (-8.0, 1.0 / 3.0),
         (-8.0, 0.5),
         (1.0, f64::INFINITY),

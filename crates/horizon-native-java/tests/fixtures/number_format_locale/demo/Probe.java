@@ -11,7 +11,8 @@ import java.util.Locale;
  * {@code format(Object)} and {@code parse(String)} answer for the root, US, UK, German, French,
  * Italian and Japanese locales, across the digit, grouping and rounding setters. One
  * {@code label=value} row each, non-ASCII characters as {@code \\uXXXX}. Inputs the runtime counts
- * instead of answering are not here; see fixture_number_format_locale.rs.
+ * instead of answering are not in rows(); see fixture_number_format_locale.rs. The rows of section 7, printed
+ * after rows(), are the calls a runtime counts or answers with Java's own row.
  */
 public class Probe {
     static final Locale[] LOCALES = {
@@ -186,7 +187,8 @@ public class Probe {
         {"I2147483647"}, {"i309"}, {"i310"}, {"i400"}, {"i2147483647"}, {"M2147483647", "m5"}, {"m400", "M10"},
         {"M5", "m400"}, {"M2147483647", "RHALF_EVEN"}, {"M2147483647", "G0"}
     };
-    static final double[] BIG_D = {1234.5678, 0.1, 5.0e-324, -2.5, 1.0e13};
+    // A double below 2^-23 is not here: a runtime counts it once the format keeps its shortest digits (section 7).
+    static final double[] BIG_D = {1234.5678, 0.1, 1.0e-6, -2.5, 1.0e13};
 
     static void big(StringBuilder out) {
         int[] kinds = {0, 2, 3};
@@ -390,6 +392,55 @@ public class Probe {
         }
     }
 
+    // Section 7: doubles below 2^-23 and subnormals. There DecimalFormat does not always print the digits
+    // Double.toString does once the format keeps fraction digits as far as the shortest ones reach (2^-24
+    // is 0.000000059604644775390625, not ...39063, and UNNECESSARY throws at 23 fraction digits and does not
+    // at 24). A runtime counts those calls and answers the rest, so these rows are not part of rows(): they
+    // are printed after it, one row per call of tinyRow(i), and fixture_number_format_locale.rs runs each
+    // row on its own and checks that it is either counted or Java's row to the byte.
+    static final String[] TINY_NAMES = {
+        "p23", "p24", "p25", "p31", "p44", "p113", "d3p30", "min", "min2", "min20", "sub16e322", "e8", "e30"
+    };
+    static final double[] TINY_VALUES = {
+        0x1p-23, 0x1p-24, 0x1p-25, 0x1p-31, 0x1p-44, 0x1p-113, 0x3p-30, Double.MIN_VALUE,
+        2 * Double.MIN_VALUE, 20 * Double.MIN_VALUE, 1.6E-322, 1.0e-8, 1.0e-30
+    };
+    static final int[] TINY_FRACTIONS = {0, 3, 22, 23, 24, 25, 322, 323, 324, 340};
+    static final String[] TINY_MODES = {"HALF_EVEN", "DOWN", "UNNECESSARY"};
+    // The percent rows: (value, fraction digits) over the same modes; the percent product is an IEEE one.
+    static final int[] TINY_PERCENT_VALUES = {3, 4, 8};
+    static final int[] TINY_PERCENT_FRACTIONS = {24, 340};
+
+    static int tinyPlainCount() {
+        return TINY_VALUES.length * TINY_FRACTIONS.length * TINY_MODES.length;
+    }
+
+    public static int tinyCount() {
+        return tinyPlainCount() + TINY_PERCENT_VALUES.length * TINY_PERCENT_FRACTIONS.length * TINY_MODES.length;
+    }
+
+    public static String tinyRow(int i) {
+        StringBuilder out = new StringBuilder();
+        boolean percent = i >= tinyPlainCount();
+        int k = percent ? i - tinyPlainCount() : i;
+        int fractions = percent ? TINY_PERCENT_FRACTIONS.length : TINY_FRACTIONS.length;
+        int mode = k % TINY_MODES.length;
+        int fraction = (k / TINY_MODES.length) % fractions;
+        int value = k / (TINY_MODES.length * fractions);
+        if (percent) value = TINY_PERCENT_VALUES[value];
+        NumberFormat f = percent ? NumberFormat.getPercentInstance(Locale.FRANCE) : NumberFormat.getInstance(Locale.US);
+        f.setMaximumFractionDigits(percent ? TINY_PERCENT_FRACTIONS[fraction] : TINY_FRACTIONS[fraction]);
+        f.setRoundingMode(mode(TINY_MODES[mode]));
+        String label = (percent ? "tinyp_" : "tiny_") + TINY_NAMES[value] + "_"
+            + (percent ? TINY_PERCENT_FRACTIONS[fraction] : TINY_FRACTIONS[fraction]) + "_" + TINY_MODES[mode];
+        line(out, label, fmt(f, TINY_VALUES[value]));
+        return out.toString();
+    }
+
+    static void tiny(StringBuilder out) {
+        for (int i = 0; i < tinyCount(); i++) out.append(tinyRow(i));
+    }
+
     public static String rows() {
         StringBuilder out = new StringBuilder();
         factories(out);
@@ -403,6 +454,9 @@ public class Probe {
     }
 
     public static void main(String[] args) {
+        StringBuilder out = new StringBuilder();
+        tiny(out);
         System.out.print(rows());
+        System.out.print(out);
     }
 }

@@ -7,8 +7,13 @@
 //! (`#,##0.###`, `#,##0`, `#,##0%`) with the locale's separators. The behaviour here was learnt by
 //! running Java 25 (`tests/fixtures/number_format_locale/README.md`), not by reading the JDK:
 //!
-//! * a double is formatted from its shortest decimal digits (the digits `Double.toString` prints),
-//!   not from its binary value: `Double.MAX_VALUE` is `17976931348623157` and zeros;
+//! * a double of 2^-23 or more is formatted from its shortest decimal digits (the digits
+//!   `Double.toString` prints), not from its binary value: `Double.MAX_VALUE` is
+//!   `17976931348623157` and zeros. Below 2^-23 `DecimalFormat` prints other, longer digits for
+//!   some doubles (2^-24 is `0.000000059604644775390625`, not `...39063`) once the format keeps
+//!   fraction digits as far as the shortest ones reach, and for a subnormal it may choose other
+//!   digits altogether (`1.0E-322` for `20 * Double.MIN_VALUE`, where `Double.toString` prints
+//!   `9.9E-323`): those calls are not answered ([`Refusal::Unmodelled`]);
 //! * those digits are rounded at the fraction digit the format keeps, by the format's rounding
 //!   mode. A tie is a tie only when the digits are all there is: the exact binary value decides
 //!   whether the shortest digits were rounded up, rounded down or exact (`1.005` is below a tie,
@@ -16,8 +21,10 @@
 //! * a percent format multiplies the double by 100 first (an IEEE product), a long exactly;
 //! * `-0.0` and a negative that rounds to zero print `-0`.
 //!
-//! The model answers only what it has been compared with Java on (see the differential in this
-//! file's tests); a setting or an input outside it is `None`, and the caller counts the call.
+//! The model answers only what it has been compared with Java 25 on (the rows of
+//! `tests/fixtures/number_format_locale/java25.txt`, which `fixture_number_format_locale.rs`
+//! compares byte for byte; the tests in this file are a few hand-written cases); a setting or an
+//! input outside it is `None`, and the caller counts the call.
 
 use std::cmp::Ordering;
 
@@ -124,14 +131,28 @@ impl Symbols {
 const INFINITY: char = '\u{221e}';
 const NAN: &str = "NaN";
 
+/// 2^-23. From this magnitude up, `DecimalFormat` prints a double with the shortest decimal digits
+/// that identify it (`Double.toString`'s), the only digits this model has, whatever the fraction
+/// digits it keeps. Below it, a double whose binary value has a short decimal expansion (a dyadic
+/// rational such as 2^-24 or 3 * 2^-30, a subnormal such as `2 * Double.MIN_VALUE`) is printed
+/// with other, longer digits when the format keeps fraction digits as far as the shortest ones
+/// reach: 2^-24 is `0.00000005960464477539063` as a shortest text and
+/// `0.000000059604644775390625` in `DecimalFormat`, which with `RoundingMode.UNNECESSARY` throws
+/// at 23 fraction digits and does not at 24. This model cannot tell which doubles those are, so
+/// it counts every one of them (`Refusal::Unmodelled`). A subnormal is counted unless the format
+/// keeps so few fraction digits that it prints zero (`Format::digits_may_differ`).
+const SHORTEST_DIGITS_FROM: f64 = 1.192_092_895_507_812_5e-7;
+
 /// What a format cannot answer: the caller counts the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
     /// `ArithmeticException`, the rounding mode being `UNNECESSARY` and rounding needed.
     RoundingNeeded,
     /// An input whose Java digits this model does not derive: a double of 2^53 or more after
-    /// the percent multiplication. Java prints some of them with more digits than the shortest
-    /// (`2.0E23` is `19999999999999998` and zeros, an integer past 2^53 its exact digits).
+    /// the percent multiplication (Java prints some of them with more digits than the shortest:
+    /// `2.0E23` is `19999999999999998` and zeros, an integer past 2^53 its exact digits), or one
+    /// below 2^-23 for a format that keeps fraction digits up to the shortest digits or past them
+    /// (see [`SHORTEST_DIGITS_FROM`]).
     Unmodelled,
 }
 
@@ -294,8 +315,33 @@ impl Format {
                 at: i64::from(exponent) + 1,
             }
         };
+        if self.digits_may_differ(&digits, magnitude) {
+            return Err(Refusal::Unmodelled);
+        }
         let digits = self.round(digits, magnitude, negative)?;
         Ok(self.wrap(negative, &self.assemble(&digits, false)))
+    }
+
+    /// Whether `DecimalFormat` may print other digits for `magnitude` than the shortest `digits`
+    /// this model has (see [`SHORTEST_DIGITS_FROM`]), so that the answer cannot be proven.
+    ///
+    /// * Below 2^-23 the digits `DecimalFormat` rounds are the shortest ones, or the exact
+    ///   expansion of a dyadic rational, which is longer. Cut shorter than the shortest ones the
+    ///   rounding is the same either way, so only a format that keeps fraction digits up to the
+    ///   last of them or past it is in doubt.
+    /// * A subnormal has so few significant bits that `DecimalFormat` may choose a shorter text
+    ///   than `Double.toString` (`1.0E-322`, not `9.9E-323`, for `20 * Double.MIN_VALUE`), and one
+    ///   decimal place further left. Only a format that keeps too few fraction digits for either
+    ///   to show a digit is certain: it prints zero.
+    fn digits_may_differ(&self, digits: &Digits, magnitude: f64) -> bool {
+        if digits.is_zero() {
+            return false;
+        }
+        let reach = digits.at + i64::from(self.max_fraction);
+        if magnitude < f64::MIN_POSITIVE {
+            return reach + 1 >= 0;
+        }
+        magnitude < SHORTEST_DIGITS_FROM && reach >= digits.digits.len() as i64
     }
 
     /// The digits cut at `max_fraction` fraction digits.
@@ -777,6 +823,56 @@ mod tests {
         // The percent product counts.
         let p = format(Style::Percent, Symbols::Root);
         assert_eq!(p.format_double(1e14), Err(Refusal::Unmodelled));
+    }
+
+    /// Below 2^-23 the digits are not provably Java's once the format keeps fraction digits up to
+    /// the shortest ones; cut shorter, or for 2^-23 itself, they are
+    /// (`tests/fixtures/number_format_locale` holds Java's rows).
+    #[test]
+    fn doubles_below_two_to_the_minus_23_are_answered_only_where_provable() {
+        assert_eq!(SHORTEST_DIGITS_FROM, 2f64.powi(-23));
+        let mut f = format(Style::Number, Symbols::Root);
+        let p24 = 2f64.powi(-24);
+        f.set_max_fraction(22);
+        assert_eq!(f.format_double(p24).unwrap(), "0.0000000596046447753906");
+        for fraction in [23, 24, 25, 340] {
+            f.set_max_fraction(fraction);
+            assert_eq!(f.format_double(p24), Err(Refusal::Unmodelled), "{fraction}");
+        }
+        f.rounding = Rounding::Unnecessary;
+        f.set_max_fraction(23);
+        assert_eq!(f.format_double(p24), Err(Refusal::Unmodelled));
+        f.set_max_fraction(22);
+        assert_eq!(f.format_double(p24), Err(Refusal::RoundingNeeded));
+        // 2^-23 itself and everything above it keep the shortest digits.
+        f.rounding = Rounding::HalfEven;
+        f.set_max_fraction(340);
+        assert_eq!(
+            f.format_double(2f64.powi(-23)).unwrap(),
+            "0.00000011920928955078125"
+        );
+        // A subnormal prints zero when no digit of it can show, and is counted otherwise.
+        let min2 = 2.0 * f64::from_bits(1);
+        for fraction in [0, 3, 22, 321] {
+            f.set_max_fraction(fraction);
+            assert_eq!(f.format_double(min2).unwrap(), "0", "{fraction}");
+        }
+        for fraction in [322, 323, 340] {
+            f.set_max_fraction(fraction);
+            assert_eq!(
+                f.format_double(min2),
+                Err(Refusal::Unmodelled),
+                "{fraction}"
+            );
+        }
+        // Zero is no tiny double.
+        f.set_max_fraction(340);
+        assert_eq!(f.format_double(0.0).unwrap(), "0");
+        // The percent product decides: 2^-31 * 100 is below 2^-23, 2^-24 * 100 is not.
+        let mut p = format(Style::Percent, Symbols::Root);
+        p.set_max_fraction(340);
+        assert_eq!(p.format_double(2f64.powi(-31)), Err(Refusal::Unmodelled));
+        assert!(p.format_double(p24).is_ok());
     }
 
     #[test]

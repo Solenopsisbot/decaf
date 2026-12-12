@@ -11565,9 +11565,6 @@ impl Host for StdHost {
                     )))
                 }
             }
-            ("java/text/NumberFormat", "getIntegerInstance", "()Ljava/text/NumberFormat;") => {
-                Ok(Value::Ref(Some("number-format/integer/US".into())))
-            }
             // The factories with a `Locale` are `number_format.rs`'s: a locale it holds is a
             // format, any other is counted.
             ("java/text/NumberFormat", _, "(Ljava/util/Locale;)Ljava/text/NumberFormat;")
@@ -13667,29 +13664,6 @@ impl Host for StdHost {
                     r.owner, r.name, r.descriptor
                 ))),
             };
-        }
-        if r.owner == "java/text/NumberFormat"
-            && r.name == "format"
-            && matches!(
-                r.descriptor.as_str(),
-                "(I)Ljava/lang/String;" | "(J)Ljava/lang/String;"
-            )
-        {
-            let marker = expect_ref(receiver)
-                .ok_or_else(|| NativeError::Metadata("malformed NumberFormat marker".into()))?;
-            if marker != "number-format/integer/US" {
-                return Err(NativeError::Metadata(
-                    "unsupported NumberFormat marker".into(),
-                ));
-            }
-            // `format(long)` takes a `long` (`d2l` before the call); the
-            // `int` overload widens.
-            let value = if r.descriptor == "(J)Ljava/lang/String;" {
-                expect_long(r, Self::argument(r, args, 0)?)?
-            } else {
-                i64::from(expect_int(r, Self::argument(r, args, 0)?)?)
-            };
-            return Ok(Value::Ref(Some(format_integer_us(value))));
         }
         // `equals`/`hashCode` are the kind's row (`host_jdk_constant.rs`).
         if r.owner == "java/util/Locale" && !matches!(r.name.as_str(), "equals" | "hashCode") {
@@ -19879,23 +19853,6 @@ fn expect_float(r: &MethodRef, value: &Value) -> Result<f64, NativeError> {
             r.owner, r.name
         ))
     })
-}
-
-fn format_integer_us(value: i64) -> String {
-    let negative = value < 0;
-    let digits = value.unsigned_abs().to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, ch) in digits.chars().enumerate() {
-        if index != 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(ch);
-    }
-    if negative {
-        format!("-{grouped}")
-    } else {
-        grouped
-    }
 }
 
 /// `Double.toString(value)`, exactly as Java 25 prints it (`jdk_float_text.rs`).
@@ -58463,6 +58420,36 @@ mandatory = true
             .unwrap();
         assert!(matches!(held, Value::Host(_)));
         assert_eq!(host.unknown_host_call_count(), 8);
+    }
+
+    /// The no-argument factories take the host's default locale, which this host does not know:
+    /// all four are counted, `getIntegerInstance()` too (it answered US text once).
+    #[test]
+    fn standard_host_counts_the_no_argument_number_format_factories() {
+        let mut host = StdHost::new();
+        for (index, name) in [
+            "getInstance",
+            "getNumberInstance",
+            "getIntegerInstance",
+            "getPercentInstance",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let answer = host.invoke(
+                &MethodRef {
+                    owner: "java/text/NumberFormat".into(),
+                    name: name.into(),
+                    descriptor: "()Ljava/text/NumberFormat;".into(),
+                },
+                &[],
+            );
+            assert!(
+                !matches!(answer, Ok(Value::Ref(Some(_)) | Value::Host(_))),
+                "{name}: {answer:?}"
+            );
+            assert_eq!(host.unknown_host_call_count(), index + 1, "{name}");
+        }
     }
 
     #[test]

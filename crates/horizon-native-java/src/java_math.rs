@@ -40,8 +40,9 @@ fn round_float(value: f32) -> i32 {
 /// `Math.pow` where its javadoc fixes the result to the bit, whatever algorithm computes the
 /// rest: a zero exponent, an exponent of one, a zero or infinite base or exponent (the javadoc's
 /// special cases), and two integers whose power is exactly representable ("exactly equal to the
-/// mathematical result"). `None` for every other input, and for a `NaN` result, whose sign and
-/// payload bits the javadoc leaves open.
+/// mathematical result"). A base with a fraction (`0.5`, `0x1p-512`) is not covered by that clause
+/// even when its power is a power of two: it is `None`, as is every other input, and a `NaN`
+/// result, whose sign and payload bits the javadoc leaves open.
 fn pow_by_specification(base: f64, exponent: f64) -> Option<f64> {
     if exponent == 0.0 {
         return Some(1.0);
@@ -101,7 +102,9 @@ fn pow_by_specification(base: f64, exponent: f64) -> Option<f64> {
     if magnitude == 1.0 {
         return Some(sign(1.0));
     }
-    if exponent.abs() > 1_000_000.0 {
+    // The javadoc's exactness clause is for two integers: a base with a fraction (0.5, 0x1p-512)
+    // is left to the algorithm, whatever its power looks like.
+    if exponent.abs() > 1_000_000.0 || base.fract() != 0.0 {
         return None;
     }
     let exponent = exponent as i64;
@@ -115,7 +118,7 @@ fn pow_by_specification(base: f64, exponent: f64) -> Option<f64> {
             _ => None,
         };
     }
-    if exponent < 0 || base.fract() != 0.0 || magnitude >= 18_446_744_073_709_551_616.0 {
+    if exponent < 0 || magnitude >= 18_446_744_073_709_551_616.0 {
         return None;
     }
     let mut power: u128 = 1;
@@ -310,7 +313,14 @@ mod tests {
         assert_eq!(pow_by_specification(2.0, -1074.0), Some(f64::from_bits(1)));
         assert_eq!(pow_by_specification(2.0, 1024.0), None);
         assert_eq!(pow_by_specification(-2.0, 3.0), Some(-8.0));
-        assert_eq!(pow_by_specification(0.5, 3.0), Some(0.125));
+        // A base with a fraction is outside the javadoc's integer clause, even a power of two.
+        assert_eq!(pow_by_specification(0.5, 3.0), None);
+        assert_eq!(pow_by_specification(0.25, -2.0), None);
+        assert_eq!(pow_by_specification(-0.5, 3.0), None);
+        assert_eq!(pow_by_specification(2f64.powi(-512), 2.0), None);
+        // An integer base that is a power of two, with a negative exponent, is in it.
+        assert_eq!(pow_by_specification(2.0, -1.0), Some(0.5));
+        assert_eq!(pow_by_specification(4.0, -2.0), Some(0.0625));
         assert_eq!(pow_by_specification(10.0, 22.0), Some(1e22));
         assert_eq!(pow_by_specification(10.0, 23.0), None);
         assert_eq!(pow_by_specification(3.0, 34.0), None);
