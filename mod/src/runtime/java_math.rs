@@ -37,6 +37,99 @@ fn round_float(value: f32) -> i32 {
     rounded as i32
 }
 
+/// `Math.pow` where its javadoc fixes the result to the bit, whatever algorithm computes the
+/// rest: a zero exponent, an exponent of one, a zero or infinite base or exponent (the javadoc's
+/// special cases), and two integers whose power is exactly representable ("exactly equal to the
+/// mathematical result"). `None` for every other input, and for a `NaN` result, whose sign and
+/// payload bits the javadoc leaves open.
+fn pow_by_specification(base: f64, exponent: f64) -> Option<f64> {
+    if exponent == 0.0 {
+        return Some(1.0);
+    }
+    if base.is_nan() || exponent.is_nan() {
+        return None;
+    }
+    if exponent == 1.0 {
+        return Some(base);
+    }
+    // Every double of 2^53 or more is an even integer.
+    let odd_integer = |value: f64| {
+        value.is_finite()
+            && value.fract() == 0.0
+            && value.abs() < 9_007_199_254_740_992.0
+            && value % 2.0 != 0.0
+    };
+    if exponent.is_infinite() {
+        let magnitude = base.abs();
+        return if magnitude == 1.0 {
+            None
+        } else if (magnitude > 1.0) == (exponent > 0.0) {
+            Some(f64::INFINITY)
+        } else {
+            Some(0.0)
+        };
+    }
+    if base == 0.0 {
+        let odd = base.is_sign_negative() && odd_integer(exponent);
+        return Some(match (exponent > 0.0, odd) {
+            (true, false) => 0.0,
+            (true, true) => -0.0,
+            (false, false) => f64::INFINITY,
+            (false, true) => f64::NEG_INFINITY,
+        });
+    }
+    if base.is_infinite() {
+        let odd = base < 0.0 && odd_integer(exponent);
+        return Some(match (exponent > 0.0, odd) {
+            (true, false) => f64::INFINITY,
+            (true, true) => f64::NEG_INFINITY,
+            (false, false) => 0.0,
+            (false, true) => -0.0,
+        });
+    }
+    if exponent.fract() != 0.0 {
+        return None;
+    }
+    let magnitude = base.abs();
+    let sign = |value: f64| {
+        if base < 0.0 && odd_integer(exponent) {
+            -value
+        } else {
+            value
+        }
+    };
+    if magnitude == 1.0 {
+        return Some(sign(1.0));
+    }
+    if exponent.abs() > 1_000_000.0 {
+        return None;
+    }
+    let exponent = exponent as i64;
+    // A power of two: the power is one too, exact down to the smallest subnormal.
+    if magnitude.to_bits() & 0x000f_ffff_ffff_ffff == 0 {
+        let k = i64::from(((magnitude.to_bits() >> 52) & 0x7ff) as i32) - 1023;
+        let total = k * exponent;
+        return match total {
+            -1022..=1023 => Some(sign(f64::from_bits(((total + 1023) as u64) << 52))),
+            -1074..=-1023 => Some(sign(f64::from_bits(1u64 << (total + 1074)))),
+            _ => None,
+        };
+    }
+    if exponent < 0 || base.fract() != 0.0 || magnitude >= 18_446_744_073_709_551_616.0 {
+        return None;
+    }
+    let mut power: u128 = 1;
+    for _ in 0..exponent {
+        power = power.checked_mul(magnitude as u128)?;
+    }
+    // Exact when what is left after the trailing zero bits is below 2^53.
+    if power >> power.trailing_zeros() < 1 << 53 {
+        Some(sign(power as f64))
+    } else {
+        None
+    }
+}
+
 /// Answer a `Math` call on `double`/`float`, or `None` for any other call.
 pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Result<Value, NativeError>> {
     let strict = r.owner == "java/lang/StrictMath";
@@ -79,6 +172,12 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Result<Value,
             }
             Ok(double_value(result))
         }
+        // HotSpot's x86-64 `Math.pow` is a stub that may differ from fdlibm in the last bit, so
+        // only what the javadoc fixes to the bit is answered there.
+        ("pow", "(DD)D") if math => match (argument(0), argument(1)) {
+            (Ok(base), Ok(exponent)) => Ok(double_value(pow_by_specification(base, exponent)?)),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        },
         ("tan", "(D)D") if fdlibm_math => unary(fdlibm::tan),
         ("exp", "(D)D") if fdlibm_math => unary(fdlibm::exp),
         ("log", "(D)D") if fdlibm_math => argument(0).map(|value| {
@@ -199,8 +298,36 @@ mod tests {
                 name: "pow".into(),
                 descriptor: "(DD)D".into(),
             };
-            assert!(static_call(&r, &[Value::Float(2.0), Value::Float(10.0)]).is_none());
+            // 2^0.5 is the algorithm's to compute; 2^10 is fixed by the javadoc.
+            assert!(static_call(&r, &[Value::Float(2.0), Value::Float(0.5)]).is_none());
         }
+    }
+
+    /// `Math.pow` where the javadoc fixes the bits (`tests/fixtures/math_pow_specified`).
+    #[test]
+    fn pow_is_answered_only_where_the_javadoc_fixes_it() {
+        assert_eq!(pow_by_specification(2.0, 10.0), Some(1024.0));
+        assert_eq!(pow_by_specification(2.0, -1074.0), Some(f64::from_bits(1)));
+        assert_eq!(pow_by_specification(2.0, 1024.0), None);
+        assert_eq!(pow_by_specification(-2.0, 3.0), Some(-8.0));
+        assert_eq!(pow_by_specification(0.5, 3.0), Some(0.125));
+        assert_eq!(pow_by_specification(10.0, 22.0), Some(1e22));
+        assert_eq!(pow_by_specification(10.0, 23.0), None);
+        assert_eq!(pow_by_specification(3.0, 34.0), None);
+        assert_eq!(pow_by_specification(3.0, -2.0), None);
+        assert_eq!(pow_by_specification(2.0, 0.5), None);
+        assert_eq!(pow_by_specification(f64::NAN, 0.0), Some(1.0));
+        assert_eq!(pow_by_specification(f64::NAN, 2.0), None);
+        assert_eq!(
+            pow_by_specification(-0.0, 3.0).map(f64::to_bits),
+            Some((-0.0f64).to_bits())
+        );
+        assert_eq!(pow_by_specification(-0.0, -3.0), Some(f64::NEG_INFINITY));
+        assert_eq!(pow_by_specification(1.0, f64::INFINITY), None);
+        assert_eq!(
+            pow_by_specification(-1.0, 9_007_199_254_740_991.0),
+            Some(-1.0)
+        );
     }
 
     #[cfg(target_arch = "aarch64")]
