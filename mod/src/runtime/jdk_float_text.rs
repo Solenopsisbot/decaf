@@ -61,7 +61,7 @@ fn java_text(value: f64, float: bool) -> String {
 
 /// The javadoc's decimal for a positive finite `value`: its digits (no
 /// trailing zeros) and the decimal exponent of the first digit.
-fn shortest_digits(value: f64, float: bool) -> (Vec<u8>, i32) {
+pub(crate) fn shortest_digits(value: f64, float: bool) -> (Vec<u8>, i32) {
     // `m`: the length of Rust's shortest round-tripping digits.
     let shortest = if float {
         format!("{:e}", value as f32)
