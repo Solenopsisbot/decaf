@@ -18,9 +18,11 @@ The capture was first recorded against Fabric Loader 0.19.3 and re-recorded on 0
 Decaf targets; the two outputs are byte-identical.
 
 `stubs/` are compile-only stand-ins for the loader API the Decaf side of the test compiles
-`demo/Probe.java` against (never run on Java). Only the texts the oracle parses to a
-`SemanticVersion` are answered by the runtime (`src/fabric_version.rs`). Every other text is
-counted at `ModMetadata.getVersion()`: the loader answers the texts the oracle shows as
-`StringVersion` (`v1.0.0`, `abc`) with a `StringVersion`, which is not modelled, so no plain
-`String` stands in for it. Every call without a row (`compareTo`, `equals`, `hashCode`,
-`Version.parse`) on a version stays counted.
+`demo/Probe.java` against (never run on Java); the `fabric_modmetadata_version` fixture shares them.
+A text is answered by the runtime (`src/fabric_version.rs`) when its parser accepts it, which is
+what the loader's own parser does for ASCII text (the second capture,
+`../fabric_modmetadata_version/java25.txt`, runs every shape the parser tells apart). Every other
+text is counted at `ModMetadata.getVersion()`: the loader answers the texts it rejects (`v1.0.0`,
+`abc`) with a `StringVersion`, which is not modelled, so no plain `String` stands in for it. Every
+other call without a row (`Version.parse`, `getClass`) on a version stays counted; `compareTo`,
+`equals` and `hashCode` between two versions are answered from the second capture.

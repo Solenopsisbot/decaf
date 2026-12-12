@@ -17269,11 +17269,13 @@ impl Host for StdHost {
                 // A `Version` is a `SemanticVersion` handle for a text the oracle shows
                 // (`fabric_version.rs`); any other text (and a mod the run's list does not
                 // name) is counted, never a plain `String`.
-                match self
-                    .mods
-                    .get(&id)
-                    .and_then(|version| fabric_version::version_value(version))
-                {
+                match self.mods.get(&id).and_then(|version| {
+                    if id == "minecraft" {
+                        fabric_version::game_version_value(version)
+                    } else {
+                        fabric_version::version_value(version)
+                    }
+                }) {
                     Some(value) => Ok(value),
                     None => self.unknown_host_call(r),
                 }
