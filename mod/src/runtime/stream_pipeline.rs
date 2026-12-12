@@ -36,9 +36,10 @@
 //! `findFirst`/`findAny`) run inside the push, so their calls interleave
 //! with the stages' exactly. Sequential `reduce` and `collect` never call
 //! the combiner. The terminals that run no jar code per element (`toList`,
-//! `toArray`, `iterator`, `toList()`/`toSet()`/`joining` collectors, the
-//! primitive sums) get the pipeline's output list from one full push and
-//! then run as before.
+//! `toArray`, `toList()`/`toSet()`/`joining` collectors, the primitive sums,
+//! `average`, `max`, `min`) get the pipeline's output list from one full push
+//! and then run as before. `iterator()` is the exception that is pulled, not
+//! pushed (`stream_iterator.rs`).
 //!
 //! **A stream over a host collection** (`ArrayList`, `LinkedList`,
 //! `HashSet`, ...: the fail-fast ones) binds late, as their spliterators do:
@@ -66,12 +67,18 @@
 //! * a parallel pipeline (`parallel()`, `parallelStream()`), which runs
 //!   sequentially (`Stream#parallel`): the JDK's parallel element order is
 //!   not reproducible;
-//! * `iterator()`/`spliterator()` of a pipeline that runs code or binds to a
-//!   host collection (`Stream#iterator`): the JDK pulls it lazily as the
-//!   iterator advances, this hands out the pushed list;
+//! * `spliterator()` of a pipeline that runs code or binds to a host
+//!   collection (`Stream#spliterator`): the JDK pulls it lazily as the
+//!   spliterator advances, this hands out the pushed list; and `iterator()` of
+//!   a `concat`, a spliterator source, a map view's copy, a parallel pipeline
+//!   or a primitive stream (`stream_iterator.rs` pulls the others, one source
+//!   element per `hasNext`/`next`, as the JDK does);
 //! * a stream over a map's `keySet()`/`values()`/`entrySet()` copy whose map
 //!   changed before the traversal ended (`<Map>#spliterator`): the JDK's view
 //!   sees the change, the copy does not.
+
+#[path = "stream_iterator.rs"]
+pub(crate) mod stream_iterator;
 
 use crate::runtime::host_ref::{HostKind, HostRef, Methods};
 use crate::runtime::{MethodRef, NativeError, Value, expect_ref};
@@ -376,6 +383,9 @@ pub(crate) struct Pipelines {
     kinds: BTreeMap<String, &'static str>,
     /// Streams a stage or terminal has used (`linkedOrConsumed`).
     used: BTreeSet<String>,
+    /// The `Stream.iterator()`s in flight (`stream_iterator.rs`).
+    iterators: BTreeMap<String, stream_iterator::StreamIter>,
+    next_iterator: usize,
 }
 
 impl Pipelines {
@@ -592,6 +602,70 @@ pub(crate) fn value_list_terminal_modelled(r: &MethodRef, args: &[Value]) -> boo
             .is_some_and(|collector| crate::runtime::host_collector::builtin(collector).is_some()),
         _ => false,
     }
+}
+
+/// The optional a terminal's descriptor answers, holding `value`: an
+/// `OptionalInt`, `OptionalLong` or `OptionalDouble` for a primitive stream's
+/// `reduce`, an `Optional` otherwise.
+fn primitive_optional(descriptor: &str, value: Value) -> Value {
+    match (
+        descriptor.rsplit_once(')').map_or("", |(_, ret)| ret),
+        &value,
+    ) {
+        ("Ljava/util/OptionalInt;", Value::Int(v)) => crate::runtime::host_optional::optional_int(*v),
+        ("Ljava/util/OptionalLong;", Value::Long(v)) => crate::runtime::host_optional::optional_long(*v),
+        ("Ljava/util/OptionalDouble;", Value::Float(v)) => {
+            crate::runtime::host_optional::optional_double(*v)
+        }
+        _ => crate::runtime::optional_wrap(value),
+    }
+}
+
+/// The empty optional a terminal's descriptor answers.
+fn primitive_empty(descriptor: &str) -> Value {
+    match descriptor.rsplit_once(')').map_or("", |(_, ret)| ret) {
+        "Ljava/util/OptionalInt;" => crate::runtime::host_optional::empty_of(HostKind::OptionalInt),
+        "Ljava/util/OptionalLong;" => crate::runtime::host_optional::empty_of(HostKind::OptionalLong),
+        "Ljava/util/OptionalDouble;" => crate::runtime::host_optional::empty_of(HostKind::OptionalDouble),
+        _ => crate::runtime::empty_optional(),
+    }
+}
+
+/// `IntStream`/`LongStream`'s `max`, `min` and `average` over the stream's
+/// elements: `reduce(Math::max)` into an `OptionalInt`/`OptionalLong`, and
+/// `OptionalDouble.of((double) sum / count)` with the sum in a `long`
+/// (wrapping for a `LongStream`), empty for no elements. `None` when an
+/// element is not a number.
+fn primitive_summary(r: &MethodRef, values: &[Value]) -> Option<Value> {
+    let long = r.owner == "java/util/stream/LongStream";
+    let numbers = values
+        .iter()
+        .map(|value| match value {
+            Value::Int(v) => Some(i64::from(*v)),
+            Value::Long(v) => Some(*v),
+            _ => None,
+        })
+        .collect::<Option<Vec<i64>>>()?;
+    if r.name == "average" {
+        if numbers.is_empty() {
+            return Some(crate::runtime::host_optional::empty_of(HostKind::OptionalDouble));
+        }
+        let sum = numbers.iter().fold(0_i64, |sum, v| sum.wrapping_add(*v));
+        return Some(crate::runtime::host_optional::optional_double(
+            sum as f64 / numbers.len() as f64,
+        ));
+    }
+    let best = if r.name == "max" {
+        numbers.iter().copied().max()
+    } else {
+        numbers.iter().copied().min()
+    };
+    Some(match (best, long) {
+        (Some(best), true) => crate::runtime::host_optional::optional_long(best),
+        (Some(best), false) => crate::runtime::host_optional::optional_int(best as i32),
+        (None, true) => crate::runtime::host_optional::empty_of(HostKind::OptionalLong),
+        (None, false) => crate::runtime::host_optional::empty_of(HostKind::OptionalInt),
+    })
 }
 
 fn is_stream_owner(owner: &str) -> bool {
@@ -1133,6 +1207,9 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
         if let Some(value) = self.collector_of(r, args)? {
             return Ok(Some(value));
         }
+        if let Some(value) = self.stream_iterator_call(r, receiver, args)? {
+            return Ok(Some(value));
+        }
         if r.owner == "java/util/stream/Stream"
             && r.name == "concat"
             && r.descriptor
@@ -1274,11 +1351,18 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
                 self.count_parallel(stream)?;
                 let size = self.exact_size(stream)?;
                 if let Some(size) = size {
-                    let array = self.call_sam(
-                        "java/util/function/IntFunction",
-                        &arg(0),
-                        &[Value::Int(size as i32)],
-                    )?;
+                    // `FixedNodeBuilder`'s constructor: `generator.apply(size)`.
+                    let array = self.call_generator(&arg(0), size, "generator")?;
+                    if array == Value::Ref(None) {
+                        return Err(NativeError::UncaughtException {
+                            class: "java/lang/NullPointerException".into(),
+                            message: Some(
+                                "Cannot read the array length because \"this.array\" is null"
+                                    .into(),
+                            ),
+                            frame: None,
+                        });
+                    }
                     let length = self.array(&array)?.len();
                     if length as i64 != size {
                         return Err(illegal_state(Some(&format!(
@@ -1297,18 +1381,35 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
                 else {
                     unreachable!()
                 };
-                let array = self.call_sam(
-                    "java/util/function/IntFunction",
-                    &arg(0),
-                    &[Value::Int(values.len() as i32)],
-                )?;
-                // SpinedBuffer.copyInto uses System.arraycopy, whose failure text differs
-                // from FixedNodeBuilder's aastore. Count that path until modelled.
-                self.host.unknown_operand_call(r)?;
-                for (index, value) in values.into_iter().enumerate() {
-                    self.stream_array_store(&array, index, value)?;
-                }
-                return Ok(Some(array));
+                // `SpinedBuffer`'s `asArray(generator)`.
+                let array = self.call_generator(&arg(0), values.len() as i64, "arrayFactory")?;
+                return self.spined_copy(r, array, values).map(Some);
+            }
+            // `IntStream`/`LongStream.toArray()`: the elements in a new
+            // primitive array.
+            ("toArray", "()[I" | "()[J") if !reference => {
+                self.consume(stream)?;
+                let values = self.stream_output(&Value::Ref(Some(stream.to_owned())), "toArray")?;
+                return Ok(Some(self.new_array_value(&r.descriptor[2..], values)));
+            }
+            // `IntStream`/`LongStream.max()`/`min()` (`reduce(Math::max)`) and
+            // `average()` (`(double) sum / count`, the sum in a `long`).
+            ("max" | "min", "()Ljava/util/OptionalInt;" | "()Ljava/util/OptionalLong;")
+            | ("average", "()Ljava/util/OptionalDouble;")
+                if r.owner != "java/util/stream/DoubleStream" =>
+            {
+                self.consume(stream)?;
+                let values = self.stream_output(&Value::Ref(Some(stream.to_owned())), "toArray")?;
+                return match primitive_summary(r, &values) {
+                    Some(summary) => Ok(Some(summary)),
+                    // An element that is not a number (a counted value).
+                    None => self.host.unknown_operand_call(r).map(Some),
+                };
+            }
+            // Pulled one element at a time (`stream_iterator.rs`); a stream
+            // it does not pull goes on to the value-list model.
+            ("iterator", "()Ljava/util/Iterator;") if reference => {
+                return self.stream_iterator(stream);
             }
             ("forEach" | "forEachOrdered", _) if args.len() == 1 => {
                 Terminal::Each(arg(0), interface(0))
@@ -1334,10 +1435,20 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
                 }
                 Terminal::Count(0)
             }
-            ("findFirst" | "findAny", "()Ljava/util/Optional;") => Terminal::Find(None),
-            ("reduce", "(Ljava/util/function/BinaryOperator;)Ljava/util/Optional;") => {
-                Terminal::Reduce(arg(0), interface(0), None)
-            }
+            (
+                "findFirst" | "findAny",
+                "()Ljava/util/Optional;"
+                | "()Ljava/util/OptionalInt;"
+                | "()Ljava/util/OptionalLong;"
+                | "()Ljava/util/OptionalDouble;",
+            ) => Terminal::Find(None),
+            ("reduce", "(Ljava/util/function/BinaryOperator;)Ljava/util/Optional;")
+            | (
+                "reduce",
+                "(Ljava/util/function/IntBinaryOperator;)Ljava/util/OptionalInt;"
+                | "(Ljava/util/function/LongBinaryOperator;)Ljava/util/OptionalLong;"
+                | "(Ljava/util/function/DoubleBinaryOperator;)Ljava/util/OptionalDouble;",
+            ) => Terminal::Reduce(arg(0), interface(0), None),
             ("reduce", _) if args.len() == 2 && interface(1).starts_with("java/util/function/") => {
                 Terminal::Fold(arg(1), interface(1), arg(0))
             }
@@ -1349,7 +1460,7 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
                 max: r.name == "max",
                 best: None,
             },
-            ("collect", _) if reference && args.len() == 3 => Terminal::Supply(arg(1), arg(0)),
+            ("collect", _) if args.len() == 3 => Terminal::Supply(arg(1), arg(0)),
             // A `Collector.of` collector: `supplier` in `begin`, the
             // accumulator per element, the finisher after the push; a
             // `Collectors.toMap` collector: its key and value functions per
@@ -1424,8 +1535,8 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
             Terminal::Count(n) => Value::Long(n),
             Terminal::Find(found) | Terminal::Reduce(_, _, found) => match found {
                 Some(Value::Ref(None)) => return Err(npe()),
-                Some(value) => crate::runtime::optional_wrap(value),
-                None => crate::runtime::empty_optional(),
+                Some(value) => primitive_optional(&r.descriptor, value),
+                None => primitive_empty(&r.descriptor),
             },
             Terminal::Extreme { best, .. } => match best {
                 Some(Value::Ref(None)) => return Err(npe()),
@@ -1441,6 +1552,86 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
             | Terminal::Wrap(..) => Value::Void,
         };
         Ok(Some(result))
+    }
+
+    /// `generator.apply(size)` of `toArray(generator)`. A `null` generator
+    /// throws the NullPointerException the JDK's helpful message names by the
+    /// JDK's variable: `generator` in `FixedNodeBuilder`'s constructor,
+    /// `arrayFactory` in the unsized path.
+    fn call_generator(
+        &mut self,
+        generator: &Value,
+        size: i64,
+        variable: &str,
+    ) -> Result<Value, NativeError> {
+        if *generator == Value::Ref(None) {
+            return Err(NativeError::UncaughtException {
+                class: "java/lang/NullPointerException".into(),
+                message: Some(format!(
+                    "Cannot invoke \"java.util.function.IntFunction.apply(int)\" because \"{variable}\" is null"
+                )),
+                frame: None,
+            });
+        }
+        self.call_sam(
+            "java/util/function/IntFunction",
+            generator,
+            &[Value::Int(size as i32)],
+        )
+    }
+
+    /// `SpinedBuffer.copyInto(array, 0)`, the end of `toArray(generator)` on a
+    /// pipeline whose size is not known up front: the elements go to the
+    /// generated `array` with `System.arraycopy`, so an array that is too
+    /// short fails before any element is copied (`IndexOutOfBoundsException`,
+    /// "does not fit"), a longer one keeps its `null`s past the elements, and
+    /// an element of the wrong type stops the copy there with
+    /// `arraycopy`'s `ArrayStoreException`, the elements before it written.
+    fn spined_copy(
+        &mut self,
+        r: &MethodRef,
+        array: Value,
+        values: Vec<Value>,
+    ) -> Result<Value, NativeError> {
+        if array == Value::Ref(None) {
+            return Err(NativeError::UncaughtException {
+                class: "java/lang/NullPointerException".into(),
+                message: Some("Cannot read the array length because \"array\" is null".into()),
+                frame: None,
+            });
+        }
+        let Some(class) = crate::runtime::host_array::exact_class(&array).map(str::to_owned) else {
+            return self.host.unknown_operand_call(r);
+        };
+        if self.array(&array)?.len() < values.len() {
+            return Err(NativeError::UncaughtException {
+                class: "java/lang/IndexOutOfBoundsException".into(),
+                message: Some("does not fit".into()),
+                frame: None,
+            });
+        }
+        let misfit = match crate::runtime::value_class::component_of_array_class(&class) {
+            Some(component) => match self.first_misfit(&class, &component, &values)? {
+                Some(misfit) => {
+                    let Some(error) =
+                        self.arraycopy_store_exception("java/lang/Object", &component)
+                    else {
+                        return self.host.unknown_operand_call(r);
+                    };
+                    Some((misfit, error))
+                }
+                None => None,
+            },
+            None => None,
+        };
+        let copied = misfit.as_ref().map_or(values.len(), |(misfit, _)| *misfit);
+        for (index, value) in values.into_iter().take(copied).enumerate() {
+            self.stream_array_store(&array, index, value)?;
+        }
+        match misfit {
+            Some((_, error)) => Err(error),
+            None => Ok(array),
+        }
     }
 
     /// Count a terminal on a parallel pipeline: it runs sequentially here.
@@ -1530,6 +1721,31 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
         terminal: Terminal,
         outer: Option<(u64, usize)>,
     ) -> Result<Terminal, NativeError> {
+        let (source, id) = self.open_drive(stream, terminal, outer, false)?;
+        let result = self
+            .begin(&source, id)
+            .and_then(|()| self.feed(&source, id))
+            .and_then(|()| self.flush(id, 0))
+            .and_then(|()| self.drain_wrap(id));
+        let drive = self.pipelines.drives.remove(&id);
+        result?;
+        drive
+            .map(|drive| drive.terminal)
+            .ok_or_else(|| NativeError::Metadata("stream push lost its state".into()))
+    }
+
+    /// Set up the push of `stream` into `terminal`: its source, and the
+    /// number of the push (a [`Drive`] in `pipelines.drives`, which the
+    /// caller removes). `pulled` makes the push pull its source one element at
+    /// a time and ask `cancellationRequested` before each, as a
+    /// `WrappingSpliterator` does for the iterator it backs.
+    fn open_drive(
+        &mut self,
+        stream: &str,
+        terminal: Terminal,
+        outer: Option<(u64, usize)>,
+        pulled: bool,
+    ) -> Result<(Source, u64), NativeError> {
         let (source, stages) = self.chain(stream)?;
         let mut states = Vec::with_capacity(stages.len());
         // `StreamOpFlag.SORTED` as it stands before each stage: a `TreeSet`
@@ -1578,7 +1794,8 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
             (Some((id, at)), _) => Terminal::Forward(id, at),
             (None, terminal) => terminal,
         };
-        let short = stages.iter().any(|stage| matches!(stage, Stage::Limit(_)))
+        let short = pulled
+            || stages.iter().any(|stage| matches!(stage, Stage::Limit(_)))
             || match &terminal {
                 // `WrappingSpliterator` pulls one element at a time.
                 Terminal::Find(_) | Terminal::Match { .. } | Terminal::Wrap(..) => true,
@@ -1589,7 +1806,9 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
                     .is_some_and(|drive| drive.short),
                 _ => false,
             };
-        if let Source::Values(marker) = &source
+        // A pulled push binds a collection at its first pull, not now.
+        if !pulled
+            && let Source::Values(marker) = &source
             && self.pipelines.origins.contains_key(marker)
         {
             self.bind_sources(marker)?;
@@ -1605,16 +1824,7 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
                 short,
             },
         );
-        let result = self
-            .begin(&source, id)
-            .and_then(|()| self.feed(&source, id))
-            .and_then(|()| self.flush(id, 0))
-            .and_then(|()| self.drain_wrap(id));
-        let drive = self.pipelines.drives.remove(&id);
-        result?;
-        drive
-            .map(|drive| drive.terminal)
-            .ok_or_else(|| NativeError::Metadata("stream push lost its state".into()))
+        Ok((source, id))
     }
 
     /// The sink chain's `begin(spliterator.getExactSizeIfKnown())`

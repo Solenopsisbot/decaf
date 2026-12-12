@@ -1,0 +1,48 @@
+# String.chars / codePoints, Stream.iterator, Stream.toArray(IntFunction): oracle
+
+Captured with Java 25 (`openjdk version "25.0.5.1" 2026-11-17`), no library jar.
+
+```sh
+J=/usr/lib/jvm/java-25-openjdk/bin
+mkdir classes
+$J/javac --release 21 -d classes demo/Probe.java
+$J/java -cp classes demo.Probe > java25.txt
+```
+
+`Probe.main` prints every row of `rows()`: `<name>=<result>`, with ` | <log>` appended when the
+row's lambdas logged (each `peek`/`map`/`filter` lambda and each `hasNext`/`next` of an iterator
+drain logs, so the line shows the order the JDK runs them in). A row that throws prints
+`<exception class>:<message>`. `one(int)` runs a single row, which the test uses to report the
+rows that differ one by one.
+
+Groups of rows (the prefix of each name):
+
+- `chars-*`, `codepoints-*`, `charsequence-*`: `String.chars()` / `codePoints()` (a surrogate pair
+  is two units for `chars()`, one code point for `codePoints()`) with the `IntStream` operations a
+  mod calls on them: `count`, `sum`, `filter`, `map`, `mapToObj`, `mapToLong`, `boxed`, `flatMap`,
+  `allMatch`/`anyMatch`/`noneMatch`, `forEach`, `peek`, `skip`/`limit`, `distinct`/`sorted`,
+  `reduce`, `collect(Supplier, ObjIntConsumer, BiConsumer)`, `max`/`min`/`average` (also on
+  `asLongStream()`), `findFirst`, `toArray`. `count()` of a `SIZED` stream runs no `peek`
+  (`chars()` is always `SIZED`; `codePoints()` only for a Latin-1 string).
+- `iter-*`: `Stream.iterator()` over `List.of`, `Stream.of`, `IntStream`/`chars` boxed, an
+  `ArrayList` (late binding, a `set` between two pulls, a structural change made by a lambda) and
+  a `HashSet`, through `map`, `filter`, `peek`, `sorted`, `limit`, `skip`, `distinct` and
+  `flatMap`. The logs show the iterator pulls one source element per `hasNext`/`next` (a lambda
+  runs when the iterator first needs the element it makes), `hasNext` is idempotent, `next` at the
+  end throws `NoSuchElementException` (no message), `remove` throws
+  `UnsupportedOperationException: remove`, a used stream throws `IllegalStateException`.
+- `array-*`: `Stream.toArray(IntFunction)`. A sized pipeline (`SIZED` source through `map`,
+  `peek`, `sorted`, `skip`, `limit`) calls the generator first, with the exact size, and a wrong
+  size throws `IllegalStateException: Begin size N is not equal to fixed size M`, a wrong element
+  type `ArrayStoreException: <element class>`; any other pipeline (`filter`, `distinct`, `flatMap`)
+  runs first and calls the generator with the count: a too-short array throws
+  `IndexOutOfBoundsException: does not fit`, a longer one keeps `null`s after the elements, a
+  wrong element type throws `System.arraycopy`'s `ArrayStoreException` after copying the
+  elements before it, a `null` result throws `NullPointerException: Cannot read the array length
+  because "array" is null` (the sized path says `"this.array"`), a `null` generator one naming
+  `generator` (sized) or `arrayFactory` (unsized).
+
+`rows()` is the whole oracle (`java25.txt`). The `counted*` methods are not in it: they are the
+shapes the runtime does not answer (`Stream.concat(...).iterator()`, `IntStream.iterator()`, a
+parallel pipeline's iterator, `summaryStatistics()`, `DoubleStream.max()`, `StringBuilder.chars()`,
+and a list that changed between two pulls); the test checks each stays counted.

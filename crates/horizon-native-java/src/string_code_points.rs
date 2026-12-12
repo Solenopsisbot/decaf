@@ -43,7 +43,11 @@ impl<H: Host> Runtime<'_, H> {
         args: &[Value],
     ) -> Result<Option<Value>, NativeError> {
         match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
-            ("java/lang/String", "codePoints", "()Ljava/util/stream/IntStream;") => {
+            (
+                "java/lang/String" | "java/lang/CharSequence",
+                name @ ("codePoints" | "chars"),
+                "()Ljava/util/stream/IntStream;",
+            ) => {
                 let Some(Value::Ref(Some(text))) = receiver else {
                     return Ok(None);
                 };
@@ -53,12 +57,22 @@ impl<H: Host> Runtime<'_, H> {
                 {
                     return Ok(None);
                 }
-                let points = text.chars().map(|c| Value::Int(c as i32)).collect();
-                let stream = self.new_stream(SOURCE.0, SOURCE.1, points);
+                let chars = name == "chars";
+                let points: Vec<Value> = if chars {
+                    // `String.chars()`: the UTF-16 units, a surrogate pair
+                    // as its two halves.
+                    text.encode_utf16()
+                        .map(|unit| Value::Int(i32::from(unit)))
+                        .collect()
+                } else {
+                    text.chars().map(|c| Value::Int(c as i32)).collect()
+                };
+                let stream = self.new_stream(SOURCE.0, name, points);
                 self.record_stream_kind(&stream, "Ljava/util/stream/IntStream;");
-                // A Latin-1 string's code points are its chars (SIZED); a
-                // UTF-16 one's `CodePointsSpliterator` is not.
-                if text.chars().all(|c| u32::from(c) <= 0xFF) {
+                // `chars()` is always SIZED; a Latin-1 string's code points
+                // are its chars (SIZED), a UTF-16 one's
+                // `CodePointsSpliterator` is not.
+                if chars || text.chars().all(|c| u32::from(c) <= 0xFF) {
                     self.mark_sized(&stream);
                 }
                 Ok(Some(stream))

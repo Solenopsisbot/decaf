@@ -31318,7 +31318,9 @@ impl<H: Host> Runtime<'_, H> {
             // `it::next`/`e::nextElement` bound to a host iterator or enumeration: its cursor,
             // fail-fast guard and enumeration model are the chain's (`iteration_guard.rs`,
             // `host_iterator.rs`), so the call runs through it as a direct call does.
-            if host_iterator::marker(&receiver).is_some() {
+            if host_iterator::marker(&receiver).is_some()
+                || stream_pipeline::stream_iterator::is_handle(&receiver)
+            {
                 return self
                     .call_virtual(
                         jdk_call::Site::Interface,

@@ -432,6 +432,11 @@ pub enum HostKind {
     /// The `Sink` a stream push hands a jar spliterator as its `Consumer`:
     /// key `<push>:<stage>` (`stream_pipeline.rs`).
     StreamSink,
+    /// `Stream.iterator()`'s `Spliterators.1Adapter` (and the primitive
+    /// streams' `PrimitiveIterator`s): key `<kind>:<n>`, `kind` one of `r`
+    /// (a `Stream`), `i`, `l`, `d`, `n` the runtime's iterator number
+    /// (`stream_iterator.rs`).
+    StreamIterator,
     /// `Collector.of(...)`'s `Collectors.CollectorImpl`: key the runtime's
     /// collector number (`stream_pipeline.rs`).
     Collector,
@@ -2210,6 +2215,19 @@ const KINDS: &[KindInfo] = &[
         class: ClassRule::Unknown {
             declared: crate::stream_pipeline::sink_types,
         },
+        canonical: never_canonical,
+        methods: &crate::host_events::DECLARED_TYPE_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::StreamIterator,
+        tag: "sitr",
+        // The adapter's class (`Spliterators$1Adapter`...) is not modelled:
+        // only its declared types are known; `getClass()` is counted.
+        class: ClassRule::Unknown {
+            declared: crate::stream_pipeline::stream_iterator::iterator_types,
+        },
+        // The key is a per-runtime number: two handles are one iterator only
+        // when their keys are.
         canonical: never_canonical,
         methods: &crate::host_events::DECLARED_TYPE_METHODS,
     },
