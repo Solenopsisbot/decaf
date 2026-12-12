@@ -192,6 +192,29 @@ fn integral(value: &Value) -> Option<i64> {
     }
 }
 
+/// The sum of `values` when each is a `double` holding an integer and every
+/// partial sum stays within 2^53, where any order of addition, compensated or
+/// not, gives the one exact result. `None` for any other element or sum.
+fn exact_integer_sum(values: &[Value]) -> Option<f64> {
+    const EXACT: i64 = 1 << 53;
+    // The partial sums are kept as integers: a `double` addition past 2^53
+    // rounds, which would hide that the sum left the exact range.
+    let mut sum = 0_i64;
+    for value in values {
+        let Value::Float(element) = value else {
+            return None;
+        };
+        if !element.is_finite() || element.fract() != 0.0 || element.abs() > EXACT as f64 {
+            return None;
+        }
+        sum += *element as i64;
+        if sum.abs() > EXACT {
+            return None;
+        }
+    }
+    Some(sum as f64)
+}
+
 fn floating(value: &Value) -> Option<f64> {
     match value {
         Value::Float(value) => Some(*value),
@@ -839,7 +862,16 @@ impl<H: crate::Host> crate::Runtime<'_, H> {
                     .filter_map(integral)
                     .fold(0i64, i64::wrapping_add),
             ),
-            ("sum", "()D") => Value::Float(values.iter().filter_map(floating).sum()),
+            // `DoubleStream.sum()` adds with Kahan compensation
+            // (`Collectors.sumWithCompensation`), so a naive loop differs
+            // (`0.1` ten times is `1.0`). Only a sum whose every partial sum is
+            // an integer a double holds exactly is the same either way: the
+            // other sums are counted. The loop starts from `+0.0` as the JDK's
+            // does (`-0.0` elements sum to `0.0`).
+            ("sum", "()D") => match exact_integer_sum(values) {
+                Some(sum) => Value::Float(sum),
+                None => return self.host.unknown_operand_call(r).map(Some),
+            },
             _ => return Ok(None),
         };
         Ok(Some(result))
@@ -948,5 +980,25 @@ mod tests {
         );
         // A `String` spelled like the old text form is no comparator.
         assert_eq!(made_comparator(&text("@cmp:natural")), None);
+    }
+
+    #[test]
+    fn only_an_exact_integer_sum_is_answered() {
+        let doubles = |values: &[f64]| values.iter().map(|v| Value::Float(*v)).collect::<Vec<_>>();
+        assert_eq!(exact_integer_sum(&[]), Some(0.0));
+        assert_eq!(exact_integer_sum(&doubles(&[1.0, 2.0, 3.0])), Some(6.0));
+        // `-0.0` elements sum to `+0.0`, as the JDK's sum starts at `+0.0`.
+        let negative_zero = exact_integer_sum(&doubles(&[-0.0, -0.0])).expect("exact");
+        assert!(negative_zero == 0.0 && negative_zero.is_sign_positive());
+        // A fraction (compensated in the JDK), an infinity, a NaN, a partial
+        // sum past 2^53 and an element that is not a `double` are counted.
+        assert_eq!(exact_integer_sum(&doubles(&[0.1, 0.2])), None);
+        assert_eq!(exact_integer_sum(&doubles(&[f64::INFINITY])), None);
+        assert_eq!(exact_integer_sum(&doubles(&[f64::NAN])), None);
+        assert_eq!(
+            exact_integer_sum(&doubles(&[9_007_199_254_740_992.0, 1.0])),
+            None
+        );
+        assert_eq!(exact_integer_sum(&[Value::Int(1)]), None);
     }
 }
