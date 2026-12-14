@@ -208,8 +208,10 @@ impl StdHost {
         // Only this server's visits can prove clock facts. The current map
         // may contain a dimension for which no clock has ever been reported.
         self.levels.clear();
-        // An interrupted or standalone dispatch can leave a firing installed.
+        // A missed stop can leave both a firing and completed command
+        // sources installed. Neither can supply the next server's identity.
         self.game_event = None;
+        self.brigadier.retire_runs();
         *self.server_views = ServerViews {
             managed: true,
             attempt: Some(scope.unwrap_or_else(serial)),

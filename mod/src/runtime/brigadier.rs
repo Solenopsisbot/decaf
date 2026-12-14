@@ -329,6 +329,12 @@ impl BrigadierState {
     /// The client dispatcher's tree is the client connection's, not the server's: it stays.
     pub(crate) fn end_server(&mut self) {
         self.root = None;
+        self.retire_runs();
+    }
+
+    // Finished contexts and sources can still ask for their server. Keep
+    // run serials unique, but never resolve an old run in another attempt.
+    pub(crate) fn retire_runs(&mut self) {
         self.exec = None;
         self.kept.clear();
     }
@@ -2625,6 +2631,87 @@ mod tests {
         let _ = host.invoke_instance(&levels, &alias, &[]);
         assert_eq!(host.counted_unknown_method_calls(&levels), 1);
         assert_eq!(host.unknown_host_call_count(), 1);
+    }
+
+    #[test]
+    fn ma3_completed_commands_belong_to_one_server_attempt() {
+        use crate::runtime::Host;
+        let jar = NativeJar::from_classes(std::iter::empty());
+        let get = MethodRef {
+            owner: "net/minecraft/commands/CommandSourceStack".into(),
+            name: "getServer".into(),
+            descriptor: "()Lnet/minecraft/server/MinecraftServer;".into(),
+        };
+        let levels = MethodRef {
+            owner: "net/minecraft/server/MinecraftServer".into(),
+            name: "getAllLevels".into(),
+            descriptor: "()Ljava/lang/Iterable;".into(),
+        };
+        let source = MethodRef {
+            owner: "com/mojang/brigadier/context/CommandContext".into(),
+            name: "getSource".into(),
+            descriptor: "()Ljava/lang/Object;".into(),
+        };
+        let command = |host: &mut StdHost| {
+            let run = host.brigadier.new_run();
+            let record = CommandSource {
+                name: "Ana".into(),
+                level: 0,
+                player: Some(7),
+                dimension: Some("demo:moon".into()),
+            };
+            let ((context, stack), _) = jar.with_command_execution(
+                host,
+                Arc::new(EventFacade::default()),
+                run,
+                None,
+                vec![record],
+                |_, h| {
+                    let context = handles::context(run);
+                    let stack = h.invoke_instance(&source, &context, &[]).unwrap();
+                    (context, stack)
+                },
+            );
+            let stack_again = host.invoke_instance(&source, &context, &[]).unwrap();
+            assert_eq!(stack_again, stack);
+            for receiver in [&stack, &stack_again] {
+                let alias = host.invoke_instance(&get, receiver, &[]).unwrap();
+                let fresh =
+                    host.scope_server_level(crate::runtime::game_object::server_value("game/server".into()));
+                let map = host.invoke_instance(&levels, &alias, &[]).unwrap();
+                assert_eq!(map, host.invoke_instance(&levels, &fresh, &[]).unwrap());
+            }
+            (context, stack)
+        };
+        for empty in [true, false] {
+            let mut host = StdHost::new().with_strict_unknown_host_calls();
+            let start = |host: &mut StdHost, epoch, zero| {
+                host.start_server_views();
+                let ordered = if zero {
+                    vec![]
+                } else {
+                    vec![("demo:moon".into(), 1)]
+                };
+                host.set_server_levels(Some(&crate::runtime::ServerLevels { epoch, ordered }));
+            };
+            start(&mut host, 51, false);
+            let (context, stack) = command(&mut host);
+            assert_eq!(host.unknown_host_call_count(), 0);
+            start(&mut host, 52, empty);
+            for (receiver, r) in [(&stack, &get), (&context, &source)] {
+                let before = host.unknown_host_call_count();
+                let answer = host.invoke_instance(r, receiver, &[]);
+                assert!(
+                    matches!(&answer,Err(NativeError::UnknownHostCall(call)) if call==r),
+                    "stale command {} empty={empty}: {answer:?}",
+                    r.name
+                );
+                assert_eq!(host.counted_unknown_method_calls(r), 1);
+                assert_eq!(host.unknown_host_call_count(), before + 1);
+            }
+            let _fresh = command(&mut host);
+            assert_eq!(host.unknown_host_call_count(), 2);
+        }
     }
 
     #[test]

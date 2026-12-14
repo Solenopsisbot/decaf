@@ -4602,6 +4602,9 @@ pub struct FilesSnapshot {
     dirs: cow_io::IoDirs,
 }
 
+// Also bounds per-element callbacks on compressed collections.
+const MAX_MATERIALIZED_ELEMENTS: usize = 1_000_000;
+
 /// Deterministic, game-independent mappings for the small standard-library
 /// surface commonly reached during mod bootstrap.
 #[derive(Debug, Clone)]
@@ -6866,7 +6869,6 @@ impl StdHost {
             // bound, materialising the collection would not reproduce Java's
             // exact array/allocation behaviour, so the caller counts it;
             // indexed and size operations use the logical count directly.
-            const MAX_MATERIALIZED_ELEMENTS: usize = 1_000_000;
             return (count <= MAX_MATERIALIZED_ELEMENTS)
                 .then(|| Cow::Owned(std::iter::repeat_n(value, count).collect()));
         }
@@ -44785,6 +44787,29 @@ impl<H: Host> Runtime<'_, H> {
         Ok(Some(self.new_array_value("[Ljava/lang/Throwable;", values)))
     }
 
+    // AbstractCollection asks source.contains for each destination element.
+    // A jar's equals can mutate state or throw, even for repeated elements.
+    fn immutable_player_removal<'a>(
+        &mut self,
+        r: &MethodRef,
+        source: &Value,
+        values: impl Iterator<Item = &'a Value>,
+    ) -> Result<Value, NativeError> {
+        for value in values {
+            let Some(found) = self.argument_contains(source, value)? else {
+                return self.host.unknown_operand_call(r);
+            };
+            if found == (r.name == "removeAll") {
+                return Err(NativeError::UncaughtException {
+                    class: "java/lang/UnsupportedOperationException".into(),
+                    message: None,
+                    frame: None,
+                });
+            }
+        }
+        Ok(Value::Int(0))
+    }
+
     /// The immutable collection bulk mutators need a temporary snapshot and a
     /// predicate walk. Keep those locals out of `invoke_frame`, whose frame is
     /// repeated for every recursive jar call.
@@ -44806,12 +44831,25 @@ impl<H: Host> Runtime<'_, H> {
         {
             return None;
         }
-        // Repeated destinations need no expansion to decide whether the
-        // operand is consulted. Leave them to the immutable host model.
-        if args.first().is_some_and(server_views::player_list)
-            && self.host.repeated_collection(receiver).is_some()
+        if matches!(r.name.as_str(), "removeAll" | "retainAll")
+            && let [source] = args
+            && server_views::player_list(source)
+            && let Some((count, value)) = self.host.repeated_collection(receiver)
         {
-            return None;
+            // The host can decide strings, null and entities once. For other
+            // values preserve the original callback budget without allocating
+            // the expanded row. Larger dynamic comparisons count at the host.
+            if count > MAX_MATERIALIZED_ELEMENTS
+                || matches!(value, Value::Ref(_))
+                || matches!(&value, Value::Host(h) if h.kind() == HostKind::GameEntity)
+            {
+                return None;
+            }
+            return Some(self.immutable_player_removal(
+                r,
+                source,
+                std::iter::repeat_n(&value, count),
+            ));
         }
         Some((|| -> Result<Value, NativeError> {
             let values = self.collection_elements(receiver)?;
@@ -44844,21 +44882,7 @@ impl<H: Host> Runtime<'_, H> {
                         });
                     }
                     if server_views::player_list(&source) {
-                        // AbstractCollection tests source.contains for each
-                        // destination element, after the null check above.
-                        for value in &values {
-                            let Some(found) = self.argument_contains(&source, value)? else {
-                                return self.host.unknown_operand_call(r);
-                            };
-                            if found == (r.name == "removeAll") {
-                                return Err(NativeError::UncaughtException {
-                                    class: "java/lang/UnsupportedOperationException".into(),
-                                    message: None,
-                                    frame: None,
-                                });
-                            }
-                        }
-                        return Ok(Value::Int(0));
+                        return self.immutable_player_removal(r, &source, values.iter());
                     }
                     let source = self.collection_elements(&source)?;
                     values.iter().any(|value| {

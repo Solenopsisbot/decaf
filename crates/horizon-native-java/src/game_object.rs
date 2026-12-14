@@ -362,7 +362,7 @@ pub(crate) fn entity_id_of(marker: &str) -> Option<i32> {
 /// match (a respawn keeps the id, a relog takes a new one). A player without
 /// an id against an entity, or a clone's original against a player, is not
 /// known here: `None`, counted by the caller.
-fn entity_equals(a: &str, b: &str) -> Option<bool> {
+pub(crate) fn entity_equals(a: &str, b: &str) -> Option<bool> {
     if a == b {
         return Some(true);
     }

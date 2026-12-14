@@ -922,7 +922,20 @@ impl StdHost {
             | "java/util/Collections$UnmodifiableCollection"
             | "java/util/Collections$UnmodifiableList"
             | "java/util/Collections$UnmodifiableRandomAccessList"
-            | "java/util/Collections$UnmodifiableSet" => return Some(unsupported()),
+            | "java/util/Collections$UnmodifiableSet"
+            // Guava 33.6.0 ImmutableCollection and ImmutableList declare
+            // final mutators that throw before looking at the argument.
+            | "com/google/common/collect/RegularImmutableList"
+            | "com/google/common/collect/SingletonImmutableList"
+            | "com/google/common/collect/ImmutableList$SubList"
+            | "com/google/common/collect/RegularImmutableSet"
+            | "com/google/common/collect/SingletonImmutableSet" => return Some(unsupported()),
+            // Empty ranges of emptyList and singletonList still check
+            // insertion indices and source size. Arrays.asList can produce
+            // the same range class, so require an immutable destination.
+            "java/util/AbstractList$RandomAccessSubList"
+                if self.unmodifiable_collections.contains_key(marker)
+                    && self.mutable_collections.get(marker).is_some_and(Vec::is_empty) => false,
             "java/util/Collections$EmptyList"
             | "java/util/Collections$SingletonList"
             | "java/util/Collections$CopiesList" => false,
@@ -968,7 +981,9 @@ impl StdHost {
                         let Value::Host(player) = candidate else {
                             return Some(self.unknown_host_call(r));
                         };
-                        match needle.same_object(player) {
+                        // Respawning replaces the object but preserves the
+                        // entity id used by Entity.equals.
+                        match crate::game_object::entity_equals(needle.key(), player.key()) {
                             Some(true) => {
                                 found = true;
                                 break;

@@ -665,7 +665,14 @@ fn ma3_failed_open_rejects_supplied_old_facts_only_when_read() {
                 let named = host.counted_unknown_method_calls(&r) - key;
                 if failed {
                     observations.push((delta, named));
-                    assert!(!matches!(v, Err(crate::runtime::NativeError::Metadata(_))));
+                    assert_eq!(
+                        v.unwrap(),
+                        if d == "()I" {
+                            Value::Int(0)
+                        } else {
+                            Value::Ref(None)
+                        }
+                    );
                 } else {
                     assert_eq!(delta, 0);
                     let value = v.unwrap();
@@ -718,6 +725,14 @@ fn ma3_failed_open_rejects_supplied_old_facts_only_when_read() {
                             "failed gap late={late} {name}: {result:?}"
                         );
                         assert_eq!(host.unknown_host_call_count(), before + 1);
+                        assert_eq!(
+                            result.unwrap(),
+                            if desc == "()I" {
+                                Value::Int(0)
+                            } else {
+                                Value::Ref(None)
+                            }
+                        );
                     }
                 }
             }

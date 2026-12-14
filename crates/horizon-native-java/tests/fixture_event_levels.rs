@@ -38,6 +38,7 @@ public class Entry implements net.fabricmc.api.ModInitializer {
     public static long clock(net.minecraft.server.level.ServerLevel level) { return level.getGameTime(); }
     static net.minecraft.server.level.ServerLevel previous;
     public static int checks;
+    public static boolean badIndex(java.util.List<Object> dst, java.util.Collection<?> p) { return dst.addAll(-1,p); }
     public static int countPlayers(net.minecraft.server.MinecraftServer server) {
         return server.getPlayerList().getPlayerCount();
     } // countPlayers
@@ -48,6 +49,33 @@ public class Entry implements net.fabricmc.api.ModInitializer {
     public static boolean SetaddAll(java.util.Set<Object> dst, java.util.Collection<?> p) { return dst.addAll(p); }
     public static boolean SetremoveAll(java.util.Set<Object> dst, java.util.Collection<?> p) { return dst.removeAll(p); }
     public static boolean SetretainAll(java.util.Set<Object> dst, java.util.Collection<?> p) { return dst.retainAll(p); }
+    static class Probe {
+        int calls;
+        boolean present;
+        public boolean equals(Object ignored) {
+            if (++calls == 3) throw new IllegalStateException("third");
+            return present;
+        } // equals
+    } // Probe
+    public static int callback(java.util.List<?> p) {
+        Probe probe = new Probe();
+        try { java.util.Collections.nCopies(4097, probe).removeAll(p); }
+        catch (IllegalStateException expected) { return probe.calls; }
+        return -1;
+    } // callback
+    public static int retainCallback(java.util.List<?> p) {
+        Probe probe = new Probe();
+        probe.present = true;
+        try { java.util.Collections.nCopies(4097, probe).retainAll(p); }
+        catch (IllegalStateException expected) { return probe.calls; }
+        return -1;
+    } // retainCallback
+    public static int sliced(java.util.List<?> p) {
+        Probe probe = new Probe();
+        var one = java.util.Collections.nCopies(4097, probe).subList(2,3);
+        one.removeAll(p);
+        return probe.calls;
+    } // sliced
     public static int queue(java.util.List<?> players) {
         return new java.util.concurrent.ArrayBlockingQueue<>(10, false, players).size();
     } // queue
@@ -941,7 +969,51 @@ fn bulk_destinations(
             &[Value::Int(n), x.clone()],
         )
     };
+    let sub = |h: &mut StdHost, list: &Value| {
+        h.invoke_instance(
+            &MethodRef {
+                owner: "java/util/List".into(),
+                name: "subList".into(),
+                descriptor: "(II)Ljava/util/List;".into(),
+            },
+            list,
+            &[Value::Int(0), Value::Int(0)],
+        )
+        .unwrap()
+    };
+    let singleton = make(
+        h,
+        collections,
+        "singletonList",
+        "(Ljava/lang/Object;)Ljava/util/List;",
+        std::slice::from_ref(&x),
+    );
+    let guava = "com/google/common/collect/ImmutableList";
+    let guava_empty = make(
+        h,
+        guava,
+        "of",
+        "()Lcom/google/common/collect/ImmutableList;",
+        &[],
+    );
+    let guava_one = make(
+        h,
+        guava,
+        "of",
+        "(Ljava/lang/Object;)Lcom/google/common/collect/ImmutableList;",
+        std::slice::from_ref(&x),
+    );
+    let guava_range = sub(h, &guava_one);
+    assert_eq!(
+        guava_range, guava_empty,
+        "empty Guava range lost its factory identity"
+    );
     let mut destinations = vec![
+        ("emptyRange", sub(h, &empty)),
+        ("singletonRange", sub(h, &singleton)),
+        ("guava", guava_empty),
+        ("guavaOne", guava_one),
+        ("guavaRange", guava_range),
         ("emptyList", empty),
         (
             "singletonList",
@@ -1011,13 +1083,44 @@ fn bulk_destinations(
     for (kind, dst) in destinations {
         let set = kind.ends_with("Set");
         let ty = if set { "Set" } else { "List" };
+        let always_throws = matches!(kind, "of" | "wrapper") || kind.starts_with("guava");
+        if !set && !always_throws {
+            let before = h.unknown_host_call_count();
+            let bad = if java {
+                jar.invoke_method_with_args(
+                    "demo.Entry",
+                    "badIndex",
+                    "(Ljava/util/List;Ljava/util/Collection;)Z",
+                    None,
+                    &[dst.clone(), p.clone()],
+                    h,
+                )
+            } else {
+                h.invoke_instance(
+                    &MethodRef {
+                        owner: "java/util/List".into(),
+                        name: "addAll".into(),
+                        descriptor: "(ILjava/util/Collection;)Z".into(),
+                    },
+                    &dst,
+                    &[Value::Int(-1), p.clone()],
+                )
+            };
+            assert!(
+                matches!(&bad,Err(NativeError::UncaughtException{class,..}) if class=="java/lang/IndexOutOfBoundsException"),
+                "invalid index {kind} java={java}: {bad:?}"
+            );
+            assert_eq!(h.unknown_host_call_count(), before);
+        }
         for op in ["addAll", "addAt", "removeAll", "retainAll"] {
             if set && op == "addAt" {
                 continue;
             }
             let adding = op.starts_with("add");
-            let empty = matches!(kind, "emptyList" | "zero" | "emptySet");
-            let always_throws = matches!(kind, "of" | "wrapper");
+            let empty = matches!(
+                kind,
+                "emptyList" | "zero" | "emptySet" | "emptyRange" | "singletonRange"
+            );
             let reads =
                 !always_throws && (adding || !empty || (kind == "emptySet" && op == "removeAll"));
             let throws = always_throws
@@ -1059,7 +1162,7 @@ fn bulk_destinations(
             let label = format!("{kind}.{op} java={java} phase={phase} len={len}: {result:?}");
             assert_eq!(delta, (expected, expected), "{label}");
             if expected != 0 {
-                assert!(result.is_ok(), "{label}");
+                assert!(matches!(result, Ok(Value::Int(0))), "{label}");
             } else if throws {
                 assert!(
                     matches!(result,Err(NativeError::UncaughtException{class,..}) if class=="java/lang/UnsupportedOperationException"),
@@ -1069,5 +1172,196 @@ fn bulk_destinations(
                 assert!(matches!(result, Ok(Value::Int(0))), "{label}");
             }
         }
+    }
+}
+
+fn respawn_fixture() -> (StdHost, Value, Value, Value) {
+    use horizon_native_java::{Host, MethodRef, events::FacadePlayer};
+    let mut host = StdHost::new();
+    host.start_server_views();
+    let mut player = |session, life, id| {
+        let f = EventFacade {
+            players: vec![FacadePlayer {
+                uuid: 54,
+                session,
+                life,
+                entity_id: Some(id),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        host.set_game_event_firing(Some(EventFiring::new(
+            GameEvent::LevelTickStart,
+            f.into(),
+            EventContext::default(),
+        )));
+        let list = host.scope_server_level(Value::Host(HostRef::new(
+            HostKind::GameSingleton,
+            "game/player-list",
+        )));
+        let p = host
+            .invoke_instance(
+                &MethodRef {
+                    owner: "net/minecraft/server/players/PlayerList".into(),
+                    name: "getPlayers".into(),
+                    descriptor: "()Ljava/util/List;".into(),
+                },
+                &list,
+                &[],
+            )
+            .unwrap();
+        let current = host
+            .invoke_instance(
+                &MethodRef {
+                    owner: "java/util/List".into(),
+                    name: "get".into(),
+                    descriptor: "(I)Ljava/lang/Object;".into(),
+                },
+                &p,
+                &[Value::Int(0)],
+            )
+            .unwrap();
+        (p, current)
+    };
+    let (_, other) = player(1, 0, 17);
+    let (_, old) = player(2, 0, 21);
+    let (players, new) = player(2, 1, 21);
+    let (Value::Host(a), Value::Host(b)) = (&old, &new) else {
+        panic!()
+    };
+    assert_eq!(a.same_object(b), Some(false));
+    assert_eq!(host.unknown_host_call_count(), 0);
+    (host, players, old, other)
+}
+
+#[test]
+fn ma3_respawn_membership_uses_entity_equality_not_object_identity() {
+    use horizon_native_java::{Host, MethodRef, NativeError};
+    let fixture = Fixture::build("respawn-equals");
+    let (mut host, players, old, other) = respawn_fixture();
+    for (item, member) in [(old, true), (other, false)] {
+        for n in [4097, 4096, 1_000_001, 1, 0] {
+            let (factory, desc, args) = match n {
+                0 => (
+                    "singleton",
+                    "(Ljava/lang/Object;)Ljava/util/Set;",
+                    vec![item.clone()],
+                ),
+                1 => (
+                    "singletonList",
+                    "(Ljava/lang/Object;)Ljava/util/List;",
+                    vec![item.clone()],
+                ),
+                _ => (
+                    "nCopies",
+                    "(ILjava/lang/Object;)Ljava/util/List;",
+                    vec![Value::Int(n), item.clone()],
+                ),
+            };
+            let dst = host
+                .invoke(
+                    &MethodRef {
+                        owner: "java/util/Collections".into(),
+                        name: factory.into(),
+                        descriptor: desc.into(),
+                    },
+                    &args,
+                )
+                .unwrap();
+            let ty = if n == 0 { "Set" } else { "List" };
+            for java in [true, false] {
+                for op in ["removeAll", "retainAll"] {
+                    let answer = if java {
+                        fixture.jar.invoke_method_with_args(
+                            "demo.Entry",
+                            &format!("{ty}{op}"),
+                            &format!("(Ljava/util/{ty};Ljava/util/Collection;)Z"),
+                            None,
+                            &[dst.clone(), players.clone()],
+                            &mut host,
+                        )
+                    } else {
+                        host.invoke_instance(
+                            &MethodRef {
+                                owner: format!("java/util/{ty}"),
+                                name: op.into(),
+                                descriptor: "(Ljava/util/Collection;)Z".into(),
+                            },
+                            &dst,
+                            std::slice::from_ref(&players),
+                        )
+                    };
+                    let label = format!("respawn {n} {op} member={member} java={java}: {answer:?}");
+                    if member == (op == "removeAll") {
+                        assert!(
+                            matches!(&answer,Err(NativeError::UncaughtException{class,..}) if class=="java/lang/UnsupportedOperationException"),
+                            "{label}"
+                        );
+                    } else {
+                        assert!(matches!(answer, Ok(Value::Int(0))), "{label}");
+                    }
+                    assert_eq!(host.unknown_host_call_count(), 0, "{label}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ma3_compressed_copies_run_jar_equals_in_order() {
+    let fixture = Fixture::build("compressed-callback");
+    let (mut host, p, _, _) = respawn_fixture();
+    for (op, calls) in [("callback", 3), ("retainCallback", 3), ("sliced", 1)] {
+        let answer = fixture.jar.invoke_method_with_args(
+            "demo.Entry",
+            op,
+            "(Ljava/util/List;)I",
+            None,
+            std::slice::from_ref(&p),
+            &mut host,
+        );
+        assert!(
+            matches!(answer,Ok(Value::Int(n)) if n==calls),
+            "compressed {op}: {answer:?}"
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+    }
+}
+
+#[test]
+fn ma3_unverified_player_session_counts_at_the_bulk_call() {
+    use horizon_native_java::{Host, MethodRef};
+    let (mut host, players, _, _) = respawn_fixture();
+    let unlisted = Value::Host(HostRef::new(
+        HostKind::GameEntity,
+        format!("game/player/{:032x}", 54),
+    ));
+    let dst = host
+        .invoke(
+            &MethodRef {
+                owner: "java/util/Collections".into(),
+                name: "nCopies".into(),
+                descriptor: "(ILjava/lang/Object;)Ljava/util/List;".into(),
+            },
+            &[Value::Int(4097), unlisted],
+        )
+        .unwrap();
+    for op in ["removeAll", "retainAll"] {
+        let r = MethodRef {
+            owner: "java/util/List".into(),
+            name: op.into(),
+            descriptor: "(Ljava/util/Collection;)Z".into(),
+        };
+        let before = host.unknown_host_call_count();
+        let answer = host
+            .invoke_instance(&r, &dst, std::slice::from_ref(&players))
+            .unwrap();
+        assert_eq!(answer, Value::Int(0));
+        assert_eq!(
+            host.counted_unknown_method_calls(&r),
+            1,
+            "unverified session {op}"
+        );
+        assert_eq!(host.unknown_host_call_count(), before + 1);
     }
 }

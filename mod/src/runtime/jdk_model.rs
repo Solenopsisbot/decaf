@@ -824,6 +824,24 @@ impl crate::runtime::StdHost {
                 });
             }
         }
+        // Guava 33.6.0 returns its shared empty list for an empty
+        // range. An AbstractList sublist would incorrectly read operands
+        // on insertion and skip the unconditional bulk mutator refusal.
+        if from == to
+            && matches!(
+                parent_class.as_str(),
+                "com/google/common/collect/RegularImmutableList"
+                    | "com/google/common/collect/SingletonImmutableList"
+                    | "com/google/common/collect/ImmutableList$SubList"
+            )
+        {
+            return Ok(self.unmodifiable_from(
+                "com/google/common/collect/ImmutableList",
+                "of",
+                "list",
+                vec![],
+            ));
+        }
         // Large `Collections.nCopies` rows stay compressed.  CopiesList's
         // override returns another compressed CopiesList, so never expand a
         // range that may contain billions of repeated elements.
