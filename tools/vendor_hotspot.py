@@ -24,10 +24,8 @@ The rewrite is mechanical, like ``vendor.py``'s:
   with ``#[path]``);
 * ``crate::`` and ``decaf_hotspot::`` become ``crate::hotspot::``, and ``horizon_native_java::``
   becomes ``crate::runtime::``, the mod's vendored interpreter;
-* each ``include_str!``/``include_bytes!`` file is copied under ``hotspot/data/`` at its path
-  relative to the crate (``scripts/runtime/lowmem.opts`` becomes
-  ``data/scripts/runtime/lowmem.opts``, so two files with one name never collide) and the macro
-  points there;
+* each ``include_str!`` or ``include_bytes!`` becomes a Rust literal using the same escaping
+  as ``tools/vendor.py``. Sunrise packages omit JSON files and JVM presets under ``src/``.
 * unit-test modules are dropped, inline (``#[cfg(test)] mod x { ... }``) or in their own file
   (``#[cfg(test)] mod x;``, whose file and folder are not copied): they test the crate in its own
   workspace, with its own paths (``CARGO_MANIFEST_DIR``), where its CI runs them;
@@ -46,6 +44,11 @@ import shutil
 import sys
 from pathlib import Path
 
+if __package__:
+    from . import vendor
+else:
+    import vendor
+
 SRC = Path("crates/decaf-hotspot/src")
 OUT = Path("mod/src/hotspot")
 SKIP = {Path("bin/launcher.rs")}
@@ -54,7 +57,6 @@ HEADER = """\
 // and run the tool again. Compiled only with `--cfg decaf_hotspot` (docs/hotspot/mod-integration.md).
 #![allow(dead_code, unused_imports, clippy::all)]
 """
-INCLUDE = re.compile(r'(include_(?:str|bytes)!\(\s*")([^"]+)("\s*\))')
 CRATE_PATH = re.compile(r"(?<![\w$])crate::")
 ALIASES = [
     (re.compile(r"(?<![\w$])decaf_hotspot::"), "crate::hotspot::"),
@@ -131,6 +133,23 @@ def skipped(rel: Path, test_files: list[Path]) -> bool:
     return rel in SKIP or any(rel == t or t in rel.parents for t in test_files)
 
 
+def embed_data(source: Path, text: bytes) -> bytes:
+    """Keep the macro's exact contents and type in the packaged Rust source."""
+    def literal(match: re.Match[bytes]) -> bytes:
+        path = (source.parent / match.group(2).decode()).resolve()
+        if not path.is_relative_to(CRATE.resolve()):
+            sys.exit(f"{source}: {path} is outside {CRATE}")
+        content = path.read_bytes()
+        if match.group(1) == b"bytes":
+            return vendor.rust_bytes_literal(content).encode()
+        return vendor.rust_str_literal(content.decode()).encode()
+
+    expanded, count = vendor.INCLUDE_LITERAL.subn(literal, text)
+    if count != len(vendor.INCLUDE_ANY.findall(text)):
+        sys.exit(f"{source}: expected literal paths for include_str! and include_bytes!")
+    return expanded
+
+
 def generate() -> dict[Path, bytes]:
     sources = {source.relative_to(SRC): source for source in sorted(SRC.rglob("*.rs"))}
     texts: dict[Path, str] = {}
@@ -150,17 +169,6 @@ def generate() -> dict[Path, bytes]:
         source = sources[rel]
         dest = Path("mod.rs") if rel == Path("main.rs") else rel
 
-        def data(match: re.Match[str]) -> str:
-            target = (source.parent / match.group(2)).resolve()
-            try:
-                inside = target.relative_to(CRATE.resolve())
-            except ValueError:
-                sys.exit(f"{rel}: {match.group(2)} is outside crates/decaf-hotspot")
-            files[Path("data") / inside] = target.read_bytes()
-            depth = len(dest.parent.parts)
-            return f'{match.group(1)}{"../" * depth}data/{inside.as_posix()}{match.group(3)}'
-
-        text = INCLUDE.sub(data, text)
         text = CRATE_PATH.sub("crate::hotspot::", text)
         for pattern, replacement in ALIASES:
             text = pattern.sub(replacement, text)
@@ -172,7 +180,9 @@ def generate() -> dict[Path, bytes]:
             sys.exit(f"{rel}: a crate name this tool cannot rewrite remains")
         if dest == Path("mod.rs"):
             text = HEADER + text
-        files[dest] = text.encode()
+        # Expand last so names such as crate:: and decaf_hotspot:: in the
+        # embedded data never undergo the source path rewrites.
+        files[dest] = embed_data(source, text.encode())
     return files
 
 

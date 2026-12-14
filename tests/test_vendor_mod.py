@@ -310,6 +310,30 @@ class VendorModTests(unittest.TestCase):
             self.assertFalse((runtime / "sample_table.toml.rs").exists())
             self.assertEqual((runtime / "embeds_toml.rs").read_text(), line)
 
+    def test_hotspot_embeds_presets_and_audit_data_in_packaged_rust(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            tree = Path(scratch)
+            crate = tree / "crates" / "decaf-hotspot"
+            (crate / "src").mkdir(parents=True)
+            (crate / "src/main.rs").write_text(
+                'extern crate self as decaf_hotspot;\n'
+                'const AUDIT: &str = include_str!("../audit.json");\n'
+                'const RAW: &[u8; 3] = include_bytes!("../raw.opts");\n'
+            )
+            # Data can itself look like a path the source rewrite would change.
+            text = '{"data":"crate::test decaf_hotspot::x horizon_native_java::y"}\r\n'
+            raw = b"\x00\x7f\xff"
+            (crate / "audit.json").write_bytes(text.encode())
+            (crate / "raw.opts").write_bytes(raw)
+            tool = ROOT / "tools" / "vendor_hotspot.py"
+            subprocess.run([sys.executable, "-B", str(tool)], cwd=tree, check=True, capture_output=True)
+            dest = tree / "mod/src/hotspot"
+            self.assertEqual(list(dest.rglob("*")), [dest / "mod.rs"])
+            source = (dest / "mod.rs").read_text()
+            vendor = load_vendor()
+            self.assertIn(f"const AUDIT: &str = {vendor.rust_str_literal(text)};", source)
+            self.assertIn(f"const RAW: &[u8; 3] = {vendor.rust_bytes_literal(raw)};", source)
+
     def test_the_mods_source_folder_holds_only_files_a_package_carries(self):
         # Sunrise's `mod_source::package::source_file`: under `src/`, a native package carries the
         # `.rs` and `.toml` files and nothing else, and the native build compiles only those. A

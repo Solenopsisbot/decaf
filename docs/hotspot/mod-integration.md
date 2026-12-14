@@ -54,8 +54,9 @@ interpreter:
 
 - it rewrites `crate::` and `decaf_hotspot::` to `crate::hotspot::`;
 - it rewrites `horizon_native_java::` to `crate::runtime::`;
-- it copies embedded data under `hotspot/data/`, at its path relative to the crate, so two files with
-  one name can't collide;
+- it embeds the Fabric audit JSON and JVM presets as Rust literals after rewriting source paths.
+  Sunrise packages carry only Rust and TOML files under `src/`. The generator uses the same escaping
+  as `tools/vendor.py` to preserve the original bytes, including line endings.
 - it drops unit-test modules, inline or in their own file (a `#[cfg(test)] mod x;` and its file),
   which run in the crate's own workspace.
 
