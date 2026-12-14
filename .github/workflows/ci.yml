@@ -86,7 +86,7 @@ jobs:
         run: |
           df -h /
           # One du per path: given nested paths in one call, du counts each file once and drops the inner one.
-          for path in target target/debug/deps "$HOME/.cargo" "$HOME/.rustup"; do
+          for path in target target/debug/build "$HOME/.cargo" "$HOME/.rustup"; do
             du -sh "$path" 2> /dev/null || true
           done
 
