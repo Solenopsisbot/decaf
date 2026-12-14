@@ -116,6 +116,7 @@ final class Models {
         }
         if (owner.equals("java/lang/Thread")) {
             return switch (name) {
+                case "currentThread" -> InlineExecutor.currentThread();
                 case "getName" -> ModThreads.getName((Thread) args[0]);
                 case "setName" -> {
                     ModThreads.setName((Thread) args[0], (String) args[1]);

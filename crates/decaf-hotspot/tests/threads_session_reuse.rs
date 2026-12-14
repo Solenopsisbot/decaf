@@ -25,9 +25,18 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public final class SessionReuseProbe {
+    private static final Object RETAINED = new Object();
+    private static long oldId;
+    private static volatile Thread fixedWorker;
+    private static volatile Thread ephemeralWorker;
+    private static Thread dispatch;
+
     public static String runSession1() throws Exception {
         ModThreads.pushDispatchOrigin("clean-mod", "main");
         try {
+            dispatch = Thread.currentThread();
+            oldId = decaf.rt.Bridge.linkHandle(RETAINED);
+            if (oldId == 0) return "null session 1 handle";
             AtomicInteger ran = new AtomicInteger();
 
             // 1. Raw thread observed via untimed Thread#join().
@@ -39,7 +48,7 @@ public final class SessionReuseProbe {
                     1, 1, 60L, TimeUnit.SECONDS, null, Executors.defaultThreadFactory(), null,
                     "mod/clean/Main");
             Future<Integer> f1 = ModThreads.submitForTest(
-                    fixed, () -> ran.incrementAndGet(), "mod/clean/Main");
+                    fixed, () -> { fixedWorker = Thread.currentThread(); return ran.incrementAndGet(); }, "mod/clean/Main");
             if (ModThreads.getForTest(f1) < 2) return "fixed pool task returned unexpected value";
 
             // 3. keepAliveTime == 0 pool whose worker exits TERMINATED via processWorkerExit (M16, m19).
@@ -47,7 +56,7 @@ public final class SessionReuseProbe {
                     0, 2, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(),
                     Executors.defaultThreadFactory(), null, "mod/clean/Main");
             Future<Integer> f2 = ModThreads.submitForTest(
-                    ephemeral, () -> ran.incrementAndGet(), "mod/clean/Main");
+                    ephemeral, () -> { ephemeralWorker = Thread.currentThread(); return ran.incrementAndGet(); }, "mod/clean/Main");
             if (ModThreads.getForTest(f2) != 3) return "ephemeral pool task returned unexpected value";
 
             return "OK";
@@ -58,6 +67,10 @@ public final class SessionReuseProbe {
 
     public static String runSession2() {
         ModThreads.checkJvmReusable();
+        if (fixedWorker.isAlive() || ephemeralWorker.isAlive()) return "worker survived";
+        if (dispatch != Thread.currentThread()) return "attachment changed";
+        long newId = decaf.rt.Bridge.linkHandle(RETAINED);
+        if (newId == 0 || newId == oldId) return "stale session 2 handle";
         // Session 2 as a Fabric server launch (B1/M1: the dispatch "main" is exact only then).
         decaf.rt.Bridge.setDispatchSide("SERVER");
         String name = ModThreads.getName(Thread.currentThread());
@@ -135,12 +148,9 @@ fn quiescent_and_cleanly_exited_pools_stay_clean_and_allow_session2_reuse() {
                 s1::jvm_poisoned().is_none(),
                 "JVM must remain unpoisoned for Session 2"
             );
-            Ok(())
-        })
-        .unwrap();
-
-        // Session 2 in the SAME JVM opens cleanly with zero counts/refusals.
-        s1::scope(&mut env, |env| {
+            // Reinstall within one scope. A full scope shutdown permanently stops
+            // the original Java handle reaper and is not a supported restart path.
+            drop(_inst);
             let _inst = s1::try_install_empty()?;
             let sid2 = s1::active_session_id();
             let res = env

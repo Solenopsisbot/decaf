@@ -126,6 +126,16 @@ public final class IdentityMod {
                 && b.getUncaughtExceptionHandler() != handler && EqualThread.callbacks == 0;
     }
 
+    public static Thread retainedThread() {
+        Thread thread = new Thread("prior-mod-name");
+        thread.setUncaughtExceptionHandler((t, e) -> {});
+        return thread;
+    }
+    public static boolean oldHandlerGone(Thread thread) {
+        return thread.getUncaughtExceptionHandler() instanceof ThreadGroup;
+    }
+    public static String readRetained(Thread thread) { return thread.getName(); }
+
     public static boolean handler(boolean install) {
         Thread t = Thread.currentThread();
         if (!install) return t.getUncaughtExceptionHandler() instanceof ThreadGroup;
@@ -133,6 +143,25 @@ public final class IdentityMod {
         t.setUncaughtExceptionHandler(handler);
         return t.getUncaughtExceptionHandler() == handler;
     }
+
+    public static void inlineRename() throws Exception {
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            executor.submit(() -> Thread.currentThread().setName("pool-job")).get();
+        } catch (java.util.concurrent.ExecutionException expected) {
+            // The placeholder for the missing worker can refuse.
+        } finally {
+            executor.shutdown();
+        }
+    }
+
+    public static void skippedCallback() throws Exception {
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try { executor.invokeAny(List.of(() -> "callback")); }
+        finally { executor.shutdown(); }
+    }
+
+    public static void stackInspection() { Thread.currentThread().getStackTrace(); }
 
     public static boolean dispatchIsDaemon() {
         return Thread.currentThread().isDaemon();
@@ -294,6 +323,7 @@ public final class Stage1Probe {
         if (!cond) throw new AssertionError(msg);
     }
 
+    static Thread retained;
     public static String checkHandler(String jar, String facts, boolean install) throws Exception {
         Driver.open(new String[] { jar }, facts);
         Class<?> mod = Class.forName("testmod.IdentityMod", true, Driver.loader);
@@ -302,6 +332,20 @@ public final class Stage1Probe {
         check(Thread.currentThread().getUncaughtExceptionHandler() instanceof ThreadGroup,
                 "mod handler escaped onto the host attachment");
         check(Counted.total() == 0, "handler probe must be exact");
+        if (install) {
+            retained = (Thread) mod.getMethod("retainedThread").invoke(null);
+            mod.getMethod("skippedCallback").invoke(null);
+        } else {
+            check((boolean) mod.getMethod("oldHandlerGone", Thread.class).invoke(null, retained),
+                    "retained thread handler leaked across reinstall");
+            try {
+                mod.getMethod("readRetained", Thread.class).invoke(null, retained);
+                throw new AssertionError("stale thread name was exact after reinstall");
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                if (!(e.getCause() instanceof Refused)) throw e;
+            }
+            check(Counted.total() == 1, "stale name must count once");
+        }
         return "OK";
     }
 
@@ -313,14 +357,30 @@ public final class Stage1Probe {
         decaf.rt.Bridge.setDispatchSide("SERVER");
         Class<?> mod = Class.forName("testmod.IdentityMod", true, Driver.loader);
 
+        long beforeIdentity = Counted.total();
         check((boolean) mod.getMethod("independentMetadata").invoke(null),
                 "distinct equal threads shared metadata or called virtual methods");
-        check(Counted.total() == 0, "identity probe must be exact");
+        check(Counted.total() == beforeIdentity, "identity probe must be exact");
         // Exact dispatch identity (M23, m8, m18)
         check(!(boolean) mod.getMethod("dispatchIsDaemon").invoke(null), "dispatch isDaemon must be false");
         check("main".equals(mod.getMethod("dispatchName").invoke(null)), "dispatch getName must be main");
 
-        // Before any explicit setName below (a mod-set name is exact on every launch).
+        long beforeInline = Counted.total();
+        mod.getMethod("inlineRename").invoke(null);
+        check("main".equals(Thread.currentThread().getName()) && Counted.total() == beforeInline + 1,
+                "inline worker changed dispatch identity or escaped accounting");
+        try {
+            mod.getMethod("stackInspection").invoke(null);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            if (!(e.getCause() instanceof Refused)) throw e;
+        }
+        check(Counted.total() == beforeInline + 2, "stack inspection must count exactly once");
+
+        // A preLaunch rename cannot survive the client game transition.
+        decaf.rt.Bridge.setDispatchSide("CLIENT");
+        check("plugin".equals(mod.getMethod("dispatchSetAndGetName", String.class).invoke(null, "plugin")),
+                "active rename should be visible");
+        ModThreads.enterFabricPhase("main");
         // B1/M1: on a client launch (MC 26.3 renames the thread "Render thread") and on a
         // session that never says its side (NeoForge: modloading-worker-N), the dispatch
         // thread's getName() must COUNT and refuse; back to SERVER it is exact again.
@@ -335,6 +395,8 @@ public final class Stage1Probe {
             }
             check(sideRefused && Counted.total() == cBeforeSide + 1, "dispatch getName must count off a server launch: " + side);
         }
+        check("main".equals(mod.getMethod("dispatchSetAndGetName", String.class).invoke(null, "main")),
+                "restore dispatch name");
         decaf.rt.Bridge.setDispatchSide("SERVER");
         check("main".equals(mod.getMethod("dispatchName").invoke(null)), "dispatch getName exact again on SERVER");
         check("my-worker".equals(mod.getMethod("namedThreadName").invoke(null)), "explicit name must be exact");
@@ -1125,6 +1187,12 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
             )
         };
         assert_eq!(check_handler(env, 1)?, "OK");
+        with(|s| {
+            assert!(
+                s.with_host_io(|host| host.io_file_unknown("/")).unwrap(),
+                "skipped invokeAny callback must taint the file epoch"
+            );
+        });
         drop(first);
         // Two installs on one attachment within one scope. A full scope cycle has a
         // separate teardown path and is tested in threads_session_reuse.

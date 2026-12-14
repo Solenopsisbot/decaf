@@ -1,9 +1,7 @@
 package decaf.rt.sandbox;
 
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
-import java.util.WeakHashMap;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
@@ -18,15 +16,26 @@ import java.util.concurrent.TimeUnit;
 /** Executor subset that Decaf completes inline. No pool, clock or worker thread. */
 class InlineExecutor extends AbstractExecutorService {
     private boolean shutdown;
-    private static final ThreadLocal<Map<ThreadPoolExecutor, InlineExecutor>> CONSTRUCTED =
-            ThreadLocal.withInitial(WeakHashMap::new);
+    private static final ThreadLocal<ModThreads.WeakIdentityMap<ThreadPoolExecutor, InlineExecutor>> CONSTRUCTED =
+            ThreadLocal.withInitial(ModThreads.WeakIdentityMap::new);
+    private static final ThreadLocal<Boolean> IN_TASK = new ThreadLocal<>();
+
+    // There is no Java worker whose identity we could hand to mod code. In particular
+    // returning the caller here would let a job rename it or install its own handler.
+    static Thread currentThread() {
+        if (IN_TASK.get() == null) return Thread.currentThread();
+        return (Thread) Boundary.counted("java/lang/Thread", "currentThread",
+                "()Ljava/lang/Thread;", Thread.class);
+    }
 
     static void linkPool(ThreadPoolExecutor pool, InlineExecutor executor) {
         CONSTRUCTED.get().put(pool, executor);
     }
 
     static InlineExecutor forPool(ThreadPoolExecutor pool) {
-        return CONSTRUCTED.get().computeIfAbsent(pool, unused -> new InlineExecutor());
+        InlineExecutor executor = CONSTRUCTED.get().get(pool);
+        if (executor == null) linkPool(pool, executor = new InlineExecutor());
+        return executor;
     }
 
     static Object factory(String name, String desc, Object[] args) {
@@ -56,7 +65,13 @@ class InlineExecutor extends AbstractExecutorService {
     @Override public void execute(Runnable task) {
         Objects.requireNonNull(task);
         if (shutdown) throw new RejectedExecutionException();
-        task.run();
+        boolean nested = IN_TASK.get() != null;
+        IN_TASK.set(Boolean.TRUE);
+        try {
+            task.run();
+        } finally {
+            if (!nested) IN_TASK.remove();
+        }
     }
 
     @Override public <T> Future<T> submit(Callable<T> task) { return complete(task, new CompletableFuture<>()); }

@@ -479,10 +479,15 @@ public final class ModThreads {
             sessionDefaultUeh = null;
             launchCommonPool = null;
 
+            LOGICAL_DAEMON.clear();
+            EXPLICIT_NAME.clear();
+            THREAD_TAGS.clear();
+            MOD_UEH.clear();
+            COMMON_POOL_WORKERS.clear();
+            UNWRAPPED_FACTORIES.clear();
+            clientBeforeGame = false;
             // Register dispatch thread's logical daemon flag as false (m8).
             LOGICAL_DAEMON.put(cur, Boolean.FALSE);
-            EXPLICIT_NAME.remove(cur);
-            MOD_UEH.remove(cur);
 
             SESSION_THREADS.clear();
             SESSION_POOLS.clear();
@@ -511,6 +516,24 @@ public final class ModThreads {
             dispatchThread = null;
             currentSessionId = 0;
             sessionDefaultUeh = null;
+        }
+    }
+
+    /** A client changes its thread name between preLaunch and game entrypoints.
+     * A rename during Mixin selection no longer tells us its name after that point. */
+    private static boolean clientBeforeGame;
+
+    public static void setClientBeforeGame(boolean client) {
+        synchronized (STATE_LOCK) { clientBeforeGame = client; }
+    }
+
+    public static void enterFabricPhase(String kind) {
+        synchronized (STATE_LOCK) {
+            if (dispatchThread == Thread.currentThread() && clientBeforeGame
+                    && ("main".equals(kind) || "client".equals(kind))) {
+                clientBeforeGame = false;
+                EXPLICIT_NAME.remove(dispatchThread);
+            }
         }
     }
 

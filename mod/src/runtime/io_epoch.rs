@@ -352,10 +352,9 @@ pub(crate) fn file_inert_tier(r: &MethodRef) -> Option<OperandTier> {
 
 /// Thread-protocol and thread-identity count keys that are strictly file-inert (M19).
 ///
-/// Explicitly excludes `Thread#start`, untimed blocking primitives that observe one task's
-/// completion (`invokeAny`, like `anyOf` and the `*Either` registrations, observes none, so it is
-/// listed), and Rule E2's `hotspot: concurrent file access` conflict key (which is a VFS
-/// conflict and sets the epoch).
+/// Skipping an executor callback can omit writes. In particular invokeAny and timed
+/// invokeAll count skipped work here. A supervision-only observation of an executed task
+/// uses the explicit file-inert path at the source, never this shared allow-list.
 fn thread_protocol_file_inert(r: &MethodRef) -> bool {
     match (r.owner.as_str(), r.name.as_str()) {
         (
@@ -370,6 +369,8 @@ fn thread_protocol_file_inert(r: &MethodRef) -> bool {
             | "getContextClassLoader"
             | "getUncaughtExceptionHandler",
         ) => true,
+        ("java/lang/Thread", "getStackTrace") => r.descriptor == "()[Ljava/lang/StackTraceElement;",
+        ("java/lang/Thread", "currentThread") => r.descriptor == "()Ljava/lang/Thread;",
         ("java/lang/Thread", "join") => r.descriptor == "(J)V" || r.descriptor == "(JI)V",
         ("java/util/logging/LogRecord", "getThreadID" | "getLongThreadID") => true,
         ("java/util/concurrent/ForkJoinWorkerThread", "getPool" | "getPoolIndex" | "getClass") => {
@@ -423,10 +424,6 @@ fn thread_protocol_file_inert(r: &MethodRef) -> bool {
             | "acceptEither"
             | "runAfterEither",
         ) => true,
-        ("java/util/concurrent/ExecutorService", "invokeAny") => true,
-        ("java/util/concurrent/ExecutorService", "invokeAll") => {
-            r.descriptor.contains("Ljava/util/concurrent/TimeUnit;")
-        }
         ("java/util/concurrent/ExecutorCompletionService", "take" | "poll") => true,
         (
             "java/util/concurrent/ThreadPoolExecutor"
@@ -1003,6 +1000,16 @@ mod tests {
                 "com/electronwill/nightconfig/core/file/FileConfig",
                 "of",
                 "(Ljava/lang/String;)Lcom/electronwill/nightconfig/core/file/FileConfig;",
+            ),
+            (
+                "java/util/concurrent/ExecutorService",
+                "invokeAny",
+                "(Ljava/util/Collection;)Ljava/lang/Object;",
+            ),
+            (
+                "java/util/concurrent/ExecutorService",
+                "invokeAll",
+                "(Ljava/util/Collection;JLjava/util/concurrent/TimeUnit;)Ljava/util/List;",
             ),
             (
                 "java/util/concurrent/ExecutorService",

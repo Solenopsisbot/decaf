@@ -592,6 +592,7 @@ public final class Entrypoints {
     public static String invoke(String binaryName, String method, int slot) throws Throwable {
         Declaration decl = declarations != null && slot >= 0 && slot < declarations.length
                 ? declarations[slot] : null;
+        if (decl != null) decaf.rt.sandbox.ModThreads.enterFabricPhase(decl.kind());
         decaf.rt.sandbox.ModThreads.pushDispatchOrigin(
                 decl != null ? decl.provider() : null,
                 decl != null ? decl.kind() : "entrypoint");

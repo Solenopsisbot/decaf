@@ -166,7 +166,8 @@ final class Policy {
                 // Decaf's frames (decaf.rt.fabric.Entrypoints, ModThreads wrappers) where real Java
                 // has Knot's and Minecraft's. Throwable#getStackTrace and StackWalker stay the
                 // documented residue (docs/hotspot/fabric.md).
-                case "currentThread", "run", "isInterrupted", "isAlive",
+                case "currentThread" -> Action.MODEL;
+                case "run", "isInterrupted", "isAlive",
                         "holdsLock" -> Action.PASS;
                 default -> Action.COUNT;
             };

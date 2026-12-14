@@ -207,6 +207,7 @@ public final class Bridge {
      * anything else leaves it counted. See {@link #dispatchNameExact}.
      */
     public static void setDispatchSide(String side) {
+        decaf.rt.sandbox.ModThreads.setClientBeforeGame("CLIENT".equals(side));
         dispatchNameExact = "SERVER".equals(side) && Thread.currentThread() == dispatchThread;
     }
 
