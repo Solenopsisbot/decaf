@@ -7,7 +7,7 @@ use horizon_native_java::{
     ClassFile, Host, HostKind, HostRef, MethodRef, NativeError, NativeJar, OperandTier, StdHost,
     Value,
 };
-use jni::objects::{JByteArray, JClass, JObject, JObjectArray, JString, JValue};
+use jni::objects::{JByteArray, JClass, JLongArray, JObject, JObjectArray, JString, JValue};
 use jni::sys::jobject;
 use jni::{JNIEnv, NativeMethod};
 use std::ffi::c_void;
@@ -62,7 +62,7 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: write_console as *mut c_void,
             },
             NativeMethod {
-                name: "count".into(),
+                name: "countNative".into(),
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)I".into(),
                 fn_ptr: count as *mut c_void,
             },
@@ -142,7 +142,7 @@ fn register_mod_threads(env: &mut JNIEnv<'_>) -> Result<(), String> {
             },
             NativeMethod {
                 name: "setTeardownInProgressNative".into(),
-                sig: "(JZ)V".into(),
+                sig: "(JZ[J)V".into(),
                 fn_ptr: mt_set_teardown_in_progress as *mut c_void,
             },
             NativeMethod {
@@ -372,9 +372,22 @@ extern "system" fn mt_set_teardown_in_progress<'l>(
     _: JClass<'l>,
     session_id: i64,
     in_progress: jni::sys::jboolean,
+    targets: JLongArray<'l>,
 ) {
-    native::boundary(&mut env, (), |_| {
-        bridge::set_teardown_in_progress(session_id as u64, in_progress != 0);
+    native::boundary(&mut env, (), |env| {
+        let keys = if targets.is_null() {
+            None
+        } else {
+            let Ok(n) = env.get_array_length(&targets) else {
+                return;
+            };
+            let mut keys = vec![0; n as usize];
+            if env.get_long_array_region(&targets, 0, &mut keys).is_err() {
+                return;
+            }
+            Some(keys.into_iter().map(|key| key as u64).collect())
+        };
+        bridge::set_teardown_in_progress(session_id as u64, in_progress != 0, keys);
     });
 }
 
@@ -509,7 +522,7 @@ extern "system" fn option_allowed<'l>(
 }
 
 extern "system" fn log_refusal(mut env: JNIEnv<'_>, _: JClass<'_>, what: JString<'_>) {
-    native::boundary(&mut env, (), |env| {
+    bridge::worker_boundary(&mut env, (), |env| {
         if let Ok(text) = env.get_string(&what) {
             bridge::log_refusal(text.into());
         }
@@ -517,7 +530,7 @@ extern "system" fn log_refusal(mut env: JNIEnv<'_>, _: JClass<'_>, what: JString
 }
 
 extern "system" fn log_raised(mut env: JNIEnv<'_>, _: JClass<'_>, what: JString<'_>) {
-    native::boundary(&mut env, (), |env| {
+    bridge::worker_boundary(&mut env, (), |env| {
         if let Ok(text) = env.get_string(&what) {
             bridge::log_raised(text.into());
         }
@@ -550,29 +563,15 @@ fn with_context<R>(env: &mut JNIEnv<'_>, f: impl FnOnce(&mut bridge::State) -> R
     }
 }
 
-/// [`with_model`] for `ExecContext`-admitted count natives (`Boundary.count`, Stage 1 B8).
-fn with_context_model<R>(
-    env: &mut JNIEnv<'_>,
-    f: impl FnOnce(&mut bridge::State) -> R,
-) -> Option<R> {
-    match bridge::try_with_context_model(f) {
-        Ok(value) => Some(value),
-        Err(fail) => {
-            bridge::reject(env, fail);
-            None
-        }
-    }
-}
-
 extern "system" fn refusal_count(mut env: JNIEnv<'_>, _: JClass<'_>) -> i32 {
-    native::boundary(&mut env, 0, |env| {
+    bridge::worker_boundary(&mut env, 0, |env| {
         let exec_ctx = bridge::current_exec_context();
         with_context(env, |s| s.context_refusal_count(exec_ctx) as i32).unwrap_or(0)
     })
 }
 
 extern "system" fn refusal_at(mut env: JNIEnv<'_>, _: JClass<'_>, index: i32) -> jni::sys::jstring {
-    native::boundary(&mut env, std::ptr::null_mut(), |env| {
+    bridge::worker_boundary(&mut env, std::ptr::null_mut(), |env| {
         if index < 0 {
             return std::ptr::null_mut();
         }
@@ -599,7 +598,7 @@ fn member(
 }
 
 extern "system" fn write_console<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, text: JString<'l>) {
-    native::boundary(&mut env, (), |env| {
+    bridge::worker_boundary(&mut env, (), |env| {
         if let Ok(text) = env.get_string(&text) {
             let text = String::from(text);
             // Admits dispatch and bound supervised workers of the active session; unbound
@@ -618,11 +617,11 @@ extern "system" fn count<'l>(
     tier: i32,
 ) -> i32 {
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
-    let out = native::boundary(&mut env, 0, |env| {
+    let out = bridge::worker_boundary(&mut env, 0, |env| {
         let Ok(call) = member(env, owner, name, desc) else {
             return 0;
         };
-        let Some(answer) = with_context_model(env, |s| {
+        let answer = match bridge::try_with_context_model(|s| {
             let answer = s.host().unknown_operand_call(&call);
             bridge::attribute_member(s, &call);
             // Review round 5 (`io_epoch.rs`): every counted call sets the epoch unless its
@@ -631,8 +630,14 @@ extern "system" fn count<'l>(
             s.model_context()
                 .note_counted_call(&call, OperandTier::from_wire(tier));
             answer
-        }) else {
-            return 0;
+        }) {
+            Ok(answer) => answer,
+            // Boundary.LATE_COUNT. No placeholder is available after seal.
+            Err(bridge::Fail::Inactive) if bridge::record_late_member(&call) => return -2,
+            Err(fail) => {
+                bridge::reject(env, fail);
+                return 0;
+            }
         };
         match answer {
             // #705: the session's host answers a counted reference call with its

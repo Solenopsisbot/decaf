@@ -94,7 +94,7 @@ public final class ModThreads {
             long sessionId, String[] modIds, String owner, String name, String desc,
             boolean fileInert);
 
-    private static native void setTeardownInProgressNative(long sessionId, boolean inProgress);
+    private static native void setTeardownInProgressNative(long sessionId, boolean inProgress, long[] targets);
 
     private static native void markJvmPoisonedNative(String reason);
 
@@ -126,6 +126,11 @@ public final class ModThreads {
     private static boolean accepting;
     private static long closeDeadline;
     private static int admissions;
+    // A ThreadPoolExecutor calls its factory before rechecking shutdown.
+    // Keep candidates strong only until that particular execute() returns.
+    private record Candidate(Thread thread, PoolWorker record) {}
+    private record Submission(TrackedTask task, Submission previous, List<Candidate> candidates) {}
+    private static final ThreadLocal<Submission> SUBMISSION = new ThreadLocal<>();
     private static final AtomicLong NEXT_THREAD_KEY = new AtomicLong(1L);
     private static final AtomicLong NEXT_TASK_ID = new AtomicLong(1L);
     private static final AtomicInteger MOD_REQUESTED_STARTS = new AtomicInteger(0);
@@ -1482,7 +1487,7 @@ public final class ModThreads {
                     owner, name, desc, true);
             return;
         }
-        Boundary.count(owner, name, desc, Boundary.OTHER);
+        Boundary.countNative(owner, name, desc, Boundary.OTHER);
     }
 
     private static String countStringPlaceholder(String owner, String name, String desc) {
@@ -1566,17 +1571,29 @@ public final class ModThreads {
         };
     }
 
+    // A factory can run user code before it invokes our wrapped runnable.
+    // Called only from a worker-admissible native on an unbound JVM thread.
+    // Never manufacture an identity for a foreign thread or an unstarted tag.
+    private static void bindTaggedWorker() {
+        ThreadTag tag;
+        synchronized (STATE_LOCK) {
+            tag = THREAD_TAGS.get(Thread.currentThread());
+        }
+        if (tag != null && tag.poolWorker) tryBindWorker(tag);
+    }
+
+    private static boolean tryBindWorker(ThreadTag tag) {
+        if (!tag.bound) {
+            tag.bound = bindWorkerNative(tag.sessionId, tag.threadKey,
+                    tag.origin.modIdsArray(), tag.origin.stage(), Thread.currentThread().getName());
+        }
+        return tag.bound;
+    }
+
     private static void ensureWorkerBound(ThreadTag tag) {
-        if (tag == null || tag.bound) return;
-        if (!bindWorkerNative(
-                tag.sessionId,
-                tag.threadKey,
-                tag.origin.modIdsArray(),
-                tag.origin.stage(),
-                Thread.currentThread().getName())) {
+        if (tag != null && !tryBindWorker(tag)) {
             throw new Refused("worker already belongs to a different execution context");
         }
-        tag.bound = true;
     }
 
     // ---- Factory wrapping & commonPool substitute (B2'a, B2'b, B5, m8, m9, m19) -------------
@@ -1606,6 +1623,11 @@ public final class ModThreads {
                 tag.poolWorker = true;
 
                 Runnable guarded = () -> {
+                    ThreadTag actualTag;
+                    synchronized (STATE_LOCK) {
+                        actualTag = THREAD_TAGS.get(Thread.currentThread());
+                    }
+                    if (actualTag != tag) throw new Refused("pool command outside its factory worker");
                     ensureWorkerBound(tag);
                     r.run();
                     tag.exit = WorkerExit.snapshot(tag);
@@ -1616,6 +1638,13 @@ public final class ModThreads {
                     return null;
                 }
                 synchronized (STATE_LOCK) {
+                    // Never enroll a foreign thread returned already running
+                    // or terminated. Retain the missing marker for close and
+                    // let the executor handle the malformed factory result.
+                    if (t.isAlive() || t.getThreadGroup() == null) {
+                        if (ownerPool != null) ownerPool.workers.add(new PoolWorker(t, tag));
+                        return t;
+                    }
                     // Logical daemon snapshot (m8 — generic, zero Guava reflection):
                     if (!LOGICAL_DAEMON.containsKey(t)) {
                         boolean jvmDaemon = t.isDaemon();
@@ -1628,13 +1657,16 @@ public final class ModThreads {
                     }
                     THREAD_TAGS.put(t, tag);
                     if (ownerPool != null) {
-                        ownerPool.workers.add(new PoolWorker(t, tag));
+                        PoolWorker worker = new PoolWorker(t, tag);
+                        ownerPool.workers.add(worker);
+                        Submission pending = SUBMISSION.get();
+                        if (pending != null && pending.task.pool == ownerPool) {
+                            pending.candidates.add(new Candidate(t, worker));
+                        }
                     }
                 }
                 t.setUncaughtExceptionHandler(makeWorkerUeh());
-                if (t.getState() == Thread.State.NEW) {
-                    t.setDaemon(true);
-                }
+                t.setDaemon(true);
                 return t;
             }
         };
@@ -2085,7 +2117,7 @@ public final class ModThreads {
             appendReason(poisonReasons, "task not joined (" + task.origin.modIds() + ")");
         }
         for (SupervisedPool pool : pools) {
-            boolean idle = poolWorkersSettled(pool, true) && emptyQueue(pool, deadline);
+            boolean idle = poolWorkersSettled(pool, true, deadline) && emptyQueue(pool, deadline);
             pool.quiescent = idle && !unjoined.contains(pool);
             if (!idle) {
                 recordAttributedCountNative(sid, pool.origin.modIdsArray(), "hotspot",
@@ -2144,16 +2176,30 @@ public final class ModThreads {
     }
 
     private static boolean poolWorkersSettled(SupervisedPool pool, boolean certifyExit) {
+        return poolWorkersSettled(pool, certifyExit, 0);
+    }
+
+    private static boolean poolWorkersSettled(SupervisedPool pool, boolean certifyExit, long deadline) {
         for (PoolWorker worker : workers(pool)) {
             Thread w = worker.thread.get();
             if (w != null && w.isAlive()) {
-                if (!trustedPark(w, pool)) return false;
-            } else {
-                if (w != null && w.getThreadGroup() != null) return false; // NEW
-                if (certifyExit && !pool.isForkJoin) {
-                    ThreadTag tag = worker.tag;
-                    if (tag.exit == null || !tag.exit.equals(WorkerExit.snapshot(tag))) return false;
+                // A timed park can expire between isAlive and getStackTrace.
+                // Retry an unstable final sample within the original budget.
+                while (!trustedPark(w, pool) && w.isAlive()) {
+                    if (!certifyExit || deadline == 0 || deadline - System.nanoTime() <= 0) return false;
+                    try {
+                        Thread.sleep(DRAIN_POLL_MS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        return false;
+                    }
                 }
+                if (w.isAlive()) continue;
+            }
+            if (w != null && w.getThreadGroup() != null) return false; // NEW
+            if (certifyExit && !pool.isForkJoin) {
+                ThreadTag tag = worker.tag;
+                if (tag.exit == null || !tag.exit.equals(WorkerExit.snapshot(tag))) return false;
             }
         }
         return true;
@@ -2171,7 +2217,8 @@ public final class ModThreads {
         if (queue.getClass() == LinkedBlockingQueue.class
                 || queue.getClass() == java.util.concurrent.SynchronousQueue.class) return queue.isEmpty();
         try {
-            return runUntil("decaf-queue-check", deadline, queue::isEmpty);
+            return deadline - System.nanoTime() > 0 && runUntil("decaf-queue-check", deadline,
+                    () -> deadline - System.nanoTime() > 0 && queue.isEmpty());
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             return false;
@@ -2235,7 +2282,7 @@ public final class ModThreads {
 
     private static boolean stopPools(List<SupervisedPool> pools, boolean singleLaunch, long deadline)
             throws InterruptedException {
-        if (pools.isEmpty()) return true;
+        if (pools.isEmpty() || (singleLaunch && pools.stream().noneMatch(p -> p.quiescent))) return true;
         // shutdownNow itself can block (custom queue drain/interrupt callbacks).
         // Keep every such operation off the dispatch thread, under one deadline.
         return runUntil("decaf-pool-teardown", deadline, () -> {
@@ -2270,7 +2317,11 @@ public final class ModThreads {
                 return;
             }
         }
-        setTeardownInProgressNative(sessionId, true);
+        // Single launch leaves raw survivors and non-quiescent pools alone.
+        // Only workers actually targeted by shutdown can produce interrupt noise.
+        long[] targets = singleLaunch ? pools.stream().filter(p -> p.quiescent)
+                .flatMap(p -> workers(p).stream()).mapToLong(w -> w.tag.threadKey).toArray() : null;
+        setTeardownInProgressNative(sessionId, true, targets);
         try {
             boolean clean = stopPools(pools, singleLaunch, deadline);
             long left = TimeUnit.NANOSECONDS.toMillis(Math.max(0, deadline - System.nanoTime()));
@@ -2278,7 +2329,7 @@ public final class ModThreads {
                 throw new IllegalStateException("worker shutdown or native drain not certified");
             }
         } finally {
-            setTeardownInProgressNative(sessionId, false);
+            setTeardownInProgressNative(sessionId, false, null);
             synchronized (STATE_LOCK) { releaseSession(); }
         }
     }
@@ -2424,11 +2475,32 @@ public final class ModThreads {
         TrackedTask task = newTrackedTask(origin, List.of(), false, false);
         synchronized (STATE_LOCK) {
             checkAccepting();
+            SUBMISSION.set(new Submission(task, SUBMISSION.get(), new ArrayList<>()));
             admissions++;
             task.pool = pool;
             task.started.set(true);
         }
         return task;
+    }
+
+    private static void endSubmission(TrackedTask task) {
+        Submission pending = SUBMISSION.get();
+        if (pending.previous == null) SUBMISSION.remove();
+        else SUBMISSION.set(pending.previous);
+        synchronized (STATE_LOCK) {
+            admissions--;
+            if (!task.rejected || pending.candidates.isEmpty() || !task.pool.pool.isShutdown()) return;
+            for (Candidate candidate : pending.candidates) {
+                Thread t = candidate.thread;
+                // Both probes are final. Only roll back a definitively NEW
+                // worker, never infer that a missing marker means no start.
+                if (t.isAlive() || t.getThreadGroup() == null) continue;
+                if (THREAD_TAGS.get(t) == candidate.record.tag && task.pool.workers.remove(candidate.record)) {
+                    THREAD_TAGS.remove(t);
+                    HARD_WORKER_COUNT.decrementAndGet();
+                }
+            }
+        }
     }
 
     /** Submit a Runnable/Callable to a supervised ExecutorService for Stage 1 tests (B8, M8, M15, M17). */
@@ -2452,7 +2524,7 @@ public final class ModThreads {
             rollbackSubmission(task);
             throw failure;
         } finally {
-            synchronized (STATE_LOCK) { admissions--; }
+            endSubmission(task);
         }
     }
 
@@ -2486,7 +2558,7 @@ public final class ModThreads {
             rollbackSubmission(task);
             throw failure;
         } finally {
-            synchronized (STATE_LOCK) { admissions--; }
+            endSubmission(task);
         }
     }
 

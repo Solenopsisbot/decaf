@@ -2455,20 +2455,27 @@ public class CountMixin {
 #[test]
 fn worker_reporting_in_cli_and_fabric_start() {
     // The late case poisons its JVM permanently. Keep it in its own process.
-    let late = std::env::var_os("DECAF_REPORT_LATE_WORKER").is_some();
+    let timing = std::env::var("DECAF_REPORT_LATE_WORKER").unwrap_or_default();
+    let late = !timing.is_empty();
     if !late {
-        let status = Command::new("timeout")
-            .arg("45s")
-            .arg(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "worker_reporting_in_cli_and_fabric_start",
-                "--nocapture",
-            ])
-            .env("DECAF_REPORT_LATE_WORKER", "1")
-            .status()
-            .unwrap();
-        assert!(status.success(), "late report: {status}");
+        let mut failed = Vec::new();
+        for when in ["before", "during", "after"] {
+            let status = Command::new("timeout")
+                .arg("45s")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "worker_reporting_in_cli_and_fabric_start",
+                    "--nocapture",
+                ])
+                .env("DECAF_REPORT_LATE_WORKER", when)
+                .status()
+                .unwrap();
+            if !status.success() {
+                failed.push((when, status));
+            }
+        }
+        assert!(failed.is_empty(), "late report: {failed:?}");
     }
     use decaf_hotspot::embed::{FabricLaunch, start_fabric};
     use decaf_hotspot::vm::{Vm, VmConfig};
@@ -2491,19 +2498,33 @@ public class WorkerReport {
         System.setProperty("decaf.threads.test.hooks", "1");
         ModThreads.pushDispatchOrigin("reportmod", "main");
         try {
+            // One genuinely targeted worker alongside the unrelated survivor.
+            var pool = ModThreads.newSupervisedPoolForTest(1, 1, 1, TimeUnit.DAYS, null, null, null, "r/Report");
+            if (!pool.prestartCoreThread()) throw new AssertionError("setup: no pool worker");
             worker = ModThreads.startForTest(() -> {
                 ready.countDown();
                 try {
                     if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("release timeout");
-                } catch (InterruptedException e) { throw new AssertionError(e); }
+                } catch (InterruptedException e) {
+                    new Refused("interrupt-noise");
+                    interrupted = true;
+                    return;
+                }
                 new Refused("late-worker");
             }, "late-worker", "r/Report");
             if (!ready.await(2, TimeUnit.SECONDS)) throw new AssertionError("setup: worker not ready");
         } finally { ModThreads.popDispatchOrigin(); }
     }
-    public static void afterSeal() throws InterruptedException {
-        release.countDown();
+    static volatile boolean interrupted, shutdown;
+    static void poolExit() {
+        new Refused("pool-shutdown-noise");
+        shutdown = true;
+    }
+    public static void afterSeal(boolean interrupt) throws InterruptedException {
+        if (interrupt) worker.interrupt();
+        else release.countDown();
         if (!worker.join(java.time.Duration.ofSeconds(2))) throw new AssertionError("late worker stuck");
+        if (interrupted != interrupt) throw new AssertionError("interrupt mismatch");
     }
 }"#
     } else {
@@ -2531,10 +2552,40 @@ public class WorkerReport {
         write(&work.0.join("WorkerReport.java"), helper),
     ];
     if late {
+        let (anchor, replacement) = match timing.as_str() {
+            "before" => (
+                "        setTeardownInProgressNative(sessionId, true, targets);",
+                "        WorkerReport.afterSeal(false);\n        setTeardownInProgressNative(sessionId, true, targets);",
+            ),
+            "during" => (
+                "            boolean clean = stopPools(pools, singleLaunch, deadline);",
+                "            WorkerReport.afterSeal(!singleLaunch);\n            boolean clean = stopPools(pools, singleLaunch, deadline);",
+            ),
+            "after" => (
+                "            setTeardownInProgressNative(sessionId, false, null);",
+                "            setTeardownInProgressNative(sessionId, false, null);\n            WorkerReport.afterSeal(false);",
+            ),
+            _ => unreachable!(),
+        };
         let threads = include_str!("../java/decaf/rt/sandbox/ModThreads.java").replacen(
-            "        setTeardownInProgressNative(sessionId, true);",
-            "        WorkerReport.afterSeal();\n        setTeardownInProgressNative(sessionId, true);", 1);
-        assert!(threads.contains("WorkerReport.afterSeal();"));
+            anchor,
+            replacement,
+            1,
+        );
+        // Exercise the normal default worker park and shutdown. Inject only
+        // its diagnostic, just before the supervised runnable records exit.
+        let threads = threads.replacen(
+            "tag.exit = WorkerExit.snapshot(tag);",
+            "WorkerReport.poolExit(); tag.exit = WorkerExit.snapshot(tag);",
+            1,
+        ).replacen(
+            "boolean clean = stopPools(pools, singleLaunch, deadline);",
+            "boolean clean = stopPools(pools, singleLaunch, deadline);\n            if (!WorkerReport.shutdown) throw new AssertionError(\"pool did not exit\");",
+            1,
+        );
+        assert!(threads.contains("WorkerReport.afterSeal("));
+        assert!(threads.contains("WorkerReport.poolExit();"));
+        assert!(threads.contains("if (!WorkerReport.shutdown)"));
         sources.push(write(&work.0.join("ModThreads.java"), &threads));
     }
     javac(
@@ -2589,14 +2640,39 @@ public class WorkerReport {
         // SAFETY: all local refs are scoped to this attachment.
         let mut env = unsafe { attachment.raw_env() };
         let (result, _session) = start_fabric(&mut env, &launch).unwrap();
-        assert_eq!(result.failures, failures);
-        assert_eq!(result.bridge_counted, 1);
-        assert_eq!(result.host.unknown_host_call_count(), 2);
+        // During teardown the embedder deliberately interrupts this worker.
+        // Single-launch CLI leaves it alone and must retain its own late failure.
+        let noise = timing == "during";
+        if noise {
+            assert!(result.failures.is_empty(), "{:?}", result.failures);
+        } else {
+            assert_eq!(result.failures, failures);
+        }
+        assert_eq!(result.bridge_counted, usize::from(!noise));
+        assert_eq!(
+            result.host.unknown_host_call_count(),
+            1 + usize::from(!noise)
+        );
         if let Some(census) = census {
-            let expected = result.host.unknown_host_calls();
+            let expected = [
+                (
+                    "bridge: hotspot: late mod-thread event: late-worker".to_string(),
+                    1,
+                ),
+                ("hotspot#mod thread outlived session()V".to_string(), 1),
+            ];
+            let embedded = result.host.unknown_host_calls();
+            assert_eq!(embedded, expected[usize::from(noise)..]);
             eprintln!(
-                "late reports: CLI {} / {}, facts {} / {}, embed {expected:?}",
-                cli["verdict"], cli["unknown_host_call_count"], census["verdict"], census["reason"]
+                "report {timing} cli={} late={} keys={} failed={} facts={} reason={} embed={} keys={embedded:?} failed={:?}",
+                cli["verdict"],
+                cli["late_mod_thread_events"],
+                cli["unknown_host_calls"],
+                cli["failed"],
+                census["verdict"],
+                census["reason"],
+                result.bridge_counted,
+                result.failures
             );
             assert_eq!(cli["late_mod_thread_events"], 1, "{cli}");
             assert_eq!(cli["failed"], json!(failures), "{cli}");

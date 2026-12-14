@@ -231,6 +231,9 @@ pub struct SessionLedger {
     retired: bool,
     supervision_error: Option<String>,
     pub teardown_in_progress: bool,
+    // None covers the entire multi-session interval. CLI targets only workers
+    // of the quiescent pools it is shutting down, even inside a task window.
+    teardown_targets: Option<HashSet<u64>>,
     /// Per-execution-context refusal windows read by `Boundary.refusalCount()` / `refusalAt(int)` (B8).
     pub context_refusals: HashMap<ExecContextId, Vec<String>>,
     /// Per-execution-context counted-call totals read by `Counted.total()` (B8).
@@ -252,6 +255,17 @@ pub struct SessionLedger {
 }
 
 impl SessionLedger {
+    fn teardown_diagnostic(&self) -> bool {
+        self.teardown_in_progress
+            && self.teardown_targets.as_ref().is_none_or(|targets| {
+                WORKER_BINDING.with(|slot| {
+                    slot.borrow().as_ref().is_some_and(|b| {
+                        b.session_id == self.session_id && targets.contains(&b.thread_key)
+                    })
+                })
+            })
+    }
+
     fn new(session_id: u64) -> Self {
         Self {
             session_id,
@@ -262,6 +276,7 @@ impl SessionLedger {
             retired: false,
             supervision_error: None,
             teardown_in_progress: false,
+            teardown_targets: None,
             context_refusals: HashMap::new(),
             context_counted: HashMap::new(),
             off_thread_refusals: Vec::new(),
@@ -1035,6 +1050,23 @@ pub fn record_attributed_count(
             return;
         }
     }
+    record_late_count(session_id, mod_ids, key);
+}
+
+/// The activity probe in Java is only advisory. If sealing wins admission
+/// while a tagged count is in flight, preserve the member and original owner.
+pub(crate) fn record_late_member(call: &MethodRef) -> bool {
+    let Some((sid, mods, _, _)) = off_dispatch_origin() else {
+        return false;
+    };
+    record_late_count(
+        sid,
+        mods,
+        format!("{}#{}{}", call.owner, call.name, call.descriptor),
+    )
+}
+
+fn record_late_count(session_id: u64, mod_ids: Vec<String>, key: String) -> bool {
     if let Some(ledger) = ledger_for_session(session_id) {
         let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
         *l.off_thread_counts
@@ -1047,21 +1079,22 @@ pub fn record_attributed_count(
             reason: format!("count: {key}"),
             post_close: true,
         };
-        if l.teardown_in_progress {
+        if l.teardown_diagnostic() {
             l.teardown_diagnostics.push(event);
         } else {
             l.late_events.push(event);
         }
+        return true;
     }
+    false
 }
 
 /// Mark cooperative teardown in progress on `session_id`'s durable ledger (m6).
-pub fn set_teardown_in_progress(session_id: u64, in_progress: bool) {
+pub fn set_teardown_in_progress(session_id: u64, in_progress: bool, targets: Option<HashSet<u64>>) {
     if let Some(ledger) = ledger_for_session(session_id) {
-        ledger
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .teardown_in_progress = in_progress;
+        let mut ledger = ledger.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.teardown_targets = targets;
+        ledger.teardown_in_progress = in_progress;
     }
 }
 
@@ -1142,6 +1175,32 @@ fn check_thread() -> Result<(), Fail> {
 fn context_matches(sid: u64) -> bool {
     WORKER_BINDING.with(|w| w.borrow().as_ref().is_none_or(|b| b.session_id == sid))
         && TASK_WINDOW_STACK.with(|s| s.borrow().iter().all(|frame| frame.session_id == sid))
+}
+
+/// Keep the usual native admission ticket across lazy binding and the call.
+/// Only an unbound outside thread needs the trusted Java identity lookup.
+/// The lookup runs before borrowing STATE. A missing tag grants no access.
+pub(crate) fn worker_boundary<'l, T: Copy>(
+    env: &mut JNIEnv<'l>,
+    fallback: T,
+    body: impl FnOnce(&mut JNIEnv<'l>) -> T,
+) -> T {
+    decaf_hotspot::native::boundary(env, fallback, |env| {
+        if THREAD_CONTEXT.get() == ThreadContext::Outside
+            && WORKER_BINDING.with(|slot| slot.borrow().is_none())
+            && env
+                .call_static_method(
+                    "decaf/rt/sandbox/ModThreads",
+                    "bindTaggedWorker",
+                    "()V",
+                    &[],
+                )
+                .is_err()
+        {
+            return fallback;
+        }
+        body(env)
+    })
 }
 
 fn check_context_admitted() -> Result<(), Fail> {
@@ -1353,7 +1412,7 @@ fn log_diagnostic(text: String, counted: bool) {
                     reason: text.clone(),
                     post_close: false,
                 };
-                if l.teardown_in_progress {
+                if l.teardown_diagnostic() {
                     l.teardown_diagnostics.push(event);
                 } else {
                     l.off_thread_refusals.push(event);
@@ -1377,7 +1436,7 @@ fn log_diagnostic(text: String, counted: bool) {
                     reason: text,
                     post_close: l.closed,
                 };
-                if l.teardown_in_progress {
+                if l.teardown_diagnostic() {
                     l.teardown_diagnostics.push(event);
                 } else {
                     l.late_events.push(event);
@@ -6746,7 +6805,7 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
                 reason: message.to_owned(),
                 post_close: l.closed,
             };
-            if l.teardown_in_progress {
+            if l.teardown_diagnostic() {
                 l.teardown_diagnostics.push(event);
             } else {
                 if l.closed {

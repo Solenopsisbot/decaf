@@ -233,6 +233,118 @@ public final class WorkerExitProbe {
     static boolean delayBinding;
     static volatile boolean ran, imported, queueChecked;
     static volatile Future<Integer> observed;
+    static volatile boolean race, watchdog;
+    static final CountDownLatch queryDone = new CountDownLatch(1), secondQuery = new CountDownLatch(1);
+    static ThreadPoolExecutor retiring;
+    static WeakReference<Thread> candidate;
+
+    static void beforeCount() {
+        if (race) pause();
+    }
+
+    static void retire(Thread t) {
+        if (retiring == null) return;
+        retiring.shutdown();
+        try {
+            if (!t.join(java.time.Duration.ofSeconds(2))) throw new AssertionError("setup: failed to retire");
+        } catch (InterruptedException e) { throw new AssertionError(e); }
+    }
+
+    static void reject(String mode) throws Exception {
+        var made = new CountDownLatch(1);
+        var closed = new CountDownLatch(1);
+        var pool = ModThreads.newSupervisedPoolForTest(1, 1, 10, TimeUnit.SECONDS, null, r -> {
+            Thread t = new Thread(r);
+            candidate = new WeakReference<>(t);
+            if (mode.equals("reject-held")) raw = t;
+            made.countDown();
+            try {
+                if (!closed.await(2, TimeUnit.SECONDS)) throw new AssertionError("setup: shutdown missed");
+            } catch (InterruptedException e) { throw new AssertionError(e); }
+            return t;
+        }, null, "pool/Main");
+        Thread closer = ModThreads.startForTest(() -> {
+            try {
+                if (!made.await(2, TimeUnit.SECONDS)) throw new AssertionError("setup: factory not reached");
+                pool.shutdown();
+            } catch (InterruptedException e) { throw new AssertionError(e); }
+            finally { closed.countDown(); }
+        }, "closer", "pool/Main");
+        try {
+            ModThreads.submitForTest(pool, () -> { ran = true; return 42; }, "task/Main");
+            throw new AssertionError("setup: expected rejection");
+        } catch (RejectedExecutionException expected) {}
+        ModThreads.joinForTest(closer);
+        if (ran || !pool.getQueue().isEmpty() || !pool.isTerminated()
+                || (raw != null && raw.getState() != Thread.State.NEW)) throw new AssertionError("setup: active pool");
+    }
+
+    static WeakReference<Thread> rejectedAfterStart() throws Exception {
+        // A broken factory returns a live foreign thread as shutdown wins.
+        // It must not gain the pool identity. Rejection and collection must
+        // not turn this worker without an exit marker into a clean exit.
+        var pool = new AtomicReference<ThreadPoolExecutor>();
+        ThreadFactory factory = command -> {
+            Thread t = new Thread(() -> {
+                pause();
+                try { Boundary.refusalCount(); }
+                catch (Refused expected) { ran = true; }
+            });
+            candidate = new WeakReference<>(t);
+            t.start();
+            try {
+                if (!held.await(2, TimeUnit.SECONDS)) throw new AssertionError("setup: worker not running");
+            } catch (InterruptedException e) { throw new AssertionError(e); }
+            pool.get().shutdown();
+            return t;
+        };
+        pool.set(ModThreads.newSupervisedPoolForTest(1, 1, 10, TimeUnit.SECONDS, null, factory, null, "pool/Main"));
+        try {
+            ModThreads.submitForTest(pool.get(), () -> 42, "task/Main");
+            throw new AssertionError("setup: expected rejection");
+        } catch (RejectedExecutionException expected) {
+            Thread t = candidate.get();
+            release.countDown();
+            if (t == null || !t.join(java.time.Duration.ofSeconds(2)) || !pool.get().isTerminated())
+                throw new AssertionError("setup: missing terminated worker");
+        }
+        return candidate;
+    }
+
+    static void checkQueue(String mode) {
+        Thread dispatch = Thread.currentThread();
+        for (int i=0; i<(mode.equals("query-held") ? 2 : 1); i++) {
+            boolean second = i == 1;
+            var q = new LinkedBlockingQueue<Runnable>() {
+                @Override public boolean isEmpty() {
+                    if (Thread.currentThread() == dispatch) throw new AssertionError("query on dispatch");
+                    if (second) { secondQuery.countDown(); return true; }
+                    if (mode.equals("query-throw")) {
+                        queueChecked = true;
+                        queryDone.countDown();
+                        throw new IllegalStateException("queue query");
+                    }
+                    synchronized (Thread.currentThread()) {
+                        queueChecked = true;
+                        try { watchdog = !release.await(3, TimeUnit.SECONDS); }
+                        catch (InterruptedException e) { throw new AssertionError(e); }
+                        finally { queryDone.countDown(); }
+                    }
+                    return true;
+                }
+            };
+            ModThreads.newSupervisedPoolForTest(0, 1, 20, TimeUnit.SECONDS, q, null, null, "pool/Main");
+        }
+    }
+
+    static boolean releaseQueue() throws Exception {
+        release.countDown();
+        boolean done = queryDone.await(1, TimeUnit.SECONDS);
+        boolean second = secondQuery.await(100, TimeUnit.MILLISECONDS);
+        System.err.println("queue checked=" + queueChecked + " done=" + done
+                + " watchdog=" + watchdog + " second=" + second);
+        return queueChecked && done && !second && !watchdog;
+    }
 
     public static void beforeBind() {
         if (!delayBinding) return;
@@ -251,11 +363,25 @@ public final class WorkerExitProbe {
         ThreadFactory factory = r -> {
             if (mode.equals("queued")) return null;
             Thread t = new Thread(() -> {
+                if (mode.equals("head-refusal")) new Refused("factory-head");
+                if (mode.equals("head-total") || mode.equals("head-window")) {
+                    try {
+                        ran = mode.equals("head-total") ? decaf.rt.mixin.Counted.total() == 0
+                                : Boundary.refusalCount() == 0;
+                    } catch (Refused denied) { /* still run the command */ }
+                }
+                if (mode.equals("head-count")) {
+                    try { Boundary.count("java/lang/Thread", "isDaemon", "()Z", Boundary.OTHER); }
+                    catch (Refused denied) { /* still allow the task to run */ }
+                }
                 r.run();
                 if (mode.equals("gc-refusal")) new Refused("factory-tail");
                 if (mode.equals("gc-count")) ModThreads.countThreadProtocol("java/lang/Thread", "isDaemon", "()Z");
                 if (mode.startsWith("import")) {
-                    try { imported = ModThreads.getForTest(observed) == 42; }
+                    try {
+                        imported = ModThreads.getForTest(observed) == 42;
+                        if (mode.equals("import-equal")) new Refused("same-text");
+                    }
                     catch (Exception e) { throw new AssertionError(e); }
                 }
             });
@@ -267,6 +393,7 @@ public final class WorkerExitProbe {
         ModThreads.pushDispatchOrigin("submitter", "main");
         try {
             observed = ModThreads.submitForTest(pool, () -> {
+                if (mode.equals("import-refusal") || mode.equals("import-equal")) new Refused("same-text");
                 if (mode.equals("import-count")) ModThreads.countThreadProtocol("java/lang/Thread", "isDaemon", "()Z");
                 return 42;
             }, "task/Main");
@@ -289,6 +416,29 @@ public final class WorkerExitProbe {
     public static void setup(String mode) throws Exception {
         ModThreads.pushDispatchOrigin("pool-owner", "main");
         try {
+            if (mode.startsWith("query-")) { checkQueue(mode); return; }
+            if (mode.equals("park-exit")) {
+                retiring = ModThreads.newSupervisedPoolForTest(0, 1, 20, TimeUnit.SECONDS,
+                        null, null, null, "pool/Main");
+                if (ModThreads.getForTest(ModThreads.submitForTest(retiring, () -> 42, "task/Main")) != 42)
+                    throw new AssertionError("setup: wrong result");
+                return;
+            }
+            if (mode.equals("late-head")) {
+                var pool = ModThreads.newSupervisedPoolForTest(1, 1, 20, TimeUnit.SECONDS, null, r -> {
+                    raw = new Thread(() -> {
+                        pause();
+                        new Refused("late-factory-head");
+                        ran = true;
+                        r.run();
+                    });
+                    return raw;
+                }, null, "pool/Main");
+                if (!pool.prestartCoreThread() || !held.await(2, TimeUnit.SECONDS))
+                    throw new AssertionError("setup: factory preamble not reached");
+                pool.shutdown();
+                return;
+            }
             if (mode.equals("queue-check")) {
                 Thread dispatch = Thread.currentThread();
                 var queue = new LinkedBlockingQueue<Runnable>() {
@@ -302,19 +452,29 @@ public final class WorkerExitProbe {
                         queue, null, null, "pool/Main");
                 return;
             }
-            if (mode.equals("late-bind") || mode.equals("sealed")) {
+            race = mode.startsWith("seal-");
+            if (mode.equals("late-bind") || mode.equals("sealed") || race) {
                 delayBinding = mode.equals("late-bind");
                 raw = ModThreads.startForTest(() -> {
-                    if (!delayBinding) pause();
-                    ran = true;
+                    if (!delayBinding && !race) pause();
                     if (delayBinding) new Refused("late-bind-body");
-                    else ModThreads.countThreadProtocol("java/lang/Thread", "isDaemon", "()Z");
+                    else if (mode.equals("seal-string")) {
+                        try { ModThreads.getName(new Thread()); return; }
+                        catch (Refused expected) {
+                            ran = expected.getMessage().contains("getName");
+                            return;
+                        }
+                    } else ModThreads.countThreadProtocol("java/lang/Thread", "isDaemon", "()Z");
+                    ran = true;
                 }, "delayed-worker", "pool/Main");
                 if (!held.await(2,TimeUnit.SECONDS)) throw new AssertionError("setup: no worker signal");
                 return;
             }
-            WeakReference<Thread> worker = runPool(mode);
-            if (mode.startsWith("gc-")) {
+            WeakReference<Thread> worker;
+            if (mode.startsWith("reject-")) { reject(mode); worker = candidate; }
+            else if (mode.equals("gc-missing")) worker = rejectedAfterStart();
+            else worker = runPool(mode);
+            if (mode.startsWith("gc-") || mode.equals("reject-gc")) {
                 long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(3);
                 while (!worker.refersTo(null) && System.nanoTime()<end) {
                     System.gc();
@@ -343,14 +503,31 @@ fn worker_evidence_and_late_attribution() {
         "decaf/rt/sandbox/WorkerExitProbe.java",
         EXIT_PROBE,
     );
-    // Instrument only this fixture's trusted copy to pause the raw runner
-    // immediately before its first native binding.
+    // Pause only the trusted fixture copy, immediately before raw binding,
+    // between the activity probe and count, or after the final isAlive check.
     let threads = include_str!("../java/decaf/rt/sandbox/ModThreads.java").replacen(
         "Runnable runner = () -> {\n            ensureWorkerBound(tag);",
         "Runnable runner = () -> {\n            WorkerExitProbe.beforeBind();\n            ensureWorkerBound(tag);",
         1,
     );
     assert!(threads.contains("WorkerExitProbe.beforeBind();"));
+    let threads = threads.replacen(
+        "return (String) Boundary.counted(owner, name, desc, String.class);",
+        "WorkerExitProbe.beforeCount();\n        return (String) Boundary.counted(owner, name, desc, String.class);",
+        1,
+    );
+    let threads = threads.replacen(
+        "Boundary.countNative(owner, name, desc, Boundary.OTHER);",
+        "WorkerExitProbe.beforeCount();\n        Boundary.countNative(owner, name, desc, Boundary.OTHER);",
+        1,
+    );
+    let threads = threads.replacen(
+        "while (!trustedPark(w, pool) && w.isAlive())",
+        "if (certifyExit) WorkerExitProbe.retire(w);\n                while (!trustedPark(w, pool) && w.isAlive())",
+        1,
+    );
+    assert_eq!(threads.matches("WorkerExitProbe.beforeCount();").count(), 2);
+    assert!(threads.contains("WorkerExitProbe.retire(w)"));
     let java = dir.path().join("ModThreads.java");
     std::fs::write(&java, threads).unwrap();
     assert!(
@@ -366,6 +543,21 @@ fn worker_evidence_and_late_attribution() {
     );
     let mut failures = vec![];
     for mode in [
+        "reject-held",
+        "reject-gc",
+        "gc-missing",
+        "head-total",
+        "head-window",
+        "head-refusal",
+        "head-count",
+        "late-head",
+        "seal-race",
+        "seal-string",
+        "import-refusal",
+        "import-equal",
+        "park-exit",
+        "query-throw",
+        "query-held",
         "gc-refusal",
         "gc-count",
         "gc-clean",
@@ -409,6 +601,7 @@ fn worker_evidence(mode: &str) {
         // SAFETY: all locals stay on this attachment.
         let mut env = unsafe { attachment.raw_env() };
         s1::register_sandbox(&mut env).unwrap();
+        s1::register_mixin(&mut env).unwrap();
         s1::scope(&mut env, |env| {
             let installation = s1::try_install_empty()?;
             let sid = s1::active_session_id();
@@ -422,7 +615,28 @@ fn worker_evidence(mode: &str) {
             .map_err(|_| format!("setup {mode}: {}", s1::java_error(env)))?;
             eprintln!("setup {mode} ready");
             installation.set_start_deadline(Instant::now() + Duration::from_secs(1));
+            if matches!(mode, "head-window" | "head-total" | "gc-missing") {
+                assert!(
+                    env.get_static_field(PROBE_CLASS, "ran", "Z")
+                        .unwrap()
+                        .z()
+                        .unwrap(),
+                    "{mode} wrong native admission"
+                );
+            }
+            let start = Instant::now();
             let reason = s1::finish_window(env)?;
+            let drain = start.elapsed();
+            if mode.starts_with("query-") {
+                let ok = env
+                    .call_static_method(PROBE_CLASS, "releaseQueue", "()Z", &[])
+                    .and_then(|v| v.z())
+                    .map_err(|_| s1::java_error(env))?;
+                assert!(
+                    ok,
+                    "{mode}: query did not run, waited for watchdog or launched after deadline"
+                );
+            }
             if mode == "queue-check" {
                 assert!(
                     env.get_static_field(PROBE_CLASS, "queueChecked", "Z")
@@ -431,49 +645,86 @@ fn worker_evidence(mode: &str) {
                         .unwrap()
                 );
             }
-            let raw = matches!(mode, "late-bind" | "sealed");
+            let sealed = matches!(mode, "sealed" | "seal-race" | "seal-string");
+            let raw = sealed || matches!(mode, "late-bind" | "late-head");
             let resume = |env: &mut jni::JNIEnv| {
                 env.call_static_method(PROBE_CLASS, "resume", "()Z", &[])
                     .and_then(|v| v.z())
                     .map_err(|_| s1::java_error(env))
             };
-            if mode == "sealed" {
+            if sealed {
                 s1::seal_empty_report()?;
-                assert!(resume(env)?);
             }
+            let before_close = !sealed || resume(env)?;
             let (counts, refusals, outside, _) = s1::close_empty_session()?;
-            let ran = mode != "late-bind" || resume(env)?;
+            let resumed = before_close && (sealed || !raw || resume(env)?);
             let late = s1::late_events_for(sid);
             let charges = s1::off_thread_counts_for(sid);
-            s1::teardown_threads(env, sid, false)?;
+            let diagnostics = s1::off_thread_refusals_for(sid);
+            let single = mode.starts_with("query-") || mode == "late-head";
+            let teardown = s1::teardown_threads(env, sid, single);
             drop(installation);
             let reuse = s1::try_install_empty();
             eprintln!(
-                "{mode} ran={ran} counts={counts} refusals={refusals} outside={outside} \
-                charges={charges:?} late={late:?} reuse={}",
+                "{mode} drain={drain:?} resumed={resumed} counts={counts} refusals={refusals} outside={outside} \
+                charges={charges:?} diagnostics={diagnostics:?} late={late:?} reuse={}",
                 reuse.is_ok()
             );
-            let dirty = raw || matches!(mode, "gc-refusal" | "gc-count" | "queued");
+            if mode.starts_with("reject-") || mode == "park-exit" {
+                assert!(
+                    drain < Duration::from_millis(800),
+                    "unexpected drain: {mode} {reason:?}"
+                );
+            }
+            let dirty = raw
+                || mode.starts_with("query-")
+                || matches!(mode, "gc-refusal" | "gc-count" | "gc-missing" | "queued" | "import-equal");
             assert_eq!(reason.is_some(), dirty, "{mode}: {reason:?}");
             assert_eq!(s1::jvm_poisoned().is_some(), dirty);
             assert_eq!(reuse.is_err(), dirty);
             if let Err(why) = reuse {
                 assert!(why.contains("JVM poisoned"), "{why}");
             }
-            let expected_count = usize::from(dirty) + usize::from(mode.ends_with("-count"));
+            let owners = usize::from(dirty) + usize::from(mode == "query-held");
+            let expected_count = owners + usize::from(mode.ends_with("-count"));
+            let expected_refusals = match mode {
+                "head-refusal" | "gc-refusal" | "import-refusal" => 1,
+                "import-equal" => 2,
+                _ => 0,
+            };
+            assert_eq!(
+                diagnostics.len(),
+                expected_refusals,
+                "{mode}: {diagnostics:?}"
+            );
+            for (i, event) in diagnostics.iter().enumerate() {
+                let owner = if mode.starts_with("import-") && i == 0 {
+                    "submitter"
+                } else {
+                    "pool-owner"
+                };
+                let reason = match mode {
+                    "head-refusal" => "factory-head",
+                    "gc-refusal" => "factory-tail",
+                    _ => "same-text",
+                };
+                assert_eq!(event.mod_ids, [owner]);
+                assert_eq!(event.stage, "main");
+                assert_eq!(event.reason, reason);
+            }
             assert_eq!(
                 (counts, refusals, outside),
-                (expected_count, usize::from(mode == "gc-refusal"), 0)
+                (expected_count, expected_refusals, usize::from(mode=="gc-missing"))
             );
             let mut expected = vec![];
             if dirty {
                 expected.push((
                     vec!["pool-owner".to_string()],
                     "hotspot#mod thread outlived session()V".to_string(),
-                    1,
+                    owners,
                 ));
             }
-            if mode.ends_with("-count") || mode == "sealed" {
+            if mode.ends_with("-count") || sealed {
                 let owner = if mode == "import-count" {
                     "submitter"
                 } else {
@@ -481,23 +732,30 @@ fn worker_evidence(mode: &str) {
                 };
                 expected.push((
                     vec![owner.to_string()],
-                    "java/lang/Thread#isDaemon()Z".to_string(),
+                    if mode == "seal-string" {
+                        "java/lang/Thread#getName()Ljava/lang/String;"
+                    } else {
+                        "java/lang/Thread#isDaemon()Z"
+                    }
+                    .to_string(),
                     1,
                 ));
             }
             expected.sort();
             assert_eq!(charges, expected);
-            assert!(ran);
+            assert!(resumed);
             assert_eq!(late.len(), usize::from(raw));
             if raw {
                 assert_eq!(late[0].mod_ids, ["pool-owner"]);
-                let key = if mode == "late-bind" {
-                    "late-bind-body"
-                } else {
-                    "count: java/lang/Thread#isDaemon()Z"
+                let key = match mode {
+                    "late-bind" => "late-bind-body",
+                    "late-head" => "late-factory-head",
+                    "seal-string" => "count: java/lang/Thread#getName()Ljava/lang/String;",
+                    _ => "count: java/lang/Thread#isDaemon()Z",
                 };
                 assert_eq!(late[0].reason, key);
             }
+            teardown?;
             Ok(())
         })
         .unwrap();

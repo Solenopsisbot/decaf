@@ -48,9 +48,21 @@ through classification even if the JVM collects the worker. New factory
 effects invalidate the marker and incur a pool-owner charge. Effects imported
 by observing an already completed task are excluded.
 
+The trusted submit and async hooks retain factory results until the submitting
+call returns. If shutdown rejects a submission, they discard its provisional
+worker registration only after verifying the same thread is still NEW. A
+started worker with no return marker still prevents reuse. This rollback
+only covers synchronous factory calls made as part of that submission.
+A tagged factory worker can use the count, refusal and console natives before
+entering the pool runnable. The first such call looks up the current thread
+by identity and binds its original session and pool owner. A foreign thread
+without a tag gains no access.
+
 Queues must be physically empty, including cancelled entries. A custom queue
 or a queue with a potentially contended lock is queried on a daemon under
-the shared deadline. A failed or blocked query cannot certify reuse. This is
+the shared deadline. A failed or blocked query cannot certify reuse. Once
+the budget expires, no further queue helper is started. A worker leaving
+a timed park may still prove clean exit within that same budget. This is
 a snapshot and assumes a truthful queue implementation. Fork/join counts
 are the JDK's estimates. The supervisor also checks worker parks and joins.
 
@@ -84,6 +96,12 @@ partial unless the report was already refused. Later events remain in the
 durable ledger and cannot amend an already returned report. A raw runner
 starting its body after close can still bind to that ledger for reporting.
 Model access requires the matching active session and an unsealed report.
+If sealing wins a race with a tagged count, the native records the original
+member in the late ledger. A request for a result then raises an already
+counted refusal. In the CLI only workers in pools selected for shutdown
+produce teardown diagnostics. Raw survivors and skipped pools still report
+late events. Multi-session teardown treats the full interrupt interval as
+diagnostic.
 
 The Fabric CLI sends owned JSON to the process main thread before the JVM
 owner detaches. Detach may need the dispatch thread's public monitor. Once

@@ -78,7 +78,16 @@ public final class Boundary {
      * file-inert allow-list at {@code tier}, the richest of its receiver and operands
      * ({@link #operandTier}).
      */
-    static native int count(String owner, String name, String desc, int tier);
+    static int count(String owner, String name, String desc, int tier) {
+        int shape = countNative(owner, name, desc, tier);
+        if (shape == LATE_COUNT) throw decaf.rt.Refused.alreadyCounted(owner + "#" + name + desc + ": post-close count");
+        return shape;
+    }
+
+    // Only a supervision operation with no host result can ignore a late
+    // shape. Every other caller must refuse instead of fabricating an answer.
+    private static final int LATE_COUNT = -2;
+    static native int countNative(String owner, String name, String desc, int tier);
 
     /** {@link #count(String, String, String, int)} for a call whose operands were not classified: {@link #OTHER}. */
     static int count(String owner, String name, String desc) {
