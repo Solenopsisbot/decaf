@@ -255,7 +255,7 @@ fn exercise(case: &str) {
                 .map(|(_, _, n)| *n)
                 .sum();
             let (host, refusals, outside, _) = s1::close_empty_session()?;
-            s1::teardown_threads(env, sid, false);
+            s1::teardown_threads(env, sid, false)?;
             drop(first);
             let reuse = s1::try_install_empty();
             eprintln!(
