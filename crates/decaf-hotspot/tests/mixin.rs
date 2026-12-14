@@ -1440,7 +1440,9 @@ public final class ChildPlugin extends BasePlugin {
         let mut attachment = vm.attach().unwrap();
         // SAFETY: all local references are scoped to this attachment.
         let mut env = unsafe { attachment.raw_env() };
-        let (result, _session) = start_fabric(&mut env, &launch).unwrap();
+        let (result, mut session) = start_fabric(&mut env, &launch).unwrap();
+        session.close(&mut env);
+        assert_eq!(result.failures.len(), result.causes.len());
         result.failures
     };
     // SAFETY: detached after the session and its supervised workers finished.
@@ -4611,6 +4613,95 @@ fn gated_members_cover_the_running_jdk() {
     );
 }
 
+/// r5b re-review m1': `GameCommands.fileInert`'s `StringReader` check (r5 re-review m2), which
+/// no mod can reach end to end once the game's root is out of reach, pinned by a direct Java
+/// check (`FILE_INERT_CHECK`): Brigadier's own `StringReader` is file-inert, a mod's subclass is
+/// not.
+#[test]
+fn file_inert_takes_only_brigadiers_own_string_reader() {
+    let work = work("file-inert");
+    let Some(libs) = mixin_libs() else {
+        return;
+    };
+    let rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt");
+    let sources: Vec<PathBuf> = ["", "sandbox", "logging"]
+        .into_iter()
+        .flat_map(|dir| fs::read_dir(rt.join(dir)).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "java"))
+        .chain([write_source(
+            &work.0,
+            "decaf/rt/sandbox/FileInertCheck.java",
+            FILE_INERT_CHECK,
+        )])
+        .collect();
+    let out = work.0.join("classes-file-inert");
+    fs::create_dir_all(&out).unwrap();
+    // Brigadier is one of the parent's library jars, not a Mixin input.
+    let jars = parent_library_jars(&libs);
+    let entries: Vec<&Path> = jars.iter().map(PathBuf::as_path).collect();
+    let cp = class_path(&entries);
+    javac(&["-cp", &cp], &sources, &out);
+    let run = Command::new("java")
+        .arg("-cp")
+        .arg(format!("{}:{cp}", out.display()))
+        .arg("decaf.rt.sandbox.FileInertCheck")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && stdout.contains("FILE_INERT_OK"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+/// `file_inert_takes_only_brigadiers_own_string_reader`'s check, in package `decaf.rt.sandbox` for
+/// `GameCommands.fileInert`. Here, not under `java/decaf/rt`: it needs Brigadier, and the runtime's
+/// sources (fixtures too, in `bridge::bench`) compile with no library on the class path.
+const FILE_INERT_CHECK: &str = r#"package decaf.rt.sandbox;
+
+import com.mojang.brigadier.StringReader;
+
+/**
+ * r5b re-review m1': {@link GameCommands#fileInert} by its own answers. With the game's root
+ * out of every mod's reach (r5 re-review B2), {@code getRelevantNodes} on the game's tree is
+ * unreachable end to end, so its argument check is pinned here directly: Brigadier's own
+ * {@code StringReader} (or none) is file-inert, a mod's subclass is not (its overrides can touch
+ * files). Prints {@code FILE_INERT_OK}, or throws naming the first wrong answer.
+ */
+public final class FileInertCheck {
+    private FileInertCheck() {}
+
+    private static final String NODE = "com/mojang/brigadier/tree/CommandNode";
+    private static final String DISPATCHER = "com/mojang/brigadier/CommandDispatcher";
+
+    public static void main(String[] args) {
+        check("getRelevantNodes(null)", GameCommands.fileInert(NODE, "getRelevantNodes", new Object[] {null, null}), true);
+        check("getRelevantNodes(StringReader)",
+                GameCommands.fileInert(NODE, "getRelevantNodes", new Object[] {null, new StringReader("tp")}), true);
+        check("getRelevantNodes(a subclass)",
+                GameCommands.fileInert(NODE, "getRelevantNodes", new Object[] {null, new StringReader("tp") {}}), false);
+        check("getChild", GameCommands.fileInert(NODE, "getChild", new Object[] {null, "tp"}), true);
+        check("getRoot", GameCommands.fileInert(DISPATCHER, "getRoot", new Object[] {null}), true);
+        check("parse", GameCommands.fileInert(DISPATCHER, "parse", new Object[] {null, "tp", null}), false);
+        System.out.println("FILE_INERT_OK");
+    }
+
+    private static void check(String what, boolean answer, boolean expected) {
+        if (answer != expected) throw new AssertionError(what + ": fileInert answered " + answer);
+    }
+}
+"#;
+
+/// Writes `text` to `rel` under `dir`, its directories made, and answers the path.
+fn write_source(dir: &Path, rel: &str, text: &str) -> PathBuf {
+    let path = dir.join("src").join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, text).unwrap();
+    path
+}
+
 /// `GatedGen --check` is two-sided, as `LibraryGen --check` is: a committed `GatedMembers`
 /// holding pairs that the JDK and jars no longer produce is stale and fails too. Leaving Guava
 /// out of the jars stands in for a library removed after the last regeneration: its service
@@ -5298,6 +5389,456 @@ fn parent_library_calls_are_gated() {
     let report = rt.launch_with(&cwd, &[&jar], "pure", &extra, "");
     assert_eq!(observed(&report), "pure=[a, b][1, 2, 3]71.0x!", "{report}");
     assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+}
+
+/// Gson's reflective entry points must run the same model as direct calls, even when a
+/// captured member crosses the inline executor boundary. Each refusal gets its own VM.
+#[test]
+fn gson_reflection_and_factory_handles() {
+    let work = work("gson-reflection");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    let source = r#"package demo;
+import com.google.gson.*;
+import com.google.gson.internal.ConstructorConstructor;
+import com.google.gson.internal.bind.TypeAdapters;
+import com.google.gson.reflect.TypeToken;
+import com.mojang.brigadier.CommandDispatcher;
+import java.lang.invoke.*;
+import java.lang.reflect.InvocationTargetException;
+import java.util.concurrent.Executors;
+
+public class GsonCalls implements TypeAdapterFactory {
+    public static class Data { public int n; }
+    static Data data() { Data d = new Data(); d.n = 7; return d; }
+    static Gson construct() throws Exception { return Gson.class.getConstructor().newInstance(); }
+    static Gson build() throws Exception {
+        var builder = new GsonBuilder().addReflectionAccessFilter(c -> ReflectionAccessFilter.FilterResult.ALLOW);
+        return (Gson) GsonBuilder.class.getMethod("create").invoke(builder);
+    }
+    public static void reflection() throws Exception {
+        var json = Gson.class.getMethod("toJson", Object.class);
+        var append = Gson.class.getMethod("toJson", Object.class, Appendable.class);
+        var adapter = Gson.class.getMethod("getAdapter", Class.class);
+        for (Gson gson : new Gson[] {construct(), build()}) {
+            String text = (String) json.invoke(gson, data());
+            StringBuilder out = new StringBuilder();
+            if (append.invoke(gson, data(), out) != null || !"{\"n\":7}".equals(text)
+                    || !text.contentEquals(out) || gson.fromJson(text, Data.class).n != 7
+                    || adapter.invoke(gson, Data.class) != gson.getAdapter(Data.class)) throw new AssertionError();
+            try { json.invoke(gson, Double.NaN); throw new AssertionError(); }
+            catch (InvocationTargetException e) { if (!(e.getCause() instanceof IllegalArgumentException)) throw e; }
+        }
+        var create = GsonBuilder.class.getMethod("create");
+        Gson g = (Gson) create.invoke(new GsonBuilder(), (Object[]) null);
+        if (!"{\"n\":7}".equals(g.toJson(data()))) throw new AssertionError();
+        try { append.invoke(g, data(), new Object()); throw new AssertionError(); }
+        catch (IllegalArgumentException expected) {}
+        var factory = TypeAdapters.STRING_FACTORY;
+        var token = TypeToken.get(String.class);
+        var method = TypeAdapterFactory.class.getMethod("create", Gson.class, TypeToken.class);
+        if (method.invoke(factory, g, token) != g.getAdapter(String.class)) throw new AssertionError();
+        try {
+            factory.getClass().getMethod("create", Gson.class, TypeToken.class).invoke(factory, g, token);
+            throw new AssertionError();
+        } catch (IllegalAccessException expected) {}
+        try { create.invoke(new GsonBuilder(), 1); throw new AssertionError(); }
+        catch (IllegalArgumentException expected) {}
+        try { create.invoke(new Object()); throw new AssertionError(); }
+        catch (IllegalArgumentException expected) {}
+        try { create.invoke(null); throw new AssertionError(); }
+        catch (NullPointerException expected) {}
+        try { Gson.class.getConstructor().newInstance(1); throw new AssertionError(); }
+        catch (IllegalArgumentException expected) {}
+    }
+    public static void constructorFilter() throws Exception { construct().getAdapter(CommandDispatcher.class); }
+    public static void builderFilter() throws Exception { build().getAdapter(CommandDispatcher.class); }
+
+    StringBuilder output;
+    int calls;
+    Gson seen;
+    TypeToken<?> token;
+    public <T> TypeAdapter<T> create(Gson g, TypeToken<T> t) {
+        calls++;
+        seen = g;
+        token = t;
+        if (output != null) {
+            g.toJson(5, output);
+            return null;
+        }
+        return g.getAdapter(t);
+    }
+    static MethodHandle find() throws Exception {
+        return MethodHandles.lookup().findVirtual(TypeAdapterFactory.class, "create",
+                MethodType.methodType(TypeAdapter.class, Gson.class, TypeToken.class));
+    }
+    static MethodHandle unreflect() throws Exception {
+        return MethodHandles.lookup().unreflect(TypeAdapterFactory.class.getMethod("create", Gson.class, TypeToken.class));
+    }
+    public static void handles() throws Throwable {
+        Gson g = new Gson();
+        TypeToken<Data> t = TypeToken.get(Data.class);
+        TypeAdapterFactory api = new GsonCalls();
+        GsonCalls f = (GsonCalls) api;
+        for (MethodHandle h : new MethodHandle[] {find(), unreflect()}) {
+            TypeAdapter<Data> a = (TypeAdapter<Data>) h.invokeExact(api, g, t);
+            if (f.seen != g || f.token != t || !"{\"n\":7}".equals(a.toJson(data()))) throw new AssertionError();
+        }
+        if (f.calls != 2) throw new AssertionError();
+    }
+    static Gson foreign() {
+        return new ConstructorConstructor(java.util.Map.of(), true, java.util.List.of())
+            .get(TypeToken.get(Gson.class)).construct();
+    }
+    public static void foreignReceiver() throws Exception {
+        Gson.class.getMethod("toJson", Object.class).invoke(foreign(), data());
+    }
+    public static void foreignFactory() throws Throwable {
+        find().invoke(TypeAdapters.STRING_FACTORY, foreign(), TypeToken.get(String.class));
+    }
+    public static void foreignUnreflect() throws Throwable {
+        unreflect().invoke(TypeAdapters.STRING_FACTORY, foreign(), TypeToken.get(String.class));
+    }
+    public static void foreignReflect() throws Exception {
+        TypeAdapterFactory.class.getMethod("create", Gson.class, TypeToken.class)
+            .invoke(TypeAdapters.STRING_FACTORY, foreign(), TypeToken.get(String.class));
+    }
+    public static void inline() throws Throwable {
+        var ctor = Gson.class.getConstructor();
+        var builder = new GsonBuilder();
+        var create = GsonBuilder.class.getMethod("create");
+        var append = Gson.class.getMethod("toJson", Object.class, Appendable.class);
+        var gson = ctor.newInstance();
+        var serialize = MethodHandles.lookup().unreflect(append).bindTo(gson);
+        var out = new StringBuilder();
+        var find = find();
+        var unreflect = unreflect();
+        GsonCalls f = new GsonCalls();
+        f.output = out;
+        TypeAdapterFactory api = f;
+        var token = TypeToken.get(Data.class);
+        serialize.invokeExact((Object) 1, (Appendable) out);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            pool.submit(() -> {
+                try {
+                    ctor.newInstance();
+                    create.invoke(builder);
+                    append.invoke(gson, 2, out);
+                    serialize.invokeExact((Object) 3, (Appendable) out);
+                    api.create(gson, token);
+                    find.invoke(api, gson, token);
+                    unreflect.invoke(api, gson, token);
+                } catch (Throwable t) { throw new AssertionError(t); }
+            }).get();
+        } finally { pool.shutdown(); }
+        append.invoke(gson, 4, out);
+        if (!"14".contentEquals(out) || f.calls != 3) throw new AssertionError(out + "/" + f.calls);
+    }
+}
+"#;
+    rt.compile_with(&[("demo/GsonCalls.java", source)], &extra);
+    let stages = [
+        "reflection",
+        "handles",
+        "inline",
+        "constructorFilter",
+        "builderFilter",
+        "foreignReceiver",
+        "foreignFactory",
+        "foreignUnreflect",
+        "foreignReflect",
+    ];
+    let entries: serde_json::Map<String, Value> = stages
+        .iter()
+        .map(|s| (s.to_string(), json!([format!("demo.GsonCalls::{s}")])))
+        .collect();
+    let jar = rt.jar(
+        "gson.jar",
+        json!({"schemaVersion":1,"id":"gsoncalls","version":"1","entrypoints":entries}),
+        &["demo/GsonCalls", "demo/GsonCalls$Data"],
+        vec![],
+    );
+    let run = |stage: &str| {
+        let cwd = work.0.join(stage);
+        fs::create_dir(&cwd).unwrap();
+        let report = rt.launch_with(&cwd, &[&jar], stage, &extra, "");
+        assert_eq!(report["entrypoints"], json!(["demo.GsonCalls"]), "{report}");
+        report
+    };
+    for stage in ["reflection", "handles"] {
+        let report = run(stage);
+        assert_eq!(report["verdict"], "ran-clean", "{stage}: {report}");
+        assert_eq!(report["unknown_host_call_count"], 0, "{stage}: {report}");
+    }
+    let report = run("inline");
+    assert_eq!(report["verdict"], "ran-hollow", "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([
+            [
+                "com/google/gson/Gson#toJson(Ljava/lang/Object;Ljava/lang/Appendable;)V",
+                4
+            ],
+            [
+                "java/lang/reflect/Constructor#newInstance([Ljava/lang/Object;)Ljava/lang/Object;",
+                1
+            ],
+            [
+                "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                2
+            ]
+        ]),
+        "{report}"
+    );
+    let filter =
+        "com/google/gson/Gson: reflection into com/mojang/brigadier/CommandDispatcher (r5b B3')";
+    let foreign = "com/google/gson/Gson: a Gson the sandbox did not make (r5b B3')";
+    for (stage, refusal) in [
+        ("constructorFilter", filter),
+        ("builderFilter", filter),
+        ("foreignReceiver", foreign),
+        ("foreignFactory", foreign),
+        ("foreignUnreflect", foreign),
+        ("foreignReflect", foreign),
+    ] {
+        let report = run(stage);
+        assert_eq!(
+            report["bridge_refusals"],
+            json!([refusal]),
+            "{stage}: {report}"
+        );
+        assert_eq!(report["unknown_host_call_count"], 0, "{stage}: {report}");
+    }
+}
+
+/// Interface dispatch must resolve only create, but guard the actual library implementation.
+#[test]
+fn gson_factory_dispatch() {
+    let work = work("factory-dispatch");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("optional/ClientOnly.java", "package optional; public class ClientOnly {}"),
+        ("com/google/gson/ParentFactory.java", r#"package com.google.gson;
+import com.google.gson.reflect.TypeToken;
+public class ParentFactory implements TypeAdapterFactory {
+    public <T> TypeAdapter<T> create(Gson g, TypeToken<T> t) { return null; }
+}"#),
+        ("demo/OptionalFactory.java", r#"package demo;
+import com.google.gson.*;
+import com.google.gson.reflect.TypeToken;
+public final class OptionalFactory implements TypeAdapterFactory {
+    public void clientHook(optional.ClientOnly unused) {}
+    public <T> TypeAdapter<T> create(Gson g, TypeToken<T> t) { return g.getAdapter(t); }
+}"#),
+        ("demo/PublicFactory.java", r#"package demo;
+import com.google.gson.*;
+import com.google.gson.reflect.TypeToken;
+class PackageBase implements TypeAdapterFactory {
+    // A final method prevents javac from adding a public bridge to the subclass.
+    public final <T> TypeAdapter<T> create(Gson g, TypeToken<T> t) { return g.getAdapter(t); }
+}
+public final class PublicFactory extends PackageBase {}"#),
+        ("demo/Factories.java", r#"package demo;
+import com.google.gson.*;
+import com.google.gson.internal.bind.ArrayTypeAdapter;
+import com.google.gson.reflect.TypeToken;
+import java.lang.invoke.*;
+import java.lang.reflect.Method;
+import java.util.concurrent.Executors;
+
+public class Factories implements TypeAdapterFactory {
+    public static class Data { public int n; }
+    int calls;
+    public <T> TypeAdapter<T> create(Gson g, TypeToken<T> t) {
+        if (t.getRawType() == Data.class) {
+            calls++;
+            // A second, independently counted call if this callback ever runs in a task.
+            g.toJson(1, new StringBuilder());
+        }
+        return null;
+    }
+    static Method method() throws Exception {
+        return TypeAdapterFactory.class.getMethod("create", Gson.class, TypeToken.class);
+    }
+    static MethodHandle find() throws Exception {
+        return MethodHandles.lookup().findVirtual(TypeAdapterFactory.class, "create",
+                MethodType.methodType(TypeAdapter.class, Gson.class, TypeToken.class));
+    }
+    static MethodHandle unreflect() throws Exception { return MethodHandles.lookup().unreflect(method()); }
+    static void optional(MethodHandle h, Method m) throws Throwable {
+        checkAdapter(new OptionalFactory(), h, m);
+    }
+    static void checkAdapter(TypeAdapterFactory f, MethodHandle h, Method m) throws Throwable {
+        Gson g = new Gson();
+        TypeToken<String> t = TypeToken.get(String.class);
+        Object a = h != null ? (TypeAdapter<?>) h.invokeExact(f, g, t)
+            : m != null ? m.invoke(f, g, t) : f.create(g, t);
+        if (a != g.getAdapter(String.class)) throw new AssertionError("adapter identity");
+    }
+    public static void optionalDirect() throws Throwable { optional(null, null); }
+    public static void optionalFind() throws Throwable { optional(find(), null); }
+    public static void optionalUnreflect() throws Throwable { optional(unreflect(), null); }
+    public static void optionalReflect() throws Throwable { optional(null, method()); }
+    public static void packageDirect() throws Throwable { checkAdapter(new PublicFactory(), null, null); }
+    public static void packageFind() throws Throwable { checkAdapter(new PublicFactory(), find(), null); }
+    public static void packageUnreflect() throws Throwable { checkAdapter(new PublicFactory(), unreflect(), null); }
+    public static void packageReflect() throws Throwable { checkAdapter(new PublicFactory(), null, method()); }
+
+    public static final class Inherited extends ParentFactory {
+        public void clientHook(optional.ClientOnly unused) {}
+    }
+    static void inherited(MethodHandle h, Method m) throws Throwable {
+        // Reuse a captured handle or Method across a mod override and a parent declaration.
+        optional(h, m);
+        TypeAdapterFactory f = new Inherited();
+        var token = TypeToken.get(String.class);
+        Gson foreign = new com.google.gson.internal.ConstructorConstructor(java.util.Map.of(), true, java.util.List.of())
+                .get(TypeToken.get(Gson.class)).construct();
+        // The first call primes the same site. The inherited method still needs provenance
+        // checks when the next invocation supplies a different Gson.
+        for (Gson g : new Gson[] {new Gson(), foreign}) {
+            if (h != null) h.invoke(f, g, token);
+            else if (m != null) m.invoke(f, g, token);
+            else f.create(g, token);
+        }
+        throw new AssertionError("foreign Gson reached parent factory");
+    }
+    public static void inheritedDirect() throws Throwable { inherited(null, null); }
+    public static void inheritedFind() throws Throwable { inherited(find(), null); }
+    public static void inheritedUnreflect() throws Throwable { inherited(unreflect(), null); }
+    public static void inheritedReflect() throws Throwable { inherited(null, method()); }
+
+    static void array(MethodHandle h, Method m) throws Throwable {
+        array(h, m, false);
+        array(h, m, true);
+    }
+    static void array(MethodHandle h, Method m, boolean inline) throws Throwable {
+        TypeAdapterFactory f = ArrayTypeAdapter.FACTORY;
+        Factories recorder = new Factories();
+        Gson g = new GsonBuilder().registerTypeAdapterFactory(recorder).create();
+        var t = TypeToken.get(Data[].class);
+        Runnable invoke = () -> {
+            try {
+                if (h != null) h.invoke(f, g, t);
+                else if (m != null) m.invoke(f, g, t);
+                else f.create(g, t);
+            } catch (Throwable e) { throw new AssertionError(e); }
+        };
+        if (!inline) {
+            invoke.run();
+            if (recorder.calls != 1) throw new AssertionError("outside Data callbacks=" + recorder.calls);
+            return;
+        }
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            pool.submit(invoke).get();
+        } finally {
+            pool.shutdown();
+            if (recorder.calls != 0) throw new AssertionError("inline Data callbacks=" + recorder.calls);
+        }
+    }
+    public static void arrayDirect() throws Throwable { array(null, null); }
+    public static void arrayFind() throws Throwable { array(find(), null); }
+    public static void arrayUnreflect() throws Throwable { array(unreflect(), null); }
+    public static void arrayReflect() throws Throwable { array(null, method()); }
+}"#),
+    ]);
+    // Simulate an extendable parent implementation without putting a mod class on the
+    // parent class path. Only the subclass belongs to the mod.
+    let parent = "com/google/gson/ParentFactory.class";
+    let dest = rt.classes.join(parent);
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::copy(rt.fixture.join(parent), dest).unwrap();
+    let stages = [
+        "optionalDirect",
+        "optionalFind",
+        "optionalUnreflect",
+        "optionalReflect",
+        "packageDirect",
+        "packageFind",
+        "packageUnreflect",
+        "packageReflect",
+        "inheritedDirect",
+        "inheritedFind",
+        "inheritedUnreflect",
+        "inheritedReflect",
+        "arrayDirect",
+        "arrayFind",
+        "arrayUnreflect",
+        "arrayReflect",
+    ];
+    let entries: serde_json::Map<String, Value> = stages
+        .iter()
+        .map(|s| (s.to_string(), json!([format!("demo.Factories::{s}")])))
+        .collect();
+    // ClientOnly is compile-only, absent from both the launch jar and the parent.
+    let jar = rt.jar(
+        "factory.jar",
+        json!({"schemaVersion":1,"id":"factories","version":"1","entrypoints":entries}),
+        &[
+            "demo/Factories",
+            "demo/Factories$Data",
+            "demo/OptionalFactory",
+            "demo/PublicFactory",
+            "demo/PackageBase",
+            "demo/Factories$Inherited",
+        ],
+        vec![],
+    );
+    for stage in stages {
+        let cwd = work.0.join(stage);
+        fs::create_dir(&cwd).unwrap();
+        let report = rt.launch_in(&cwd, &[&jar], stage, true, "");
+        assert_eq!(
+            report["entrypoints"],
+            json!(["demo.Factories"]),
+            "{stage}: {report}"
+        );
+        if stage.starts_with("inherited") {
+            assert_eq!(
+                report["bridge_refusals"],
+                json!(["com/google/gson/Gson: a Gson the sandbox did not make (r5b B3')"]),
+                "{stage}: {report}"
+            );
+            assert_eq!(report["unknown_host_call_count"], 0, "{stage}: {report}");
+        } else if stage.starts_with("optional") || stage.starts_with("package") {
+            assert_eq!(report["verdict"], "ran-clean", "{stage}: {report}");
+            assert_eq!(
+                report["scale"]["phases"]["missing"]["count"], 0,
+                "{stage}: {report}"
+            );
+        } else {
+            let key = if stage == "arrayReflect" {
+                "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;"
+            } else {
+                "com/google/gson/internal/bind/ArrayTypeAdapter$1#create(Lcom/google/gson/Gson;Lcom/google/gson/reflect/TypeToken;)Lcom/google/gson/TypeAdapter;"
+            };
+            assert_eq!(
+                report["unknown_host_calls"],
+                json!([[key, 1]]),
+                "{stage}: {report}"
+            );
+            if stage == "arrayReflect" {
+                assert_eq!(report["verdict"], "ran-hollow", "{report}");
+            } else {
+                // TypeAdapter cannot be represented by a placeholder. It refuses on return.
+                let reason = format!("{key}: unknown value from counted host call {key} was used");
+                assert_eq!(report["bridge_refusals"], json!([reason]), "{report}");
+                assert_eq!(
+                    report["failed"],
+                    json!([format!("{stage} demo.Factories: {reason}")]),
+                    "{report}"
+                );
+            }
+        }
+    }
 }
 
 /// Game logging (docs/hotspot/sandbox.md, "Game logging"): the probe in `tests/logging`, as a

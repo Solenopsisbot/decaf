@@ -9067,6 +9067,11 @@ public class B1SafetyClean {
             "new com.google.gson.Gson().toJson(sup);",
         ),
         (
+            "b1_safety_gson_reflective_to_json",
+            "java/lang/reflect/Method#invoke",
+            r#"com.google.gson.Gson.class.getMethod("toJson", Object.class).invoke(new com.google.gson.Gson(), java.util.List.of(sup));"#,
+        ),
+        (
             "b1_safety_gson_to_json_nested",
             "com/google/gson/Gson#toJson",
             "new com.google.gson.Gson().toJson(java.util.List.of(sup));",

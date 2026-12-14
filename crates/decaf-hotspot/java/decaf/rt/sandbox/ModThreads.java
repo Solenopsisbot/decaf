@@ -625,6 +625,17 @@ public final class ModThreads {
         }
     }
 
+    /** Only after restoreDispatchName has inspected the supervised workers.
+     * A poisoned survivor may still own the dispatch Thread monitor. */
+    public static void releaseRetiredWindow() {
+        synchronized (STATE_LOCK) {
+            if (releaseOnClose) {
+                releaseOnClose = false;
+                releaseSession();
+            }
+        }
+    }
+
     /** A client changes its thread name between preLaunch and game entrypoints.
      * A rename during Mixin selection no longer tells us its name after that point. */
     private static boolean clientBeforeGame;
@@ -2311,7 +2322,7 @@ public final class ModThreads {
             pools = List.copyOf(SESSION_POOLS);
             deadline = closeDeadline;
             if (pools.isEmpty() && SESSION_TASKS.isEmpty() && SESSION_THREADS.isEmpty()) {
-                releaseSession();
+                retireWindow();
                 return;
             }
         }
@@ -2328,8 +2339,17 @@ public final class ModThreads {
             }
         } finally {
             setTeardownInProgressNative(sessionId, false, null);
-            synchronized (STATE_LOCK) { releaseSession(); }
+            synchronized (STATE_LOCK) { retireWindow(); }
         }
+    }
+
+    // An embedded launch retires its workers before handing out the host. Keep
+    // dispatch identity, logical daemon flags and jar owners for later callbacks.
+    // The CLI and short scopes already cleared dispatch before teardown.
+    private static boolean releaseOnClose;
+    private static void retireWindow() {
+        if (dispatchThread == null) releaseSession();
+        else releaseOnClose = true;
     }
 
     private static void releaseSession() {

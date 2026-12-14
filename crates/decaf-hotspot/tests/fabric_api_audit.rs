@@ -804,7 +804,7 @@ public final class Dirty implements net.fabricmc.api.ModInitializer {
                 path.display(),
                 jars.len() == 2
             );
-            let (start, _session) =
+            let (start, mut session) =
                 embed::start_prepared(&mut env, prepared, launch.facts).unwrap();
             assert!(
                 start.failures.iter().all(|f| minimal()
@@ -814,7 +814,7 @@ public final class Dirty implements net.fabricmc.api.ModInitializer {
                 start.failures
             );
             eprintln!("ran={} failures={:?}", start.ran, start.failures);
-            let counts = start.host.unknown_host_calls();
+            let counts = session.with_host(|host| host.unknown_host_calls()).unwrap();
             let count = |key: &str| counts.iter().find(|(k, _)| k == key).map_or(0, |(_, n)| *n);
             let escaped = env
                 .call_static_method("decaf/rt/sandbox/Models", "propertiesEscaped", "()Z", &[])
@@ -872,6 +872,7 @@ public final class Dirty implements net.fabricmc.api.ModInitializer {
                 assert!(!env.is_same_object(old, &loader).unwrap());
             }
             loaders.push(loader);
+            session.close(&mut env);
         }
         assert_eq!(loaders.len(), if mutate { 1 } else { 5 });
         eprintln!(

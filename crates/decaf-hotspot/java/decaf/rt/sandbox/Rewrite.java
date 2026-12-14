@@ -918,7 +918,12 @@ public final class Rewrite {
             // Inline-only library guard. The uninitialized receiver stays on the stack.
             code.ldc(site.key());
             code.invokestatic(BOUNDARY, "checkInlineConstructor", MethodTypeDesc.of(CD_void, CD_String));
+            boolean gson = GameGson.made(site.owner, site.name, site.descriptor);
+            if (gson) code.dup();
             code.invokespecial(type, "<init>", ctor);
+            // Keep the inline constructor guard above for direct calls and constructor
+            // references. Filter each initialized default Gson before the caller gets it.
+            if (gson) code.invokestatic(BOUNDARY, "madeGson", MethodTypeDesc.of(CD_void, CD_Object));
             return;
         }
         if (site.owner.equals("java/lang/Thread")) {

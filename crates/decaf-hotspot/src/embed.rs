@@ -12,31 +12,31 @@
 //!   selection, run once the owner thread has detached again (`loader::fabric::prepare`'s own
 //!   rule); [`start_prepared`] is the rest, on the attached thread that owns the
 //!   [`Vm`](crate::vm::Vm);
-//! * the host comes back in [`FabricStart`], with every bridge refusal and every constructor the
-//!   bridge counted on its own side moved into the host's counted calls, so the embedder's
-//!   verdict (which reads `StdHost::unknown_host_call_count`) sees them;
-//! * the bridge session opens and closes inside [`start_prepared`], through `bridge::scope` as
-//!   `loader::run` does; the [`Session`] keeps only the mod class path's private archive copies,
-//!   until the embedder drops it.
+//! * the bridge session **stays open** after the start (H10's in-game round 1,
+//!   docs/hotspot/mod-integration.md, "Hosts stay with their session"): the JNI global references
+//!   it holds for model-kept Java objects (listeners, lambdas, deferred work) stay valid, so the
+//!   embedder can later run the listeners the start recorded ([`run_listeners`]) on the thread
+//!   that owns the [`Session`];
+//! * the host travels between the embedder and the session ([`Session::hand_over`]). The
+//!   embedder holds it between dispatch windows (its content declarations, report and counts
+//!   read it there), and gives it back for each window. While the host is out, the session's lock
+//!   is held, so nothing else reaches the session's placeholder host: Java's handle reaper,
+//!   which releases a collected handle's host hold from a thread of its own, waits for the next
+//!   window instead of releasing into the placeholder, which would have lost the release;
+//! * every bridge refusal and every constructor the bridge counted on its own side is moved
+//!   into the host's counted calls before the host goes out, so the embedder's verdict (which
+//!   reads `StdHost::unknown_host_call_count`) sees them.
 //!
-//! **The bridge session ends with the start.** The host leaves the bridge's model session
-//! (`bridge::close_with_host`) once the entrypoints have run, and the session then closes: the
-//! JNI global references it held for model-kept Java objects (listeners, lambdas, deferred
-//! work) are released on the calling thread, and any native a mod's own thread calls after that
-//! refuses. Every bridge use of this module is in two functions: `in_session` opens the session
-//! around the launch's body and closes it, and `take_host` moves the bridge's own counts into the
-//! host on the way out. **H7.** Mixin's launch handshake is inside `Plan::open`, and a failed open
-//! or selection arrives in `bootstrap_failures`, which [`start_prepared`] already honours.
-//!
-//! **What the embedder may not do yet.** The host records listeners and deferred work whose Java
-//! side lives in this VM, and the session that could reach them has closed. Firing a recorded
-//! listener later needs the host to go back into a session on the owner thread; until that
-//! exists (H10's next step) an embedder must not run anything the start recorded on Decaf's
-//! interpreter.
+//! **H7.** Mixin's launch handshake is inside `Plan::open`, and a failed open or selection
+//! arrives in `bootstrap_failures`, which [`start_prepared`] already honours.
 
 use crate::{bridge, facts, loader::fabric};
+use horizon_native_java::events::{EventFiring, EventLoader, GameEvent, GameListener};
 use horizon_native_java::{NativeJar, StdHost};
 use jni::JNIEnv;
+
+pub mod commands;
+pub mod vanilla_commands;
 
 /// One Fabric launch: the pack's root jars on one class loader, as `decaf-hotspot run` takes them.
 pub struct FabricLaunch<'a> {
@@ -58,32 +58,228 @@ pub struct FabricLaunch<'a> {
     pub game_version: Option<&'a str>,
 }
 
-/// What a launch left behind. The interpreter's verdict rules apply to it unchanged.
+/// What a launch left behind. The interpreter's verdict rules apply to it unchanged. The host
+/// the models wrote into (registrations, listeners, counted calls) stays in the [`Session`];
+/// [`Session::hand_over`] hands it out.
 pub struct FabricStart {
     /// The primary root jar, as Decaf read it.
     pub jar: NativeJar,
-    /// The host the models wrote into: registrations, listeners and counted calls.
-    pub host: StdHost,
+    /// The launch's root jars the real Fabric Loader selected on this side, by their index in
+    /// [`FabricLaunch::jars`]. A root it left out (a client-only mod on a server) ran nothing.
+    pub selected_roots: Vec<usize>,
     /// Every entrypoint declaration in invocation order, as `(stage, class)`.
     pub entrypoints: Vec<(String, String)>,
     /// Entrypoint declarations that returned normally.
     pub ran: usize,
     /// Every declaration, bootstrap callback or loader check that failed, with its reason.
     pub failures: Vec<String>,
-    /// Calls the bridge answered (or refused), for the embedder's report.
-    pub host_calls: u64,
-    /// Calls the bridge counted on its own side, now also in `host`'s counted calls.
-    pub bridge_counted: usize,
+    /// What each of [`Self::failures`] traces back to, in the same order (H10 in-game round 2:
+    /// vanilla boots the pack with no failed entrypoint, so every failure is Decaf's, and each
+    /// must trace to a Decaf count or refusal).
+    pub causes: Vec<FailureCause>,
     /// Whether a selected nested jar contributed an entrypoint (H8's field).
     pub nested_entrypoints: bool,
 }
 
-/// The class path's private archive copies of one launch. The bridge session itself has closed
-/// by the time [`start_prepared`] returns.
+/// What one start failure traces back to ([`FabricStart::causes`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FailureCause {
+    /// Decaf did not run the entrypoint, and said why: the bootstrap or the loader's checks
+    /// failed, its plan refused it, or its language adapter is not supported.
+    NotRun,
+    /// A refusal was raised to Java while it ran (`State::raised`): a `decaf.rt.Refused`, the
+    /// use of a counted call's placeholder, a counted opaque result.
+    Refused,
+    /// The late event recorded a worker count. The Java call may also have thrown.
+    WorkerCount,
+    /// The failure's cause chain roots in a `decaf.rt.Refused` raised before the entrypoint
+    /// ran ([`refused_in_chain`]). The usual shape: a library's class initializer was refused
+    /// in an earlier entrypoint, and the JVM answers every later user of the class with
+    /// `NoClassDefFoundError: Could not initialize class X`, whose cause keeps the original
+    /// refusal (`ExceptionInInitializerError: Exception decaf.rt.Refused: ...`). Greedy-188 has
+    /// 13: 11 under Puzzles Lib's `ProxyImpl`, Farmer's Delight's `ModBlocks` and libjf-web's
+    /// `JfWeb`.
+    RefusedEarlier,
+    /// A `LinkageError` that names a member of a shim class, a class the shims should hold, or
+    /// was thrown inside a shim or Decaf's runtime: the shims lack what the real game has. It
+    /// is counted in the host under `bridge: hotspot: shim gap: <error>` ([`shim_gap`]).
+    ShimGap(String),
+    /// Neither: nothing ties the failure to a Decaf count. `counted` says whether the host
+    /// counted calls while it ran (an unknown call answered nothing, say), which may be its
+    /// cause but is not shown to be.
+    Untraced { counted: bool },
+}
+
+impl FailureCause {
+    /// The cause's name in a report: `not_run`, `refused`, `worker_count`, `refused_earlier`, `shim_gap` or `untraced`
+    /// (`untraced_after_counts` when the host counted calls during the entrypoint).
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::NotRun => "not_run",
+            Self::Refused => "refused",
+            Self::WorkerCount => "worker_count",
+            Self::RefusedEarlier => "refused_earlier",
+            Self::ShimGap(_) => "shim_gap",
+            Self::Untraced { counted: false } => "untraced",
+            Self::Untraced { counted: true } => "untraced_after_counts",
+        }
+    }
+}
+
+/// The `LinkageError`s the JVM throws when a class lacks what its user was compiled against.
+/// `ExceptionInInitializerError` is not one here: `Driver.describe` reports its cause.
+const LINKAGE_ERRORS: &[&str] = &[
+    "java.lang.LinkageError",
+    "java.lang.NoSuchMethodError",
+    "java.lang.NoSuchFieldError",
+    "java.lang.NoClassDefFoundError",
+    "java.lang.AbstractMethodError",
+    "java.lang.IncompatibleClassChangeError",
+    "java.lang.IllegalAccessError",
+    "java.lang.InstantiationError",
+    "java.lang.VerifyError",
+    "java.lang.ClassFormatError",
+    "java.lang.ClassCircularityError",
+    "java.lang.BootstrapMethodError",
+    "java.lang.UnsatisfiedLinkError",
+];
+
+/// The namespaces the shims stand in for (the game, Mojang's libraries, Fabric Loader and
+/// Fabric API): a class of one of them that the JVM cannot find is one the shims lack.
+const SHIM_NAMESPACES: &[&str] = &[
+    "net/minecraft/",
+    "com/mojang/",
+    "net/fabricmc/loader/",
+    "net/fabricmc/fabric/",
+    "net/fabricmc/api/",
+];
+
+/// The shim gap a start failure's text (`Driver.describe`: `class: message (at frame)`, then
+/// ` <- caused by ` and its root cause the same way) shows, if any: a `LinkageError` whose
+/// missing member's owner is a shim class (`is_shim`), whose missing class is in one of
+/// [`SHIM_NAMESPACES`], or which was thrown inside a shim or Decaf's runtime (`decaf.rt.`).
+/// The answer is the error's own text, which names the member. A mod's own class that lacks a
+/// member of its own is not a shim gap.
+pub fn shim_gap(text: &str, is_shim: impl Fn(&str) -> bool) -> Option<String> {
+    let internal = |name: &str| {
+        name.trim_matches(|c| c == '.' || c == '\'')
+            .replace('.', "/")
+    };
+    let shimmed = |name: &str| {
+        let name = internal(name);
+        !name.is_empty() && is_shim(&name)
+    };
+    for part in text.split(" <- caused by ") {
+        let Some((class, rest)) = part.split_once(": ") else {
+            continue;
+        };
+        if !LINKAGE_ERRORS.contains(&class) {
+            continue;
+        }
+        let (message, frame) = match rest.rsplit_once(" (at ") {
+            Some((message, frame)) => (message, Some(frame.trim_end_matches(')'))),
+            None => (rest, None),
+        };
+        let owners: Vec<String> = match class {
+            // `'void net.minecraft.Foo.<init>(java.lang.String)'`: the owner of the member.
+            "java.lang.NoSuchMethodError" => message
+                .split_once('(')
+                .and_then(|(head, _)| head.rsplit(' ').next())
+                .and_then(|member| member.rsplit_once('.'))
+                .map(|(owner, _)| vec![owner.to_owned()])
+                .unwrap_or_default(),
+            // `Class net.minecraft.Foo does not have member field 'int x'`.
+            "java.lang.NoSuchFieldError" => message
+                .strip_prefix("Class ")
+                .and_then(|rest| rest.split(' ').next())
+                .map(|owner| vec![owner.to_owned()])
+                .unwrap_or_default(),
+            // `Receiver class R does not define or inherit an implementation of the resolved
+            // method '...' of interface I.`: the receiver and the method's owner.
+            "java.lang.AbstractMethodError" => {
+                let receiver = message
+                    .strip_prefix("Receiver class ")
+                    .and_then(|rest| rest.split(' ').next());
+                let owner = message
+                    .rsplit(' ')
+                    .next()
+                    .map(|owner| owner.trim_end_matches('.'));
+                receiver
+                    .into_iter()
+                    .chain(owner)
+                    .map(str::to_owned)
+                    .collect()
+            }
+            // `net/minecraft/Foo`: a class the shims would hold, missing.
+            "java.lang.NoClassDefFoundError" => {
+                let missing = internal(message.split(' ').next().unwrap_or(""));
+                if SHIM_NAMESPACES.iter().any(|ns| missing.starts_with(ns)) {
+                    return Some(format!("{class}: {message}"));
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        };
+        if owners.iter().any(|owner| shimmed(owner)) {
+            return Some(format!("{class}: {message}"));
+        }
+        // `[loader/][module/]decaf.rt.Bridge.call(Bridge.java:12)`: the frame's class.
+        let thrown_in = frame
+            .and_then(|frame| frame.split_once('('))
+            .and_then(|(at, _)| at.rsplit('/').next())
+            .and_then(|at| at.rsplit_once('.'))
+            .map(|(class, _)| class);
+        if let Some(thrown_in) = thrown_in
+            && (thrown_in.starts_with("decaf.rt.") || shimmed(thrown_in))
+        {
+            return Some(format!("{class}: {message} (at {})", frame.unwrap_or("")));
+        }
+    }
+    None
+}
+
+/// Whether a start failure's text (`Driver.describe`, as [`shim_gap`] reads it) has a
+/// `decaf.rt.Refused` in its cause chain: the throwable itself or its root cause is one, or
+/// the root is the `ExceptionInInitializerError` the JVM keeps for a failed class initializer,
+/// whose message is `Exception <the original throwable> [in thread "T"]`. Raising a refusal
+/// records it (`State::raised`), so a chain that holds one traces to a Decaf refusal even
+/// when it was raised before this entrypoint ran.
+pub fn refused_in_chain(text: &str) -> bool {
+    const REFUSED: &str = "decaf.rt.Refused: ";
+    text.split(" <- caused by ").any(|part| {
+        part.starts_with(REFUSED)
+            || part
+                .strip_prefix("java.lang.ExceptionInInitializerError: Exception ")
+                .is_some_and(|original| original.starts_with(REFUSED))
+    })
+}
+
+/// One started launch: its open bridge session and the class path's private archive copies.
 ///
-/// Drop it before `Vm::destroy`: the mod class loader reads its jars from these copies.
+/// It belongs to the attached thread that started the launch (the bridge's installation is
+/// thread-bound). Close it with [`Session::close`] on that thread, before `Vm::destroy`: the mod
+/// class loader reads its jars from the copies. Dropping without `close` also ends the
+/// session and shuts down its reaper, but cannot clear the Java command roots.
 pub struct Session {
+    installation: Option<bridge::Embedded>,
+    moved: Moved,
+    /// The empty host the session holds while its own is out ([`Self::hand_over`]), kept for
+    /// the next hand-over: a new `StdHost` is a few hundred fields and maps to build and drop.
+    spare: Option<StdHost>,
     _plan: fabric::Plan,
+}
+
+/// What [`Session::drain_counts`] already moved into the host, so a later drain moves only what
+/// the bridge counted since.
+#[derive(Default)]
+struct Moved {
+    /// Per counted-call key: the bridge's own count (constructors, poisonings) moved so far.
+    per_key: std::collections::BTreeMap<String, usize>,
+    /// `bridge::State::refusals` moved so far (an index: the bridge never shrinks it).
+    refusals: usize,
+    outside_context: usize,
+    reentrant: usize,
+    late: usize,
 }
 
 /// The real Fabric Loader's selection for one launch ([`select_fabric`]). Holds no JNI state:
@@ -128,6 +324,7 @@ pub struct Prepared {
     host: StdHost,
     plan: fabric::Plan,
     facts: facts::Facts,
+    selected_roots: Vec<usize>,
 }
 
 impl Prepared {
@@ -153,6 +350,7 @@ pub fn prepare_fabric(launch: &FabricLaunch<'_>, selection: Selection) -> Result
     if let Some(release) = facts.stale_release() {
         return Err(format!("refused: {}", facts::stale_surface_reason(release)));
     }
+    let selected_roots = selection.0.roots.iter().map(|(index, ..)| *index).collect();
     let game_classes = facts.minecraft_classes();
     let loader_exact = crate::loader::exact::loader_exact_shims_present(&facts);
     let (jar, mut host, plan) = fabric::prepare(
@@ -173,6 +371,7 @@ pub fn prepare_fabric(launch: &FabricLaunch<'_>, selection: Selection) -> Result
         host,
         plan,
         facts,
+        selected_roots,
     })
 }
 
@@ -190,13 +389,16 @@ pub fn start_fabric(
 /// host through the bridge, and every selected entrypoint runs in Decaf's order. `facts` is the
 /// path [`prepare_fabric`] read.
 ///
+/// The bridge session opens here and stays open in the returned [`Session`], with the host in
+/// it: take the host out with [`Session::hand_over`].
+///
 /// `Err` means the launch stopped before or while opening the mod class loader (the loader
 /// failed), or a panic or mutated `facts.bin` cache poisoned the bridge session
 /// (`bridge::State::poison` / `bridge::State::verify_facts`, e.g. a pack jar or `facts.bin`
-/// changed on disk after resolve): nothing of the result is usable. Entrypoint failures are not
-/// errors; they are in [`FabricStart::failures`].
+/// changed on disk after resolve): nothing of the result is usable, and the session is closed.
+/// Entrypoint failures are not errors; they are in [`FabricStart::failures`].
 ///
-/// It registers H6's sandbox natives; the bridge registers its own each time its session opens.
+/// It registers H6's sandbox natives and the bridge's own.
 pub fn start_prepared(
     env: &mut JNIEnv<'_>,
     prepared: Prepared,
@@ -209,137 +411,793 @@ pub fn start_prepared(
         host,
         mut plan,
         facts: read,
+        selected_roots,
     } = prepared;
     let entries = std::mem::take(&mut plan.entries);
-    let ((ran, failures), host, host_calls, bridge_counted) =
-        in_session(env, host, read, start_deadline, |env| {
-            let jfacts = env.new_string(facts).map_err(|e| e.to_string())?;
-            plan.open(env, &jfacts)?;
+    crate::sandbox::register(env)?;
+    // `bridge::scope` closes its session when its closure returns; this one outlives the start,
+    // so it is opened the way `scope` opens one and closed by `Session::close` the way `scope`
+    // closes it.
+    let installation =
+        bridge::open_embedded(env, bridge::State::try_new(host, read)?, start_deadline)?;
+    let mut session = Session {
+        installation: Some(installation),
+        moved: Moved::default(),
+        spare: None,
+        _plan: plan,
+    };
+    let plan = &mut session._plan;
+    let body = (|| -> Result<_, String> {
+        let jfacts = env.new_string(facts).map_err(|e| e.to_string())?;
+        plan.open(env, &jfacts)?;
 
-            let mut ran = 0;
-            let mut failures = std::mem::take(&mut plan.bootstrap_failures);
-            let booted = failures.is_empty();
-            for (index, (kind, entry)) in entries.iter().enumerate().filter(|_| booted) {
-                if let Some(reason) = plan.entry_failures.get(&index) {
-                    failures.push(format!("{kind} {}: {reason}", entry.class));
-                    continue;
-                }
-                if let Some(adapter) = &entry.adapter {
-                    failures.push(format!("{}: adapter {adapter} not supported", entry.class));
-                    continue;
-                }
-                let class = env.new_string(&entry.class).map_err(|e| e.to_string())?;
-                let outcome = fabric::invoke(env, &class, entry, kind, plan.slots[index]);
-                match outcome.and_then(|v| v.l().map_err(|e| e.to_string())) {
-                    Ok(thrown) if thrown.is_null() => ran += 1,
-                    Ok(thrown) => {
-                        let text: String = env
-                            .get_string((&thrown).into())
-                            .map(Into::into)
-                            .unwrap_or_default();
-                        failures.push(format!("{kind} {}: {text}", entry.class));
-                    }
-                    Err(e) => failures.push(format!("{kind} {}: {e}", entry.class)),
-                }
+        let mut ran = 0;
+        let mut failures = std::mem::take(&mut plan.bootstrap_failures);
+        let mut causes = vec![FailureCause::NotRun; failures.len()];
+        let booted = failures.is_empty();
+        for (index, (kind, entry)) in entries.iter().enumerate().filter(|_| booted) {
+            if let Some(reason) = plan.entry_failures.get(&index) {
+                failures.push(format!("{kind} {}: {reason}", entry.class));
+                causes.push(FailureCause::NotRun);
+                continue;
             }
-            fabric::record_refused_loads(env, &plan)?;
-            fabric::record_missing_loads(env)?;
-            env.call_static_method("decaf/rt/Driver", "releaseStartupCaches", "()V", &[])
-                .map_err(|_| crate::java_error(env))?;
-            bridge::verify_rewrite_cache(env)?;
-            crate::scale::trim_malloc();
-            Ok((ran, failures))
-        })?;
-
+            if let Some(adapter) = &entry.adapter {
+                failures.push(format!("{}: adapter {adapter} not supported", entry.class));
+                causes.push(FailureCause::NotRun);
+                continue;
+            }
+            // What the entrypoint's run raised and counted: a failure traces to them.
+            let marks = || {
+                bridge::try_with(|state| {
+                    (
+                        state.context_refusal_count(bridge::current_exec_context()),
+                        state.backend.host().unknown_host_call_count(),
+                    )
+                })
+                .unwrap_or_default()
+            };
+            let before = marks();
+            let class = env.new_string(&entry.class).map_err(|e| e.to_string())?;
+            let outcome = fabric::invoke(env, &class, entry, kind, plan.slots[index]);
+            let text = match outcome.and_then(|v| v.l().map_err(|e| e.to_string())) {
+                Ok(thrown) if thrown.is_null() => {
+                    ran += 1;
+                    continue;
+                }
+                Ok(thrown) => env
+                    .get_string((&thrown).into())
+                    .map(Into::into)
+                    .unwrap_or_default(),
+                Err(e) => e,
+            };
+            let after = marks();
+            let cause = if after.0 > before.0 {
+                FailureCause::Refused
+            } else if refused_in_chain(&text) {
+                FailureCause::RefusedEarlier
+            } else if let Some(gap) = shim_gap(&text, bridge::is_shim_class) {
+                // H10 round 2: a shim gap is counted, so the failure traces to a count.
+                count(format!("shim gap: {gap}"));
+                FailureCause::ShimGap(gap)
+            } else {
+                FailureCause::Untraced {
+                    counted: after.1 > before.1,
+                }
+            };
+            failures.push(format!("{kind} {}: {text}", entry.class));
+            causes.push(cause);
+        }
+        fabric::record_refused_loads(env, plan)?;
+        fabric::record_missing_loads(env)?;
+        env.call_static_method("decaf/rt/Driver", "releaseStartupCaches", "()V", &[])
+            .map_err(|_| crate::java_error(env))?;
+        bridge::verify_rewrite_cache(env)?;
+        crate::scale::trim_malloc();
+        // Seal just the worker window. Dispatch and its pinned Java listeners
+        // stay installed. Never wait for workers while borrowing bridge state.
+        bridge::finish_window(env)?;
+        let sid = bridge::try_with(|state| {
+            bridge::seal_report(state, &mut failures);
+            state.session_id
+        })
+        .map_err(|fail| format!("bridge session: {fail:?}"))?;
+        bridge::teardown_threads(env, sid, false)?;
+        // seal_report appended only refusals. One late event may have
+        // several owners, each with a separate failure but one shared count.
+        causes.resize(failures.len(), FailureCause::Refused);
+        for event in bridge::session_late_events(sid) {
+            bridge::append_failures(&mut failures, &event);
+            let cause = if event.counted {
+                FailureCause::WorkerCount
+            } else {
+                FailureCause::Refused
+            };
+            causes.resize(failures.len(), cause);
+        }
+        // The checks a closing session makes, for one that stays open: a changed facts cache
+        // poisons it, and a poisoned session's model is not handed on to run again.
+        let poisoned = bridge::try_with(|state| {
+            let _ = state.verify_facts();
+            state.poisoned().map(str::to_owned)
+        })
+        .map_err(|fail| format!("bridge session: {fail:?}"))?;
+        if let Some(why) = poisoned {
+            return Err(format!("bridge session poisoned: {why}"));
+        }
+        Ok((ran, failures, causes))
+    })();
+    let (ran, failures, causes) = match body {
+        Ok(answer) => answer,
+        Err(error) => {
+            session.close(env);
+            return Err(error);
+        }
+    };
     let start = FabricStart {
         jar,
-        host,
+        selected_roots,
         entrypoints: entries
             .iter()
             .map(|(kind, entry)| (kind.clone(), entry.class.clone()))
             .collect(),
         ran,
         failures,
-        host_calls,
-        bridge_counted,
-        nested_entrypoints: plan.nested_entrypoints,
+        causes,
+        nested_entrypoints: session._plan.nested_entrypoints,
     };
-    Ok((start, Session { _plan: plan }))
+    Ok((start, session))
 }
 
-type LaunchOutcome = (usize, Vec<String>);
+impl Session {
+    /// Hand the host out and take the next one in, with the session's lock held from before the
+    /// host leaves until the next one is in (see the module docs): `give` receives the session's
+    /// host, with everything the bridge counted since the last hand-over moved into it
+    /// ([`Self::drain_counts`]), the calls the bridge answered (or refused) so far, and how many
+    /// counts this drain moved; the session holds an empty placeholder. Then `next` waits
+    /// for the host to put back. `next` answering `None` (the embedder is shutting down) leaves
+    /// the placeholder in, and the answer is `Ok(None)`.
+    ///
+    /// Call it on the session's thread, outside any Java call. `give` and `next` must not call
+    /// into the JVM or the bridge: the session's lock is held, and a native would wait for it
+    /// for ever. Neither may panic; a panic would poison the session.
+    pub fn hand_over<T>(
+        &mut self,
+        give: impl FnOnce(StdHost, u64, usize),
+        next: impl FnOnce() -> Option<(StdHost, T)>,
+    ) -> Result<Option<T>, String> {
+        self.installation.as_ref().ok_or("closed bridge session")?;
+        let moved = &mut self.moved;
+        let spare = &mut self.spare;
+        bridge::transfer_host(|state| {
+            let counted = Self::drain_counts(moved, state);
+            let mut out = spare.take().unwrap_or_default();
+            std::mem::swap(state.backend.host(), &mut out);
+            give(out, state.backend.host_calls, counted);
+            let (mut host, answer) = next()?;
+            std::mem::swap(state.backend.host(), &mut host);
+            // `host` is the placeholder again: nothing ran on it while it was in.
+            *spare = Some(host);
+            Some(answer)
+        })
+        .map_err(|fail| format!("bridge session: {fail:?}"))
+    }
 
-/// Run `body` in one bridge session over `host`, then close the session and take the host back
-/// out of it: `(body's answer, host, host calls, calls moved)`. One of the two bridge uses of
-/// this module.
+    /// Move everything the bridge counted on its own side since the last drain into the
+    /// session's host: its refusals, the constructors it counted, the calls a poisoning
+    /// refused, and the natives it refused outside a call or re-entrantly. The embedder reads
+    /// the host alone, so they land in it, each under its own key: `bridge: hotspot: <what the
+    /// bridge counted>`. Answers how many it moved.
+    fn drain_counts(moved: &mut Moved, state: &mut bridge::State) -> usize {
+        let mut extra: Vec<String> = Vec::new();
+        // The bridge's own counts only: reading them through `unknown_calls` copied every key the
+        // host counted, twice, on every hand-over (about 100 µs on a 188-mod pack).
+        for (key, own) in state.bridge_counts() {
+            let done = moved.per_key.entry(key.to_owned()).or_default();
+            extra.extend(std::iter::repeat_n(
+                key.to_owned(),
+                own.saturating_sub(*done),
+            ));
+            *done = (*done).max(own);
+        }
+        extra.extend(state.refusals.iter().skip(moved.refusals).cloned());
+        moved.refusals = state.refusals.len();
+        let outside = bridge::outside_context_refusals();
+        extra.extend(std::iter::repeat_n(
+            "native call outside the bridge context".to_owned(),
+            outside.saturating_sub(moved.outside_context),
+        ));
+        moved.outside_context = moved.outside_context.max(outside);
+        let reentrant = bridge::reentrant_refusals();
+        extra.extend(std::iter::repeat_n(
+            "re-entrant bridge call".to_owned(),
+            reentrant.saturating_sub(moved.reentrant),
+        ));
+        moved.reentrant = moved.reentrant.max(reentrant);
+        // A survivor may publish after the first snapshot. Move each late
+        // diagnostic once, even across repeated listener hand-overs.
+        {
+            let ledger = state.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            for event in ledger.late_events.iter().skip(moved.late) {
+                state
+                    .backend
+                    .host()
+                    .note_unknown_game_hook(&bridge::late_event_hook(event));
+            }
+            let delta = ledger.late_events.len().saturating_sub(moved.late);
+            moved.late = ledger.late_events.len();
+            for what in &extra {
+                state
+                    .backend
+                    .host()
+                    .note_unknown_game_hook(&format!("hotspot: {what}"));
+            }
+            extra.len() + delta
+        }
+    }
+
+    /// Run `read` on the host in the session, on the session's thread, outside any Java call:
+    /// for an embedder that keeps the host in between its dispatch windows (the
+    /// `decaf-hotspot ticks` command) and reads it there.
+    pub fn with_host<R>(&mut self, read: impl FnOnce(&mut StdHost) -> R) -> Result<R, String> {
+        self.installation.as_ref().ok_or("closed bridge session")?;
+        bridge::try_with(|state| read(state.backend.host()))
+            .map_err(|fail| format!("bridge session: {fail:?}"))
+    }
+
+    /// The model session's tick boundary (`bridge::collection_point`, H4's
+    /// `HostSession::collection_point`): its state is stored into the host, the interpreter's
+    /// collection check runs, and the next calls adopt what survives. Call it inside a dispatch
+    /// window (the host in), between ticks, on the session's thread.
+    pub fn collection_point(&mut self) -> Result<(), String> {
+        self.installation.as_ref().ok_or("closed bridge session")?;
+        bridge::collection_point()
+    }
+
+    /// End the bridge session on its attached thread, as `bridge::scope` ends one: the
+    /// session's state is stored and dropped with its global references, Java's handle table is
+    /// reset, and the bridge's Java side (its reaper) is shut down. Whatever host is in the
+    /// session is dropped with it.
+    pub fn close(&mut self, env: &mut JNIEnv<'_>) {
+        let Some(installation) = self.installation.take() else {
+            return;
+        };
+        commands::forget(env);
+        drop(installation);
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+    }
+}
+
+/// A session dropped without [`Session::close`] still drops what its commands hold (H10 in-game
+/// r4 review m1): the session's dispatcher and build context are statics, which a later session
+/// would otherwise find and hand its own listeners. Without a `JNIEnv` here the sandbox keeps
+/// naming the old dispatcher until the next one names its own
+/// (`commands::drop_references`).
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.installation.is_some() {
+            commands::drop_references();
+        }
+    }
+}
+
+/// What one listener did when [`run_listeners`] ran it: its run (it ran, or a cancellation it
+/// does not receive skipped it), or why it failed.
+pub type ListenerOutcome = Result<horizon_native_java::events::ListenerRun, String>;
+
+/// The events a HotSpot pack's listeners are run for (H10's in-game round 1,
+/// docs/hotspot/mod-integration.md, "Listeners"): the server lifecycle, and the server and
+/// level ticks. Every Fabric field of these returns nothing and is handed the server or one
+/// level, so no listener's answer decides anything another sees ([`dispatched`]).
+pub const DISPATCHED_EVENTS: [GameEvent; 8] = [
+    GameEvent::ServerStarting,
+    GameEvent::ServerStarted,
+    GameEvent::ServerStopping,
+    GameEvent::ServerStopped,
+    GameEvent::ServerTickStart,
+    GameEvent::ServerTickEnd,
+    GameEvent::LevelTickStart,
+    GameEvent::LevelTickEnd,
+];
+
+/// The Fabric events whose listeners answer, run since H10's in-game round 3 (the greedy-188
+/// pack registers these most among the answering ones): `UseBlockCallback`, `UseItemCallback`,
+/// `UseEntityCallback`, `AttackBlockCallback` and `AttackEntityCallback` answer an
+/// `InteractionResult`, `PlayerBlockBreakEvents.BEFORE` a `boolean`. Fabric's invoker stops at
+/// the first answer that decides (not `PASS`, or `false`), and that answer is the event's;
+/// [`run_listeners`] reads each answer exactly ([`interaction_name`]) or counts it.
+pub const DECIDING_EVENTS: [GameEvent; 6] = [
+    GameEvent::UseBlock,
+    GameEvent::UseItem,
+    GameEvent::UseEntity,
+    GameEvent::AttackBlock,
+    GameEvent::AttackEntity,
+    GameEvent::BlockBreakBefore,
+];
+
+/// Whether [`run_listeners`] runs `listener`: a Fabric listener of one of
+/// [`DISPATCHED_EVENTS`] that returns nothing and is handed the server or one level, or a
+/// Fabric listener of one of [`DECIDING_EVENTS`] whose callback answers a `boolean` or an
+/// `InteractionResult`. An embedder counts every other listener the start recorded as not
+/// dispatched.
+pub fn dispatched(listener: &GameListener) -> bool {
+    (listener.fabric_void_server_or_level() && DISPATCHED_EVENTS.contains(&listener.event))
+        || (listener.loader == EventLoader::Fabric
+            && listener.event == GameEvent::RegisterCommands
+            && answer_of(listener) == Some(Answer::Nothing))
+        || (listener.loader == EventLoader::Fabric
+            && DECIDING_EVENTS.contains(&listener.event)
+            && matches!(
+                answer_of(listener),
+                Some(Answer::Allow | Answer::Interaction)
+            ))
+}
+
+/// What a Fabric callback answers, by its interface method's return type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    /// `void`
+    Nothing,
+    /// `boolean`: `false` stops the invoker and cancels.
+    Allow,
+    /// `InteractionResult`: anything but `PASS` stops the invoker and is the event's result.
+    Interaction,
+}
+
+/// The internal name of `InteractionResult`, and its descriptor.
+const INTERACTION_RESULT: &str = "net/minecraft/world/InteractionResult";
+const INTERACTION_RESULT_TYPE: &str = "Lnet/minecraft/world/InteractionResult;";
+
+fn answer_of(listener: &GameListener) -> Option<Answer> {
+    let (_, descriptor) = listener.fabric_interface_method()?;
+    match descriptor.rsplit_once(')')?.1 {
+        "V" => Some(Answer::Nothing),
+        "Z" => Some(Answer::Allow),
+        INTERACTION_RESULT_TYPE => Some(Answer::Interaction),
+        _ => None,
+    }
+}
+
+/// What one listener's Java answer was, read exactly ([`call_listener`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decided {
+    Nothing,
+    Allow(bool),
+    /// The `InteractionResult` constant's name (`SUCCESS`, `PASS`...).
+    Interaction(&'static str),
+    /// An `InteractionResult` [`interaction_name`] can't read, counted. It is not the `PASS`
+    /// constant, so Fabric's invoker stops at it and the event is cancelled with it; which
+    /// result the game then gets is not known, so the firing names none (the game reads that as
+    /// `PASS`).
+    Unread,
+}
+
+impl Decided {
+    /// What the answer does to the firing, as Fabric's invoker and the interpreter's
+    /// `GameListener::decide` take it: `false` cancels, an `InteractionResult` other than
+    /// `PASS` cancels and is the event's result; either stops the invoker.
+    fn apply(self, firing: &mut EventFiring) -> horizon_native_java::events::ListenerRun {
+        let stop = match self {
+            Self::Nothing | Self::Allow(true) | Self::Interaction("PASS") => false,
+            Self::Allow(false) | Self::Unread => true,
+            Self::Interaction(name) => {
+                firing.interaction = Some(name.to_owned());
+                true
+            }
+        };
+        if stop {
+            firing.cancelled = true;
+        }
+        horizon_native_java::events::ListenerRun { ran: true, stop }
+    }
+}
+
+/// Run `listeners` for `firing`, in order, on the attached thread that owns the open session,
+/// with the host in the session (inside a [`Session::hand_over`] window). Each one is the Java
+/// object the bridge pinned when its Fabric `register` call crossed (`pinned_object_for`),
+/// called through its field's interface method with the event's arguments, which
+/// `GameListener::enter` builds exactly as the interpreter's run does (`fabric_arguments`) and
+/// the bridge hands over as the game objects' shims (`bridge::java_for`).
 ///
-/// H6's sandbox natives are registered first; the bridge registers its own as the session
-/// opens (`bridge::scope`). The session closes before this returns, whether `body` succeeded or
-/// not, so nothing a mod's thread calls later reaches the host.
-fn in_session<'l>(
-    env: &mut JNIEnv<'l>,
-    host: StdHost,
-    facts: facts::Facts,
-    start_deadline: Option<std::time::Instant>,
-    body: impl FnOnce(&mut JNIEnv<'l>) -> Result<LaunchOutcome, String>,
-) -> Result<(LaunchOutcome, StdHost, u64, usize), String> {
-    crate::sandbox::register(env)?;
-    bridge::scope(env, |env| {
-        let installation = bridge::try_install(bridge::State::try_new(host, facts)?)?;
-        if let Some(deadline) = start_deadline {
-            installation.set_start_deadline(deadline);
-        }
-        let session_id = bridge::active_session_id();
-        let (ran, mut failures) = body(env)?;
-        let _ = bridge::finish_window(env)?;
-        let ((host_calls, mut moved), mut host) = bridge::close_with_host(|s| {
-            bridge::seal_report(s, &mut failures);
-            take_host(s)
-        })?;
-        bridge::teardown_threads(env, session_id, false)?;
-        let late = bridge::fold_session_late_events(session_id, &mut host);
-        moved += late.len();
-        for event in &late {
-            bridge::append_failures(&mut failures, event);
-        }
-        Ok(((ran, failures), host, host_calls, moved))
+/// Only listeners [`dispatched`] accepts are run; any other is refused, counted. A listener
+/// whose answer decides stops the batch, as Fabric's invoker stops: the ones after it don't run
+/// (`ListenerRun::default()`), and the embedder runs no later listener of the firing either.
+/// An answer that can't be read exactly is counted, and stops as Fabric's invoker stops at it
+/// ([`Decided::Unread`]). A listener that cannot be reached
+/// (its object was not pinned, an argument has no shim object) is counted in the host as
+/// `bridge: hotspot: ...` and fails; a Java exception out of it fails it, as on the
+/// interpreter.
+pub fn run_listeners<'a>(
+    env: &mut JNIEnv<'_>,
+    listeners: impl IntoIterator<Item = &'a GameListener>,
+    firing: &mut EventFiring,
+) -> Vec<ListenerOutcome> {
+    run_batch(listeners, firing, |listener, arguments| {
+        env.with_local_frame(16, |env| {
+            Ok::<_, jni::errors::Error>(call_listener(env, listener, arguments))
+        })
+        .unwrap_or_else(|error| Err(format!("{error}: {}", crate::java_error(env))))
     })
 }
 
-/// Move everything the bridge counted on its own side into the session's host, before it leaves
-/// the session: `(host calls, calls moved)`. The other bridge use of this module.
-fn take_host(state: &mut bridge::State) -> (u64, usize) {
-    // The CLI's verdict adds the bridge's refusals, its constructor counts and the natives it
-    // refused outside a call or re-entrantly to the host's count. The embedder reads the host
-    // alone, so they move into it here, each under its own key: `bridge: hotspot: <what the
-    // bridge counted>`.
-    let host_keys: std::collections::BTreeMap<_, _> = state
-        .backend
-        .host()
-        .unknown_host_calls()
-        .into_iter()
-        .collect();
-    let mut extra: Vec<String> = Vec::new();
-    for (key, count) in state.unknown_calls() {
-        let in_host = host_keys.get(&key).copied().unwrap_or(0);
-        extra.extend(std::iter::repeat_n(key, count.saturating_sub(in_host)));
+/// Only an explicit owner job changes the world lifetime. An empty firing is still a firing.
+pub enum ServerBoundary {
+    Start {
+        dedicated: bool,
+    },
+    Levels(Option<std::sync::Arc<horizon_native_java::events::ServerLevels>>),
+    BeforeStopped {
+        dedicated: bool,
+        levels: Option<std::sync::Arc<horizon_native_java::events::ServerLevels>>,
+    },
+    /// An SDK retirement for an attempt which never delivered about-to-start.
+    FailedBeforeStart {
+        dedicated: bool,
+    },
+    EndIntegrated,
+}
+
+/// Run with this session's host installed, before its next hand_over drains bridge counts.
+pub fn server_boundary(env: &mut JNIEnv<'_>, edge: ServerBoundary) -> Result<(), String> {
+    let status = match edge {
+        ServerBoundary::Start { dedicated } => {
+            bridge::try_with(|state| state.start_server(dedicated))
+                .map_err(|fail| format!("bridge session: {fail:?}"))
+                .and_then(|result| result)
+        }
+        // These view functions own the bridge borrow. They can drop it to initialize a
+        // level class and then retry the update on the same attached thread.
+        ServerBoundary::Levels(levels) => bridge::set_server_levels(env, levels.as_deref()),
+        ServerBoundary::BeforeStopped { levels, .. } => {
+            bridge::begin_server_stopped(env, levels.as_deref())
+        }
+        ServerBoundary::FailedBeforeStart { .. } => bridge::begin_failed_server_stopped(env),
+        ServerBoundary::EndIntegrated => {
+            let released = bridge::try_with(|state| state.end_server());
+            commands::forget(env);
+            released
+                .map(|_| ())
+                .map_err(|fail| format!("bridge session: {fail:?}"))
+        }
+    };
+    // A failed JNI update can leave an exception pending. No further Java runs for this
+    // pack. Keep the owner usable for its final cleanup without recounting the refusal.
+    if status.is_err() && env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
     }
-    extra.extend(state.refusals.iter().cloned());
-    extra.extend(std::iter::repeat_n(
-        "native call outside the bridge context".to_owned(),
-        bridge::outside_context_refusals(),
-    ));
-    extra.extend(std::iter::repeat_n(
-        "re-entrant bridge call".to_owned(),
-        bridge::reentrant_refusals(),
-    ));
-    for what in &extra {
+    status
+}
+
+/// [`run_listeners`]' batch: each listener [`dispatched`] accepts entered, `call`ed with its
+/// arguments and left ([`run_one`]), in order, until one decides. `call` is the Java call; a
+/// unit test hands in its own (r5 re-review M2: the per-listener catch below has a test).
+fn run_batch<'a>(
+    listeners: impl IntoIterator<Item = &'a GameListener>,
+    firing: &mut EventFiring,
+    mut call: impl FnMut(&GameListener, &[horizon_native_java::Value]) -> Result<Decided, String>,
+) -> Vec<ListenerOutcome> {
+    let mut listeners = listeners.into_iter().peekable();
+    let server = server_class(firing, listeners.peek().is_some());
+    let mut stopped = false;
+    listeners
+        .map(|listener| {
+            if stopped {
+                return Ok(horizon_native_java::events::ListenerRun::default());
+            }
+            if let Err(why) = &server {
+                return Err(why.clone());
+            }
+            if !dispatched(listener) {
+                return Err(count(format!(
+                    "listener for {} not dispatched (not an event Decaf runs on HotSpot)",
+                    listener.source
+                )));
+            }
+            // A panic in one listener's crossing fails that listener, counted, and the batch
+            // goes on: the listeners before it keep what they answered (H10 in-game r4 review
+            // m3; the embedder's own catch around the batch is the backstop). `Leave` has put
+            // the firing back by the time the panic is caught.
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_one(listener, firing, |arguments| call(listener, arguments))
+            }))
+            .unwrap_or_else(|payload| {
+                let why = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                    .unwrap_or_else(|| "a panic without a message".to_owned());
+                // Even dropping a panic payload may unwind.
+                crate::native::catch(|| drop(payload));
+                Err(count(format!(
+                    "listener for {} panicked in Decaf: {why}",
+                    listener.source
+                )))
+            });
+            stopped = run.as_ref().is_ok_and(|run| run.stop);
+            run
+        })
+        .collect()
+}
+
+/// The firing says which server runs, so the server's handle crosses as the exact
+/// `IntegratedServer` or `DedicatedServer` (`State::set_server_class`). A session whose server
+/// changed kind runs nothing of the firing: the object it handed out is of the other class.
+/// Counted once.
+///
+/// A firing that runs no listener (`any` false: the mod's collect-only window at a tick's end,
+/// `engine_hotspot::tick_ended`) hands out no server, so it says nothing about the class (H10
+/// in-game r4 review B2: that window once named an `IntegratedServer` on a dedicated server
+/// and counted a conflict every tick).
+fn server_class(firing: &EventFiring, any: bool) -> Result<(), String> {
+    if !any {
+        return Ok(());
+    }
+    bridge::try_with(|state| state.set_server_class(firing.facade.dedicated))
+        .map_err(|fail| format!("bridge session: {fail:?}"))
+        .and_then(|said| said.map_err(count))
+}
+
+/// One listener of [`run_listeners`]: `GameListener::enter`, then `call` with its arguments,
+/// then `GameListener::leave`, which a [`Leave`] guard runs even when `call` unwinds (H10
+/// in-game review M2). The embedder catches a panic and goes on serving the session, so a
+/// skipped `leave` would leave the firing installed in the host (`game_event`) and the host's
+/// call log unrewound for every later firing.
+fn run_one(
+    listener: &GameListener,
+    firing: &mut EventFiring,
+    call: impl FnOnce(&[horizon_native_java::Value]) -> Result<Decided, String>,
+) -> ListenerOutcome {
+    let entered = bridge::try_with(|state| listener.enter(firing, state.backend.host()))
+        .map_err(|fail| format!("bridge session: {fail:?}"))?
+        .map_err(|error| error.to_string())?;
+    let Some(entered) = entered else {
+        return Ok(horizon_native_java::events::ListenerRun::default());
+    };
+    let leave = Leave {
+        listener,
+        firing: &mut *firing,
+        call: Some(entered),
+    };
+    let result = call(&leave.call.as_ref().expect("entered").arguments);
+    drop(leave);
+    // After `leave`, which puts back what the call did to the host's copy of the firing: the
+    // interpreter decides after it too (`run_game_listener`).
+    result.map(|decided| decided.apply(firing))
+}
+
+/// Runs `GameListener::leave` for an entered listener call when dropped ([`run_one`]).
+struct Leave<'l, 'f> {
+    listener: &'l GameListener,
+    firing: &'f mut EventFiring,
+    call: Option<horizon_native_java::events::ListenerCall>,
+}
+
+impl Drop for Leave<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(call) = self.call.take() {
+            let _ = bridge::try_with(|state| {
+                self.listener.leave(call, self.firing, state.backend.host())
+            });
+        }
+    }
+}
+
+/// Count `what` in the session's host as a binding Decaf did not make (`bridge: hotspot: ...`),
+/// and answer it as the failure's reason.
+fn count(what: String) -> String {
+    let _ = bridge::try_with(|state| {
         state
             .backend
             .host()
-            .note_unknown_game_hook(&format!("hotspot: {what}"));
+            .note_unknown_game_hook(&format!("hotspot: {what}"))
+    });
+    what
+}
+
+/// One listener's Java call (see [`run_listeners`]), and its answer.
+fn call_listener(
+    env: &mut JNIEnv<'_>,
+    listener: &GameListener,
+    arguments: &[horizon_native_java::Value],
+) -> Result<Decided, String> {
+    let (Some(registered), Some((name, descriptor))) =
+        (listener.registered(), listener.fabric_interface_method())
+    else {
+        return Err(count(format!(
+            "listener for {} has no registered object",
+            listener.source
+        )));
+    };
+    let Some(object) = bridge::try_with(|state| state.pinned_object_for(registered))
+        .ok()
+        .flatten()
+    else {
+        return Err(count(format!(
+            "listener for {} not pinned by the bridge",
+            listener.source
+        )));
+    };
+    let Some(types) = parameter_types(descriptor) else {
+        return Err(count(format!(
+            "listener for {} takes a primitive or array argument ({descriptor})",
+            listener.source
+        )));
+    };
+    if types.len() != arguments.len() {
+        return Err(count(format!(
+            "listener for {} takes {} arguments, the event passes {}",
+            listener.source,
+            types.len(),
+            arguments.len()
+        )));
     }
-    (state.backend.host_calls, extra.len())
+    let mut objects = Vec::with_capacity(arguments.len());
+    for (value, ty) in arguments.iter().zip(&types) {
+        // The dispatcher and build context a `CommandRegistrationCallback` is handed: the
+        // session's one each, as vanilla's one `Commands` hands every listener its own.
+        let kind = match value {
+            horizon_native_java::Value::Host(handle) => Some(handle.kind()),
+            _ => None,
+        };
+        let crossed = match kind {
+            Some(horizon_native_java::HostKind::BrigadierDispatcher)
+                if value == &horizon_native_java::server_dispatcher() =>
+            {
+                commands::dispatcher(env)
+            }
+            Some(horizon_native_java::HostKind::CommandBuildContext)
+                if value == &horizon_native_java::server_build_context() =>
+            {
+                commands::build_context(env, value.clone(), ty)
+            }
+            Some(
+                horizon_native_java::HostKind::BrigadierDispatcher
+                | horizon_native_java::HostKind::CommandBuildContext,
+            ) => Err("not a server command argument".into()),
+            _ => bridge::java_for_or_why(env, value.clone(), ty),
+        };
+        match crossed {
+            Ok(object) => objects.push(object),
+            Err(why) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                // The count's key stays one per listener and type; the failure says why.
+                let what = count(format!(
+                    "listener for {}: no {ty} to hand it",
+                    listener.source
+                ));
+                return Err(format!("{what} ({why})"));
+            }
+        }
+    }
+    let args: Vec<jni::objects::JValue<'_, '_>> = objects
+        .iter()
+        .map(|object| jni::objects::JValue::Object(object.as_obj()))
+        .collect();
+    let answer = env
+        .call_method(object.as_obj(), name, descriptor, &args)
+        .map_err(|_| {
+            // The exception first, then the class whose listener threw it: the text alone
+            // doesn't say which mod's listener failed.
+            let error = crate::java_error(env);
+            match callback_class(env, object.as_obj()) {
+                Some(class) => format!("{class}: {error}"),
+                None => error,
+            }
+        })?;
+    match answer_of(listener) {
+        Some(Answer::Allow) => answer.z().map(Decided::Allow).map_err(|_| {
+            count(format!(
+                "listener for {} answered no boolean",
+                listener.source
+            ))
+        }),
+        Some(Answer::Interaction) => {
+            let result = answer.l().ok();
+            match result.and_then(|result| interaction_name(env, &result)) {
+                Some(name) => Ok(Decided::Interaction(name)),
+                None => {
+                    count(format!(
+                        "listener for {} answered an InteractionResult Decaf can't read",
+                        listener.source
+                    ));
+                    Ok(Decided::Unread)
+                }
+            }
+        }
+        Some(Answer::Nothing) | None => Ok(Decided::Nothing),
+    }
+}
+
+/// The name of the `InteractionResult` a listener answered, exactly, or `None`.
+///
+/// Fabric's invoker compares the answer with `InteractionResult.PASS` by identity and hands any
+/// other object on as the event's result, so only identity names a constant here: the answer
+/// is the same object as one of the five constants the shims carry (`SUCCESS`,
+/// `SUCCESS_SERVER`, `CONSUME`, `FAIL`, `PASS`), or a `Fail` made anew (a record with no
+/// components: every one is the same answer as `FAIL`). Anything else is `None`: a `Success`
+/// made anew carries a swing source and an item the firing can't hold, a `Pass` made anew stops
+/// the invoker where `PASS` doesn't, and `null` is no answer. A Java exception on the way (the
+/// constants' class failing to initialize) is cleared and reads as `None` too.
+fn interaction_name(
+    env: &mut JNIEnv<'_>,
+    result: &jni::objects::JObject<'_>,
+) -> Option<&'static str> {
+    const CONSTANTS: [(&str, &str); 5] = [
+        ("SUCCESS", "Success"),
+        ("SUCCESS_SERVER", "Success"),
+        ("CONSUME", "Success"),
+        ("FAIL", "Fail"),
+        ("PASS", "Pass"),
+    ];
+    if result.is_null() {
+        return None;
+    }
+    let named = (|| {
+        let class = env.find_class(INTERACTION_RESULT).ok()?;
+        for (name, record) in CONSTANTS {
+            let ty = format!("L{INTERACTION_RESULT}${record};");
+            let constant = env.get_static_field(&class, name, &ty).ok()?.l().ok()?;
+            let same = env.is_same_object(result, &constant).ok()?;
+            let _ = env.delete_local_ref(constant);
+            if same {
+                return Some(name);
+            }
+        }
+        let fail = format!("{INTERACTION_RESULT}$Fail");
+        env.is_instance_of(result, fail.as_str())
+            .ok()?
+            .then_some("FAIL")
+    })();
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    named
+}
+
+/// The class of a listener's callback object, for its failures (H10 in-game round 3). A
+/// lambda's hidden class is named `Owner$$Lambda/0x…`, an address that changes from run to run,
+/// so the name stops at `$$Lambda`: the `ticks` report keys failures by their text. `None` when
+/// Java can't say (the call's own exception is already cleared).
+fn callback_class(env: &mut JNIEnv<'_>, object: &jni::objects::JObject<'_>) -> Option<String> {
+    let class = env.get_object_class(object).ok()?;
+    let name = env
+        .call_method(&class, "getName", "()Ljava/lang/String;", &[])
+        .ok()?
+        .l()
+        .ok()?;
+    let name: String = env.get_string((&name).into()).ok()?.into();
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    Some(lambda_owner(&name).to_owned())
+}
+
+/// A class name up to `$$Lambda` (a lambda's hidden class), or the whole name.
+fn lambda_owner(name: &str) -> &str {
+    match name.find("$$Lambda") {
+        Some(at) => &name[..at + "$$Lambda".len()],
+        None => name,
+    }
+}
+
+/// The parameter types of a method descriptor whose parameters are all references
+/// (`(Lnet/minecraft/server/MinecraftServer;)V`), as field descriptors. `None` for any other:
+/// a primitive or array parameter is not among the events [`run_listeners`] runs, and a
+/// descriptor that is not one refuses too (H10 in-game review m5: the list used to end at the
+/// first such parameter, so `(Lx;I)V` read as one reference).
+fn parameter_types(descriptor: &str) -> Option<Vec<String>> {
+    let (params, _) = descriptor.strip_prefix('(')?.split_once(')')?;
+    let mut out = Vec::new();
+    let mut rest = params;
+    while !rest.is_empty() {
+        let (class, tail) = rest.strip_prefix('L')?.split_once(';')?;
+        out.push(format!("L{class};"));
+        rest = tail;
+    }
+    Some(out)
 }
 
 /// lazyparse: run an embedder's `read` of a started jar ([`FabricStart::jar`]: its listeners,
@@ -382,6 +1240,343 @@ mod tests {
     use super::*;
     use std::io::Write;
     use zip::{ZipWriter, write::SimpleFileOptions};
+
+    /// H10 in-game round 2: a `LinkageError` is a shim gap when what it misses is the shims'
+    /// (a member of a shim class, a class of the shims' namespaces) or it was thrown in a shim
+    /// or Decaf's runtime; a mod's own missing member, or any other error, is not.
+    #[test]
+    fn a_linkage_error_in_the_shims_is_a_shim_gap() {
+        let shims = [
+            "net/minecraft/resources/IdentifierException",
+            "net/minecraft/Foo",
+        ];
+        let gap = |text: &str| shim_gap(text, |class| shims.contains(&class));
+        let ctor = "java.lang.NoSuchMethodError: 'void net.minecraft.resources.IdentifierException.<init>(java.lang.String)'";
+        assert_eq!(
+            gap(&format!("{ctor} (at a.A.onInitialize(A.java:5))")).as_deref(),
+            Some(ctor)
+        );
+        // The mod's own class lacks the method: a shim type among its parameters is no gap.
+        assert_eq!(
+            gap(
+                "java.lang.NoSuchMethodError: 'void a.Helper.run(net.minecraft.Foo)' (at a.A.b(A.java:1))"
+            ),
+            None
+        );
+        assert!(
+            gap("java.lang.NoClassDefFoundError: net/minecraft/world/Gone (at a.A.x(A.java:1))")
+                .is_some()
+        );
+        assert_eq!(
+            gap("java.lang.NoClassDefFoundError: org/other/Lib (at a.A.x(A.java:1))"),
+            None
+        );
+        // Thrown inside the runtime, whatever it names.
+        assert!(
+            gap("java.lang.IncompatibleClassChangeError: Expected static method (at app//decaf.rt.Bridge.call(Bridge.java:3))")
+                .is_some()
+        );
+        // A wrapper's root cause.
+        assert!(
+            gap("java.lang.RuntimeException: wrapped (at a.A.b(A.java:2)) <- caused by \
+                 java.lang.NoSuchFieldError: Class net.minecraft.Foo does not have member field 'int x' (at a.A.c(A.java:3))")
+                .is_some()
+        );
+        assert!(
+            gap("java.lang.AbstractMethodError: Receiver class a.Impl does not define or inherit an \
+                 implementation of the resolved method 'abstract void run()' of interface net.minecraft.Foo.")
+                .is_some()
+        );
+        // Not a linkage error, even in the runtime.
+        assert_eq!(
+            gap("java.lang.NullPointerException: x (at decaf.rt.Bridge.y(Bridge.java:1))"),
+            None
+        );
+    }
+
+    /// H10 in-game review m6: `dispatched` takes the eight void server and level events, and
+    /// since round 3 the six Fabric events whose answer decides that it reads
+    /// (`DECIDING_EVENTS`), and nothing else: not another answering event (`ALLOW_DAMAGE`),
+    /// not a void event outside the eight (`JOIN`), not the same event on another loader.
+    #[test]
+    fn only_the_events_run_on_hotspot_are_dispatched() {
+        let fabric =
+            |event| GameListener::fabric_in_jvm(event, horizon_native_java::Value::Int(0)).unwrap();
+        for event in DISPATCHED_EVENTS.into_iter().chain(DECIDING_EVENTS) {
+            assert!(dispatched(&fabric(event)), "{event:?}");
+        }
+        assert_eq!(
+            answer_of(&fabric(GameEvent::UseBlock)),
+            Some(Answer::Interaction)
+        );
+        assert_eq!(
+            answer_of(&fabric(GameEvent::BlockBreakBefore)),
+            Some(Answer::Allow)
+        );
+        assert_eq!(
+            answer_of(&fabric(GameEvent::ServerStarted)),
+            Some(Answer::Nothing)
+        );
+        assert!(!dispatched(&fabric(GameEvent::LivingAllowDamage)));
+        assert!(!dispatched(&fabric(GameEvent::PlayerJoin)));
+        for event in [GameEvent::ServerStarted, GameEvent::UseBlock] {
+            let mut neoforge = fabric(event);
+            neoforge.loader = horizon_native_java::events::EventLoader::NeoForge;
+            assert!(!dispatched(&neoforge), "{event:?}");
+        }
+    }
+
+    /// H10 in-game round 3: an answer decides the firing as Fabric's invoker and the
+    /// interpreter's `GameListener::decide` take it: `false` and any `InteractionResult` but
+    /// `PASS` stop and cancel, the result naming the event's; an unread answer stops and cancels
+    /// naming none; `true`, `PASS` and `void` change nothing.
+    #[test]
+    fn an_answer_decides_the_firing_as_fabric_does() {
+        let decide = |decided: Decided| {
+            let mut firing = EventFiring::new(
+                GameEvent::UseBlock,
+                std::sync::Arc::default(),
+                horizon_native_java::events::EventContext::default(),
+            );
+            let run = decided.apply(&mut firing);
+            assert!(run.ran);
+            (run.stop, firing.cancelled, firing.interaction)
+        };
+        assert_eq!(decide(Decided::Nothing), (false, false, None));
+        assert_eq!(decide(Decided::Allow(true)), (false, false, None));
+        assert_eq!(decide(Decided::Interaction("PASS")), (false, false, None));
+        assert_eq!(decide(Decided::Allow(false)), (true, true, None));
+        assert_eq!(decide(Decided::Unread), (true, true, None));
+        for name in ["SUCCESS", "SUCCESS_SERVER", "CONSUME", "FAIL"] {
+            assert_eq!(
+                decide(Decided::Interaction(name)),
+                (true, true, Some(name.to_owned())),
+                "{name}"
+            );
+        }
+    }
+
+    /// H10 in-game round 3 (review m6): a drain moves into the host only what the bridge
+    /// refused since the last one, each refusal once however many hand-overs follow.
+    #[test]
+    fn a_drain_moves_only_what_was_refused_since_the_last() {
+        let facts = crate::facts::Facts::read("facts/fabric.txt").unwrap();
+        let mut state = bridge::State::try_new(StdHost::default(), facts).unwrap();
+        let mut moved = Moved::default();
+        state.refusals.push("first".into());
+        Session::drain_counts(&mut moved, &mut state);
+        Session::drain_counts(&mut moved, &mut state);
+        state.refusals.push("second".into());
+        Session::drain_counts(&mut moved, &mut state);
+        Session::drain_counts(&mut moved, &mut state);
+        // The host's keys, not the drains' totals: those also move the process-wide refusals
+        // outside the bridge context, which other tests may raise meanwhile.
+        let counted = state.backend.host().unknown_host_calls();
+        let count = |key: &str| {
+            counted
+                .iter()
+                .find(|(site, _)| site == key)
+                .map_or(0, |(_, n)| *n)
+        };
+        assert_eq!(count("bridge: hotspot: first"), 1, "{counted:?}");
+        assert_eq!(count("bridge: hotspot: second"), 1, "{counted:?}");
+    }
+
+    /// H10 in-game round 3 (review m6): a read refused because the jar changed on disk answers
+    /// `Err`, counted once in the host however many reads were refused; an answer passes, and
+    /// any other panic goes on unwinding.
+    #[test]
+    fn a_refused_jar_read_is_counted_once() {
+        let refusal = || "refused to read probe.jar: it changed on disk".to_owned();
+        let payload: Box<dyn std::any::Any + Send> = Box::new(refusal());
+        assert!(horizon_native_java::is_jar_source_refusal(&*payload));
+        let mut host = StdHost::default();
+        for _ in 0..2 {
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                read_jar(&mut host, |_| -> usize { std::panic::panic_any(refusal()) })
+            }));
+            assert!(answer.is_ok(), "a refused jar read unwound past read_jar");
+            let why = answer.unwrap().unwrap_err();
+            assert!(why.starts_with(bridge::POISONED_BY_JAR), "{why}");
+        }
+        let key = format!("bridge: hotspot: {}", bridge::POISONED_BY_JAR);
+        let counted = host.unknown_host_calls();
+        assert_eq!(
+            counted
+                .iter()
+                .find(|(site, _)| *site == key)
+                .map(|(_, n)| *n),
+            Some(1),
+            "{counted:?}"
+        );
+        assert_eq!(read_jar(&mut host, |_| 7), Ok(7));
+        let other = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            read_jar(&mut host, |_| -> usize { panic!("another panic") })
+        }));
+        assert!(other.is_err());
+    }
+
+    /// H10 in-game round 3: a listener's failure names its callback's class, a lambda's without
+    /// the run's address.
+    #[test]
+    fn a_lambda_callback_is_named_by_its_owner() {
+        assert_eq!(
+            lambda_owner("journeymap.common.Fabric$$Lambda/0x00007f3c1c4a2b10"),
+            "journeymap.common.Fabric$$Lambda"
+        );
+        assert_eq!(lambda_owner("a.b.Handler"), "a.b.Handler");
+    }
+
+    /// H10 in-game review m5: only an all-reference descriptor has parameter types.
+    #[test]
+    fn parameter_types_take_only_reference_parameters() {
+        assert_eq!(
+            parameter_types("(Lnet/minecraft/server/MinecraftServer;)V"),
+            Some(vec!["Lnet/minecraft/server/MinecraftServer;".to_owned()])
+        );
+        assert_eq!(parameter_types("()V"), Some(vec![]));
+        assert_eq!(parameter_types("(La/B;I)V"), None);
+        assert_eq!(parameter_types("(La/B;[La/C;)V"), None);
+        assert_eq!(parameter_types("(La/B)V"), None);
+        assert_eq!(parameter_types("La/B;"), None);
+    }
+
+    /// H10 in-game review M2: a listener call that unwinds still leaves. `leave` takes the
+    /// firing back out of the host, with what the call did to it: here a cancellation the call
+    /// makes in the host's copy before it panics.
+    #[test]
+    fn a_listener_that_panics_still_leaves_the_host() {
+        let _installing = bridge::installing();
+        let facts = crate::facts::Facts::read("facts/fabric.txt").unwrap();
+        let state = bridge::State::try_new(StdHost::default(), facts).unwrap();
+        let _installation = bridge::install(state);
+        let event = GameEvent::ServerTickStart;
+        let listener =
+            GameListener::fabric_in_jvm(event, horizon_native_java::Value::Int(0)).unwrap();
+        let new_firing = || {
+            EventFiring::new(
+                event,
+                std::sync::Arc::default(),
+                horizon_native_java::events::EventContext::default(),
+            )
+        };
+        // What the call does to the host's copy of the firing.
+        let cancel_in_host = || {
+            let mut cancelled = new_firing();
+            cancelled.cancelled = true;
+            bridge::try_with(|state| state.backend.host().set_game_event_firing(Some(cancelled)))
+                .unwrap();
+        };
+        // The session's thread is admitted, as `Session` admits it around `run_listeners`.
+        let mut firing = new_firing();
+        let ran = bridge::admitted(|| {
+            run_one(&listener, &mut firing, |_| {
+                cancel_in_host();
+                Ok(Decided::Nothing)
+            })
+        });
+        assert!(ran.is_ok() && firing.cancelled, "{ran:?}");
+        let mut firing = new_firing();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            bridge::admitted(|| {
+                run_one(&listener, &mut firing, |_| {
+                    cancel_in_host();
+                    panic!("a panic in Decaf's Rust");
+                })
+            })
+        }));
+        assert!(panicked.is_err(), "the call never ran");
+        assert!(
+            firing.cancelled,
+            "the panicked call never left: its firing stayed in the host"
+        );
+    }
+
+    /// r5 re-review M2 (r5's m3): a panic in one listener's crossing fails that listener,
+    /// counted, and the batch goes on. The listener before it keeps the `Ok` it answered, and
+    /// the one after it runs.
+    #[test]
+    fn a_listener_that_panics_fails_alone_and_is_counted() {
+        let _installing = bridge::installing();
+        let facts = crate::facts::Facts::read("facts/fabric.txt").unwrap();
+        let state = bridge::State::try_new(StdHost::default(), facts).unwrap();
+        let _installation = bridge::install(state);
+        let event = GameEvent::ServerTickStart;
+        let listener =
+            || GameListener::fabric_in_jvm(event, horizon_native_java::Value::Int(0)).unwrap();
+        let listeners = [listener(), listener(), listener()];
+        let mut firing = EventFiring::new(
+            event,
+            std::sync::Arc::default(),
+            horizon_native_java::events::EventContext::default(),
+        );
+        let mut calls = 0;
+        // The counts are read inside `admitted`: the bridge answers only a thread it let in.
+        let (outcomes, counted) = bridge::admitted(|| {
+            let outcomes = run_batch(&listeners, &mut firing, |_, _| {
+                calls += 1;
+                if calls == 2 {
+                    panic!("a panic in Decaf's Rust");
+                }
+                Ok(Decided::Nothing)
+            });
+            let counted =
+                bridge::try_with(|state| state.backend.host().unknown_host_calls()).unwrap();
+            (outcomes, counted)
+        });
+        let ran = horizon_native_java::events::ListenerRun {
+            ran: true,
+            stop: false,
+        };
+        assert_eq!(calls, 3, "the batch went on after the panic");
+        assert_eq!(outcomes.len(), 3);
+        assert_eq!(outcomes[0], Ok(ran), "{outcomes:?}");
+        let why = outcomes[1].clone().unwrap_err();
+        assert!(
+            why.ends_with("panicked in Decaf: a panic in Decaf's Rust"),
+            "{why}"
+        );
+        assert_eq!(outcomes[2], Ok(ran), "{outcomes:?}");
+        // `count` keys it under `hotspot: `, and the host's game-hook count under `bridge: `.
+        assert_eq!(
+            counted,
+            [(format!("bridge: hotspot: {why}"), 1)],
+            "{counted:?}"
+        );
+    }
+
+    /// H10 in-game round 2: a class initializer refused in one entrypoint fails every later
+    /// user of the class with `Could not initialize class`, and the JVM keeps the refusal as
+    /// the root cause. The text is the smoke run's, from the greedy-188 pack in game.
+    #[test]
+    fn a_class_initializer_refused_earlier_traces_to_the_refusal() {
+        let cascade = "java.lang.NoClassDefFoundError: Could not initialize class \
+            fuzs.puzzleslib.common.impl.core.proxy.ProxyImpl (at fuzs.puzzleslib.common.api.core.v1.\
+            ModConstructor.construct(ModConstructor.java:37)) <- caused by \
+            java.lang.ExceptionInInitializerError: Exception decaf.rt.Refused: encoding an answer: \
+            Host(HostRef { kind: JarObject, key: \"fuzs/puzzleslib/fabric/impl/core/FabricCommonProxy#552\" }) \
+            declared Ljava/lang/Object;: no shim class [in thread \"Thread-2\"] \
+            (at decaf.rt.Bridge.call(Native Method))";
+        assert!(refused_in_chain(cascade));
+        // Not a shim gap: the class that failed to initialize is the mod's own.
+        assert_eq!(shim_gap(cascade, |_| false), None);
+        // A refusal thrown straight, or as a wrapper's root cause.
+        assert!(refused_in_chain(
+            "decaf.rt.Refused: host: unknown native host call a/B#c()V (at decaf.rt.Bridge.call(Native Method))"
+        ));
+        assert!(refused_in_chain(
+            "java.lang.RuntimeException: boom (at a.A.b(A.java:1)) <- caused by decaf.rt.Refused: x (at y.Z.w(Z.java:1))"
+        ));
+        // A class initializer that failed on its own, or a message that only mentions one.
+        assert!(!refused_in_chain(
+            "java.lang.NoClassDefFoundError: Could not initialize class a.B (at a.A.b(A.java:1)) <- caused by \
+             java.lang.ExceptionInInitializerError: Exception java.lang.NullPointerException: x [in thread \"main\"] \
+             (at a.B.<clinit>(B.java:2))"
+        ));
+        assert!(!refused_in_chain(
+            "java.lang.IllegalStateException: saw decaf.rt.Refused: earlier (at a.A.b(A.java:1))"
+        ));
+    }
 
     /// A `@Mixin` class with no members, padded by one large pool string so its jar entry is
     /// big and compressible: a lazy read keeps its bytes on disk.
@@ -477,5 +1672,40 @@ mod tests {
             "a panic that is not a refusal goes on unwinding"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// H10 in-game r4 review B2: a firing that runs no listener says nothing about the
+    /// server's class. On a dedicated server the mod's collect-only window at a tick's end (no
+    /// listener of `END_SERVER_TICK`) once named an `IntegratedServer` and counted a conflict
+    /// every tick; it now names none, and a firing with a listener still checks.
+    #[test]
+    fn a_firing_with_no_listener_names_no_server_class() {
+        let _installing = bridge::installing();
+        let facts = crate::facts::Facts::read("facts/fabric.txt").unwrap();
+        let mut state = bridge::State::try_new(StdHost::default(), facts).unwrap();
+        // A START_LEVEL_TICK listener ran on the dedicated server.
+        state.set_server_class(true).unwrap();
+        let _installation = bridge::install(state);
+        let firing = |dedicated| {
+            EventFiring::new(
+                GameEvent::ServerTickEnd,
+                std::sync::Arc::new(horizon_native_java::events::EventFacade {
+                    dedicated,
+                    ..Default::default()
+                }),
+                horizon_native_java::events::EventContext::default(),
+            )
+        };
+        let counted =
+            || bridge::try_with(|state| state.backend.host().unknown_host_calls()).unwrap();
+        bridge::admitted(|| {
+            assert_eq!(server_class(&firing(false), false), Ok(()));
+            assert_eq!(counted(), [], "no listener, no class named");
+            assert_eq!(server_class(&firing(true), true), Ok(()));
+            assert_eq!(counted(), []);
+            // A listener of an integrated server's firing in a dedicated session: counted.
+            assert!(server_class(&firing(false), true).is_err());
+            assert_eq!(counted().len(), 1, "{:?}", counted());
+        });
     }
 }

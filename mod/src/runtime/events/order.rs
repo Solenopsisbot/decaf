@@ -345,6 +345,8 @@ mod tests {
             order,
             shape: None,
             combine: super::super::Combine::Void,
+            registered: None,
+            interface: None,
         }
     }
 

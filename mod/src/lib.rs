@@ -363,6 +363,7 @@ mod live_menu_tests;
 mod menu_screen_tests;
 mod runtime;
 mod server_facts;
+mod server_views;
 mod sound;
 
 #[cfg(test)]
@@ -406,6 +407,10 @@ struct State {
     jars: Vec<LoadedJar>,
     /// Jars that could not run, kept for the report.
     refused: Vec<JarRow>,
+    /// Jars that run as part of another jar's pack, on one host: a HotSpot pack is one
+    /// [`LoadedJar`] (`engine_hotspot.rs`), and each other jar of it is reported with the pack's
+    /// row ([`PackMember::row`]).
+    pack_members: Vec<PackMember>,
     /// Whether the jars have been read and run this process. The content hooks run once, before
     /// the server exists; the server hooks reuse what they recorded.
     loaded: bool,
@@ -462,6 +467,7 @@ struct State {
     /// Servers this process has started ([`State::reset_server`]): the first keeps the counted
     /// calls made since the jars' start, a later one counts from its own start.
     servers_started: u32,
+    server_views: server_views::ServerViews,
 }
 
 /// What one game event's listeners decided, for the hook that fired it.
@@ -496,6 +502,43 @@ struct LoadedJar {
     /// on game objects between firings (`game_hooks.rs`).
     hooks: runtime::GameHookRegistrations,
     hook_state: runtime::GameHookState,
+}
+
+/// A jar that runs in another jar's pack (`engine_hotspot.rs`): all of a HotSpot pack's jars are
+/// on one class loader and write into one host, so what the pack did is not split per jar. Its
+/// report row is the pack's row under its own file and id, so it never reads cleaner than the
+/// pack: same verdict, same counts, same listener failures.
+pub(crate) struct PackMember {
+    pub(crate) file: String,
+    pub(crate) id: String,
+    /// The pack's row's file (its [`LoadedJar`]).
+    pub(crate) pack: String,
+    /// The pack's start failures whose entrypoint class this jar declares.
+    pub(crate) failures: Vec<String>,
+}
+
+impl PackMember {
+    /// This jar's row: the pack's, as it stands now, under this jar's file and id.
+    fn row(&self, pack: &JarRow) -> JarRow {
+        let mut row = pack.clone();
+        row.file = self.file.clone();
+        row.id = self.id.clone();
+        let mut reason = format!(
+            "runs on HotSpot in one pack with {}, on one host: this row is the pack's",
+            self.pack
+        );
+        if !self.failures.is_empty() {
+            reason.push_str(&format!(
+                "; its own entrypoint(s) failed: {}",
+                self.failures.join("; ")
+            ));
+        }
+        if let Some(why) = &pack.reason {
+            reason.push_str(&format!("; the pack: {why}"));
+        }
+        row.reason = Some(reason);
+        row
+    }
 }
 
 /// One Java command this bridge can run: its usage, the literal path that selects it, the
@@ -823,16 +866,9 @@ impl Hooks for HorizonJava {
             server_facts::describe(&state.server)
         );
         state.reset_server();
-        let count = |verdict: &str| {
-            state
-                .jars
-                .iter()
-                .map(|jar| jar.row.verdict)
-                .chain(state.refused.iter().map(|row| row.verdict))
-                .filter(|known| *known == verdict)
-                .count()
-        };
-        let total = state.jars.len() + state.refused.len();
+        state.refresh_membership(host, false);
+        let count = |verdict: &str| state.rows().filter(|row| row.verdict == verdict).count();
+        let total = state.rows().count();
         let [clean, hollow, partial, refused] =
             ["ran-clean", "ran-hollow", "ran-partial", "refused"].map(count);
         match write_report(host, &mut state, &self.lock_client()) {
@@ -910,7 +946,10 @@ impl Hooks for HorizonJava {
         // call since its start, look like a clean one.
         state.sync_counted();
         for row in state.rows() {
-            log::info!("{LOG}: {row}");
+            log::info!("{LOG}: {}", *row);
+        }
+        if let Some(summary) = crate::engine::dispatch_summary() {
+            log::info!("{LOG}: {summary}");
         }
         if let Err(error) = write_report(host, &mut state, &self.lock_client()) {
             log::warn!("{LOG}: {REPORT} could not be updated at server stopping: {error}");
@@ -921,25 +960,33 @@ impl Hooks for HorizonJava {
     /// state stays: the entrypoints ran at the content phase, and the next world this process
     /// hosts reuses it.
     fn server_stopped(&self, host: &mut dyn ServerHost, event: &mut ServerStoppedEvent) {
-        self.count_untold_stopping();
-        self.fire_bridged(
-            Some(&mut *host),
-            Lifecycle::None,
-            GameEvent::ServerStopped,
-            event.dedicated,
-            EventContext::default(),
-            |_| true,
-        );
-        self.game_hooks(Some(&mut *host), "java_server_stopped", |state| {
-            Some((Some(GameObject::server(state.dedicated)), Vec::new()))
-        });
-        // The server, its levels, players, mobs and connections are gone: the next world's
-        // are new objects, whose Mixin state starts from their constructors.
-        game_hooks::forget_world(&mut self.lock());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.lock().begin_stopped(event.dedicated);
+            self.count_untold_stopping();
+            self.fire_bridged(
+                Some(&mut *host),
+                Lifecycle::None,
+                GameEvent::ServerStopped,
+                event.dedicated,
+                EventContext::default(),
+                |_| true,
+            );
+            self.game_hooks(Some(&mut *host), "java_server_stopped", |state| {
+                Some((Some(GameObject::server(state.dedicated)), Vec::new()))
+            });
+            // The server, its levels, players, mobs and connections are gone: the next world's
+            // are new objects, whose Mixin state starts from their constructors.
+            game_hooks::forget_world(&mut self.lock());
+        }));
+        // On HotSpot too: the next world's server is a new Java object (H10 in-game r4 M2).
+        crate::engine::server_stopped(&mut self.lock().jars, event.dedicated);
         // A dedicated server's process ends with its server: stop the JVM, bounded.
         #[cfg(decaf_hotspot)]
         if event.dedicated {
             engine_hotspot::shutdown();
+        }
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
         }
     }
 
@@ -951,8 +998,9 @@ impl Hooks for HorizonJava {
     /// set on every call, so the executors are built afresh each time; jars register in load
     /// order, and an overlapping later usage replaces an earlier one's executor, as Brigadier's
     /// `CommandNode.addChild` does when a later mod registers the same node.
-    fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
+    fn register_commands(&self, host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
         let mut state = self.lock();
+        state.refresh_membership(host, false);
         let facade = state.facade();
         for loaded in &mut state.jars {
             if !loaded.commands_registered {
@@ -968,8 +1016,14 @@ impl Hooks for HorizonJava {
                     run_listeners(std::slice::from_mut(loaded), &order, &mut firing)[0];
                 let listener_unknown = loaded.host.unknown_host_call_count().saturating_sub(before);
                 let before = loaded.host.unknown_host_call_count();
-                let (native, commands, refused) =
-                    translate_commands(&loaded.jar, &mut loaded.host, &loaded.row.id);
+                let (native, commands, refused) = if engine::runs_on_interpreter(&loaded.row.file) {
+                    interpreter_commands(loaded)
+                } else {
+                    // Another engine's pack: its tree is the JVM's Brigadier one, read by the
+                    // engine after the listeners above (H10 in-game round 4).
+                    let (native, refused) = engine::commands(loaded);
+                    (native, Vec::new(), refused)
+                };
                 let translation_unknown =
                     loaded.host.unknown_host_call_count().saturating_sub(before);
                 // Registration is a callback like any other: its listeners' work and failures
@@ -992,6 +1046,28 @@ impl Hooks for HorizonJava {
                 log_stdout(&loaded.row.id, &mut loaded.host);
                 loaded.native_commands = native;
                 loaded.commands = commands;
+            }
+            if !engine::runs_on_interpreter(&loaded.row.file) {
+                // Another engine's usages run there (`engine::run_command`).
+                for native in &loaded.native_commands {
+                    let shared = game_dispatch::StateHandle::new(self);
+                    let jar = Arc::clone(&loaded.jar);
+                    let usage = native.usage.clone();
+                    event.commands.push(native.clone().executes(move |_, _, _| {
+                        let mut state = shared.lock();
+                        Err(
+                            match state
+                                .jars
+                                .iter_mut()
+                                .find(|loaded| Arc::ptr_eq(&loaded.jar, &jar))
+                            {
+                                Some(loaded) => engine::run_command(loaded, &usage),
+                                None => refuse(&usage, "its jar is no longer loaded".to_owned()),
+                            },
+                        )
+                    }));
+                }
+                continue;
             }
             // `translate_commands` pushes a usage and its Java command together, so the two lists
             // pair up one to one.
@@ -1025,8 +1101,29 @@ impl Hooks for HorizonJava {
         let tick_count = event.context.tick.get().min(i32::MAX as u64) as i32;
         self.lock().tick_count = tick_count;
         let dedicated = event.context.authority == Authority::DedicatedServer;
+        // `IntegratedServer.tickServer` pauses while nobody is on the player list (and while
+        // the game is paused, when Horizon ticks nothing): `MinecraftServer.tickServer`, its
+        // HEAD and its TAIL do not run. Horizon ticks an empty integrated server, so a tick
+        // that starts with nobody listed runs neither site; the decision holds for its end, as
+        // vanilla's placement tick runs no TAIL though the host is listed by then (#248's
+        // re-check). A dedicated server always ticks into `tickServer` (`exact_here`).
+        //
+        // Fabric's `START_SERVER_TICK` and `END_SERVER_TICK` fire inside that body too (at its
+        // `tickChildren` call and its tail), so the firing says whether it runs
+        // (`EventContext::server_ticks`). The HotSpot engine reads it and runs no tick
+        // listener of a tick vanilla skips; the interpreter does not read it (it still fires
+        // them: docs/hotspot/mod-integration.md, "Ticks").
+        let open = match event.phase {
+            ServerTickPhase::ServerTickStart { .. } => {
+                let open = dedicated || !host.players().server_players().is_empty();
+                self.lock().tick_open = open;
+                open
+            }
+            _ => self.lock().tick_open,
+        };
         let context = EventContext {
             has_time: Some(host.server_has_time()),
+            server_ticks: Some(open),
             ..EventContext::default()
         };
         self.fire_bridged(
@@ -1037,20 +1134,25 @@ impl Hooks for HorizonJava {
             context,
             |_| true,
         );
-        // `IntegratedServer.tickServer` pauses while nobody is on the player list (and while
-        // the game is paused, when Horizon ticks nothing): `MinecraftServer.tickServer`, its
-        // HEAD and its TAIL do not run. Horizon ticks an empty integrated server, so a tick
-        // that starts with nobody listed runs neither site; the decision holds for its end, as
-        // vanilla's placement tick runs no TAIL though the host is listed by then (#248's
-        // re-check). A dedicated server always ticks into `tickServer` (`exact_here`).
-        let open = match event.phase {
-            ServerTickPhase::ServerTickStart { .. } => {
-                let open = dedicated || !host.players().server_players().is_empty();
-                self.lock().tick_open = open;
-                open
+        if matches!(event.phase, ServerTickPhase::ServerTickEnd { .. }) {
+            let mut state = self.lock();
+            state.tick_open = false;
+            // The tick is over: another engine's pack runs its collection point now, if its
+            // listeners ran this tick and `END_SERVER_TICK` ran none. Vanilla's tick body ticked
+            // every level (`getAllLevels()`, the façade's list), where Sunrise fires the level
+            // tick hooks only for the levels it doesn't leave idle: the engine counts the rest.
+            if crate::engine::any_elsewhere(&state.jars) {
+                let levels: Option<Vec<String>> =
+                    open.then(|| state.levels.iter().map(|level| level.id.clone()).collect());
+                // The tick's own façade, as `fire_bridged` builds it: a window the engine runs
+                // alone at the tick's end is a firing of this server (H10 in-game r4 review
+                // B2). Built only for a jar on another engine: it clones the players and levels.
+                let mut facade = state.facade();
+                facade.dedicated = dedicated;
+                let facade = Arc::new(facade);
+                crate::engine::tick_ended(&mut state.jars, levels.as_deref(), &facade);
             }
-            _ => std::mem::take(&mut self.lock().tick_open),
-        };
+        }
         if !open {
             return;
         }
@@ -1114,6 +1216,8 @@ impl Hooks for HorizonJava {
         let context = EventContext {
             level: Some(event.level.dimension_id().to_owned()),
             has_time: Some(has_time),
+            // A server level ticks inside `tickServer`'s body (`server_tick`).
+            server_ticks: matches!(host, HostSide::Server(_)).then(|| self.lock().tick_open),
             ..EventContext::default()
         };
         match host {
@@ -1140,6 +1244,8 @@ impl Hooks for HorizonJava {
         let context = EventContext {
             level: Some(event.level.dimension_id().to_owned()),
             has_time: Some(side_has_time(&host)),
+            // A server level ticks inside `tickServer`'s body (`server_tick`).
+            server_ticks: matches!(host, HostSide::Server(_)).then(|| self.lock().tick_open),
             ..EventContext::default()
         };
         match host {
@@ -2287,6 +2393,9 @@ impl HorizonJava {
         wanted: impl Fn(&GameListener) -> bool,
     ) -> Fired {
         let mut state = self.lock();
+        if let Some(host) = server.as_deref().or(sound_server.as_deref()) {
+            state.refresh_membership(host, event == GameEvent::ServerStopping);
+        }
         let mut facade = state.facade();
         facade.dedicated = dedicated;
         if let Some(host) = server.as_deref().or(sound_server.as_deref()) {
@@ -2305,9 +2414,7 @@ impl HorizonJava {
             sound::sync_unknown_sound_streams(&mut state.jars, |jar| &mut jar.host);
         for loaded in &mut state.jars {
             // Every jar's host hears about the level this firing names, whether or not it has a
-            // listener for the event: `MinecraftServer.getAllLevels()` answers from what the
-            // game announced, and a jar that only listens for `server_started` must still see
-            // the levels loaded before it.
+            // listener for the event. These rows supply clocks. Membership is independent.
             loaded.host.note_firing_levels(&firing);
             loaded
                 .host
@@ -2569,6 +2676,10 @@ impl HorizonJava {
         site: &str,
         objects: impl FnOnce(&mut State) -> Option<(Option<GameObject>, Vec<Arg>)>,
     ) -> bool {
+        #[cfg(all(test, decaf_hotspot))]
+        if site == "java_server_stopped" {
+            engine_hotspot::trace_stop_hook();
+        }
         let (fired, mut sound_streams) = {
             let mut state = self.lock();
             if !state
@@ -2577,6 +2688,9 @@ impl HorizonJava {
                 .any(|jar| !jar.hooks.entries(site).is_empty())
             {
                 return false;
+            }
+            if let Some(server) = host.as_deref() {
+                state.refresh_membership(server, false);
             }
             // `None`: a player the firing hands over is not listed (`game_hooks::player`).
             let Some((receiver, args)) = objects(&mut state) else {
@@ -2864,11 +2978,53 @@ fn run_listeners_with_sounds(
     let mut counts = vec![(0, 0); jars.len()];
     let mut recorded_sounds = Vec::new();
     let event = firing.event;
-    for &(at, slot) in order {
+    let mut next = 0;
+    while let Some(&(at, slot)) = order.get(next) {
+        next += 1;
         // Listeners of several jars interleave in one firing: a level sound stream any jar's
         // call left unknown (this firing's or a nested one's) is unknown for this listener's jar
         // too (`sound.rs`).
         let sound_streams = sound::gather_unknown_sound_streams(jars.iter().map(|jar| &jar.host));
+        if !crate::engine::runs_on_interpreter(&jars[at].row.file) {
+            // Another engine's pack (HotSpot): its listeners run on its JVM, one batch for
+            // each run of consecutive listeners of it in the loaders' order, with its host
+            // and the firing handed over and back (`engine_hotspot::run_listeners`). A listener
+            // whose answer decides (`embed::DECIDING_EVENTS`) stops the batch there and the
+            // firing with it, as a stopping interpreter listener does below.
+            let end = order[next..]
+                .iter()
+                .position(|&(other, _)| other != at)
+                .map_or(order.len(), |run| next + run);
+            let slots: Vec<usize> = std::iter::once(slot)
+                .chain(order[next..end].iter().map(|&(_, slot)| slot))
+                .collect();
+            next = end;
+            let loaded = &mut jars[at];
+            sound::share_unknown_sound_streams([&mut loaded.host], &sound_streams);
+            let sounds_before = firing.sounds.len();
+            let outcomes = crate::engine::run_listeners(loaded, &slots, firing);
+            if firing.sounds.len() > sounds_before {
+                for effect in firing.sounds[sounds_before..].iter().cloned() {
+                    recorded_sounds.push((at, effect));
+                }
+            }
+            // The engine logs a failing listener once (a tick listener fails every tick); the
+            // row counts each failure.
+            let mut stop = false;
+            for outcome in outcomes {
+                match outcome {
+                    Ok(run) => {
+                        counts[at].0 += usize::from(run.ran);
+                        stop |= run.stop;
+                    }
+                    Err(_) => counts[at].1 += 1,
+                }
+            }
+            if stop {
+                break;
+            }
+            continue;
+        }
         let LoadedJar {
             row,
             jar,
@@ -3356,6 +3512,18 @@ struct Translator<'a> {
     refused: usize,
 }
 
+/// [`translate_commands`] for an interpreter jar, nothing for another engine's. A HotSpot pack's
+/// Brigadier tree is in the JVM (the real brigadier jar), never in the interpreter's command
+/// model: nothing to translate, and no command of it may run on the interpreter (H10 in-game
+/// review m4). Its registration listeners are withheld, counted, at the start.
+fn interpreter_commands(loaded: &mut LoadedJar) -> (Vec<Command>, Vec<JavaCommand>, usize) {
+    if engine::runs_on_interpreter(&loaded.row.file) {
+        translate_commands(&loaded.jar, &mut loaded.host, &loaded.row.id)
+    } else {
+        (Vec::new(), Vec::new(), 0)
+    }
+}
+
 fn translate_commands(
     jar: &NativeJar,
     host: &mut StdHost,
@@ -3595,12 +3763,23 @@ impl State {
         }
     }
 
-    /// Every row the report carries, run jars first, in file-name order.
-    fn rows(&self) -> impl Iterator<Item = &JarRow> {
+    /// Every row the report carries, run jars first, in file-name order, then the jars that
+    /// run in their packs, then the refused ones.
+    fn rows(&self) -> impl Iterator<Item = std::borrow::Cow<'_, JarRow>> {
+        use std::borrow::Cow;
         self.jars
             .iter()
-            .map(|jar| &jar.row)
-            .chain(self.refused.iter())
+            .map(|jar| Cow::Borrowed(&jar.row))
+            .chain(self.member_rows().map(|(row, _)| Cow::Owned(row)))
+            .chain(self.refused.iter().map(Cow::Borrowed))
+    }
+
+    /// Each [`PackMember`]'s row as its pack's row stands now, with the member.
+    fn member_rows(&self) -> impl Iterator<Item = (JarRow, &PackMember)> {
+        self.pack_members.iter().filter_map(|member| {
+            let pack = self.jars.iter().find(|jar| jar.row.file == member.pack)?;
+            Some((member.row(&pack.row), member))
+        })
     }
 
     /// Bring each run jar's [`JarRow::counted_since_start`] up to date from its host, the one
@@ -3617,7 +3796,8 @@ impl State {
     /// Counters are per server: the jars ran once at the content phase, and a second world this
     /// process hosts starts its own report with zero callbacks and commands.
     fn reset_server(&mut self) {
-        let later_server = self.servers_started > 0;
+        let later_server = self.servers_started > 0 || self.server_views.ended;
+        self.server_views.start();
         self.servers_started = self.servers_started.saturating_add(1);
         for jar in &mut self.jars {
             // A later server's report counts only its own calls; the first one's counts every
@@ -3625,11 +3805,11 @@ impl State {
             // content and command registration, whose calls belong in this report).
             if later_server {
                 jar.row.counted_baseline = counted_by_name(&jar.host);
-                // The jar's host lives on from the first server, and this path never resets
-                // its server state (saved data, command callbacks, caches): the later server's
-                // report counts that, once per jar, so it cannot read clean (r22 second read
-                // B10). The server and its listeners still run as usual.
-                jar.host.note_unknown_game_hook(runtime::SECOND_SERVER);
+                // A resident jar can retain state even across a complete teardown. Count
+                // each later start once. HotSpot drains its own marker on the owner thread.
+                if engine::runs_on_interpreter(&jar.row.file) {
+                    jar.host.note_unknown_game_hook(runtime::SECOND_SERVER);
+                }
             }
             jar.row.counted_since_start.clear();
             jar.row.callbacks_ran = 0;
@@ -3649,6 +3829,17 @@ impl State {
             // Nor a level sound stream: the new server's levels (and Sunrise's streams for them)
             // start fresh.
             jar.host.forget_unknown_server_sound_streams();
+            if engine::runs_on_interpreter(&jar.row.file) {
+                jar.host.start_server_views();
+            } else {
+                #[cfg(decaf_hotspot)]
+                engine_hotspot::server_boundary(
+                    jar,
+                    crate::hotspot::embed::ServerBoundary::Start {
+                        dedicated: self.dedicated,
+                    },
+                );
+            }
         }
         self.live_menus.reset_server();
         self.leavers.clear();
@@ -3656,6 +3847,7 @@ impl State {
 }
 
 /// One jar's outcome, the row the report holds and the line the log gets.
+#[derive(Clone)]
 struct JarRow {
     file: String,
     id: String,
@@ -4171,6 +4363,11 @@ fn report_json(state: &State, client: &client::State) -> serde_json::Value {
             }
             row
         })
+        .chain(state.member_rows().map(|(row, member)| {
+            let mut row = row.json();
+            row["pack"] = json!(member.pack);
+            row
+        }))
         .chain(state.refused.iter().map(JarRow::json))
         .collect();
     let client_rows: Vec<_> = client.report_rows().collect();
@@ -4300,6 +4497,11 @@ mod tests {
         let marker = format!("bridge: {}", runtime::SECOND_CLIENT_JOIN);
         let check = |expected: usize| {
             for row in java.lock_client().report_rows() {
+                assert!(
+                    row["counted"]
+                        .get(format!("bridge: {}", runtime::SECOND_SERVER))
+                        .is_none()
+                );
                 assert_eq!(
                     row["counted"][&marker].as_u64().unwrap_or_default(),
                     expected as u64,
@@ -4317,6 +4519,7 @@ mod tests {
         )];
         mod_api::testing::with_mods(mods.into(), || {
             for login in 0usize..3 {
+                java.lock().reset_server();
                 java.on_client_level_load();
                 check(login.saturating_sub(1));
                 mod_api::dispatch_client_player_logging_in(&mut host, 42, 7);

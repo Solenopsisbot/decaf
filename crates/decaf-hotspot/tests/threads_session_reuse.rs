@@ -152,8 +152,7 @@ fn quiescent_and_cleanly_exited_pools_stay_clean_and_allow_session2_reuse() {
                 s1::jvm_poisoned().is_none(),
                 "JVM must remain unpoisoned for Session 2"
             );
-            // Reinstall within one scope. A full scope shutdown permanently stops
-            // the original Java handle reaper and is not a supported restart path.
+            // Reinstall within one scope, keeping the same handle reaper.
             drop(_inst);
             let _inst = s1::try_install_empty()?;
             let sid2 = s1::active_session_id();
@@ -189,4 +188,64 @@ fn quiescent_and_cleanly_exited_pools_stay_clean_and_allow_session2_reuse() {
         destroyed.is_ok(),
         "Vm::destroy_bounded failed: {destroyed:?}"
     );
+}
+
+#[test]
+fn retained_scoped_installation_cannot_close_twice() {
+    if std::env::var_os("DECAF_RETAINED_INSTALLATION_CHILD").is_none() {
+        let status = std::process::Command::new("timeout")
+            .args(["-k", "2s", "20s"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "retained_scoped_installation_cannot_close_twice",
+                "--nocapture",
+            ])
+            .env("DECAF_RETAINED_INSTALLATION_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "retained installation child {status}");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let classes = s1::compile_runtime_with_probe(
+        tmp.path(),
+        "decaf/rt/sandbox/SessionReuseProbe.java",
+        PROBE,
+    );
+    let mut config = VmConfig::from_env(&classes.to_string_lossy()).unwrap();
+    config
+        .options
+        .push("--enable-native-access=ALL-UNNAMED".into());
+    let vm = Vm::create(&config).unwrap();
+    {
+        let mut thread = vm.attach().unwrap();
+        // SAFETY: local references stay on this owner attachment.
+        let mut env = unsafe { thread.raw_env() };
+        s1::register_sandbox(&mut env).unwrap();
+        let held = s1::scope(&mut env, |_| s1::try_install_empty()).unwrap();
+        assert_eq!(s1::active_session_id(), 0);
+        drop(held);
+        let stale = s1::scope(&mut env, |_| s1::try_install_empty())
+            .expect("scope must reopen after retained guard drop");
+        s1::scope(&mut env, |env| {
+            let _current = s1::try_install_empty()?;
+            let id = s1::active_session_id();
+            assert_ne!(id, 0);
+            drop(stale);
+            assert_eq!(s1::active_session_id(), id);
+            assert!(s1::finish_window(env)?.is_none());
+            let (unknown, refusals, outside, _) = s1::close_empty_session()?;
+            assert_eq!((unknown, refusals, outside), (0, 0, 0));
+            eprintln!(
+                "retained guard released once, newer installation {id} stayed active and clean"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(s1::active_session_id(), 0);
+        assert!(s1::jvm_poisoned().is_none());
+    }
+    // SAFETY: all scopes have ended and the owner detached.
+    unsafe { vm.destroy_bounded(Duration::from_secs(4)) }.unwrap();
 }

@@ -3441,7 +3441,17 @@ public class WorkerReport {
         let mut attachment = vm.attach().unwrap();
         // SAFETY: all local refs are scoped to this attachment.
         let mut env = unsafe { attachment.raw_env() };
-        let (result, _session) = start_fabric(&mut env, &launch).unwrap();
+        let (result, mut session) = start_fabric(&mut env, &launch).unwrap();
+        assert_eq!(result.failures.len(), result.causes.len());
+        let mut snapshot = None;
+        session
+            .hand_over(
+                |host, _, moved| snapshot = Some((host, moved)),
+                || None::<(_, ())>,
+            )
+            .unwrap();
+        session.close(&mut env);
+        let (host, bridge_counted) = snapshot.unwrap();
         // The trusted fixture injects a real interrupt during embedded teardown
         // to exercise diagnostic filtering. Production leaves raw workers alone.
         // The CLI control releases the survivor without an interrupt.
@@ -3451,11 +3461,8 @@ public class WorkerReport {
         } else {
             assert_eq!(result.failures, failures);
         }
-        assert_eq!(result.bridge_counted, usize::from(!noise));
-        assert_eq!(
-            result.host.unknown_host_call_count(),
-            1 + usize::from(!noise)
-        );
+        assert_eq!(bridge_counted, usize::from(!noise));
+        assert_eq!(host.unknown_host_call_count(), 1 + usize::from(!noise));
         if let Some(census) = census {
             let expected = [
                 (
@@ -3464,7 +3471,7 @@ public class WorkerReport {
                 ),
                 ("hotspot#mod thread outlived session()V".to_string(), 1),
             ];
-            let embedded = result.host.unknown_host_calls();
+            let embedded = host.unknown_host_calls();
             assert_eq!(embedded, expected[usize::from(noise)..]);
             eprintln!(
                 "report {timing} cli={} late={} keys={} failed={} facts={} reason={} embed={} keys={embedded:?} failed={:?}",
@@ -3474,7 +3481,7 @@ public class WorkerReport {
                 cli["failed"],
                 census["verdict"],
                 census["reason"],
-                result.bridge_counted,
+                bridge_counted,
                 result.failures
             );
             assert_eq!(cli["late_mod_thread_events"], 1, "{cli}");

@@ -85,6 +85,22 @@ pub(crate) fn preference() -> Vec<Box<dyn Engine>> {
     ]
 }
 
+/// Whether the client pass (`client::State::ensure_loaded_with_version`) may run the jar in
+/// `file` on the interpreter, claiming it there: false for a jar the HotSpot engine holds, which
+/// the client pass refuses without running any of its Java. One pack never runs on two engines
+/// in one process (H10 in-game review M1). Always true in the default build.
+pub(crate) fn client_may_interpret(file: &str) -> bool {
+    #[cfg(decaf_hotspot)]
+    {
+        crate::engine_hotspot::client_claim(file)
+    }
+    #[cfg(not(decaf_hotspot))]
+    {
+        let _ = file;
+        true
+    }
+}
+
 /// Whether the jar in `file` may run Java on the interpreter after its start: a jar the HotSpot
 /// engine started keeps its objects in the JVM, so content code skips it where it would bind the
 /// jar's Java (parts, component codecs, attachment types). Always true in the default build.
@@ -97,6 +113,127 @@ pub(crate) fn runs_on_interpreter(file: &str) -> bool {
     {
         let _ = file;
         true
+    }
+}
+
+/// Run `slots` (indices into `loaded.listeners`, in the loaders' order) of a jar
+/// [`runs_on_interpreter`] refuses, on the engine that started it, and answer each one's outcome
+/// in `slots`' order (`engine_hotspot::run_listeners`). Never called in the default build, where
+/// every jar runs on the interpreter.
+pub(crate) fn run_listeners(
+    loaded: &mut crate::LoadedJar,
+    slots: &[usize],
+    firing: &mut crate::runtime::events::EventFiring,
+) -> Vec<Result<crate::runtime::events::ListenerRun, String>> {
+    #[cfg(decaf_hotspot)]
+    {
+        crate::engine_hotspot::run_listeners(loaded, slots, firing)
+    }
+    #[cfg(not(decaf_hotspot))]
+    {
+        let _ = (loaded, firing);
+        slots
+            .iter()
+            .map(|_| Err("this build has no engine but the interpreter".to_owned()))
+            .collect()
+    }
+}
+
+/// The usages of the commands a jar [`runs_on_interpreter`] refuses registered on its engine,
+/// and how many usages were left out (`engine_hotspot::commands`), once its registration
+/// listeners ran. Nothing in the default build.
+pub(crate) fn commands(loaded: &mut crate::LoadedJar) -> (Vec<crate::Command>, usize) {
+    #[cfg(decaf_hotspot)]
+    {
+        crate::engine_hotspot::commands(loaded)
+    }
+    #[cfg(not(decaf_hotspot))]
+    {
+        let _ = loaded;
+        (Vec::new(), 0)
+    }
+}
+
+/// One of those usages ran: what its engine answers (`engine_hotspot::run_command`). Never
+/// called in the default build, which registers none.
+pub(crate) fn run_command(loaded: &mut crate::LoadedJar, usage: &str) -> Box<mod_api::Text> {
+    #[cfg(decaf_hotspot)]
+    {
+        crate::engine_hotspot::run_command(loaded, usage)
+    }
+    #[cfg(not(decaf_hotspot))]
+    {
+        let _ = loaded;
+        crate::refuse(
+            usage,
+            "this build has no engine but the interpreter".to_owned(),
+        )
+    }
+}
+
+/// Whether a jar of `jars` runs on another engine than the interpreter (the HotSpot engine).
+pub(crate) fn any_elsewhere(jars: &[crate::LoadedJar]) -> bool {
+    #[cfg(decaf_hotspot)]
+    {
+        jars.iter().any(|jar| !runs_on_interpreter(&jar.row.file))
+    }
+    #[cfg(not(decaf_hotspot))]
+    {
+        let _ = jars;
+        false
+    }
+}
+
+/// A server tick ended: each jar another engine started finishes the tick there
+/// (`engine_hotspot::tick_ended`: the model session's collection point, and the count of level
+/// tick listeners Sunrise gave no hook for). `levels` is the server's levels when vanilla ran
+/// the tick's body, `None` when it didn't. `facade` is the tick's façade (the server's kind
+/// with it), which a window the engine runs alone at the tick's end carries (H10 in-game r4
+/// review B2). `lib.rs` calls it only when [`any_elsewhere`].
+pub(crate) fn tick_ended(
+    jars: &mut [crate::LoadedJar],
+    levels: Option<&[String]>,
+    facade: &std::sync::Arc<crate::runtime::events::EventFacade>,
+) {
+    #[cfg(decaf_hotspot)]
+    for jar in jars
+        .iter_mut()
+        .filter(|jar| !runs_on_interpreter(&jar.row.file))
+    {
+        crate::engine_hotspot::tick_ended(jar, levels, facade);
+    }
+    #[cfg(not(decaf_hotspot))]
+    let _ = (jars, levels, facade);
+}
+
+/// A server stopped (`SERVER_STOPPED`, after its listeners ran): each jar another engine started
+/// lets that server go there when another may follow in this process
+/// (`engine_hotspot::server_stopped`: a client's next single player world is a new server
+/// object, H10 in-game r4 M2). `dedicated`: the stopped server was a dedicated server.
+pub(crate) fn server_stopped(jars: &mut [crate::LoadedJar], dedicated: bool) {
+    if dedicated {
+        return;
+    }
+    for jar in jars {
+        if runs_on_interpreter(&jar.row.file) {
+            jar.host.end_server();
+        } else {
+            #[cfg(decaf_hotspot)]
+            crate::engine_hotspot::server_stopped(jar, dedicated);
+        }
+    }
+}
+
+/// What another engine's listener dispatch did this process, as one log line, if it did
+/// anything (`engine_hotspot::dispatch_summary`).
+pub(crate) fn dispatch_summary() -> Option<String> {
+    #[cfg(decaf_hotspot)]
+    {
+        crate::engine_hotspot::dispatch_summary()
+    }
+    #[cfg(not(decaf_hotspot))]
+    {
+        None
     }
 }
 

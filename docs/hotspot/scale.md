@@ -3314,18 +3314,39 @@ Ranked by how many mods each member stops as the **first failure or refusal** (a
 
 #### Design report: `distanthorizons` `ThreadPoolExecutor#execute` (not built this round)
 
-**What happens in bytecode.** During Mixin config selection, `AbstractDhMixinPlugin.<clinit>` calls `new DhLoggerBuilder().build()`, which initializes `com.seibel.distanthorizons.core.logging.DhLogger.<clinit>`. That `<clinit>` creates `TICKER_THREAD = ThreadUtil.makeSingleDaemonThreadPool("DH-Logger-Ticker")` (a `java.util.concurrent.ThreadPoolExecutor`) and calls `TICKER_THREAD.execute(DhLogger::runTickerLoop)`. `runTickerLoop()` is an infinite loop (`while (true) { Thread.sleep(1000L); LOGGER_REF_LIST.removeIf(...); LOGGER_REF_LIST.forEach(DhLogger::tick); }`) catching `Throwable`. In Decaf, `ThreadPoolExecutor#execute` is `Action.COUNT` at tier `OTHER`, so counting it sets the file epoch (`unknown-file-epoch`) during Mixin selection before `ferrite-core`'s config plugin reads `ferritecore.mixin.properties` via `Files.newInputStream`, causing `ferrite-core` (and therefore the greedy pack with `distanthorizons`) to refuse.
+**Two paths to the same listing refusal.** The original calls-r1 run counted a
+ticker submission during Mixin selection. With Stage 1 and Distant Horizons
+3.4.0-26.3, the JVM can stop earlier. During `AbstractDhMixinPlugin.<clinit>`,
+`DhLoggerBuilder.getCallingClassName` scans the current thread's stack. It skips
+its own class and names starting with `java.lang.Thread`. The first remaining
+name is `com.seibel.distanthorizons.common.commonMixins.AbstractDhMixinPlugin`.
+The builder and logger each add a `DistantHorizons-` prefix.
 
-**Why naive fixes violate honesty or termination:**
-1. *Running on a real background thread* breaks every single-threaded determinism and honesty invariant: `StdHost` and the JNI bridge are single-threaded and locked around sequential calls; concurrent mod code can race on the file epoch, console output, counted-call totals, and `WeakReference` GC-timing (`DhLogger` logs warnings when GC clears a `WeakReference`), and a daemon thread could stay alive past session teardown or observe post-reset state.
-2. *Running inline (like `InlineExecutor`)* hangs forever because `runTickerLoop()` never returns (and catches `Throwable`, so even a thrown `Refused` inside `Thread.sleep` would loop infinitely unless uncaught or specifically intercepted).
-3. *Allowing `ThreadPoolExecutor#execute` to stay counted without setting the file epoch* would violate the file-epoch honesty rule in general, because an arbitrary `Runnable` submitted to a `ThreadPoolExecutor` in real Java might write or delete files on disk before later mods read them (so claiming "file absent" after a skipped `execute` would be a false answer).
+On the 198-root Fabric run at `d93e08bf8`, C2ME's `PlatformDependent.isWindows`
+already made file state unknown. With C2ME removed, the JVM starts selection
+with known file state. The counted `Thread.getStackTrace()` itself leaves
+that state unchanged. Its array result cannot carry a placeholder, so Mixin
+catches the refusal during plugin construction. The subsequent varargs
+`ILogger.log` call receives that throwable and makes file state unknown.
+Kiwi then tries to list `/horizon/game/kiwipacks` with a `FileFilter` and
+cannot use the counted result. An earlier interpreter pass has its own
+counts, but the launcher restores the file snapshot before JVM selection.
 
-**Safe design options for a future round:**
-- **Option A — Static/bytecode purity proof on the submitted `Runnable` (narrow, honest epoch exemption).** Inspect the submitted task's reachable call graph (bounded fixed-point over rewritten mod classes) or run a deterministic single-step dry probe: if the `Runnable` cannot reach any file-I/O, reflection, or unknown host sink before hitting `Thread.sleep` / blocking, keep `ThreadPoolExecutor#execute` counted (so the run is never reported `ran-clean`) while tagging its count as *file-epoch-preserving* (no filesystem mutation possible before the first sleep/block). Still honest: any task that could touch files sets the epoch as today.
-- **Option B — Cooperative single-threaded task scheduler with step/sleep yield.** Queue submitted `Runnable`s instead of executing them immediately; run them only at defined yield points or bounded cooperative slices on the main thread, suspending on `Thread.sleep`/`Object.wait`/`BlockingQueue.take` rather than looping. Because `DhLogger.runTickerLoop()` immediately calls `Thread.sleep(1000L)` as its first instruction, a cooperative scheduler can prove it performs zero effects before `t = 1000 ms` (well past Mixin selection) without spawning any OS thread. Needs careful design for virtual-clock advancement, exception isolation, and ensuring tasks submitted during `<clinit>` cannot deadlock on class initialization locks.
+**Why supplying caller names is insufficient.** In a separate fixture on
+`306c85e34`, supplying the logger names in source allowed initialization
+to reach `ThreadPoolExecutor.execute`. That submission also made the next
+filtered listing fail. The same listing completed with neither operation.
+This fixture isolates the two paths. The real pack did not run with altered names.
 
-Both options cross the file-epoch and concurrency-scheduler boundaries, so `ThreadPoolExecutor#execute` remains counted (and epoch-setting) in this round.
+The pinned `DhLogger.<clinit>` creates a daemon pool named `Log Ticker` and
+submits `runTickerLoop`. The loop sleeps for 1,000 ms, processes weak logger
+references and resets rate counters. It catches `Exception` and retries.
+Decaf's `Refused` extends `Error`, so that handler cannot catch it.
+
+The loop has no normal exit. Running it inline can block dispatch. A worker
+can outlive a session, and submitting work can invoke a custom thread factory
+before the first sleep. The sleep gives no bound on when Mixin selection
+finishes. Keep the submission counted and preserve its effect on file state.
 
 #### After-results on `hotspot-calls-r1` (`settled-198` boot blockers)
 

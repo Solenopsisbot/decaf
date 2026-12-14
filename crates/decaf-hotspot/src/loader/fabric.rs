@@ -285,6 +285,45 @@ fn raise_open_file_limit() {
     }
 }
 
+/// Review of r5 (B5): `host`, with the jars' real bytes in its own resource table for every
+/// metadata file a Fabric view rewrote ([`super::fabric_view::real_entries_of_path`]).
+///
+/// The view is for hnj's Mixin scan only (`parse_roots`, `parse_nested`), but hnj answers the
+/// interpreter's `getResource`, `getResourceAsStream` and `getResources` from the same jar
+/// models. It answers from the host's own table first, then from the linked jars in link order,
+/// the first one that holds the name (`linked_resources.rs`): one copy for the whole class path,
+/// as the JVM's class loader gives. The host's own table is seeded from the primary, and the
+/// links are the other providers in order. So the copy it answers is the first provider's that
+/// holds the name; when that provider's model is a view, its real bytes go in under the marker
+/// the host already answers (the JVM loads `urls`, so that file is the one to read).
+fn real_metadata(
+    mut host: StdHost,
+    providers: &[Cow<'_, NativeJar>],
+    urls: &[String],
+) -> Result<StdHost, Refusal> {
+    use super::fabric_view::{MANIFEST, TOML_METADATA, real_entries_of_path};
+    for name in TOML_METADATA.iter().chain([&MANIFEST]) {
+        let Some(marker) = host.resource(name).map(str::to_owned) else {
+            continue;
+        };
+        // `resource_names` is sorted, so the walk stops at the first name not before `name`.
+        let Some(owner) = providers
+            .iter()
+            .position(|jar| jar.resource_names().find(|held| *held >= *name) == Some(*name))
+        else {
+            continue;
+        };
+        let real =
+            real_entries_of_path(Path::new(&urls[owner])).map_err(|e| Refusal::at("seed", e))?;
+        if let Some((_, bytes)) = real.into_iter().find(|(entry, _)| entry == name) {
+            host = host
+                .with_resource(*name, marker)
+                .with_resource_bytes(*name, bytes);
+        }
+    }
+    Ok(host)
+}
+
 fn resolve_worker_count(items: usize) -> usize {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     std::env::var("DECAF_RESOLVE_THREADS")
@@ -309,12 +348,22 @@ fn parse_roots(paths: &[String]) -> Vec<Result<NativeJar, String>> {
         raise_open_file_limit();
     }
     let parse_one = |path: &str| {
-        if lazy {
+        // H10 in-game r4 B5: a dual-loader jar whose NeoForge or Forge metadata names Mixin
+        // configs is read from its Fabric view (`fabric_view`), in memory, so the model holds
+        // only the configs Fabric applies. The JVM still loads the jar at `path`.
+        let view = super::fabric_view::fabric_view_of_path(Path::new(path));
+        if let Ok(Some(view)) = &view {
+            return NativeJar::from_bytes(view).map_err(|e| format!("{path}: {e}"));
+        }
+        let jar = if lazy {
             NativeJar::from_path_lazy(Path::new(path))
         } else {
             NativeJar::from_path(Path::new(path))
         }
-        .map_err(|e| format!("{path}: {e}"))
+        .map_err(|e| format!("{path}: {e}"))?;
+        // A jar the view could not read refuses with the parse's own error when it has one,
+        // else with the view's: never a model that may hold another loader's configs.
+        view.map(|_| jar)
     };
     let workers = resolve_worker_count(paths.len());
     if workers <= 1 {
@@ -416,13 +465,20 @@ fn parse_nested(
         // lazyjars: the jar is read from the private copy so its entries stay on disk there;
         // the copy lives in `archives`, which the plan keeps through the last callback and the
         // jar's file source keeps until its last entry is dropped.
-        let jar = if lazy {
+        // H10 in-game r4 B5: as a root jar (`parse_roots`), a nested dual-loader jar's model is
+        // its Fabric view; `file`, which the JVM loads, keeps the bytes Fabric extracted.
+        let view = super::fabric_view::fabric_view(&bytes);
+        let jar = if let Ok(Some(view)) = &view {
+            NativeJar::from_bytes(view)
+        } else if lazy {
             let keep: std::sync::Arc<dyn std::any::Any + Send + Sync> = archives.clone();
             NativeJar::from_bytes_on_disk(&bytes, &file, Some(keep))
         } else {
             NativeJar::from_bytes(&bytes)
         }
         .map_err(|e| Refusal::at("load", format!("{}: {e}", item.origin)))?;
+        // As for a root: a view error refuses, after the parse's own error.
+        view.map_err(|e| Refusal::at("load", format!("{}: {e}", item.origin)))?;
         drop(bytes);
         same_mod(&jar, &item.id, &item.version, &item.origin)?;
         Ok((file, jar))
@@ -1047,7 +1103,7 @@ fn resolve(
         .collect();
     // The host answers the mod set Fabric selected and its builtins, and nothing else as
     // loaded: no Fabric API stand-in (`StdHost::with_real_fabric_selection`).
-    let mut host = primary
+    let host = primary
         .seed_selected_fabric(
             StdHost::with_counted_history()
                 .with_environment_type(side)
@@ -1056,6 +1112,10 @@ fn resolve(
             &links,
         )
         .map_err(|e| Refusal::at("seed", e))?;
+    // Review of r5 (B5): a dual-loader jar's model is its Fabric view, and hnj answers the
+    // interpreter's resource reads from the models. The real bytes of what a view rewrote go in
+    // the host's own table, so a config plugin or bootstrap injector reads the jar as it is.
+    let mut host = real_metadata(host, &providers, &urls)?;
     // Only with an exact shim for every class it hands out (`loader/exact.rs`); without one
     // the run keeps the interpreter's loader model.
     if loader_exact {

@@ -15,7 +15,7 @@ public final class CloseMonitor {
     static final CountDownLatch release = new CountDownLatch(1);
     static volatile boolean watchdog;
     static Thread holder, renamer, poolWorker;
-    static boolean heldDispatch;
+    static boolean heldDispatch, expired;
 
     static void waitForClose() {
         held.countDown();
@@ -70,13 +70,82 @@ public final class CloseMonitor {
         } finally { ModThreads.popDispatchOrigin(); }
     }
 
+    static Runnable queued;
+    static CompletableFuture<Integer> pending;
+    static ModThreads.TrackedTask tracked;
+    static int calls;
+    static volatile boolean counted;
+
+    public static void embedded(String mode) throws Exception {
+        if (mode.equals("close") || mode.equals("drop") || mode.equals("expired")) {
+            expired = mode.equals("expired");
+            setup("dispatch");
+            return;
+        }
+        if (mode.equals("clean")) {
+            setup("clean");
+            return;
+        }
+        ModThreads.pushDispatchOrigin(java.util.List.of("a", "b"), "main");
+        try {
+            if (mode.equals("late")) {
+                holder = ModThreads.startForTest(() -> {
+                    waitForClose();
+                    ModThreads.isDaemon(new Thread());
+                    counted = true;
+                }, "late", "raw/Main");
+                if (!held.await(2, TimeUnit.SECONDS)) throw new AssertionError("late worker not ready");
+                return;
+            }
+            var early = ModThreads.supplyAsyncForTest(() -> ++calls, r -> queued = r, "task/Main");
+            queued.run();
+            if (ModThreads.cfJoinForTest(early) != 1) throw new AssertionError("open task did not run");
+            pending = ModThreads.supplyAsyncForTest(() -> ++calls, r -> queued = r, "task/Main");
+            var lookup = ModThreads.class.getDeclaredMethod("lookupFutureTask", Object.class);
+            lookup.setAccessible(true);
+            tracked = (ModThreads.TrackedTask) lookup.invoke(null, pending);
+            if (tracked == null || pending.isDone()) throw new AssertionError("expected deferred task");
+        } finally { ModThreads.popDispatchOrigin(); }
+    }
+
+    public static void publishLate() throws InterruptedException {
+        release.countDown();
+        if (!holder.join(java.time.Duration.ofSeconds(2)) || watchdog || !counted) {
+            throw new AssertionError("late count did not return normally");
+        }
+    }
+
+    public static void runDeferred() {
+        queued.run();
+        if (calls != 1) throw new AssertionError("sealed supplier executed: " + calls);
+        try {
+            pending.join();
+            throw new AssertionError("sealed task completed normally");
+        } catch (CompletionException e) {
+            if (!(e.getCause() instanceof IllegalStateException)
+                    || !"unadmitted task window".equals(e.getCause().getMessage())) throw e;
+        }
+        if (ModThreads.inTaskWindow() || tracked.outcome.get() != null
+                || tracked.completedObserved.get() || !tracked.observedBy.isEmpty()
+                || tracked.epilogueDone.getCount() != 0) throw new AssertionError("leaked task or observation");
+    }
+
+    public static void direct() {
+        Boundary.count("java/lang/Thread", "getId", "()J");
+    }
+
+    public static boolean retired() {
+        return Thread.getAllStackTraces().keySet().stream()
+                .noneMatch(t -> t.getName().equals("decaf-handle-reaper"));
+    }
+
     public static boolean releaseAndCheck() throws Exception {
         Thread restore = null;
         if (heldDispatch) {
             for (Thread t : Thread.getAllStackTraces().keySet()) {
                 if (t.getName().equals("decaf-restore-name")) restore = t;
             }
-            if (restore == null) throw new AssertionError("setup: no pending restoration");
+            if ((restore == null) != expired) throw new AssertionError("unexpected restoration state");
         }
         release.countDown();
         if (holder != null) holder.join(2000);
@@ -934,5 +1003,275 @@ fn worker_evidence(mode: &str) {
         .unwrap();
     }
     // SAFETY: joined workers and no active bridge attachment.
+    unsafe { vm.destroy_bounded(Duration::from_secs(4)) }.unwrap();
+}
+
+/// Exercise the real, persistent Fabric path. Each poisoned VM has its own
+/// process, a four-second Java monitor failsafe and an outer watchdog.
+#[test]
+fn embedded_worker_cutoff_and_close() {
+    if let Ok(mode) = std::env::var("DECAF_EMBED_CLOSE_CASE") {
+        embedded(&mode);
+        return;
+    }
+    let mut failures = Vec::new();
+    for mode in ["close", "drop", "expired", "clean", "task", "late"] {
+        let status = std::process::Command::new("timeout")
+            .args(["-k", "2s", "20s"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "embedded_worker_cutoff_and_close", "--nocapture"])
+            .env("DECAF_EMBED_CLOSE_CASE", mode)
+            .status()
+            .unwrap();
+        eprintln!("embedded {mode} child {status}");
+        if !status.success() {
+            failures.push((mode, status));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+fn embedded(mode: &str) {
+    use decaf_hotspot::embed::{self, FabricLaunch};
+    use std::{fs, io::Write};
+    use zip::write::SimpleFileOptions;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let classes = s1::compile_runtime_with_probe(dir, "decaf/rt/sandbox/CloseMonitor.java", PROBE);
+    // Only the trusted fixture runs the supervisor hooks. Leave the jar itself
+    // subject to the ordinary rewrite policy.
+    let open = include_str!("../java/decaf/rt/fabric/Entrypoints.java").replacen(
+        "        resetLaunchState();",
+        &format!("        resetLaunchState();\n        decaf.rt.sandbox.CloseMonitor.embedded(\"{mode}\");"),
+        1,
+    );
+    let mut threads = include_str!("../java/decaf/rt/sandbox/ModThreads.java").to_owned();
+    if mode == "late" {
+        let end = "            setTeardownInProgressNative(sessionId, false, null);";
+        threads = threads.replacen(
+            end,
+            &format!("{end}\n            CloseMonitor.publishLate();"),
+            1,
+        );
+        assert!(threads.contains("CloseMonitor.publishLate();"));
+    }
+    fs::write(dir.join("Entrypoints.java"), open).unwrap();
+    fs::write(dir.join("ModThreads.java"), threads).unwrap();
+    fs::write(
+        dir.join("Probe.java"),
+        "package fixture; public class Probe { public static void run() {} }",
+    )
+    .unwrap();
+    for (out, sources) in [
+        (
+            classes.as_path(),
+            &["Entrypoints.java", "ModThreads.java"][..],
+        ),
+        (dir, &["Probe.java"][..]),
+    ] {
+        assert!(
+            std::process::Command::new("javac")
+                .current_dir(dir)
+                .args(["--release", "25", "-cp"])
+                .arg(&classes)
+                .arg("-d")
+                .arg(out)
+                .args(sources)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let path = dir.join("probe.jar");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    zip.start_file("fabric.mod.json", SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(br#"{"schemaVersion":1,"id":"probe","version":"1","entrypoints":{"main":["fixture.Probe::run"]}}"#).unwrap();
+    zip.start_file("fixture/Probe.class", SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(&fs::read(dir.join("fixture/Probe.class")).unwrap())
+        .unwrap();
+    zip.finish().unwrap();
+    let facts = dir.join("facts.txt");
+    fs::write(&facts, "").unwrap();
+    let launch = FabricLaunch {
+        jars: &[path.display().to_string()],
+        resolver: &std::env::var("DECAF_FABRIC_RESOLVER_CP").unwrap(),
+        kind: "main",
+        facts: facts.to_str().unwrap(),
+        game_version: None,
+    };
+    let mut config = VmConfig::from_env(classes.to_str().unwrap()).unwrap();
+    config.options.extend(
+        [
+            "-Ddecaf.spike.facts=1",
+            "-Ddecaf.threads.test.hooks=1",
+            "--enable-native-access=ALL-UNNAMED",
+        ]
+        .map(String::from),
+    );
+    let vm = Vm::create(&config).unwrap();
+    let mut last_id = 0;
+    let mut closed: Option<embed::Session> = None;
+    for round in 0..if mode == "clean" { 2 } else { 1 } {
+        let selection = {
+            let mut attachment = vm.attach().unwrap();
+            // SAFETY: all local references stay with this owner attachment.
+            let mut env = unsafe { attachment.raw_env() };
+            embed::select_fabric(&mut env, &launch).unwrap()
+        };
+        let prepared = embed::prepare_fabric(&launch, selection).unwrap();
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all local references stay with this owner attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        let deadline = if mode == "expired" {
+            Instant::now()
+        } else {
+            Instant::now() + Duration::from_secs(if mode == "task" { 2 } else { 8 })
+        };
+        let (start, mut session) = embed::start_prepared(
+            &mut env,
+            prepared.with_start_deadline(deadline),
+            launch.facts,
+        )
+        .unwrap();
+        assert_eq!(start.ran, 1, "{:?}", start.failures);
+        let id = s1::active_session_id();
+        assert!(id > last_id);
+        last_id = id;
+        if let Some(mut stale) = closed.take() {
+            assert!(stale.with_host(|_| panic!("stale host read")).is_err());
+            assert!(
+                stale
+                    .hand_over::<()>(|_, _, _| panic!("stale give"), || panic!("stale next"))
+                    .is_err()
+            );
+            assert!(stale.collection_point().is_err());
+            drop(stale);
+            assert_eq!(s1::active_session_id(), id);
+            session.with_host(|_| ()).unwrap();
+            eprintln!("closed session refused all three operations, current session still active");
+        }
+        assert_eq!(s1::jvm_poisoned().is_some(), mode != "clean");
+        let total = |env: &mut jni::JNIEnv<'_>| {
+            env.call_static_method("decaf/rt/mixin/Counted", "total", "()J", &[])
+                .unwrap()
+                .j()
+                .unwrap()
+        };
+        if mode == "task" {
+            env.call_static_method(CLASS, "runDeferred", "()V", &[])
+                .unwrap_or_else(|_| panic!("{}", s1::java_error(&mut env)));
+            session.with_host(|_| ()).unwrap();
+            eprintln!(
+                "embedded task rejected, pre-seal calls=1, post-seal calls=0, no outcome or observation"
+            );
+        }
+        if mode == "late" {
+            let key = "bridge: hotspot: late mod-thread event: count: java/lang/Thread#isDaemon()Z";
+            let before = total(&mut env);
+            for expected in [1, 0] {
+                let slot = std::cell::RefCell::new(None);
+                let moved = std::cell::Cell::new(usize::MAX);
+                session
+                    .hand_over(
+                        |mut host, _, n| {
+                            moved.set(n);
+                            assert_eq!(
+                                host.unknown_host_calls()
+                                    .iter()
+                                    .find(|(k, _)| k == key)
+                                    .map(|x| x.1),
+                                Some(1)
+                            );
+                            if n == 0 {
+                                host.note_unknown_game_hook("external change");
+                            }
+                            *slot.borrow_mut() = Some(host);
+                        },
+                        || slot.take().map(|host| (host, ())),
+                    )
+                    .unwrap()
+                    .unwrap();
+                let after = total(&mut env);
+                eprintln!(
+                    "embedded late moved={} dispatch={before}->{after} key={key} count=1",
+                    moved.get()
+                );
+                assert_eq!(moved.get(), expected);
+                assert_eq!(after, before);
+            }
+            assert_eq!(
+                start.failures,
+                [
+                    "mod-thread a late (post-close): count: java/lang/Thread#isDaemon()Z",
+                    "mod-thread b late (post-close): count: java/lang/Thread#isDaemon()Z"
+                ]
+            );
+            assert_eq!(
+                start
+                    .causes
+                    .iter()
+                    .map(|cause| cause.key())
+                    .collect::<Vec<_>>(),
+                ["worker_count", "worker_count"]
+            );
+            eprintln!("embedded late causes={:?}", start.causes);
+        } else {
+            assert!(start.failures.is_empty(), "{:?}", start.failures);
+        }
+        if matches!(mode, "task" | "late") {
+            let before = total(&mut env);
+            env.call_static_method(CLASS, "direct", "()V", &[]).unwrap();
+            assert_eq!(total(&mut env), before + 1);
+            eprintln!("embedded {mode} positive dispatch delta=1");
+        }
+        let now = Instant::now();
+        if mode == "drop" || round == 1 {
+            drop(session);
+        } else {
+            session.close(&mut env);
+            if mode == "clean" {
+                closed = Some(session);
+            }
+        }
+        let elapsed = now.elapsed();
+        let watchdog = env
+            .get_static_field(CLASS, "watchdog", "Z")
+            .unwrap()
+            .z()
+            .unwrap();
+        eprintln!("embedded {mode} round={round} sid={id} close={elapsed:?} watchdog={watchdog}");
+        assert!(
+            !watchdog && elapsed < Duration::from_secs(2),
+            "embedded {mode} waited for monitor"
+        );
+        if matches!(mode, "close" | "drop" | "expired" | "clean") {
+            assert!(
+                env.call_static_method(CLASS, "releaseAndCheck", "()Z", &[])
+                    .unwrap_or_else(|_| panic!("{}", s1::java_error(&mut env)))
+                    .z()
+                    .unwrap()
+            );
+        }
+        assert_eq!(s1::active_session_id(), 0);
+        assert!(
+            env.call_static_method(CLASS, "retired", "()Z", &[])
+                .unwrap()
+                .z()
+                .unwrap()
+        );
+        if mode != "clean" {
+            assert!(
+                s1::try_install_empty()
+                    .err()
+                    .unwrap()
+                    .contains("JVM poisoned")
+            );
+        }
+        attachment.detach().unwrap();
+    }
+    // SAFETY: sessions, workers, and reapers have retired and the owner detached.
     unsafe { vm.destroy_bounded(Duration::from_secs(4)) }.unwrap();
 }

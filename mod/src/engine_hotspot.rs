@@ -5,49 +5,72 @@
 //! back here as this crate's own `StdHost`, so its registrations take the interpreter's content
 //! path.
 //!
-//! This is H10's skeleton (docs/hotspot/mod-integration.md). What it does:
+//! This is H10 (docs/hotspot/mod-integration.md), in-game round 1. What it does:
 //!
 //! * **Selection.** `DECAF_ENGINE` is `auto` (the default: HotSpot when it can take the pack, else
 //!   the interpreter), `hotspot` (HotSpot or nothing: a pack it cannot take is refused, never
 //!   quietly interpreted) or `interpreter`. HotSpot takes a pack when a Java 25 runtime and
-//!   generated shims with their facts are configured, the pack is one Fabric jar, Decaf's
-//!   resolver accepts it, and the JVM starts.
+//!   generated shims with their facts are configured, every jar of the pack is a Fabric jar (no
+//!   NeoForge entrypoint), one of them has a server-side entrypoint, the real Fabric Loader and
+//!   Decaf's resolver accept the pack, and the JVM starts.
+//! * **One pack, one host.** Every jar of the pack is on one mod class loader, as Fabric puts
+//!   them, and the bridge's models write into one host. So the pack is one [`LoadedJar`] (the
+//!   first root Fabric selected), and each other jar Fabric selected is a [`crate::PackMember`]
+//!   whose report row is the pack's row under its own file and id: its verdict and counts are
+//!   the pack's, and never read cleaner. A jar Fabric did not select for the server is refused.
 //! * **Thread.** Everything runs on one owner thread this module starts (`decaf-jvm`, 32 MiB of
 //!   native stack like the CLI's): the JVM's creation, the real Fabric Loader's selection of the
 //!   pack (`embed::select_fabric`, attached, before any mod class loader exists), then, detached
 //!   again, the interpreter-side bootstrap (`embed::prepare_fabric`), then the attachment, the
 //!   bridge session, every Java call and the shutdown. The game thread waits for it with a
 //!   deadline.
-//! * **Start.** `embed::start_prepared` runs the jar's `main` and `server` entrypoints. The verdict
-//!   is the interpreter's rule over the same counts. A start that outlives [`START_BUDGET`] is
-//!   refused and the game goes on; a panic on the owner thread refuses the jar and the JVM is
-//!   still destroyed at shutdown.
+//! * **Start.** `embed::start_prepared` runs the pack's `main` and `server` entrypoints. The
+//!   verdict is the interpreter's rule over the same counts. A start that outlives
+//!   [`START_BUDGET`] is refused and the game goes on; a panic on the owner thread refuses the
+//!   pack and the JVM is still destroyed at shutdown.
+//! * **Listeners.** The bridge session stays open after the start. The server lifecycle
+//!   (`SERVER_STARTING`, `SERVER_STARTED`, `SERVER_STOPPING`, `SERVER_STOPPED`) and the server and
+//!   level ticks (`START/END_SERVER_TICK`, `START/END_WORLD_TICK`) run their Fabric listeners on
+//!   the owner thread, each through its own Java object ([`run_listeners`],
+//!   `embed::run_listeners`): the game thread hands the pack's host and the firing to the owner
+//!   thread, which runs the listeners in the loaders' order with the host in the session and hands
+//!   both back. A firing has [`crate::JAR_BUDGET`]; past it the pack is refused (its host is on
+//!   the owner thread, which Java cannot stop), and every later firing of it is counted as not
+//!   dispatched. A tick listener runs only when vanilla runs `MinecraftServer.tickServer`'s body
+//!   (`EventContext::server_ticks`): an integrated server with nobody on its player list skips
+//!   it, and so do its Fabric tick events. The model session's collection point runs once per
+//!   tick (after `END_SERVER_TICK`, or [`tick_ended`]), or after every firing with
+//!   `DECAF_HOTSPOT_COLLECT=firing`.
 //! * **Signals.** The JVM starts with `-Xrs`, so Ctrl-C, `SIGTERM` and `SIGHUP` stay Sunrise's
 //!   (mod-integration.md, "Signals").
-//! * **Shutdown.** [`shutdown`] runs `Vm::destroy` on the owner thread with HotSpot's five-second
-//!   deadline. A `ShutdownTimeout` is logged and the game goes on; nothing kills the process.
+//! * **Shutdown.** [`shutdown`] closes the bridge session and runs `Vm::destroy` on the owner
+//!   thread with HotSpot's five-second deadline. A `ShutdownTimeout` is logged and the game goes
+//!   on; nothing kills the process. The dedicated server's `SERVER_STOPPED` listeners run before
+//!   it (`server_stopped` in `lib.rs`).
 //!
-//! What it does not do yet, and counts instead: anything after the start. A recorded listener, a
-//! game-class Mixin hook, a block or item part, a component codec or an attachment type would run
-//! the jar's Java on Decaf's interpreter against objects that live in the JVM, which is a silent
-//! wrong answer waiting to happen. So none of them is bound: each one the start recorded is counted
-//! in the jar's host (`bridge: hotspot: ...`), and the content code skips the jar for parts,
-//! component types and attachment types ([`runs_on_interpreter`]). A jar that recorded none of
+//! What it does not do yet, and counts instead: every other listener, a game-class Mixin hook, a
+//! block or item part, a component codec or an attachment type. Each would run the pack's Java on
+//! Decaf's interpreter against objects that live in the JVM, which is a silent wrong answer
+//! waiting to happen. So none of them is bound: each one the start recorded is counted in the
+//! pack's host (`bridge: hotspot: ...`), and the content code skips the pack for parts,
+//! component types and attachment types ([`runs_on_interpreter`]). A pack that recorded none of
 //! them and made no counted call reads `ran-clean`, honestly: nothing of it was left unbound.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::hotspot::embed::{self, FabricLaunch, FabricStart};
+use crate::hotspot::embed::{self, FabricLaunch, FabricStart, ListenerOutcome};
 use crate::hotspot::vm::{Vm, VmConfig, VmError};
 
 use crate::engine::{Declined, Engine, JarFile};
+use crate::runtime::brigadier::{ArgumentKind, CommandTree, NodeKind, Requirement};
+use crate::runtime::events::{EventFiring, GameEvent, GameListener, ListenerRun};
 use crate::runtime::{self, NativeJar, StdHost};
-use crate::{JarRow, LOG, LoadedJar, State, game_hooks};
+use crate::{JarRow, LOG, LoadedJar, PackMember, State, game_hooks};
 
 /// Selects the engine: `interpreter` never uses HotSpot; `auto` (or unset) uses it when it can;
 /// `hotspot` requires it.
@@ -64,6 +87,9 @@ const RESOLVER: &str = "DECAF_FABRIC_RESOLVER_CP";
 /// The JVM's flag profile and extra options, as the CLI reads them (`VmConfig::from_env`).
 const PROFILE: &str = "DECAF_JVM_PROFILE";
 const OPTIONS: &str = "DECAF_JVM_OPTS";
+/// When the model session's collection point runs: `tick` (the default: once per server tick)
+/// or `firing` (after every firing the engine dispatches: store-and-reopen, for measuring).
+const COLLECT: &str = "DECAF_HOTSPOT_COLLECT";
 /// The owner thread's native stack: HotSpot, JNI and the interpreter's callbacks (bootstrap
 /// Mixins, config plugins) share it, as on the CLI's `decaf-jvm` worker.
 const OWNER_STACK: usize = 32 * 1024 * 1024;
@@ -114,11 +140,49 @@ fn mode_in(env: Env<'_>) -> Result<Mode, String> {
     }
 }
 
+/// When the model session's collection point runs ([`COLLECT`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Collect {
+    /// Once per server tick: after `END_SERVER_TICK`'s listeners, or alone at the tick's end
+    /// ([`tick_ended`]) when a firing of the tick ran listeners and none of `END_SERVER_TICK`.
+    Tick,
+    /// After every firing the engine dispatches.
+    Firing,
+}
+
+impl Collect {
+    /// What `env`'s [`COLLECT`] asks for. An unknown value is an error: the engine declines.
+    fn from_env(env: Env<'_>) -> Result<Self, String> {
+        match text(env, COLLECT)?.as_deref() {
+            None | Some("tick" | "") => Ok(Self::Tick),
+            Some("firing") => Ok(Self::Firing),
+            Some(other) => Err(format!("{COLLECT}={other:?} is neither tick nor firing")),
+        }
+    }
+
+    /// Whether the collection point runs right after a firing of `event`: the tick's last
+    /// firing and every lifecycle firing, or every firing under [`Collect::Firing`]. A firing
+    /// inside the tick (a level tick, a player's use or attack, `embed::DECIDING_EVENTS`)
+    /// leaves it to the tick's end ([`tick_ended`]).
+    fn after(self, event: GameEvent) -> bool {
+        self == Self::Firing
+            || matches!(
+                event,
+                GameEvent::ServerStarting
+                    | GameEvent::ServerStarted
+                    | GameEvent::ServerStopping
+                    | GameEvent::ServerStopped
+                    | GameEvent::ServerTickEnd
+            )
+    }
+}
+
 /// What the engine needs before it may take a pack.
 struct Config {
     vm: VmConfig,
     facts: PathBuf,
     resolver: String,
+    collect: Collect,
 }
 
 impl Config {
@@ -148,6 +212,7 @@ impl Config {
         let resolver = text(env, RESOLVER)?.ok_or_else(|| {
             format!("no Fabric Loader configured to select the pack ({RESOLVER})")
         })?;
+        let collect = Collect::from_env(env)?;
         let profile = text(env, PROFILE)?.unwrap_or_default();
         let options = text(env, OPTIONS)?.unwrap_or_default();
         let mut vm = VmConfig::with_settings(home, &class_path, &profile, &options)
@@ -161,6 +226,7 @@ impl Config {
             vm,
             facts,
             resolver,
+            collect,
         })
     }
 }
@@ -204,28 +270,33 @@ fn start_within(
     };
     // Before any Java of the pack runs on HotSpot, a pack the engine cannot take goes to the
     // interpreter under `auto`, and is refused under `hotspot`.
+    // Under `hotspot` the refused pack stays HotSpot's: the client pass does not run it on the
+    // interpreter either. Under `auto` a reservation ([`reserve`]) is given back with it.
     let give_up = |state: &mut State, files: Vec<JarFile>, reason: String| match mode {
         Mode::Required => {
+            not_interpreted().extend(files.iter().map(|(file, _)| file.clone()));
             refuse_pack(state, files, &reason);
             Ok(())
         }
-        _ => Err(Declined { files, reason }),
+        _ => {
+            release(&files);
+            Err(Declined { files, reason })
+        }
     };
     let config = match Config::discover_in(env) {
         Ok(config) => config,
         Err(reason) => return give_up(state, files, reason),
     };
-    if let Err(reason) = supported_pack(&files) {
+    let pack = match supported_pack(&files) {
+        Ok(pack) => pack,
+        Err(reason) => return give_up(state, files, reason),
+    };
+    if let Err(reason) = reserve(&files) {
         return give_up(state, files, reason);
     }
-    let (file, bytes) = &files[0];
-    let id = NativeJar::from_bytes(bytes)
-        .map(|jar| crate::jar_id(&jar, file))
-        .unwrap_or_else(|_| file.trim_end_matches(".jar").to_owned());
     let launched = Owner::launch(
         config.vm,
-        file,
-        bytes,
+        &files,
         &config.facts,
         &config.resolver,
         game_version,
@@ -235,6 +306,7 @@ fn start_within(
         Ok(launched) => launched,
         Err(reason) => return give_up(state, files, format!("HotSpot did not start: {reason}")),
     };
+    owner.collect = config.collect;
     match ready.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(())) => {}
         // The resolver refused the pack, or the JVM did not start: no Java of the pack has run on
@@ -247,31 +319,30 @@ fn start_within(
             owner.ended();
             return give_up(state, files, "the JVM owner thread ended".into());
         }
-        // Still in the resolver's bootstrap, or in JVM creation: the jar's code may be running,
+        // Still in the resolver's bootstrap, or in JVM creation: the pack's code may be running,
         // so the pack is HotSpot's and refused.
         Err(RecvTimeoutError::Timeout) => {
             owner.wedged = true;
-            *OWNER.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(owner);
-            not_interpreted().insert(file.clone());
-            refuse(
-                state,
-                file,
-                id,
-                format!(
-                    "HotSpot: {}",
-                    over_budget(budget, "before the JVM was ready")
-                ),
+            *owner_slot() = Some(owner);
+            not_interpreted().extend(pack.members.iter().map(|m| m.file.clone()));
+            let reason = format!(
+                "HotSpot: {}",
+                over_budget(budget, "before the JVM was ready")
             );
+            for member in &pack.members {
+                refuse(state, &member.file, member.id.clone(), reason.clone());
+            }
             return Ok(());
         }
     }
     log::info!(
-        "{LOG}: the pack runs on HotSpot ({})",
+        "{LOG}: the pack ({} jar(s)) runs on HotSpot ({})",
+        pack.members.len(),
         config.facts.display()
     );
-    // From here the pack is HotSpot's, whatever happens: a failed start is a refused jar, never a
-    // replay on the interpreter.
-    not_interpreted().insert(file.clone());
+    // From here the pack is HotSpot's, whatever happens: a failed start is a refused pack, never
+    // a replay on the interpreter.
+    not_interpreted().extend(pack.members.iter().map(|m| m.file.clone()));
     let start = match started.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(start) => start,
         Err(RecvTimeoutError::Disconnected) => {
@@ -282,20 +353,44 @@ fn start_within(
             Err(over_budget(budget, "in the entrypoints"))
         }
     };
-    *OWNER.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(owner);
     match start {
-        Ok(start) => match loaded(file.clone(), id, start, owned) {
-            Ok(jar) => {
+        Ok(start) => match loaded(&pack, &files, start, owned) {
+            Ok(Ran {
+                jar,
+                members,
+                refused,
+            }) => {
                 log::info!("{LOG}: {} (on HotSpot)", jar.row);
+                owner.listeners = Arc::from(jar.listeners.clone());
                 state.jars.push(jar);
+                for member in &members {
+                    log::info!(
+                        "{LOG}: {} runs on HotSpot with {}",
+                        member.file,
+                        member.pack
+                    );
+                }
+                state.pack_members.extend(members);
+                for row in refused {
+                    log::info!("{LOG}: {row} (on HotSpot)");
+                    state.refused.push(row);
+                }
             }
-            Err(row) => {
-                log::info!("{LOG}: {row} (on HotSpot)");
-                state.refused.push(row);
+            Err(rows) => {
+                for row in rows {
+                    log::info!("{LOG}: {row} (on HotSpot)");
+                    state.refused.push(row);
+                }
             }
         },
-        Err(reason) => refuse(state, file, id, format!("HotSpot: {reason}")),
+        Err(reason) => {
+            let reason = format!("HotSpot: {reason}");
+            for member in &pack.members {
+                refuse(state, &member.file, member.id.clone(), reason.clone());
+            }
+        }
     }
+    *owner_slot() = Some(owner);
     Ok(())
 }
 
@@ -332,76 +427,246 @@ fn refuse_pack(state: &mut State, files: Vec<JarFile>, reason: &str) {
     }
 }
 
-/// The packs the skeleton takes: exactly one Fabric jar with a server-side entrypoint. A bigger
-/// pack is the interpreter's until the start hands back one host per root (mod-integration.md).
-/// Decaf's resolver then checks the jar itself, before the JVM ([`Owner::launch`]).
-fn supported_pack(files: &[JarFile]) -> Result<(), String> {
-    let [(file, bytes)] = files else {
-        return Err(format!(
-            "the skeleton runs exactly one jar on HotSpot, the pack has {}",
-            files.len()
-        ));
-    };
-    let jar = NativeJar::from_bytes(bytes).map_err(|e| format!("{file}: {e}"))?;
-    if !jar.has_fabric_metadata() || !jar.neoforge_entrypoints.is_empty() {
-        return Err(format!("{file}: the skeleton runs Fabric jars only"));
+/// One jar of a pack HotSpot takes, as [`supported_pack`] read it.
+struct Member {
+    file: String,
+    id: String,
+    /// `game hook <site> not bound`, once per hook the jar registers, and its registration
+    /// tally. Counted only when the real Fabric Loader selects the jar for the server: a
+    /// client-only root runs nothing there (H10 in-game review m2).
+    hooks: Vec<String>,
+    tally: game_hooks::Tally,
+}
+
+/// A pack HotSpot takes: its jars, in the pack's order, with the game-class Mixin hooks each
+/// declares, none of which the engine binds yet (each selected jar's are counted at the start).
+struct Pack {
+    members: Vec<Member>,
+}
+
+impl Pack {
+    /// The game hooks of the members at `selected` (indices into `members`), and their
+    /// registrations as the interpreter's row reports them: every callback unbound.
+    fn hooks_of(&self, selected: &BTreeSet<usize>) -> (Vec<String>, game_hooks::Tally) {
+        let mut hooks = Vec::new();
+        let mut tally = game_hooks::Tally::default();
+        for (_, member) in self
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| selected.contains(index))
+        {
+            hooks.extend(member.hooks.iter().cloned());
+            let one = &member.tally;
+            tally.unbound += one.bound + one.unbound;
+            tally.refused += one.refused;
+            for (failure, count) in &one.failures {
+                *tally.failures.entry(failure.clone()).or_default() += count;
+            }
+        }
+        (hooks, tally)
     }
-    if jar.role_entrypoints(false).is_empty() {
-        return Err(format!("{file}: no main or server entrypoint"));
+}
+
+/// The packs HotSpot takes: every jar a Fabric jar (one pack, one loader), and at least one with
+/// a server-side entrypoint. A jar is a Fabric jar when it has a `fabric.mod.json`: a jar built
+/// for several loaders (FallingTree: `fabric.mod.json` beside `neoforge.mods.toml` and `@Mod`
+/// classes) is one too, as on a real Fabric launch, where Fabric Loader reads only
+/// `fabric.mod.json` and never runs the NeoForge side (H10 in-game round 2: the smoke run's
+/// 188-mod pack was refused whole for it). Decaf's resolver and the real Fabric
+/// Loader then check the pack itself, in the JVM, before any of its code ([`Owner::launch`]).
+///
+/// Each jar is read once here, before any Java runs: its id, and the game-class Mixins it
+/// declares (`game_hooks::register`), which the start counts as not bound. A dual-loader jar is
+/// read as Fabric reads it (`fabric_view`, H10 in-game r4 B5): the Mixins its NeoForge or Forge
+/// metadata names never run on a Fabric launch, so they are no game hook of the pack.
+fn supported_pack(files: &[JarFile]) -> Result<Pack, String> {
+    if files.is_empty() {
+        return Err("the pack has no jar".into());
     }
-    Ok(())
+    let mut members = Vec::with_capacity(files.len());
+    let mut server_side = false;
+    for (file, bytes) in files {
+        let view = crate::hotspot::fabric_view::fabric_view(bytes);
+        let read = match &view {
+            Ok(Some(view)) => view.as_slice(),
+            _ => bytes,
+        };
+        let jar = NativeJar::from_bytes(read).map_err(|e| format!("{file}: {e}"))?;
+        // A jar the view could not read is refused (after the parse's own error, if any).
+        view.map_err(|e| format!("{file}: {e}"))?;
+        if !jar.has_fabric_metadata() {
+            return Err(format!(
+                "{file}: not a Fabric jar; HotSpot runs a pack of Fabric jars only"
+            ));
+        }
+        server_side |= !jar.role_entrypoints(false).is_empty();
+        let mut tally = game_hooks::Tally::default();
+        let registered = game_hooks::register(&jar, &mut tally);
+        members.push(Member {
+            file: file.clone(),
+            id: crate::jar_id(&jar, file),
+            hooks: registered
+                .hooks()
+                .map(|hook| format!("game hook {hook} not bound"))
+                .collect(),
+            tally,
+        });
+    }
+    if !server_side {
+        return Err("no jar of the pack has a main or server entrypoint".into());
+    }
+    Ok(Pack { members })
+}
+
+/// A pack whose start ran at least one entrypoint: the pack's [`LoadedJar`] (its first root
+/// Fabric selected), every other jar Fabric selected, and a refused row for each one it did not.
+struct Ran {
+    jar: LoadedJar,
+    members: Vec<PackMember>,
+    refused: Vec<JarRow>,
+}
+
+/// What the owner thread hands back once the start is done.
+struct Started {
+    start: FabricStart,
+    /// The pack's host, out of the bridge session (`embed::Session::hand_over`).
+    host: StdHost,
+    /// The bridge's calls so far, answered or refused.
+    host_calls: u64,
 }
 
 /// A finished start as the interpreter's `run_prepared` would have left it, minus everything that
-/// would run the jar's Java on the interpreter later (see the module docs): each such binding is
-/// counted instead, so the verdict says the jar leaned on something Decaf did not do. The content
-/// it declares outside `owned` is reported as the interpreter's path reports it.
-#[allow(clippy::result_large_err)]
+/// would run the pack's Java on the interpreter later (see the module docs): each such binding is
+/// counted instead, so the verdict says the pack leaned on something Decaf did not do. The
+/// listeners the engine runs itself are kept ([`run_listeners`]). The content it declares outside
+/// `owned` is reported as the interpreter's path reports it.
+///
+/// `Err` refuses every jar of the pack: no entrypoint ran, or its listeners could not be read.
 fn loaded(
-    file: String,
-    id: String,
-    start: FabricStart,
+    pack: &Pack,
+    files: &[JarFile],
+    started: Started,
     owned: &[String],
-) -> Result<LoadedJar, JarRow> {
+) -> Result<Ran, Vec<JarRow>> {
+    let Started {
+        start,
+        mut host,
+        host_calls,
+    } = started;
     let FabricStart {
         jar,
-        mut host,
+        selected_roots,
         ran,
         failures,
-        host_calls,
+        causes,
         ..
     } = start;
+    // H10 in-game round 2: what each start failure traces to, once per start.
+    if !causes.is_empty() {
+        let mut by_cause = BTreeMap::<&str, usize>::new();
+        for cause in &causes {
+            *by_cause.entry(cause.key()).or_default() += 1;
+        }
+        log::info!(
+            "{LOG}: HotSpot start: {ran} entrypoint(s) ran, {} failed, by cause {by_cause:?}",
+            failures.len()
+        );
+        for (failure, cause) in failures.iter().zip(&causes) {
+            if matches!(cause, embed::FailureCause::Untraced { .. }) {
+                log::info!("{LOG}: HotSpot start failure, {}: {failure}", cause.key());
+            }
+        }
+    }
+    let mut selected: BTreeSet<usize> = selected_roots.iter().copied().collect();
+    let primary = selected_roots.first().copied().unwrap_or(0);
+    selected.insert(primary);
+    let (hooks, tally) = pack.hooks_of(&selected);
+    let Some(first) = pack.members.get(primary) else {
+        return Err(refuse_all(pack, "the start named no jar of the pack"));
+    };
     let jar = Arc::new(jar);
-    let mut row = JarRow::refused(&file, id, String::new());
+    let mut row = JarRow::refused(&first.file, first.id.clone(), String::new());
     row.host_calls = usize::try_from(host_calls).unwrap_or(usize::MAX);
     if ran == 0 {
         row.unknown_host_calls = host.unknown_host_call_count();
-        row.reason = Some(failures.join("; "));
-        return Err(row);
+        let reason = failures.join("; ");
+        let mut rows = vec![row];
+        rows.extend(
+            pack.members
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != primary)
+                .map(|(_, member)| {
+                    JarRow::refused(
+                        &member.file,
+                        member.id.clone(),
+                        format!("its HotSpot pack ran no entrypoint: {reason}"),
+                    )
+                }),
+        );
+        rows[0].reason = Some(reason);
+        return Err(rows);
     }
-    // lazyparse: the jar's classes were dropped after resolve, so these reads may parse one
+    // lazyparse: the root jar's classes were dropped after resolve, so this read may parse one
     // again from the jar on disk. A jar that changed since the start refuses that, counted in
-    // the host, and the jar is refused: nothing it would bind is known.
-    let hooks = match embed::read_jar(&mut host, |host| withhold(&jar, host)) {
-        Ok(hooks) => hooks,
+    // the host, and the pack is refused: nothing it would bind is known.
+    let listeners = match embed::read_jar(&mut host, |host| withhold(&jar, host, &hooks)) {
+        Ok(listeners) => listeners,
         Err(refused) => {
             row.unknown_host_calls = host.unknown_host_call_count();
-            row.reason = Some(refused);
-            return Err(row);
+            row.reason = Some(refused.clone());
+            let mut rows = vec![row];
+            rows.extend(
+                pack.members
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| *index != primary)
+                    .map(|(_, member)| {
+                        JarRow::refused(
+                            &member.file,
+                            member.id.clone(),
+                            format!("its HotSpot pack was refused: {refused}"),
+                        )
+                    }),
+            );
+            return Err(rows);
         }
     };
     row.unknown_host_calls = host.unknown_host_call_count();
     row.verdict = runtime::verdict::verdict(ran, failures.len(), row.unknown_host_calls);
     row.reason =
         (!failures.is_empty()).then(|| format!("entrypoint(s) failed: {}", failures.join("; ")));
-    row.game_hooks = hooks;
+    row.game_hooks = tally;
     row.start_counting(&host);
+    let mut members = Vec::new();
+    let mut refused = Vec::new();
+    for (index, member) in pack.members.iter().enumerate() {
+        if index == primary {
+            continue;
+        }
+        if !selected.contains(&index) {
+            refused.push(JarRow::refused(
+                &member.file,
+                member.id.clone(),
+                "the real Fabric Loader did not select it for the server; none of its code ran"
+                    .into(),
+            ));
+            continue;
+        }
+        members.push(PackMember {
+            file: member.file.clone(),
+            id: member.id.clone(),
+            pack: first.file.clone(),
+            failures: declared_failures(&failures, &files[index].1),
+        });
+    }
     let mut loaded = LoadedJar {
         row,
         jar,
         host,
-        listeners: Vec::new(),
-        orderings: Vec::new(),
+        listeners: listeners.listeners,
+        orderings: listeners.phase_orderings,
         commands: Vec::new(),
         native_commands: Vec::new(),
         commands_registered: false,
@@ -411,26 +676,69 @@ fn loaded(
         hook_state: runtime::GameHookState::default(),
     };
     crate::content::note_unowned_content(&mut loaded, owned);
-    Ok(loaded)
+    Ok(Ran {
+        jar: loaded,
+        members,
+        refused,
+    })
 }
 
-/// Count every binding of the start the skeleton does not make, once each, under
-/// `bridge: hotspot: ...`. Answers the jar's game-hook tally for its row: what registration
-/// found, with every hook a bound site would take counted as unbound, because here none is.
-fn withhold(jar: &NativeJar, host: &mut StdHost) -> game_hooks::Tally {
+/// One refused row per jar of `pack`, with `reason`.
+fn refuse_all(pack: &Pack, reason: &str) -> Vec<JarRow> {
+    pack.members
+        .iter()
+        .map(|member| JarRow::refused(&member.file, member.id.clone(), reason.to_owned()))
+        .collect()
+}
+
+/// The entrypoint class a start failure names: its text is `<stage> <class>: <why>` or
+/// `<class>: <why>` (`embed::start_prepared`). `None` for a failure of the bootstrap.
+fn failure_class(failure: &str) -> Option<&str> {
+    let (head, _) = failure.split_once(": ")?;
+    let class = head.rsplit(' ').next()?;
+    (class.contains('.') && !class.contains('/')).then_some(class)
+}
+
+/// The start failures whose entrypoint class the jar in `bytes` declares: a pack member's own.
+fn declared_failures(failures: &[String], bytes: &[u8]) -> Vec<String> {
+    failures
+        .iter()
+        .filter(|failure| failure_class(failure).is_some_and(|class| declares(bytes, class)))
+        .cloned()
+        .collect()
+}
+
+/// Whether the jar in `bytes` holds `class` (a binary name) at its top level. A class of a jar
+/// nested in it is not attributed to it.
+fn declares(bytes: &[u8], class: &str) -> bool {
+    let entry = format!("{}.class", class.replace('.', "/"));
+    zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .is_ok_and(|zip| zip.index_for_name(&entry).is_some())
+}
+
+/// Count every binding of the start the engine does not make, once each, under
+/// `bridge: hotspot: ...`, and answer the listeners it does run ([`run_listeners`]): every
+/// listener the start recorded is read as it lives in the JVM (`game_listeners_in_jvm`: its
+/// object, whichever of the pack's jars declares its class), and those `embed::dispatched` does
+/// not take are counted.
+fn withhold(
+    jar: &NativeJar,
+    host: &mut StdHost,
+    hooks: &[String],
+) -> runtime::events::GameListeners {
+    let mut registered = host.game_listeners_in_jvm(jar, true);
     let mut withheld: Vec<String> = Vec::new();
-    for listener in host.game_listeners(jar, true).listeners {
-        withheld.push(format!(
-            "listener for {} not dispatched",
-            listener.event.name()
-        ));
-    }
-    let mut tally = game_hooks::Tally::default();
-    let hooks = game_hooks::register(jar, &mut tally);
-    for hook in hooks.hooks() {
-        withheld.push(format!("game hook {hook} not bound"));
-    }
-    tally.unbound += std::mem::take(&mut tally.bound);
+    registered.listeners.retain(|listener| {
+        let runs = embed::dispatched(listener);
+        if !runs {
+            withheld.push(format!(
+                "listener for {} not dispatched",
+                listener.event.name()
+            ));
+        }
+        runs
+    });
+    withheld.extend(hooks.iter().cloned());
     for entry in host.registrations() {
         match entry.registry.as_str() {
             "minecraft:block" => {
@@ -452,13 +760,13 @@ fn withhold(jar: &NativeJar, host: &mut StdHost) -> game_hooks::Tally {
     for what in withheld {
         host.note_unknown_game_hook(&format!("hotspot: {what}"));
     }
-    tally
+    registered
 }
 
 /// Files of jars HotSpot started this process. The JVM is process-wide, so this is too.
 static NOT_INTERPRETED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
-fn not_interpreted() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
+fn not_interpreted() -> MutexGuard<'static, BTreeSet<String>> {
     NOT_INTERPRETED
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
@@ -469,74 +777,759 @@ pub(crate) fn runs_on_interpreter(file: &str) -> bool {
     !not_interpreted().contains(file)
 }
 
+/// Files the client pass ran on the interpreter this process ([`client_claim`]). Locked only
+/// while [`NOT_INTERPRETED`] is held, so a claim and a HotSpot start never cross.
+static CLIENT_INTERPRETED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// The client pass asks to run `file` on the interpreter (H10 in-game review M1): refused for a
+/// jar HotSpot holds, started or starting; otherwise claimed, and a HotSpot start that would
+/// take it declines ([`reserve`]).
+pub(crate) fn client_claim(file: &str) -> bool {
+    client_claim_in(file, &|key| std::env::var_os(key))
+}
+
+/// [`client_claim`] over an injected environment, for the tests.
+///
+/// Under `DECAF_ENGINE=hotspot` (H10 in-game r4 M3) every jar of the pack is HotSpot's, started
+/// or refused ([`start_within`]'s `give_up` keeps a refused pack off the interpreter too), so the
+/// client pass refuses it whenever it runs: before the server's start as well as after. Without
+/// this, a client pass that ran first (a client-first hook order) claimed the jar, ran its
+/// `main` and `client` entrypoints on the interpreter, and the HotSpot start then refused the
+/// whole pack ([`reserve`]). Nothing is claimed, so that start still takes the pack. An unknown
+/// `DECAF_ENGINE` value makes the server's start decline to the interpreter, so here too it is
+/// not `hotspot`.
+fn client_claim_in(file: &str, env: Env<'_>) -> bool {
+    let hotspot = not_interpreted();
+    if hotspot.contains(file) || mode_in(env) == Ok(Mode::Required) {
+        return false;
+    }
+    CLIENT_INTERPRETED
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(file.to_owned());
+    true
+}
+
+/// Reserve the pack's files for HotSpot before any of its Java runs, unless the client pass
+/// already ran one of them on the interpreter: then `Err` names it, and the pack is the
+/// interpreter's (or refused, under `DECAF_ENGINE=hotspot`). A reservation a start gives back
+/// is released with [`release`].
+fn reserve(files: &[JarFile]) -> Result<(), String> {
+    let mut hotspot = not_interpreted();
+    let client = CLIENT_INTERPRETED
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if let Some((file, _)) = files.iter().find(|(file, _)| client.contains(file)) {
+        return Err(format!(
+            "the client pass already ran {file} on the interpreter; one pack never runs on two \
+             engines"
+        ));
+    }
+    hotspot.extend(files.iter().map(|(file, _)| file.clone()));
+    Ok(())
+}
+
+/// Give back what [`reserve`] took, for a pack that goes to the interpreter.
+fn release(files: &[JarFile]) {
+    let mut hotspot = not_interpreted();
+    for (file, _) in files {
+        hotspot.remove(file);
+    }
+}
+
 /// The process's JVM owner, once a pack started on it.
 static OWNER: Mutex<Option<Owner>> = Mutex::new(None);
 
-/// Stop the JVM if this process started one: drop the bridge sessions and detach on the owner
+fn owner_slot() -> MutexGuard<'static, Option<Owner>> {
+    OWNER.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Stop the JVM if this process started one: close the bridge session and detach on the owner
 /// thread, then `Vm::destroy` with HotSpot's deadline. Never waits longer than [`SHUTDOWN_WAIT`],
 /// never kills the process, and is safe to call more than once.
 pub(crate) fn shutdown() {
-    let owner = OWNER
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .take();
+    // A tree no `commands` call took is this session's: dropped with it (H10 in-game r4
+    // review M1).
+    walked().take();
+    let owner = owner_slot().take();
     let Some(owner) = owner else { return };
+    if let Some(summary) = owner.stats.summary(owner.collect) {
+        log::info!("{LOG}: {summary}");
+    }
     match owner.shutdown() {
         Ok(()) => log::info!("{LOG}: HotSpot stopped"),
         // HotSpot is still shutting down on its worker (a live non-daemon thread or a stuck
-        // hook), or the owner thread is still running a start past its budget. The game goes
-        // on; the JVM stays in the process until it exits.
+        // hook), or the owner thread is still running a start or listener past its budget. The
+        // game goes on; the JVM stays in the process until it exits.
         Err(error) => log::warn!("{LOG}: HotSpot did not stop cleanly: {error}"),
+    }
+}
+
+/// What the engine's listener dispatch did this process, for the log at shutdown and the
+/// report's measurements (docs/hotspot/mod-integration.md, "Measurements").
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct DispatchStats {
+    /// Firings handed to the owner thread (collection-only windows included).
+    pub(crate) windows: u64,
+    /// Listener calls made on the owner thread, and those of them that failed.
+    pub(crate) dispatched: u64,
+    pub(crate) failed: u64,
+    /// Tick listeners not run because vanilla skips `tickServer`'s body that tick.
+    pub(crate) skipped: u64,
+    /// Listener calls not made because the pack's host was lost (see [`run_listeners`]).
+    pub(crate) not_dispatched: u64,
+    /// Level tick listener calls Fabric would have made for a level Sunrise left idle that
+    /// tick ([`tick_ended`]), each counted in the pack's host.
+    pub(crate) idle_levels: u64,
+    /// Calls counted in the pack's host during the windows.
+    pub(crate) counted: u64,
+    /// Collection points run.
+    pub(crate) collections: u64,
+    /// The game thread's wait for every window, the owner thread's time in the listeners, and
+    /// its time in the collection points.
+    pub(crate) round_trip: Duration,
+    pub(crate) listeners: Duration,
+    pub(crate) collecting: Duration,
+    /// The rest of every window, by leg ([`Legs`]), and the hop back to the game thread.
+    pub(crate) queued: Duration,
+    pub(crate) before: Duration,
+    pub(crate) handing_back: Duration,
+    pub(crate) returning: Duration,
+}
+
+impl DispatchStats {
+    /// One log line, `None` when nothing was dispatched or skipped.
+    fn summary(&self, collect: Collect) -> Option<String> {
+        if self.windows == 0
+            && self.skipped == 0
+            && self.not_dispatched == 0
+            && self.idle_levels == 0
+        {
+            return None;
+        }
+        let per = |total: Duration, n: u64| total.as_secs_f64() * 1e6 / n.max(1) as f64;
+        Some(format!(
+            "HotSpot listeners: {} window(s), {} call(s), {} failed, {} skipped as vanilla \
+             skips tickServer, {} not dispatched, {} not run for levels Sunrise left idle, {} \
+             call(s) counted; {:.1} us round trip and \
+             {:.1} us in the listeners per window; {} collection point(s) of {:.1} us (collect \
+             per {}); the rest of a window: {:.1} us queued, {:.1} us before the listeners, \
+             {:.1} us handing back, {:.1} us returning, {:.1} us on the game thread",
+            self.windows,
+            self.dispatched,
+            self.failed,
+            self.skipped,
+            self.not_dispatched,
+            self.idle_levels,
+            self.counted,
+            per(self.round_trip, self.windows),
+            per(self.listeners, self.windows),
+            self.collections,
+            per(self.collecting, self.collections),
+            match collect {
+                Collect::Tick => "tick",
+                Collect::Firing => "firing",
+            },
+            per(self.queued, self.windows),
+            per(self.before, self.windows),
+            per(self.handing_back, self.windows),
+            per(self.returning, self.windows),
+            per(self.game_thread(), self.windows),
+        ))
+    }
+
+    /// The round trips' time none of the measured legs account for: the game thread's own work
+    /// inside the window (taking the host back, reading its counts).
+    fn game_thread(&self) -> Duration {
+        self.round_trip.saturating_sub(
+            self.listeners
+                + self.collecting
+                + self.queued
+                + self.before
+                + self.handing_back
+                + self.returning,
+        )
+    }
+}
+
+/// The dispatch measurements so far, `None` when no pack runs on HotSpot.
+#[cfg(test)]
+fn dispatch_stats() -> Option<DispatchStats> {
+    owner_slot().as_ref().map(|owner| owner.stats)
+}
+
+/// [`dispatch_stats`] as one log line, `None` when nothing was dispatched.
+pub(crate) fn dispatch_summary() -> Option<String> {
+    owner_slot()
+        .as_ref()
+        .and_then(|owner| owner.stats.summary(owner.collect))
+}
+
+/// Whether vanilla fires `event` for this firing: a server or level tick's Fabric events fire
+/// inside `MinecraftServer.tickServer`'s body (`START_SERVER_TICK` at its `tickChildren` call,
+/// `END_SERVER_TICK` at its tail, the level ticks inside `tickChildren`), which
+/// `IntegratedServer.tickServer` skips while the game is paused or nobody is on the player list.
+/// The hook says so in `EventContext::server_ticks`; a tick firing that does not say (a client
+/// level's tick) is not a server's.
+fn vanilla_fires(event: GameEvent, server_ticks: Option<bool>) -> bool {
+    match event {
+        GameEvent::ServerTickStart
+        | GameEvent::ServerTickEnd
+        | GameEvent::LevelTickStart
+        | GameEvent::LevelTickEnd => server_ticks == Some(true),
+        _ => true,
+    }
+}
+
+/// Run the pack's listeners in `slots` (indices into `loaded.listeners`, in the loaders' order)
+/// for `firing`, on the JVM's owner thread, and answer each one's outcome in `slots`' order.
+/// `lib.rs`'s `run_listeners_with_sounds` calls it for a jar [`runs_on_interpreter`] refuses.
+///
+/// The pack's host and the firing go to the owner thread and come back (what the listeners did
+/// to the firing, its sounds, is in it). A tick firing vanilla would not fire runs nothing
+/// ([`vanilla_fires`]). When the owner thread does not answer within [`crate::JAR_BUDGET`], or
+/// ends without answering, the host is lost with it: the pack's row is refused, and this and
+/// every later call of it fail, counted as not dispatched.
+pub(crate) fn run_listeners(
+    loaded: &mut LoadedJar,
+    slots: &[usize],
+    firing: &mut EventFiring,
+) -> Vec<ListenerOutcome> {
+    run_listeners_within(loaded, slots, firing, crate::JAR_BUDGET)
+}
+
+/// [`run_listeners`] with an injected budget, for the tests.
+fn run_listeners_within(
+    loaded: &mut LoadedJar,
+    slots: &[usize],
+    firing: &mut EventFiring,
+    budget: Duration,
+) -> Vec<ListenerOutcome> {
+    let event = firing.event;
+    let collect = {
+        let mut guard = owner_slot();
+        // A firing vanilla would not fire runs nothing whatever became of the JVM: it is no
+        // listener the pack lost (review m3).
+        if !vanilla_fires(event, firing.context.server_ticks) {
+            if let Some(owner) = guard.as_mut() {
+                owner.stats.skipped += slots.len() as u64;
+            }
+            return slots.iter().map(|_| Ok(ListenerRun::default())).collect();
+        }
+        let Some(owner) = guard.as_mut() else {
+            drop(guard);
+            return stopped(loaded, slots, event);
+        };
+        if matches!(event, GameEvent::LevelTickStart | GameEvent::LevelTickEnd)
+            && let Some(level) = &firing.context.level
+        {
+            owner.ticked_levels.insert((event, level.clone()));
+        }
+        if let Some(lost) = owner.lost.clone().or_else(|| owner.blocked.clone()) {
+            owner.stats.not_dispatched += slots.len() as u64;
+            drop(guard);
+            count_not_dispatched(loaded, event, slots.len(), LOST);
+            return failed_all(slots, &format!("not dispatched: {lost}"));
+        }
+        owner.collect.after(event)
+    };
+    let mut outcomes = window(loaded, slots, firing, collect, budget);
+    // Every slot gets its outcome, whatever the owner thread answered.
+    outcomes.resize_with(slots.len(), || {
+        Err("the JVM's owner thread answered no outcome".into())
+    });
+    for (slot, outcome) in slots.iter().zip(&outcomes) {
+        if let Err(reason) = outcome
+            && let Some(listener) = loaded.listeners.get(*slot)
+        {
+            log_failure_once(&loaded.row.id, event, &listener.source, reason);
+        }
+    }
+    outcomes
+}
+
+/// The tick is over: when a firing of it ran listeners and its collection point has not run
+/// yet (no listener of `END_SERVER_TICK`), run it alone, on the owner thread. `lib.rs` calls it
+/// after each server tick's end for a jar [`runs_on_interpreter`] refuses.
+///
+/// `facade` is the tick's own (`lib.rs`'s, the server's kind with it): the window runs no
+/// listener, but it is a firing of this server's tick, never one of a made-up server (H10
+/// in-game r4 review B2: `EventFacade::default()` named an integrated server on a dedicated
+/// one).
+pub(crate) fn tick_ended(
+    loaded: &mut LoadedJar,
+    levels: Option<&[String]>,
+    facade: &Arc<runtime::events::EventFacade>,
+) {
+    tick_ended_within(loaded, levels, facade, crate::JAR_BUDGET);
+}
+
+fn tick_ended_within(
+    loaded: &mut LoadedJar,
+    levels: Option<&[String]>,
+    facade: &Arc<runtime::events::EventFacade>,
+    budget: Duration,
+) {
+    count_idle_levels(loaded, levels);
+    let pending = owner_slot()
+        .as_ref()
+        .is_some_and(|owner| owner.dirty && owner.lost.is_none());
+    if pending {
+        let mut firing = EventFiring::new(
+            GameEvent::ServerTickEnd,
+            Arc::clone(facade),
+            runtime::events::EventContext::default(),
+        );
+        window(loaded, &[], &mut firing, true, budget);
+    }
+}
+
+/// Release the integrated world's handles and command roots on its owner thread once all
+/// STOPPED batches and java_server_stopped have returned. Even a pack without listeners
+/// gets this explicit final window. A dedicated server shuts down its whole session.
+pub(crate) fn server_stopped(loaded: &mut LoadedJar, dedicated: bool) {
+    server_stopped_within(loaded, dedicated, crate::JAR_BUDGET);
+}
+
+fn server_stopped_within(loaded: &mut LoadedJar, dedicated: bool, budget: Duration) {
+    if dedicated {
+        return;
+    }
+    // r5 re-review B3: a tree the stopped world's registration read and no `commands` call
+    // took is that world's, never the next one's (the owner thread's `SERVER_STOPPED` window
+    // forgets the dispatcher it came from: `embed::server_boundary`).
+    walked().take();
+    let live = owner_slot()
+        .as_ref()
+        .is_some_and(|owner| owner.lost.is_none());
+    if live {
+        boundary_within(loaded, embed::ServerBoundary::EndIntegrated, budget);
+    }
+}
+
+pub(crate) fn server_boundary(loaded: &mut LoadedJar, edge: embed::ServerBoundary) {
+    boundary_within(loaded, edge, crate::JAR_BUDGET);
+}
+
+fn boundary_within(loaded: &mut LoadedJar, edge: embed::ServerBoundary, budget: Duration) {
+    let event = match &edge {
+        embed::ServerBoundary::Start { .. } | embed::ServerBoundary::Levels(_) => {
+            GameEvent::ServerStarting
+        }
+        _ => GameEvent::ServerStopped,
+    };
+    let mut firing = EventFiring::new(
+        event,
+        Arc::default(),
+        runtime::events::EventContext::default(),
+    );
+    let before = loaded.host.unknown_host_call_count();
+    let available = owner_slot()
+        .as_ref()
+        .is_some_and(|owner| owner.lost.is_none());
+    if available {
+        window_kind(loaded, &[], &mut firing, false, budget, Some(edge));
+    }
+    let mut owner = owner_slot();
+    let error = match owner.as_mut() {
+        Some(o) => o.lost.clone().or_else(|| o.boundary_error.take()),
+        None => Some("the JVM's owner is unavailable at a server boundary".to_string()),
+    };
+    if let Some(error) = error {
+        if let Some(o) = owner.as_mut() {
+            o.blocked = Some(error.clone());
+        }
+        loaded.row.verdict = "refused";
+        loaded.row.reason = Some(format!("HotSpot: {error}"));
+        log::error!("{LOG}: HotSpot server boundary: {error}");
+        if loaded.host.unknown_host_call_count() == before {
+            loaded
+                .host
+                .note_unknown_game_hook("hotspot: server boundary failed");
+        }
+    }
+}
+
+/// Count the level tick listener calls Fabric would have made this tick but Sunrise gave no
+/// hook for. Vanilla's `tickChildren` ticks every level of the server, and Fabric fires
+/// `START_WORLD_TICK` and `END_WORLD_TICK` around each. Sunrise ticks only the levels with a
+/// player, forced chunks, a portal arrival and the like (`select_tick_levels`, at the SDK pin
+/// 814d486), and runs the rest as idle levels, without the level tick hooks. A Sunrise
+/// departure Decaf can't fix (Sunrise PRs are paused), so it's counted: for each server level
+/// (`levels`, the list `getAllLevels()` answers) whose event didn't fire, one
+/// `listener for <event> not dispatched: Sunrise left the level <id> idle` per pack listener
+/// of that event. `levels` is `None` for a tick vanilla doesn't run the body of, where nothing
+/// would have fired. The record of the levels that ticked starts over either way.
+fn count_idle_levels(loaded: &mut LoadedJar, levels: Option<&[String]>) {
+    let Some(ticked) = owner_slot()
+        .as_mut()
+        .map(|owner| std::mem::take(&mut owner.ticked_levels))
+    else {
+        return;
+    };
+    let Some(levels) = levels else { return };
+    let mut missed = 0;
+    for event in [GameEvent::LevelTickStart, GameEvent::LevelTickEnd] {
+        let listeners = loaded
+            .listeners
+            .iter()
+            .filter(|listener| listener.event == event)
+            .count();
+        if listeners == 0 {
+            continue;
+        }
+        for level in levels {
+            if !ticked.contains(&(event, level.clone())) {
+                count_not_dispatched(
+                    loaded,
+                    event,
+                    listeners,
+                    &format!("{IDLE_LEVEL} {level} idle"),
+                );
+                missed += listeners as u64;
+            }
+        }
+    }
+    if let Some(owner) = owner_slot().as_mut() {
+        owner.stats.idle_levels += missed;
+    }
+}
+
+/// One dispatch window: the host and `firing` to the owner thread, which runs `slots` and, when
+/// `collect`, the collection point, and back. Updates the measurements; on a lost host, the
+/// pack's row (see [`run_listeners`]).
+fn window(
+    loaded: &mut LoadedJar,
+    slots: &[usize],
+    firing: &mut EventFiring,
+    collect: bool,
+    budget: Duration,
+) -> Vec<ListenerOutcome> {
+    window_kind(loaded, slots, firing, collect, budget, None)
+}
+
+fn window_kind(
+    loaded: &mut LoadedJar,
+    slots: &[usize],
+    firing: &mut EventFiring,
+    collect: bool,
+    budget: Duration,
+    boundary: Option<embed::ServerBoundary>,
+) -> Vec<ListenerOutcome> {
+    let event = firing.event;
+    let counted_before = loaded.host.unknown_host_call_count();
+    let Some((jobs, listeners)) = owner_slot().as_mut().map(|owner| {
+        if owner
+            .kept
+            .as_ref()
+            .is_none_or(|(total, _)| *total != counted_before)
+        {
+            owner.kept = Some((counted_before, loaded.host.unknown_calls_mark()));
+        }
+        (owner.jobs.clone(), Arc::clone(&owner.listeners))
+    }) else {
+        // The JVM shut down between the caller's check and this window.
+        return stopped(loaded, slots, event);
+    };
+    let (reply, answer) = mpsc::channel();
+    // The firing travels; what stays here is an empty one of the same event, which a lost
+    // window leaves behind.
+    let stay = EventFiring::new(event, Arc::clone(&firing.facade), firing.context.clone());
+    // One instant starts both the round trip and the owner thread's `queued` leg, so the legs
+    // sum within the round trip: `queued` holds building the `Fire` and `jobs.send` (H10
+    // in-game r4 review m4).
+    let begun = Instant::now();
+    let fire = Fire {
+        boundary,
+        host: std::mem::take(&mut loaded.host),
+        listeners,
+        slots: slots.to_vec(),
+        firing: std::mem::replace(firing, stay),
+        collect,
+        reply,
+        sent: begun,
+    };
+    if let Err(mpsc::SendError(job)) = jobs.send(Job::Fire(fire)) {
+        if let Job::Fire(fire) = job {
+            loaded.host = fire.host;
+            *firing = fire.firing;
+        }
+        // The host never left: nothing to put back.
+        return lose(
+            loaded,
+            slots,
+            event,
+            "the JVM's owner thread is gone".into(),
+            false,
+            false,
+        );
+    }
+    match answer.recv_timeout(budget) {
+        Ok(fired) => {
+            let returning = fired.sent.elapsed();
+            loaded.host = fired.host;
+            *firing = fired.firing;
+            loaded.row.host_calls = usize::try_from(fired.host_calls).unwrap_or(usize::MAX);
+            let counted = loaded
+                .host
+                .unknown_host_call_count()
+                .saturating_sub(counted_before);
+            if let Some(owner) = owner_slot().as_mut() {
+                if fired.boundary_error.is_some() {
+                    owner.boundary_error = fired.boundary_error;
+                }
+                owner.dirty = !collect && (owner.dirty || !slots.is_empty());
+                let stats = &mut owner.stats;
+                stats.windows += 1;
+                stats.dispatched += slots.len() as u64;
+                stats.failed += fired.outcomes.iter().filter(|o| o.is_err()).count() as u64;
+                stats.counted += counted as u64;
+                stats.round_trip += begun.elapsed();
+                stats.listeners += fired.listeners;
+                stats.queued += fired.legs.queued;
+                stats.before += fired.legs.before;
+                stats.handing_back += fired.legs.handing_back;
+                stats.returning += returning;
+                if collect {
+                    stats.collections += 1;
+                    stats.collecting += fired.collecting;
+                }
+            }
+            fired.outcomes
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            let why = format!(
+                "a {} firing exceeded its {} s budget; the pack's Java may still be running on \
+                 the JVM's owner thread, which holds the pack's host",
+                event.name(),
+                budget.as_secs_f64()
+            );
+            lose(loaded, slots, event, why, true, true)
+        }
+        Err(RecvTimeoutError::Disconnected) => lose(
+            loaded,
+            slots,
+            event,
+            format!(
+                "the JVM's owner thread ended during a {} firing, with the pack's host",
+                event.name()
+            ),
+            false,
+            true,
+        ),
+    }
+}
+
+/// The pack's host did not come back: refuse the pack's row with `why`, and fail every later
+/// firing of it. `wedged`: the owner thread may still be running the pack's Java, so shutdown
+/// does not wait for it. `host_gone`: the host went with the window, and the game thread holds
+/// the empty one [`window`] left: the counts kept when it left go back into that one (review
+/// B2), so nothing counted before the loss is lost, and the lost window's listeners are
+/// counted in it, like every later firing's ([`count_not_dispatched`]).
+fn lose(
+    loaded: &mut LoadedJar,
+    slots: &[usize],
+    event: GameEvent,
+    why: String,
+    wedged: bool,
+    host_gone: bool,
+) -> Vec<ListenerOutcome> {
+    log::error!("{LOG}: {}: HotSpot: {why}", loaded.row.id);
+    loaded.row.verdict = "refused";
+    loaded.row.reason = Some(format!("HotSpot: {why}"));
+    let kept = owner_slot().as_mut().and_then(|owner| {
+        owner.lost = Some(why.clone());
+        owner.wedged |= wedged;
+        owner.stats.not_dispatched += slots.len() as u64;
+        owner.kept.take()
+    });
+    if host_gone {
+        if let Some((_, kept)) = kept {
+            loaded.host.rewind_unknown_calls(kept);
+        }
+        // What the lost window itself did is gone with the host: one count per listener it
+        // held, or one for a window of the collection point alone.
+        count_not_dispatched(loaded, event, slots.len().max(1), LOST_IN_WINDOW);
+    } else {
+        // The window never left (the owner thread was gone before it was sent): the host is
+        // back, and the firing's listeners are counted in it, as every later firing's are (H10
+        // in-game r4 review m2).
+        count_not_dispatched(loaded, event, slots.len(), LOST);
+    }
+    failed_all(slots, &why)
+}
+
+/// [`count_not_dispatched`]'s reasons: a window that never answered, a firing after that, and
+/// one after the JVM shut down.
+const LOST_IN_WINDOW: &str = "the window was lost with the pack's host";
+const LOST: &str = "the pack's host was lost";
+const STOPPED: &str = "the pack's JVM has shut down";
+/// [`count_idle_levels`]'s reason, before the level's id.
+const IDLE_LEVEL: &str = "Sunrise left the level";
+
+/// Count `n` listener calls of `event` the pack did not get, in its host: the report's
+/// `counted_since_start` reads it, so a pack that lost listeners never reads clean.
+fn count_not_dispatched(loaded: &mut LoadedJar, event: GameEvent, n: usize, why: &str) {
+    let key = format!(
+        "hotspot: listener for {} not dispatched: {why}",
+        event.name()
+    );
+    for _ in 0..n {
+        loaded.host.note_unknown_game_hook(&key);
+    }
+}
+
+/// A firing with listeners came after [`shutdown`]: each is counted and the pack's row refused
+/// (mod-integration.md, "Shutdown": "a hook that would reach a HotSpot jar is refused and
+/// counted"). A firing with none touches nothing.
+fn stopped(loaded: &mut LoadedJar, slots: &[usize], event: GameEvent) -> Vec<ListenerOutcome> {
+    let why = "the pack's JVM is not running";
+    if !slots.is_empty() {
+        count_not_dispatched(loaded, event, slots.len(), STOPPED);
+        if loaded.row.verdict != "refused" {
+            loaded.row.verdict = "refused";
+            loaded.row.reason = Some(format!(
+                "HotSpot: a {} firing came after the JVM shut down",
+                event.name()
+            ));
+        }
+    }
+    failed_all(slots, why)
+}
+
+/// `why` for every slot.
+fn failed_all(slots: &[usize], why: &str) -> Vec<ListenerOutcome> {
+    slots.iter().map(|_| Err(why.to_owned())).collect()
+}
+
+/// Log a listener's failure the first time it fails with this reason: a tick listener that
+/// fails fails every tick, and the report counts each one (`callbacks.failed`).
+fn log_failure_once(id: &str, event: GameEvent, source: &str, reason: &str) {
+    static LOGGED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let key = format!("{id} {source} {reason}");
+    let mut logged = LOGGED.lock().unwrap_or_else(|poison| poison.into_inner());
+    if logged.len() < 4096 && logged.insert(key) {
+        log::warn!(
+            "{LOG}: {id}: {} listener from {source} failed (on HotSpot; logged once): {reason}",
+            event.name()
+        );
     }
 }
 
 /// A job for the owner thread once the start is done.
 enum Job {
+    Fire(Fire),
     Shutdown { reply: Sender<Result<(), String>> },
 }
 
-/// The owner thread's handle, and the private folder the pack's jars are copied to (the JVM's
-/// class loader reads them lazily for its whole life).
+/// One dispatch window ([`window`]).
+struct Fire {
+    boundary: Option<embed::ServerBoundary>,
+    host: StdHost,
+    listeners: Arc<[GameListener]>,
+    slots: Vec<usize>,
+    firing: EventFiring,
+    collect: bool,
+    reply: Sender<Fired>,
+    /// When the game thread sent it, for [`Legs::queued`].
+    sent: Instant,
+}
+
+/// The owner thread's answer to a [`Fire`].
+struct Fired {
+    boundary_error: Option<String>,
+    host: StdHost,
+    firing: EventFiring,
+    outcomes: Vec<ListenerOutcome>,
+    host_calls: u64,
+    listeners: Duration,
+    collecting: Duration,
+    /// Where the rest of the window's time went on the owner thread, and when it sent this.
+    legs: Legs,
+    sent: Instant,
+}
+
+/// A window's legs outside the listeners and the collection point (H10 in-game round 3,
+/// measured only): the job's wait in the owner thread's queue (the hop from the game thread,
+/// with the owner thread's wake-up), the owner thread's work between taking the job and the
+/// first listener, and its work between the collection point and sending the answer (the
+/// session's drain of the bridge's counts and the host swap, `Session::hand_over`). The hop
+/// back is measured on the game thread, from [`Fired::sent`].
+#[derive(Clone, Copy, Debug, Default)]
+struct Legs {
+    queued: Duration,
+    before: Duration,
+    handing_back: Duration,
+}
+
+/// The owner thread's handle, the private folder the pack's jars are copied to (the JVM's class
+/// loader reads them lazily for its whole life), and the pack's dispatch state.
 struct Owner {
     jobs: Sender<Job>,
     thread: Option<std::thread::JoinHandle<()>>,
     folder: PathBuf,
-    /// The start outlived its budget and the owner thread may still be running the jar's code.
-    /// Java offers no safe way to stop a thread from outside, so the JVM is left running: no job
-    /// is sent, shutdown does not wait, and the folder stays (the class loader may still read
-    /// it). It costs the core that thread spins on until the process exits.
+    /// The start or a firing outlived its budget and the owner thread may still be running the
+    /// pack's code. Java offers no safe way to stop a thread from outside, so the JVM is left
+    /// running: shutdown does not wait for it, and the folder stays (the class loader may still
+    /// read it). It costs the core that thread spins on until the process exits.
     wedged: bool,
+    /// The listeners the pack's [`LoadedJar`] holds, shared with the owner thread.
+    listeners: Arc<[GameListener]>,
+    collect: Collect,
+    /// A window ran listeners since the last collection point ([`tick_ended`]).
+    dirty: bool,
+    /// Why the pack's host did not come back from a window, once it did not.
+    lost: Option<String>,
+    // Fail closed for listener dispatch but allow final cleanup on the live owner.
+    blocked: Option<String>,
+    boundary_error: Option<String>,
+    /// The pack's counted calls as they stood when its host last left for the owner thread,
+    /// with their total (review B2). A window that never answers keeps the host, and the counts
+    /// in it, so [`lose`] puts these back into the host the game thread is left with: the
+    /// report's `counted_since_start` keeps every call counted before the loss. Refreshed only
+    /// when the total moved: on this path counts only grow (nothing rewinds a HotSpot pack's
+    /// host), so an unchanged total is an unchanged record.
+    kept: Option<(usize, runtime::UnknownCallsMark)>,
+    /// The levels whose `START_WORLD_TICK` and `END_WORLD_TICK` fired this server tick, inside
+    /// `tickServer`'s body ([`tick_ended`] compares them with the server's levels).
+    ticked_levels: BTreeSet<(GameEvent, String)>,
+    stats: DispatchStats,
 }
 
 /// What the owner thread reports: `ready` once, when the JVM is up, the real Fabric Loader and
 /// Decaf accepted the pack and the thread is attached (or why not); `started` once, with the
 /// start.
 type Ready = Receiver<Result<(), String>>;
-type Started = Receiver<Result<FabricStart, String>>;
+type StartedRx = Receiver<Result<Started, String>>;
 
 impl Owner {
-    /// Copy the jar to a private folder and start the owner thread on it. The thread creates the
-    /// JVM, has the real Fabric Loader select the pack and prepares it, destroying the JVM again
-    /// if either refuses; the caller waits on [`Ready`] and [`Started`] with its deadline.
+    /// Copy the pack's jars to a private folder and start the owner thread on them. The thread
+    /// creates the JVM, has the real Fabric Loader select the pack and prepares it, destroying
+    /// the JVM again if either refuses; the caller waits on [`Ready`] and [`StartedRx`] with its
+    /// deadline.
     fn launch(
         config: VmConfig,
-        file: &str,
-        bytes: &[u8],
+        files: &[JarFile],
         facts: &Path,
         resolver: &str,
         game_version: Option<&str>,
         deadline: Instant,
-    ) -> Result<(Self, Ready, Started), String> {
+    ) -> Result<(Self, Ready, StartedRx), String> {
         let folder = private_folder()?;
-        // A file name from `config/horizon_java/java-mods/` never names a path here.
-        let jar = folder.join(format!("0-{}", file.replace(['/', '\\'], "_")));
-        if let Err(e) = std::fs::write(&jar, bytes) {
-            let _ = std::fs::remove_dir_all(&folder);
-            return Err(format!("{}: {e}", jar.display()));
+        let mut jars = Vec::with_capacity(files.len());
+        for (index, (file, bytes)) in files.iter().enumerate() {
+            // A file name from `config/horizon_java/java-mods/` never names a path here; the
+            // index keeps the pack's order and two names apart.
+            let jar = folder.join(format!("{index}-{}", file.replace(['/', '\\'], "_")));
+            if let Err(e) = std::fs::write(&jar, bytes) {
+                let _ = std::fs::remove_dir_all(&folder);
+                return Err(format!("{}: {e}", jar.display()));
+            }
+            jars.push(jar);
         }
         let launch = Launch {
             deadline,
-            jar,
+            jars,
             facts: facts.to_owned(),
             resolver: resolver.to_owned(),
             game_version: game_version.map(str::to_owned),
@@ -549,20 +1542,33 @@ impl Owner {
             .stack_size(OWNER_STACK)
             .spawn(move || owner_main(config, launch, ready_tx, started_tx, inbox));
         match thread {
-            Ok(thread) => Ok((
-                Self {
-                    jobs,
-                    thread: Some(thread),
-                    folder,
-                    wedged: false,
-                },
-                ready,
-                started,
-            )),
+            Ok(thread) => Ok((Self::new(jobs, Some(thread), folder), ready, started)),
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&folder);
                 Err(format!("owner thread: {e}"))
             }
+        }
+    }
+
+    fn new(
+        jobs: Sender<Job>,
+        thread: Option<std::thread::JoinHandle<()>>,
+        folder: PathBuf,
+    ) -> Self {
+        Self {
+            jobs,
+            thread,
+            folder,
+            wedged: false,
+            listeners: Arc::from(Vec::new()),
+            collect: Collect::Tick,
+            dirty: false,
+            lost: None,
+            blocked: None,
+            boundary_error: None,
+            kept: None,
+            ticked_levels: BTreeSet::new(),
+            stats: DispatchStats::default(),
         }
     }
 
@@ -579,8 +1585,8 @@ impl Owner {
             // Dropping the handle detaches the thread; the job channel closes with `self`.
             drop(self.thread.take());
             return Err(
-                "a start that exceeded its budget may still be running on the JVM's \
-                        owner thread; the JVM is left running until the process exits"
+                "the pack's code may still be running on the JVM's owner thread past its \
+                 budget; the JVM is left running until the process exits"
                     .into(),
             );
         }
@@ -613,7 +1619,7 @@ impl Owner {
 /// The pack the owner thread starts.
 struct Launch {
     deadline: Instant,
-    jar: PathBuf,
+    jars: Vec<PathBuf>,
     facts: PathBuf,
     resolver: String,
     game_version: Option<String>,
@@ -625,10 +1631,14 @@ fn owner_main(
     config: VmConfig,
     launch: Launch,
     ready: Sender<Result<(), String>>,
-    started: Sender<Result<FabricStart, String>>,
+    started: Sender<Result<Started, String>>,
     inbox: Receiver<Job>,
 ) {
-    let jars = [launch.jar.display().to_string()];
+    let jars: Vec<String> = launch
+        .jars
+        .iter()
+        .map(|jar| jar.display().to_string())
+        .collect();
     let facts = launch.facts.display().to_string();
     let fabric = FabricLaunch {
         jars: &jars,
@@ -664,7 +1674,7 @@ fn owner_main(
             return;
         }
     };
-    // Every bridge session and the attachment are dropped inside `serve`, on this thread.
+    // The bridge session and the attachment are closed inside `serve`, on this thread.
     match serve(&vm, prepared, &facts, &ready, &started, &inbox) {
         // Attaching or detaching failed. The first reaches the engine as a decline; after a
         // detach failure the JVM is left running rather than destroyed with this thread attached.
@@ -719,36 +1729,584 @@ fn serve(
     prepared: embed::Prepared,
     facts: &str,
     ready: &Sender<Result<(), String>>,
-    started: &Sender<Result<FabricStart, String>>,
+    started: &Sender<Result<Started, String>>,
     inbox: &Receiver<Job>,
 ) -> Result<Option<Sender<Result<(), String>>>, String> {
     let mut attachment = vm.attach().map_err(|e| e.to_string())?;
-    let _ = ready.send(Ok(()));
-    let mut sessions: Vec<embed::Session> = Vec::new();
-    let shutdown = {
+    let shutdown = start_if_awaited(ready, || {
         // SAFETY: the environment and every reference derived from it stay on this thread and
         // inside this attachment's borrow.
         let mut env = unsafe { attachment.raw_env() };
-        // A panic in the start (Decaf's Rust, not the jar's Java) refuses the jar; this thread
+        // A panic in the start (Decaf's Rust, not the pack's Java) refuses the pack; this thread
         // goes on serving, so shutdown still destroys the JVM.
         let start = crate::caught("the HotSpot start", || {
             embed::start_prepared(&mut env, prepared, facts)
         })
-        .unwrap_or_else(|panic| Err(format!("the start panicked: {panic}")))
-        .map(|(start, session)| {
-            sessions.push(session);
-            start
-        });
-        let _ = started.send(start);
-        match inbox.recv() {
-            Ok(Job::Shutdown { reply }) => Some(reply),
-            Err(_) => None,
+        .unwrap_or_else(|panic| Err(format!("the start panicked: {panic}")));
+        match start {
+            Err(error) => {
+                let _ = started.send(Err(error));
+                wait_for_shutdown(inbox)
+            }
+            Ok((start, mut session)) => {
+                let shutdown = dispatch(&mut env, start, &mut session, started, inbox);
+                // The installation releases its global references while this thread is
+                // attached, and the bridge's Java side stops.
+                session.close(&mut env);
+                shutdown
+            }
         }
-    };
-    // The installations release their global references while this thread is attached.
-    drop(sessions);
+    });
     attachment.detach().map_err(|e| e.to_string())?;
-    Ok(shutdown)
+    // `None` from `start_if_awaited`: the start was given up, nothing ran.
+    Ok(shutdown.flatten())
+}
+
+/// Tell the game thread the JVM is ready and run `start`, unless the game thread stopped
+/// waiting: past `START_BUDGET` it refused the pack and dropped its receiver, and then no
+/// entrypoint may run (H10 in-game review M3). `None` when it did not run.
+fn start_if_awaited<T>(ready: &Sender<Result<(), String>>, start: impl FnOnce() -> T) -> Option<T> {
+    ready.send(Ok(())).ok()?;
+    Some(start())
+}
+
+/// Serve the started pack until shutdown: hand the host to the game thread with the start, then,
+/// for each [`Job::Fire`], take the host back in, run the listeners and the collection point,
+/// and hand both back (`embed::Session::hand_over`: the session's lock is held while the host is
+/// out). Answers the shutdown request, `None` when the job channel closed.
+fn dispatch(
+    env: &mut jni::JNIEnv<'_>,
+    start: FabricStart,
+    session: &mut embed::Session,
+    started: &Sender<Result<Started, String>>,
+    inbox: &Receiver<Job>,
+) -> Option<Sender<Result<(), String>>> {
+    /// A window's answer, sent when the host goes out again: with its legs so far, and when it
+    /// was ready (the start of [`Legs::handing_back`]).
+    type Answer = (
+        Sender<Fired>,
+        Option<String>,
+        EventFiring,
+        Vec<ListenerOutcome>,
+        Duration,
+        Duration,
+        Legs,
+        Instant,
+    );
+    let mut start = Some(start);
+    let mut answer: Option<Answer> = None;
+    loop {
+        let mut shutdown = None;
+        let next = session.hand_over(
+            |host, host_calls, _| {
+                if let Some(start) = start.take() {
+                    let _ = started.send(Ok(Started {
+                        start,
+                        host,
+                        host_calls,
+                    }));
+                } else if let Some((
+                    reply,
+                    boundary_error,
+                    firing,
+                    outcomes,
+                    listeners,
+                    collecting,
+                    legs,
+                    ready,
+                )) = answer.take()
+                {
+                    let legs = Legs {
+                        handing_back: ready.elapsed(),
+                        ..legs
+                    };
+                    let _ = reply.send(Fired {
+                        boundary_error,
+                        host,
+                        firing,
+                        outcomes,
+                        host_calls,
+                        listeners,
+                        collecting,
+                        legs,
+                        sent: Instant::now(),
+                    });
+                }
+            },
+            || match inbox.recv() {
+                Ok(Job::Fire(fire)) => Some((
+                    fire.host,
+                    (
+                        fire.boundary,
+                        fire.listeners,
+                        fire.slots,
+                        fire.firing,
+                        fire.collect,
+                        fire.reply,
+                        (fire.sent.elapsed(), Instant::now()),
+                    ),
+                )),
+                Ok(Job::Shutdown { reply }) => {
+                    shutdown = Some(reply);
+                    None
+                }
+                Err(_) => None,
+            },
+        );
+        match next {
+            Ok(Some((boundary, listeners, slots, mut firing, collect, reply, (queued, taken)))) => {
+                let begun = Instant::now();
+                let legs = Legs {
+                    queued,
+                    before: begun.saturating_duration_since(taken),
+                    handing_back: Duration::ZERO,
+                };
+                let mut boundary_error = None;
+                let outcomes = if let Some(edge) = boundary {
+                    boundary_error = crate::caught("the HotSpot server boundary", || {
+                        embed::server_boundary(env, edge)
+                    })
+                    .and_then(|r| r)
+                    .err();
+                    Vec::new()
+                } else {
+                    crate::caught("the HotSpot listeners", || {
+                        embed::run_listeners(
+                            env,
+                            slots.iter().filter_map(|&slot| listeners.get(slot)),
+                            &mut firing,
+                        )
+                    })
+                    .unwrap_or_else(|panic| {
+                        slots
+                            .iter()
+                            .map(|_| Err(format!("panicked: {panic}")))
+                            .collect()
+                    })
+                };
+                // The registration window reads the tree its listeners built, while the host
+                // is in the session: an argument type the bridge handed out is read as its
+                // host value (H10 in-game round 4).
+                if firing.event == GameEvent::RegisterCommands {
+                    // The `Command` objects are dropped here, on this attached thread: the game
+                    // thread that takes the tree ([`commands`]) is not HotSpot's, and dropping
+                    // a `GlobalRef` there attaches it once per command (H10 in-game r4 review
+                    // M1). The usages need only which nodes have one.
+                    // The vanilla names a root literal may not take are this side's (r5
+                    // re-review B4).
+                    let dedicated = firing.facade.dedicated;
+                    let read = crate::caught("the HotSpot command tree", || {
+                        embed::commands::walk(env, dedicated)
+                    })
+                    .and_then(|read| read)
+                    .map(embed::commands::JvmCommands::into_read);
+                    *walked() = Some(read);
+                }
+                let ran = begun.elapsed();
+                let begun = Instant::now();
+                if collect && let Err(error) = session.collection_point() {
+                    log::warn!("{LOG}: HotSpot collection point: {error}");
+                }
+                let collecting = begun.elapsed();
+                answer = Some((
+                    reply,
+                    boundary_error,
+                    firing,
+                    outcomes,
+                    ran,
+                    collecting,
+                    legs,
+                    Instant::now(),
+                ));
+            }
+            Ok(None) => return shutdown,
+            Err(error) => {
+                // The session would not hand the host over: nothing more runs. A waiting
+                // window's reply is dropped with `answer`, which the game thread sees.
+                log::error!("{LOG}: HotSpot: the bridge session failed: {error}");
+                if start.is_some() {
+                    let _ = started.send(Err(error));
+                }
+                return wait_for_shutdown(inbox);
+            }
+        }
+    }
+}
+
+/// The tree the last registration window read ([`dispatch`]), until [`commands`] takes it or
+/// [`shutdown`] drops it (a session's tree is never a later session's). It holds no Java
+/// reference (`CommandsRead`): [`dispatch`] drops the `Command` objects on the owner thread
+/// (H10 in-game r4 review M1).
+fn walked() -> std::sync::MutexGuard<'static, Option<Result<embed::commands::CommandsRead, String>>>
+{
+    static WALKED: Mutex<Option<Result<embed::commands::CommandsRead, String>>> = Mutex::new(None);
+    WALKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The usages of the pack's commands, read from its JVM's Brigadier tree (H10 in-game round
+/// 4), and how many usages were left out. Called once, after the pack's registration window
+/// ([`run_listeners`] of `RegisterCommands`): it takes the tree that window read.
+///
+/// Every gap the walk counted (a predicate it can't evaluate, a custom suggestion provider, an
+/// argument type it doesn't model, a mod's own node class) is counted on the pack's row, once
+/// per node, under `hotspot: command tree: …`. A usage is left out, and counted, where Sunrise's
+/// usages can't hold what vanilla would send ([`usages`]).
+pub(crate) fn commands(loaded: &mut LoadedJar) -> (Vec<crate::Command>, usize) {
+    let read = match walked().take() {
+        Some(Ok(read)) => read,
+        Some(Err(error)) => {
+            log::warn!(
+                "{LOG}: {}: the HotSpot command tree: {error}",
+                loaded.row.id
+            );
+            loaded
+                .host
+                .note_unknown_game_hook("hotspot: command tree: not read");
+            return (Vec::new(), 0);
+        }
+        // No registration window ran (no listener, or the JVM stopped first).
+        None => return (Vec::new(), 0),
+    };
+    for (gap, count) in &read.gaps {
+        for _ in 0..*count {
+            loaded
+                .host
+                .note_unknown_game_hook(&format!("hotspot: command tree: {gap}"));
+        }
+    }
+    let (usages, refused) = usages(&read.tree);
+    for (usage, why) in &refused {
+        log::warn!("{LOG}: {}: /{usage} is left out: {why}", loaded.row.id);
+        loaded
+            .host
+            .note_unknown_game_hook(&format!("hotspot: command usage left out: {why}"));
+    }
+    (usages, refused.len())
+}
+
+/// The usages a Brigadier tree executes at, as Sunrise registers them (`Command`): the words
+/// and `<name:kind>` arguments of the path to each node with a command, in the tree's order,
+/// with the highest operator level a node on the path requires. Left out, with why, and the
+/// rest of the subtree with it: a path through a redirect or a fork (Sunrise's usages have
+/// none), a requirement that is not a level, a level no source has ([`runtime::brigadier::NOBODY`]), an
+/// argument whose type has no usage kind of the same client parser ([`usage_kind`]), a path
+/// deeper than [`MAX_USAGE_DEPTH`], and a usage Sunrise's parser would refuse ([`grammar`]).
+fn usages(tree: &CommandTree) -> (Vec<crate::Command>, Vec<(String, String)>) {
+    struct Walk<'t> {
+        tree: &'t CommandTree,
+        usages: Vec<crate::Command>,
+        refused: Vec<(String, String)>,
+        /// The nodes from the root to the one being read: a child among them is a cycle.
+        on_path: Vec<usize>,
+    }
+    /// What the path to a node holds that its children's words depend on.
+    #[derive(Clone, Copy)]
+    struct Reach {
+        level: u8,
+        depth: usize,
+        /// The path holds a `text` (greedy) argument: nothing may follow it.
+        greedy: bool,
+    }
+    impl Walk<'_> {
+        fn node(&mut self, id: usize, words: &mut Vec<String>, path: Reach) {
+            let Some(node) = self.tree.nodes.get(id) else {
+                return;
+            };
+            let shown = || {
+                let mut shown = words.join(" ");
+                if !node.kind.name().is_empty() {
+                    if !shown.is_empty() {
+                        shown.push(' ');
+                    }
+                    shown.push_str(node.kind.name());
+                }
+                shown
+            };
+            let mut refuse = |why: String| self.refused.push((shown(), why));
+            // A cycle of children (`addChild` on an ancestor) never ends: refused where it
+            // closes, counted once, never unrolled into usages down to the depth limit (r5
+            // re-review m3). A node reached twice by two paths (a shared child) is no cycle.
+            if self.on_path.contains(&id) {
+                return refuse(
+                    "a cycle back to a node on its own path, which a usage can't end".into(),
+                );
+            }
+            // A tree's depth is its registrations': a deep chain is counted, never cut off
+            // silently (H10 in-game r4 review m5).
+            if path.depth > MAX_USAGE_DEPTH {
+                return refuse(format!("a path deeper than {MAX_USAGE_DEPTH} nodes"));
+            }
+            let mut level = path.level;
+            match &node.requirement {
+                None => {}
+                // A level no source has: in the game nobody may run it; a usage would let an
+                // owner (H10 in-game r4 review B4).
+                Some(Requirement::Level(at)) if *at >= runtime::brigadier::NOBODY => {
+                    return refuse("a permission level no source has (NOBODY)".into());
+                }
+                Some(Requirement::Level(at)) => level = level.max(*at),
+                Some(Requirement::Predicate(_)) => {
+                    return refuse("a requires predicate Decaf can't evaluate".into());
+                }
+            }
+            if node.redirect.is_some() || node.modifier || node.fork {
+                return refuse("a redirect or fork, which a usage can't hold".into());
+            }
+            let word = match &node.kind {
+                NodeKind::Root => None,
+                NodeKind::Literal(name) => Some(name.clone()),
+                NodeKind::Argument { name, kind } => match usage_kind(kind) {
+                    Some(kind) => Some(format!("<{name}:{kind}>")),
+                    None => {
+                        return refuse(format!(
+                            "an argument of a type with no usage kind ({kind:?})"
+                        ));
+                    }
+                },
+            };
+            if let Some(why) = grammar(&node.kind, words.is_empty(), path.greedy) {
+                return refuse(why);
+            }
+            let pushed = word.is_some();
+            if let Some(word) = word {
+                words.push(word);
+            }
+            if node.command.is_some() && !words.is_empty() {
+                let usage = words.join(" ");
+                self.usages.push(if level == 0 {
+                    crate::Command::new(&usage)
+                } else {
+                    crate::Command::op(&usage, level)
+                });
+            }
+            let path = Reach {
+                level,
+                depth: path.depth + 1,
+                greedy: path.greedy
+                    || matches!(
+                        node.kind,
+                        NodeKind::Argument {
+                            kind: ArgumentKind::Greedy,
+                            ..
+                        }
+                    ),
+            };
+            self.on_path.push(id);
+            for &child in &node.children {
+                self.node(child, words, path);
+            }
+            self.on_path.pop();
+            if pushed {
+                words.pop();
+            }
+        }
+    }
+    let mut walk = Walk {
+        tree,
+        usages: Vec::new(),
+        refused: Vec::new(),
+        on_path: Vec::new(),
+    };
+    if !tree.nodes.is_empty() {
+        walk.node(
+            0,
+            &mut Vec::new(),
+            Reach {
+                level: 0,
+                depth: 0,
+                greedy: false,
+            },
+        );
+    }
+    (walk.usages, walk.refused)
+}
+
+/// Sunrise's own root commands beside vanilla's (`is_session_tool` in
+/// `crates/sunrise-command/src/vanilla.rs` at the SDK pin 814d486), which a mod usage never
+/// merges into ([`grammar`]).
+const SESSION_TOOLS: [&str; 2] = ["modprofile", "pregen"];
+
+/// How deep a path [`usages`] follows before it leaves the rest out, counted.
+const MAX_USAGE_DEPTH: usize = 64;
+
+/// Why Sunrise's parser of a usage would refuse the word `kind` adds, `None` if it takes it
+/// (H10 in-game r4 review B4). `first`: the word starts the usage; `after_text`: a `text`
+/// argument came before it.
+///
+/// Mirrors `usage_nodes` in `crates/sunrise-gameplay-common/src/game/modding/native_server.rs`
+/// at the SDK pin 814d486, which drops a usage it refuses with only a warning in the log
+/// (`command_tree_for`), so each is left out and counted here instead:
+///
+/// - nothing after a `text` argument ("a text argument must be last");
+/// - a literal must be a `command_word` (`native_server/argument_kinds.rs`): non-empty, of
+///   `[a-z0-9_-]` only, with one leading `/` allowed on the first word. Brigadier's literals
+///   (`pingwheel:server`, `Foo`) can hold anything;
+/// - a usage starts with a literal ("a command starts with its name"): an argument directly
+///   under the root is refused;
+/// - an argument's name is the text before `:` inside `<...>`, and the usage is split on
+///   whitespace: a name with `:` or whitespace in it would read as another kind or word. An
+///   empty name (`<:word>`) splits as `("", "word")`, which `usage_nodes` takes, so it is taken
+///   here too (r5 re-review m1; Brigadier takes one as well);
+/// - an `integer(min,max)` or `long(min,max)` with the maximum below the minimum
+///   (`bounded_parser` → `declared_bounds` in `native_server/argument_kinds.rs`: "the maximum is
+///   below the minimum"). Brigadier 1.3.11's `IntegerArgumentType.integer(10, 5)` and
+///   `LongArgumentType.longArg(10, 5)` check nothing (r5 re-review B4);
+/// - a root named `modprofile` or `pregen`: Sunrise's own session tools. `base_root` in
+///   `native_server.rs` refuses a mod usage under either root ("/{root} is the game's own
+///   command", `sunrise_command::vanilla::is_session_tool`, `crates/sunrise-command/src/
+///   vanilla.rs:613`), `pregen` only on a server that turned it on (`sunrise-pregen=true`,
+///   `--pregen`), which Decaf can't see: left out either way (r5 re-review B4);
+/// - a `resource:`/`resource_or_tag:` registry must be a `namespace:path` resource location
+///   (`resource_parser`); [`usage_kind`] makes neither today, so it is not checked here.
+///
+/// Not refused there, so not here: a literal after a mandatory argument. `usage_nodes` refuses a
+/// literal only after an *optional* (`[...]`) argument, which Decaf never writes; the SDK's
+/// docs (`sunrise-mod-vocab/src/command/types.rs`) say words come first, but the parser at the
+/// pin takes `decafa <n:integer(0,9)> more`.
+fn grammar(kind: &NodeKind, first: bool, after_text: bool) -> Option<String> {
+    let command_word = |word: &str| {
+        let word = if first {
+            word.strip_prefix('/').unwrap_or(word)
+        } else {
+            word
+        };
+        !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c))
+    };
+    match kind {
+        NodeKind::Root => None,
+        _ if after_text => Some("a word after a text argument, which must be last".into()),
+        NodeKind::Literal(word) if !command_word(word) => Some(format!(
+            "a literal Sunrise's usages can't spell (`{word}`: a-z, 0-9, _ and - only)"
+        )),
+        NodeKind::Literal(word)
+            if first && SESSION_TOOLS.contains(&word.strip_prefix('/').unwrap_or(word)) =>
+        {
+            Some(format!(
+                "a root named as Sunrise's own /{} (a session tool no mod command merges into)",
+                word.strip_prefix('/').unwrap_or(word)
+            ))
+        }
+        NodeKind::Literal(_) => None,
+        NodeKind::Argument { .. } if first => {
+            Some("an argument as the command's name (a usage starts with a literal)".into())
+        }
+        NodeKind::Argument { name, .. }
+            if name.contains(':') || name.contains(char::is_whitespace) =>
+        {
+            Some(format!(
+                "an argument name Sunrise's usages can't spell (`{name}`)"
+            ))
+        }
+        NodeKind::Argument {
+            kind: ArgumentKind::Integer { min, max },
+            ..
+        } if min > max => Some(format!(
+            "an integer argument whose maximum is below its minimum ({min} > {max})"
+        )),
+        NodeKind::Argument {
+            kind: ArgumentKind::Long { min, max },
+            ..
+        } if min > max => Some(format!(
+            "a long argument whose maximum is below its minimum ({min} > {max})"
+        )),
+        NodeKind::Argument { .. } => None,
+    }
+}
+
+/// The usage kind (`sunrise_mod_vocab::Command`) that parses an argument as vanilla's client
+/// would read its node: the same Brigadier parser with the same bounds. `None` where Sunrise
+/// has no such kind, or its kind would send the client a different parser.
+fn usage_kind(kind: &ArgumentKind) -> Option<String> {
+    fn bounds<T: PartialEq + std::fmt::Display>(min: T, max: T, lowest: T, highest: T) -> String {
+        match (min == lowest, max == highest) {
+            (true, true) => String::new(),
+            (low, high) => format!(
+                "({},{})",
+                if low { String::new() } else { min.to_string() },
+                if high { String::new() } else { max.to_string() }
+            ),
+        }
+    }
+    Some(match kind {
+        ArgumentKind::Bool => "boolean".into(),
+        ArgumentKind::Integer { min, max } => {
+            format!("integer{}", bounds(*min, *max, i32::MIN, i32::MAX))
+        }
+        ArgumentKind::Long { min, max } => {
+            format!("long{}", bounds(*min, *max, i64::MIN, i64::MAX))
+        }
+        // `number` is an unbounded double (`DoubleArgumentType.doubleArg()`).
+        ArgumentKind::Double { min, max } if *min == -f64::MAX && *max == f64::MAX => {
+            "number".into()
+        }
+        ArgumentKind::Word => "word".into(),
+        ArgumentKind::Quoted => "string".into(),
+        ArgumentKind::Greedy => "text".into(),
+        ArgumentKind::Entity {
+            single: true,
+            players: true,
+        } => "player".into(),
+        ArgumentKind::Entity {
+            single: false,
+            players: true,
+        } => "players".into(),
+        ArgumentKind::Entity {
+            single: true,
+            players: false,
+        } => "entity".into(),
+        ArgumentKind::Entity {
+            single: false,
+            players: false,
+        } => "entities".into(),
+        ArgumentKind::BlockPos => "block_pos".into(),
+        // `vec3` is `Vec3Argument.vec3()`, which centres; `vec3_uncentered` is `vec3(false)`,
+        // the same client parser.
+        ArgumentKind::Vec3 { center: true } => "vec3".into(),
+        ArgumentKind::Vec3 { center: false } => "vec3_uncentered".into(),
+        ArgumentKind::GameProfile => "game_profile".into(),
+        ArgumentKind::ColumnPos => "column_pos".into(),
+        ArgumentKind::Dimension => "dimension".into(),
+        ArgumentKind::Identifier => "id".into(),
+        ArgumentKind::Item => "item".into(),
+        // Vanilla's `ResourceArgument` (`minecraft:resource`) and `ResourceOrTagArgument`
+        // (`minecraft:resource_or_tag`) check the id against the registry as they parse;
+        // Sunrise's `resource:` and `resource_or_tag:` are the unchecked key parsers
+        // (`minecraft:resource_key`, `minecraft:resource_or_tag_key`, `resource_parser` at the
+        // pin 814d486). Another parser: no kind (H10 in-game r4 review m6). `Vec2` is left out
+        // too: the interpreter's kind doesn't say whether it centres.
+        _ => return None,
+    })
+}
+
+/// A usage of the pack's ran: on HotSpot it would run the node's `Command` with a
+/// `CommandSourceStack` for the source, which the bridge has no carrier for yet (routed to game
+/// models). Counted on the pack's row, and the run fails with why, as a refused interpreter
+/// command does ([`crate::refuse`]): never run with a stand-in source.
+pub(crate) fn run_command(loaded: &mut LoadedJar, usage: &str) -> Box<mod_api::Text> {
+    loaded
+        .host
+        .note_unknown_game_hook("hotspot: command run: no CommandSourceStack to hand it");
+    crate::refuse(
+        usage,
+        "the HotSpot engine has no CommandSourceStack to hand it yet".to_owned(),
+    )
+}
+
+/// Wait for the shutdown request, answering nothing else. `None` when the job channel closed.
+fn wait_for_shutdown(inbox: &Receiver<Job>) -> Option<Sender<Result<(), String>>> {
+    loop {
+        match inbox.recv() {
+            Ok(Job::Shutdown { reply }) => return Some(reply),
+            // Its reply is dropped unanswered: the game thread sees the host lost.
+            Ok(Job::Fire(_)) => {}
+            Err(_) => return None,
+        }
+    }
 }
 
 /// A new private folder for the pack's jar copies.
@@ -770,9 +2328,25 @@ fn private_folder() -> Result<PathBuf, String> {
 }
 
 #[cfg(test)]
+thread_local! {
+    static STOP_ORDER: std::cell::RefCell<Option<Arc<Mutex<Vec<String>>>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn trace_stop_hook() {
+    STOP_ORDER.with_borrow(|log| {
+        if let Some(log) = log {
+            log.lock().unwrap().push("java_server_stopped".into());
+        }
+    });
+}
+
+#[cfg(test)]
 mod tests {
+    mod lifecycle;
     use super::*;
-    use std::collections::BTreeMap;
+
+    use crate::runtime::brigadier::TreeNode;
     use std::io::Write;
 
     /// A jar holding only `fabric.mod.json` (and no classes), with `extra` JSON members after the
@@ -838,25 +2412,184 @@ mod tests {
             .collect()
     }
 
+    /// A pack of Fabric jars is taken when one of them has a server-side entrypoint; a pack with
+    /// any other jar, or with no server side, is not (a skeleton took exactly one jar).
     #[test]
-    fn the_skeleton_takes_one_fabric_jar_with_a_server_side_entrypoint() {
+    fn a_pack_of_fabric_jars_with_a_server_side_entrypoint_is_taken() {
         let main = fabric_jar(r#"{"main":["probe.Main"]}"#);
-        assert_eq!(supported_pack(&[("a.jar".into(), main.clone())]), Ok(()));
-        let none: Vec<JarFile> = Vec::new();
-        assert!(supported_pack(&none).unwrap_err().contains("has 0"));
-        let two = [("a.jar".into(), main.clone()), ("b.jar".into(), main)];
-        assert!(supported_pack(&two).unwrap_err().contains("has 2"));
         let client = fabric_jar(r#"{"client":["probe.Client"]}"#);
+        let pack = supported_pack(&[("a.jar".into(), main.clone())]).unwrap();
+        assert_eq!(pack.members.len(), 1);
+        assert_eq!(
+            (pack.members[0].file.as_str(), pack.members[0].id.as_str()),
+            ("a.jar", "probe")
+        );
+        let two = [
+            ("a.jar".into(), main.clone()),
+            ("b.jar".into(), client.clone()),
+        ];
+        let pack = supported_pack(&two).unwrap();
+        let files: Vec<_> = pack.members.iter().map(|m| m.file.as_str()).collect();
+        assert_eq!(files, ["a.jar", "b.jar"]);
+        assert!(pack.members.iter().all(|member| member.hooks.is_empty()));
+        let none: Vec<JarFile> = Vec::new();
+        assert!(supported_pack(&none).err().unwrap().contains("no jar"));
         assert!(
             supported_pack(&[("c.jar".into(), client)])
-                .unwrap_err()
-                .contains("no main or server entrypoint")
+                .err()
+                .unwrap()
+                .contains("no jar of the pack has a main or server entrypoint")
         );
+        // A jar built for Fabric and NeoForge is a Fabric jar here, as Fabric Loader reads it.
+        let dual = [("a.jar".into(), main.clone()), ("e.jar".into(), dual_jar())];
         assert!(
-            supported_pack(&[("d.jar".into(), empty_jar())])
-                .unwrap_err()
-                .contains("Fabric jars only")
+            !NativeJar::from_bytes(&dual[1].1)
+                .unwrap()
+                .neoforge_entrypoints
+                .is_empty()
         );
+        // Real Fabric Loader reads only `fabric.mod.json`: a jar that also ships NeoForge
+        // entrypoints is taken (FallingTree, in greedy-188).
+        let taken = supported_pack(&dual);
+        assert!(
+            taken.is_ok(),
+            "a dual-loader jar is refused: {:?}",
+            taken.as_ref().err()
+        );
+        let pack = taken.unwrap();
+        let files: Vec<_> = pack.members.iter().map(|m| m.file.as_str()).collect();
+        assert_eq!(files, ["a.jar", "e.jar"]);
+        let mixed = [("a.jar".into(), main), ("d.jar".into(), empty_jar())];
+        let refused = supported_pack(&mixed).err().unwrap();
+        assert!(refused.contains("d.jar: not a Fabric jar"), "{refused}");
+    }
+
+    /// A multi-loader jar: Fabric metadata with no entrypoint of its own, NeoForge metadata, and
+    /// a class annotated `@net.neoforged.fml.common.Mod` (FallingTree's shape).
+    fn dual_jar() -> Vec<u8> {
+        // The smallest annotated class: `dual/Entry`, public, extending `Object`, with no members
+        // and one `RuntimeVisibleAnnotations` attribute holding `@Mod` with no elements. The jar
+        // reader takes a NeoForge entrypoint from the class annotation, not from the pool.
+        fn utf8(pool: &mut Vec<u8>, text: &str) {
+            pool.push(1);
+            pool.extend_from_slice(&(text.len() as u16).to_be_bytes());
+            pool.extend_from_slice(text.as_bytes());
+        }
+        let mut pool = Vec::new();
+        utf8(&mut pool, "dual/Entry"); // #1
+        pool.extend_from_slice(&[7, 0, 1]); // #2 class #1
+        utf8(&mut pool, "java/lang/Object"); // #3
+        pool.extend_from_slice(&[7, 0, 3]); // #4 class #3
+        utf8(&mut pool, "Lnet/neoforged/fml/common/Mod;"); // #5
+        utf8(&mut pool, "RuntimeVisibleAnnotations"); // #6
+        let mut class = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52, 0, 7];
+        class.extend_from_slice(&pool);
+        // Public super class #2 extends #4; no interfaces, fields or methods; one attribute.
+        class.extend_from_slice(&[0, 0x21, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1]);
+        // #6, 6 bytes: one annotation of type #5 with no element-value pairs.
+        class.extend_from_slice(&[0, 6, 0, 0, 0, 6, 0, 1, 0, 5, 0, 0]);
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("fabric.mod.json", options).unwrap();
+        zip.write_all(br#"{"schemaVersion":1,"id":"dual","version":"1.0.0"}"#)
+            .unwrap();
+        zip.start_file("META-INF/neoforge.mods.toml", options)
+            .unwrap();
+        zip.write_all(b"modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\nlicense=\"MIT\"\n[[mods]]\nmodId=\"dual\"\n")
+            .unwrap();
+        zip.start_file("dual/Entry.class", options).unwrap();
+        zip.write_all(&class).unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// A start failure names its entrypoint class, and the member whose jar holds the class is
+    /// told; a nested jar's class, or a failure of the bootstrap, is the pack's alone.
+    #[test]
+    fn a_start_failure_is_attributed_to_the_jar_declaring_its_class() {
+        assert_eq!(
+            failure_class("main probe.Main: java.lang.IllegalStateException: no"),
+            Some("probe.Main")
+        );
+        assert_eq!(
+            failure_class("probe.Main: adapter kotlin not supported"),
+            Some("probe.Main")
+        );
+        assert_eq!(failure_class("Mixin selection failed: mixins.json"), None);
+        assert_eq!(failure_class("bootstrap a/b/C: refused"), None);
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("probe/Main.class", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"\xCA\xFE").unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        assert!(declares(&bytes, "probe.Main"));
+        assert!(!declares(&bytes, "probe.Other"));
+        assert!(!declares(&fabric_jar("{}"), "probe.Main"));
+        // A member's row carries its own entrypoints' failures, and no other jar's or the
+        // bootstrap's.
+        let failures = [
+            "main probe.Main: java.lang.IllegalStateException: no".to_owned(),
+            "main other.Init: java.lang.IllegalStateException: also no".to_owned(),
+            "bootstrap a/b/C: refused".to_owned(),
+        ];
+        assert_eq!(declared_failures(&failures, &bytes), [failures[0].clone()]);
+        assert!(declared_failures(&failures, &fabric_jar("{}")).is_empty());
+    }
+
+    /// `DECAF_HOTSPOT_COLLECT`: once per tick by default, after every firing when asked, and an
+    /// unknown value declines the engine.
+    #[test]
+    fn the_collection_point_runs_once_per_tick_unless_asked_per_firing() {
+        let collect = |pairs: &[(&str, &str)]| {
+            let env = env_of(pairs);
+            Collect::from_env(&|key| env.get(key).cloned())
+        };
+        assert_eq!(collect(&[]), Ok(Collect::Tick));
+        assert_eq!(collect(&[(COLLECT, "tick")]), Ok(Collect::Tick));
+        assert_eq!(collect(&[(COLLECT, "firing")]), Ok(Collect::Firing));
+        assert!(
+            collect(&[(COLLECT, "never")])
+                .unwrap_err()
+                .contains("neither tick nor firing")
+        );
+        // A player's use or attack fires inside the tick too (H10 in-game round 3).
+        for event in [
+            GameEvent::ServerTickStart,
+            GameEvent::LevelTickStart,
+            GameEvent::LevelTickEnd,
+        ]
+        .into_iter()
+        .chain(embed::DECIDING_EVENTS)
+        {
+            assert!(!Collect::Tick.after(event), "{event:?}");
+            assert!(Collect::Firing.after(event), "{event:?}");
+        }
+        for event in [
+            GameEvent::ServerTickEnd,
+            GameEvent::ServerStarting,
+            GameEvent::ServerStopped,
+        ] {
+            assert!(Collect::Tick.after(event), "{event:?}");
+        }
+    }
+
+    /// A server or level tick's Fabric listeners run only when vanilla runs `tickServer`'s body:
+    /// not on an integrated server's skipped tick, nor on a firing that does not say (a client
+    /// level). The lifecycle always fires.
+    #[test]
+    fn tick_events_fire_only_inside_tick_server() {
+        for event in [
+            GameEvent::ServerTickStart,
+            GameEvent::ServerTickEnd,
+            GameEvent::LevelTickStart,
+            GameEvent::LevelTickEnd,
+        ] {
+            assert!(vanilla_fires(event, Some(true)), "{event:?}");
+            assert!(!vanilla_fires(event, Some(false)), "{event:?}");
+            assert!(!vanilla_fires(event, None), "{event:?}");
+        }
+        for event in [GameEvent::ServerStarted, GameEvent::ServerStopped] {
+            assert!(vanilla_fires(event, None), "{event:?}");
+        }
     }
 
     #[test]
@@ -993,6 +2726,7 @@ mod tests {
     /// `crates/decaf-hotspot`'s tests (`loader::real`, `loader::fabric`).
     #[test]
     fn the_pack_is_selected_in_the_jvm() {
+        let _serial = serial();
         let scratch = Scratch::new("resolver");
         let env = env_of(&[
             ("JAVA_HOME", scratch.home.as_str()),
@@ -1021,8 +2755,966 @@ mod tests {
         for reason in [&missing, &plain] {
             assert!(reason.contains("HotSpot did not start"), "{reason}");
         }
-        assert!(OWNER.lock().unwrap().is_none());
+        assert!(owner_slot().is_none());
         assert!(runs_on_interpreter("probe.jar"));
+    }
+
+    /// The tests that install the process's one owner ([`OWNER`]) run one at a time.
+    fn serial() -> MutexGuard<'static, ()> {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        SERIAL.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// An owner thread without a JVM, installed as the process's: each window it is handed is
+    /// logged (`<event> <slots> collect=<bool>`), and, when `answer`, the host comes back with a
+    /// counted call noted in it and every listener ran. Without `answer` it keeps the window
+    /// and never replies, as a listener that never returns would.
+    fn install_mock(listeners: Vec<GameListener>, answer: bool) -> Arc<Mutex<Vec<String>>> {
+        install_mock_answering(listeners, if answer { usize::MAX } else { 0 })
+    }
+
+    /// [`install_mock`] that answers the first `answers` windows and keeps every later one.
+    fn install_mock_answering(
+        listeners: Vec<GameListener>,
+        answers: usize,
+    ) -> Arc<Mutex<Vec<String>>> {
+        install_mock_with_stop_failure(listeners, answers, false)
+    }
+
+    fn install_mock_with_stop_failure(
+        listeners: Vec<GameListener>,
+        answers: usize,
+        fail_first_stop: bool,
+    ) -> Arc<Mutex<Vec<String>>> {
+        install_mock_edges(listeners, answers, fail_first_stop, false)
+    }
+
+    fn install_mock_edges(
+        listeners: Vec<GameListener>,
+        answers: usize,
+        fail_first_stop: bool,
+        fail_before: bool,
+    ) -> Arc<Mutex<Vec<String>>> {
+        install_mock_observed(listeners, answers, fail_first_stop, fail_before, |_| {})
+    }
+
+    fn install_mock_observed(
+        listeners: Vec<GameListener>,
+        answers: usize,
+        fail_first_stop: bool,
+        fail_before: bool,
+        mut observe: impl FnMut(&mut Fire) + Send + 'static,
+    ) -> Arc<Mutex<Vec<String>>> {
+        let mut answers = answers;
+        let (jobs, inbox) = mpsc::channel::<Job>();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&log);
+        let thread = std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            let mut seen_server = false;
+            while let Ok(job) = inbox.recv() {
+                match job {
+                    Job::Fire(mut fire) => {
+                        observe(&mut fire);
+                        if let Some(edge) = &fire.boundary {
+                            assert!(fire.slots.is_empty());
+                            let snapshot = |levels: &Option<Arc<runtime::events::ServerLevels>>| {
+                                format!("{:?}", levels.as_ref().map(|s| (s.epoch, &s.ordered)))
+                            };
+                            let label = match edge {
+                                embed::ServerBoundary::Start { dedicated } => {
+                                    format!("Start {{ dedicated: {dedicated} }}")
+                                }
+                                embed::ServerBoundary::Levels(levels) => {
+                                    format!("Levels {}", snapshot(levels))
+                                }
+                                embed::ServerBoundary::BeforeStopped { dedicated, levels } => {
+                                    format!(
+                                        "BeforeStopped {{ dedicated: {dedicated}, levels: {} }}",
+                                        snapshot(levels)
+                                    )
+                                }
+                                embed::ServerBoundary::FailedBeforeStart { dedicated } => {
+                                    format!("FailedBeforeStart {{ dedicated: {dedicated} }}")
+                                }
+                                embed::ServerBoundary::EndIntegrated => "EndIntegrated".to_owned(),
+                            };
+                            seen.lock().unwrap().push(label);
+                        } else {
+                            // A dedicated server's firing says so (H10 in-game r4 review B2).
+                            seen.lock().unwrap().push(format!(
+                                "{} {:?} collect={}{}",
+                                fire.firing.event.name(),
+                                fire.slots,
+                                fire.collect,
+                                if fire.firing.facade.dedicated {
+                                    " dedicated"
+                                } else {
+                                    ""
+                                }
+                            ));
+                        }
+                        if answers == 0 {
+                            kept.push(fire);
+                            continue;
+                        }
+                        answers -= 1;
+                        let Fire {
+                            mut host,
+                            slots,
+                            mut firing,
+                            reply,
+                            ..
+                        } = fire;
+                        let mut boundary_error = None;
+                        if let Some(edge) = fire.boundary {
+                            if fail_before
+                                && matches!(
+                                    &edge,
+                                    embed::ServerBoundary::BeforeStopped { .. }
+                                        | embed::ServerBoundary::FailedBeforeStart { .. }
+                                )
+                            {
+                                boundary_error = Some("test boundary failed".to_owned());
+                                host.note_unknown_game_hook("hotspot: test boundary failed");
+                            }
+                            if matches!(edge, embed::ServerBoundary::Start { .. }) {
+                                // Mirror the one real bridge count (proved in embed_ticks).
+                                // Count starts even if the first server missed its stop.
+                                if seen_server {
+                                    host.note_unknown_game_hook(&format!(
+                                        "hotspot: {}",
+                                        runtime::SECOND_SERVER
+                                    ));
+                                }
+                                seen_server = true;
+                            } else if matches!(edge, embed::ServerBoundary::EndIntegrated) {
+                                seen_server = true;
+                            }
+                        } else {
+                            host.note_unknown_game_hook("hotspot: mock window");
+                        }
+                        // What a listener did to the firing comes back with it: one sound.
+                        firing.sounds.push(runtime::SoundRecord::SeedDrawn {
+                            dimension: "minecraft:overworld".into(),
+                        });
+                        // A firing whose answer decides: the first listener answers `SUCCESS`
+                        // and stops the batch, as `embed::run_listeners` does.
+                        let deciding = embed::DECIDING_EVENTS.contains(&firing.event);
+                        let fail = fail_first_stop && firing.event == GameEvent::ServerStopped;
+                        if deciding {
+                            firing.interaction = Some("SUCCESS".into());
+                            firing.cancelled = true;
+                        }
+                        let _ = reply.send(Fired {
+                            boundary_error,
+                            host,
+                            firing,
+                            outcomes: slots
+                                .iter()
+                                .enumerate()
+                                .map(|(at, _)| {
+                                    if fail && at == 0 {
+                                        return Err("test STOPPED listener failed".to_owned());
+                                    }
+                                    Ok(match (deciding, at) {
+                                        (true, 0) => ListenerRun {
+                                            ran: true,
+                                            stop: true,
+                                        },
+                                        (true, _) => ListenerRun::default(),
+                                        _ => ListenerRun {
+                                            ran: true,
+                                            stop: false,
+                                        },
+                                    })
+                                })
+                                .collect(),
+                            host_calls: 7,
+                            listeners: Duration::from_micros(3),
+                            collecting: Duration::ZERO,
+                            legs: Legs::default(),
+                            sent: Instant::now(),
+                        });
+                    }
+                    Job::Shutdown { reply } => {
+                        seen.lock().unwrap().push("shutdown".into());
+                        let _ = reply.send(Ok(()));
+                        break;
+                    }
+                }
+            }
+            drop(kept);
+        });
+        let mut owner = Owner::new(jobs, Some(thread), private_folder().unwrap());
+        owner.listeners = Arc::from(listeners);
+        *owner_slot() = Some(owner);
+        log
+    }
+
+    /// The pack's `LoadedJar` as [`loaded`] leaves it, with `listeners`, for a file HotSpot
+    /// started.
+    fn pack_jar(file: &str, listeners: Vec<GameListener>) -> LoadedJar {
+        let bytes = fabric_jar(r#"{"main":["probe.Main"]}"#);
+        not_interpreted().insert(file.to_owned());
+        let mut row = JarRow::refused(file, "probe".into(), String::new());
+        row.verdict = "ran-clean";
+        row.reason = None;
+        LoadedJar {
+            row,
+            jar: Arc::new(NativeJar::from_bytes(&bytes).unwrap()),
+            host: StdHost::default(),
+            listeners,
+            orderings: Vec::new(),
+            commands: Vec::new(),
+            native_commands: Vec::new(),
+            commands_registered: false,
+            stages_ran: 1,
+            failures: Vec::new(),
+            hooks: runtime::GameHookRegistrations::default(),
+            hook_state: runtime::GameHookState::default(),
+        }
+    }
+
+    fn listener(event: GameEvent) -> GameListener {
+        GameListener::fabric_in_jvm(event, runtime::Value::Int(0)).unwrap()
+    }
+
+    fn firing(event: GameEvent, server_ticks: Option<bool>) -> EventFiring {
+        EventFiring::new(
+            event,
+            Arc::default(),
+            runtime::events::EventContext {
+                server_ticks,
+                ..runtime::events::EventContext::default()
+            },
+        )
+    }
+
+    fn counted(host: &StdHost, key: &str) -> usize {
+        host.unknown_host_calls()
+            .into_iter()
+            .find(|(site, _)| site == key)
+            .map_or(0, |(_, count)| count)
+    }
+
+    /// A firing's listeners run on the owner thread with the pack's host, which comes back with
+    /// what they did to it; the tick's collection point runs once, after its last firing, or
+    /// alone at its end when that firing had no listener.
+    #[test]
+    fn listeners_run_on_the_owner_thread_and_the_host_comes_back() {
+        let _serial = serial();
+        let listeners = vec![
+            listener(GameEvent::LevelTickStart),
+            listener(GameEvent::ServerTickEnd),
+        ];
+        let log = install_mock(listeners.clone(), true);
+        let mut jar = pack_jar("owner-thread.jar", listeners);
+        let key = "bridge: hotspot: mock window";
+
+        let mut tick = firing(GameEvent::LevelTickStart, Some(true));
+        let outcomes = run_listeners_within(&mut jar, &[0], &mut tick, Duration::from_secs(5));
+        assert_eq!(
+            outcomes,
+            [Ok(ListenerRun {
+                ran: true,
+                stop: false
+            })]
+        );
+        assert_eq!(counted(&jar.host, key), 1, "the host came back");
+        assert_eq!(jar.row.host_calls, 7);
+        assert_eq!(tick.event, GameEvent::LevelTickStart);
+        // No listener of END_SERVER_TICK ran: the tick's collection point runs alone.
+        tick_ended_within(&mut jar, None, &Arc::default(), Duration::from_secs(5));
+        // Nothing ran since: no second one.
+        tick_ended_within(&mut jar, None, &Arc::default(), Duration::from_secs(5));
+        let mut end = firing(GameEvent::ServerTickEnd, Some(true));
+        run_listeners_within(&mut jar, &[1], &mut end, Duration::from_secs(5));
+        tick_ended_within(&mut jar, None, &Arc::default(), Duration::from_secs(5));
+        assert_eq!(counted(&jar.host, key), 3);
+        let stats = dispatch_stats().unwrap();
+        assert_eq!((stats.windows, stats.dispatched, stats.failed), (3, 2, 0));
+        assert_eq!(stats.collections, 2);
+        assert_eq!(stats.counted, 3);
+        shutdown();
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "level_tick_start [0] collect=false",
+                "server_tick_end [] collect=true",
+                "server_tick_end [1] collect=true",
+                "shutdown",
+            ]
+        );
+    }
+
+    /// H10 in-game r4 review B2: on a dedicated server, the collection point a tick's end runs
+    /// alone (no listener of `END_SERVER_TICK`) is a firing of that server: the window carries
+    /// the tick's facade, never `EventFacade::default()`'s integrated server, which
+    /// `embed::run_listeners` read as a change of server and counted every tick.
+    #[test]
+    fn a_dedicated_ticks_lone_collection_point_names_the_dedicated_server() {
+        let _serial = serial();
+        let listeners = vec![listener(GameEvent::LevelTickStart)];
+        let log = install_mock(listeners.clone(), true);
+        let mut jar = pack_jar("dedicated-tick.jar", listeners);
+        let facade = Arc::new(runtime::events::EventFacade {
+            dedicated: true,
+            ..runtime::events::EventFacade::default()
+        });
+        let mut tick = EventFiring::new(
+            GameEvent::LevelTickStart,
+            Arc::clone(&facade),
+            runtime::events::EventContext {
+                server_ticks: Some(true),
+                ..runtime::events::EventContext::default()
+            },
+        );
+        let outcomes = run_listeners_within(&mut jar, &[0], &mut tick, Duration::from_secs(5));
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        tick_ended_within(&mut jar, None, &facade, Duration::from_secs(5));
+        shutdown();
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "level_tick_start [0] collect=false dedicated",
+                "server_tick_end [] collect=true dedicated",
+                "shutdown",
+            ]
+        );
+    }
+
+    /// H10 in-game review m6: `lib.rs` hands a run of consecutive listeners of the HotSpot pack
+    /// to the engine as one window, and what they did to the firing (its sounds) comes back
+    /// recorded for the pack's jar.
+    #[test]
+    fn consecutive_listeners_of_the_pack_run_in_one_window_and_their_sounds_come_back() {
+        let _serial = serial();
+        let listeners = vec![
+            listener(GameEvent::LevelTickStart),
+            listener(GameEvent::LevelTickStart),
+        ];
+        let log = install_mock(listeners.clone(), true);
+        let mut jars = vec![pack_jar("batched.jar", listeners)];
+        let mut tick = firing(GameEvent::LevelTickStart, Some(true));
+        let (counts, sounds) =
+            crate::run_listeners_with_sounds(&mut jars, &[(0, 0), (0, 1)], &mut tick);
+        assert_eq!(counts, [(2, 0)]);
+        assert_eq!(sounds.len(), 1);
+        assert_eq!(sounds[0].0, 0);
+        shutdown();
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["level_tick_start [0, 1] collect=false", "shutdown"]
+        );
+    }
+
+    /// A tick vanilla would not run (`tickServer` skipped, or a firing that does not say) runs
+    /// none of the pack's tick listeners, and nothing reaches the owner thread.
+    #[test]
+    fn tick_listeners_do_not_run_when_vanilla_skips_tick_server() {
+        let _serial = serial();
+        let listeners = vec![listener(GameEvent::ServerTickStart)];
+        let log = install_mock(listeners.clone(), true);
+        let mut jar = pack_jar("skipped.jar", listeners);
+        for server_ticks in [Some(false), None] {
+            let mut tick = firing(GameEvent::ServerTickStart, server_ticks);
+            let outcomes = run_listeners_within(&mut jar, &[0], &mut tick, Duration::from_secs(5));
+            assert_eq!(outcomes, [Ok(ListenerRun::default())]);
+        }
+        let stats = dispatch_stats().unwrap();
+        assert_eq!((stats.windows, stats.skipped), (0, 2));
+        let mut tick = firing(GameEvent::ServerTickStart, Some(true));
+        run_listeners_within(&mut jar, &[0], &mut tick, Duration::from_secs(5));
+        shutdown();
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["server_tick_start [0] collect=false", "shutdown"]
+        );
+    }
+
+    /// A firing whose listeners never return refuses the pack at its budget, and the game thread
+    /// gets control back; every later firing fails, counted as not dispatched, without reaching
+    /// the owner thread; shutdown does not wait for it.
+    #[test]
+    fn a_firing_past_its_budget_refuses_the_pack() {
+        let _serial = serial();
+        let listeners = vec![listener(GameEvent::ServerStarted)];
+        let log = install_mock(listeners.clone(), false);
+        let mut jar = pack_jar("wedged.jar", listeners);
+        let budget = Duration::from_millis(200);
+        let begun = Instant::now();
+        let mut started = firing(GameEvent::ServerStarted, None);
+        let outcomes = run_listeners_within(&mut jar, &[0], &mut started, budget);
+        assert!(begun.elapsed() < budget + Duration::from_secs(2));
+        let reason = outcomes[0].as_ref().unwrap_err();
+        assert!(reason.contains("exceeded its 0.2 s budget"), "{reason}");
+        assert_eq!(jar.row.verdict, "refused");
+        assert!(jar.row.reason.as_deref().unwrap().contains("budget"));
+        let mut again = firing(GameEvent::ServerStarted, None);
+        let outcomes = run_listeners_within(&mut jar, &[0], &mut again, budget);
+        assert!(
+            outcomes[0]
+                .as_ref()
+                .unwrap_err()
+                .starts_with("not dispatched")
+        );
+        assert_eq!(dispatch_stats().unwrap().not_dispatched, 2);
+        let begun = Instant::now();
+        shutdown();
+        assert!(begun.elapsed() < Duration::from_secs(1));
+        assert_eq!(*log.lock().unwrap(), ["server_started [0] collect=true"]);
+    }
+
+    /// H10 in-game review m6: the pack's row is the first root the real Fabric Loader selected,
+    /// not the pack's first jar; every other selected jar is a member of it, and a root it did
+    /// not select is refused. A start that ran nothing refuses every jar.
+    #[test]
+    fn the_packs_row_is_its_first_selected_root() {
+        let files: Vec<JarFile> = vec![
+            ("client.jar".into(), fabric_jar(r#"{"client":["c.C"]}"#)),
+            ("a.jar".into(), fabric_jar(r#"{"main":["a.A"]}"#)),
+            ("b.jar".into(), fabric_jar(r#"{"main":["b.B"]}"#)),
+        ];
+        let pack = supported_pack(&files).unwrap();
+        let started = |ran| Started {
+            start: FabricStart {
+                jar: NativeJar::from_bytes(&files[1].1).unwrap(),
+                selected_roots: vec![1, 2],
+                entrypoints: Vec::new(),
+                ran,
+                failures: vec!["main b.B: java.lang.IllegalStateException: no".into()],
+                causes: vec![embed::FailureCause::Refused],
+                nested_entrypoints: false,
+            },
+            host: StdHost::default(),
+            host_calls: 3,
+        };
+        let Ok(Ran {
+            jar,
+            members,
+            refused,
+        }) = loaded(&pack, &files, started(1), &[])
+        else {
+            panic!("the pack ran");
+        };
+        assert_eq!(jar.row.file, "a.jar");
+        assert_eq!(jar.row.host_calls, 3);
+        assert!(jar.row.reason.as_deref().unwrap().contains("main b.B"));
+        let members: Vec<_> = members
+            .iter()
+            .map(|m| (m.file.as_str(), m.pack.as_str()))
+            .collect();
+        assert_eq!(members, [("b.jar", "a.jar")]);
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].file, "client.jar");
+        assert!(
+            refused[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("did not select it for the server")
+        );
+        let Err(rows) = loaded(&pack, &files, started(0), &[]) else {
+            panic!("nothing ran");
+        };
+        let files: Vec<_> = rows.iter().map(|row| row.file.as_str()).collect();
+        assert_eq!(files, ["a.jar", "client.jar", "b.jar"]);
+        assert!(rows.iter().all(|row| row.verdict == "refused"));
+    }
+
+    /// H10 in-game review m6: a pack member's row is its pack's row as it stands when read,
+    /// under its own file and id, and the report names its pack.
+    #[test]
+    fn a_pack_members_row_is_the_packs_as_it_stands() {
+        let mut state = State::default();
+        let mut jar = pack_jar("member-pack.jar", Vec::new());
+        jar.row.reason = Some("entrypoint(s) failed: main b.B: no".into());
+        state.jars.push(jar);
+        state.pack_members.push(PackMember {
+            file: "member-b.jar".into(),
+            id: "b".into(),
+            pack: "member-pack.jar".into(),
+            failures: vec!["main b.B: no".into()],
+        });
+        // A later change to the pack's row reaches the member's.
+        state.jars[0].row.verdict = "refused";
+        let rows: Vec<_> = state.member_rows().map(|(row, _)| row).collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].file.as_str(), rows[0].id.as_str()),
+            ("member-b.jar", "b")
+        );
+        assert_eq!(rows[0].verdict, "refused");
+        let reason = rows[0].reason.as_deref().unwrap();
+        assert!(
+            reason.contains("in one pack with member-pack.jar"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("its own entrypoint(s) failed: main b.B: no"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("the pack: entrypoint(s) failed"),
+            "{reason}"
+        );
+        let report = crate::report_json(&state, &crate::client::State::default());
+        let member = report["jars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["file"] == "member-b.jar")
+            .unwrap();
+        assert_eq!(member["pack"], "member-pack.jar");
+        assert_eq!(member["verdict"], "refused");
+        // A member whose pack is gone has no row.
+        state.jars.clear();
+        assert_eq!(state.member_rows().count(), 0);
+    }
+
+    /// H10 in-game review m2: only the jars the real Fabric Loader selected for the server have
+    /// their game hooks counted; a client-only root runs nothing there.
+    #[test]
+    fn only_selected_jars_count_their_game_hooks() {
+        let member = |file: &str, hooks: &[&str]| {
+            let tally = game_hooks::Tally {
+                bound: 1,
+                unbound: hooks.len() - 1,
+                ..game_hooks::Tally::default()
+            };
+            Member {
+                file: file.into(),
+                id: file.into(),
+                hooks: hooks.iter().map(|hook| (*hook).to_owned()).collect(),
+                tally,
+            }
+        };
+        let pack = Pack {
+            members: vec![
+                member("server.jar", &["game hook a not bound"]),
+                member(
+                    "client.jar",
+                    &["game hook b not bound", "game hook c not bound"],
+                ),
+            ],
+        };
+        let (hooks, tally) = pack.hooks_of(&BTreeSet::from([0]));
+        assert_eq!(hooks, ["game hook a not bound"]);
+        assert_eq!((tally.bound, tally.unbound), (0, 1));
+        let (hooks, tally) = pack.hooks_of(&BTreeSet::from([0, 1]));
+        assert_eq!(hooks.len(), 3);
+        assert_eq!(tally.unbound, 3);
+    }
+
+    /// H10 in-game r4 M2: an integrated server's stop always reaches the owner thread, as a
+    /// `SERVER_STOPPED` window, so the bridge lets that server's Java object go
+    /// (`embed::server_boundary` → `bridge::State::end_server`) even when the pack has no listener
+    /// of it. A dedicated server's stop sends none: its process ends.
+    #[test]
+    fn an_integrated_server_stop_always_reaches_the_owner_thread() {
+        let _serial = serial();
+        let log = install_mock(Vec::new(), true);
+        let mut jar = pack_jar("server-stopped.jar", Vec::new());
+        server_stopped_within(&mut jar, true, Duration::from_secs(5));
+        server_stopped_within(&mut jar, false, Duration::from_secs(5));
+        shutdown();
+        assert_eq!(*log.lock().unwrap(), ["EndIntegrated", "shutdown"]);
+        // No JVM: nothing to send, and nothing fails.
+        server_stopped_within(&mut jar, false, Duration::from_secs(5));
+        assert_eq!(jar.row.verdict, "ran-clean", "{}", jar.row);
+    }
+
+    /// H10 in-game review M1: the client pass runs no Java of a jar HotSpot holds; it refuses it.
+    #[test]
+    fn the_client_pass_runs_no_java_of_a_pack_on_hotspot() {
+        not_interpreted().insert("client-on-hotspot.jar".into());
+        let mut client = crate::client::State::default();
+        client.set_fixture_files(vec![(
+            "client-on-hotspot.jar".into(),
+            fabric_jar(r#"{"main":["probe.Main"],"client":["probe.Client"]}"#),
+        )]);
+        client.ensure_loaded_with_version(None);
+        let rows: Vec<_> = client.report_rows().collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["verdict"], "refused", "{rows:?}");
+        assert_eq!(
+            rows[0]["reason"],
+            crate::client::CLIENT_ON_HOTSPOT,
+            "{rows:?}"
+        );
+    }
+
+    /// H10 in-game r4 M3: under `DECAF_ENGINE=hotspot` the client pass claims no jar, even when
+    /// it runs before the server's start (a client-first hook order): it refuses it as a jar of
+    /// a HotSpot pack, and the start that follows still takes the pack (nothing is reserved for
+    /// the interpreter). Under `auto` a client pass that runs first claims the jar, as before.
+    #[test]
+    fn under_decaf_engine_hotspot_a_client_pass_that_runs_first_claims_nothing() {
+        let _serial = serial();
+        let required = env_of(&[(ENGINE, "hotspot")]);
+        let required = |key: &str| required.get(key).cloned();
+        let files = vec![(
+            "client-first-required.jar".to_owned(),
+            fabric_jar(r#"{"main":["probe.Main"],"client":["probe.Client"]}"#),
+        )];
+        assert!(!client_claim_in("client-first-required.jar", &required));
+        assert!(runs_on_interpreter("client-first-required.jar"));
+        // Nothing claimed: the HotSpot start's reservation goes through.
+        assert_eq!(reserve(&files), Ok(()));
+        release(&files);
+        // `auto` (and an unknown value, which declines HotSpot) leaves the claim as it was.
+        for engine in ["auto", "nonsense"] {
+            let auto = env_of(&[(ENGINE, engine)]);
+            assert!(client_claim_in(
+                &format!("client-first-{engine}.jar"),
+                &|key| auto.get(key).cloned()
+            ));
+        }
+    }
+
+    /// H10 in-game review M1: a pack whose jar the client pass already ran on the interpreter is
+    /// not started on HotSpot: the engine declines it before any of its Java runs there, and the
+    /// jar stays the interpreter's.
+    #[test]
+    fn hotspot_does_not_take_a_pack_the_client_pass_ran() {
+        let _serial = serial();
+        assert!(client_claim("client-first.jar"));
+        let scratch = Scratch::new("client-first");
+        let env = env_of(&[
+            ("JAVA_HOME", scratch.home.as_str()),
+            (CLASS_PATH, "shims.jar"),
+            (FACTS, scratch.facts.as_str()),
+            (RESOLVER, "fabric-loader-0.20.1.jar"),
+        ]);
+        let mut state = State::default();
+        let result = start_within(
+            &mut state,
+            vec![(
+                "client-first.jar".into(),
+                fabric_jar(r#"{"main":["probe.Main"]}"#),
+            )],
+            &[],
+            None,
+            &|key| env.get(key).cloned(),
+            Duration::from_secs(30),
+        );
+        let reason = result.expect_err("declined").reason;
+        assert!(
+            reason.contains("the client pass already ran client-first.jar"),
+            "{reason}"
+        );
+        assert!(owner_slot().is_none());
+        assert!(runs_on_interpreter("client-first.jar"));
+        // And the other way round: a jar HotSpot holds is not the client pass's.
+        not_interpreted().insert("hotspot-first.jar".into());
+        assert!(!client_claim("hotspot-first.jar"));
+    }
+
+    /// H10 in-game review M3: once the game thread stopped waiting for `ready` (the start's
+    /// budget passed, the pack is refused), the owner thread starts nothing.
+    #[test]
+    fn nothing_starts_once_the_game_thread_stopped_waiting() {
+        let (ready, answer) = mpsc::channel();
+        let ran = start_if_awaited(&ready, || "started");
+        assert_eq!(ran, Some("started"));
+        assert_eq!(answer.try_recv(), Ok(Ok(())));
+        drop(answer);
+        let mut started = false;
+        assert_eq!(start_if_awaited(&ready, || started = true), None);
+        assert!(!started);
+    }
+
+    /// `dispatcher.register(Commands.literal(name).executes(…))` in `host`, as a jar's
+    /// registration callback records it: the dispatcher is the one the event hands its listeners.
+    fn register_test_command(host: &mut StdHost, name: &str) {
+        let mut firing = EventFiring::new(
+            GameEvent::RegisterCommands,
+            Arc::default(),
+            runtime::events::EventContext::default(),
+        );
+        let listener =
+            GameListener::fabric_in_jvm(GameEvent::RegisterCommands, runtime::Value::Int(0))
+                .unwrap();
+        let call = listener.enter(&mut firing, host).unwrap().unwrap();
+        let dispatcher = call.arguments[0].clone();
+        let method = |owner: &str, name: &str, descriptor: &str| runtime::MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let builder = "com/mojang/brigadier/builder/LiteralArgumentBuilder";
+        let literal = host
+            .brigadier_invoke(
+                &method(
+                    "net/minecraft/commands/Commands",
+                    "literal",
+                    "(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;",
+                ),
+                &[runtime::Value::Ref(Some(name.into()))],
+            )
+            .unwrap()
+            .unwrap();
+        host.brigadier_call(
+            &method(
+                builder,
+                "executes",
+                "(Lcom/mojang/brigadier/Command;)Lcom/mojang/brigadier/builder/ArgumentBuilder;",
+            ),
+            &literal,
+            &[runtime::callback_test_token("run")],
+        )
+        .unwrap()
+        .unwrap();
+        host.brigadier_call(
+            &method(
+                "com/mojang/brigadier/CommandDispatcher",
+                "register",
+                "(Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;)\
+                 Lcom/mojang/brigadier/tree/LiteralCommandNode;",
+            ),
+            &dispatcher,
+            &[literal],
+        )
+        .unwrap()
+        .unwrap();
+        listener.leave(call, &mut firing, host);
+    }
+
+    /// H10 in-game review m4: `register_commands` translates no command of a HotSpot pack for
+    /// the interpreter, though its host holds a command tree; the same jar on the interpreter
+    /// would have its command translated.
+    #[test]
+    fn a_hotspot_packs_commands_are_never_translated_for_the_interpreter() {
+        let _serial = serial();
+        let mut jar = pack_jar("commands.jar", Vec::new());
+        register_test_command(&mut jar.host, "demo");
+        assert_eq!(jar.host.command_tree().roots().count(), 1);
+        let (native, commands, refused) = crate::interpreter_commands(&mut jar);
+        assert_eq!((native.len(), commands.len(), refused), (0, 0, 0));
+        not_interpreted().remove("commands.jar");
+        let (native, _, refused) = crate::interpreter_commands(&mut jar);
+        assert!(
+            native.len() + refused > 0,
+            "the interpreter translates the tree"
+        );
+    }
+
+    /// H10 in-game round 3: Sunrise fires the level tick hooks only for the levels it doesn't
+    /// leave idle (`select_tick_levels`), where vanilla's tick body ticks every level and Fabric
+    /// fires around each. Every level the pack's listeners missed is counted, one per listener
+    /// and event; a tick vanilla doesn't run counts none, and each tick starts its record over.
+    #[test]
+    fn a_level_sunrise_left_idle_counts_its_tick_listeners() {
+        let _serial = serial();
+        let listeners = vec![
+            listener(GameEvent::LevelTickStart),
+            listener(GameEvent::LevelTickStart),
+            listener(GameEvent::LevelTickEnd),
+        ];
+        let _log = install_mock(listeners.clone(), true);
+        let mut jar = pack_jar("idle.jar", listeners);
+        let budget = Duration::from_secs(5);
+        let levels = [
+            "minecraft:overworld",
+            "minecraft:the_nether",
+            "minecraft:the_end",
+        ]
+        .map(String::from);
+        let fire = |jar: &mut LoadedJar, event, slots: &[usize], level: &str| {
+            let mut tick = firing(event, Some(true));
+            tick.context.level = Some(level.to_owned());
+            let outcomes = run_listeners_within(jar, slots, &mut tick, budget);
+            assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        };
+        let key = |event: &str, level: &str| {
+            format!(
+                "bridge: hotspot: listener for {event} not dispatched: Sunrise left the level \
+                 {level} idle"
+            )
+        };
+        // Sunrise ticked the Overworld; the End's START fired too, but not its END.
+        fire(&mut jar, GameEvent::LevelTickStart, &[0, 1], &levels[0]);
+        fire(&mut jar, GameEvent::LevelTickEnd, &[2], &levels[0]);
+        fire(&mut jar, GameEvent::LevelTickStart, &[0, 1], &levels[2]);
+        tick_ended_within(&mut jar, Some(&levels), &Arc::default(), budget);
+        assert_eq!(counted(&jar.host, &key("level_tick_start", &levels[0])), 0);
+        assert_eq!(counted(&jar.host, &key("level_tick_start", &levels[1])), 2);
+        assert_eq!(counted(&jar.host, &key("level_tick_start", &levels[2])), 0);
+        assert_eq!(counted(&jar.host, &key("level_tick_end", &levels[1])), 1);
+        assert_eq!(counted(&jar.host, &key("level_tick_end", &levels[2])), 1);
+        assert_eq!(dispatch_stats().unwrap().idle_levels, 4);
+        // A tick vanilla doesn't run the body of counts nothing.
+        tick_ended_within(&mut jar, None, &Arc::default(), budget);
+        assert_eq!(dispatch_stats().unwrap().idle_levels, 4);
+        // The next tick starts over: what ticked last tick is no tick of this one.
+        fire(&mut jar, GameEvent::LevelTickStart, &[0, 1], &levels[0]);
+        fire(&mut jar, GameEvent::LevelTickEnd, &[2], &levels[0]);
+        tick_ended_within(&mut jar, Some(&levels), &Arc::default(), budget);
+        assert_eq!(counted(&jar.host, &key("level_tick_start", &levels[1])), 4);
+        assert_eq!(counted(&jar.host, &key("level_tick_start", &levels[2])), 2);
+        assert_eq!(counted(&jar.host, &key("level_tick_end", &levels[2])), 2);
+        assert_eq!(dispatch_stats().unwrap().idle_levels, 10);
+        shutdown();
+    }
+
+    /// H10 in-game round 3: a HotSpot listener whose answer decides stops the firing there:
+    /// the rest of its batch doesn't run, and neither does any later listener of another jar
+    /// (`lib.rs`'s `run_listeners`), as Fabric's invoker stops at the first deciding answer. The
+    /// answer comes back in the firing.
+    #[test]
+    fn a_deciding_hotspot_listener_stops_the_whole_firing() {
+        let _serial = serial();
+        let listeners = vec![listener(GameEvent::UseBlock), listener(GameEvent::UseBlock)];
+        let log = install_mock(listeners.clone(), true);
+        let pack = pack_jar("deciding.jar", listeners);
+        // A jar the interpreter runs, whose listener would fail if it ran: its receiver is no
+        // object.
+        let mut later = pack_jar("later.jar", vec![listener(GameEvent::UseBlock)]);
+        not_interpreted().remove("later.jar");
+        later.row.id = "later".into();
+        let mut jars = vec![pack, later];
+        let mut use_block = firing(GameEvent::UseBlock, None);
+        let counts = crate::run_listeners(&mut jars, &[(0, 0), (0, 1), (1, 0)], &mut use_block);
+        assert_eq!(counts, [(1, 0), (0, 0)]);
+        assert!(use_block.cancelled);
+        assert_eq!(use_block.interaction.as_deref(), Some("SUCCESS"));
+        assert_eq!(*log.lock().unwrap(), ["use_block [0, 1] collect=false"]);
+        shutdown();
+    }
+
+    /// H10 in-game review B2: a window that never answers keeps the host on the owner thread.
+    /// What the pack counted before it stays counted in the host the game thread keeps (the
+    /// report's `counted_since_start`), the lost window's listener is counted, and so is every
+    /// later one, after the loss and after shutdown. A tick vanilla skips counts nothing, lost
+    /// JVM or not (review m3).
+    #[test]
+    fn a_lost_host_keeps_its_counts_and_counts_what_the_pack_did_not_get() {
+        let _serial = serial();
+        let listeners = vec![listener(GameEvent::LevelTickStart)];
+        let log = install_mock_answering(listeners.clone(), 1);
+        let mut jar = pack_jar("lost.jar", listeners);
+        let budget = Duration::from_millis(200);
+        let mut tick = firing(GameEvent::LevelTickStart, Some(true));
+        let outcomes = run_listeners_within(&mut jar, &[0], &mut tick, budget);
+        assert!(outcomes[0].is_ok(), "{outcomes:?}");
+        // The second tick's window never answers.
+        let mut tick = firing(GameEvent::LevelTickStart, Some(true));
+        let outcomes = run_listeners_within(&mut jar, &[0], &mut tick, budget);
+        assert!(outcomes[0].is_err());
+        assert_eq!(jar.row.verdict, "refused");
+        let key = |why: &str| {
+            format!("bridge: hotspot: listener for level_tick_start not dispatched: {why}")
+        };
+        assert_eq!(counted(&jar.host, "bridge: hotspot: mock window"), 1);
+        assert_eq!(counted(&jar.host, &key(LOST_IN_WINDOW)), 1);
+        // A tick vanilla skips is no lost listener.
+        let mut skipped = firing(GameEvent::LevelTickStart, Some(false));
+        let outcomes = run_listeners_within(&mut jar, &[0], &mut skipped, budget);
+        assert_eq!(outcomes, [Ok(ListenerRun::default())]);
+        assert_eq!(dispatch_stats().unwrap().not_dispatched, 1);
+        let mut tick = firing(GameEvent::LevelTickStart, Some(true));
+        run_listeners_within(&mut jar, &[0], &mut tick, budget);
+        assert_eq!(counted(&jar.host, &key(LOST)), 1);
+        assert_eq!(dispatch_stats().unwrap().not_dispatched, 2);
+        shutdown();
+        let mut tick = firing(GameEvent::LevelTickStart, Some(true));
+        run_listeners_within(&mut jar, &[0], &mut tick, budget);
+        assert_eq!(counted(&jar.host, &key(STOPPED)), 1);
+        // The report's view: every count since the start, the one before the loss included.
+        let since = crate::counted_since(&jar.host, &jar.row.counted_baseline);
+        assert_eq!(
+            since.get("bridge: hotspot: mock window"),
+            Some(&1),
+            "{since:?}"
+        );
+        assert_eq!(since.len(), 4, "{since:?}");
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "level_tick_start [0] collect=false",
+                "level_tick_start [0] collect=false"
+            ]
+        );
+    }
+
+    /// H10 in-game review B2: a pack that read clean and gets a firing after the JVM shut down
+    /// is refused and the listener counted (mod-integration.md, "Shutdown"); a firing with no
+    /// listener of the pack changes nothing.
+    #[test]
+    fn a_firing_after_shutdown_refuses_the_pack_and_is_counted() {
+        let _serial = serial();
+        let listeners = vec![listener(GameEvent::ServerStopping)];
+        install_mock(listeners.clone(), true);
+        let mut jar = pack_jar("after-shutdown.jar", listeners);
+        shutdown();
+        let mut none = firing(GameEvent::ServerStopping, None);
+        run_listeners_within(&mut jar, &[], &mut none, Duration::from_secs(5));
+        assert_eq!(jar.row.verdict, "ran-clean");
+        let mut stopping = firing(GameEvent::ServerStopping, None);
+        let outcomes = run_listeners_within(&mut jar, &[0], &mut stopping, Duration::from_secs(5));
+        assert!(outcomes[0].is_err());
+        assert_eq!(jar.row.verdict, "refused");
+        assert!(
+            jar.row
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("after the JVM shut down")
+        );
+        assert_eq!(
+            jar.host.unknown_host_calls(),
+            [(
+                format!("bridge: hotspot: listener for server_stopping not dispatched: {STOPPED}"),
+                1
+            )]
+        );
+    }
+
+    /// The dedicated server's `SERVER_STOPPED` listeners run on the JVM before `server_stopped`
+    /// shuts it down.
+    #[test]
+    fn server_stopped_listeners_run_before_the_jvm_shuts_down() {
+        let _serial = serial();
+        let listeners = vec![listener(GameEvent::ServerStopped)];
+        let log = install_mock(listeners.clone(), true);
+        let java = Arc::new(crate::HorizonJava::default());
+        {
+            let mut state = java.state.lock().unwrap();
+            state.loaded = true;
+            state.jars.push(pack_jar("stopped.jar", listeners));
+        }
+        struct Stopped(Arc<crate::HorizonJava>);
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Stopped {
+            fn server_stopped(
+                &self,
+                host: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::ServerStoppedEvent,
+            ) {
+                mod_api::Hooks::server_stopped(&*self.0, host, event);
+            }
+        }
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "horizon_java",
+            Box::new(Stopped(Arc::clone(&java))),
+        )]
+        .into();
+        mod_api::testing::with_mods(mods, || {
+            let mut host = mod_api::testing::FakeHost::new();
+            mod_api::dispatch_server_stopped(&mut host, true);
+        });
+        assert_eq!(
+            *log.lock().unwrap(),
+            // A dedicated server's firing (`dispatch_server_stopped(_, true)`), as the mock
+            // logs one since r4 review B2.
+            [
+                "FailedBeforeStart { dedicated: true }",
+                "server_stopped [0] collect=true dedicated",
+                "shutdown"
+            ]
+        );
+        assert!(owner_slot().is_none());
     }
 
     #[test]
@@ -1148,7 +3840,8 @@ mod tests {
         // the verdict differs from the interpreter's because the two select different
         // entrypoints, not because of #705.
         assert_eq!(on_hotspot.row.verdict, "ran-partial");
-        assert!(on_hotspot.listeners.is_empty());
+        // Only the listeners the engine runs itself are kept (`embed::dispatched`).
+        assert!(on_hotspot.listeners.iter().all(embed::dispatched));
         assert!(
             on_hotspot
                 .row
@@ -1165,8 +3858,113 @@ mod tests {
 
         // Shutdown goes through `Vm::destroy` on the owner thread and leaves nothing behind.
         shutdown();
-        assert!(OWNER.lock().unwrap().is_none());
+        assert!(owner_slot().is_none());
         shutdown();
+    }
+
+    /// H10 in-game round 3, item 4 (measure only): where a dispatch window's time goes outside
+    /// the listeners. Starts a real pack (`DECAF_PACK_LIST`, a file of jar paths, one per line)
+    /// through `HotSpot::start_pack`, as the content phase does, then runs `DECAF_COST_TICKS`
+    /// ticks (default 200) the way `lib.rs` fires them on a Sunrise server with one ticked
+    /// level: START_SERVER_TICK, START_WORLD_TICK and END_WORLD_TICK for the Overworld,
+    /// END_SERVER_TICK, then the tick's end with three server levels. Prints the dispatch
+    /// summary, whose legs [`Legs`] splits. The firings carry an empty façade, so listeners that
+    /// read the server meet misses the game would answer: the listener time differs from the
+    /// game's, the legs around it don't. Starts the process's one JVM: run it alone, on a
+    /// release build.
+    #[test]
+    #[ignore = "requires a Java 25 runtime, generated shims and a real pack"]
+    fn a_real_packs_dispatch_windows_by_leg() {
+        let list = std::fs::read_to_string(required("DECAF_PACK_LIST")).unwrap();
+        let ticks: u64 = std::env::var("DECAF_COST_TICKS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(200);
+        configured();
+        let files: Vec<JarFile> = list
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|path| {
+                let path = Path::new(path.trim());
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read(path).unwrap())
+            })
+            .collect();
+        let jars = files.len();
+        let mut state = State::default();
+        let begun = Instant::now();
+        if let Err(declined) = HotSpot.start_pack(&mut state, files, &[], Some("26.3")) {
+            panic!("the HotSpot engine declined the pack: {}", declined.reason);
+        }
+        eprintln!(
+            "started {jars} jar(s) in {:?}: {} row(s), {} refused",
+            begun.elapsed(),
+            state.jars.len(),
+            state.refused.len()
+        );
+        let jar = &mut state.jars[0];
+        let slots = |jar: &LoadedJar, event: GameEvent| -> Vec<usize> {
+            (0..jar.listeners.len())
+                .filter(|&slot| jar.listeners[slot].event == event)
+                .collect()
+        };
+        let budget = crate::JAR_BUDGET;
+        let fire = |jar: &mut LoadedJar, event, level: Option<&str>, ticks: Option<bool>| {
+            let slots = slots(jar, event);
+            if slots.is_empty() {
+                return;
+            }
+            let mut firing = firing(event, ticks);
+            firing.context.level = level.map(str::to_owned);
+            run_listeners_within(jar, &slots, &mut firing, budget);
+        };
+        let levels = [
+            "minecraft:overworld",
+            "minecraft:the_nether",
+            "minecraft:the_end",
+        ]
+        .map(String::from);
+        let membership = Arc::new(runtime::events::ServerLevels {
+            epoch: 1,
+            ordered: levels.iter().map(|id| (id.clone(), 0)).collect(),
+        });
+        server_boundary(jar, embed::ServerBoundary::Start { dedicated: false });
+        server_boundary(jar, embed::ServerBoundary::Levels(Some(membership.clone())));
+        for event in [GameEvent::ServerStarting, GameEvent::ServerStarted] {
+            fire(jar, event, None, None);
+        }
+        let begun = Instant::now();
+        for _ in 0..ticks {
+            fire(jar, GameEvent::ServerTickStart, None, Some(true));
+            fire(jar, GameEvent::LevelTickStart, Some(&levels[0]), Some(true));
+            fire(jar, GameEvent::LevelTickEnd, Some(&levels[0]), Some(true));
+            fire(jar, GameEvent::ServerTickEnd, None, Some(true));
+            tick_ended_within(jar, Some(&levels), &Arc::default(), budget);
+        }
+        let ticking = begun.elapsed();
+        let stats = dispatch_stats().unwrap();
+        eprintln!(
+            "{ticks} tick(s) in {ticking:?} ({:.1} us a tick); listeners per event: {:?}",
+            ticking.as_secs_f64() * 1e6 / ticks as f64,
+            embed::DISPATCHED_EVENTS
+                .iter()
+                .map(|&event| (event.name(), slots(jar, event).len()))
+                .collect::<Vec<_>>()
+        );
+        eprintln!("{stats:?}");
+        eprintln!("{}", dispatch_summary().unwrap());
+        fire(jar, GameEvent::ServerStopping, None, None);
+        server_boundary(
+            jar,
+            embed::ServerBoundary::BeforeStopped {
+                dedicated: false,
+                levels: Some(membership),
+            },
+        );
+        fire(jar, GameEvent::ServerStopped, None, None);
+        server_stopped_within(jar, false, budget);
+        shutdown();
+        assert!(stats.dispatched > 0);
     }
 
     /// A jar whose entrypoint never returns is refused once the budget runs out, and the game
@@ -1201,6 +3999,483 @@ mod tests {
         let begun = Instant::now();
         shutdown();
         assert!(begun.elapsed() < Duration::from_secs(1));
-        assert!(OWNER.lock().unwrap().is_none());
+        assert!(owner_slot().is_none());
+    }
+
+    /// A node of a hand-built tree: `kind`, its children, whether it executes.
+    fn node(kind: NodeKind, children: Vec<usize>, command: bool) -> TreeNode {
+        TreeNode {
+            kind,
+            children,
+            command: command.then_some(runtime::Value::Int(0)),
+            requirement: None,
+            redirect: None,
+            modifier: false,
+            fork: false,
+            suggests: None,
+        }
+    }
+
+    fn literal(name: &str) -> NodeKind {
+        NodeKind::Literal(name.into())
+    }
+
+    fn argument(name: &str, kind: ArgumentKind) -> NodeKind {
+        NodeKind::Argument {
+            name: name.into(),
+            kind,
+        }
+    }
+
+    /// H10 in-game round 4: a HotSpot pack's Brigadier tree becomes Sunrise usages in the
+    /// tree's order, words and arguments interleaved as the path has them, each argument the
+    /// usage kind of the same client parser with the same bounds, and the highest level the path
+    /// requires. A path Sunrise's usages can't hold as vanilla sends it is left out, with why: a
+    /// predicate, a redirect, a type without a kind (a `float`, which `number` is not).
+    #[test]
+    fn a_brigadier_tree_becomes_the_usages_vanilla_would_send() {
+        let mut nodes = vec![
+            node(NodeKind::Root, vec![1, 7, 8, 11], false),
+            // 1: decafa, and what it reaches.
+            node(literal("decafa"), vec![2, 3, 5, 6], false),
+            node(
+                argument("n", ArgumentKind::Integer { min: 0, max: 9 }),
+                vec![4],
+                true,
+            ),
+            node(literal("own"), vec![], true),
+            node(literal("more"), vec![], true),
+            node(
+                argument(
+                    "who",
+                    ArgumentKind::Entity {
+                        single: true,
+                        players: true,
+                    },
+                ),
+                vec![],
+                true,
+            ),
+            node(
+                argument(
+                    "f",
+                    ArgumentKind::Float {
+                        min: f32::MIN,
+                        max: f32::MAX,
+                    },
+                ),
+                vec![],
+                true,
+            ),
+            // 7: da, a redirect to decafa.
+            node(literal("da"), vec![], false),
+            // 8: shared, merged from two mods.
+            node(literal("shared"), vec![9, 10], true),
+            node(literal("a"), vec![], true),
+            node(
+                argument(
+                    "big",
+                    ArgumentKind::Long {
+                        min: 0,
+                        max: i64::MAX,
+                    },
+                ),
+                vec![],
+                true,
+            ),
+            // 11: an operator command.
+            node(literal("op"), vec![12], true),
+            node(argument("text", ArgumentKind::Quoted), vec![], true),
+        ];
+        nodes[3].requirement = Some(Requirement::Predicate(runtime::Value::Ref(Some(
+            "cma.A$$Lambda".into(),
+        ))));
+        nodes[7].redirect = Some(1);
+        nodes[11].requirement = Some(Requirement::Level(2));
+        let (usages, refused) = usages(&CommandTree { nodes });
+        let usages: Vec<(String, u8)> = usages
+            .into_iter()
+            .map(|command| (command.usage, command.level))
+            .collect();
+        assert_eq!(
+            usages,
+            [
+                ("decafa <n:integer(0,9)>".to_owned(), 0),
+                ("decafa <n:integer(0,9)> more".to_owned(), 0),
+                ("decafa <who:player>".to_owned(), 0),
+                ("shared".to_owned(), 0),
+                ("shared a".to_owned(), 0),
+                ("shared <big:long(0,)>".to_owned(), 0),
+                ("op".to_owned(), 2),
+                ("op <text:string>".to_owned(), 2),
+            ]
+        );
+        assert_eq!(
+            refused,
+            [
+                (
+                    "decafa own".to_owned(),
+                    "a requires predicate Decaf can't evaluate".to_owned()
+                ),
+                (
+                    "decafa f".to_owned(),
+                    format!(
+                        "an argument of a type with no usage kind ({:?})",
+                        ArgumentKind::Float {
+                            min: f32::MIN,
+                            max: f32::MAX
+                        }
+                    )
+                ),
+                (
+                    "da".to_owned(),
+                    "a redirect or fork, which a usage can't hold".to_owned()
+                ),
+            ]
+        );
+    }
+
+    /// H10 in-game r4 review B4: a usage Sunrise would refuse or answer otherwise than vanilla
+    /// is left out, counted with why, never registered: a level no source has (`NOBODY`, never
+    /// an owner's 4), a literal Sunrise's parser can't spell (`usage_nodes`' `command_word`), a
+    /// word after a `text` argument, an argument as the command's name, an argument name with
+    /// `:`, and a path deeper than the walk follows (m5). A literal after a mandatory argument
+    /// is Sunrise's to take, so it is registered.
+    ///
+    /// r5 re-review: B4's integer and long bounds with the maximum below the minimum, and a root
+    /// named as Sunrise's session tools `modprofile` and `/pregen`, are left out; m1's empty
+    /// argument name is taken, as `usage_nodes` takes it; m3's cycle is refused once where it
+    /// closes, never unrolled to the depth limit.
+    #[test]
+    fn a_usage_sunrise_would_refuse_is_left_out_and_counted() {
+        let mut nodes = vec![
+            node(
+                NodeKind::Root,
+                vec![1, 2, 3, 5, 6, 8, 9, 14, 17, 19, 20, 22],
+                false,
+            ),
+            // 1: nobody may run it.
+            node(literal("forbidden"), vec![], true),
+            // 2, 3: literals Sunrise's usages can't spell.
+            node(literal("pingwheel:server"), vec![], true),
+            node(literal("Upper"), vec![4], true),
+            node(literal("sub"), vec![], true),
+            // 5: an argument as a command's name.
+            node(argument("x", ArgumentKind::Word), vec![], true),
+            // 6: a word after a text argument; the text's own usage stays.
+            node(literal("say"), vec![7], false),
+            node(
+                argument("message", ArgumentKind::Greedy),
+                vec![10, 11],
+                true,
+            ),
+            // 8: an argument name with `:`.
+            node(literal("named"), vec![12], false),
+            // 9: a cycle: `loop` is its own child.
+            node(literal("deep"), vec![13], false),
+            node(literal("more"), vec![], true),
+            node(argument("n", ArgumentKind::Bool), vec![], true),
+            node(argument("a:b", ArgumentKind::Word), vec![], true),
+            node(literal("loop"), vec![13], true),
+            // 14: bounds Brigadier takes and Sunrise's `declared_bounds` refuses.
+            node(literal("inverted"), vec![15, 16], false),
+            node(
+                argument("n", ArgumentKind::Integer { min: 10, max: 5 }),
+                vec![],
+                true,
+            ),
+            node(
+                argument("l", ArgumentKind::Long { min: 10, max: 5 }),
+                vec![],
+                true,
+            ),
+            // 17, 19: Sunrise's session tools, with or without the leading slash.
+            node(literal("modprofile"), vec![18], true),
+            node(literal("start"), vec![], true),
+            node(literal("/pregen"), vec![], true),
+            // 20: an empty argument name, which Sunrise takes.
+            node(literal("emptyarg"), vec![21], false),
+            node(argument("", ArgumentKind::Word), vec![], true),
+            // 22: a chain deeper than the walk follows.
+            node(literal("chain"), vec![23], false),
+        ];
+        // `chain` at depth 1, each `c` one deeper: one past the limit.
+        for depth in 0..=MAX_USAGE_DEPTH {
+            let next = nodes.len() + 1;
+            let children = if depth < MAX_USAGE_DEPTH {
+                vec![next]
+            } else {
+                vec![]
+            };
+            nodes.push(node(literal("c"), children, true));
+        }
+        nodes[1].requirement = Some(Requirement::Level(runtime::brigadier::NOBODY));
+        let (usages, refused) = usages(&CommandTree { nodes });
+        let mut usages: Vec<(String, u8)> = usages
+            .into_iter()
+            .map(|command| (command.usage, command.level))
+            .collect();
+        let chain = usages
+            .iter()
+            .filter(|(usage, _)| usage.starts_with("chain c"))
+            .count();
+        usages.retain(|(usage, _)| !usage.starts_with("chain c"));
+        assert_eq!(
+            usages,
+            [
+                ("say <message:text>".to_owned(), 0),
+                ("deep loop".to_owned(), 0),
+                ("emptyarg <:word>".to_owned(), 0),
+            ]
+        );
+        // `chain` at depth 1, each `c` one deeper: those up to the limit are usages.
+        assert_eq!(
+            chain,
+            MAX_USAGE_DEPTH - 1,
+            "the chain's usages up to the depth"
+        );
+        let refused: Vec<(&str, &str)> = refused
+            .iter()
+            .map(|(usage, why)| (usage.as_str(), why.as_str()))
+            .collect();
+        let chain_path = format!("chain{}", " c".repeat(MAX_USAGE_DEPTH));
+        assert_eq!(
+            refused,
+            [
+                ("forbidden", "a permission level no source has (NOBODY)"),
+                (
+                    "pingwheel:server",
+                    "a literal Sunrise's usages can't spell (`pingwheel:server`: a-z, 0-9, _ and \
+                     - only)"
+                ),
+                (
+                    "Upper",
+                    "a literal Sunrise's usages can't spell (`Upper`: a-z, 0-9, _ and - only)"
+                ),
+                (
+                    "x",
+                    "an argument as the command's name (a usage starts with a literal)"
+                ),
+                (
+                    "say <message:text> more",
+                    "a word after a text argument, which must be last"
+                ),
+                (
+                    "say <message:text> n",
+                    "a word after a text argument, which must be last"
+                ),
+                (
+                    "named a:b",
+                    "an argument name Sunrise's usages can't spell (`a:b`)"
+                ),
+                (
+                    "deep loop loop",
+                    "a cycle back to a node on its own path, which a usage can't end"
+                ),
+                (
+                    "inverted n",
+                    "an integer argument whose maximum is below its minimum (10 > 5)"
+                ),
+                (
+                    "inverted l",
+                    "a long argument whose maximum is below its minimum (10 > 5)"
+                ),
+                (
+                    "modprofile",
+                    "a root named as Sunrise's own /modprofile (a session tool no mod command \
+                     merges into)"
+                ),
+                (
+                    "/pregen",
+                    "a root named as Sunrise's own /pregen (a session tool no mod command merges \
+                     into)"
+                ),
+                (chain_path.as_str(), "a path deeper than 64 nodes"),
+            ]
+        );
+    }
+
+    /// r5 re-review M2 (r5's m2): a window the owner thread was gone for never left. The host
+    /// stays the game thread's, the row is refused, and the firing's listeners are counted in
+    /// that host, one each, as every later firing's are: never a lost firing that reads clean.
+    #[test]
+    fn a_window_that_never_left_counts_its_listeners() {
+        let _serial = serial();
+        let (jobs, inbox) = mpsc::channel::<Job>();
+        drop(inbox);
+        let mut owner = Owner::new(jobs, None, private_folder().unwrap());
+        let event = GameEvent::ServerTickEnd;
+        let listener = || GameListener::fabric_in_jvm(event, runtime::Value::Int(0)).unwrap();
+        owner.listeners = Arc::from(vec![listener(), listener()]);
+        *owner_slot() = Some(owner);
+        let mut jar = pack_jar("never-left.jar", Vec::new());
+        jar.host.note_unknown_game_hook("before the window");
+        let mut firing = EventFiring::new(
+            event,
+            Arc::default(),
+            runtime::events::EventContext::default(),
+        );
+        let outcomes = window(
+            &mut jar,
+            &[0, 1],
+            &mut firing,
+            false,
+            Duration::from_secs(5),
+        );
+        if let Some(owner) = owner_slot().take() {
+            owner.ended();
+        }
+        let why = "the JVM's owner thread is gone";
+        assert_eq!(outcomes, [Err(why.to_owned()), Err(why.to_owned())]);
+        assert_eq!(jar.row.verdict, "refused", "{}", jar.row);
+        assert_eq!(
+            jar.host.unknown_host_calls(),
+            [
+                // `note_unknown_game_hook` keys each count under `bridge: `.
+                ("bridge: before the window".to_owned(), 1),
+                (
+                    format!(
+                        "bridge: hotspot: listener for {} not dispatched: {LOST}",
+                        event.name()
+                    ),
+                    2
+                ),
+            ]
+        );
+    }
+
+    /// r5 re-review B3: a tree a world's registration window read and nobody took goes with
+    /// that world's integrated server; a dedicated server's stop leaves it (its process ends).
+    #[test]
+    fn an_integrated_server_stop_drops_a_tree_nobody_took() {
+        let _serial = serial();
+        let mut jar = pack_jar("server-stopped-tree.jar", Vec::new());
+        *walked() = Some(Ok(embed::commands::CommandsRead::default()));
+        server_stopped_within(&mut jar, true, Duration::from_secs(5));
+        assert!(walked().is_some());
+        server_stopped_within(&mut jar, false, Duration::from_secs(5));
+        assert!(walked().is_none());
+    }
+
+    /// H10 in-game r4 review M1: the tree a registration window read is the session's. A tree
+    /// no `commands` call took is dropped at shutdown, never a later session's.
+    #[test]
+    fn shutdown_drops_a_tree_nobody_took() {
+        let _serial = serial();
+        *walked() = Some(Ok(embed::commands::CommandsRead::default()));
+        shutdown();
+        assert!(walked().is_none());
+    }
+
+    /// Each usage kind is the client parser vanilla sends for the node: bounds at a type's
+    /// extremes are left out (as vanilla's argument info leaves them), a `double` is `number`
+    /// only unbounded, and `vec3` only centred.
+    #[test]
+    fn a_usage_kind_is_the_parser_vanilla_sends() {
+        let kind = |k: ArgumentKind| usage_kind(&k);
+        assert_eq!(
+            kind(ArgumentKind::Integer {
+                min: i32::MIN,
+                max: i32::MAX
+            }),
+            Some("integer".into())
+        );
+        assert_eq!(
+            kind(ArgumentKind::Integer {
+                min: i32::MIN,
+                max: 5
+            }),
+            Some("integer(,5)".into())
+        );
+        assert_eq!(
+            kind(ArgumentKind::Double {
+                min: -f64::MAX,
+                max: f64::MAX
+            }),
+            Some("number".into())
+        );
+        assert_eq!(
+            kind(ArgumentKind::Double {
+                min: 0.0,
+                max: f64::MAX
+            }),
+            None
+        );
+        assert_eq!(
+            kind(ArgumentKind::Vec3 { center: false }),
+            Some("vec3_uncentered".into())
+        );
+        assert_eq!(kind(ArgumentKind::Vec2), None, "centred or not, unknown");
+        assert_eq!(kind(ArgumentKind::GameProfile), Some("game_profile".into()));
+        assert_eq!(kind(ArgumentKind::ColumnPos), Some("column_pos".into()));
+        assert_eq!(kind(ArgumentKind::Dimension), Some("dimension".into()));
+        assert_eq!(kind(ArgumentKind::Greedy), Some("text".into()));
+        assert_eq!(kind(ArgumentKind::Bool), Some("boolean".into()));
+        // H10 in-game r4 review m6: vanilla's resource arguments check the registry as they
+        // parse; Sunrise's resource kinds are the unchecked key parsers. No kind for either.
+        for tag in [false, true] {
+            assert_eq!(
+                kind(ArgumentKind::Resource {
+                    registry: "minecraft:worldgen/biome".into(),
+                    tag
+                }),
+                None
+            );
+        }
+        assert_eq!(kind(ArgumentKind::Unmodelled("a/B".into())), None);
+    }
+
+    /// The registration window's tree is read once: its gaps and left-out usages are counted on
+    /// the pack's row, and a usage's run is counted and fails with why, never run with a
+    /// stand-in source.
+    #[test]
+    fn a_packs_command_gaps_and_runs_are_counted() {
+        let _serial = serial();
+        let mut jar = pack_jar("commands-r4.jar", Vec::new());
+        let mut nodes = vec![
+            node(NodeKind::Root, vec![1, 2], false),
+            node(literal("ok"), vec![], true),
+            node(literal("own"), vec![], true),
+        ];
+        nodes[2].requirement = Some(Requirement::Predicate(runtime::Value::Ref(Some(
+            "cma.A$$Lambda".into(),
+        ))));
+        let gap = "a requires predicate Decaf can't evaluate (cma.A$$Lambda)";
+        *walked() = Some(Ok(embed::commands::CommandsRead {
+            tree: CommandTree { nodes },
+            gaps: [(gap.to_owned(), 1)].into(),
+        }));
+        let (usages, refused) = commands(&mut jar);
+        assert_eq!(
+            usages.iter().map(|c| c.usage.as_str()).collect::<Vec<_>>(),
+            ["ok"]
+        );
+        assert_eq!(refused, 1);
+        assert_eq!(
+            counted(&jar.host, &format!("bridge: hotspot: command tree: {gap}")),
+            1
+        );
+        assert_eq!(
+            counted(
+                &jar.host,
+                "bridge: hotspot: command usage left out: a requires predicate Decaf can't evaluate"
+            ),
+            1
+        );
+        // Taken: a second read finds nothing.
+        assert!(commands(&mut jar).0.is_empty());
+        let failure = run_command(&mut jar, "ok");
+        assert!(
+            format!("{failure:?}").contains("no CommandSourceStack"),
+            "{failure:?}"
+        );
+        assert_eq!(
+            counted(
+                &jar.host,
+                "bridge: hotspot: command run: no CommandSourceStack to hand it"
+            ),
+            1
+        );
+        not_interpreted().remove("commands-r4.jar");
     }
 }

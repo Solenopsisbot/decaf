@@ -486,6 +486,7 @@ mod late_report_tests {
             stage: "main".into(),
             thread_name: "worker".into(),
             reason: "reason".into(),
+            counted: false,
             post_close: true,
         };
         let key = "bridge: hotspot: late mod-thread event: reason";
@@ -528,6 +529,9 @@ mod stale_surface_tests {
             bench_listener: None,
             crossings: false,
             tick_loop: None,
+            collect_per_firing: false,
+            gc_between: false,
+            use_block: false,
             n: 1,
             jars: vec![dir.join("absent-mod.jar").display().to_string()],
             links: Vec::new(),

@@ -1,9 +1,14 @@
 pub mod exact;
 pub mod fabric;
+/// H10 in-game r4 B5: a dual-loader jar on a Fabric launch, as Fabric reads its Mixin configs.
+pub mod fabric_view;
 pub mod neoforge;
 pub mod real;
 mod run;
 pub(super) use run::run;
+/// H10 round 1: the start and synthetic ticks through `embed` (`decaf-hotspot ticks`).
+mod ticks;
+pub(super) use ticks::run as ticks;
 
 use jni::JNIEnv;
 use jni::objects::JValue;

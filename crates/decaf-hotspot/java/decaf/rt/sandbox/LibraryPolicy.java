@@ -167,7 +167,7 @@ final class LibraryPolicy {
     }
 
     static boolean inlineOnly(String owner, String name, String type) {
-        return inlineHandle(owner, name, type)
+        return inlineHandle(owner, name, type) && !GameGson.made(owner, name, type)
                 && !unverifiedHiddenClassReader(owner, name) && !stackTraceReader(owner, name);
     }
 
@@ -207,6 +207,17 @@ final class LibraryPolicy {
                     : counted(name);
             case TAINT -> {
                 if (gameLoggingState(owner, name)) yield counted(name);
+                // H10 in-game round 4: a read of the game command dispatcher's tree is counted,
+                // per receiver (GameCommands).
+                if (GameCommands.member(owner, name)) yield Action.MODEL;
+                // r5b re-review B3': Gson's reflection never reaches Brigadier or the game's
+                // command classes for a mod (GameGson). Every `Gson` a mod makes is filtered from
+                // birth (`new Gson()` by the rewrite's hook right after it, `GsonBuilder#create`
+                // modelled), a `Gson` the sandbox didn't make refuses, and the ways to build the
+                // reflection without a `Gson` refuse.
+                if (GameGson.refused(owner, name)) yield Action.REFUSE;
+                if (GameGson.made(owner, name, type)) yield Action.INIT;
+                if (GameGson.model(owner, name, type)) yield Action.MODEL;
                 // A marker lookup by name counts for the names the game links (GameMarkers).
                 if (GameMarkers.lookup(owner, name)) yield Action.MODEL;
                 Action propAction = libraryPropertyAction(owner, name, type);

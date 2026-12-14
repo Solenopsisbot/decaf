@@ -173,6 +173,15 @@ pub enum ArgumentKind {
     Unmodelled(String),
 }
 
+/// The requirement a `requires(predicate)` argument stands for, as [`StdHost::command_tree`]
+/// reads it: [`Requirement::Level`] for a permission check the host answered
+/// (`Commands.hasPermission(Commands.LEVEL_GAMEMASTERS)`), else a predicate. An engine whose
+/// Brigadier tree is the real one (HotSpot: H10 in-game round 4) reads its nodes' requirements
+/// through it.
+pub fn requirement_of(value: &Value) -> Requirement {
+    BrigadierState::requirement(value)
+}
+
 /// One node's kind.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NodeKind {
@@ -1003,6 +1012,14 @@ impl StdHost {
     /// none. The client census reads this one (r22 second read M1).
     pub fn client_command_tree(&self) -> CommandTree {
         self.brigadier.tree_from(self.brigadier.client_root)
+    }
+
+    /// The argument type a value the host answered for a vanilla argument factory
+    /// (`EntityArgument.player()`...) stands for, as [`Self::command_tree`] reads it. An engine
+    /// whose Brigadier tree is the real one (HotSpot: H10 in-game round 4) reads its argument
+    /// nodes' types through it.
+    pub fn command_argument_kind(&self, value: &Value) -> ArgumentKind {
+        self.brigadier.argument_kind(value)
     }
 
     /// Every text the Brigadier state holds that may name a jar object (a

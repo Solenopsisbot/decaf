@@ -416,6 +416,18 @@ public final class Boundary {
         loggingReady = true;
     }
 
+    /**
+     * r5b re-review B3': the rewrite's hook right after a mod's {@code new Gson()}, which makes it
+     * filtered ({@link GameGson}). A {@code Gson} that can't be filtered is refused, counted.
+     */
+    public static void madeGson(Object gson) {
+        try {
+            GameGson.madeDefault(gson);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            throw Bridge.refuse("com/google/gson/Gson: a Gson the sandbox can't filter (" + e + ") (r5b B3')");
+        }
+    }
+
     /** realpack-r6 NB1: the rewrite's hook after a mod's JUL handler constructor (JulErrors). */
     public static void containHandler(java.util.logging.Handler handler) {
         JulErrors.contain(handler);
@@ -1155,6 +1167,7 @@ public final class Boundary {
         private final ClassValue<MethodHandle> targets = new ClassValue<>() {
             @Override protected MethodHandle computeValue(Class<?> receiver) {
                 if (plan == Action.SELECT) return select(receiver);
+                if (plan == Action.MODEL && gsonFactory(owner, name, desc)) return factoryTarget(receiver);
                 if (Policy.trusted(internal(receiver))) {
                     return slow;
                 }
@@ -1242,6 +1255,11 @@ public final class Boundary {
         }
 
         private volatile MethodHandle nullTarget;
+
+        /** The call as written, for a receiver the plan lets through ({@link GameCommands}). */
+        private Object asWritten(Object[] args) throws Throwable {
+            return nullTarget().invokeWithArguments(args);
+        }
 
         /**
          * The call as written, for a null receiver: the JVM throws its NullPointerException
@@ -1333,6 +1351,15 @@ public final class Boundary {
                 }
             }
             if (AsyncFiles.any()) AsyncFiles.drainIfFree();
+            // Modelled library members still observe their ordinary inline-task and
+            // hidden-reader guards, including through a captured handle.
+            if (plan == Action.MODEL && (GameGson.model(owner, name, desc) || GameCommands.member(owner, name))) {
+                if ((InlineExecutor.inTask() && LibraryPolicy.inlineSensitive(owner, name, desc))
+                        || (LibraryPolicy.unverifiedHiddenClassReader(owner, name)
+                            && argsContainUnverifiedHidden(args, 0, isStatic ? -1 : 0))) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
+            }
             return switch (plan) {
                 case COUNT -> {
                     if (!isStatic && args[0] instanceof SystemProperties.OverlayProperties table
@@ -1344,7 +1371,13 @@ public final class Boundary {
                     yield counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
                 case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
-                case MODEL -> GameMarkers.lookup(owner, name)
+                // H10 in-game round 4: a read of the game command dispatcher's tree is counted;
+                // the same call on a mod's own dispatcher or node runs as written.
+                case MODEL -> GameCommands.member(owner, name)
+                        ? GameCommands.invoke(owner, name, desc, result, args, this::asWritten)
+                        : GameGson.model(owner, name, desc)
+                        ? GameGson.invoke(owner, args, this::asWritten)
+                        : GameMarkers.lookup(owner, name)
                         ? GameMarkers.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args)
                         : MojangLogging.modeled(owner, name, desc)
                         ? MojangLogging.getLogger(lookup.lookupClass(), owner, name, desc)
@@ -1381,6 +1414,18 @@ public final class Boundary {
                     Object target = args.length > 1 ? args[1] : null;
                     var decision = reflectionRule(member).decision(target);
                     if (decision.denied) throw Bridge.refuse(memberKey(decision.member));
+                    if (decision.action == Action.INIT && member instanceof Constructor<?> ctor
+                            && GameGson.made(internal(ctor.getDeclaringClass()), "<init>", descriptor(ctor))) {
+                        if (InlineExecutor.inTask()) return counted(owner, name, desc, result);
+                        Object gson = (Object) originalArray.invokeExact(args);
+                        madeGson(gson);
+                        return gson;
+                    }
+                    if (decision.action == Action.MODEL && decision.member instanceof Method selected
+                            && GameGson.model(internal(selected.getDeclaringClass()),
+                                    selected.getName(), descriptor(selected))) {
+                        return invokeGson(selected, args);
+                    }
                     if (decision.action == Action.MODEL && member.getDeclaringClass() == java.util.Objects.class
                             && member.getName().equals("toIdentityString") && name.equals("invoke")) {
                         // Read the caller's argument once. Leave invalid arity and null handling
@@ -1487,7 +1532,7 @@ public final class Boundary {
                         if (name.equals("unreflect") && target instanceof Method method
                                 && conditionalLibraryMethod(method.getDeclaringClass(), method.getName(), descriptor(method))) {
                             return guardedHandle(lk, args, method.getDeclaringClass(), method.getName(),
-                                    descriptor(method), Modifier.isStatic(method.getModifiers()), Action.GUARD);
+                                    descriptor(method), Modifier.isStatic(method.getModifiers()), memberAction(method));
                         }
                         throw Bridge.refuse(memberKey(target));
                     } else if (name.equals("unreflect") && target instanceof Method method
@@ -1531,7 +1576,7 @@ public final class Boundary {
                     } else if (action(target, member, type) != Action.PASS || shim(target)) {
                         if ((name.equals("findVirtual") || name.equals("findStatic"))
                                 && conditionalLibraryMethod(target, member, type)) {
-                            return guardedHandle(lk, args, target, member, type, name.equals("findStatic"), Action.GUARD);
+                            return guardedHandle(lk, args, target, member, type, name.equals("findStatic"), action(target, member, type));
                         }
                         // realpack-r10 (F1): a handle to a JDK member that does not pass is refused,
                         // like every other lookup here. `findVirtual` and `findStatic` used to throw
@@ -1930,10 +1975,63 @@ public final class Boundary {
             return target.isInterface() && Policy.jdk(owner) && GatedMembers.interfaceSelects(owner, member, desc);
         }
 
+        private static boolean gsonFactory(String owner, String name, String desc) {
+            return owner.equals("com/google/gson/TypeAdapterFactory") && GameGson.model(owner, name, desc);
+        }
+
+        // Enumerating a mod factory's methods can load absent client-only signature types.
+        // Resolve just create, including inherited implementations. Never invoke or expose
+        // this metadata lookup's handle: the caller's interface operation retains its access.
+        private static Class<?> factoryOwner(Class<?> receiver, MethodType type) {
+            try {
+                if (Modifier.isPublic(receiver.getModifiers())) {
+                    var access = MethodHandles.publicLookup();
+                    var method = access.findVirtual(receiver, "create", type);
+                    try {
+                        return access.revealDirect(method).getDeclaringClass();
+                    } catch (IllegalArgumentException inaccessibleOwner) {
+                        // A public subclass can inherit a public final method from a
+                        // package-private base. Only the metadata needs package access.
+                    }
+                }
+                var access = MethodHandles.privateLookupIn(receiver, MethodHandles.lookup());
+                return access.revealDirect(access.findVirtual(receiver, "create", type)).getDeclaringClass();
+            } catch (ReflectiveOperationException | IllegalArgumentException e) {
+                throw Bridge.refuse(internal(receiver) + "#create" + type.toMethodDescriptorString());
+            }
+        }
+
+        private MethodHandle factoryTarget(Class<?> receiver) {
+            String declaring = internal(factoryOwner(receiver, memberType));
+            try {
+                MethodHandle target;
+                if (!Policy.trusted(declaring)) {
+                    target = original != null ? original :
+                            lookup.findVirtual(type.parameterType(0), name, memberType).asFixedArity();
+                } else if (GameGson.model(declaring, name, desc)) {
+                    // Dispatch through the public interface, but apply the selected factory's
+                    // inline and provenance checks on every invocation, even after caching.
+                    target = new Site(lookup, declaring, name, desc, plan, 3, original, type, memberType)
+                            .callSite.getTarget();
+                } else {
+                    return slow;
+                }
+                install(receiver, target);
+                return target.asType(type);
+            } catch (ReflectiveOperationException e) {
+                throw new IncompatibleClassChangeError(declaring + "#" + name + desc + ": " + e);
+            }
+        }
+
         private boolean conditionalLibraryMethod(Class<?> target, String member, String desc) {
             String owner = internal(target);
-            return !shim(target) && LibraryPolicy.inlineHandle(owner, member, desc)
-                    && LibraryPolicy.action(owner, member, desc) == Action.GUARD;
+            // The abstract factory has no INLINE row. Its receiver still selects a mod
+            // override or a library factory that must check the supplied Gson on every call.
+            boolean factory = gsonFactory(owner, member, desc) && LibraryPolicy.library(owner)
+                    && (name.equals("findVirtual") || name.equals("unreflect"));
+            if (shim(target) || !(factory || LibraryPolicy.inlineHandle(owner, member, desc))) return false;
+            Action action = LibraryPolicy.action(owner, member, desc);
+            return action == Action.GUARD || (action == Action.MODEL && GameGson.model(owner, member, desc));
         }
 
         // Let the original lookup perform its access checks. A captured handle may cross
@@ -1987,6 +2085,39 @@ public final class Boundary {
                         type.getName().equals("org.apache.logging.log4j.message.ParameterizedMessage");
                 default -> false;
             };
+        }
+
+        // Keep Method.invoke as the actual call (access, conversions and exception wrapping).
+        // Check the same snapshot we pass to it: the caller may retain its varargs array.
+        private Object invokeGson(Method method, Object[] args) throws Throwable {
+            String type = internal(method.getDeclaringClass());
+            String operation = method.getName();
+            if (InlineExecutor.inTask() && LibraryPolicy.inlineSensitive(type, operation, descriptor(method))) {
+                return counted(owner, name, desc, result);
+            }
+            Object[] supplied = (Object[]) args[2];
+            int n = supplied == null ? 0 : supplied.length;
+            if (!method.getDeclaringClass().isInstance(args[1]) || n != method.getParameterCount()) {
+                return (Object) originalArray.invokeExact(args);
+            }
+            Object[] call = new Object[n + 1];
+            call[0] = args[1];
+            if (n != 0) {
+                Object[] snapshot = supplied.clone();
+                args[2] = snapshot;
+                Class<?>[] types = method.getParameterTypes();
+                for (int i = 0; i < n; i++) {
+                    if (snapshot[i] != null && !types[i].isPrimitive() && !types[i].isInstance(snapshot[i])) {
+                        return (Object) originalArray.invokeExact(args);
+                    }
+                    call[i + 1] = snapshot[i];
+                }
+            }
+            if (LibraryPolicy.unverifiedHiddenClassReader(type, operation)
+                    && argsContainUnverifiedHidden(args, 1, 1)) {
+                return counted(owner, name, desc, result);
+            }
+            return GameGson.invoke(type, call, ignored -> (Object) originalArray.invokeExact(args));
         }
 
         private Object invokeFormatter(Method method, Object[] args) throws Throwable {
@@ -2103,6 +2234,14 @@ public final class Boundary {
             private final boolean virtual;
             private final ClassValue<MemberDecision> receivers = new ClassValue<>() {
                 @Override protected MemberDecision computeValue(Class<?> receiver) {
+                    if (direct.action == Action.MODEL && direct.member instanceof Method method
+                            && gsonFactory(internal(owner), method.getName(), descriptor(method))) {
+                        MethodType type = MethodType.methodType(method.getReturnType(), method.getParameterTypes());
+                        receiver = factoryOwner(receiver, type);
+                        if (!Policy.trusted(internal(receiver))) {
+                            return new MemberDecision(method, Action.PASS, shim(receiver));
+                        }
+                    }
                     var override = selected(receiver, direct.member.getName(), descriptor(direct.member));
                     return override == null ? direct : memberDecision(override);
                 }
@@ -2615,7 +2754,22 @@ public final class Boundary {
 
     /** {@link #counted(String, String, String, Class)} for operands of a known {@link #count} tier. */
     static Object counted(String owner, String name, String desc, Class<?> result, int tier) {
-        int shape = count(owner, name, desc, tier);
+        return neutral(count(owner, name, desc, tier), owner, name, desc, result);
+    }
+
+    /**
+     * H10 in-game round 4: {@link #count} for a call {@link GameCommands} argued file-inert,
+     * which leaves the file model's epoch alone ({@code sandbox.rs}, {@code count_file_inert}).
+     */
+    static native int countFileInert(String owner, String name, String desc);
+
+    /** {@link #counted(String, String, String, Class)} through {@link #countFileInert}. */
+    static Object countedFileInert(String owner, String name, String desc, Class<?> result) {
+        return neutral(countFileInert(owner, name, desc), owner, name, desc, result);
+    }
+
+    /** The neutral answer of a counted call of {@code shape} ({@link #count}). */
+    private static Object neutral(int shape, String owner, String name, String desc, Class<?> result) {
         if (shape == PLACEHOLDER && !result.isPrimitive()) {
             // H2 (docs/hotspot/bridge.md, "Placeholders"): a placeholder of the declared type
             // that refuses every use, or, when the type cannot have one, the refusal at return.

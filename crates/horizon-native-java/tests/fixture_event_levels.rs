@@ -38,6 +38,8 @@ public class Entry implements net.fabricmc.api.ModInitializer {
     public static long clock(net.minecraft.server.level.ServerLevel level) { return level.getGameTime(); }
     static net.minecraft.server.level.ServerLevel previous;
     public static int checks;
+    static net.minecraft.server.level.ServerLevel mapped;
+    static long liveClock, missingClock;
     public static java.util.List<?> range(java.util.List<?> list, int from, int to) { return list.subList(from, to); }
     public static java.util.List<?> sync(java.util.List<?> list) { return java.util.Collections.synchronizedList(list); }
     public static Class<?> typeOf(Object value) { return value.getClass(); }
@@ -160,6 +162,10 @@ public class Entry implements net.fabricmc.api.ModInitializer {
         var w = java.util.Collections.unmodifiableList(players);
         return w != players && java.util.Collections.unmodifiableList(w) == w ? 1 : 0;
     } // wrapperIdentity
+    static java.util.List<?> heldPlayers;
+    static java.util.Iterator<?> oldPlayers;
+    static Object x;
+    public static int observed;
     public static int copy(java.util.List<?> players) {
         return new java.util.ArrayList<>(players).size();
     } // copy
@@ -178,9 +184,32 @@ public class Entry implements net.fabricmc.api.ModInitializer {
                 if (fromMap == level) checks++;
                 if (previous != null && previous != level && previous != fromMap) checks += 10;
             } // typed loop
+            if (mapped != null && mapped != level) throw new AssertionError("B tick changed identity");
+            liveClock = level.getGameTime();
             previous = level;
         });
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_LEVEL_TICK.register(level -> {
+            if (heldPlayers == null) {
+                heldPlayers = level.players();
+                oldPlayers = heldPlayers.iterator();
+                x = heldPlayers.get(0);
+                observed = ((net.minecraft.server.level.ServerPlayer)x).getId();
+            } else if (observed == 101) {
+                Object y = heldPlayers.get(0);
+                if (heldPlayers.size() == 1 && y != x)
+                    observed = ((net.minecraft.server.level.ServerPlayer)y).getId();
+            } else {
+                oldPlayers.next();
+                observed = -1;
+            }
+        });
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
+            if (previous != null) {
+                mapped = server.getAllLevels().iterator().next();
+                if (previous == mapped) throw new AssertionError("B map reused A");
+                missingClock = mapped.getGameTime();
+                return;
+            }
             int levels = 0;
             for (Object ignored : server.getAllLevels()) {
                 levels++;
@@ -200,14 +229,21 @@ const STUBS: &[(&str, &str)] = &[
     public abstract class ServerLevel {
         public abstract net.minecraft.server.MinecraftServer getServer();
         public abstract long getGameTime();
+        public abstract java.util.List<?> players();
     } // ServerLevel
     "#,
+    ),
+    (
+        "net/minecraft/server/level/ServerPlayer.java",
+        "package net.minecraft.server.level; public abstract class ServerPlayer { public abstract int getId(); }",
     ),
     (
         "net/fabricmc/fabric/api/event/lifecycle/v1/ServerTickEvents.java",
         r#"package net.fabricmc.fabric.api.event.lifecycle.v1;
     public final class ServerTickEvents {
         public static final net.fabricmc.fabric.api.event.Event<StartLevelTick> START_LEVEL_TICK = null;
+        public static final net.fabricmc.fabric.api.event.Event<EndLevelTick> END_LEVEL_TICK = null;
+        public interface EndLevelTick { void onEndTick(net.minecraft.server.level.ServerLevel level); }
         public interface StartLevelTick { void onStartTick(net.minecraft.server.level.ServerLevel level); }
     } // ServerTickEvents
     "#,
@@ -2039,4 +2075,161 @@ fn ma3_synchronized_key_direct_string() {
 #[test]
 fn ma3_synchronized_key_interpreted_string() {
     key_calls(true);
+}
+
+#[test]
+fn shared_entry_replaces_one_player_without_reusing_the_cursor() {
+    use horizon_native_java::Host as _;
+    use horizon_native_java::events::{FacadeLevel, FacadePlayer};
+    let fixture = Fixture::build("player-swap");
+    let jar = &fixture.jar;
+    let mut host = StdHost::new();
+    let entry = jar.discover_entrypoint("main").unwrap();
+    jar.execute(&entry.class, entry.method.as_deref(), "main", &mut host)
+        .unwrap();
+    let listeners = host.game_listeners(jar, true);
+    let event = GameEvent::LevelTickEnd;
+    let listener = listeners
+        .listeners
+        .iter()
+        .find(|l| l.event == event)
+        .unwrap();
+    let id = "minecraft:overworld";
+    host.start_server_views();
+    host.set_server_levels(Some(&ServerLevels {
+        epoch: 7,
+        ordered: vec![(id.into(), 0)],
+    }));
+    host.set_strict_unknown_host_calls(true);
+    for (index, uuid) in [1u128, 2, 2].into_iter().enumerate() {
+        let facade = EventFacade {
+            levels: vec![FacadeLevel {
+                id: id.into(),
+                ..Default::default()
+            }],
+            players: vec![FacadePlayer {
+                uuid,
+                session: 1,
+                life: 1,
+                entity_id: Some(100 + uuid as i32),
+                level: Some(id.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut firing = EventFiring::new(
+            event,
+            facade.into(),
+            EventContext {
+                level: Some(id.into()),
+                ..Default::default()
+            },
+        );
+        let result = jar.run_game_listener(
+            listener,
+            &mut firing,
+            &mut host,
+            &ExecutionBudget::UNBOUNDED,
+        );
+        if index < 2 {
+            assert!(result.unwrap().ran);
+            assert_eq!(
+                host.persistent_class_state().0["demo/Entry#observedI"],
+                Value::Int(100 + uuid as i32)
+            );
+            assert_eq!(host.unknown_host_call_count(), 0);
+        } else {
+            assert!(result.is_err(), "{result:?}");
+            let calls = host.unknown_host_calls();
+            assert_eq!(host.unknown_host_call_count(), 1, "{calls:?}");
+            assert!(
+                calls[0].0.contains("Iterator") && calls[0].0.contains("next"),
+                "{calls:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn missed_stop_counts_only_the_missing_clock_and_the_old_handle() {
+    use GameEvent::{LevelTickStart, ServerStarted};
+    use horizon_native_java::{Host, events::FacadeLevel};
+    let fixture = Fixture::build("missed-stop-clock");
+    let jar = &fixture.jar;
+    let mut host = StdHost::new();
+    let entry = jar.discover_entrypoint("main").unwrap();
+    jar.execute(&entry.class, entry.method.as_deref(), "main", &mut host)
+        .unwrap();
+    let listeners = host.game_listeners(jar, true);
+    let id = "minecraft:the_end";
+    let start = |host: &mut StdHost, epoch| {
+        host.start_server_views();
+        host.set_server_levels(Some(&ServerLevels {
+            epoch,
+            ordered: vec![(id.into(), 0)],
+        }));
+    };
+    let fire = |host: &mut StdHost, event, clock: Option<i64>| {
+        let mut facade = EventFacade::default();
+        if let Some(game_time) = clock {
+            facade.levels.push(FacadeLevel {
+                id: id.into(),
+                game_time,
+                ..Default::default()
+            });
+        }
+        let mut firing = EventFiring::new(
+            event,
+            facade.into(),
+            EventContext {
+                level: (event == LevelTickStart).then(|| id.to_owned()),
+                ..Default::default()
+            },
+        );
+        let listener = listeners
+            .listeners
+            .iter()
+            .find(|l| l.event == event)
+            .unwrap();
+        let run = jar
+            .run_game_listener(listener, &mut firing, host, &ExecutionBudget::UNBOUNDED)
+            .unwrap();
+        assert!(run.ran);
+        firing
+    };
+    start(&mut host, 17);
+    fire(&mut host, LevelTickStart, Some(101));
+    let fields = host.persistent_class_state().0;
+    assert_eq!(fields["demo/Entry#liveClockJ"], Value::Long(101));
+    let old = fields["demo/Entry#previousLnet/minecraft/server/level/ServerLevel;"].clone();
+    assert_eq!(host.unknown_host_call_count(), 0);
+    // No retirement between starts. Only the ordered map crosses before B's tick.
+    start(&mut host, 18);
+    fire(&mut host, ServerStarted, None);
+    assert_ne!(
+        host.persistent_class_state()
+            .0
+            .get("demo/Entry#missingClockJ"),
+        Some(&Value::Long(101))
+    );
+    assert_eq!(host.unknown_host_call_count(), 1);
+    assert!(host.unknown_host_calls()[0].0.contains("getGameTime"));
+    let current = fire(&mut host, LevelTickStart, Some(902));
+    assert_eq!(
+        host.persistent_class_state().0["demo/Entry#liveClockJ"],
+        Value::Long(902)
+    );
+    assert_eq!(host.unknown_host_call_count(), 1);
+    host.set_game_event_firing(Some(current));
+    host.set_strict_unknown_host_calls(true);
+    let stale = jar.invoke_method_with_args(
+        "demo.Entry",
+        "clock",
+        "(Lnet/minecraft/server/level/ServerLevel;)J",
+        None,
+        &[old],
+        &mut host,
+    );
+    assert!(stale.is_err(), "{stale:?}");
+    assert_eq!(host.unknown_host_call_count(), 2);
 }

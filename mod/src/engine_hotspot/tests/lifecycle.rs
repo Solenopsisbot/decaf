@@ -1,0 +1,1076 @@
+//! Real Sunrise dispatch and report file. The mock replaces only the attached JVM owner.
+//! The companion embed_ticks test exercises the actual bridge on the other side of Fire.
+use super::*;
+use mod_api::{
+    LevelRef, ServerHost, ServerReadError, TransactionContext, TransactionScopeError,
+    TransactionUnavailable, testing::FakeJournal,
+};
+use std::ops::ControlFlow;
+
+const OVER: &str = "minecraft:overworld";
+const NETHER: &str = "minecraft:the_nether";
+const END: &str = "minecraft:the_end";
+
+#[derive(Clone, Copy)]
+enum Finish {
+    Complete,
+    Unavailable,
+    Break,
+    Reopened,
+    Mixed,
+}
+
+struct TestHost {
+    journal: FakeJournal<Vec<LevelRef>>,
+    dir: PathBuf,
+    levels: Vec<LevelRef>,
+    finish: Finish,
+}
+
+impl TestHost {
+    fn new() -> Self {
+        Self {
+            journal: FakeJournal::default(),
+            dir: private_folder().unwrap(),
+            levels: vec![],
+            finish: Finish::Complete,
+        }
+    }
+    fn report(&self) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(self.dir.join(crate::REPORT)).unwrap()).unwrap()
+    }
+}
+impl Drop for TestHost {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+// No clock backend. A level in a complete visit must still be a member.
+impl mod_api::Host for TestHost {
+    fn backend(&self) -> Option<mod_api::BackendRef<'_>> {
+        None
+    }
+}
+impl mod_api::prelude::ConfigHost for TestHost {
+    fn dist(&self) -> mod_api::Dist {
+        mod_api::Dist::Client
+    }
+    fn game_version(&self) -> &'static str {
+        "26.3"
+    }
+    fn on(&self, _: &str) -> bool {
+        true
+    }
+    fn config_dir(&self) -> &Path {
+        &self.dir
+    }
+    fn dimension(&self) -> &'static str {
+        OVER
+    }
+    fn server_has_time(&self) -> bool {
+        true
+    }
+    fn instance_dir(&self) -> PathBuf {
+        self.dir.clone()
+    }
+}
+impl mod_api::prelude::KeysHost for TestHost {
+    fn block_keys(&self) -> Vec<mod_api::BlockKey> {
+        vec![]
+    }
+    fn item_keys(&self) -> Vec<mod_api::ItemKey> {
+        vec![]
+    }
+    fn entity_type_keys(&self) -> Vec<mod_api::EntityTypeKey> {
+        vec![]
+    }
+    fn menu_keys(&self) -> Vec<mod_api::MenuKey> {
+        vec![]
+    }
+    fn enchantment_keys(&self) -> Vec<mod_api::EnchantmentKey> {
+        vec![]
+    }
+}
+mod_api::impl_host_areas!(TestHost, except(config, keys));
+impl ServerHost for TestHost {
+    fn backend_mut(&mut self) -> Option<mod_api::BackendMutRef<'_>> {
+        None
+    }
+    fn with_current_transaction_scope(
+        &mut self,
+        callback: &mut dyn for<'loan> FnMut(&'loan mut dyn ServerHost, &'loan TransactionContext),
+    ) -> Result<(), TransactionUnavailable> {
+        FakeJournal::with_current_scope(self, |host| &host.journal, callback)
+    }
+    fn with_transaction_scope(
+        &mut self,
+        callback: &mut dyn for<'loan> FnMut(
+            &'loan mut dyn ServerHost,
+            &'loan TransactionContext,
+        ) -> bool,
+    ) -> Result<bool, TransactionScopeError> {
+        FakeJournal::with_scope(
+            self,
+            |host| &mut host.journal,
+            |host| host.levels.clone(),
+            |host, world| host.levels = world,
+            callback,
+        )
+    }
+    fn transaction_matches(&self, tx: Option<&TransactionContext>) -> bool {
+        self.journal.matches(tx)
+    }
+}
+impl mod_api::prelude::ConfigServerHost for TestHost {
+    fn world_dir(&self) -> Option<PathBuf> {
+        None
+    }
+}
+impl mod_api::prelude::ServicesServerHost for TestHost {
+    fn levels(&self) -> &dyn mod_api::Levels {
+        self
+    }
+}
+impl mod_api::prelude::ModStateServerHost for TestHost {
+    fn transaction_lifecycle(&self) -> mod_api::TransactionLifecycle {
+        if self.journal.depth() > 0 {
+            mod_api::TransactionLifecycle::Open
+        } else {
+            mod_api::TransactionLifecycle::None
+        }
+    }
+}
+mod_api::impl_server_host_areas!(TestHost, except(config, mod_state, services));
+impl mod_api::Levels for TestHost {
+    fn visit_levels(
+        &self,
+        visit: &mut dyn FnMut(LevelRef) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, ServerReadError> {
+        for &level in &self.levels {
+            if visit(level).is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        match self.finish {
+            Finish::Complete | Finish::Reopened | Finish::Mixed => Ok(ControlFlow::Continue(())),
+            Finish::Unavailable => Err(ServerReadError::Unavailable),
+            Finish::Break => Ok(ControlFlow::Break(())),
+        }
+    }
+}
+
+struct Hooks(Arc<crate::HorizonJava>);
+#[mod_api::__subscriptions]
+impl mod_api::Hooks for Hooks {
+    fn server_about_to_start(
+        &self,
+        h: &mut dyn ServerHost,
+        e: &mut mod_api::ServerAboutToStartEvent,
+    ) {
+        mod_api::Hooks::server_about_to_start(&*self.0, h, e);
+    }
+    fn server_stopping(&self, h: &mut dyn ServerHost, e: &mut mod_api::ServerStoppingEvent) {
+        mod_api::Hooks::server_stopping(&*self.0, h, e);
+    }
+    fn level_unload(&self, h: &mut dyn ServerHost, e: &mut mod_api::LevelUnloadEvent<'_>) {
+        mod_api::Hooks::level_unload(&*self.0, h, e);
+    }
+    fn server_stopped(&self, h: &mut dyn ServerHost, e: &mut mod_api::ServerStoppedEvent) {
+        mod_api::Hooks::server_stopped(&*self.0, h, e);
+    }
+}
+
+fn exercise(
+    listeners: Vec<GameListener>,
+    body: impl FnOnce(&mut TestHost, &crate::HorizonJava),
+) -> Vec<String> {
+    exercise_stop(listeners, false, body)
+}
+
+fn exercise_stop(
+    listeners: Vec<GameListener>,
+    fail_first_stop: bool,
+    body: impl FnOnce(&mut TestHost, &crate::HorizonJava),
+) -> Vec<String> {
+    let log = install_mock_with_stop_failure(listeners.clone(), usize::MAX, fail_first_stop);
+    exercise_mock(listeners, log, body)
+}
+
+fn exercise_mock(
+    listeners: Vec<GameListener>,
+    log: Arc<Mutex<Vec<String>>>,
+    body: impl FnOnce(&mut TestHost, &crate::HorizonJava),
+) -> Vec<String> {
+    let java = Arc::new(crate::HorizonJava::default());
+    let mut jar = pack_jar("server-boundary.jar", listeners);
+    jar.row.start_counting(&jar.host);
+    {
+        let mut state = java.state.lock().unwrap();
+        state.loaded = true;
+        state.jars.push(jar);
+    }
+    let mods = vec![mod_api::ModEntry::new(
+        "horizon_java",
+        Box::new(Hooks(java.clone())),
+    )];
+    STOP_ORDER.set(Some(log.clone()));
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            STOP_ORDER.set(None);
+            shutdown();
+            not_interpreted().remove("server-boundary.jar");
+        }
+    }
+    let cleanup = Cleanup;
+    mod_api::testing::with_mods(mods.into(), || body(&mut TestHost::new(), &java));
+    drop(cleanup);
+    log.lock().unwrap().clone()
+}
+
+// Check the exact JSON written before SERVER_STARTING listeners, not a later sync.
+fn report_start(h: &mut TestHost, dedicated: bool, later: bool) {
+    let file = h.dir.join(crate::REPORT);
+    if file.exists() {
+        std::fs::remove_file(file).unwrap();
+    }
+    mod_api::dispatch_server_about_to_start(h, dedicated);
+    let report = h.report();
+    let counted = &report["jars"][0]["counted"];
+    let expected = if later {
+        serde_json::json!({ (format!("bridge: hotspot: {}", runtime::SECOND_SERVER)): 1 })
+    } else {
+        serde_json::json!({})
+    };
+    assert_eq!(counted["since_start"], expected, "{report}");
+    assert_eq!(counted["since_start_count"], usize::from(later), "{report}");
+}
+
+#[test]
+fn the_start_report_counts_only_later_worlds_even_without_a_stop_or_listeners() {
+    let _serial = serial();
+    for stopped in [false, true] {
+        for with_listener in [false, true] {
+            let listeners = if with_listener {
+                vec![listener(GameEvent::ServerStarting)]
+            } else {
+                vec![]
+            };
+            let trace = exercise(listeners, |host, java| {
+                report_start(host, false, false);
+                if stopped {
+                    mod_api::dispatch_server_stopped(host, false);
+                }
+                report_start(host, false, true);
+                // Missed STOPPED. Waiting for a stop before counting would silently miss world 3.
+                report_start(host, false, true);
+                assert_eq!(
+                    java.state.lock().unwrap().jars[0].row.callbacks_ran,
+                    usize::from(with_listener)
+                );
+            });
+            let mut expected = Vec::new();
+            for world in 0..3 {
+                expected.push("Start { dedicated: false }");
+                expected.push("Levels Some((0, []))");
+                if with_listener {
+                    expected.push("server_starting [0] collect=true");
+                }
+                if stopped && world == 0 {
+                    expected.extend([
+                        "BeforeStopped { dedicated: false, levels: None }",
+                        "java_server_stopped",
+                        "EndIntegrated",
+                    ]);
+                }
+            }
+            expected.push("shutdown");
+            assert_eq!(trace, expected);
+        }
+    }
+}
+
+#[test]
+fn stopped_begins_even_without_listeners_and_only_integrated_ends_after_the_hook() {
+    let _serial = serial();
+    for dedicated in [false, true] {
+        for (count, fail_first) in [(0, false), (2, false), (2, true)] {
+            let trace = exercise_stop(
+                (0..count)
+                    .map(|_| listener(GameEvent::ServerStopped))
+                    .collect(),
+                fail_first,
+                |host, java| {
+                    report_start(host, dedicated, false);
+                    mod_api::dispatch_server_stopped(host, dedicated);
+                    assert_eq!(owner_slot().is_none(), dedicated);
+                    let state = java.state.lock().unwrap();
+                    let row = &state.jars[0].row;
+                    let failures = usize::from(fail_first);
+                    assert_eq!(row.callbacks_failed, failures);
+                    assert_eq!(row.callbacks_ran, count - failures);
+                },
+            );
+            let mut expected = vec![
+                format!("Start {{ dedicated: {dedicated} }}"),
+                "Levels Some((0, []))".to_owned(),
+                format!("BeforeStopped {{ dedicated: {dedicated}, levels: None }}"),
+            ];
+            if count > 0 {
+                let suffix = if dedicated { " dedicated" } else { "" };
+                expected.push(format!("server_stopped [0, 1] collect=true{suffix}"));
+            }
+            expected.push("java_server_stopped".into());
+            if !dedicated {
+                expected.push("EndIntegrated".into());
+            }
+            expected.push("shutdown".into());
+            assert_eq!(trace, expected);
+        }
+    }
+}
+
+#[test]
+fn stopping_membership_is_ordered_complete_and_independent_of_clocks() {
+    let _serial = serial();
+    use Finish::*;
+    let order = [OVER, NETHER, END]; // sorting swaps Nether and End
+    for (ids, finish, known) in [
+        (&order[..], Complete, true),
+        (&[][..], Complete, true),
+        (&[][..], Unavailable, false),
+        (&order[..1], Unavailable, false),
+        (&order[..1], Break, false),
+        (&[OVER, OVER][..], Complete, false),
+        (&order[..], Reopened, false),
+        (&order[..], Mixed, false),
+    ] {
+        let trace = exercise(vec![], |host, java| {
+            let make = |id: &'static str, epoch, generation| {
+                LevelRef::with_generation(
+                    mod_api::WorldEpoch::new(epoch),
+                    mod_api::testing::FakeLevel::new(id).level().dimension(),
+                    generation,
+                )
+            };
+            host.levels = order.iter().map(|id| make(id, 51, 0)).collect();
+            report_start(host, false, false);
+            // Seed a stale ledger. Neither empty nor unknown may fall back to these rows.
+            let mut earlier = firing(GameEvent::LevelLoad, None);
+            earlier.context.level = Some(END.to_owned());
+            java.state.lock().unwrap().jars[0]
+                .host
+                .note_firing_levels(&earlier);
+            if matches!(finish, Reopened) {
+                // A runtime unload isn't a final snapshot. The subsequent visit must recheck generation.
+                host.levels.clear();
+                mod_api::dispatch_level_unload(host, NETHER);
+            }
+            host.levels = ids.iter().map(|id| make(id, 51, 0)).collect();
+            if matches!(finish, Reopened) {
+                host.levels[1] = make(NETHER, 51, 2);
+            }
+            if matches!(finish, Mixed) {
+                host.levels[1] = make(NETHER, 52, 0);
+            }
+            host.finish = finish;
+            for level in &host.levels {
+                assert!(crate::level_entry(host, *level).is_none());
+            }
+            mod_api::dispatch_server_stopping(host, false);
+            // The visit shrinks across unloads, and after retirement it succeeds with zero rows.
+            while let Some(level) = host.levels.first().copied() {
+                mod_api::dispatch_level_unload(host, level.dimension_id());
+                host.levels.remove(0);
+            }
+            host.finish = Complete;
+            mod_api::dispatch_server_stopped(host, false);
+            // A started world with no STOPPING or unload, must not inherit this snapshot.
+            report_start(host, false, true);
+            mod_api::dispatch_server_stopped(host, false);
+        });
+        let want = known.then(|| (51u64, ids.iter().map(|id| (*id, 0u32)).collect::<Vec<_>>()));
+        let final_visit = trace
+            .iter()
+            .position(|s| s.starts_with("BeforeStopped"))
+            .unwrap();
+        assert!(
+            trace[..final_visit].contains(&format!("Levels {want:?}")),
+            "{trace:?}"
+        );
+        assert_eq!(trace[final_visit + 4], "Levels Some((0, []))", "{trace:?}");
+        let snapshots: Vec<_> = trace
+            .iter()
+            .filter(|line| line.starts_with("BeforeStopped"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            snapshots,
+            [
+                format!("BeforeStopped {{ dedicated: false, levels: {want:?} }}"),
+                "BeforeStopped { dedicated: false, levels: None }".into()
+            ],
+            "{trace:?}"
+        );
+    }
+}
+
+#[test]
+fn only_interpreter_jars_get_the_reset_marker() {
+    let _serial = serial();
+    let mut state = State::default();
+    for name in ["reset-interpreter.jar", "reset-hotspot.jar"] {
+        state.jars.push(pack_jar(name, vec![]));
+    }
+    let log = install_mock(vec![], true);
+    not_interpreted().remove("reset-interpreter.jar");
+    state.reset_server();
+    state.reset_server();
+    state.sync_counted();
+    shutdown();
+    not_interpreted().remove("reset-hotspot.jar");
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "Start { dedicated: false }",
+            "Start { dedicated: false }",
+            "shutdown"
+        ]
+    );
+    let rows = crate::report_json(&state, &crate::client::State::default());
+    assert_eq!(
+        rows["jars"][0]["counted"]["since_start"],
+        serde_json::json!({ (format!("bridge: {}", runtime::SECOND_SERVER)): 1 })
+    );
+    assert_eq!(
+        rows["jars"][1]["counted"]["since_start"],
+        serde_json::json!({ (format!("bridge: hotspot: {}", runtime::SECOND_SERVER)): 1 })
+    );
+}
+
+#[test]
+fn failed_open_keeps_membership_unknown_and_counts_only_the_next_start() {
+    let _serial = serial();
+    let trace = exercise(vec![], |host, java| {
+        mod_api::dispatch_server_stopped(host, false);
+        assert_eq!(java.state.lock().unwrap().servers_started, 0);
+        report_start(host, false, true);
+        assert_eq!(java.state.lock().unwrap().servers_started, 1);
+    });
+    assert_eq!(
+        trace,
+        [
+            "FailedBeforeStart { dedicated: false }",
+            "java_server_stopped",
+            "EndIntegrated",
+            "Start { dedicated: false }",
+            "Levels Some((0, []))",
+            "shutdown"
+        ]
+    );
+    let mut state = State::default();
+    let name = "interpreter-failed-open.jar";
+    state.jars.push(pack_jar(name, vec![]));
+    not_interpreted().remove(name);
+    state.begin_stopped(false);
+    crate::engine::server_stopped(&mut state.jars, false);
+    assert_eq!(state.servers_started, 0);
+    state.reset_server();
+    state.sync_counted();
+    let report = crate::report_json(&state, &crate::client::State::default());
+    assert_eq!(
+        report["jars"][0]["counted"]["since_start"],
+        serde_json::json!({ (format!("bridge: {}",runtime::SECOND_SERVER)):1 })
+    );
+}
+
+#[test]
+fn a_counted_before_stopped_error_blocks_dispatch_but_still_releases_once() {
+    let _serial = serial();
+    for listeners in [vec![], vec![listener(GameEvent::ServerStopped)]] {
+        let log = install_mock_edges(listeners.clone(), usize::MAX, false, true);
+        let mut jar = pack_jar("test-error.jar", listeners);
+        server_boundary(
+            &mut jar,
+            embed::ServerBoundary::BeforeStopped {
+                dedicated: false,
+                levels: None,
+            },
+        );
+        assert_eq!(jar.row.verdict, "refused");
+        assert!(
+            jar.row
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("test boundary failed")
+        );
+        assert_eq!(jar.host.unknown_host_call_count(), 1);
+        if !jar.listeners.is_empty() {
+            let mut stopped = firing(GameEvent::ServerStopped, None);
+            let out = run_listeners_within(&mut jar, &[0], &mut stopped, Duration::from_secs(5));
+            assert!(matches!(&out[..],[Err(reason)] if reason.contains("test boundary failed")));
+        }
+        server_stopped_within(&mut jar, false, Duration::from_secs(5));
+        assert_eq!(jar.host.unknown_host_call_count(), 1 + jar.listeners.len());
+        shutdown();
+        not_interpreted().remove("test-error.jar");
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "BeforeStopped { dedicated: false, levels: None }",
+                "EndIntegrated",
+                "shutdown"
+            ]
+        );
+    }
+}
+
+#[test]
+fn stopping_without_unload_still_retains_the_last_visit() {
+    let _serial = serial();
+    let trace = exercise(vec![], |host, _| {
+        report_start(host, false, false);
+        host.levels = vec![LevelRef::with_generation(
+            mod_api::WorldEpoch::new(29),
+            mod_api::testing::FakeLevel::new(OVER).level().dimension(),
+            7,
+        )];
+        mod_api::dispatch_server_stopping(host, false);
+        host.levels.clear();
+        mod_api::dispatch_server_stopped(host, false);
+    });
+    assert!(
+        trace.contains(&format!(
+            "BeforeStopped {{ dedicated: false, levels: {:?} }}",
+            Some((29, vec![(OVER, 7)]))
+        )),
+        "{trace:?}"
+    );
+}
+
+#[test]
+fn each_interpreter_host_loses_held_player_certainty_before_any_stopped_callback() {
+    use runtime::{Host as _, HostKind, HostRef, MethodRef, Value};
+    let _serial = serial();
+    let players = MethodRef {
+        owner: "net/minecraft/server/players/PlayerList".into(),
+        name: "getPlayers".into(),
+        descriptor: "()Ljava/util/List;".into(),
+    };
+    let size = MethodRef {
+        owner: "java/util/List".into(),
+        name: "size".into(),
+        descriptor: "()I".into(),
+    };
+    let list = Value::Host(HostRef::new(HostKind::GameSingleton, "game/player-list"));
+    for dedicated in [false, true] {
+        let mut state = State {
+            dedicated,
+            ..Default::default()
+        };
+        for file in ["interpreter-view-a.jar", "interpreter-view-b.jar"] {
+            state.jars.push(pack_jar(file, vec![]));
+            not_interpreted().remove(file);
+        }
+        state.reset_server();
+        let mut held = vec![];
+        for jar in &mut state.jars {
+            jar.host
+                .set_game_event_firing(Some(firing(GameEvent::ServerStopping, None)));
+            let scoped = jar.host.scope_server_level(list.clone());
+            let view = jar.host.invoke_instance(&players, &scoped, &[]).unwrap();
+            assert_eq!(
+                jar.host.invoke_instance(&size, &view, &[]).unwrap(),
+                Value::Int(0)
+            );
+            assert_eq!(jar.host.unknown_host_call_count(), 0);
+            held.push(view);
+            jar.host.set_game_event_firing(None);
+        }
+        state.begin_stopped(dedicated);
+        for (jar, view) in state.jars.iter_mut().zip(&held) {
+            jar.host
+                .set_game_event_firing(Some(firing(GameEvent::ServerStopped, None)));
+            assert!(jar.host.server_views_stopped());
+            assert!(jar.host.server_level_members().is_none());
+            let _ = jar.host.invoke_instance(&size, view, &[]);
+            assert_eq!(jar.host.unknown_host_call_count(), 1);
+            jar.host.set_game_event_firing(None);
+        }
+        crate::engine::server_stopped(&mut state.jars, dedicated);
+        if !dedicated {
+            for (jar, view) in state.jars.iter_mut().zip(&held) {
+                let before = jar.host.unknown_host_call_count();
+                let _ = jar.host.invoke_instance(&size, view, &[]);
+                assert_eq!(jar.host.unknown_host_call_count(), before + 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_attempt_after_an_ended_world_never_answers_from_its_map() {
+    use runtime::{Host as _, HostKind, HostRef, MethodRef, Value};
+    let _serial = serial();
+    let mut diagnostics = vec![];
+    for populated in [false, true] {
+        let mut host = TestHost::new();
+        if populated {
+            host.levels
+                .push(mod_api::testing::FakeLevel::new(OVER).level());
+        }
+        let mut state = State::default();
+        let name = "failed-after-a.jar";
+        state.jars.push(pack_jar(name, vec![]));
+        not_interpreted().remove(name);
+        state.reset_server();
+        state.refresh_membership(&host, true);
+        state.begin_stopped(false);
+        crate::engine::server_stopped(&mut state.jars, false);
+        let a = state.jars[0].host.server_level_members().unwrap();
+        assert_eq!(a.len(), usize::from(populated));
+        // A low-level repeat still belongs to A. The next top-level callback is B.
+        state.jars[0].host.begin_server_stopped(None);
+        assert_eq!(state.jars[0].host.server_level_members().unwrap(), a);
+        state.begin_stopped(false);
+        let runtime = &mut state.jars[0].host;
+        runtime.set_game_event_firing(Some(firing(GameEvent::ServerStopped, None)));
+        let before = runtime.unknown_host_call_count();
+        let server = runtime.scope_server_level(Value::Host(HostRef::new(
+            HostKind::GameSingleton,
+            "game/server",
+        )));
+        assert!(!runtime.stale_server(&server));
+        let answer = runtime.invoke_instance(
+            &MethodRef {
+                owner: "net/minecraft/server/MinecraftServer".into(),
+                name: "getAllLevels".into(),
+                descriptor: "()Ljava/lang/Iterable;".into(),
+            },
+            &server,
+            &[],
+        );
+        let delta = runtime.unknown_host_call_count() - before;
+        eprintln!("A populated={populated}, B fresh getAllLevels={answer:?}, delta={delta}");
+        if delta != 1 || runtime.server_level_members().is_some() {
+            diagnostics.push(populated);
+        }
+        runtime.set_game_event_firing(None);
+        crate::engine::server_stopped(&mut state.jars, false);
+        assert_eq!(state.servers_started, 1);
+        state.reset_server();
+        state.sync_counted();
+        assert_eq!(state.servers_started, 2);
+        let rows = crate::report_json(&state, &crate::client::State::default());
+        assert_eq!(
+            rows["jars"][0]["counted"]["since_start"],
+            serde_json::json!({ (format!("bridge: {}",runtime::SECOND_SERVER)):1 })
+        );
+    }
+    assert!(
+        diagnostics.is_empty(),
+        "B reused A for populated={diagnostics:?}"
+    );
+}
+
+#[test]
+fn consecutive_failed_attempts_retire_once_per_sdk_callback_even_without_listeners() {
+    let _serial = serial();
+    let trace = exercise(vec![], |host, java| {
+        for _ in 0..2 {
+            mod_api::dispatch_server_stopped(host, false);
+            assert_eq!(java.state.lock().unwrap().servers_started, 0);
+        }
+        report_start(host, false, true);
+    });
+    assert_eq!(
+        trace,
+        [
+            "FailedBeforeStart { dedicated: false }",
+            "java_server_stopped",
+            "EndIntegrated",
+            "FailedBeforeStart { dedicated: false }",
+            "java_server_stopped",
+            "EndIntegrated",
+            "Start { dedicated: false }",
+            "Levels Some((0, []))",
+            "shutdown",
+        ]
+    );
+    let dedicated = exercise(vec![], |host, java| {
+        mod_api::dispatch_server_stopped(host, true);
+        assert_eq!(java.state.lock().unwrap().servers_started, 0);
+    });
+    assert_eq!(
+        dedicated,
+        [
+            "FailedBeforeStart { dedicated: true }",
+            "java_server_stopped",
+            "shutdown",
+        ]
+    );
+}
+
+#[test]
+fn each_sdk_retirement_without_an_observed_start_is_a_new_failed_attempt() {
+    let _serial = serial();
+    for populated in [false, true] {
+        let trace = exercise(vec![], |host, java| {
+            if populated {
+                host.levels
+                    .push(mod_api::testing::FakeLevel::new(OVER).level());
+            }
+            report_start(host, false, false);
+            mod_api::dispatch_server_stopping(host, false);
+            host.levels.clear();
+            mod_api::dispatch_server_stopped(host, false);
+            mod_api::dispatch_server_stopped(host, false);
+            assert_eq!(java.state.lock().unwrap().servers_started, 1);
+            report_start(host, false, true);
+            mod_api::dispatch_server_stopped(host, false);
+        });
+        let edges = trace
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.starts_with("Levels "))
+            .collect::<Vec<_>>();
+        assert_eq!(edges.len(), 12, "{edges:?}");
+        assert_eq!(edges[0], "Start { dedicated: false }");
+        assert!(edges[1].starts_with("BeforeStopped { dedicated: false, levels: Some("));
+        assert_eq!(
+            &edges[2..],
+            &[
+                "java_server_stopped",
+                "EndIntegrated",
+                "FailedBeforeStart { dedicated: false }",
+                "java_server_stopped",
+                "EndIntegrated",
+                "Start { dedicated: false }",
+                "BeforeStopped { dedicated: false, levels: None }",
+                "java_server_stopped",
+                "EndIntegrated",
+                "shutdown",
+            ]
+        );
+    }
+}
+
+fn populate_attempt(state: &mut State, tick: i32, count: i32) {
+    use runtime::events::{FacadeLevel, FacadePlayer};
+    state.tick_count = tick;
+    state.tick_open = true;
+    state.players = (1..=count)
+        .map(|id| FacadePlayer {
+            uuid: id as u128,
+            session: 1,
+            life: 1,
+            entity_id: Some(id),
+            level: Some(OVER.into()),
+            ..Default::default()
+        })
+        .collect();
+    state.departed = vec![FacadePlayer {
+        uuid: 7,
+        ..Default::default()
+    }];
+    state.leavers = state.departed.clone();
+    state.live_menus.disconnecting.insert(7, Vec::new());
+    state.cloned.insert(1);
+    state.entity_incarnations.insert(42, 19);
+    state.levels = vec![FacadeLevel {
+        id: OVER.into(),
+        game_time: 101,
+        day_time: 202,
+        ..Default::default()
+    }];
+    let facts = Arc::make_mut(&mut state.server);
+    facts.world_dir = Some("/prior".into());
+    facts.game_time = Some(101);
+    facts.day_time = Some(202);
+    facts.permission_levels.insert(1, 4);
+}
+
+#[test]
+fn failed_open_discards_the_previous_facade_before_each_stopped_listener() {
+    use runtime::events::EventFacade;
+    let _serial = serial();
+    for stopping in [false, true] {
+        let listeners = vec![listener(GameEvent::ServerStopped)];
+        let (tx, rx) = mpsc::channel();
+        let log = install_mock_observed(listeners.clone(), usize::MAX, false, false, move |fire| {
+            if !fire.slots.is_empty() {
+                tx.send(fire.firing.facade.clone()).unwrap();
+            }
+        });
+        let trace = exercise_mock(listeners, log, |host, java| {
+            report_start(host, false, false);
+            let mut prior = {
+                let mut state = java.state.lock().unwrap();
+                populate_attempt(&mut state, 613, 2);
+                state.facade()
+            };
+            if stopping {
+                mod_api::dispatch_server_stopping(host, false);
+            }
+            mod_api::dispatch_server_stopped(host, false);
+            // A started. Missing STOPPING alone must never erase its facts.
+            let a = rx.try_recv().unwrap();
+            assert_eq!(*a, prior);
+            assert!(Arc::ptr_eq(&a.server, &prior.server));
+
+            for dedicated in [false, false, true] {
+                // Include entity facts normally dropped by A's post-listener cleanup.
+                java.state
+                    .lock()
+                    .unwrap()
+                    .entity_incarnations
+                    .insert(42, 19);
+                mod_api::dispatch_server_stopped(host, dedicated);
+                let actual = rx.try_recv().unwrap();
+                assert!(!Arc::ptr_eq(&prior.server, &actual.server));
+                assert_eq!(
+                    *actual,
+                    EventFacade {
+                        dedicated,
+                        ..Default::default()
+                    }
+                );
+                let state = java.state.lock().unwrap();
+                assert!(Arc::ptr_eq(&actual.server, &state.server));
+                assert_eq!(state.dedicated, dedicated);
+                assert!(state.leavers.is_empty() && state.cloned.is_empty());
+                assert!(state.live_menus.disconnecting.is_empty());
+                assert!(!state.tick_open);
+                assert_eq!(state.servers_started, 1);
+                prior = state.facade();
+            }
+        });
+        assert_eq!(trace.iter().filter(|s| s.starts_with("Start {")).count(), 1);
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|s| s.starts_with("FailedBeforeStart"))
+                .count(),
+            3
+        );
+        assert!(
+            trace
+                .iter()
+                .any(|s| s == "FailedBeforeStart { dedicated: true }")
+        );
+    }
+}
+
+const SERVER_CLASS: &str = "net/minecraft/server/MinecraftServer";
+const PLAYER_LIST_CLASS: &str = "net/minecraft/server/players/PlayerList";
+
+#[test]
+fn failed_open_counts_server_tick() {
+    check_failed_member(SERVER_CLASS, "getTickCount", "()I");
+}
+
+#[test]
+fn failed_open_counts_server_player_count() {
+    check_failed_member(SERVER_CLASS, "getPlayerCount", "()I");
+}
+
+#[test]
+fn failed_open_counts_the_player_list_alias() {
+    check_failed_member(
+        SERVER_CLASS,
+        "getPlayerList",
+        "()Lnet/minecraft/server/players/PlayerList;",
+    );
+}
+
+#[test]
+fn failed_open_counts_direct_player_list_size() {
+    check_failed_member(PLAYER_LIST_CLASS, "getPlayerCount", "()I");
+}
+
+#[test]
+fn failed_open_still_knows_dedicated() {
+    check_failed_member(SERVER_CLASS, "isDedicatedServer", "()Z");
+}
+
+// Drive one getter per listener on the lenient host. A direct PlayerList receiver
+// makes its count independent of getPlayerList and never consumes its placeholder.
+fn check_failed_member(class: &'static str, name: &'static str, desc: &'static str) {
+    use embed::ServerBoundary;
+    use runtime::{Host as _, HostKind, HostRef, MethodRef, Value};
+    let _serial = serial();
+    for (tick, count, restart) in [(613, 2, false), (997, 3, false), (811, 4, true)] {
+        let list = Value::Host(HostRef::new(HostKind::GameSingleton, "game/player-list"));
+        let live = match name {
+            "getTickCount" => Value::Int(tick),
+            "getPlayerCount" => Value::Int(count),
+            "getPlayerList" => list.clone(),
+            "isDedicatedServer" => Value::Int(0),
+            _ => unreachable!(),
+        };
+        let listeners = vec![
+            listener(GameEvent::ServerStopping),
+            listener(GameEvent::ServerStopped),
+        ];
+        let (tx, rx) = mpsc::channel();
+        let direct = list;
+        let log = install_mock_observed(listeners.clone(), usize::MAX, false, false, move |fire| {
+            let host = &mut fire.host;
+            match &fire.boundary {
+                Some(ServerBoundary::Start { .. }) => return host.start_server_views(),
+                Some(ServerBoundary::Levels(levels)) => {
+                    return host.set_server_levels(levels.as_deref());
+                }
+                Some(ServerBoundary::BeforeStopped { levels, .. }) => {
+                    return host.begin_server_stopped(levels.as_deref());
+                }
+                Some(ServerBoundary::FailedBeforeStart { .. }) => {
+                    return host.begin_failed_server_stopped();
+                }
+                Some(ServerBoundary::EndIntegrated) => return host.end_server(),
+                None => {}
+            }
+            if fire.slots.is_empty() {
+                return;
+            }
+            let listener = &fire.listeners[fire.slots[0]];
+            let call = listener.enter(&mut fire.firing, host).unwrap().unwrap();
+            // Scope the independent list to this attempt. A stale receiver would
+            // also count, masking a missing failed-open guard.
+            let direct = host.scope_server_level(direct.clone());
+            let receiver = if class == PLAYER_LIST_CLASS {
+                &direct
+            } else {
+                &call.arguments[0]
+            };
+            assert!(!host.stale_server(receiver));
+            let before = host.unknown_calls_mark();
+            let answer = host.invoke_instance(
+                &MethodRef {
+                    owner: class.into(),
+                    name: name.into(),
+                    descriptor: desc.into(),
+                },
+                receiver,
+                &[],
+            );
+            if name == "getPlayerList" {
+                let (Ok(Value::Host(alias)), Value::Host(expected)) = (&answer, &direct) else {
+                    panic!("expected a lenient list handle, got {answer:?}");
+                };
+                assert_eq!(alias.same_object(expected), Some(true));
+            }
+            tx.send((
+                answer,
+                host.unknown_calls_since(&before),
+                receiver.clone(),
+                fire.firing.facade.clone(),
+            ))
+            .unwrap();
+            listener.leave(call, &mut fire.firing, host);
+        });
+        exercise_mock(listeners, log, |host, java| {
+            report_start(host, false, false);
+            populate_attempt(&mut java.state.lock().unwrap(), tick, count);
+            mod_api::dispatch_server_stopping(host, false);
+            let (answer, delta, _, a) = rx.try_recv().unwrap();
+            let snapshot = std::fs::read(host.dir.join(crate::REPORT)).unwrap();
+            assert_eq!(host.report()["jars"][0]["callbacks"]["ran"], 1);
+            assert_eq!(answer.unwrap(), live, "{class}.{name}");
+            assert!(delta.is_empty(), "live {class}.{name} {delta:?}");
+            mod_api::dispatch_server_stopped(host, false);
+            let _a = rx.try_recv().unwrap();
+            for dedicated in [false, false, true] {
+                mod_api::dispatch_server_stopped(host, dedicated);
+                let (answer, delta, b, _) = rx.try_recv().unwrap();
+                // The report was written by A's STOPPING. Later calls update only
+                // the in-memory counters until another report writer runs.
+                assert_eq!(
+                    std::fs::read(host.dir.join(crate::REPORT)).unwrap(),
+                    snapshot
+                );
+                assert!(java.state.lock().unwrap().jars[0].row.callbacks_ran > 2);
+                if name == "isDedicatedServer" {
+                    assert!(delta.is_empty(), "{delta:?}");
+                    assert_eq!(answer.unwrap(), Value::Int(i32::from(dedicated)));
+                } else {
+                    assert_eq!(
+                        delta,
+                        BTreeMap::from([(format!("{class}#{name}{desc}"), 1)]),
+                        "failed {class}.{name} returned {answer:?}"
+                    );
+                    if name != "getPlayerList" {
+                        assert_ne!(answer.unwrap(), live, "stale {class}.{name}");
+                    }
+                }
+                if restart {
+                    // The SDK has completed EndIntegrated for B. Keep its receiver
+                    // through the gap, then inject A's stale snapshot as a late firing
+                    // without simulating another top-level lifecycle notification.
+                    let method = MethodRef {
+                        owner: class.into(),
+                        name: name.into(),
+                        descriptor: desc.into(),
+                    };
+                    if name != "isDedicatedServer" {
+                        let mut state = java.state.lock().unwrap();
+                        let rt = &mut state.jars[0].host;
+                        assert!(!rt.failed_server_stopped());
+                        assert!(!rt.stale_server(&b));
+                        for late in [false, true] {
+                            rt.set_game_event_firing(late.then(|| {
+                                EventFiring::new(
+                                    GameEvent::ServerStopped,
+                                    a.clone(),
+                                    Default::default(),
+                                )
+                            }));
+                            let before = rt.unknown_calls_mark();
+                            let value = rt.invoke_instance(&method, &b, &[]);
+                            assert_eq!(
+                                rt.unknown_calls_since(&before),
+                                BTreeMap::from([(format!("{class}#{name}{desc}"), 1)]),
+                                "failed gap late={late} {class}.{name} returned {value:?}"
+                            );
+                        }
+                        rt.set_game_event_firing(None);
+                    }
+                    assert_eq!(
+                        std::fs::read(host.dir.join(crate::REPORT)).unwrap(),
+                        snapshot
+                    );
+                    report_start(host, false, true);
+                    {
+                        let mut state = java.state.lock().unwrap();
+                        assert_eq!(state.servers_started, 2);
+                        assert!(state.jars[0].host.stale_server(&b));
+                        populate_attempt(&mut state, 902, 1);
+                        let facts = Arc::make_mut(&mut state.server);
+                        facts.world_dir = Some("/fresh-c".into());
+                        facts.game_time = Some(902);
+                        state.levels[0].game_time = 902;
+                    }
+                    mod_api::dispatch_server_stopping(host, false);
+                    let (answer, delta, _, c) = rx.try_recv().unwrap();
+                    assert!(delta.is_empty(), "fresh C {class}.{name} {delta:?}");
+                    assert_eq!(c.server.world_dir.as_deref(), Some("/fresh-c"));
+                    assert!(!Arc::ptr_eq(&a.server, &c.server));
+                    assert_eq!(
+                        (c.tick_count, c.players.len(), c.levels[0].game_time),
+                        (902, 1, 902)
+                    );
+                    let expected = match name {
+                        "getTickCount" => Value::Int(902),
+                        "getPlayerCount" => Value::Int(1),
+                        _ => live.clone(),
+                    };
+                    assert_eq!(answer.unwrap(), expected, "fresh C {class}.{name}");
+                    mod_api::dispatch_server_stopped(host, false);
+                    break;
+                }
+            }
+        });
+    }
+}

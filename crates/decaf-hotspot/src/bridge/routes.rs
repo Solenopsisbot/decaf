@@ -54,6 +54,12 @@ pub(super) struct Route {
     /// Static `final` DFU `Codec`/`MapCodec` field materialized and pinned JVM-side by
     /// `decaf.rt.DfuCodecs` when DFU and any required shim members are available.
     pub(super) dfu_static_codec: bool,
+    /// `Commands.literal(String)` or `Commands.argument(String, ArgumentType)`: vanilla answers
+    /// Brigadier's own `LiteralArgumentBuilder.literal` / `RequiredArgumentBuilder.argument`,
+    /// and so does the bridge, with the state released (H10 in-game round 4). Brigadier is the
+    /// game's library on the JVM's class path, not a shim: the builder, and everything the mod
+    /// chains on it, is the real one.
+    pub(super) brigadier_builder: Option<BrigadierBuilder>,
     /// The argument a model keeps past the call. The bridge pins that
     /// argument's Java object until the model gives it up.
     pub(super) keeps: Keeps,
@@ -494,14 +500,22 @@ impl Keeps {
         {
             return Self::Argument(last);
         }
-        // Every Fabric API event registers its listener through one `register`.
-        if m.name == "register"
-            && params.len() == 1
-            && reference(0)
-            && (m.owner.starts_with("net/fabricmc/fabric/api/")
-                || m.owner == "net/fabricmc/fabric/impl/base/event/ArrayBackedEvent")
-        {
-            return Self::Argument(0);
+        // Every Fabric API event registers its listener through one `register`: the
+        // listener alone, or `register(Identifier phase, T listener)` (Fabric's `Event`),
+        // whose listener the real event keeps in that phase's array just the same.
+        let fabric_event = m.owner.starts_with("net/fabricmc/fabric/api/")
+            || m.owner == "net/fabricmc/fabric/impl/base/event/ArrayBackedEvent";
+        if fabric_event && m.name == "register" {
+            match params {
+                [listener] if listener.starts_with('L') => return Self::Argument(0),
+                [phase, listener]
+                    if phase == "Lnet/minecraft/resources/Identifier;"
+                        && listener.starts_with('L') =>
+                {
+                    return Self::Argument(1);
+                }
+                _ => {}
+            }
         }
         if let Some(last) = last
             && kind == RouteKind::Static
@@ -580,6 +594,58 @@ fn shape(kind: RouteKind, desc: &str) -> Result<(Vec<String>, String), String> {
     )
 }
 
+/// The vanilla `Commands` builder a route is, by member: see [`Route::brigadier_builder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BrigadierBuilder {
+    /// `Commands.literal(String)`: `LiteralArgumentBuilder.literal(name)`.
+    Literal,
+    /// `Commands.argument(String, ArgumentType)`: `RequiredArgumentBuilder.argument(name, type)`.
+    Argument,
+}
+
+impl BrigadierBuilder {
+    fn of(kind: RouteKind, member: &MethodRef) -> Option<Self> {
+        if kind != RouteKind::Static || member.owner != "net/minecraft/commands/Commands" {
+            return None;
+        }
+        match (member.name.as_str(), member.descriptor.as_str()) {
+            (
+                "literal",
+                "(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;",
+            ) => Some(Self::Literal),
+            (
+                "argument",
+                "(Ljava/lang/String;Lcom/mojang/brigadier/arguments/ArgumentType;)Lcom/mojang/brigadier/builder/RequiredArgumentBuilder;",
+            ) => Some(Self::Argument),
+            _ => None,
+        }
+    }
+
+    /// Brigadier's own static factory vanilla's member calls: `(class, name, descriptor)`.
+    pub(crate) const fn factory(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Literal => (
+                "com/mojang/brigadier/builder/LiteralArgumentBuilder",
+                "literal",
+                "(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;",
+            ),
+            Self::Argument => (
+                "com/mojang/brigadier/builder/RequiredArgumentBuilder",
+                "argument",
+                "(Ljava/lang/String;Lcom/mojang/brigadier/arguments/ArgumentType;)Lcom/mojang/brigadier/builder/RequiredArgumentBuilder;",
+            ),
+        }
+    }
+
+    /// How many arguments the call takes.
+    pub(crate) const fn arity(self) -> i32 {
+        match self {
+            Self::Literal => 1,
+            Self::Argument => 2,
+        }
+    }
+}
+
 impl Route {
     fn new(spec: RouteSpec) -> Result<Self, String> {
         let desc = &spec.member.descriptor;
@@ -628,6 +694,7 @@ impl Route {
                 && desc == "(Ljava/util/function/Function;)Lorg/apache/commons/lang3/tuple/Pair;",
             dfu_codec_call: dfu_codec_call(spec.kind, &spec.member),
             dfu_static_codec: dfu_static_codec(spec.kind, &spec.member),
+            brigadier_builder: BrigadierBuilder::of(spec.kind, &spec.member),
             keeps: Keeps::new(spec.kind, &spec.member, &params),
             has_array_param: params.iter().any(|p| p.starts_with('[')),
             is_constructor: spec.member.name == "<init>",
@@ -1358,6 +1425,36 @@ mod tests {
             ),
             Keeps::Argument(0)
         );
+        // Fabric's `Event#register(Identifier phase, T listener)` keeps the listener, not the
+        // phase; a two-argument `register` whose first argument is no phase keeps nothing.
+        let event = "net/fabricmc/fabric/api/event/Event";
+        assert_eq!(
+            keeps(
+                event,
+                "register",
+                "(Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)V",
+                RouteKind::Virtual
+            ),
+            Keeps::Argument(1)
+        );
+        assert_eq!(
+            keeps(
+                event,
+                "register",
+                "(Ljava/lang/Object;)V",
+                RouteKind::Virtual
+            ),
+            Keeps::Argument(0)
+        );
+        assert_eq!(
+            keeps(
+                event,
+                "register",
+                "(Ljava/lang/String;Ljava/lang/Object;)V",
+                RouteKind::Virtual
+            ),
+            Keeps::None
+        );
         assert_eq!(
             keeps(
                 "net/neoforged/fml/InterModComms",
@@ -1617,7 +1714,7 @@ mod tests {
     /// Everything a call reads of a route.
     fn summary(r: &Route) -> String {
         format!(
-            "{:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {} {:?} {} {:?} {} {:?} {} {} {} {}",
+            "{:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {} {:?} {} {:?} {:?} {} {:?} {} {} {} {}",
             r.kind,
             r.member,
             r.params,
@@ -1632,6 +1729,7 @@ mod tests {
             r.configure_spec,
             r.dfu_codec_call,
             r.dfu_static_codec,
+            r.brigadier_builder,
             r.keeps,
             r.has_array_param,
             r.interface_member,

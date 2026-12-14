@@ -245,8 +245,14 @@ public final class Bridge {
         dispatchThread = null;
         savedDispatchName = null;
         dispatchNameExact = false;
-        if (prev != null && saved != null && Thread.currentThread() == prev && !saved.equals(prev.getName())) {
-            decaf.rt.sandbox.ModThreads.restoreDispatchName(prev, saved);
+        if (prev != null) {
+            try {
+                if (saved != null && Thread.currentThread() == prev && !saved.equals(prev.getName())) {
+                    decaf.rt.sandbox.ModThreads.restoreDispatchName(prev, saved);
+                }
+            } finally {
+                decaf.rt.sandbox.ModThreads.releaseRetiredWindow();
+            }
         }
     }
 

@@ -721,7 +721,18 @@ impl ServerHost for MenuTestHost {
         self.journal.matches(tx)
     }
 }
+impl mod_api::Levels for MenuTestHost {
+    fn visit_levels(
+        &self,
+        visit: &mut dyn FnMut(LevelRef) -> std::ops::ControlFlow<()>,
+    ) -> Result<std::ops::ControlFlow<()>, mod_api::ServerReadError> {
+        Ok(visit(self.fake.level.level()))
+    }
+}
 impl mod_api::prelude::ServicesServerHost for MenuTestHost {
+    fn levels(&self) -> &dyn mod_api::Levels {
+        self
+    }
     fn players(&self) -> &dyn Players {
         // A list built for each ask, leaked once per distinct answer: the test host is short-lived.
         if self.present {

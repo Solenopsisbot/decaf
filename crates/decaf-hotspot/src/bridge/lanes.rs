@@ -174,6 +174,13 @@ macro_rules! lane {
                     }
                     s.shape_union(env, &route, &first, array)?
                 } else {
+                    if route.brigadier_builder.is_some() {
+                        // Brigadier's own builder needs the mod's objects, which only the
+                        // boxed entry point hands over; a lane shim never routes here.
+                        return Err(Fail::Refuse(
+                            "Commands builder through a lane entry point".into(),
+                        ));
+                    }
                     if route.configure_spec {
                         let &[consumer_id] = args.as_slice() else {
                             return Err(Fail::Refuse("configure expects one consumer".into()));

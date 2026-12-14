@@ -1000,9 +1000,149 @@ pub struct GameListener {
     pub order: ListenerOrder,
     shape: Option<Shape>,
     combine: Combine,
+    /// The value a Fabric `register` call was given: the lambda or object as it crossed into
+    /// the host. An engine whose listeners are objects outside the interpreter (HotSpot's pinned
+    /// Java object, `pinned_object_for`) finds the object by it. `None` for every other loader.
+    registered: Option<Value>,
+    /// The Fabric field's callback interface method, `(name, descriptor)`: what an engine that
+    /// calls the listener's own object (HotSpot) invokes on it. `None` for every other loader.
+    interface: Option<(&'static str, &'static str)>,
 }
 
 impl GameListener {
+    /// The value its Fabric `register` call was given (see the field).
+    pub fn registered(&self) -> Option<&Value> {
+        self.registered.as_ref()
+    }
+
+    /// The Fabric callback interface method, `(name, descriptor)` (see the field).
+    pub fn fabric_interface_method(&self) -> Option<(&'static str, &'static str)> {
+        self.interface
+    }
+
+    /// A Fabric listener that returns nothing and is handed only the server or one level: the
+    /// server lifecycle and tick events. Nothing a later listener sees depends on what it
+    /// answers, and its arguments are the two game objects every engine can hand over.
+    pub fn fabric_void_server_or_level(&self) -> bool {
+        self.loader == EventLoader::Fabric
+            && self.combine == Combine::Void
+            && matches!(self.shape, Some(Shape::Server | Shape::Level))
+    }
+
+    /// The listener [`StdHost::game_listeners_in_jvm`] reads from a default-phase Fabric
+    /// `register(listener)` call on the first Fabric field of `event`, `registered` being the
+    /// listener as it crossed. For an engine's tests that have no recorded call to read one
+    /// from; `None` when no Fabric field fires `event`.
+    #[doc(hidden)]
+    pub fn fabric_in_jvm(event: GameEvent, registered: Value) -> Option<Self> {
+        let row = FABRIC_FIELDS.iter().find(|row| row.event == event)?;
+        let combine = match return_desc(row.descriptor) {
+            "Z" => Combine::Allow,
+            "V" => Combine::Void,
+            _ => Combine::Interaction,
+        };
+        Some(Self {
+            event,
+            loader: EventLoader::Fabric,
+            source: fabric_source(row),
+            callback: ListenerCallback::Object {
+                receiver: registered.clone(),
+                method: MethodRef {
+                    owner: "java/lang/Object".to_owned(),
+                    name: row.method.to_owned(),
+                    descriptor: row.descriptor.to_owned(),
+                },
+            },
+            receives_cancelled: false,
+            order: ListenerOrder::default_phase(),
+            shape: Some(row.shape),
+            combine,
+            registered: Some(registered),
+            interface: Some((row.method, row.descriptor)),
+        })
+    }
+
+    /// The first half of running this listener for `firing` on `host`, whichever engine runs
+    /// its code ([`NativeJar::run_game_listener`] is the interpreter's): the event's arguments,
+    /// with `host` told about the firing (its levels, and the firing itself, which the façade
+    /// answers from). `None` when the listener does not run (a cancellation it does not
+    /// receive). Every `Some` must be ended with [`Self::leave`], whether the call succeeded.
+    pub fn enter(
+        &self,
+        firing: &mut EventFiring,
+        host: &mut StdHost,
+    ) -> Result<Option<ListenerCall>, NativeError> {
+        if firing.cancelled && self.loader != EventLoader::Fabric && !self.receives_cancelled {
+            return Ok(None);
+        }
+        firing.notify_client_join(host);
+        let arguments = match self.shape {
+            Some(shape) => fabric_arguments(shape, firing)?
+                .into_iter()
+                .map(|arg| host.scope_server_level(arg))
+                .collect(),
+            None => vec![firing.event_object(&self.source)],
+        };
+        let marks = host.call_log_mark();
+        host.note_firing_levels(firing);
+        host.game_event = Some(Box::new(firing.clone()));
+        host.refresh_player_views();
+        Ok(Some(ListenerCall { arguments, marks }))
+    }
+
+    /// The second half: what the callback did to the firing (a cancellation, its sounds) goes
+    /// back into `firing`, and the host's call log is rolled back to [`Self::enter`]'s mark.
+    pub fn leave(&self, call: ListenerCall, firing: &mut EventFiring, host: &mut StdHost) {
+        if let Some(after) = host.game_event.take() {
+            firing.cancelled = after.cancelled;
+            firing.sounds = after.sounds;
+        }
+        host.rewind_call_log(call.marks);
+    }
+
+    /// What the callback's answer `result` decides, `target` being the method that ran: a
+    /// Fabric `boolean` or `InteractionResult` invoker's stop, a Forge predicate's
+    /// cancellation. A `void` listener decides nothing.
+    pub fn decide(
+        &self,
+        target: &MethodRef,
+        result: &Value,
+        firing: &mut EventFiring,
+        host: &mut StdHost,
+    ) -> ListenerRun {
+        let mut run = ListenerRun {
+            ran: true,
+            stop: false,
+        };
+        match (self.loader, self.combine) {
+            (EventLoader::Fabric, Combine::Allow) => {
+                if *result == Value::Int(0) {
+                    firing.cancelled = true;
+                    run.stop = true;
+                }
+            }
+            (EventLoader::Fabric, Combine::Interaction) => {
+                let name = crate::runtime::block_use::events_interaction_name(host, result)
+                    .unwrap_or_else(|| "PASS".to_owned());
+                if name != "PASS" {
+                    firing.interaction = Some(name);
+                    firing.cancelled = true;
+                    run.stop = true;
+                }
+            }
+            // A Forge `Predicate` listener answers whether it cancels.
+            (EventLoader::Forge, _)
+                if firing.event.cancellable()
+                    && return_desc(&target.descriptor) == "Z"
+                    && *result == Value::Int(1) =>
+            {
+                firing.cancelled = true;
+            }
+            _ => {}
+        }
+        run
+    }
+
     /// The jar method this listener runs, for diagnostics.
     pub fn target(&self) -> &MethodRef {
         match &self.callback {
@@ -1572,6 +1712,13 @@ pub struct EventContext {
     /// (`game/player/...`, `game/entity/<id>`). Absent entries leave those
     /// reads counted as unknown.
     pub entity_sound_facts: BTreeMap<String, crate::runtime::level_sound::EntitySoundFacts>,
+    /// For a server or level tick on the server: whether vanilla runs the body of
+    /// `MinecraftServer.tickServer` this tick, inside which Fabric fires `START_SERVER_TICK`
+    /// (at the `tickChildren` call), `END_SERVER_TICK` (its tail) and the level ticks
+    /// (`tickChildren`). `IntegratedServer.tickServer` skips it while the game is paused or
+    /// nobody is on the player list. `None` for every other firing, and where the hook did not
+    /// say. Only the HotSpot engine reads it (docs/hotspot/mod-integration.md, "Ticks").
+    pub server_ticks: Option<bool>,
 }
 
 /// One firing of one event, carried across every listener of every jar.
@@ -1635,6 +1782,14 @@ impl EventFiring {
         self.objects.push((class.to_owned(), object.clone()));
         object
     }
+}
+
+/// A listener [`GameListener::enter`] started: the event's arguments for its callback, and the
+/// host's call-log mark [`GameListener::leave`] rolls back to.
+#[derive(Debug)]
+pub struct ListenerCall {
+    pub arguments: Vec<Value>,
+    marks: crate::runtime::CallLogMark,
 }
 
 /// What running one listener did.
@@ -2481,12 +2636,26 @@ impl StdHost {
     /// [`NativeJar::inject_event_subscribers`] ran, validated as FML injects
     /// them (`neoforge_inject.rs`).
     pub fn game_listeners(&self, jar: &NativeJar, server: bool) -> GameListeners {
+        self.game_listeners_of(jar, server, false)
+    }
+
+    /// [`Self::game_listeners`] for a host whose jars' code runs in a JVM (Decaf-on-HotSpot):
+    /// a Fabric object listener is any jar object, whichever of the pack's jars declares its
+    /// class, and it is called through the field's interface method on the object itself
+    /// ([`GameListener::fabric_interface_method`]). `jar`'s classes (the pack's first root
+    /// only) decide nothing about it. Every other registration is read as there.
+    pub fn game_listeners_in_jvm(&self, jar: &NativeJar, server: bool) -> GameListeners {
+        self.game_listeners_of(jar, server, true)
+    }
+
+    fn game_listeners_of(&self, jar: &NativeJar, server: bool, jvm: bool) -> GameListeners {
         let mut out = GameListeners::default();
         for (index, invocation) in self.invocations.indexed() {
             listeners_from(
                 index,
                 invocation,
                 jar,
+                jvm,
                 &self.fired_creative_tab_registrations,
                 &mut out,
             );
@@ -2668,6 +2837,7 @@ fn listeners_from(
     invocation_index: usize,
     invocation: &HostInvocation,
     jar: &NativeJar,
+    jvm: bool,
     fired_creative_tab: &std::collections::BTreeSet<usize>,
     out: &mut GameListeners,
 ) {
@@ -2743,6 +2913,21 @@ fn listeners_from(
                 },
                 Err(_) => return count_unsupported(out, source),
             }
+        } else if jvm
+            && let Some(value) = invocation.args.last()
+            && let Value::Host(handle) = value
+            && handle.kind() == crate::runtime::HostKind::JarObject
+            && let Some(class) = crate::runtime::jar_object::object_class(value)
+        {
+            // In a JVM the object is the mod's own: the interface method runs on it there.
+            ListenerCallback::Object {
+                receiver: value.clone(),
+                method: MethodRef {
+                    owner: class.to_owned(),
+                    name: row.method.to_owned(),
+                    descriptor: row.descriptor.to_owned(),
+                },
+            }
         } else if let Some((class, value)) = invocation.args.last().and_then(|v| jar_object(jar, v))
         {
             match resolve_method(jar, class, row.method, row.descriptor) {
@@ -2769,6 +2954,8 @@ fn listeners_from(
             order,
             shape: Some(row.shape),
             combine,
+            registered: invocation.args.last().cloned(),
+            interface: Some((row.method, row.descriptor)),
         });
         return;
     }
@@ -2883,6 +3070,8 @@ fn push_bus_listener(
         order: ListenerOrder::Priority(priority),
         shape: None,
         combine: Combine::Void,
+        registered: None,
+        interface: None,
     });
 }
 
@@ -2900,6 +3089,8 @@ fn push_neoforge_listener(listener: &crate::runtime::neoforge_bus::BusListener, 
         order: ListenerOrder::Priority(listener.priority),
         shape: None,
         combine: Combine::Void,
+        registered: None,
+        interface: None,
     });
 }
 
@@ -2963,6 +3154,8 @@ fn subscribe_methods(
             order: ListenerOrder::Priority(priority),
             shape: None,
             combine: Combine::Void,
+            registered: None,
+            interface: None,
         });
     }
 }
@@ -3202,64 +3395,15 @@ impl NativeJar {
         host: &mut StdHost,
         budget: &ExecutionBudget,
     ) -> Result<ListenerRun, NativeError> {
-        if firing.cancelled
-            && listener.loader != EventLoader::Fabric
-            && !listener.receives_cancelled
-        {
+        let Some(mut call) = listener.enter(firing, host)? else {
             return Ok(ListenerRun::default());
-        }
-        firing.notify_client_join(host);
-        let event_args = match listener.shape {
-            Some(shape) => fabric_arguments(shape, firing)?
-                .into_iter()
-                .map(|arg| host.scope_server_level(arg))
-                .collect(),
-            None => vec![firing.event_object(&listener.source)],
         };
-        let marks = host.call_log_mark();
-        host.note_firing_levels(firing);
-        host.game_event = Some(Box::new(firing.clone()));
-        host.refresh_player_views();
-        let result = self.invoke_listener_callback(&listener.callback, event_args, host, budget);
-        if let Some(after) = host.game_event.take() {
-            firing.cancelled = after.cancelled;
-            firing.sounds = after.sounds;
-        }
-        host.rewind_call_log(marks);
+        let arguments = std::mem::take(&mut call.arguments);
+        let result = self.invoke_listener_callback(&listener.callback, arguments, host, budget);
+        listener.leave(call, firing, host);
         let (target, result) = result?;
-        let mut run = ListenerRun {
-            ran: true,
-            stop: false,
-        };
-        match (listener.loader, listener.combine) {
-            (EventLoader::Fabric, Combine::Allow) => {
-                if result == Value::Int(0) {
-                    firing.cancelled = true;
-                    run.stop = true;
-                }
-            }
-            (EventLoader::Fabric, Combine::Interaction) => {
-                let name = crate::runtime::block_use::events_interaction_name(host, &result)
-                    .unwrap_or_else(|| "PASS".to_owned());
-                if name != "PASS" {
-                    firing.interaction = Some(name);
-                    firing.cancelled = true;
-                    run.stop = true;
-                }
-            }
-            // A Forge `Predicate` listener answers whether it cancels.
-            (EventLoader::Forge, _)
-                if firing.event.cancellable()
-                    && return_desc(&target.descriptor) == "Z"
-                    && result == Value::Int(1) =>
-            {
-                firing.cancelled = true;
-            }
-            _ => {}
-        }
-        Ok(run)
+        Ok(listener.decide(&target, &result, firing, host))
     }
-
     /// Run one listener callback with the event's arguments: a lambda's
     /// captures (its bound receiver first) go before them, an object's
     /// method gets its receiver. Returns the jar method that ran and its
@@ -3538,6 +3682,100 @@ mod tests {
             bus_event("net/minecraftforge/event/RegisterCommandsEvent"),
             Some((GameEvent::RegisterCommands, EventLoader::Forge))
         );
+    }
+
+    #[test]
+    fn shared_enter_scopes_level_arguments_and_refreshes_held_player_lists() {
+        use crate::runtime::Host as _;
+        let mut host = StdHost::new();
+        host.start_server_views();
+        let id = "minecraft:overworld";
+        host.set_server_levels(Some(&ServerLevels {
+            epoch: 17,
+            ordered: vec![(id.into(), 0)],
+        }));
+        let size = MethodRef {
+            owner: "java/util/Collection".into(),
+            name: "size".into(),
+            descriptor: "()I".into(),
+        };
+        let tick = GameEvent::LevelTickStart;
+        let listener = GameListener::fabric_in_jvm(tick, Value::Int(0)).unwrap();
+        let global = host.players_view(None);
+        let local = host.players_view(Some(id));
+        for level in [Some(id), Some("minecraft:the_end"), None] {
+            let facade = EventFacade {
+                players: level
+                    .into_iter()
+                    .map(|dim| FacadePlayer {
+                        uuid: 7,
+                        session: 1,
+                        life: 1,
+                        level: Some(dim.into()),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let mut firing = EventFiring::new(
+                tick,
+                facade.into(),
+                EventContext {
+                    level: Some(id.into()),
+                    ..Default::default()
+                },
+            );
+            let call = listener.enter(&mut firing, &mut host).unwrap().unwrap();
+            assert_eq!(call.arguments, [host.view_level(id)]);
+            // HostRef equality compares the kind and key. The scope is a separate
+            // payload, so also require a level that the live host actually admits.
+            assert!(!host.closed_level(&call.arguments[0]));
+            for (list, present) in [(&global, level.is_some()), (&local, level == Some(id))] {
+                assert_eq!(
+                    host.invoke_instance(&size, list, &[]).unwrap(),
+                    Value::Int(i32::from(present))
+                );
+            }
+            listener.leave(call, &mut firing, &mut host);
+        }
+        assert_eq!(host.unknown_host_call_count(), 0);
+    }
+
+    #[test]
+    fn shared_enter_counts_join_tokens_per_host_even_without_an_installed_snapshot() {
+        let mut hosts = [StdHost::new(), StdHost::new()];
+        for login in 0usize..3 {
+            for event in [GameEvent::ClientRegisterCommands, GameEvent::ClientJoin] {
+                let firing = EventFiring::new(
+                    event,
+                    Arc::new(EventFacade::default()),
+                    EventContext::default(),
+                );
+                let listener = GameListener::fabric_in_jvm(event, Value::Int(0)).unwrap();
+                for (index, host) in hosts.iter_mut().enumerate() {
+                    if index == 0 {
+                        firing.notify_client_join(host);
+                    }
+                    for _ in 0..2 {
+                        let mut clone = firing.clone();
+                        let call = listener.enter(&mut clone, host).unwrap().unwrap();
+                        listener.leave(call, &mut clone, host);
+                        let expected = if event == GameEvent::ClientJoin {
+                            login
+                        } else {
+                            login.saturating_sub(1)
+                        };
+                        assert_eq!(host.unknown_host_call_count(), expected);
+                        if expected > 0 {
+                            assert_eq!(
+                                host.unknown_host_calls(),
+                                vec![(format!("bridge: {}", crate::runtime::SECOND_CLIENT_JOIN), expected)]
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

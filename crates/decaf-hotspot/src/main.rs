@@ -9,6 +9,8 @@
 //! decaf-hotspot run --facts F --cp CP --kind fabric|fabric-client|STAGES|neoforge [--facts-json] [--bench-listener S]
 //!     [--crossings] [--tick-loop TICKS,CALLS,KIB,RETAIN,RING] JAR
 //! decaf-hotspot copies --facts F --cp CP --n N JAR...
+//! decaf-hotspot ticks --facts F --cp CP [--kind fabric] [--n TICKS] [--collect-per-firing]
+//!     [--gc-between] JAR...
 //! ```
 //! JVM options come from `DECAF_JVM_OPTS` (space separated). Pass --report-file PATH for a dedicated JSON
 //! report. By default the CLI prints the report to stdout alongside Java output.
@@ -31,6 +33,9 @@ mod facts;
 mod loader;
 /// The loader classes HotSpot hands out exactly, for `tests/fabric_modmeta.rs`.
 pub use loader::exact::{ExactShim, LOADER_EXACT_SHIMS};
+/// H10 in-game r4 B5: a dual-loader jar as a Fabric launch reads its Mixin configs, for the mod's
+/// pack check (`engine_hotspot::supported_pack`).
+pub use loader::fabric_view;
 /// H7: Mixin on HotSpot (docs/hotspot/mixin.md).
 mod mixin;
 #[path = "bin/parity.rs"]
@@ -76,6 +81,12 @@ struct Args {
     crossings: bool,
     tick_loop: Option<Vec<i32>>,
     n: i32,
+    /// `ticks --collect-per-firing`: a collection point after every firing (`loader::ticks`).
+    collect_per_firing: bool,
+    /// `ticks --gc-between`: Java collects while the host is out (`loader::ticks`).
+    gc_between: bool,
+    /// `ticks --use-block`: a player's `UseBlockCallback` firing every tick (`loader::ticks`).
+    use_block: bool,
     jars: Vec<String>,
     /// Repeatable `--link JAR`: sibling metadata for a NeoForge run (`loader::neoforge`).
     links: Vec<String>,
@@ -94,6 +105,9 @@ fn parse_args() -> Args {
         crossings: false,
         tick_loop: None,
         n: 1,
+        collect_per_firing: false,
+        gc_between: false,
+        use_block: false,
         jars: Vec::new(),
         links: Vec::new(),
     };
@@ -113,6 +127,9 @@ fn parse_args() -> Args {
                     .map(|s| s.split(',').filter_map(|v| v.parse().ok()).collect())
             }
             "--n" => a.n = it.next().and_then(|v| v.parse().ok()).unwrap_or(1),
+            "--collect-per-firing" => a.collect_per_firing = true,
+            "--gc-between" => a.gc_between = true,
+            "--use-block" => a.use_block = true,
             _ => a.jars.push(x),
         }
     }
@@ -278,6 +295,7 @@ fn driver(
         "run" if args.kind.starts_with("neoforge") => loader::neoforge::run(&args, &mut owner),
         "run" if !args.links.is_empty() => Err("--link requires --kind neoforge".into()),
         "run" => loader::run(&args, &mut owner, &mut attachment),
+        "ticks" => loader::ticks(&args, &mut owner, &mut attachment),
         "copies" => copies(&args, &mut owner),
         other => Err(format!("unknown command {other:?}")),
     };
