@@ -3132,8 +3132,10 @@ public final class DfuCodecs {
         mb.aload(0);
         mb.invokevirtual(vecDesc, "getZ", MethodTypeDesc.of(ConstantDescs.CD_int));
         mb.iastore();
+        // IntStream is an interface: its static `of` needs an InterfaceMethodref (isInterface),
+        // or linking throws IncompatibleClassChangeError on the first non-null encode.
         mb.invokestatic(
-                INT_STREAM_DESC, "of", MethodTypeDesc.of(INT_STREAM_DESC, ConstantDescs.CD_int.arrayType()));
+                INT_STREAM_DESC, "of", MethodTypeDesc.of(INT_STREAM_DESC, ConstantDescs.CD_int.arrayType()), true);
         mb.areturn();
     }
 
