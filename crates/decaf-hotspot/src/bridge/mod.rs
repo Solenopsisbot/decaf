@@ -364,7 +364,8 @@ impl<T> Locked<T> {
     }
 
     fn try_lock(&self) -> Option<Guard<'_, T>> {
-        self.try_take().then_some(Guard(self))
+        // Dropping a guard unlocks the cell, so only the successful caller may create one.
+        self.try_take().then(|| Guard(self))
     }
 
     fn lock(&self) -> Guard<'_, T> {
@@ -7215,6 +7216,20 @@ mod lock_tests {
         {
             let guard = LOCK.lock();
             assert!(LOCK.try_lock().is_none());
+            assert!(
+                LOCK.try_lock().is_none(),
+                "a failed try_lock released the original guard's lock"
+            );
+            std::thread::spawn(|| {
+                for _ in 0..2 {
+                    assert!(
+                        LOCK.try_lock().is_none(),
+                        "another thread entered while held"
+                    );
+                }
+            })
+            .join()
+            .unwrap();
             assert_eq!(*guard.as_ref(), Some(42));
         }
         let guard = LOCK.try_lock().expect("lock released");
