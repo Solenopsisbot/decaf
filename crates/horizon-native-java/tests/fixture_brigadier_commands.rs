@@ -29,6 +29,48 @@ use zip::write::SimpleFileOptions;
 
 const STUBS: &[(&str, &str)] = &[
     (
+        "net/fabricmc/fabric/api/client/command/v2/ClientCommandRegistrationCallback.java",
+        "package net.fabricmc.fabric.api.client.command.v2;
+         public interface ClientCommandRegistrationCallback {
+           net.fabricmc.fabric.api.event.Event<ClientCommandRegistrationCallback> EVENT = null;
+           void register(com.mojang.brigadier.CommandDispatcher<Object> d,
+             net.minecraft.commands.CommandBuildContext c); }",
+    ),
+    (
+        "net/fabricmc/fabric/api/client/networking/v1/ClientPlayConnectionEvents.java",
+        "package net.fabricmc.fabric.api.client.networking.v1;
+         public class ClientPlayConnectionEvents {
+           public static net.fabricmc.fabric.api.event.Event<Join> JOIN;
+           public interface Join { void onPlayReady(net.minecraft.client.multiplayer.ClientPacketListener listener,
+             net.fabricmc.fabric.api.networking.v1.PacketSender sender, net.minecraft.client.Minecraft client); } }",
+    ),
+    (
+        "net/minecraft/client/multiplayer/ClientPacketListener.java",
+        "package net.minecraft.client.multiplayer; public class ClientPacketListener {}",
+    ),
+    (
+        "net/minecraft/client/Minecraft.java",
+        "package net.minecraft.client; public class Minecraft {
+           public net.minecraft.client.player.LocalPlayer player; }",
+    ),
+    (
+        "net/minecraft/client/player/LocalPlayer.java",
+        "package net.minecraft.client.player; public class LocalPlayer extends net.minecraft.world.entity.Entity {}",
+    ),
+    (
+        "net/fabricmc/fabric/api/networking/v1/PacketSender.java",
+        "package net.fabricmc.fabric.api.networking.v1; public interface PacketSender {}",
+    ),
+    (
+        "com/mojang/brigadier/tree/RootCommandNode.java",
+        "package com.mojang.brigadier.tree; public class RootCommandNode<S> extends CommandNode<S> {}",
+    ),
+    (
+        "com/mojang/brigadier/tree/CommandNode.java",
+        "package com.mojang.brigadier.tree; public class CommandNode<S> {
+           public CommandNode<S> getChild(String name) { return null; } }",
+    ),
+    (
         "net/fabricmc/fabric/api/event/Event.java",
         "package net.fabricmc.fabric.api.event;\n\
          public abstract class Event<T> { public void register(T listener) {} }",
@@ -45,6 +87,7 @@ const STUBS: &[(&str, &str)] = &[
         "com/mojang/brigadier/CommandDispatcher.java",
         "package com.mojang.brigadier;\n\
          public class CommandDispatcher<S> {\n\
+           public com.mojang.brigadier.tree.RootCommandNode<S> getRoot() { return null; }
            public com.mojang.brigadier.tree.LiteralCommandNode<S> register(\n\
              com.mojang.brigadier.builder.LiteralArgumentBuilder<S> b) { return null; } }",
     ),
@@ -80,7 +123,8 @@ const STUBS: &[(&str, &str)] = &[
     (
         "com/mojang/brigadier/builder/LiteralArgumentBuilder.java",
         "package com.mojang.brigadier.builder;\n\
-         public class LiteralArgumentBuilder<S> extends ArgumentBuilder<S, LiteralArgumentBuilder<S>> {}",
+         public class LiteralArgumentBuilder<S> extends ArgumentBuilder<S, LiteralArgumentBuilder<S>> {
+           public static <S> LiteralArgumentBuilder<S> literal(String name) { return null; } }",
     ),
     (
         "com/mojang/brigadier/builder/RequiredArgumentBuilder.java",
@@ -297,10 +341,14 @@ fn scratch(name: &str) -> scratch::Scratch {
 /// The mod compiled against the stubs, its own classes packed with a
 /// `fabric.mod.json`. `None` without a Java toolchain.
 fn build_jar(root: &Path) -> Option<PathBuf> {
+    build_entry(root, MOD, "main")
+}
+
+fn build_entry(root: &Path, source: &str, kind: &str) -> Option<PathBuf> {
     let src = root.join("src");
     let classes = root.join("classes");
     let mut paths = Vec::new();
-    for (path, text) in STUBS.iter().chain([("demo/CmdMod.java", MOD)].iter()) {
+    for (path, text) in STUBS.iter().chain([("demo/CmdMod.java", source)].iter()) {
         let file = src.join(path);
         fs::create_dir_all(file.parent()?).ok()?;
         fs::write(&file, text).ok()?;
@@ -321,8 +369,11 @@ fn build_jar(root: &Path) -> Option<PathBuf> {
     let mut zip = zip::ZipWriter::new(fs::File::create(&jar_path).ok()?);
     zip.start_file("fabric.mod.json", SimpleFileOptions::default())
         .ok()?;
-    zip.write_all(br#"{"schemaVersion":1,"id":"cmd_mod","version":"1.0","entrypoints":{"main":["demo.CmdMod"]}}"#)
-        .ok()?;
+    let metadata = serde_json::json!({
+        "schemaVersion": 1, "id": "cmd_mod", "version": "1.0",
+        "entrypoints": { (kind): ["demo.CmdMod"] }
+    });
+    zip.write_all(metadata.to_string().as_bytes()).ok()?;
     for entry in fs::read_dir(classes.join("demo")).ok()? {
         let path = entry.ok()?.path();
         let name = format!("demo/{}", path.file_name()?.to_string_lossy());
@@ -706,4 +757,185 @@ fn entity_selectors_answer_their_getters_with_vanillas_checks() {
         other => panic!("expected a refusal, got {other:?}"),
     }
     let _ = fs::remove_dir_all(&root);
+}
+
+const CLIENT_MOD: &str = r#"
+package demo;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+public final class CmdMod {
+  public void onInitializeClient() {
+    ClientPlayConnectionEvents.JOIN.register((listener, sender, client) -> {});
+    ClientCommandRegistrationCallback.EVENT.register((d, c) -> {
+      if (d.getRoot().getChild("alpha") != null) throw new IllegalStateException("old tree");
+      d.register(LiteralArgumentBuilder.literal("alpha"));
+    });
+    ClientCommandRegistrationCallback.EVENT.register((d, c) -> {
+      if (d.getRoot().getChild("alpha") == null) throw new IllegalStateException("missing alpha");
+      d.register(LiteralArgumentBuilder.literal("beta"));
+    });
+  }
+} // CmdMod
+"#;
+
+#[test]
+fn client_json_collects_both_commands_on_one_login() {
+    let root = scratch("client-json");
+    let Some(path) = build_entry(&root, CLIENT_MOD, "client") else {
+        eprintln!("skipped: no javac");
+        return;
+    };
+    let output = Command::new(env!("CARGO_BIN_EXE_horizon-native-java"))
+        .arg("--json")
+        .arg(path)
+        .arg("client")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{stdout} {:?}", output.stderr);
+    let report: serde_json::Value =
+        serde_json::from_str(stdout.lines().rev().find(|s| s.starts_with('{')).unwrap()).unwrap();
+    let commands = &report["commands"];
+    assert_eq!(commands["listeners"], 2, "{report}");
+    assert_eq!(commands["refused"], serde_json::Value::Null, "{commands}");
+    assert_eq!(commands["roots"], serde_json::json!(["alpha", "beta"]));
+    assert_eq!(commands["nodes"], 3);
+    assert_eq!(report["verdict"], "ran-clean");
+    assert_eq!(report["unknown_host_call_count"], 0);
+}
+
+#[test]
+fn each_host_sees_one_login_across_join_and_command_listeners() {
+    let root = scratch("client-logins");
+    let Some(path) = build_entry(&root, CLIENT_MOD, "client") else {
+        eprintln!("skipped: no javac");
+        return;
+    };
+    let jar = NativeJar::from_path(&path).unwrap();
+    let mut host = StdHost::new().with_environment_type("CLIENT");
+    jar.execute("demo/CmdMod", None, "client", &mut host)
+        .unwrap();
+    let listeners = host.game_listeners(&jar, false).listeners;
+    let join_listener = listeners
+        .iter()
+        .find(|l| l.event == GameEvent::ClientJoin)
+        .unwrap();
+    let commands: Vec<_> = listeners
+        .iter()
+        .filter(|l| l.event == GameEvent::ClientRegisterCommands)
+        .collect();
+    assert_eq!(commands.len(), 2);
+    let mut hosts = [host.clone(), host.clone(), host.clone(), host];
+    let fire = |event| {
+        EventFiring::new(
+            event,
+            Arc::new(EventFacade::default()),
+            EventContext::default(),
+        )
+    };
+    for login in 0..3 {
+        let mut join = fire(GameEvent::ClientJoin);
+        let mut registration = fire(GameEvent::ClientRegisterCommands);
+        for (index, host) in hosts.iter_mut().enumerate() {
+            // No listeners, JOIN alone, one command, and both commands. The JOIN-only
+            // host enters through run_game_listener without a separate owner notification.
+            if index != 1 {
+                join.notify_client_join(host);
+            }
+            if index != 0 {
+                jar.run_game_listener(join_listener, &mut join, host, &budget())
+                    .unwrap();
+            }
+            assert_eq!(
+                host.unknown_host_call_count(),
+                login,
+                "host {index} on login {login}"
+            );
+            assert!(
+                host.client_command_tree().roots().next().is_none(),
+                "old tree on host {index}"
+            );
+            let count = index.saturating_sub(1);
+            for command in &commands[..count] {
+                jar.run_game_listener(command, &mut registration, host, &budget())
+                    .unwrap();
+            }
+            assert_eq!(host.client_command_tree().roots().count(), count);
+            assert_eq!(
+                host.unknown_host_call_count(),
+                login,
+                "callbacks counted on host {index}"
+            );
+            if login != 0 {
+                assert_eq!(
+                    host.unknown_host_calls(),
+                    vec![(
+                        format!("bridge: {}", horizon_native_java::SECOND_CLIENT_JOIN),
+                        login
+                    )]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn join_without_commands_counts_a_retained_player_on_reconnect() {
+    use horizon_native_java::client_surface::{ClientPlayer, ClientSnapshot};
+    let root = scratch("join-only");
+    let source = r#"
+package demo;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+import net.minecraft.client.player.LocalPlayer;
+public final class CmdMod {
+  static LocalPlayer saved;
+  public void onInitializeClient() {
+    ClientPlayConnectionEvents.JOIN.register((listener, sender, client) -> {
+      if (saved == null) saved = client.player;
+      else saved.getId();
+    });
+  }
+} // CmdMod
+"#;
+    let Some(path) = build_entry(&root, source, "client") else {
+        eprintln!("skipped: no javac");
+        return;
+    };
+    let jar = NativeJar::from_path(&path).unwrap();
+    let mut host = StdHost::new().with_environment_type("CLIENT");
+    jar.execute("demo/CmdMod", None, "client", &mut host)
+        .unwrap();
+    let listeners = host.game_listeners(&jar, false).listeners;
+    assert_eq!(listeners.len(), 1);
+    assert_eq!(listeners[0].event, GameEvent::ClientJoin);
+    for (login, entity_id) in [42, 57, 57].into_iter().enumerate() {
+        let frame = ClientSnapshot {
+            player: Some(ClientPlayer {
+                entity_id,
+                uuid: 7,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        host.begin_client_frame(Arc::new(frame), &[]);
+        let mut join = EventFiring::new(
+            GameEvent::ClientJoin,
+            Arc::new(EventFacade::default()),
+            EventContext::default(),
+        );
+        jar.run_game_listener(&listeners[0], &mut join, &mut host, &budget())
+            .unwrap();
+        host.end_client_frame();
+        assert_eq!(host.unknown_host_call_count(), login);
+        host.begin_client_frame(Arc::new(ClientSnapshot::default()), &[]);
+        host.end_client_frame();
+    }
+    assert_eq!(
+        host.unknown_host_calls(),
+        vec![(
+            format!("bridge: {}", horizon_native_java::SECOND_CLIENT_JOIN),
+            2
+        )]
+    );
 }

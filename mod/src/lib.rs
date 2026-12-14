@@ -84,18 +84,19 @@ use game_hooks::Arg;
 use mod_api::{
     AttackEntityEvent, Authority, BlockState, BlocksEvent, BreakBlockEvent, ClientHost,
     ClientLevelLoadEvent, ClientLevelUnloadEvent, ClientPlayerCloneEvent,
-    ClientPlayerLoggingOutEvent, ClientSetupContext, ClientSetupEvent, ClientStoppingEvent,
-    Command, CommandArgumentValue, CommandInvocation, CommandSource, ComponentTypesEvent,
-    DamageContainerView, DimensionKey, EntityInteractEvent, EntityJoinLevelEvent,
-    EntityLeaveLevelEvent, EntityRef, Flow, GameRuleChangedEvent, Hand, HitHost, Hooks, Host,
-    HostSide, HurtSource, InteractionResult, ItemsEvent, LeftClickBlockEvent, LevelDimension,
-    LevelLoadEvent, LevelRef, LevelSide, LevelTickPostEvent, LevelTickPreEvent, LevelUnloadEvent,
-    LivingDamagePostEvent, LivingDeathEvent, LivingDeathPostEvent, LivingIncomingDamageEvent,
-    PlayerChangedDimensionEvent, PlayerCloneEvent, PlayerDestroyedBlockEvent, PlayerLoggedInEvent,
-    PlayerLoggedOutEvent, PlayerRef, PlayerRespawnedEvent, PlayerTickPostEvent, PlayerTickPreEvent,
-    RegisterCommandsEvent, Registrar, RegistrationContext, RightClickBlockEvent,
-    RightClickItemEvent, ServerAboutToStartEvent, ServerHost, ServerStartedEvent,
-    ServerStartingEvent, ServerStoppedEvent, ServerStoppingEvent, ServerTickEvent, ServerTickPhase,
+    ClientPlayerLoggingInEvent, ClientPlayerLoggingOutEvent, ClientSetupContext, ClientSetupEvent,
+    ClientStoppingEvent, Command, CommandArgumentValue, CommandInvocation, CommandSource,
+    ComponentTypesEvent, DamageContainerView, DimensionKey, EntityInteractEvent,
+    EntityJoinLevelEvent, EntityLeaveLevelEvent, EntityRef, Flow, GameRuleChangedEvent, Hand,
+    HitHost, Hooks, Host, HostSide, HurtSource, InteractionResult, ItemsEvent, LeftClickBlockEvent,
+    LevelDimension, LevelLoadEvent, LevelRef, LevelSide, LevelTickPostEvent, LevelTickPreEvent,
+    LevelUnloadEvent, LivingDamagePostEvent, LivingDeathEvent, LivingDeathPostEvent,
+    LivingIncomingDamageEvent, PlayerChangedDimensionEvent, PlayerCloneEvent,
+    PlayerDestroyedBlockEvent, PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerRef,
+    PlayerRespawnedEvent, PlayerTickPostEvent, PlayerTickPreEvent, RegisterCommandsEvent,
+    Registrar, RegistrationContext, RightClickBlockEvent, RightClickItemEvent,
+    ServerAboutToStartEvent, ServerHost, ServerStartedEvent, ServerStartingEvent,
+    ServerStoppedEvent, ServerStoppingEvent, ServerTickEvent, ServerTickPhase,
     StateForPlacementEvent, Text,
 };
 use runtime::brigadier::{
@@ -1974,6 +1975,16 @@ impl Hooks for HorizonJava {
     /// fresh.
     fn client_player_clone(&self, _host: &mut dyn ClientHost, _event: &mut ClientPlayerCloneEvent) {
         self.on_client_player_clone();
+    }
+
+    /// One accepted play login, including single player. Level loads also happen on
+    /// dimension changes, so only this hook starts a new client connection.
+    fn client_player_logging_in(
+        &self,
+        _host: &mut dyn ClientHost,
+        _event: &mut ClientPlayerLoggingInEvent,
+    ) {
+        self.lock_client().player_logged_in();
     }
 
     /// Sunrise's client player logout fires when leaving a server/world: drop all client game
@@ -4272,6 +4283,68 @@ mod tests {
     fn install_client_fixture(java: &HorizonJava) {
         java.lock_client()
             .set_fixture_files(vec![("lifecycle.jar".into(), lifecycle_fixture())]);
+    }
+
+    #[test]
+    fn client_logins_count_once_per_resident_jar_and_reach_the_report() {
+        let _serial = report_test_guard();
+        clear_report();
+        let java = HorizonJava::default();
+        java.lock_client().set_fixture_files(vec![
+            ("first.jar".into(), lifecycle_fixture()),
+            ("second.jar".into(), lifecycle_fixture()),
+        ]);
+        java.on_client_setup();
+        assert_eq!(java.lock_client().resident_count(), 2);
+        let mut host = ReportHost;
+        let marker = format!("bridge: {}", runtime::SECOND_CLIENT_JOIN);
+        let check = |expected: usize| {
+            for row in java.lock_client().report_rows() {
+                assert_eq!(
+                    row["counted"][&marker].as_u64().unwrap_or_default(),
+                    expected as u64,
+                    "{row}"
+                );
+            }
+        };
+        let owner = HorizonJava {
+            client: Arc::clone(&java.client),
+            ..HorizonJava::default()
+        };
+        let mods = vec![mod_api::ModEntry::new(
+            crate::content::MOD_ID,
+            Box::new(owner),
+        )];
+        mod_api::testing::with_mods(mods.into(), || {
+            for login in 0usize..3 {
+                java.on_client_level_load();
+                check(login.saturating_sub(1));
+                mod_api::dispatch_client_player_logging_in(&mut host, 42, 7);
+                check(login);
+                // A new dimension can load before the old one unloads. A respawn can
+                // replace the local player on the same connection.
+                java.on_client_level_load();
+                java.on_client_level_unload();
+                java.on_client_player_clone();
+                check(login);
+                java.on_client_player_logging_out();
+                java.on_client_level_unload();
+                check(login);
+            }
+        });
+        java.on_client_stopping(&mut host);
+        let report = read_report();
+        let rows = report["client_jars"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row["counted"][&marker], 2, "{row}");
+            assert!(
+                row["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("counted calls since start")
+            );
+        }
     }
 
     #[test]

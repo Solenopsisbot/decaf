@@ -5105,9 +5105,8 @@ pub struct StdHost {
     /// callback receives (server, level, player, NeoForge event object) can
     /// answer from it. `None` outside [`NativeJar::run_game_listener`].
     game_event: Option<Box<events::EventFiring>>,
-    /// The client joins this host saw (a `ClientCommandRegistrationCallback` firing each,
-    /// `StdHost::note_client_join`): every one after the first is counted.
-    client_joins: u32,
+    /// Identity of the last play login seen by this host. Clones of one JOIN share a token.
+    last_client_join: Option<Arc<()>>,
     /// The client surface's registrations and current firing
     /// (`client_surface`): key mappings, HUD elements, the frame's snapshot.
     client: client_surface::ClientState,
@@ -5474,7 +5473,7 @@ impl StdHost {
             next_shape_extraction: 0,
             retained_shape_probes: false,
             game_event: None,
-            client_joins: 0,
+            last_client_join: None,
             client: client_surface::ClientState::default(),
             render_objects: BTreeMap::new(),
             render_handles: BTreeSet::new(),

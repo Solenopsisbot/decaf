@@ -1526,8 +1526,8 @@ impl State {
     /// start the server after [`Self::end_server`]: it clears the stop, lets go of anything of
     /// the stopped server's still known (nothing crosses between two servers, so this is a
     /// guard), and names the server's player list ([`Self::set_player_list_class`], whose
-    /// refusals it returns). On a `State` that never stopped a server it only names the list,
-    /// so the first server may start either way.
+    /// refusals it returns). Call this on the first start too. Naming the list alone cannot
+    /// record the first start if the embedder later misses the stop.
     #[allow(
         dead_code,
         reason = "hand-off API (bridge.md, r22): the in-game embedder calls it; tests drive it here"

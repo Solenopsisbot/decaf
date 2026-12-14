@@ -1584,9 +1584,9 @@ pub struct EventFiring {
     /// The event objects this firing handed its NeoForge/Forge listeners, one
     /// per event class: every listener of one firing gets the same object.
     objects: Vec<(String, Value)>,
-    /// This firing told the host of its client join already (`StdHost::note_client_join`),
-    /// so its later listeners do not count the join again.
-    client_join_noted: bool,
+    /// One token per play login, shared by clones and all listeners. Each host independently
+    /// remembers whether it has seen this JOIN. Command registration carries no login signal.
+    client_join: Option<Arc<()>>,
 }
 
 impl EventFiring {
@@ -1605,7 +1605,15 @@ impl EventFiring {
             interaction: None,
             sounds: Vec::new(),
             objects: Vec::new(),
-            client_join_noted: false,
+            client_join: (event == GameEvent::ClientJoin).then(|| Arc::new(())),
+        }
+    }
+
+    /// A connection owner dispatching JOIN calls this once per host, even those with no
+    /// listeners, before any command callbacks. Reusing this firing for JOIN is idempotent.
+    pub fn notify_client_join(&self, host: &mut StdHost) {
+        if let Some(token) = &self.client_join {
+            host.note_client_connection(token);
         }
     }
 
@@ -1800,6 +1808,7 @@ impl StdHost {
     /// calls against server façade handles.
     pub fn set_game_event_firing(&mut self, firing: Option<EventFiring>) {
         if let Some(ref firing) = firing {
+            firing.notify_client_join(self);
             self.note_firing_levels(firing);
         }
         self.game_event = firing.map(Box::new);
@@ -3200,14 +3209,7 @@ impl NativeJar {
         {
             return Ok(ListenerRun::default());
         }
-        // A client command registration is fired once per join (Fabric's
-        // `ClientPacketListenerMixin.onGameJoin` makes a fresh dispatcher first). The host keys
-        // the client's dispatcher by side, so a second join's listeners would see the first
-        // join's tree: the join is counted (r22 second read B8).
-        if listener.shape == Some(Shape::ClientCommands) && !firing.client_join_noted {
-            firing.client_join_noted = true;
-            host.note_client_join();
-        }
+        firing.notify_client_join(host);
         let event_args = match listener.shape {
             Some(shape) => fabric_arguments(shape, firing)?,
             None => vec![firing.event_object(&listener.source)],
@@ -3533,6 +3535,25 @@ mod tests {
             bus_event("net/minecraftforge/event/RegisterCommandsEvent"),
             Some((GameEvent::RegisterCommands, EventLoader::Forge))
         );
+    }
+
+    #[test]
+    fn installed_join_snapshots_count_once_per_connection_and_host() {
+        let mut hosts = [StdHost::new(), StdHost::new()];
+        for expected in 0..3 {
+            let join = EventFiring::new(
+                GameEvent::ClientJoin,
+                Arc::new(EventFacade::default()),
+                EventContext::default(),
+            );
+            for host in &mut hosts {
+                for _ in 0..2 {
+                    host.set_game_event_firing(Some(join.clone()));
+                    host.set_game_event_firing(None);
+                    assert_eq!(host.unknown_host_call_count(), expected);
+                }
+            }
+        }
     }
 
     #[test]

@@ -838,18 +838,23 @@ pub const SECOND_CLIENT_JOIN: &str =
     "second client join in one session: per-connection identity not yet verified";
 
 impl crate::runtime::StdHost {
-    /// A client joined a world (a `ClientCommandRegistrationCallback` firing, or an embedder's
-    /// join): every join after the first is counted once, under [`SECOND_CLIENT_JOIN`], and
-    /// starts the client's command tree anew, as Fabric's new dispatcher does. Its listeners
-    /// still run as usual.
+    /// Record one accepted play login for an owner that does not dispatch Java JOIN.
+    /// Owners dispatching JOIN use that firing's `notify_client_join` instead, including
+    /// hosts without listeners. A level change or player clone never begins a connection.
     pub fn note_client_join(&mut self) {
-        self.client_joins = self.client_joins.saturating_add(1);
-        if self.client_joins > 1 {
+        self.note_client_connection(&std::sync::Arc::new(()));
+    }
+
+    pub(crate) fn note_client_connection(&mut self, token: &std::sync::Arc<()>) {
+        if let Some(previous) = &self.last_client_join {
+            if std::sync::Arc::ptr_eq(previous, token) {
+                return;
+            }
             self.note_unknown_game_hook(SECOND_CLIENT_JOIN);
-            // Fabric builds a new client dispatcher on every login: the next client
-            // registration starts a new tree (re-review MA4).
-            self.brigadier.new_client_connection();
         }
+        self.last_client_join = Some(token.clone());
+        // Fabric creates a new dispatcher at login, before any registration callback.
+        self.brigadier.new_client_connection();
     }
 
     /// The running server stopped: forget what this host knew of it, so the next server (in a

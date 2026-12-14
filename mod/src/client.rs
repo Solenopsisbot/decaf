@@ -409,6 +409,14 @@ impl State {
         self.forget_client_sound_streams();
     }
 
+    // We do not dispatch Java JOIN here. When we do, replace the standalone notification
+    // with one shared JOIN firing's notify_client_join for every jar before dispatch.
+    pub(crate) fn player_logged_in(&mut self) {
+        for jar in &mut self.jars {
+            jar.host.note_client_join();
+        }
+    }
+
     pub(crate) fn player_logged_out(&mut self) {
         self.forget_menu_screen();
         for jar in &mut self.jars {
