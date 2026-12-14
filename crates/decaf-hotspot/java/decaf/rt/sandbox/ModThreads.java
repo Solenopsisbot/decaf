@@ -16,7 +16,9 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.TreeSet;
-import java.util.WeakHashMap;
+import java.util.HashMap;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
@@ -114,7 +116,7 @@ public final class ModThreads {
     private static final long DRAIN_POLL_MS = 2L;
     private static final long DEFAULT_NATIVE_DRAIN_MS = 250L;
 
-    /** Shared lock guarding WeakHashMaps and per-session registries. Never held across JNI. */
+    /** Shared lock guarding WeakIdentityMaps and per-session registries. Never held across JNI. */
     private static final Object STATE_LOCK = new Object();
 
     // ---- Session state ----------------------------------------------------------------------
@@ -135,14 +137,65 @@ public final class ModThreads {
 
     // ---- Identity & metadata tables (guarded by STATE_LOCK) ---------------------------------
 
-    private static final WeakHashMap<Thread, Boolean> LOGICAL_DAEMON = new WeakHashMap<>();
-    private static final WeakHashMap<Thread, Boolean> EXPLICIT_NAME = new WeakHashMap<>();
-    private static final WeakHashMap<Thread, ThreadTag> THREAD_TAGS = new WeakHashMap<>();
-    private static final WeakHashMap<Thread, Thread.UncaughtExceptionHandler> MOD_UEH =
-            new WeakHashMap<>();
-    private static final WeakHashMap<ThreadFactory, ThreadFactory> UNWRAPPED_FACTORIES =
-            new WeakHashMap<>();
-    private static final WeakHashMap<Thread, Boolean> COMMON_POOL_WORKERS = new WeakHashMap<>();
+    // Hooks run even between a subclass's super() and its field initializers. No map
+    // operation may invoke a key's virtual hashCode or equals, including queue removal.
+    static final class WeakIdentityMap<K, V> {
+        private static final class Key<K> extends WeakReference<K> {
+            final int hash;
+            Key(K key, ReferenceQueue<K> queue) {
+                super(key, queue);
+                hash = System.identityHashCode(key);
+            }
+            @Override public int hashCode() { return hash; }
+            @Override public boolean equals(Object other) {
+                if (other == this) return true;
+                K key = get();
+                return key != null && other instanceof Key<?> k && key == k.get();
+            }
+        }
+
+        private final HashMap<Key<K>, V> entries = new HashMap<>();
+        private final ReferenceQueue<K> dead = new ReferenceQueue<>();
+
+        private void drain() {
+            for (var key = dead.poll(); key != null; key = dead.poll()) entries.remove(key);
+        }
+        V get(K key) {
+            drain();
+            return entries.get(new Key<>(key, null));
+        }
+        boolean containsKey(K key) { return get(key) != null; }
+        void put(K key, V value) {
+            drain();
+            entries.put(new Key<>(key, dead), value);
+        }
+        void remove(K key) {
+            drain();
+            entries.remove(new Key<>(key, null));
+        }
+        void clear() {
+            entries.clear();
+            drain();
+        }
+        List<K> keys() {
+            drain();
+            List<K> live = new ArrayList<>();
+            for (Key<K> key : entries.keySet()) {
+                K k = key.get();
+                if (k != null) live.add(k);
+            }
+            return live;
+        }
+    }
+
+    private static final WeakIdentityMap<Thread, Boolean> LOGICAL_DAEMON = new WeakIdentityMap<>();
+    private static final WeakIdentityMap<Thread, Boolean> EXPLICIT_NAME = new WeakIdentityMap<>();
+    private static final WeakIdentityMap<Thread, ThreadTag> THREAD_TAGS = new WeakIdentityMap<>();
+    private static final WeakIdentityMap<Thread, Thread.UncaughtExceptionHandler> MOD_UEH =
+            new WeakIdentityMap<>();
+    private static final WeakIdentityMap<ThreadFactory, ThreadFactory> UNWRAPPED_FACTORIES =
+            new WeakIdentityMap<>();
+    private static final WeakIdentityMap<Thread, Boolean> COMMON_POOL_WORKERS = new WeakIdentityMap<>();
 
     // ---- Active-session tracked threads, tasks, pools, and futures (guarded by STATE_LOCK) --
 
@@ -152,14 +205,14 @@ public final class ModThreads {
     private static final List<TrackedScheduledTask> SESSION_SCHEDULED_TASKS = new ArrayList<>();
 
     /** Future/CompletableFuture -> TrackedTask metadata (identity-keyed). */
-    private static final WeakHashMap<Object, TrackedTask> FUTURE_TASKS = new WeakHashMap<>();
+    private static final WeakIdentityMap<Object, TrackedTask> FUTURE_TASKS = new WeakIdentityMap<>();
     /** Thread -> SupervisedThread record for raw mod threads. */
-    private static final WeakHashMap<Thread, SupervisedThread> THREAD_RECORDS = new WeakHashMap<>();
+    private static final WeakIdentityMap<Thread, SupervisedThread> THREAD_RECORDS = new WeakIdentityMap<>();
     /** Latch -> list of tasks/threads whose completion releases that latch (for await tracking). */
-    private static final WeakHashMap<CountDownLatch, List<TrackedTask>> LATCH_TASKS =
-            new WeakHashMap<>();
+    private static final WeakIdentityMap<CountDownLatch, List<TrackedTask>> LATCH_TASKS =
+            new WeakIdentityMap<>();
     /** Pool -> SupervisedPool metadata. */
-    private static final WeakHashMap<Object, SupervisedPool> POOL_RECORDS = new WeakHashMap<>();
+    private static final WeakIdentityMap<Object, SupervisedPool> POOL_RECORDS = new WeakIdentityMap<>();
 
     // ---- Attribution tables (M2, M12', M13', m17, m20) --------------------------------------
 
@@ -342,7 +395,7 @@ public final class ModThreads {
         final boolean isForkJoin;
         final boolean unbounded;
         final boolean saturable;
-        final Set<Thread> workers = Collections.newSetFromMap(new WeakHashMap<>());
+        final WeakIdentityMap<Thread, Boolean> workers = new WeakIdentityMap<>();
         final List<TrackedTask> submittedTasks = new ArrayList<>();
         volatile boolean shutdownCalled;
 
@@ -429,6 +482,7 @@ public final class ModThreads {
             // Register dispatch thread's logical daemon flag as false (m8).
             LOGICAL_DAEMON.put(cur, Boolean.FALSE);
             EXPLICIT_NAME.remove(cur);
+            MOD_UEH.remove(cur);
 
             SESSION_THREADS.clear();
             SESSION_POOLS.clear();
@@ -444,6 +498,20 @@ public final class ModThreads {
         COUNTED_FUTURE_POLLS.clear();
         DISPATCH_CONTEXT.get().clear();
         JAVA_TASK_WINDOWS.get().clear();
+    }
+
+    /** Invalidate both explicit and inferred dispatch identity before Bridge restores the name.
+     * Keep worker tags until their late diagnostics have been routed to the original ledger. */
+    public static void clearDispatch(Thread thread) {
+        synchronized (STATE_LOCK) {
+            if (thread == null || dispatchThread != thread) return;
+            EXPLICIT_NAME.remove(thread);
+            MOD_UEH.remove(thread);
+            LOGICAL_DAEMON.remove(thread);
+            dispatchThread = null;
+            currentSessionId = 0;
+            sessionDefaultUeh = null;
+        }
     }
 
     // ---- Attribution registry & dispatch context (M2, M12', M13', m10, m17, m20) ------------
@@ -743,20 +811,15 @@ public final class ModThreads {
      */
     public static String getName(Thread t) {
         if (t == null) throw new NullPointerException("Cannot invoke \"java.lang.Thread.getName()\" because \"this\" is null");
-        boolean explicit;
-        boolean isCommonWorker;
+        boolean active = isSessionActiveNative();
         synchronized (STATE_LOCK) {
-            explicit = Boolean.TRUE.equals(EXPLICIT_NAME.get(t));
-            isCommonWorker = Boolean.TRUE.equals(COMMON_POOL_WORKERS.get(t));
-        }
-        if (explicit && !isCommonWorker) {
-            return t.getName();
-        }
-        // B1/M1 (Stage 0 follow-up review): exact only on a Fabric server-role launch; a
-        // client ("Render thread"), NeoForge (modloading-worker-N) or any session that never
-        // said its side counts (fail closed, decaf.rt.Bridge#dispatchNameIsExact).
-        if (t == dispatchThread && decaf.rt.Bridge.dispatchNameIsExact(t) && isSessionActiveNative()) {
-            return t.getName();
+            // Read under the same lock as clearDispatch. A concurrent close cannot restore
+            // the host's name between our check and the read, even after a mod rename.
+            if (active && currentSessionId != 0 && !COMMON_POOL_WORKERS.containsKey(t)
+                    && (EXPLICIT_NAME.containsKey(t)
+                        || (t == dispatchThread && decaf.rt.Bridge.dispatchNameIsExact(t)))) {
+                return t.getName();
+            }
         }
         return countStringPlaceholder("java/lang/Thread", "getName", "()Ljava/lang/String;");
     }
@@ -765,11 +828,12 @@ public final class ModThreads {
     public static void setName(Thread t, String name) {
         if (t == null) throw new NullPointerException("Cannot invoke \"java.lang.Thread.setName(String)\" because \"this\" is null");
         if (name == null) throw new NullPointerException("name cannot be null");
+        boolean active = isSessionActiveNative();
         boolean allowed;
         synchronized (STATE_LOCK) {
             ThreadTag tag = THREAD_TAGS.get(t);
             boolean isCommonWorker = Boolean.TRUE.equals(COMMON_POOL_WORKERS.get(t));
-            allowed = !isCommonWorker && (t == dispatchThread
+            allowed = active && currentSessionId != 0 && !isCommonWorker && (t == dispatchThread
                     || (tag != null && tag.sessionId == currentSessionId));
             if (allowed) {
                 t.setName(name);
@@ -805,12 +869,8 @@ public final class ModThreads {
             explicit = MOD_UEH.get(t);
             isCommonWorker = Boolean.TRUE.equals(COMMON_POOL_WORKERS.get(t));
         }
-        if (explicit != null) {
-            return explicit;
-        }
-        if (t.getState() == Thread.State.TERMINATED) {
-            return null;
-        }
+        if (t.getThreadGroup() == null) return null; // terminated, even with a cached handler
+        if (explicit != null) return explicit;
         if (isCommonWorker) {
             return (Thread.UncaughtExceptionHandler) Boundary.counted(
                     "java/lang/Thread", "getUncaughtExceptionHandler",
@@ -823,17 +883,18 @@ public final class ModThreads {
     /** {@code Thread#setUncaughtExceptionHandler(UEH)} model. */
     public static void setUncaughtExceptionHandler(Thread t, Thread.UncaughtExceptionHandler h) {
         if (t == null) throw new NullPointerException();
+        // Dispatch exceptions return through JNI. Keep the mod handler in the session
+        // model only, never on the persistent JVM attachment.
+        boolean active = isSessionActiveNative();
         synchronized (STATE_LOCK) {
-            if (h == null) {
-                MOD_UEH.remove(t);
-            } else {
-                MOD_UEH.put(t, h);
+            if (active && currentSessionId != 0) {
+                if (h == null) MOD_UEH.remove(t);
+                else MOD_UEH.put(t, h);
+                return;
             }
         }
-        if (t == dispatchThread) {
-            // Dispatch thread isn't wrapped by a mod-worker UEH, so install directly.
-            t.setUncaughtExceptionHandler(h);
-        }
+        countThreadProtocol("java/lang/Thread", "setUncaughtExceptionHandler",
+                "(Ljava/lang/Thread$UncaughtExceptionHandler;)V");
     }
 
     /** Launch-scoped {@code Thread.setDefaultUncaughtExceptionHandler} (never mutates JVM global). */
@@ -1235,7 +1296,7 @@ public final class ModThreads {
                     }
                     THREAD_TAGS.put(t, tag);
                     if (ownerPool != null) {
-                        ownerPool.workers.add(t);
+                        ownerPool.workers.put(t, Boolean.TRUE);
                     }
                 }
                 t.setUncaughtExceptionHandler(makeWorkerUeh(tag));
@@ -1255,7 +1316,8 @@ public final class ModThreads {
     public static ThreadFactory unwrapFactory(ThreadFactory f) {
         if (f == null) return null;
         synchronized (STATE_LOCK) {
-            return UNWRAPPED_FACTORIES.getOrDefault(f, f);
+            ThreadFactory delegate = UNWRAPPED_FACTORIES.get(f);
+            return delegate == null ? f : delegate;
         }
     }
 
@@ -1266,11 +1328,11 @@ public final class ModThreads {
     public static ForkJoinPool launchCommonPool() {
         ForkJoinPool pool = launchCommonPool;
         if (pool != null && !pool.isShutdown()) return pool;
+        int procs = Math.max(1, modelledProcessorsNative());
         synchronized (STATE_LOCK) {
             if (launchCommonPool != null && !launchCommonPool.isShutdown()) {
                 return launchCommonPool;
             }
-            int procs = Math.max(1, modelledProcessorsNative());
             int parallelism = Math.max(1, procs - 1);
             long sid = currentSessionId;
             Origin origin = resolveOrigin(null);
@@ -1286,7 +1348,7 @@ public final class ModThreads {
                     COMMON_POOL_WORKERS.put(w, Boolean.TRUE);
                     THREAD_TAGS.put(w, tag);
                     if (holder[0] != null) {
-                        holder[0].workers.add(w);
+                        holder[0].workers.put(w, Boolean.TRUE);
                     }
                 }
                 w.setUncaughtExceptionHandler(makeWorkerUeh(tag));
@@ -1686,7 +1748,7 @@ public final class ModThreads {
     private static boolean poolWorkersSettled(SupervisedPool sp) {
         List<Thread> workers;
         synchronized (STATE_LOCK) {
-            workers = new ArrayList<>(sp.workers);
+            workers = sp.workers.keys();
         }
         for (Thread w : workers) {
             Thread.State state = w.getState();

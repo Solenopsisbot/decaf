@@ -40,9 +40,8 @@ public final class Driver {
         if (current.getUncaughtExceptionHandler() != current.getThreadGroup()) {
             current.setUncaughtExceptionHandler(null);
         }
-        // The name is not reset here: Bridge.bindDispatchThread names the thread at every
-        // session open, and a mod's setName on the running dispatch thread is counted without
-        // renaming it (Models), so a rename here could never fire (m3 of the follow-up review).
+        // Bridge owns the dispatch name across bind and clear. Preserve any explicit
+        // mod rename until the active session ends.
     }
 
     /**

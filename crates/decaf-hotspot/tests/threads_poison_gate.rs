@@ -14,7 +14,8 @@
 
 use decaf_hotspot::threads_test_support as s1;
 use decaf_hotspot::vm::{Vm, VmConfig};
-use jni::objects::JString;
+use jni::objects::{JString, JValue};
+use std::process::Command;
 use std::time::Duration;
 
 const PROBE: &str = r#"package decaf.rt.sandbox;
@@ -32,8 +33,14 @@ public final class PoisonGateProbe {
     private static final CountDownLatch LATE_WORK_DONE = new CountDownLatch(1);
     private static volatile Thread savedDispatch;
 
-    public static String startSession1() throws Exception {
+    public static String startSession1(String jar, String facts) throws Exception {
+        decaf.rt.Driver.open(new String[] {jar}, facts);
+        Class<?> access = Class.forName("probe.Access", true, decaf.rt.Driver.loader);
+        var read = access.getMethod("read", Thread.class);
+        var write = access.getMethod("write", Thread.class, String.class);
         savedDispatch = Thread.currentThread();
+        write.invoke(null, savedDispatch, "explicit-dispatch");
+        if (!"explicit-dispatch".equals(read.invoke(null, savedDispatch))) return "rename lost";
         ModThreads.pushDispatchOrigin("poison-mod", "main");
         try {
             // 1. Poll-only future: runs and finishes immediately, but caller only calls isDone/state.
@@ -63,12 +70,16 @@ public final class PoisonGateProbe {
                 try {
                     // m18: reading dispatch thread's name across close MUST count into Session 1.
                     try {
-                        ModThreads.getName(savedDispatch);
-                    } catch (Refused ignored) {
-                        // Expected: String placeholder throws Refused.alreadyCounted after counting.
+                        read.invoke(null, savedDispatch);
+                        throw new AssertionError("post-close read leaked the host name");
+                    } catch (java.lang.reflect.InvocationTargetException e) {
+                        if (!(e.getCause() instanceof Refused)) throw new AssertionError(e);
                     }
+                    write.invoke(null, savedDispatch, "late-rename");
                     // Late refusal after close_with_host MUST land in Session 1 late_events.
                     throw new Refused("late-worker-refusal");
+                } catch (ReflectiveOperationException e) {
+                    throw new AssertionError(e);
                 } catch (Refused ignored) {
                     // Caught to let worker exit cleanly after logging into Session 1's durable ledger.
                 } finally {
@@ -86,8 +97,10 @@ public final class PoisonGateProbe {
     }
 
     public static boolean releaseLateWorkerAndWait() throws Exception {
+        String restored = savedDispatch.getName();
         POST_CLOSE_RELEASE.countDown();
-        return LATE_WORK_DONE.await(5, TimeUnit.SECONDS);
+        return LATE_WORK_DONE.await(5, TimeUnit.SECONDS) && restored.equals(savedDispatch.getName())
+                && !restored.equals("explicit-dispatch");
     }
 }
 "#;
@@ -95,6 +108,36 @@ public final class PoisonGateProbe {
 #[test]
 fn unjoined_and_poll_only_threads_poison_jvm_and_route_late_events_to_session1() {
     let tmp = tempfile::tempdir().unwrap();
+    // Exercise the production name rewrites on the late worker, not a direct model call.
+    let src = tmp.path().join("Access.java");
+    let jar = tmp.path().join("access.jar");
+    let facts = tmp.path().join("empty.facts");
+    std::fs::write(&facts, "").unwrap();
+    std::fs::write(
+        &src,
+        r#"package probe;
+public class Access {
+    public static String read(Thread t) { return t.getName(); }
+    public static void write(Thread t, String name) { t.setName(name); }
+}"#,
+    )
+    .unwrap();
+    let compile = Command::new("javac")
+        .args(["--release", "25", "-d"])
+        .arg(tmp.path())
+        .arg(src)
+        .status()
+        .unwrap();
+    assert!(compile.success());
+    let package = Command::new("jar")
+        .arg("cf")
+        .arg(&jar)
+        .arg("-C")
+        .arg(tmp.path())
+        .arg("probe")
+        .status()
+        .unwrap();
+    assert!(package.success());
     let classes =
         s1::compile_runtime_with_probe(tmp.path(), "decaf/rt/sandbox/PoisonGateProbe.java", PROBE);
     let mut config = VmConfig::from_env(&classes.to_string_lossy()).unwrap();
@@ -113,12 +156,14 @@ fn unjoined_and_poll_only_threads_poison_jvm_and_route_late_events_to_session1()
         let (session1_id, poison_reason) = s1::scope(&mut env, |env| {
             let _inst = s1::try_install_empty()?;
             let sid = s1::active_session_id();
+            let jar = env.new_string(jar.to_string_lossy()).unwrap();
+            let facts = env.new_string(facts.to_string_lossy()).unwrap();
             let res = env
                 .call_static_method(
                     "decaf/rt/sandbox/PoisonGateProbe",
                     "startSession1",
-                    "()Ljava/lang/String;",
-                    &[],
+                    "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&jar), JValue::Object(&facts)],
                 )
                 .and_then(|v| v.l())
                 .map_err(|_| s1::java_error(env))?;
@@ -185,6 +230,11 @@ fn unjoined_and_poll_only_threads_poison_jvm_and_route_late_events_to_session1()
                 .reason
                 .contains("java/lang/Thread#getName()Ljava/lang/String;")),
             "Session 1 late_events must record post-close dispatch getName() count (m18), got: {late:?}"
+        );
+
+        assert!(
+            late.iter().any(|e| e.reason.contains("Thread#setName")),
+            "late rename must be counted"
         );
 
         // Attempting to open Session 2 must be refused by the grace-free poison gate.

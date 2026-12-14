@@ -222,6 +222,7 @@ public final class Bridge {
     /** Called by Rust on session close / drop; restores the dispatch thread's actual previous name. */
     static void clearDispatchThread() {
         Thread prev = dispatchThread;
+        if (prev != null) decaf.rt.sandbox.ModThreads.clearDispatch(prev);
         String saved = savedDispatchName;
         dispatchThread = null;
         savedDispatchName = null;

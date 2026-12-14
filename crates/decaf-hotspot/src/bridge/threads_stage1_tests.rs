@@ -106,6 +106,34 @@ public final class IdentityMod {
         }
     }
 
+    static final class EqualThread extends Thread {
+        static int callbacks;
+        private final String initialized = new String("ready");
+        @Override public int hashCode() { callbacks++; return initialized.length(); }
+        @Override public boolean equals(Object other) { callbacks++; return other instanceof EqualThread; }
+    }
+
+    public static boolean independentMetadata() {
+        Thread a = new EqualThread();
+        Thread b = new EqualThread();
+        if (EqualThread.callbacks != 0) throw new AssertionError("virtual call from Thread constructor");
+        Thread.UncaughtExceptionHandler handler = (t, e) -> {};
+        a.setDaemon(true);
+        a.setName("named");
+        a.setUncaughtExceptionHandler(handler);
+        return a.isDaemon() && !b.isDaemon() && a.getName().equals("named")
+                && a.getUncaughtExceptionHandler() == handler
+                && b.getUncaughtExceptionHandler() != handler && EqualThread.callbacks == 0;
+    }
+
+    public static boolean handler(boolean install) {
+        Thread t = Thread.currentThread();
+        if (!install) return t.getUncaughtExceptionHandler() instanceof ThreadGroup;
+        Thread.UncaughtExceptionHandler handler = (thread, error) -> {};
+        t.setUncaughtExceptionHandler(handler);
+        return t.getUncaughtExceptionHandler() == handler;
+    }
+
     public static boolean dispatchIsDaemon() {
         return Thread.currentThread().isDaemon();
     }
@@ -266,6 +294,17 @@ public final class Stage1Probe {
         if (!cond) throw new AssertionError(msg);
     }
 
+    public static String checkHandler(String jar, String facts, boolean install) throws Exception {
+        Driver.open(new String[] { jar }, facts);
+        Class<?> mod = Class.forName("testmod.IdentityMod", true, Driver.loader);
+        check((boolean) mod.getMethod("handler", boolean.class).invoke(null, install),
+                "rewritten handler crossed a session boundary");
+        check(Thread.currentThread().getUncaughtExceptionHandler() instanceof ThreadGroup,
+                "mod handler escaped onto the host attachment");
+        check(Counted.total() == 0, "handler probe must be exact");
+        return "OK";
+    }
+
     /** 1. Identity & 16-path toString fingerprint tests via rewritten ModClassLoader classes. */
     public static String testIdentityAndToString(String identityJar, String factsPath) throws Exception {
         Driver.open(new String[] { identityJar }, factsPath);
@@ -274,6 +313,9 @@ public final class Stage1Probe {
         decaf.rt.Bridge.setDispatchSide("SERVER");
         Class<?> mod = Class.forName("testmod.IdentityMod", true, Driver.loader);
 
+        check((boolean) mod.getMethod("independentMetadata").invoke(null),
+                "distinct equal threads shared metadata or called virtual methods");
+        check(Counted.total() == 0, "identity probe must be exact");
         // Exact dispatch identity (M23, m8, m18)
         check(!(boolean) mod.getMethod("dispatchIsDaemon").invoke(null), "dispatch isDaemon must be false");
         check("main".equals(mod.getMethod("dispatchName").invoke(null)), "dispatch getName must be main");
@@ -349,8 +391,24 @@ public final class Stage1Probe {
         return "OK";
     }
 
+    /** A synchronous dependent sees the outcome before join's epilogue wait can hide a late write. */
+    private static void checkCompletionOrder() throws Exception {
+        AtomicReference<Runnable> deferred = new AtomicReference<>();
+        CompletableFuture<Integer> pending =
+                ModThreads.supplyAsyncForTest(() -> 42, deferred::set, "mod/m8/Main");
+        Method lookup = ModThreads.class.getDeclaredMethod("lookupFutureTask", Object.class);
+        lookup.setAccessible(true);
+        ModThreads.TrackedTask task = (ModThreads.TrackedTask) lookup.invoke(null, pending);
+        check(task != null && !pending.isDone(), "expected a tracked, deferred task");
+        CompletableFuture<Boolean> observed = pending.thenApply(v -> task.outcome.get() != null);
+        deferred.get().run();
+        check(observed.join(), "M8: dependent saw completed future before TaskOutcome");
+        ModThreads.cfJoinForTest(pending);
+    }
+
     /** 2. M8: 200-iteration tight join-before-epilogue probe. */
-    public static String testJoinBeforeEpilogueM8() {
+    public static String testJoinBeforeEpilogueM8() throws Exception {
+        checkCompletionOrder();
         ModThreads.pushDispatchOrigin("m8-mod", "main");
         ThreadPoolExecutor pool = ModThreads.newSupervisedPoolForTest(
                 2, 2, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
@@ -675,6 +733,35 @@ public final class Stage1Probe {
         }
     }
 
+    // The standalone fixture has no Mixin jars. In the full gate, require the actual
+    // service so a missing delegation in findClass cannot pass the helper-only test.
+    private static Class<?> initializePlugin(String name) throws Exception {
+        if (!Boolean.getBoolean("decaf.test.mixin.service")) {
+            return ModThreads.loadPluginClass(name, true, Driver.loader);
+        }
+        Class<?> service = Class.forName("decaf.rt.mixin.impl.Service");
+        var loader = service.getDeclaredField("loader");
+        var owners = service.getDeclaredField("owners");
+        loader.setAccessible(true);
+        owners.setAccessible(true);
+        Object previousLoader = loader.get(null);
+        Object previousOwners = owners.get(null);
+        try {
+            loader.set(null, Driver.loader);
+            owners.set(null, new decaf.rt.mixin.Weaving.Owners() {
+                public int owner(String binary) {
+                    return name.equals(binary) ? decaf.rt.mixin.Weaving.MOD : decaf.rt.mixin.Weaving.ABSENT;
+                }
+                public boolean isLoaded(String binary) { return false; }
+            });
+            return (Class<?>) service.getMethod("findClass", String.class, boolean.class)
+                    .invoke(service.getConstructor().newInstance(), name, true);
+        } finally {
+            owners.set(null, previousOwners);
+            loader.set(null, previousLoader);
+        }
+    }
+
     /** 5. B3, M12', M13', m17, m20 attribution-set, shared-JiJ, @MixinMerged & Mixin plugin tests. */
     public static String testAttributionAndPlugins(String pluginJar, String targetJar, String factsPath) throws Exception {
         // 5a. Single-parent library L invoked by Mod A refuses while Mod B is in its own refusal window.
@@ -729,14 +816,14 @@ public final class Stage1Probe {
         ModThreads.registerClassOwners("com/example/mixinmod/InjectedMixin", new String[] { "mixinmod" });
         Driver.open(new String[] { pluginJar, targetJar }, factsPath);
 
-        // Load the plugin exactly as Service.findClass does (it delegates to loadPluginClass):
+        // The full gate calls Service.findClass, which delegates to loadPluginClass:
         // the plugin origin is pushed BEFORE Class.forName initializes AbstractSharedPlugin.<clinit>.
         // Reverting the push inside loadPluginClass leaves the <clinit> thread unattributed.
         // resolveOrigin never answers empty (an unset context is <unknown-origin>, m10): the
         // precondition is that nothing on this thread already attributes to pluginmod1.
         check(!ModThreads.resolveOrigin(null).modIds().contains("pluginmod1"),
                 "M12' precondition: pluginmod1 already attributed: " + ModThreads.resolveOrigin(null));
-        Class<?> p1Cls = ModThreads.loadPluginClass("pluginmod1.Mod1Plugin", true, Driver.loader);
+        Class<?> p1Cls = initializePlugin("pluginmod1.Mod1Plugin");
         Class<?> baseCls = Class.forName("pluginlib.AbstractSharedPlugin", false, Driver.loader);
         Thread clinitThread = (Thread) baseCls.getField("clinitThread").get(null);
         ModThreads.ThreadTag clinitTag;
@@ -779,7 +866,7 @@ public final class Stage1Probe {
             var field = ModThreads.class.getDeclaredField("THREAD_TAGS");
             field.setAccessible(true);
             @SuppressWarnings("unchecked")
-            var map = (java.util.WeakHashMap<Thread, ModThreads.ThreadTag>) field.get(null);
+            var map = (ModThreads.WeakIdentityMap<Thread, ModThreads.ThreadTag>) field.get(null);
             return map.get(t);
         } catch (Exception e) {
             throw new RuntimeException(e);
@@ -806,6 +893,10 @@ public final class Stage1Probe {
             ModThreads.joinForTest(uehWorker);
             check(ModThreads.getUncaughtExceptionHandler(uehWorker) == null,
                     "terminated unset UEH must return null");
+
+            ModThreads.setUncaughtExceptionHandler(uehWorker, (t, e) -> {});
+            check(ModThreads.getUncaughtExceptionHandler(uehWorker) == null,
+                    "terminated thread must not expose cached handler");
 
             // getThreadFactory identity
             ThreadFactory origFactory = r -> new Thread(r, "orig-f");
@@ -966,7 +1057,24 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
     std::fs::write(&empty_facts, "").unwrap();
 
     use decaf_hotspot::vm::{Vm, VmConfig};
-    let mut config = VmConfig::from_env(&classes.to_string_lossy()).unwrap();
+    let mut class_path = vec![classes];
+    let require_mixin = std::env::var_os("DECAF_REQUIRE_MIXIN").is_some();
+    if require_mixin {
+        // build.sh supplies the compiled Mixin implementation and its libraries.
+        // Keep the fixture's own classes first and the game shims off its class path.
+        let cp = std::env::var_os("DECAF_FABRIC_CP").expect("source scripts/build.sh first");
+        class_path.extend(
+            std::env::split_paths(&cp)
+                .filter(|p| !p.as_os_str().is_empty() && !p.ends_with("shims-fabric.jar")),
+        );
+    }
+    let cp = std::env::join_paths(class_path).unwrap();
+    let mut config = VmConfig::from_env(cp.to_str().unwrap()).unwrap();
+    if require_mixin {
+        config
+            .options
+            .push("-Ddecaf.test.mixin.service=true".into());
+    }
     config
         .options
         .push("--enable-native-access=ALL-UNNAMED".into());
@@ -980,8 +1088,7 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
     let result = super::scope(&mut env, |env| -> Result<(), String> {
         crate::sandbox::register(env)?;
         crate::mixin::register(env)?;
-        let _inst = try_install(State::try_new(StdHost::new(), Facts::default())?)?;
-        let sid = active_session_id();
+        let first = try_install(State::try_new(StdHost::new(), Facts::default())?)?;
 
         let call_probe = |env: &mut jni::JNIEnv<'_>,
                           method: &str,
@@ -1005,6 +1112,25 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
         let j_facts = env
             .new_string(empty_facts.to_string_lossy().as_ref())
             .unwrap();
+        let check_handler = |env: &mut jni::JNIEnv<'_>, install| {
+            call_probe(
+                env,
+                "checkHandler",
+                "(Ljava/lang/String;Ljava/lang/String;Z)Ljava/lang/String;",
+                &[
+                    JValue::Object(&j_id_jar),
+                    JValue::Object(&j_facts),
+                    JValue::Bool(install),
+                ],
+            )
+        };
+        assert_eq!(check_handler(env, 1)?, "OK");
+        drop(first);
+        // Two installs on one attachment within one scope. A full scope cycle has a
+        // separate teardown path and is tested in threads_session_reuse.
+        let _inst = try_install(State::try_new(StdHost::new(), Facts::default())?)?;
+        let sid = active_session_id();
+        assert_eq!(check_handler(env, 0)?, "OK");
         let r1 = call_probe(
             env,
             "testIdentityAndToString",
