@@ -304,7 +304,7 @@ public final class Tweaks {
     static {
         try {
             var lookup = MethodHandles.lookup();
-            COUNTED = lookup.findStatic(Boundary.class, "counted",
+            COUNTED = lookup.findStatic(Tweaks.class, "answer",
                     MethodType.methodType(Object.class, String.class, String.class, String.class, Class.class));
             LACKS = lookup.findStatic(Tweaks.class, "lacks", MethodType.methodType(boolean.class, Object.class, String.class));
             REFUSE_LACKING = lookup.findStatic(Tweaks.class, "refuseLacking",
@@ -322,12 +322,21 @@ public final class Tweaks {
      */
     public static CallSite counted(MethodHandles.Lookup caller, String ignored, MethodType type,
             String owner, String name, String desc) {
-        // Boundary.counted answers a primitive result boxed (a zero), a reference one with a
-        // placeholder or null; asType unboxes, or drops the answer for a void site.
         Class<?> result = type.returnType();
-        MethodHandle answer = MethodHandles.insertArguments(COUNTED, 0, owner, name, desc,
-                result == void.class ? Object.class : result).asType(MethodType.methodType(result));
+        MethodHandle answer = MethodHandles.insertArguments(COUNTED, 0, owner, name, desc, result)
+                .asType(MethodType.methodType(result));
         return new ConstantCallSite(MethodHandles.dropArguments(answer, 0, type.parameterList()));
+    }
+
+    private static Object answer(String owner, String name, String desc, Class<?> result) {
+        // Field keys include a ':' separator. The host cannot infer a reference result from
+        // ":L..." or ":[..." as it can from a JVM method descriptor. Use the site's actual
+        // return type here. A put has a void result even when the field holds a reference.
+        if (desc.startsWith(":") && !result.isPrimitive()) {
+            Boundary.count(owner, name, desc);
+            return decaf.rt.Placeholders.forCall(result, owner, name, desc);
+        }
+        return Boundary.counted(owner, name, desc, result);
     }
 
     /**

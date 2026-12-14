@@ -368,7 +368,13 @@ A file Knot would not read refuses the launch by name, as Knot does. The table's
 
 A site that no row changes is left alone. Real Fabric fails it the same way.
 
-`tests/class_tweakers.rs` runs each case with the tweaker and again without it. The second run is the behaviour before r22: the raw error, or, for a caught error and for `values()`, a clean run nothing counted.
+For a field read, the diagnostic key uses `owner#name:descriptor`. The leading colon in the descriptor passed to the host prevents it from identifying a reference return. `Tweaks` therefore uses the call site's return type to request a placeholder after counting the read. If the type cannot carry a placeholder, as with a string, enum or array, the call refuses at return. A write has a void result even for a reference field.
+
+`tests/class_tweakers.rs` generates the facts and shim jar together with `ShimGen --full`. It keeps the small fixture bodies for `Entity` and `Item` so constructor and method stubs cannot mask a spurious count. Each scenario runs with and without the tweaker. The tests check the counted members, the total number of calls and the specific failure, if any. In particular:
+
+- The plain final-field write fails with `IllegalAccessError`. The tweaked write counts once. A separate readback goes through the generated getter and adds its own count.
+- The invalid protected receiver lives in a different subclass from the legal `this` and `super` calls. Both legal calls must increment the fixture counter on both runs.
+- The plain enum has exactly `A` and `B`, and reading `C` fails with `NoSuchFieldError`. With the extension, `A` and `B` remain usable. Reading `C` or calling `values()` counts and refuses the unsupported result.
 
 Over the settled 198, 84 mods ship a tweaker, 10,459 rows in all, every one in `official`. By kind:
 

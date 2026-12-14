@@ -6,8 +6,8 @@
 //! - `game/` is the game as Decaf's surface has it, with vanilla access: a private static
 //!   method (Jade's `GameRules.registerInteger`), a private and a final field, a protected and
 //!   a final method, a package-private class, a final class, a class without the injected
-//!   interface and an enum without the extended constant. The spike generator makes every shim
-//!   public, so the real classes are compiled over its output, as `ShimGen --full` keeps flags.
+//!   interface and an enum without the extended constant. Generate its facts and shim jar together
+//!   with `ShimGen --full`, preserving the access flags and the field accessor index.
 //! - `api/` is the game as the mod compiles against it, every tweaker row applied, as in a
 //!   Fabric development environment.
 //! - `mod.classtweaker` is the mod's tweaker (Fabric Loader 0.20.1's format), named by the
@@ -43,9 +43,9 @@ fn fixture() -> PathBuf {
 
 /// What one run of a scenario must show.
 struct Expect {
-    /// `unknown_host_calls`, sorted.
+    /// Sorted `unknown_host_calls`, exactly one execution per key.
     counted: &'static [&'static str],
-    /// Text every failure must contain, or None for a clean run.
+    /// Text the single failure must contain, or None for no failed entrypoint.
     failed: Option<&'static str>,
 }
 
@@ -65,6 +65,8 @@ const fn fails(text: &'static str) -> Expect {
 
 const REGISTER: &str = "game/Rules#registerInteger(Ljava/lang/String;I)I";
 const SLOT: &str = "game/Rules#SLOT:Ljava/lang/Object;";
+const RULES_INIT: &str = "game/Rules#<init>()V";
+const SLOT_READ: &str = "game/Rules#SLOTLjava/lang/Object;";
 const LABEL: &str = "game/Rules#label:Ljava/lang/String;";
 const TICK: &str = "game/Entity#tick()V";
 const PEEK: &str = "game/Secret#peek()I";
@@ -100,15 +102,29 @@ fn scenarios() -> Vec<(&'static str, &'static str, Expect, Expect)> {
         ),
         (
             "mutable_put",
-            "Rules.SLOT = \"x\"; KEPT = Rules.SLOT;",
+            "Rules.SLOT = \"x\";",
             clean(&[SLOT]),
+            fails("IllegalAccessError"),
+        ),
+        (
+            "mutable_readback",
+            "Rules.SLOT = \"x\"; KEPT = Rules.SLOT;",
+            clean(&[SLOT, SLOT_READ]),
             fails("IllegalAccessError"),
         ),
         (
             "private_field",
             "KEPT = new Rules().label;",
-            clean(&[LABEL]),
-            fails("IllegalAccessError"),
+            Expect {
+                counted: &[RULES_INIT, LABEL],
+                failed: Some(
+                    "unknown value from counted host call game/Rules#label:Ljava/lang/String; was used",
+                ),
+            },
+            Expect {
+                counted: &[RULES_INIT],
+                failed: Some("IllegalAccessError"),
+            },
         ),
         (
             "protected_call",
@@ -120,14 +136,14 @@ fn scenarios() -> Vec<(&'static str, &'static str, Expect, Expect)> {
         // another `Entity` only the widened, public method runs.
         (
             "protected_receiver",
-            "new Sub().other(new Entity());",
+            "new OtherSub().other(new Entity());",
             clean(&[TICK]),
             fails("VerifyError"),
         ),
         // ... and on itself it always runs: nothing to count.
         (
             "protected_own",
-            "new Sub().own(); new Sub().sup();",
+            "Sub s = new Sub(); s.own(); s.sup(); if (s.ticks != 2) throw new AssertionError();",
             clean(&[]),
             clean(&[]),
         ),
@@ -181,15 +197,32 @@ fn scenarios() -> Vec<(&'static str, &'static str, Expect, Expect)> {
         ),
         (
             "enum_constant",
-            "KEPT = Mode.C; KEPT = Mode.A;",
-            clean(&[MODE_C]),
+            "KEPT = Mode.C;",
+            Expect {
+                counted: &[MODE_C],
+                failed: Some(
+                    "unknown value from counted host call game/Mode#C:Lgame/Mode; was used",
+                ),
+            },
             fails("NoSuchFieldError"),
+        ),
+        (
+            "enum_present",
+            "if (Mode.A == null || Mode.A == Mode.B) throw new AssertionError();",
+            clean(&[]),
+            clean(&[]),
         ),
         // `values()` would miss the extended constant: a wrong answer, before r22 silent.
         (
             "enum_values",
-            "KEPT = Mode.values();",
-            clean(&[VALUES]),
+            "Mode[] v = Mode.values(); if (v.length != 2 || v[0] != Mode.A || v[1] != Mode.B) throw new AssertionError();",
+            // An array cannot carry a placeholder. The counted call refuses at return.
+            Expect {
+                counted: &[VALUES],
+                failed: Some(
+                    "unknown value from counted host call game/Mode#values()[Lgame/Mode; was used",
+                ),
+            },
             clean(&[]),
         ),
         // A method handle cannot be counted in place: the site refuses.
@@ -217,16 +250,16 @@ fn class_tweaker_sites_are_counted_or_refused() {
             let report = hotspot(s, &jar);
             let counted = counts(&report);
             let failed = report["failed"].as_array().unwrap();
-            let ok_counts = counted == expect.counted;
+            let ok_counts = counted == expect.counted
+                && report["unknown_host_call_count"] == expect.counted.len();
             let ok_failed = match expect.failed {
                 None => failed.is_empty(),
-                Some(text) => {
-                    !failed.is_empty() && failed.iter().all(|f| f.to_string().contains(text))
-                }
+                Some(text) => failed.len() == 1 && failed[0].as_str().unwrap().contains(text),
             };
             if !ok_counts || !ok_failed {
                 wrong.push(format!(
-                    "{name} (tweaker: {tweaked}): counted {counted:?}, want {:?}; failed {}, want {:?}",
+                    "{name} (tweaker: {tweaked}): counted {counted:?} ({} calls), want {:?}; failed {}, want {:?}",
+                    report["unknown_host_call_count"],
                     expect.counted,
                     report["failed"],
                     expect.failed
@@ -270,7 +303,7 @@ fn an_unreadable_class_tweaker_is_refused() {
     }
 }
 
-/// The runtime, the spike shims with the real game classes over them, and the compile-time API.
+/// The runtime, a full shim surface with vanilla access, and the widened compile-time API.
 fn build_surface(work: &Path) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut sources: Vec<PathBuf> = walk(&root.join("java"))
@@ -293,17 +326,34 @@ fn build_surface(work: &Path) {
         .args(["--release", "25", "-d"])
         .arg(work.join("runtime"))
         .args(&sources));
-    run(Command::new("java")
-        .arg("-cp")
-        .arg(work.join("runtime"))
-        .arg("decaf.rt.ShimGen")
-        .arg(fixture().join("facts.txt"))
-        .arg(work.join("shims")));
-    // The game's own access flags, over the spike generator's all-public shims.
     run(Command::new("javac")
         .args(["--release", "25", "-d"])
-        .arg(work.join("shims"))
+        .arg(work.join("game"))
         .args(walk(&fixture().join("game"))));
+    run(Command::new("jar")
+        .current_dir(work)
+        .args(["cf", "game.jar", "-C", "game", "."]));
+    fs::create_dir(work.join("shims")).unwrap();
+    run(Command::new("java").current_dir(work).args([
+        "-cp",
+        "runtime",
+        "decaf.rt.ShimGen",
+        "--full",
+        "shims",
+        "game.jar",
+    ]));
+    // Keep the fixture bodies for these two classes. A generated Entity.tick() would
+    // itself count, hiding any spurious rewrite of the legal this/super calls. The
+    // field and enum probes run against the generated classes and their real accessors.
+    fs::create_dir_all(work.join("runtime/game")).unwrap();
+    for name in ["Entity", "Item"] {
+        let file = format!("game/{name}.class");
+        fs::copy(
+            work.join("game").join(&file),
+            work.join("runtime").join(&file),
+        )
+        .unwrap();
+    }
     run(Command::new("javac")
         .args(["--release", "25", "-d"])
         .arg(work.join("api"))
@@ -353,10 +403,14 @@ public class Mod {{
     )];
     for (file, text) in [
         (
+            // The verifier checks the whole class, even when only own() or sup() is called.
+            "OtherSub.java",
+            "package fixture; public class OtherSub extends game.Entity { void other(game.Entity e) { e.tick(); } }",
+        ),
+        (
             "Sub.java",
             r#"package fixture;
 public class Sub extends game.Entity {
-    void other(game.Entity e) { e.tick(); }
     void own() { tick(); }
     void sup() { super.tick(); }
 }"#,
@@ -398,9 +452,8 @@ fn command(s: &Surface, jar: &Path) -> Command {
     command
         .current_dir(&s.dir)
         .args(["run", "--kind", "main", "--facts"])
-        .arg(fixture().join("facts.txt"))
-        .env("DECAF_SPIKE_FACTS", "1")
-        .args(["--cp", "runtime:shims"])
+        .arg("shims/facts.txt")
+        .args(["--cp", "runtime:shims/shims.jar"])
         .env("DECAF_JVM_OPTS", "-Ddecaf.rewrite.cache=off")
         .arg(jar);
     command
