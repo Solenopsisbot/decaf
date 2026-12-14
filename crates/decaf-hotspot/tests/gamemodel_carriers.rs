@@ -7360,7 +7360,7 @@ import net.minecraft.util.valueproviders.IntProvider;
 import net.minecraft.util.valueproviders.IntProviders;
 
 public class WoverValidate {
-    static final class RangeProvider extends IntProvider {
+    static final class RangeProvider implements IntProvider {
         final int lo, hi;
         RangeProvider(int lo, int hi) { this.lo = lo; this.hi = hi; }
         @Override public int minInclusive() { return lo; }
@@ -7444,7 +7444,7 @@ import com.mojang.serialization.JsonOps;
 import net.minecraft.util.valueproviders.IntProvider;
 import net.minecraft.util.valueproviders.IntProviders;
 public class WoverRefuse {{
-    static final class CustomIp extends IntProvider {{
+    static final class CustomIp implements IntProvider {{
         @Override public int minInclusive() {{ return 1; }}
         @Override public int maxInclusive() {{ return 2; }}
     }}
