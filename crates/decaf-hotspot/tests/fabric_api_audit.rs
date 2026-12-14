@@ -647,9 +647,10 @@ public final class Dirty implements net.fabricmc.api.ModInitializer {
     // changed-root control in separate processes, retaining each plain loader.
     let mutate = std::env::var_os("DECAF_TEST_CHANGED_AUDIT_ROOT").is_some();
     let woven_last = std::env::var_os("DECAF_TEST_WOVEN_LAST").is_some();
+    const COMPLETED: &str = "prepared launch checks completed";
     if !mutate && !woven_last {
         for mode in ["DECAF_TEST_CHANGED_AUDIT_ROOT", "DECAF_TEST_WOVEN_LAST"] {
-            let status = Command::new(std::env::current_exe().unwrap())
+            let output = Command::new(std::env::current_exe().unwrap())
                 .env(mode, "1")
                 .args([
                     "--exact",
@@ -657,9 +658,16 @@ public final class Dirty implements net.fabricmc.api.ModInitializer {
                     "--ignored",
                     "--nocapture",
                 ])
-                .status()
+                .stderr(std::process::Stdio::inherit())
+                .output()
                 .unwrap();
-            assert!(status.success(), "{mode} child exited with {status}");
+            // An exact filter that matches zero tests also exits successfully.
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains(COMPLETED),
+                "{mode} child exited with {}: {stdout}",
+                output.status
+            );
         }
     }
     let vm = Vm::create(&VmConfig::from_env(&i.cp).unwrap()).unwrap();
@@ -754,6 +762,9 @@ public final class Dirty implements net.fabricmc.api.ModInitializer {
             } else {
                 assert!(start.failures.is_empty());
                 assert_eq!(start.ran, 1);
+                if path == &plain_clean {
+                    assert_eq!(count(PROBE), 0, "clean launch inherited a file count");
+                }
             }
             eprintln!(
                 "{} escaped={escaped}, exists count={}",
@@ -781,6 +792,9 @@ public final class Dirty implements net.fabricmc.api.ModInitializer {
     // SAFETY: the attachment, class paths and all sessions have been dropped.
     unsafe {
         vm.destroy().unwrap();
+    }
+    if mutate || woven_last {
+        println!("{COMPLETED}");
     }
 }
 
