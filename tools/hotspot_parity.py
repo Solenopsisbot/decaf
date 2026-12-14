@@ -453,14 +453,10 @@ def stages(jar, loader):
     return ["main", "server", "client"]
 
 
-# A JVM identity hash after a class or loader name, as `Object#toString` and the JVM's own
-# linkage messages print it ("loader decaf.rt.fabric.FabricClassLoader @3a7cba67",
-# "p.Foo@1b6d3586"). HotSpot seeds each thread's identity-hash generator from a shared sequence,
-# so the value moves with thread start order from run to run, as it does on a real launch.
-# `summarize` compares a jar's samples with it masked; the reported text keeps it.
-IDENTITY_HASH = re.compile(
-    r"(?<![\w.$])((?:loader (?:'[^']+'|[\w.$]+) |(?:[\w$]+\.)+[\w$]+ ?|[A-Z][\w$]* ?))@[0-9a-f]{1,8}\b"
-)
+# The VM prints a varying identity hash after a loader name in linkage errors.
+# Restrict normalization to that diagnostic. Other name@value strings can be
+# module versions or mod data, even when the suffix happens to be hexadecimal.
+IDENTITY_HASH = re.compile(r"\b(loader (?:'[^']+'|[\w.$]+) )@[0-9a-f]{1,8}\b")
 
 
 def summarize(samples):

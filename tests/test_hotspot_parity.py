@@ -1,5 +1,5 @@
 """tools/hotspot_parity.py compares a jar's repeated samples to find UNSTABLE rows. A JVM
-identity hash in failure text (the loader in a linkage error, `Object#toString`) moves from run
+class loader identity hash in a linkage error moves from run
 to run with thread start order, on a real launch as on Decaf, so two samples that differ only in
 one are the same row. Any other textual difference still makes the row UNSTABLE, and the
 reported text keeps the hash."""
@@ -57,10 +57,11 @@ class SampleIdentityHashTest(unittest.TestCase):
         self.assertIn("FabricClassLoader @3a7cba67", summary["reason"])
         self.assertIn("@3a7cba67", summary["stops"][0]["message"])
 
-    def test_an_object_to_string_hash_is_masked_too(self):
-        one = sample(message="unexpected value p.Foo@{hash}")
-        two = sample("1b6d3586", message="unexpected value p.Foo@{hash}")
-        self.assertNotIn("sample_variants", hotspot_parity.summarize([one, two]))
+    def test_module_versions_in_failure_text_stay_distinct(self):
+        for name in ("Minecraft", "com.example.core", "Widget"):
+            text = "expected " + name + "@{hash}"
+            summary = hotspot_parity.summarize([sample("1", text), sample("2", text)])
+            self.assertIn("sample_variants", summary, name)
 
     def test_a_real_textual_difference_is_still_unstable(self):
         other = MESSAGE.replace("registerInteger", "registerBoolean")
@@ -82,9 +83,9 @@ class SampleIdentityHashTest(unittest.TestCase):
         self.assertNotIn("sample_variants", summary)
         self.assertEqual(summary["stops"][0]["causes"], ["loader 'knot' @1"])
 
-    def test_only_a_hash_after_a_name_is_masked(self):
+    def test_only_a_loader_identity_hash_is_masked(self):
         # Not after a name, not hex, or longer than a 32-bit hash: real text that must still compare.
-        for left, right in (("(@1)", "(@2)"), ("p.Foo@zz", "p.Foo@zy"), ("p.Foo@123456789", "p.Foo@123456788")):
+        for left, right in (("(@1)", "(@2)"), ("loader Foo @zz", "loader Foo @zy"), ("loader Foo @123456789", "loader Foo @123456788")):
             summary = hotspot_parity.summarize([sample(message=left), sample(message=right)])
             self.assertIn("sample_variants", summary, (left, right))
 
