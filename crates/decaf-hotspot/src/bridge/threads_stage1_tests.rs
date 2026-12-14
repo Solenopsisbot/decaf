@@ -277,6 +277,24 @@ public final class Stage1Probe {
         // Exact dispatch identity (M23, m8, m18)
         check(!(boolean) mod.getMethod("dispatchIsDaemon").invoke(null), "dispatch isDaemon must be false");
         check("main".equals(mod.getMethod("dispatchName").invoke(null)), "dispatch getName must be main");
+
+        // Before any explicit setName below (a mod-set name is exact on every launch).
+        // B1/M1: on a client launch (MC 26.3 renames the thread "Render thread") and on a
+        // session that never says its side (NeoForge: modloading-worker-N), the dispatch
+        // thread's getName() must COUNT and refuse; back to SERVER it is exact again.
+        for (String side : new String[] { "CLIENT", null }) {
+            decaf.rt.Bridge.setDispatchSide(side);
+            long cBeforeSide = Counted.total();
+            boolean sideRefused = false;
+            try {
+                mod.getMethod("dispatchName").invoke(null);
+            } catch (java.lang.reflect.InvocationTargetException ite) {
+                sideRefused = ite.getCause() instanceof Refused;
+            }
+            check(sideRefused && Counted.total() == cBeforeSide + 1, "dispatch getName must count off a server launch: " + side);
+        }
+        decaf.rt.Bridge.setDispatchSide("SERVER");
+        check("main".equals(mod.getMethod("dispatchName").invoke(null)), "dispatch getName exact again on SERVER");
         check("my-worker".equals(mod.getMethod("namedThreadName").invoke(null)), "explicit name must be exact");
         check("my-custom-worker".equals(mod.getMethod("customThreadToString").invoke(null)),
                 "mod Thread subclass overriding toString must stay exact");
@@ -313,23 +331,6 @@ public final class Stage1Probe {
             unnamedRefused = ite.getCause() instanceof Refused;
         }
         check(unnamedRefused && Counted.total() == cBeforeUnnamed + 1, "unnamed getName must count and refuse");
-
-        // B1/M1: on a client launch (MC 26.3 renames the thread "Render thread") and on a
-        // session that never says its side (NeoForge: modloading-worker-N), the dispatch
-        // thread's getName() must COUNT and refuse; back to SERVER it is exact again.
-        for (String side : new String[] { "CLIENT", null }) {
-            decaf.rt.Bridge.setDispatchSide(side);
-            long cBeforeSide = Counted.total();
-            boolean sideRefused = false;
-            try {
-                mod.getMethod("dispatchName").invoke(null);
-            } catch (java.lang.reflect.InvocationTargetException ite) {
-                sideRefused = ite.getCause() instanceof Refused;
-            }
-            check(sideRefused && Counted.total() == cBeforeSide + 1, "dispatch getName must count off a server launch: " + side);
-        }
-        decaf.rt.Bridge.setDispatchSide("SERVER");
-        check("main".equals(mod.getMethod("dispatchName").invoke(null)), "dispatch getName exact again on SERVER");
 
         // All 16 Thread#toString / String-fingerprint paths must COUNT and throw String placeholder Refused
         Method toStringCase = mod.getMethod("toStringCase", int.class);
@@ -654,6 +655,19 @@ public final class Stage1Probe {
             // Untimed get merges refusal cleanly and marks task finished.
             ModThreads.getForTest(timedFuture);
             check(Boundary.refusalCount() == rBeforeTimed + 1, "untimed get after timed get merges refusal");
+
+            // M14/M18 on a raw thread: a timed join counts even when the thread already ended,
+            // and neither merges its refusals nor observes it; the untimed join then does.
+            Thread timedJoinee = ModThreads.startForTest(
+                    () -> Boundary.logRaised("m18-join-refusal"), "m14-joinee", "mod/b1/Main");
+            while (timedJoinee.isAlive()) Thread.onSpinWait();
+            int rBeforeJoin = Boundary.refusalCount();
+            long cBeforeJoin = Counted.total();
+            ModThreads.joinTimedForTest(timedJoinee, 5000);
+            check(Counted.total() == cBeforeJoin + 1, "M14: timed join MUST count even when the thread already ended");
+            check(Boundary.refusalCount() == rBeforeJoin, "M18: timed join MUST NOT merge the thread's refusals");
+            ModThreads.joinForTest(timedJoinee);
+            check(Boundary.refusalCount() == rBeforeJoin + 1, "untimed join after timed join merges refusal");
 
             return "OK";
         } finally {

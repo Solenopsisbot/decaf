@@ -344,7 +344,8 @@ impl Vm {
         // DestroyJavaVM and leave the JVM for process exit.
         let drain_bound = deadline.min(std::time::Duration::from_millis(250));
         if let Err(remaining) = wait_in_flight_worker_natives(drain_bound) {
-            std::mem::forget(self);
+            // `Vm` has no `Drop` (a `JavaVM` handle destroys nothing), so returning here leaves
+            // the JVM running for process exit.
             return Err(VmError::WorkerNativeDrainTimeout(remaining));
         }
         let remaining_deadline = deadline.saturating_sub(started.elapsed());

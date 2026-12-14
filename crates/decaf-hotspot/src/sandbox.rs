@@ -196,14 +196,14 @@ fn read_string_array(env: &mut JNIEnv<'_>, array: &JObjectArray<'_>) -> Vec<Stri
     };
     let mut out = Vec::with_capacity(len.max(0) as usize);
     for i in 0..len {
-        if let Ok(elem) = env.get_object_array_element(array, i) {
-            if !elem.is_null() {
-                let s = JString::from(elem);
-                if let Ok(text) = env.get_string(&s) {
-                    out.push(String::from(text));
-                }
-                let _ = env.delete_local_ref(s);
+        if let Ok(elem) = env.get_object_array_element(array, i)
+            && !elem.is_null()
+        {
+            let s = JString::from(elem);
+            if let Ok(text) = env.get_string(&s) {
+                out.push(String::from(text));
             }
+            let _ = env.delete_local_ref(s);
         }
     }
     out
@@ -549,21 +549,10 @@ extern "system" fn log_raised(mut env: JNIEnv<'_>, _: JClass<'_>, what: JString<
     });
 }
 
-/// Borrow the bridge state for a sandbox native. Mod code can reach one from a
-/// thread the bridge did not admit, such as a JDK thread that runs a callback.
-/// That thread gets the refusal every other native gives it, counted; failing
-/// there would be an uncounted `InternalError`.
-fn with_state<R>(env: &mut JNIEnv<'_>, f: impl FnOnce(&mut bridge::State) -> R) -> Option<R> {
-    match bridge::try_with(f) {
-        Ok(value) => Some(value),
-        Err(fail) => {
-            bridge::reject(env, fail);
-            None
-        }
-    }
-}
-
-/// [`with_state`] for a native that answers from the host: a session a panic poisoned
+/// Borrow the bridge state for a sandbox native that answers from the host. Mod code can
+/// reach one from a thread the bridge did not admit, such as a JDK thread that runs a
+/// callback; that thread gets the refusal every other native gives it, counted (failing
+/// there would be an uncounted `InternalError`). A session a panic poisoned
 /// (`bridge::State::poison`, e.g. a refused disk-backed jar read) refuses it, counted.
 fn with_model<R>(env: &mut JNIEnv<'_>, f: impl FnOnce(&mut bridge::State) -> R) -> Option<R> {
     match bridge::try_with_model(f) {
@@ -575,7 +564,7 @@ fn with_model<R>(env: &mut JNIEnv<'_>, f: impl FnOnce(&mut bridge::State) -> R) 
     }
 }
 
-/// [`with_state`] for `ExecContext`-admitted natives (`refusalCount`, `refusalAt`, `writeConsole`).
+/// Like [`with_model`], for `ExecContext`-admitted natives (`refusalCount`, `refusalAt`, `writeConsole`).
 fn with_context<R>(env: &mut JNIEnv<'_>, f: impl FnOnce(&mut bridge::State) -> R) -> Option<R> {
     match bridge::try_with_context(f) {
         Ok(value) => Some(value),
@@ -3427,6 +3416,25 @@ mod tests {
                     s.refusals[refusal_count..].to_vec(),
                 )
             });
+            if method == "threadStack" {
+                // Threads Stage 1 (Stage 0 follow-up review): `Thread#getStackTrace` counts on
+                // HotSpot, since every trace from mod code ends in Decaf's frames where real
+                // Java has Knot's and Minecraft's. The frozen interpreter still answers it.
+                assert!(
+                    matches!(&actual, Err(e) if e.contains("java/lang/Thread#getStackTrace()")),
+                    "{method}: {actual:?}"
+                );
+                assert_eq!(
+                    hotspot_counts,
+                    vec![(
+                        "java/lang/Thread#getStackTrace()[Ljava/lang/StackTraceElement;".to_owned(),
+                        1
+                    )],
+                    "{method}"
+                );
+                eprintln!("H6REVIEW HotSpot-stricter {method}");
+                continue;
+            }
             let exact_answer = match method {
                 "reentrantLock" | "semaphore" | "printStackTrace" | "identityHash" => Some("true"),
                 "threadInterruptedFlag" => Some("false"),

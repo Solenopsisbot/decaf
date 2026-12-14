@@ -284,15 +284,6 @@ pub fn ledger_for_session(session_id: u64) -> Option<Arc<std::sync::Mutex<Sessio
         .cloned()
 }
 
-/// Return the currently installed (or most recently closed) session's durable ledger.
-pub fn current_session_ledger() -> Option<Arc<std::sync::Mutex<SessionLedger>>> {
-    CURRENT_LEDGER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .cloned()
-}
-
 /// Record that the JVM is poisoned against opening Session N+1 (grace-free, B1''', M5).
 pub fn mark_jvm_poisoned(reason: String) {
     let mut slot = JVM_POISONED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1161,7 +1152,10 @@ pub struct Installation {
 pub fn try_install(state: State) -> Result<Installation, String> {
     // Stage 1 (B1''', B2, M5): grace-free JVM poison gate for Session N+1.
     if let Some(why) = jvm_poisoned() {
-        return Err(why);
+        // Worded as `ModThreads.checkJvmReusable` refuses on the Java side.
+        return Err(format!(
+            "JVM poisoned by unjoined/surviving mod thread(s): {why}"
+        ));
     }
     reset_java_handles();
     *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&state.facts));

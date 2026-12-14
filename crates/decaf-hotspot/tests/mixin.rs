@@ -948,14 +948,15 @@ public final class InTask {
     );
     let rt_cp = rt.classes.to_string_lossy().into_owned();
     javac(&["-cp", &rt_cp], &[source], &harness);
-    rt.compile(&[
-        (
-            "demo/B8Target.java",
-            "package demo; public class B8Target { public static int value() { return 5; } }",
-        ),
-        (
-            "demo/B8Body.java",
-            r#"package demo;
+    rt.compile_with(
+        &[
+            (
+                "demo/B8Target.java",
+                "package demo; public class B8Target { public static int value() { return 5; } }",
+            ),
+            (
+                "demo/B8Body.java",
+                r#"package demo;
 public class B8Body {
     // The first use of B8Target, so its weave runs on the task's worker.
     public static void body() {
@@ -963,17 +964,17 @@ public class B8Body {
         if (value != 42) throw new AssertionError("unwoven " + value);
     }
 }"#,
-        ),
-        (
-            "demo/B8Use.java",
-            r#"package demo;
+            ),
+            (
+                "demo/B8Use.java",
+                r#"package demo;
 public class B8Use {
     public static void run() throws Exception { threadtest.InTask.run(B8Body::body); }
 }"#,
-        ),
-        (
-            "demo/mixin/B8Mixin.java",
-            r#"package demo.mixin;
+            ),
+            (
+                "demo/mixin/B8Mixin.java",
+                r#"package demo.mixin;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.*;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
@@ -982,10 +983,10 @@ public class B8Mixin {
     @Inject(method = "value()I", at = @At("HEAD"), cancellable = true)
     private static void value(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(42); }
 }"#,
-        ),
-        (
-            "demo/B8QuietPlugin.java",
-            r#"package demo;
+            ),
+            (
+                "demo/B8QuietPlugin.java",
+                r#"package demo;
 import java.util.*;
 import org.objectweb.asm.tree.ClassNode;
 import org.spongepowered.asm.mixin.extensibility.*;
@@ -998,10 +999,10 @@ public class B8QuietPlugin implements IMixinConfigPlugin {
     public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}
     public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
 }"#,
-        ),
-        (
-            "demo/B8RefusePlugin.java",
-            r#"package demo;
+            ),
+            (
+                "demo/B8RefusePlugin.java",
+                r#"package demo;
 import java.util.*;
 import org.objectweb.asm.tree.ClassNode;
 import org.spongepowered.asm.mixin.extensibility.*;
@@ -1020,8 +1021,10 @@ public class B8RefusePlugin implements IMixinConfigPlugin {
     }
     public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
 }"#,
-        ),
-    ]);
+            ),
+        ],
+        std::slice::from_ref(&harness),
+    );
     let jar = |file: &str, plugin: &str| {
         let config = format!(
             r#"{{"required":true,"package":"demo.mixin","plugin":"demo.{plugin}","mixins":["B8Mixin"]}}"#
