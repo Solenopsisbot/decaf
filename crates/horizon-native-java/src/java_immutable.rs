@@ -191,8 +191,8 @@ fn view_class(kind: &str, source_class: Option<&str>) -> &'static str {
     }
 }
 
-/// The nested JDK classes the host's collections are made as (above, the
-/// reversed views of `sequenced.rs`): each a static member class, so its
+/// The nested JDK and Guava classes the host's collections are made as
+/// (including the reversed views of `sequenced.rs`). For each member class,
 /// `getSimpleName()` is the part after the `$` and its `getCanonicalName()`
 /// the binary name with `.` for `$` (`java.util.ImmutableCollections.List12`),
 /// as Java 25 answers. `None` for any other class name (dotted, as
@@ -201,6 +201,7 @@ pub(crate) fn member_class_names(name: &str) -> Option<(String, String)> {
     const MEMBERS: &[&str] = &[
         "java.util.ImmutableCollections$ListN",
         "java.util.ImmutableCollections$List12",
+        "com.google.common.collect.ImmutableList$SubList",
         "java.util.ImmutableCollections$SetN",
         "java.util.ImmutableCollections$Set12",
         "java.util.ImmutableCollections$MapN",
@@ -232,6 +233,17 @@ pub(crate) fn member_class_names(name: &str) -> Option<(String, String)> {
     })
 }
 
+pub(crate) const GUAVA_SLICE: &str = "com/google/common/collect/ImmutableList$SubList";
+
+pub(crate) fn guava_list(class: &str) -> bool {
+    matches!(
+        class,
+        "com/google/common/collect/RegularImmutableList"
+            | "com/google/common/collect/SingletonImmutableList"
+            | GUAVA_SLICE
+    )
+}
+
 /// Guava 33.6.0's direct superclass (`javap`) of an immutable class the
 /// host makes, and of its abstract ancestors, up to the JDK class Guava
 /// leaves at; `None` for any other class.
@@ -252,10 +264,7 @@ pub(crate) fn guava_superclass(class: &str) -> Option<&'static str> {
         | "com/google/common/collect/ImmutableSet$CachingAsList" => {
             "com/google/common/collect/ImmutableSet"
         }
-        "com/google/common/collect/RegularImmutableList"
-        | "com/google/common/collect/SingletonImmutableList" => {
-            "com/google/common/collect/ImmutableList"
-        }
+        list if guava_list(list) => "com/google/common/collect/ImmutableList",
         "com/google/common/collect/ImmutableSet" | "com/google/common/collect/ImmutableList" => {
             "com/google/common/collect/ImmutableCollection"
         }
@@ -486,8 +495,7 @@ pub(crate) fn supertypes(class: &str) -> &'static [&'static str] {
         | "java/util/Collections$UnmodifiableMap"
         | "java/util/Collections$EmptyMap"
         | "java/util/Collections$SingletonMap" => MAP,
-        "com/google/common/collect/RegularImmutableList"
-        | "com/google/common/collect/SingletonImmutableList" => GUAVA_LIST,
+        list if guava_list(list) => GUAVA_LIST,
         "com/google/common/collect/SingletonImmutableSet" => GUAVA_SET,
         "com/google/common/collect/RegularImmutableSet" => GUAVA_REGULAR_SET,
         "com/google/common/collect/ImmutableEnumSet" => GUAVA_ENUM_SET,
@@ -640,6 +648,56 @@ impl StdHost {
     /// new each time but for the one shared empty one.
     pub(crate) fn unmodifiable_values(&mut self, kind: &str, values: Vec<Value>) -> Value {
         self.unmodifiable_from("java/util/stream/Stream", "toList", kind, values)
+    }
+
+    /// Guava 33.6.0 ImmutableList.subList and SingletonImmutableList.subList.
+    /// A SubList delegates with its offset to its original root. It is a
+    /// proper slice, so even its entire range is a fresh slice of that root.
+    pub(crate) fn guava_sub_list(
+        &mut self,
+        marker: &str,
+        values: &[Value],
+        from: i32,
+        to: i32,
+    ) -> Result<Value, NativeError> {
+        let size = values.len();
+        // Preconditions.checkPositionIndexes checks each position before
+        // their order. Unlike AbstractList, all failures are IOOBE.
+        for (which, index) in [("start", from), ("end", to)] {
+            if index < 0 || index as usize > size {
+                let reason = if index < 0 {
+                    "must not be negative".to_owned()
+                } else {
+                    format!("must not be greater than size ({size})")
+                };
+                return Err(throw(
+                    "java/lang/IndexOutOfBoundsException",
+                    Some(format!("{which} index ({index}) {reason}")),
+                ));
+            }
+        }
+        if from > to {
+            return Err(throw(
+                "java/lang/IndexOutOfBoundsException",
+                Some(format!(
+                    "end index ({to}) must not be less than start index ({from})"
+                )),
+            ));
+        }
+        let range = &values[from as usize..to as usize];
+        if range.len() == size && crate::jar_object::collection_class(marker) != GUAVA_SLICE {
+            return Ok(crate::jar_object::collection(marker.to_owned()));
+        }
+        Ok(if range.len() <= 1 {
+            self.unmodifiable_from(
+                "com/google/common/collect/ImmutableList",
+                "of",
+                "list",
+                range.to_vec(),
+            )
+        } else {
+            self.unmodifiable_as(GUAVA_SLICE, range.to_vec())
+        })
     }
 
     /// The elements a collection argument holds, parsed.
@@ -913,6 +971,14 @@ impl StdHost {
         }
         let unsupported = || Err(throw("java/lang/UnsupportedOperationException", None));
         let class = crate::jar_object::collection_class(marker);
+        // A synchronized list delegates to its backing list. Guava's
+        // final methods throw even before an invalid index or retired
+        // source can be observed.
+        if guava_list(crate::jar_object::collection_class(
+            self.synchronized_target(marker),
+        )) {
+            return Some(unsupported());
+        }
         let is_set = match class {
             "java/util/ImmutableCollections$List12"
             | "java/util/ImmutableCollections$ListN"
@@ -923,11 +989,6 @@ impl StdHost {
             | "java/util/Collections$UnmodifiableList"
             | "java/util/Collections$UnmodifiableRandomAccessList"
             | "java/util/Collections$UnmodifiableSet"
-            // Guava 33.6.0 ImmutableCollection and ImmutableList declare
-            // final mutators that throw before looking at the argument.
-            | "com/google/common/collect/RegularImmutableList"
-            | "com/google/common/collect/SingletonImmutableList"
-            | "com/google/common/collect/ImmutableList$SubList"
             | "com/google/common/collect/RegularImmutableSet"
             | "com/google/common/collect/SingletonImmutableSet" => return Some(unsupported()),
             // Empty ranges of emptyList and singletonList still check
@@ -935,7 +996,13 @@ impl StdHost {
             // the same range class, so require an immutable destination.
             "java/util/AbstractList$RandomAccessSubList"
                 if self.unmodifiable_collections.contains_key(marker)
-                    && self.mutable_collections.get(marker).is_some_and(Vec::is_empty) => false,
+                    && self
+                        .mutable_collections
+                        .get(marker)
+                        .is_some_and(Vec::is_empty) =>
+            {
+                false
+            }
             "java/util/Collections$EmptyList"
             | "java/util/Collections$SingletonList"
             | "java/util/Collections$CopiesList" => false,

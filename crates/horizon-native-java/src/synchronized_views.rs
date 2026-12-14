@@ -26,7 +26,8 @@
 //! wrapped list and records `Collections$SynchronizedRandomAccessList` /
 //! `Collections$SynchronizedList` in `sub_list_class_names` so `getClass()`
 //! and `instanceof` keep the JDK 25 wrapper class while writes and `modCount`
-//! checks reach the wrapped list. `synchronizedCollection` and the
+//! checks reach the wrapped list. Guava may return an existing list, so its
+//! ranges instead receive a distinct synchronized view. `synchronizedCollection` and the
 //! sorted/navigable overloads stay counted.
 
 use super::*;
@@ -63,7 +64,7 @@ impl StdHost {
         let wrapped = self
             .synchronized_receiver(wrapped)
             .unwrap_or_else(|| wrapped.clone());
-        let view = if kind == "list" {
+        if kind == "list" {
             let source_class = expect_ref(&wrapped)
                 .and_then(|key| self.sub_list_class_names.get(key).map(String::as_str))
                 .or_else(|| crate::jar_object::object_class(&wrapped));
@@ -72,22 +73,27 @@ impl StdHost {
                     || crate::java_immutable::cast_supertypes(class)
                         .contains(&"java/util/RandomAccess")
             });
-            let values = self.mutable_values(&wrapped).unwrap_or_default();
-            self.new_collection(
-                if random_access {
-                    "java/util/Collections$SynchronizedRandomAccessList"
-                } else {
-                    "java/util/Collections$SynchronizedList"
-                },
-                values,
-            )
-        } else {
-            self.empty_collection(kind)
-        };
+            let class = if random_access {
+                "java/util/Collections$SynchronizedRandomAccessList"
+            } else {
+                "java/util/Collections$SynchronizedList"
+            };
+            return Some(Ok(self.synchronized_list_as(class, wrapped)));
+        }
+        let view = self.empty_collection(kind);
         if let Some(marker) = expect_ref(&view) {
             self.synchronized_views.insert(marker.to_owned(), wrapped);
         }
         Some(Ok(view))
+    }
+
+    pub(crate) fn synchronized_list_as(&mut self, class: &str, wrapped: Value) -> Value {
+        let values = self.mutable_values(&wrapped).unwrap_or_default();
+        let view = self.new_collection(class, values);
+        if let Some(marker) = expect_ref(&view) {
+            self.synchronized_views.insert(marker.to_owned(), wrapped);
+        }
+        view
     }
 
     /// The collection a synchronized view wraps, or `marker` itself.

@@ -14360,6 +14360,11 @@ impl Host for StdHost {
             {
                 let sync_class = crate::runtime::jar_object::collection_class(marker).to_owned();
                 let made = self.invoke_instance(r, &wrapped, args)?;
+                // Guava can return its own root or shared empty instance.
+                // Never assign the wrapper's class to either backing key.
+                if jar_object::object_class(&made).is_some_and(java_immutable::guava_list) {
+                    return Ok(self.synchronized_list_as(&sync_class, made));
+                }
                 if let Some(key) = crate::runtime::jar_object::object_key(&made) {
                     self.sub_list_class_names.insert(key.to_owned(), sync_class);
                 }
@@ -45025,6 +45030,11 @@ impl<H: Host> Runtime<'_, H> {
             return (Some(view), 0);
         };
         let tag = if r.name == "subList" && r.descriptor == "(II)Ljava/util/List;" {
+            // Leave Guava ranges to StdHost's wrapper allocation. Tagging
+            // a reused backing object would change its class for every alias.
+            if jar_object::object_class(&wrapped).is_some_and(java_immutable::guava_list) {
+                return (Some(view), 0);
+            }
             match self.host_collection_class(&view).as_deref() {
                 Some("java/util/Collections$SynchronizedRandomAccessList") => 2,
                 Some("java/util/Collections$SynchronizedList") => 1,

@@ -780,6 +780,9 @@ impl crate::runtime::StdHost {
             .filter(|class| !class.is_empty())
             .cloned()
             .unwrap_or_else(|| crate::runtime::jar_object::collection_class(marker).to_owned());
+        if crate::runtime::java_immutable::guava_list(&parent_class) {
+            return self.guava_sub_list(&target_marker, &values, from, to);
+        }
         let is_cow = matches!(
             parent_class.as_str(),
             "java/util/concurrent/CopyOnWriteArrayList"
@@ -824,24 +827,6 @@ impl crate::runtime::StdHost {
                 });
             }
         }
-        // Guava 33.6.0 returns its shared empty list for an empty
-        // range. An AbstractList sublist would incorrectly read operands
-        // on insertion and skip the unconditional bulk mutator refusal.
-        if from == to
-            && matches!(
-                parent_class.as_str(),
-                "com/google/common/collect/RegularImmutableList"
-                    | "com/google/common/collect/SingletonImmutableList"
-                    | "com/google/common/collect/ImmutableList$SubList"
-            )
-        {
-            return Ok(self.unmodifiable_from(
-                "com/google/common/collect/ImmutableList",
-                "of",
-                "list",
-                vec![],
-            ));
-        }
         // Large `Collections.nCopies` rows stay compressed.  CopiesList's
         // override returns another compressed CopiesList, so never expand a
         // range that may contain billions of repeated elements.
@@ -865,9 +850,6 @@ impl crate::runtime::StdHost {
                 | "java/util/Collections$SingletonList"
                 | "java/util/Collections$CopiesList"
                 | "java/util/AbstractList$RandomAccessSubList"
-                | "com/google/common/collect/RegularImmutableList"
-                | "com/google/common/collect/SingletonImmutableList"
-                | "com/google/common/collect/ImmutableList$SubList"
         );
         let immutable_parent = immutable_jdk || immutable_owned;
         let view_parent = matches!(

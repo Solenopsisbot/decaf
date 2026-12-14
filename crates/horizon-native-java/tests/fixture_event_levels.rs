@@ -38,6 +38,9 @@ public class Entry implements net.fabricmc.api.ModInitializer {
     public static long clock(net.minecraft.server.level.ServerLevel level) { return level.getGameTime(); }
     static net.minecraft.server.level.ServerLevel previous;
     public static int checks;
+    public static java.util.List<?> range(java.util.List<?> list, int from, int to) { return list.subList(from, to); }
+    public static java.util.List<?> sync(java.util.List<?> list) { return java.util.Collections.synchronizedList(list); }
+    public static Class<?> typeOf(Object value) { return value.getClass(); }
     public static boolean badIndex(java.util.List<Object> dst, java.util.Collection<?> p) { return dst.addAll(-1,p); }
     public static int countPlayers(net.minecraft.server.MinecraftServer server) {
         return server.getPlayerList().getPlayerCount();
@@ -1008,7 +1011,22 @@ fn bulk_destinations(
         guava_range, guava_empty,
         "empty Guava range lost its factory identity"
     );
+    let lists = Guava { jar, java };
+    let full = lists.range(h, &guava_one, 0, 1);
+    let nested = lists.range(h, &full, 0, 0);
+    let root = Guava::of(h, &["a", "b", "c", "d"]);
+    let part = lists.range(h, &root, 1, 3);
+    let part_empty = lists.range(h, &part, 1, 1);
+    let sync = lists.sync(h, &root);
+    let wrapped = lists.range(h, &sync, 1, 3);
+    let wrapped_empty = lists.range(h, &wrapped, 1, 1);
     let mut destinations = vec![
+        ("guavaNested", nested),
+        ("guavaPart", part),
+        ("guavaPartEmpty", part_empty),
+        ("guavaSync", sync),
+        ("guavaWrapped", wrapped),
+        ("guavaWrappedEmpty", wrapped_empty),
         ("emptyRange", sub(h, &empty)),
         ("singletonRange", sub(h, &singleton)),
         ("guava", guava_empty),
@@ -1084,34 +1102,6 @@ fn bulk_destinations(
         let set = kind.ends_with("Set");
         let ty = if set { "Set" } else { "List" };
         let always_throws = matches!(kind, "of" | "wrapper") || kind.starts_with("guava");
-        if !set && !always_throws {
-            let before = h.unknown_host_call_count();
-            let bad = if java {
-                jar.invoke_method_with_args(
-                    "demo.Entry",
-                    "badIndex",
-                    "(Ljava/util/List;Ljava/util/Collection;)Z",
-                    None,
-                    &[dst.clone(), p.clone()],
-                    h,
-                )
-            } else {
-                h.invoke_instance(
-                    &MethodRef {
-                        owner: "java/util/List".into(),
-                        name: "addAll".into(),
-                        descriptor: "(ILjava/util/Collection;)Z".into(),
-                    },
-                    &dst,
-                    &[Value::Int(-1), p.clone()],
-                )
-            };
-            assert!(
-                matches!(&bad,Err(NativeError::UncaughtException{class,..}) if class=="java/lang/IndexOutOfBoundsException"),
-                "invalid index {kind} java={java}: {bad:?}"
-            );
-            assert_eq!(h.unknown_host_call_count(), before);
-        }
         for op in ["addAll", "addAt", "removeAll", "retainAll"] {
             if set && op == "addAt" {
                 continue;
@@ -1171,6 +1161,39 @@ fn bulk_destinations(
             } else {
                 assert!(matches!(result, Ok(Value::Int(0))), "{label}");
             }
+        }
+        if !set {
+            let before = h.unknown_host_call_count();
+            let bad = if java {
+                jar.invoke_method_with_args(
+                    "demo.Entry",
+                    "badIndex",
+                    "(Ljava/util/List;Ljava/util/Collection;)Z",
+                    None,
+                    &[dst.clone(), p.clone()],
+                    h,
+                )
+            } else {
+                h.invoke_instance(
+                    &MethodRef {
+                        owner: "java/util/List".into(),
+                        name: "addAll".into(),
+                        descriptor: "(ILjava/util/Collection;)Z".into(),
+                    },
+                    &dst,
+                    &[Value::Int(-1), p.clone()],
+                )
+            };
+            let expected = if always_throws {
+                "java/lang/UnsupportedOperationException"
+            } else {
+                "java/lang/IndexOutOfBoundsException"
+            };
+            assert!(
+                matches!(&bad, Err(NativeError::UncaughtException{class,..}) if class==expected),
+                "invalid index {kind} java={java}: {bad:?}"
+            );
+            assert_eq!(h.unknown_host_call_count(), before);
         }
     }
 }
@@ -1364,4 +1387,288 @@ fn ma3_unverified_player_session_counts_at_the_bulk_call() {
         );
         assert_eq!(host.unknown_host_call_count(), before + 1);
     }
+}
+
+struct Guava<'a> {
+    jar: &'a NativeJar,
+    java: bool,
+}
+
+impl Guava<'_> {
+    fn of(h: &mut StdHost, strings: &[&str]) -> Value {
+        use horizon_native_java::{Host, MethodRef};
+        let args = strings
+            .iter()
+            .map(|x| Value::Ref(Some((*x).into())))
+            .collect::<Vec<_>>();
+        h.invoke(
+            &MethodRef {
+                owner: "com/google/common/collect/ImmutableList".into(),
+                name: "of".into(),
+                descriptor: format!(
+                    "({})Lcom/google/common/collect/ImmutableList;",
+                    "Ljava/lang/Object;".repeat(args.len())
+                ),
+            },
+            &args,
+        )
+        .unwrap()
+    }
+
+    fn range(&self, h: &mut StdHost, list: &Value, from: i32, to: i32) -> Value {
+        self.try_range(h, list, from, to).unwrap()
+    }
+
+    fn try_range(
+        &self,
+        h: &mut StdHost,
+        list: &Value,
+        from: i32,
+        to: i32,
+    ) -> Result<Value, horizon_native_java::NativeError> {
+        use horizon_native_java::{Host, MethodRef};
+        let args = [Value::Int(from), Value::Int(to)];
+        if self.java {
+            self.jar.invoke_method_with_args(
+                "demo.Entry",
+                "range",
+                "(Ljava/util/List;II)Ljava/util/List;",
+                None,
+                &[list.clone(), args[0].clone(), args[1].clone()],
+                h,
+            )
+        } else {
+            h.invoke_instance(
+                &MethodRef {
+                    owner: "java/util/List".into(),
+                    name: "subList".into(),
+                    descriptor: "(II)Ljava/util/List;".into(),
+                },
+                list,
+                &args,
+            )
+        }
+    }
+
+    fn sync(&self, h: &mut StdHost, list: &Value) -> Value {
+        use horizon_native_java::{Host, MethodRef};
+        let descriptor = "(Ljava/util/List;)Ljava/util/List;";
+        let args = std::slice::from_ref(list);
+        if self.java {
+            self.jar
+                .invoke_method_with_args("demo.Entry", "sync", descriptor, None, args, h)
+                .unwrap()
+        } else {
+            h.invoke(
+                &MethodRef {
+                    owner: "java/util/Collections".into(),
+                    name: "synchronizedList".into(),
+                    descriptor: descriptor.into(),
+                },
+                args,
+            )
+            .unwrap()
+        }
+    }
+
+    fn class(&self, h: &mut StdHost, value: &Value) -> String {
+        use horizon_native_java::{Host, MethodRef};
+        let class = if self.java {
+            self.jar
+                .invoke_method_with_args(
+                    "demo.Entry",
+                    "typeOf",
+                    "(Ljava/lang/Object;)Ljava/lang/Class;",
+                    None,
+                    std::slice::from_ref(value),
+                    h,
+                )
+                .unwrap()
+        } else {
+            h.invoke_instance(
+                &MethodRef {
+                    owner: "java/lang/Object".into(),
+                    name: "getClass".into(),
+                    descriptor: "()Ljava/lang/Class;".into(),
+                },
+                value,
+                &[],
+            )
+            .unwrap()
+        };
+        let Value::Host(c) = class else {
+            panic!("missing class {class:?}")
+        };
+        assert_eq!(c.kind(), HostKind::Class);
+        c.key().to_owned()
+    }
+}
+
+fn same_list(left: &Value, right: &Value) -> bool {
+    let (Value::Host(a), Value::Host(b)) = (left, right) else {
+        panic!("expected two list handles")
+    };
+    a.same_object(b).expect("list identity")
+}
+
+fn check_guava_views(java: bool) {
+    use horizon_native_java::{Host, MethodRef, NativeError};
+    let fixture = Fixture::build(if java { "guava-java" } else { "guava-direct" });
+    let g = Guava {
+        jar: &fixture.jar,
+        java,
+    };
+    let mut h = StdHost::new();
+    let empty = Guava::of(&mut h, &[]);
+    let one = Guava::of(&mut h, &["x"]);
+    let regular = "com/google/common/collect/RegularImmutableList";
+    let singleton = "com/google/common/collect/SingletonImmutableList";
+    let slice = "com/google/common/collect/ImmutableList$SubList";
+    let wrapper = "java/util/Collections$SynchronizedRandomAccessList";
+    assert_eq!(g.class(&mut h, &empty), regular);
+    let sync = g.sync(&mut h, &one);
+    let part = g.range(&mut h, &sync, 0, 0);
+    let aliased = same_list(&part, &empty);
+    let after = g.class(&mut h, &empty);
+    assert_eq!(
+        (aliased, after.as_str()),
+        (false, regular),
+        "synchronized empty java={java}"
+    );
+    assert_eq!(g.class(&mut h, &part), wrapper);
+    let second = g.range(&mut h, &part, 0, 0);
+    assert!(!same_list(&second, &part) && !same_list(&second, &empty));
+    assert_eq!(g.class(&mut h, &second), wrapper);
+    let full = g.range(&mut h, &sync, 0, 1);
+    assert!(!same_list(&full, &sync) && !same_list(&full, &one));
+    assert_eq!(g.class(&mut h, &full), wrapper);
+    assert_eq!(g.class(&mut h, &one), singleton);
+    assert!(
+        same_list(&one, &g.range(&mut h, &one, 0, 1)),
+        "full singleton"
+    );
+    let root = Guava::of(&mut h, &["a", "b", "c", "d"]);
+    assert!(
+        same_list(&root, &g.range(&mut h, &root, 0, 4)),
+        "full regular"
+    );
+    let middle = g.range(&mut h, &root, 1, 3);
+    let again = g.range(&mut h, &middle, 0, 2);
+    assert!(
+        !same_list(&middle, &again),
+        "full partial slice re-delegates to root"
+    );
+    let actual = h
+        .invoke_instance(
+            &MethodRef {
+                owner: "java/lang/Object".into(),
+                name: "getClass".into(),
+                descriptor: "()Ljava/lang/Class;".into(),
+            },
+            &middle,
+            &[],
+        )
+        .unwrap();
+    for (name, expected) in [
+        ("getSimpleName", "SubList"),
+        (
+            "getCanonicalName",
+            "com.google.common.collect.ImmutableList.SubList",
+        ),
+    ] {
+        let answer = h
+            .invoke_instance(
+                &MethodRef {
+                    owner: "java/lang/Class".into(),
+                    name: name.into(),
+                    descriptor: "()Ljava/lang/String;".into(),
+                },
+                &actual,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            answer,
+            Value::Ref(Some(expected.into())),
+            "Guava member {name}"
+        );
+    }
+    let one_b = g.range(&mut h, &again, 0, 1);
+    assert_eq!(g.class(&mut h, &one_b), singleton);
+    for v in [&middle, &again] {
+        assert_eq!(g.class(&mut h, v), slice);
+        let at = MethodRef {
+            owner: "java/util/List".into(),
+            name: "get".into(),
+            descriptor: "(I)Ljava/lang/Object;".into(),
+        };
+        assert_eq!(
+            h.invoke_instance(&at, v, &[Value::Int(1)]).unwrap(),
+            Value::Ref(Some("c".into()))
+        );
+        assert!(
+            same_list(&empty, &g.range(&mut h, v, 1, 1)),
+            "shared partial empty"
+        );
+    }
+    let nested = g.range(&mut h, &one_b, 1, 1);
+    assert!(same_list(&empty, &nested));
+    assert!(same_list(&empty, &Guava::of(&mut h, &[])));
+    assert_eq!(g.class(&mut h, &empty), regular);
+    let Value::Host(original) = &empty else {
+        panic!()
+    };
+    let text = Value::Ref(Some(original.key().to_owned()));
+    assert_eq!(g.class(&mut h, &text), "java/lang/String");
+    for (from, to, message) in [
+        (-1, 1, "start index (-1) must not be negative"),
+        (0, 3, "end index (3) must not be greater than size (2)"),
+        (3, 1, "start index (3) must not be greater than size (2)"),
+        (0, -1, "end index (-1) must not be negative"),
+        (2, 1, "end index (1) must not be less than start index (2)"),
+    ] {
+        let result = g.try_range(&mut h, &middle, from, to);
+        assert!(
+            matches!(&result,Err(NativeError::UncaughtException{class,message:Some(m),..}) if class=="java/lang/IndexOutOfBoundsException" && m==message),
+            "Guava range {from}..{to}: {result:?}"
+        );
+    }
+    // Ordinary (non-player) operands, including an invalid insertion index.
+    for dst in [&nested, &part, &middle, &full] {
+        let result = if java {
+            fixture.jar.invoke_method_with_args(
+                "demo.Entry",
+                "badIndex",
+                "(Ljava/util/List;Ljava/util/Collection;)Z",
+                None,
+                &[dst.clone(), one.clone()],
+                &mut h,
+            )
+        } else {
+            h.invoke_instance(
+                &MethodRef {
+                    owner: "java/util/List".into(),
+                    name: "addAll".into(),
+                    descriptor: "(ILjava/util/Collection;)Z".into(),
+                },
+                dst,
+                &[Value::Int(-1), one.clone()],
+            )
+        };
+        assert!(
+            matches!(&result,Err(NativeError::UncaughtException{class,..}) if class=="java/lang/UnsupportedOperationException"),
+            "ordinary index precedence {result:?}"
+        );
+    }
+    assert_eq!(h.unknown_host_call_count(), 0);
+}
+
+#[test]
+fn ma3_guava_direct_ranges_preserve_the_shared_list() {
+    check_guava_views(false);
+}
+
+#[test]
+fn ma3_guava_interpreted_ranges_preserve_the_shared_list() {
+    check_guava_views(true);
 }
