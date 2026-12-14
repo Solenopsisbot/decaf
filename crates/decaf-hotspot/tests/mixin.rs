@@ -4515,6 +4515,13 @@ fn logging_state_members_are_gated() {
         "COUNT org/apache/logging/log4j/util/PropertiesUtil#addPropertySource(Lorg/apache/logging/log4j/util/PropertySource;)V",
         "COUNT org/apache/logging/log4j/util/PropertiesUtil#removePropertySource(Lorg/apache/logging/log4j/util/PropertySource;)V",
         "COUNT org/apache/logging/log4j/util/PropertiesUtil#reload()V",
+        // calls-r3 re-review M2: Log4j's environment source reads the host's System.getenv,
+        // which a launch does not fix; every member counts and the constructor refuses.
+        "REFUSE org/apache/logging/log4j/util/EnvironmentPropertySource#<init>()V",
+        "COUNT org/apache/logging/log4j/util/EnvironmentPropertySource#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+        "COUNT org/apache/logging/log4j/util/EnvironmentPropertySource#containsProperty(Ljava/lang/String;)Z",
+        "COUNT org/apache/logging/log4j/util/EnvironmentPropertySource#getPropertyNames()Ljava/util/Collection;",
+        "COUNT org/apache/logging/log4j/util/EnvironmentPropertySource#forEach(Lorg/apache/logging/log4j/util/BiConsumer;)V",
         // What mods use stays the game's answer.
         "PASS org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger;",
         "PASS org/slf4j/LoggerFactory#getLogger(Ljava/lang/Class;)Lorg/slf4j/Logger;",
