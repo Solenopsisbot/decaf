@@ -394,28 +394,111 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     })?;
     // Stage 1 (B1', m5, m6): cooperative teardown and post-teardown durable ledger re-read so
     // any late post-close refusal or count lands in Session 1's report and never yields ran-clean.
-    if let Some(ledger) = bridge::ledger_for_session(session_id) {
-        let late = ledger
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .late_events
-            .clone();
-        if !late.is_empty() {
-            if let Some(failed) = report.get_mut("failed").and_then(|v| v.as_array_mut()) {
-                let mut failures = Vec::new();
-                for ev in &late {
-                    bridge::append_failures(&mut failures, ev);
-                }
-                failed.extend(failures.into_iter().map(serde_json::Value::String));
-            }
-            if report.get("verdict").and_then(|v| v.as_str()) == Some("ran-clean") {
-                report["verdict"] = json!("refused");
-            }
-            report["late_mod_thread_events"] = json!(late.len());
-        }
-    }
+    fold_late_events(&mut report, &bridge::session_late_events(session_id))?;
     attachment.detach().map_err(|e| e.to_string())?;
     Ok(report)
+}
+
+/// The CLI has already serialized the host by teardown. Apply the same delta
+/// as the embedder, once per event even when it has several attributed owners.
+fn fold_late_events(
+    report: &mut serde_json::Value,
+    late: &[bridge::AttributedEvent],
+) -> Result<(), String> {
+    if late.is_empty() {
+        return Ok(());
+    }
+    let mut failures = Vec::new();
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for event in late {
+        bridge::append_failures(&mut failures, event);
+        *counts
+            .entry(format!("bridge: {}", bridge::late_event_hook(event)))
+            .or_default() += 1;
+    }
+    report["late_mod_thread_events"] = json!(late.len());
+    // A report-level refusal or zero successful entrypoints still wins. For
+    // every other verdict, a new failed stage makes the launch partial.
+    let refused = report["verdict"] == "refused";
+    if report.get("counted_calls").is_some() {
+        for (key, n) in counts {
+            let entry = &mut report["counted_calls"][key];
+            *entry = json!(entry.as_u64().unwrap_or_default() + n as u64);
+        }
+        if let Some(phase) = report["phases"]
+            .as_array_mut()
+            .and_then(|phases| phases.last_mut())
+        {
+            let rows = phase["failures"]
+                .as_array_mut()
+                .ok_or("missing phase failures")?;
+            rows.extend(failures.iter().cloned().map(serde_json::Value::String));
+        }
+        if !refused {
+            let mut reasons = Vec::new();
+            if report["verdict"] == "partial"
+                && let Some(reason) = report["reason"].as_str()
+            {
+                reasons.push(reason.to_owned());
+            }
+            reasons.extend(failures);
+            report["reason"] = json!(reasons.join("\n"));
+            report["verdict"] = json!("partial");
+        }
+    } else {
+        let previous: Vec<(String, usize)> =
+            serde_json::from_value(report["unknown_host_calls"].take())
+                .map_err(|e| format!("read host counts: {e}"))?;
+        for (key, n) in previous {
+            *counts.entry(key).or_default() += n;
+        }
+        report["unknown_host_calls"] = json!(counts.into_iter().collect::<Vec<_>>());
+        report["unknown_host_call_count"] = json!(
+            report["unknown_host_call_count"]
+                .as_u64()
+                .ok_or("missing host count")?
+                + late.len() as u64
+        );
+        report["failed"]
+            .as_array_mut()
+            .ok_or("missing failures")?
+            .extend(failures.into_iter().map(serde_json::Value::String));
+        if !refused {
+            report["verdict"] = json!("ran-partial");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod late_report_tests {
+    use super::*;
+
+    #[test]
+    fn late_events_count_once_per_event_and_keep_refusals() {
+        let event = bridge::AttributedEvent {
+            mod_ids: vec!["a".into(), "b".into()],
+            stage: "main".into(),
+            thread_name: "worker".into(),
+            reason: "reason".into(),
+            post_close: true,
+        };
+        let key = "bridge: hotspot: late mod-thread event: reason";
+        let late = [event.clone(), event];
+        let mut report = json!({"verdict":"refused", "unknown_host_calls":[[key, 1]],
+            "unknown_host_call_count":1, "failed":["prior"]});
+        fold_late_events(&mut report, &late).unwrap();
+        assert_eq!(report["verdict"], "refused");
+        assert_eq!(report["unknown_host_calls"], json!([[key, 3]]));
+        assert_eq!(report["unknown_host_call_count"], 3);
+        assert_eq!(report["failed"].as_array().unwrap().len(), 5);
+        let mut census = json!({"verdict":"partial","reason":"prior","counted_calls":{},
+            "phases":[{"stage":"entrypoints","failures":["prior"]}]});
+        fold_late_events(&mut census, &late).unwrap();
+        assert_eq!(census["counted_calls"][key], 2);
+        assert_eq!(census["phases"][0]["failures"], report["failed"]);
+        assert_eq!(census["reason"].as_str().unwrap().lines().count(), 5);
+    }
 }
 
 #[cfg(test)]

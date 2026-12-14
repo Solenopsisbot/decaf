@@ -1767,19 +1767,27 @@ pub fn append_failures(failures: &mut Vec<String>, event: &AttributedEvent) {
     }
 }
 
-/// Re-read `session_id`'s durable ledger post-teardown and fold any `late_events` into `host`
-/// (Stage 1, B1'). Returns a clone of the late events for diagnostic reporting.
-pub fn fold_session_late_events(session_id: u64, host: &mut StdHost) -> Vec<AttributedEvent> {
+/// Snapshot this session alone, after cooperative teardown (Stage 1, B1').
+pub fn session_late_events(session_id: u64) -> Vec<AttributedEvent> {
     let Some(ledger) = ledger_for_session(session_id) else {
         return Vec::new();
     };
-    let events = ledger
+    ledger
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .late_events
-        .clone();
+        .clone()
+}
+
+pub fn late_event_hook(event: &AttributedEvent) -> String {
+    format!("hotspot: late mod-thread event: {}", event.reason)
+}
+
+/// Fold the final ledger delta into the embedder's host exactly once per event.
+pub fn fold_session_late_events(session_id: u64, host: &mut StdHost) -> Vec<AttributedEvent> {
+    let events = session_late_events(session_id);
     for event in &events {
-        host.note_unknown_game_hook(&format!("hotspot: late mod-thread event: {}", event.reason));
+        host.note_unknown_game_hook(&late_event_hook(event));
     }
     events
 }

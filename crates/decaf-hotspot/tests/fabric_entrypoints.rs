@@ -2454,6 +2454,22 @@ public class CountMixin {
 /// no access to supervision hooks. Exercise both launchers with identical inputs.
 #[test]
 fn worker_reporting_in_cli_and_fabric_start() {
+    // The late case poisons its JVM permanently. Keep it in its own process.
+    let late = std::env::var_os("DECAF_REPORT_LATE_WORKER").is_some();
+    if !late {
+        let status = Command::new("timeout")
+            .arg("45s")
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worker_reporting_in_cli_and_fabric_start",
+                "--nocapture",
+            ])
+            .env("DECAF_REPORT_LATE_WORKER", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "late report: {status}");
+    }
     use decaf_hotspot::embed::{FabricLaunch, start_fabric};
     use decaf_hotspot::vm::{Vm, VmConfig};
 
@@ -2464,7 +2480,34 @@ fn worker_reporting_in_cli_and_fabric_start() {
         "        resetLaunchState();\n        decaf.rt.sandbox.WorkerReport.run();",
         1,
     );
-    let helper = r#"package decaf.rt.sandbox;
+    let helper = if late {
+        r#"package decaf.rt.sandbox;
+import decaf.rt.Refused;
+import java.util.concurrent.*;
+public class WorkerReport {
+    static final CountDownLatch ready = new CountDownLatch(1), release = new CountDownLatch(1);
+    static Thread worker;
+    public static void run() throws Exception {
+        System.setProperty("decaf.threads.test.hooks", "1");
+        ModThreads.pushDispatchOrigin("reportmod", "main");
+        try {
+            worker = ModThreads.startForTest(() -> {
+                ready.countDown();
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("release timeout");
+                } catch (InterruptedException e) { throw new AssertionError(e); }
+                new Refused("late-worker");
+            }, "late-worker", "r/Report");
+            if (!ready.await(2, TimeUnit.SECONDS)) throw new AssertionError("setup: worker not ready");
+        } finally { ModThreads.popDispatchOrigin(); }
+    }
+    public static void afterSeal() throws InterruptedException {
+        release.countDown();
+        if (!worker.join(java.time.Duration.ofSeconds(2))) throw new AssertionError("late worker stuck");
+    }
+}"#
+    } else {
+        r#"package decaf.rt.sandbox;
 import decaf.rt.Refused;
 public class WorkerReport {
     public static void run() throws Exception {
@@ -2481,13 +2524,22 @@ public class WorkerReport {
             ModThreads.popDispatchOrigin();
         }
     }
-}"#;
+}"#
+    };
+    let mut sources = vec![
+        write(&work.0.join("Entrypoints.java"), &entrypoints),
+        write(&work.0.join("WorkerReport.java"), helper),
+    ];
+    if late {
+        let threads = include_str!("../java/decaf/rt/sandbox/ModThreads.java").replacen(
+            "        setTeardownInProgressNative(sessionId, true);",
+            "        WorkerReport.afterSeal();\n        setTeardownInProgressNative(sessionId, true);", 1);
+        assert!(threads.contains("WorkerReport.afterSeal();"));
+        sources.push(write(&work.0.join("ModThreads.java"), &threads));
+    }
     javac(
         &["--release", "25", "-cp", rt.classes.to_str().unwrap()],
-        &[
-            write(&work.0.join("Entrypoints.java"), &entrypoints),
-            write(&work.0.join("WorkerReport.java"), helper),
-        ],
+        &sources,
         &rt.classes,
     );
     let source = write(
@@ -2505,10 +2557,17 @@ public class WorkerReport {
     )
     .unwrap();
     let cli = launch(&rt, &[&root], "main", false);
-    let failures = ["mod-thread reportmod (main): worker-caught"];
-    assert_eq!(cli["failed"], json!(failures), "{cli}");
-    assert_eq!(cli["unknown_host_call_count"], 1, "{cli}");
-    assert_eq!(cli["bridge_refusals"], json!(["worker-caught"]), "{cli}");
+    let failures = if late {
+        ["mod-thread reportmod late (main): late-worker"]
+    } else {
+        ["mod-thread reportmod (main): worker-caught"]
+    };
+    let census = late.then(|| launch(&rt, &[&root], "main", true));
+    if !late {
+        assert_eq!(cli["failed"], json!(failures), "{cli}");
+        assert_eq!(cli["unknown_host_call_count"], 1, "{cli}");
+        assert_eq!(cli["bridge_refusals"], json!(["worker-caught"]), "{cli}");
+    }
 
     let resolver = std::env::var("DECAF_FABRIC_RESOLVER_CP").unwrap();
     let jars = [root.display().to_string()];
@@ -2533,6 +2592,24 @@ public class WorkerReport {
         assert_eq!(result.failures, failures);
         assert_eq!(result.bridge_counted, 1);
         assert_eq!(result.host.unknown_host_call_count(), 2);
+        if let Some(census) = census {
+            let expected = result.host.unknown_host_calls();
+            eprintln!(
+                "late reports: CLI {} / {}, facts {} / {}, embed {expected:?}",
+                cli["verdict"], cli["unknown_host_call_count"], census["verdict"], census["reason"]
+            );
+            assert_eq!(cli["late_mod_thread_events"], 1, "{cli}");
+            assert_eq!(cli["failed"], json!(failures), "{cli}");
+            assert_eq!(cli["verdict"], "ran-partial", "{cli}");
+            assert_eq!(cli["unknown_host_call_count"], 2);
+            assert_eq!(cli["unknown_host_calls"], json!(expected));
+            assert_eq!(census["verdict"], "partial");
+            assert_eq!(census["reason"], failures[0]);
+            assert_eq!(phase(&census, "entrypoints")["failures"], json!(failures));
+            for (key, n) in expected {
+                assert_eq!(census["counted_calls"][key], n);
+            }
+        }
     }
     // SAFETY: detached, no live workers.
     unsafe { vm.destroy() }.unwrap();
