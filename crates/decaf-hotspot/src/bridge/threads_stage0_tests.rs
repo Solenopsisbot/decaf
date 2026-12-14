@@ -69,6 +69,21 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicReference;
 
 public final class Stage0Probe {
+    public static void nestedRefusals() {
+        new Refused("nested ordinary");
+        Refused.alreadyCounted("nested placeholder");
+        try {
+            Counted.total();
+            throw new AssertionError("reentered a borrowed bridge");
+        } catch (Refused expected) {
+            if (!"reentrant bridge call".equals(expected.getMessage())) throw expected;
+        }
+    }
+
+    public static void uncaughtRefusal() {
+        throw new Refused("nested uncaught");
+    }
+
     /** 1. Un-admitted Java thread calling Counted.total() must throw Refused, never InternalError. */
     public static String countedTotalOffThread() throws Exception {
         AtomicReference<String> outcome = new AtomicReference<>();
@@ -890,6 +905,57 @@ fn threads_stage0_concurrency_hardening() {
             "Session 2 must set dispatch name to \"main\""
         );
 
+        // A Java callback under STATE can construct Refused directly or trigger a
+        // native rejection. Both log through JNI. Bound a self-deadlock in this child.
+        let (done, wait) = std::sync::mpsc::channel();
+        let watchdog = std::thread::spawn(move || {
+            if matches!(
+                wait.recv_timeout(std::time::Duration::from_secs(10)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                eprintln!("nested refusal logging blocked on bridge state");
+                std::process::exit(1);
+            }
+        });
+        let tid = std::thread::current().id();
+        let before = super::reentrant_refusals();
+        let (raised, refused, window) = with(|s| {
+            let lengths = (
+                s.raised.len(),
+                s.refusals.len(),
+                s.thread_refusal_count(tid),
+            );
+            env.call_static_method("decaf/rt/Stage0Probe", "nestedRefusals", "()V", &[])
+                .unwrap();
+            lengths
+        });
+        let uncaught = super::access(|_| {
+            env.call_static_method("decaf/rt/Stage0Probe", "uncaughtRefusal", "()V", &[])?;
+            Ok(())
+        });
+        assert!(matches!(uncaught, Err(super::Fail::Jni)));
+        assert_eq!(crate::java_error(env), "decaf.rt.Refused: nested uncaught");
+        done.send(()).unwrap();
+        watchdog.join().unwrap();
+        let expected = [
+            "nested ordinary",
+            "nested placeholder",
+            "reentrant bridge call",
+            "nested uncaught",
+        ];
+        with(|s| {
+            assert_eq!(&s.raised[raised..], expected);
+            assert_eq!(
+                &s.refusals[refused..],
+                ["nested ordinary", "nested uncaught"]
+            );
+            assert_eq!(s.thread_refusal_count(tid), window + expected.len());
+            for (i, text) in expected.iter().enumerate() {
+                assert_eq!(s.thread_refusal_at(tid, window + i).as_deref(), Some(*text));
+            }
+        });
+        assert_eq!(super::reentrant_refusals(), before + 1);
+
         // 8 (S0-M1). Simulate ensure_models_bound failing after taking backend.session (leaving
         // backend.session == None) and assert Counted.total(), Boundary.refusalCount(), and
         // subsequent counted calls throw counted decaf.rt.Refused, never java.lang.InternalError.
@@ -931,7 +997,7 @@ fn threads_stage0_concurrency_hardening() {
                 s.poison_count()
             );
             assert!(
-                !s.raised.is_empty(),
+                s.raised.len() > raised + expected.len(),
                 "Refused.<init> logRefusal must still record raised refusals after lost session"
             );
         }

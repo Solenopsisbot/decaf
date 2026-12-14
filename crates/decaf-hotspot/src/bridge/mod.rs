@@ -607,6 +607,8 @@ thread_local! {
     /// Set while a `Refused` that reports a call the host already counted is
     /// constructed, so its constructor does not log a second count.
     static ALREADY_COUNTED: Cell<bool> = const { Cell::new(false) };
+    // Only populated if Java reports a refusal while this thread owns STATE.
+    static DEFERRED_REFUSALS: Cell<Vec<Refusal>> = const { Cell::new(Vec::new()) };
     /// Per-thread counted-call total `(session_id, count)` for the active session
     /// (Stage 0: preserves `MixinWeaver`'s per-thread counter invariant).
     static THREAD_COUNTED_CALLS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
@@ -753,49 +755,85 @@ pub fn collection_point() -> Result<(), String> {
 /// created, so a refusal thrown by rewritten mod code is counted like one from a
 /// native. Without a session there is nothing to count into.
 pub fn log_refusal(text: String) {
-    // The host already counted the call this exception reports: a stage still
-    // sees it (`raised` / `ledger.thread_refusals`), the verdict does not count it again.
-    let counted = ALREADY_COUNTED.replace(false);
-    let tid = std::thread::current().id();
-    // No thread check: a refusal raised on a thread the bridge did not admit
-    // (a JDK thread running mod code) is counted like any other. A closed
-    // session has nothing to count into. Uses `with_active_state_uncounted` so
-    // `Refused.<init>` still records the refusal even if the model session was
-    // lost (S0-M1) without touching `unknown_count()` or double-poisoning.
-    let _ = with_active_state_uncounted(|state| {
-        state.raised.push(text.clone());
-        state
-            .ledger
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .thread_refusals
-            .entry(tid)
-            .or_default()
-            .push(text.clone());
-        if !counted {
-            state.refusals.push(text);
-        }
-        Ok(())
-    });
+    Refusal {
+        text,
+        counted: ALREADY_COUNTED.replace(false),
+    }
+    .log();
 }
 
 /// Record a refusal Java raised for a use the host already counted (a placeholder's
 /// use, `decaf.rt.Refused.alreadyCounted`): stage guards see it, the verdict does not
 /// count it twice. H2.
 pub fn log_raised(text: String) {
-    let tid = std::thread::current().id();
-    let _ = with_active_state_uncounted(|state| {
-        state.raised.push(text.clone());
+    Refusal {
+        text,
+        counted: true,
+    }
+    .log();
+}
+
+struct Refusal {
+    text: String,
+    counted: bool,
+}
+
+impl Refusal {
+    fn log(self) {
+        if THREAD_CONTEXT.get() == ThreadContext::InCall {
+            // Refused.<init> can call back from JNI while we already hold STATE.
+            // Neither wait on our own lock nor alias the caller's mutable borrow.
+            let mut pending = DEFERRED_REFUSALS.take();
+            pending.push(self);
+            DEFERRED_REFUSALS.set(pending);
+            return;
+        }
+        // Other threads still serialize on STATE. Even a thread outside the bridge
+        // or a session that lost its model must be able to report a refusal.
+        let _ = with_active_state_uncounted(|state| {
+            self.record(state);
+            Ok(())
+        });
+    }
+
+    fn record(self, state: &mut State) {
+        state.raised.push(self.text.clone());
         state
             .ledger
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .thread_refusals
-            .entry(tid)
+            .entry(std::thread::current().id())
             .or_default()
-            .push(text);
-        Ok(())
-    });
+            .push(self.text.clone());
+        if !self.counted {
+            state.refusals.push(self.text);
+        }
+    }
+}
+
+/// Flush nested Java diagnostics in order into the very session that raised them,
+/// before unlocking STATE, including on error or unwind.
+struct StateCall<'a> {
+    state: &'a mut State,
+    _context: RestoreContext,
+}
+
+impl<'a> StateCall<'a> {
+    fn new(state: &'a mut State) -> Self {
+        Self {
+            state,
+            _context: RestoreContext(THREAD_CONTEXT.replace(ThreadContext::InCall)),
+        }
+    }
+}
+
+impl Drop for StateCall<'_> {
+    fn drop(&mut self) {
+        for refusal in DEFERRED_REFUSALS.take() {
+            refusal.record(self.state);
+        }
+    }
 }
 
 pub fn is_quiesced() -> bool {
@@ -844,8 +882,6 @@ pub(crate) fn try_with_thread_counted() -> Result<u64, Fail> {
 
 fn access<R>(f: impl FnOnce(&mut State) -> Result<R, Fail>) -> Result<R, Fail> {
     check_thread()?;
-    THREAD_CONTEXT.set(ThreadContext::InCall);
-    let _context = RestoreContext(ThreadContext::Ready);
     with_active_state(f)
 }
 
@@ -884,6 +920,8 @@ fn with_active_state<R>(f: impl FnOnce(&mut State) -> Result<R, Fail>) -> Result
     check_active()?;
     match state.as_mut() {
         Some(state) => {
+            let call = StateCall::new(state);
+            let state = &mut *call.state;
             let session_id = state.session_id;
             let mut before = None;
             let (result, delta) =
@@ -982,7 +1020,7 @@ pub fn close_with_host<R>(read: impl FnOnce(&mut State) -> R) -> Result<(R, StdH
     check_active().map_err(|fail| format!("bridge session: {fail:?}"))?;
     let state = guard.as_mut().as_mut().ok_or("no bridge session")?;
     let _ = state.verify_facts();
-    let answer = read(state);
+    let answer = read(StateCall::new(state).state);
     state
         .ledger
         .lock()
