@@ -466,6 +466,12 @@ public final class WovenTarget {
     public static Thread injectedConstruct() {
         return new Thread(() -> {}, "mixin-injected-thread");
     }
+
+    @MixinMerged(mixin = "com.example.mixinmod.InjectedMixin")
+    public static java.util.function.Supplier<Thread> deferred() { return Thread::new; }
+
+    public static Thread ordinary() { return new Thread(); }
+    public static void through(Runnable work) { work.run(); }
 }
 "#;
 
@@ -662,8 +668,8 @@ public final class Stage1Probe {
 
     /** 2. M8: 200-iteration tight join-before-epilogue probe. */
     public static String testJoinBeforeEpilogueM8() throws Exception {
-        checkCompletionOrder();
         ModThreads.pushDispatchOrigin("m8-mod", "main");
+        checkCompletionOrder();
         ThreadPoolExecutor pool = ModThreads.newSupervisedPoolForTest(
                 2, 2, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
                 Executors.defaultThreadFactory(), null, "mod/m8/Main");
@@ -690,6 +696,282 @@ public final class Stage1Probe {
         } finally {
             ModThreads.popDispatchOrigin();
         }
+    }
+
+    private static ModThreads.TrackedTask tracked(Future<?> f) throws Exception {
+        Method lookup = ModThreads.class.getDeclaredMethod("lookupFutureTask", Object.class);
+        lookup.setAccessible(true);
+        return (ModThreads.TrackedTask) lookup.invoke(null, f);
+    }
+
+    // A regression in an untimed observer must fail a bounded harness wait, not hang the suite.
+    private static void bounded(ThreadPoolExecutor one, String label, java.util.concurrent.Callable<Void> test)
+            throws Exception {
+        Future<Void> probe = ModThreads.submitForTest(one, test, "mod/b8/Main");
+        try {
+            probe.get(5, TimeUnit.SECONDS);
+        } catch (Exception failure) {
+            throw new AssertionError(label + ": " + failure, failure);
+        }
+        ModThreads.getForTest(probe);
+    }
+
+    // Exercise the same wrapper without registering deliberately failed windows as session work.
+    private static void checkFailedWindows() throws Exception {
+        Method run = ModThreads.class.getDeclaredMethod("runInTaskWindow",
+                ModThreads.TrackedTask.class, Runnable.class);
+        Method context = ModThreads.class.getDeclaredMethod("currentExecContextIdNative");
+        run.setAccessible(true);
+        context.setAccessible(true);
+        Object before = context.invoke(null);
+        for (boolean enter : new boolean[] { true, false }) {
+            // Force entry failure with a null origin. For exit failure deliberately consume
+            // the real native frame early so the wrapper cannot obtain a second snapshot.
+            var sid = ModThreads.class.getDeclaredField("currentSessionId");
+            sid.setAccessible(true);
+            var exit = ModThreads.class.getDeclaredMethod("exitTaskWindowNative", long.class, long.class);
+            exit.setAccessible(true);
+            ModThreads.TrackedTask task = new ModThreads.TrackedTask(sid.getLong(null), Long.MAX_VALUE,
+                    enter ? null : ModThreads.resolveOrigin(null), List.of(), false);
+            AtomicInteger calls = new AtomicInteger();
+            try {
+                run.invoke(null, task, (Runnable) () -> {
+                    calls.incrementAndGet();
+                    try { exit.invoke(null, task.sessionId, task.taskId); }
+                    catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+                });
+                throw new AssertionError("missing task window failure");
+            } catch (java.lang.reflect.InvocationTargetException expected) {
+                check(enter ? expected.getCause() instanceof NullPointerException
+                        : expected.getCause() instanceof IllegalStateException, "unexpected window failure " + expected);
+            }
+            check(calls.get() == (enter ? 0 : 1) && task.epilogueDone.getCount() == 0
+                    && task.outcome.get() == null && !task.completedObserved.get(), "failed window certified");
+            check(!ModThreads.inTaskWindow() && before.equals(context.invoke(null)), "leaked task frame");
+        }
+    }
+
+    private static void checkTerminalEdges(ThreadPoolExecutor one) throws Exception {
+        checkFailedWindows();
+        Future<?> failedTask = ModThreads.submitForTest(one, () -> {
+            Boundary.logRaised("failed-callable");
+            throw new IllegalArgumentException("callable");
+        }, "mod/b8/Main");
+        bounded(one, "exceptional get", () -> {
+            int r = Boundary.refusalCount();
+            try {
+                ModThreads.getForTest(failedTask);
+                throw new AssertionError("missing callable exception");
+            } catch (java.util.concurrent.ExecutionException expected) {
+                check(expected.getCause() instanceof IllegalArgumentException
+                        && tracked(failedTask).completedObserved.get() && Boundary.refusalCount() == r + 1
+                        && "failed-callable".equals(Boundary.refusalAt(r)), "exceptional get lost effects");
+            }
+            return null;
+        });
+        bounded(one, "skipped callbacks", () -> {
+            IllegalStateException boom = new IllegalStateException("upstream");
+            CompletableFuture<Integer> failed = ModThreads.supplyAsyncForTest(() -> {
+                Boundary.count("java/lang/Thread", "getId", "()J", Boundary.OTHER);
+                Boundary.logRaised("failed-upstream");
+                throw boom;
+            }, Runnable::run, "mod/b8/Main");
+            CompletableFuture<Integer> apply = ModThreads.thenApplyForTest(failed,
+                    v -> { throw new AssertionError("thenApply ran"); }, "mod/b8/Main");
+            CompletableFuture<Void> accept = ModThreads.thenAcceptForTest(apply,
+                    v -> { throw new AssertionError("thenAccept ran"); }, "mod/b8/Main");
+            long c = Counted.total();
+            int r = Boundary.refusalCount();
+            try {
+                ModThreads.cfJoinForTest(accept);
+                throw new AssertionError("missing exceptional join");
+            } catch (java.util.concurrent.CompletionException expected) {
+                check(expected.getCause() == boom, "join lost upstream cause");
+            }
+            check(tracked(apply).completedObserved.get() && tracked(accept).completedObserved.get()
+                    && tracked(failed).completedObserved.get(), "exceptional chain not observed");
+            check(Counted.total() == c + 1 && Boundary.refusalCount() == r + 1
+                    && "failed-upstream".equals(Boundary.refusalAt(r)), "exceptional join lost effects");
+            try {
+                ModThreads.getForTest(failed);
+                throw new AssertionError("missing exceptional get");
+            } catch (java.util.concurrent.ExecutionException expected) {
+                check(expected.getCause() == boom, "get lost upstream cause");
+            }
+            check(Counted.total() == c + 1 && Boundary.refusalCount() == r + 1, "exception double merge");
+            return null;
+        });
+        bounded(one, "queued cancellation", () -> {
+            // This probe occupies the only worker, so this FutureTask cannot have entered.
+            Future<?> queued = ModThreads.submitForTest(one, () -> {
+                throw new AssertionError("cancelled task ran");
+            }, "mod/b8/Main");
+            check(queued.cancel(false), "cancel queued task");
+            try {
+                ModThreads.getForTest(queued);
+                throw new AssertionError("missing cancellation");
+            } catch (java.util.concurrent.CancellationException expected) {
+                check(tracked(queued).completedObserved.get(), "queued cancellation not observed");
+            }
+            AtomicReference<Runnable> held = new AtomicReference<>();
+            CompletableFuture<Integer> f = ModThreads.supplyAsyncForTest(() -> 1, held::set, "mod/b8/Main");
+            CompletableFuture<Void> cancelled = ModThreads.allOfForTest(f);
+            check(cancelled.cancel(false), "cancel allOf");
+            try {
+                ModThreads.cfJoinForTest(cancelled);
+                throw new AssertionError("missing allOf cancellation");
+            } catch (java.util.concurrent.CancellationException expected) {
+                check(!tracked(f).completedObserved.get(), "cancelled allOf observed pending input");
+            }
+            held.get().run();
+            ModThreads.cfJoinForTest(f);
+            CompletableFuture<Integer> skipped = ModThreads.supplyAsyncForTest(
+                    () -> { throw new AssertionError("cancelled supplier ran"); }, held::set, "mod/b8/Main");
+            check(skipped.cancel(false), "cancel supplier");
+            try {
+                ModThreads.cfJoinForTest(skipped);
+                throw new AssertionError("missing supplier cancellation");
+            } catch (java.util.concurrent.CancellationException expected) {
+                check(tracked(skipped).completedObserved.get(), "skipped supplier not observed");
+            }
+            held.get().run();
+            check(tracked(skipped).outcome.get() == null, "cancelled supplier published an outcome");
+            return null;
+        });
+        bounded(one, "running cancellation", () -> {
+            // An isolated record lets us verify the unjoined classification without poisoning
+            // this fixture's clean session. Cancel while the actual function window is active.
+            CompletableFuture<Void> cf = new CompletableFuture<>();
+            ModThreads.TrackedTask task = new ModThreads.TrackedTask(
+                    tracked(failedTask).sessionId, Long.MAX_VALUE - 1,
+                    ModThreads.resolveOrigin(null), List.of(), false);
+            Method register = ModThreads.class.getDeclaredMethod("registerFutureTask",
+                    Object.class, ModThreads.TrackedTask.class);
+            Method run = ModThreads.class.getDeclaredMethod("runInTaskWindow",
+                    ModThreads.TrackedTask.class, Runnable.class);
+            register.setAccessible(true);
+            run.setAccessible(true);
+            register.invoke(null, cf, task);
+            int r = Boundary.refusalCount();
+            run.invoke(null, task, (Runnable) () -> {
+                check(cf.cancel(false), "running cancellation failed");
+                try {
+                    ModThreads.cfJoinForTest(cf);
+                    throw new AssertionError("missing running cancellation");
+                } catch (java.util.concurrent.CancellationException expected) {
+                    check(!task.completedObserved.get(), "running body certified by cancellation");
+                }
+                Boundary.logRaised("after-cancel");
+            });
+            try {
+                ModThreads.getForTest(cf);
+                throw new AssertionError("missing subsequent cancellation");
+            } catch (java.util.concurrent.CancellationException expected) {
+                check(task.outcome.get() != null && !task.completedObserved.get()
+                        && Boundary.refusalCount() == r, "cancelled get acquired late effects");
+            }
+            return null;
+        });
+        for (boolean aggregate : new boolean[] { false, true }) {
+            bounded(one, "interrupted get allOf=" + aggregate, () -> {
+                AtomicReference<Runnable> held = new AtomicReference<>();
+                CompletableFuture<Integer> f = ModThreads.supplyAsyncForTest(() -> {
+                    Boundary.logRaised("after-interrupt");
+                    return 1;
+                }, held::set, "mod/b8/Main");
+                Future<?> wait = aggregate ? ModThreads.allOfForTest(f) : f;
+                int r = Boundary.refusalCount();
+                Thread.currentThread().interrupt();
+                try {
+                    ModThreads.getForTest(wait);
+                    throw new AssertionError("interrupted get returned");
+                } catch (InterruptedException expected) {
+                    check(!Thread.interrupted(), "get did not consume interrupt per JDK");
+                }
+                check(!tracked(wait).completedObserved.get() && !tracked(f).completedObserved.get(),
+                        "interrupted get certified completion");
+                long c = Counted.total();
+                check(!ModThreads.isDoneForTest(f) && Counted.total() == c + 1, "interrupted poll free");
+                held.get().run();
+                check(Boundary.refusalCount() == r, "interrupted edge merged refusal");
+                ModThreads.getForTest(wait);
+                check(Boundary.refusalCount() == r + 1, "completed get lost refusal");
+                return null;
+            });
+        }
+    }
+
+    private static void checkObservationGraph(ThreadPoolExecutor one) throws Exception {
+        bounded(one, "snapshot at submission", () -> {
+            CompletableFuture<Integer> f = ModThreads.supplyAsyncForTest(() -> 7, Runnable::run, "mod/b8/Main");
+            AtomicReference<Runnable> held = new AtomicReference<>();
+            CompletableFuture<Long> early = ModThreads.supplyAsyncForTest(() -> {
+                ModThreads.isDoneForTest(f);
+                return Counted.total();
+            }, held::set, "mod/b8/Main");
+            ModThreads.cfJoinForTest(f);
+            held.get().run();
+            check(ModThreads.cfJoinForTest(early) == 1, "observation after submission leaked into task");
+            return null;
+        });
+        bounded(one, "overlapping merges", () -> {
+            CompletableFuture<Integer> leaf = ModThreads.supplyAsyncForTest(() -> {
+                Boundary.count("java/lang/Thread", "getId", "()J", Boundary.OTHER);
+                Boundary.logRaised("shared");
+                return 7;
+            }, Runnable::run, "mod/b8/Main");
+            CompletableFuture<Integer> left = ModThreads.supplyAsyncForTest(() -> {
+                Boundary.logRaised("before");
+                int v = ModThreads.cfJoinForTest(leaf);
+                Boundary.logRaised("after");
+                return v;
+            }, Runnable::run, "mod/b8/Main");
+            CompletableFuture<Integer> right = ModThreads.supplyAsyncForTest(() -> {
+                int v = ModThreads.cfJoinForTest(leaf);
+                Boundary.count("java/lang/Thread", "getId", "()J", Boundary.OTHER);
+                Boundary.logRaised("shared");
+                return v;
+            }, Runnable::run, "mod/b8/Main");
+            int r = Boundary.refusalCount();
+            long c = Counted.total();
+            ModThreads.cfJoinForTest(left);
+            check(ModThreads.stateForTest(leaf) == Future.State.SUCCESS && Counted.total() == c + 1,
+                    "transitive poll must be free");
+            ModThreads.cfJoinForTest(right);
+            ModThreads.getForTest(leaf);
+            check(Counted.total() == c + 2 && Boundary.refusalCount() == r + 4
+                    && "before".equals(Boundary.refusalAt(r)) && "shared".equals(Boundary.refusalAt(r + 1))
+                    && "after".equals(Boundary.refusalAt(r + 2)) && "shared".equals(Boundary.refusalAt(r + 3)),
+                    "overlap must preserve order and distinct equal refusals exactly once");
+            CompletableFuture<?> layer = leaf;
+            for (int i = 0; i < 32; i++) layer = ModThreads.allOfForTest(layer, layer);
+            ModThreads.cfJoinForTest(layer);
+            check(Counted.total() == c + 2 && Boundary.refusalCount() == r + 4, "allOf duplicated leaf");
+            return null;
+        });
+        CompletableFuture<Integer> f = ModThreads.supplyAsyncForTest(() -> {
+            Boundary.count("java/lang/Thread", "getId", "()J", Boundary.OTHER);
+            Boundary.logRaised("worker-leaf");
+            return 42;
+        }, one, "mod/b8/Main");
+        Future<Integer> observer = ModThreads.submitForTest(one, () -> ModThreads.getForTest(f), "mod/b8/Main");
+        observer.get(5, TimeUnit.SECONDS);
+        long c = Counted.total();
+        int r = Boundary.refusalCount();
+        ModThreads.getForTest(observer);
+        ModThreads.getForTest(f);
+        check(Counted.total() == c + 1 && Boundary.refusalCount() == r + 1,
+                "worker then direct get merged twice");
+        bounded(one, "inherited poll", () -> {
+            check(ModThreads.isDoneForTest(f) && Counted.total() == 0 && Boundary.refusalCount() == 0,
+                    "submission must inherit observation without importing effects");
+            ModThreads.getForTest(f);
+            check(Counted.total() == 1 && Boundary.refusalCount() == 1,
+                    "inherited poll permission suppressed explicit merge");
+            return null;
+        });
+        check(Counted.total() == c + 1 && Boundary.refusalCount() == r + 1,
+                "direct then indirect get merged twice");
     }
 
     /** 3. B8(a), B8(b), B8(c), M15 unified ExecContext tests. */
@@ -738,23 +1020,26 @@ public final class Stage1Probe {
                 Future<Thread> t1 = ModThreads.submitForTest(exec, () -> {
                     ModThreads.getForTest(target);
                     t1Got.countDown();
-                    if (p == 0) holdT1.await(5, TimeUnit.SECONDS);
+                    if (p == 0) check(holdT1.await(5, TimeUnit.SECONDS), "B8(b) release timeout");
                     return Thread.currentThread();
                 }, "mod/b8/Main");
                 check(t1Got.await(5, TimeUnit.SECONDS), "B8(b) t1 timeout");
-                if (placement == 1) {
-                    ModThreads.getForTest(t1); // Let Task 1 finish so Task 2 reuses the same worker!
-                }
+                // Submit before observing Task 1, even on the single-worker path.
+                AtomicReference<Thread> pollingThread = new AtomicReference<>();
                 Future<Long> t2 = ModThreads.submitForTest(exec, () -> {
+                    pollingThread.set(Thread.currentThread());
                     long c0 = Counted.total();
                     ModThreads.isDoneForTest(target);
                     return Counted.total() - c0;
                 }, "mod/b8/Main");
-                long pollDelta = ModThreads.getForTest(t2);
-                if (placement == 0) {
+                try {
+                    t2.get(5, TimeUnit.SECONDS);
+                } finally {
                     holdT1.countDown();
-                    ModThreads.getForTest(t1);
                 }
+                long pollDelta = ModThreads.getForTest(t2);
+                check((ModThreads.getForTest(t1) == pollingThread.get()) == (p == 1),
+                        "B8(b) wrong worker placement " + p);
                 check(pollDelta == 1,
                         "B8(b) placement=" + placement + " must count isDone() in Task 2's own ExecContext (delta=" + pollDelta + ")");
             }
@@ -826,25 +1111,32 @@ public final class Stage1Probe {
             // M15: per-task window isolation (fast inline vs slow worker) does not mutate dispatch until join!
             for (int mode = 0; mode < 2; mode++) {
                 final int m = mode;
-                CountDownLatch gate = new CountDownLatch(1);
+                CountDownLatch gate = new CountDownLatch(m);
+                AtomicReference<Thread> supplier = new AtomicReference<>();
+                AtomicReference<Thread> callback = new AtomicReference<>();
                 CompletableFuture<String> up = ModThreads.supplyAsyncForTest(() -> {
-                    if (m == 1) {
-                        try { gate.await(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                    supplier.set(Thread.currentThread());
+                    try {
+                        check(gate.await(5, TimeUnit.SECONDS), "M15 gate timeout");
+                    } catch (InterruptedException e) {
+                        throw new AssertionError(e);
                     }
                     return "x";
                 }, pool2, "mod/b8/Main");
-                if (mode == 0) {
-                    long dl = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-                    while (!up.isDone() && System.nanoTime() < dl) Thread.sleep(1);
-                }
-                ModThreads.cfJoinForTest(up); // observe upstream so registration itself doesn't add noise
+                if (m == 0) up.get(5, TimeUnit.SECONDS); // harness only, no modelled observation
+                check(up.isDone() == (m == 0), "M15 wrong upstream state at registration");
                 int dRefBefore = Boundary.refusalCount();
                 long dCntBefore = Counted.total();
                 CompletableFuture<Void> dep = ModThreads.thenAcceptForTest(up, s -> {
+                    callback.set(Thread.currentThread());
                     Boundary.count("java/lang/Thread", "getId", "()J", Boundary.OTHER);
                     Boundary.logRaised("m15-dep-refusal");
                 }, "mod/b8/Main");
-                if (mode == 1) gate.countDown();
+                gate.countDown();
+                dep.get(5, TimeUnit.SECONDS); // wait for the write before checking isolation
+                check(supplier.get() != dispatch && callback.get() == (m == 0 ? dispatch : supplier.get()),
+                        "M15 wrong callback thread mode=" + m);
+                dCntBefore++; // unobserved thenAccept registration counts in both placements
                 // Dispatch's own window must NOT have seen dep's count/refusal before cfJoinForTest(dep)!
                 check(Boundary.refusalCount() == dRefBefore,
                         "M15 mode=" + mode + " leaked dep refusal into dispatch before join");
@@ -902,10 +1194,16 @@ public final class Stage1Probe {
             long cPost = Counted.total();
             check(ModThreads.stateForTest(task2) == Future.State.SUCCESS && Counted.total() == cPost,
                     "post-get state() must be exact and free");
+            checkTerminalEdges(one);
+            checkObservationGraph(one);
             one.shutdown();
 
             // B1''' two-thread test: worker t observes f via get(), dispatch polls f.isDone() BEFORE t.join().
-            CompletableFuture<String> f = ModThreads.supplyAsyncForTest(() -> "v", pool, "mod/b1/Main");
+            CompletableFuture<String> f = ModThreads.supplyAsyncForTest(() -> {
+                Boundary.count("java/lang/Thread", "getId", "()J", Boundary.OTHER);
+                Boundary.logRaised("raw-leaf");
+                return "v";
+            }, pool, "mod/b1/Main");
             CountDownLatch workerObserved = new CountDownLatch(1);
             Thread t = ModThreads.startForTest(() -> {
                 try {
@@ -922,11 +1220,19 @@ public final class Stage1Probe {
             check(Counted.total() == beforePreJoinPoll + 1,
                     "B1''': dispatch poll BEFORE t.join() MUST count even though worker already called f.get()");
             // Now dispatch joins t (inheriting observed_futures = {f}), then polls again -> FREE!
+            int rawBefore = Boundary.refusalCount();
             ModThreads.joinForTest(t);
             long beforePostJoinPoll = Counted.total();
-            check(ModThreads.isDoneForTest(f), "f still done");
+            check(beforePostJoinPoll == beforePreJoinPoll + 2 && Boundary.refusalCount() == rawBefore + 1
+                    && "raw-leaf".equals(Boundary.refusalAt(rawBefore)), "raw join lost leaf effects");
+            // Fresh key: a second isDone would be free even if propagation were broken.
+            check(ModThreads.stateForTest(f) == Future.State.SUCCESS, "f still done");
             check(Counted.total() == beforePostJoinPoll,
                     "B1''': dispatch poll AFTER t.join() must be exact and free");
+
+            ModThreads.getForTest(f);
+            check(Counted.total() == beforePostJoinPoll && Boundary.refusalCount() == rawBefore + 1,
+                    "raw then direct get merged twice");
 
             // m15: allOf observes all upstreams; anyOf counts and does NOT observe upstreams.
             CompletableFuture<String> a = ModThreads.supplyAsyncForTest(() -> "A", pool, "mod/b1/Main");
@@ -1053,30 +1359,44 @@ public final class Stage1Probe {
         ModThreads.recordClassOwner(JijHelper.class, "jar:file:/virtual/shared-jij.jar!/");
         check(ModThreads.ownerModsOf(JijHelper.class).equals(Set.of("rootA", "rootB")),
                 "M13': shared JiJ class owners, got: " + ModThreads.ownerModsOf(JijHelper.class));
+        ModThreads.registerClassOwners("lib/JijHelper",
+                ModThreads.ownerModsOf(JijHelper.class).toArray(String[]::new));
         Thread w2 = ModThreads.startForTest(() -> {
             throw new Refused("shared-jij-refusal");
-        }, "jij-worker", "decaf/rt/sandbox/Stage1Probe$JijHelper");
+        }, "jij-worker", "lib/JijHelper");
         ModThreads.joinForTest(w2);
 
         // 5c. Superclass <clinit> (M12') & shared-base dynamic this.getClass() (m20) + @MixinMerged (m17).
         ModThreads.clearPluginMods();
-        ModThreads.registerPluginMods("pluginmod1.Mod1Plugin", List.of("pluginmod1"));
-        ModThreads.registerPluginMods("pluginmod2.Mod2Plugin", List.of("pluginmod2"));
-        // registerJarOwners resets the class-owner table (production calls it once, in
-        // FabricPlan::open, before Mixin's Configs register mixin owners), so it goes first.
         ModThreads.registerJarOwners(
-                new String[] { targetJar },
-                new String[] { "targetmod" });
+                new String[] { pluginJar, targetJar },
+                new String[] { "pluginlib", "targetmod" });
         ModThreads.registerClassOwners("com/example/mixinmod/InjectedMixin", new String[] { "mixinmod" });
         Driver.open(new String[] { pluginJar, targetJar }, factsPath);
+        ModThreads.registerPluginMods(Driver.loader, "pluginmod1.Mod1Plugin", List.of("pluginmod1"));
+        ModThreads.registerPluginMods(Driver.loader, "pluginmod2.Mod2Plugin", List.of("pluginmod2"));
 
         // The full gate calls Service.findClass, which delegates to loadPluginClass:
         // the plugin origin is pushed BEFORE Class.forName initializes AbstractSharedPlugin.<clinit>.
-        // Reverting the push inside loadPluginClass leaves the <clinit> thread unattributed.
-        // resolveOrigin never answers empty (an unset context is <unknown-origin>, m10): the
-        // precondition is that nothing on this thread already attributes to pluginmod1.
-        check(!ModThreads.resolveOrigin(null).modIds().contains("pluginmod1"),
-                "M12' precondition: pluginmod1 already attributed: " + ModThreads.resolveOrigin(null));
+        // No dispatch or mod frame. Construction alone is fine, but work must never start.
+        check(ModThreads.resolveOrigin(null).modIds().isEmpty(), "m10: unexpected owner");
+        int reserved = ModThreads.modRequestedStartsForTest();
+        AtomicInteger ran = new AtomicInteger();
+        try {
+            Thread t = ModThreads.startForTest(ran::incrementAndGet, null, "unregistered/Missing");
+            ModThreads.joinForTest(t);
+            throw new AssertionError("m10: unattributable start admitted");
+        } catch (Refused r) {
+            check(r.getMessage().contains("unattributable mod thread start"), "m10: wrong refusal " + r);
+        }
+        try {
+            ModThreads.supplyAsyncForTest(ran::incrementAndGet, Runnable::run, null);
+            throw new AssertionError("m10: unattributable submission admitted");
+        } catch (Refused r) {
+            check(r.getMessage().contains("unattributable mod thread start"), "m10: wrong refusal " + r);
+        }
+        check(ran.get() == 0 && reserved == ModThreads.modRequestedStartsForTest(),
+                "m10: refused work ran or charged the cap");
         Class<?> p1Cls = initializePlugin("pluginmod1.Mod1Plugin");
         Class<?> baseCls = Class.forName("pluginlib.AbstractSharedPlugin", false, Driver.loader);
         Thread clinitThread = (Thread) baseCls.getField("clinitThread").get(null);
@@ -1084,21 +1404,21 @@ public final class Stage1Probe {
         synchronized (ModThreads.class) {
             clinitTag = tagOf(clinitThread);
         }
-        check(clinitTag != null && clinitTag.origin.modIds().contains("pluginmod1"),
+        check(clinitTag != null && clinitTag.origin.modIds().equals(Set.of("pluginmod1", "pluginlib")),
                 "M12': superclass <clinit> thread must attribute to pluginmod1, got: " + (clinitTag == null ? null : clinitTag.origin));
 
         // Shared base onLoad resolves dynamically via this.getClass() (m20)!
         Object p1 = p1Cls.getDeclaredConstructor().newInstance();
         p1Cls.getMethod("onLoad", String.class).invoke(p1, "pkg1");
         ModThreads.ThreadTag onLoad1 = tagOf((Thread) baseCls.getField("lastOnLoadThread").get(null));
-        check(onLoad1 != null && onLoad1.origin.modIds().equals(Set.of("pluginmod1")),
+        check(onLoad1 != null && onLoad1.origin.modIds().equals(Set.of("pluginmod1", "pluginlib")),
                 "m20: p1.onLoad must attribute to pluginmod1, got: " + (onLoad1 == null ? null : onLoad1.origin));
 
         Class<?> p2Cls = Class.forName("pluginmod2.Mod2Plugin", true, Driver.loader);
         Object p2 = p2Cls.getDeclaredConstructor().newInstance();
         p2Cls.getMethod("onLoad", String.class).invoke(p2, "pkg2");
         ModThreads.ThreadTag onLoad2 = tagOf((Thread) baseCls.getField("lastOnLoadThread").get(null));
-        check(onLoad2 != null && onLoad2.origin.modIds().equals(Set.of("pluginmod2")),
+        check(onLoad2 != null && onLoad2.origin.modIds().equals(Set.of("pluginmod2", "pluginlib")),
                 "m20: p2.onLoad must attribute to pluginmod2, got: " + (onLoad2 == null ? null : onLoad2.origin));
 
         // @MixinMerged (m17): thread constructed inside injected method attributes to mixinmod, NOT targetmod!
@@ -1112,6 +1432,22 @@ public final class Stage1Probe {
                         && !mergedTag.origin.modIds().contains("targetmod"),
                 "m17: @MixinMerged thread must attribute to mixinmod (not targetmod), got: "
                         + (mergedTag == null ? null : mergedTag.origin));
+        var make = (java.util.function.Supplier<?>) targetCls.getMethod("deferred").invoke(null);
+        check(tagOf((Thread) make.get()).origin.modIds().equals(Set.of("mixinmod")),
+                "m17: lost mixin owner in constructor forwarder");
+        targetCls.getMethod("through", Runnable.class).invoke(null, (Runnable) () ->
+                check(ModThreads.resolveOrigin(null).modIds().equals(Set.of("targetmod")),
+                        "m10: missing innermost mod frame"));
+
+        // Define the same binary name under a different loader with different root owners.
+        // Neither a lazy ClassValue nor the INIT hook may pick up the later name binding.
+        ModThreads.registerJarOwners(new String[] { targetJar }, new String[] { "other" });
+        Driver.open(new String[] { targetJar }, factsPath);
+        Class<?> other = Class.forName("targetmod.WovenTarget", true, Driver.loader);
+        check(ModThreads.ownerModsOf(other).equals(Set.of("other"))
+                        && tagOf((Thread) other.getMethod("ordinary").invoke(null)).origin.modIds().equals(Set.of("other"))
+                        && tagOf((Thread) targetCls.getMethod("ordinary").invoke(null)).origin.modIds().equals(Set.of("targetmod")),
+                "M13': class ownership crossed loaders");
         return "OK";
     }
 
@@ -1151,6 +1487,34 @@ public final class Stage1Probe {
             ModThreads.setUncaughtExceptionHandler(uehWorker, (t, e) -> {});
             check(ModThreads.getUncaughtExceptionHandler(uehWorker) == null,
                     "terminated thread must not expose cached handler");
+
+            // Constructor logging owns a refusal exactly once, including rethrows
+            // and work in the UEH. The join must include the UEH's final effects.
+            long beforeHandler = Counted.total();
+            int beforeRefusals = Boundary.refusalCount();
+            ModThreads.setDefaultUncaughtExceptionHandler((t, e) -> {
+                Boundary.count("java/lang/Thread", "getId", "()J", Boundary.OTHER);
+                throw new Refused("s5-handler");
+            });
+            Thread handled = ModThreads.startForTest(() -> { throw new RuntimeException(); },
+                    "in-handler", "mod/cap/Main");
+            ModThreads.joinForTest(handled);
+            ModThreads.setDefaultUncaughtExceptionHandler(null);
+            check(Counted.total() == beforeHandler + 1 && Boundary.refusalCount() == beforeRefusals + 1,
+                    "join missed or duplicated handler effects");
+
+            Thread caught = ModThreads.startForTest(() -> {
+                try { throw new Refused("s5-caught"); } catch (Refused ignored) {}
+                try { throw new Refused("s5-rethrown"); } catch (Refused e) { throw e; }
+            }, "catch-and-rethrow", "mod/cap/Main");
+            ModThreads.joinForTest(caught);
+            Thread already = ModThreads.startForTest(() -> {
+                Boundary.count("java/lang/Thread", "getId", "()J", Boundary.OTHER);
+                throw Refused.alreadyCounted("s5-already");
+            }, "already-counted", "mod/cap/Main");
+            ModThreads.joinForTest(already);
+            check(Counted.total() == beforeHandler + 2 && Boundary.refusalCount() == beforeRefusals + 4,
+                    "wrong joined diagnostic multiplicity");
 
             // getThreadFactory identity
             ThreadFactory origFactory = r -> new Thread(r, "orig-f");
@@ -1216,6 +1580,45 @@ public final class Stage1Probe {
             check(ModThreads.modRequestedStartsForTest() == reservedBefore + 4,
                     "M21: factory-created pool workers must not charge the mod-requested cap");
             four.shutdown();
+
+            int reservations = ModThreads.modRequestedStartsForTest();
+            for (int tooLarge : new int[] {65, Integer.MAX_VALUE - 1}) {
+                try {
+                    ModThreads.newSupervisedPoolForTest(1, tooLarge, 1, TimeUnit.SECONDS,
+                            null, null, null, "mod/cap/Main");
+                    throw new AssertionError("oversize finite pool accepted");
+                } catch (Refused expected) {}
+            }
+            check(ModThreads.modRequestedStartsForTest() == reservations, "failed reservation consumed cap");
+            try {
+                ModThreads.submitForTest(four, () -> 1, "mod/cap/Main");
+                throw new AssertionError("shut down pool accepted submission");
+            } catch (java.util.concurrent.RejectedExecutionException expected) {}
+            try {
+                ModThreads.supplyAsyncForTest(() -> 1, four, "mod/cap/Main");
+                throw new AssertionError("shut down pool accepted supplier");
+            } catch (java.util.concurrent.RejectedExecutionException expected) {}
+
+            ThreadPoolExecutor callerRuns = ModThreads.newSupervisedPoolForTest(1, 1, 1,
+                    TimeUnit.SECONDS, new java.util.concurrent.SynchronousQueue<>(), null,
+                    new ThreadPoolExecutor.CallerRunsPolicy(), "mod/cap/Main");
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            long beforeSaturation = Counted.total();
+            Future<Boolean> busy = ModThreads.submitForTest(callerRuns, () -> {
+                entered.countDown();
+                return release.await(3, TimeUnit.SECONDS);
+            }, "mod/cap/Main");
+            check(entered.await(3, TimeUnit.SECONDS), "caller-runs worker not ready");
+            try {
+                Thread caller = ModThreads.getForTest(ModThreads.submitForTest(callerRuns,
+                        Thread::currentThread, "mod/cap/Main"));
+                check(caller == Thread.currentThread() && Counted.total() == beforeSaturation + 2,
+                        "caller-runs saturation was not charged once per submission");
+            } finally {
+                release.countDown();
+            }
+            check(ModThreads.getForTest(busy), "worker did not drain");
 
             // M21 deterministic cap: start & join mod-requested threads until the cap refuses;
             // exactly the remaining budget starts, and the next start refuses.
@@ -1390,8 +1793,8 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
             );
         });
         drop(first);
-        // Two installs on one attachment within one scope. A full scope cycle has a
-        // separate teardown path and is tested in threads_session_reuse.
+        // Two installs on one attachment within one scope. A full scope cycle
+        // permanently stops the original handle reaper.
         let _inst = try_install(State::try_new(StdHost::new(), Facts::default())?)?;
         let sid = active_session_id();
         assert_eq!(check_handler(env, 0)?, "OK");
@@ -1497,6 +1900,31 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
             "OK"
         );
 
+        {
+            let l = ledger.lock().unwrap_or_else(|e| e.into_inner());
+            for (reason, expected) in [
+                ("libL-worker-refusal", 1),
+                ("shared-jij-refusal", 1),
+                ("s5-handler", 1),
+                ("s5-caught", 1),
+                ("s5-rethrown", 1),
+                ("s5-already", 0),
+            ] {
+                assert_eq!(
+                    l.off_thread_refusals
+                        .iter()
+                        .filter(|ev| ev.reason == reason)
+                        .count(),
+                    expected,
+                    "{reason}"
+                );
+            }
+            assert_eq!(
+                l.off_thread_counts
+                    .get(&(vec!["cap-mod".into()], "java/lang/Thread#getId()J".into())),
+                Some(&2)
+            );
+        }
         // Verify UEH logged uncaught non-refusal exception to Decaf's captured console buffer!
         with(|s| {
             let console = s.backend.host().take_stdout();
@@ -1511,7 +1939,8 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
             poison.is_none(),
             "all workers in Stage 1 unit test were untimed-joined; must not poison JVM: {poison:?}"
         );
-        super::teardown_threads(env, sid, false);
+        drop(_inst);
+        assert!(super::jvm_poisoned().is_none());
         Ok(())
     });
 

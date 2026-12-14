@@ -76,6 +76,14 @@ public class ModClassLoader extends URLClassLoader {
     /** Shim enum constants: {@code owner.name}; real fields, never rewritten. */
     private final Set<String> enumConstants = new HashSet<>();
     private final ShimFields fullFields;
+    // Keep the launch's immutable owner index with its loader. A later plan can reuse a
+    // binary name or even the same jar path under different surviving roots.
+    private final Map<String, Set<String>> jarOwners = ModThreads.jarOwnerSnapshot();
+
+    public final Set<String> ownersOfJar(String normalizedPath) {
+        return jarOwners.getOrDefault(normalizedPath, Set.of());
+    }
+
     private final ClassInputs inputs = new ClassInputs(this::getResource, this::openResource);
     private final Rewrite sandbox = new Rewrite(inputs);
     private final RewriteCache rewriteCache;
@@ -414,7 +422,14 @@ public class ModClassLoader extends URLClassLoader {
         } finally {
             Scale.end(Scale.WEAVE);
         }
+        Map<String, String> merged = null;
         if (woven != bytes) {
+            // Preserve merged frame ownership for stack fallback, even on rewrite cache hits.
+            merged = new HashMap<>();
+            for (MethodModel method : plainClassFile.parse(woven).methods()) {
+                String mixin = mixinMergedOwner(method);
+                if (mixin != null) merged.put(methodKey(method), mixin);
+            }
             String internal = name.replace('.', '/');
             key += "\nmixin " + ClassInputs.digest(woven);
             // H7: H6's hierarchy queries read the woven class, mixin-added supertypes included.
@@ -433,6 +448,7 @@ public class ModClassLoader extends URLClassLoader {
         Class<?> defined = timedDefine(name, bytes, bytes != woven);
         // Stage 1 (M13'): define-time class -> root mod owner mapping without CodeSource.
         ModThreads.recordClassOwner(defined, url.toString());
+        if (merged != null && !merged.isEmpty()) ModThreads.recordMergedOwners(defined, merged);
         return defined;
     }
 
@@ -667,8 +683,6 @@ public class ModClassLoader extends URLClassLoader {
         ClassFile cf = bumpVersion
                 ? rewriteClassFile.withOptions(ClassFile.StackMapsOption.GENERATE_STACK_MAPS)
                 : rewriteClassFile;
-        boolean pluginClass = isPluginClass(cm);
-        String superInternal = cm.superclass().map(c -> c.asInternalName()).orElse("");
         Rewrite.Pass sandboxPass = sandbox.forClass(cm);
         byte[] out;
         try {
@@ -679,19 +693,15 @@ public class ModClassLoader extends URLClassLoader {
                         clb.withVersion(ClassFile.JAVA_7_VERSION, 0);
                     } else if (ce instanceof MethodModel mm && methods.contains(methodKey(mm))) {
                         String mName = mm.methodName().stringValue();
-                        String mDesc = mm.methodType().stringValue();
                         String source = cls + "#" + mName;
                         String merged = mixinMergedOwner(mm);
                         Rewrite.setMethodOriginClass(merged != null ? merged : cls);
-                        boolean wrapCallback = pluginClass && Rewrite.isMixinPluginCallback(mName, mDesc);
-                        boolean wrapCtor = pluginClass && mName.equals("<init>");
+                        boolean wrapCallback = pluginCallback(mm);
                         int[] offset = {0};
                         clb.transformMethod(mm, (mb, me) -> {
                             if (me instanceof CodeModel code) {
                                 if (wrapCallback) {
                                     wrapPluginCallback(mb, code, mName, source, offset, sandboxPass);
-                                } else if (wrapCtor) {
-                                    wrapPluginConstructor(mb, code, cls, superInternal, source, offset, sandboxPass);
                                 } else {
                                     mb.transformCode(code, (cob, coe) -> {
                                         int siteOffset = offset[0];
@@ -751,15 +761,10 @@ public class ModClassLoader extends URLClassLoader {
         return false;
     }
 
-    /**
-     * Single-pass scan over every method's bytecode without materializing
-     * {@code CompoundElement.elementList()}. Checks cheap O(1) guards first and short-circuits
-     * once a rewritten instruction is found.
-     */
     private static final ClassDesc MOD_THREADS_CD = ClassDesc.of("decaf.rt.sandbox.ModThreads");
     private static final MethodTypeDesc PUSH_PLUGIN_ORIGIN =
-            MethodTypeDesc.of(CD_void, CD_Class, CD_String);
-    private static final MethodTypeDesc POP_DISPATCH_ORIGIN = MethodTypeDesc.of(CD_void);
+            MethodTypeDesc.of(CD_boolean, CD_Class, CD_String);
+    private static final MethodTypeDesc POP_PLUGIN_ORIGIN = MethodTypeDesc.of(CD_void, CD_boolean);
 
     /** Stage 1 (m17): read {@code @MixinMerged(mixin = ...)} internal class name if present. */
     private static String mixinMergedOwner(MethodModel mm) {
@@ -779,22 +784,12 @@ public class ModClassLoader extends URLClassLoader {
         return null;
     }
 
-    /** Stage 1 (M12', m20): cheap O(1) trigger before checking IMixinConfigPlugin hierarchy. */
-    private boolean isPluginClass(ClassModel cm) {
-        String cls = cm.thisClass().asInternalName();
-        if (!ModThreads.pluginModsFor(cls).isEmpty()) return true;
-        for (var iface : cm.interfaces()) {
-            if (iface.asInternalName().equals("org/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin")) {
-                return true;
-            }
-        }
-        for (MethodModel mm : cm.methods()) {
-            if (mm.code().isPresent() && Rewrite.isMixinPluginCallback(
-                    mm.methodName().stringValue(), mm.methodType().stringValue())) {
-                return sandbox.isMixinPlugin(cls);
-            }
-        }
-        return false;
+    // A plain base can supply the implementation before any plugin subclass is loaded.
+    // Only the concrete receiver can tell whether this is a registered plugin.
+    private static boolean pluginCallback(MethodModel method) {
+        return (method.flags().flagsMask() & (ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC))
+                == ClassFile.ACC_PUBLIC && Rewrite.isMixinPluginCallback(
+                        method.methodName().stringValue(), method.methodType().stringValue());
     }
 
     /** Stage 1 (M12', m20): wrap a Mixin plugin callback with pushPluginOrigin(this.getClass(), name) / finally pop. */
@@ -805,16 +800,19 @@ public class ModClassLoader extends URLClassLoader {
             Label tryStart;
             Label tryEnd;
             Label catchHandler;
+            int pushed;
 
             @Override
             public void atStart(CodeBuilder cob) {
                 tryStart = cob.newLabel();
                 tryEnd = cob.newLabel();
                 catchHandler = cob.newLabel();
+                pushed = cob.allocateLocal(java.lang.classfile.TypeKind.INT);
                 cob.aload(0)
                    .invokevirtual(CD_Object, "getClass", MethodTypeDesc.of(CD_Class))
                    .ldc(callbackName)
                    .invokestatic(MOD_THREADS_CD, "pushPluginOrigin", PUSH_PLUGIN_ORIGIN)
+                   .istore(pushed)
                    .labelBinding(tryStart);
             }
 
@@ -825,7 +823,7 @@ public class ModClassLoader extends URLClassLoader {
                     offset[0] = advanceOffset(siteOffset, ins);
                 }
                 if (coe instanceof ReturnInstruction) {
-                    cob.invokestatic(MOD_THREADS_CD, "popDispatchOrigin", POP_DISPATCH_ORIGIN);
+                    cob.iload(pushed).invokestatic(MOD_THREADS_CD, "popPluginOrigin", POP_PLUGIN_ORIGIN);
                     cob.with(coe);
                     return;
                 }
@@ -837,75 +835,21 @@ public class ModClassLoader extends URLClassLoader {
                 cob.labelBinding(tryEnd)
                    .exceptionCatchAll(tryStart, tryEnd, catchHandler)
                    .labelBinding(catchHandler)
-                   .invokestatic(MOD_THREADS_CD, "popDispatchOrigin", POP_DISPATCH_ORIGIN)
+                   .iload(pushed).invokestatic(MOD_THREADS_CD, "popPluginOrigin", POP_PLUGIN_ORIGIN)
                    .athrow();
             }
         });
     }
 
-    /** Stage 1 (M12', m20): wrap a Mixin plugin {@code <init>} after super/this init with pushPluginOrigin / finally pop. */
-    private void wrapPluginConstructor(
-            java.lang.classfile.MethodBuilder mb, CodeModel code, String cls, String superInternal,
-            String source, int[] offset, Rewrite.Pass sandboxPass) {
-        mb.transformCode(code, new java.lang.classfile.CodeTransform() {
-            boolean pushed;
-            Label tryStart;
-            Label tryEnd;
-            Label catchHandler;
-
-            @Override
-            public void accept(CodeBuilder cob, CodeElement coe) {
-                int siteOffset = offset[0];
-                if (coe instanceof Instruction ins) {
-                    offset[0] = advanceOffset(siteOffset, ins);
-                }
-                if (!pushed && coe instanceof InvokeInstruction inv
-                        && inv.opcode() == Opcode.INVOKESPECIAL
-                        && inv.name().equalsString("<init>")
-                        && (inv.owner().asInternalName().equals(superInternal)
-                                || inv.owner().asInternalName().equals(cls))) {
-                    rewrite(cob, coe, source, siteOffset, sandboxPass);
-                    pushed = true;
-                    tryStart = cob.newLabel();
-                    tryEnd = cob.newLabel();
-                    catchHandler = cob.newLabel();
-                    cob.aload(0)
-                       .invokevirtual(CD_Object, "getClass", MethodTypeDesc.of(CD_Class))
-                       .ldc("<init>")
-                       .invokestatic(MOD_THREADS_CD, "pushPluginOrigin", PUSH_PLUGIN_ORIGIN)
-                       .labelBinding(tryStart);
-                    return;
-                }
-                if (pushed && coe instanceof ReturnInstruction) {
-                    cob.invokestatic(MOD_THREADS_CD, "popDispatchOrigin", POP_DISPATCH_ORIGIN);
-                    cob.with(coe);
-                    return;
-                }
-                rewrite(cob, coe, source, siteOffset, sandboxPass);
-            }
-
-            @Override
-            public void atEnd(CodeBuilder cob) {
-                if (pushed) {
-                    cob.labelBinding(tryEnd)
-                       .exceptionCatchAll(tryStart, tryEnd, catchHandler)
-                       .labelBinding(catchHandler)
-                       .invokestatic(MOD_THREADS_CD, "popDispatchOrigin", POP_DISPATCH_ORIGIN)
-                       .athrow();
-                }
-            }
-        });
-    }
-
+    // Never inject a plugin receiver access into <init>. An invokespecial to the superclass may
+    // initialize a different object, e.g. super(new Base()). ModThreads recognizes the live
+    // registered constructor frame at origin capture, including arguments and super calls.
     protected Set<String> rewrittenMethods(ClassModel cm) {
-        boolean pluginClass = isPluginClass(cm);
         Set<String> methods = null;
         for (MethodModel mm : cm.methods()) {
             var opt = mm.code();
             if (opt.isEmpty()) continue;
-            boolean found = pluginClass && (mm.methodName().equalsString("<init>")
-                    || Rewrite.isMixinPluginCallback(
-                            mm.methodName().stringValue(), mm.methodType().stringValue()));
+            boolean found = pluginCallback(mm);
             if (!found) {
                 for (CodeElement e : opt.get()) {
                     if (sandbox.fastNeeds(e)

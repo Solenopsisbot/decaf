@@ -586,6 +586,7 @@ fn threads_stage0_concurrency_hardening() {
         // the same object, after install.
         env.throw_new("java/lang/IllegalStateException", "m1-pending")
             .map_err(|e| e.to_string())?;
+        let original = env.exception_occurred().map_err(|e| e.to_string())?;
         let session = install(state);
         let pending = env.exception_occurred().map_err(|e| e.to_string())?;
         env.exception_clear().map_err(|e| e.to_string())?;
@@ -593,6 +594,7 @@ fn threads_stage0_concurrency_hardening() {
             !pending.is_null(),
             "install must rethrow the caller's pending exception"
         );
+        assert!(env.is_same_object(&original, &pending).unwrap());
         let pending_message = env
             .call_method(&pending, "getMessage", "()Ljava/lang/String;", &[])
             .and_then(|v| v.l())
@@ -878,7 +880,11 @@ fn threads_stage0_concurrency_hardening() {
         // Driver.open resets interrupt flag, priority, UEH, and name to "main".
         env.call_static_method("decaf/rt/Stage0Probe", "polluteDispatchThread", "()V", &[])
             .map_err(|_| crate::java_error(env))?;
+        env.throw(&original).map_err(|e| e.to_string())?;
         drop(session);
+        let restored = env.exception_occurred().map_err(|e| e.to_string())?;
+        env.exception_clear().map_err(|e| e.to_string())?;
+        assert!(env.is_same_object(&original, &restored).unwrap());
 
         let restored_after_s1 = env
             .call_static_method(
@@ -993,6 +999,8 @@ fn threads_stage0_concurrency_hardening() {
             );
         }
 
+        let closed = super::close_with_host(|_| panic!("cannot read an absent model session"));
+        assert!(closed.err().unwrap().contains("model session lost"));
         drop(session2);
 
         let restored_after_s2 = env

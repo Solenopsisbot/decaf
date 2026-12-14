@@ -342,8 +342,10 @@ impl Vm {
         // Stage 1 (m5): drain in-flight worker JNI natives before invoking DestroyJavaVM so no
         // worker daemon holding STATE can be frozen mid-native. On drain timeout, refuse to call
         // DestroyJavaVM and leave the JVM for process exit.
+        // Linearize rejection of all new native entrants before sampling the count.
+        IN_FLIGHT_WORKER_NATIVES.fetch_or(NATIVES_CLOSED, Ordering::AcqRel);
         let drain_bound = deadline.min(std::time::Duration::from_millis(250));
-        if let Err(remaining) = wait_in_flight_worker_natives(drain_bound) {
+        if let Err(remaining) = wait_in_flight_worker_natives(drain_bound, 0) {
             // `Vm` has no `Drop` (a `JavaVM` handle destroys nothing), so returning here leaves
             // the JVM running for process exit.
             return Err(VmError::WorkerNativeDrainTimeout(remaining));
@@ -454,7 +456,9 @@ impl Drop for ThreadAttachment<'_> {
     }
 }
 
-/// Count of supervised mod-worker threads currently inside a Rust JNI native (§7.4, m5).
+// The high bit closes admission permanently. The rest count *all* registered
+// JNI callbacks, including refusal logging, shim queries and worker binding.
+const NATIVES_CLOSED: usize = 1 << (usize::BITS - 1);
 static IN_FLIGHT_WORKER_NATIVES: AtomicUsize = AtomicUsize::new(0);
 
 /// RAII guard tracking an in-flight mod-worker native call so [`Vm::destroy_bounded`] never
@@ -467,17 +471,25 @@ impl Drop for WorkerNativeGuard {
     }
 }
 
-pub(crate) fn enter_worker_native() -> WorkerNativeGuard {
-    IN_FLIGHT_WORKER_NATIVES.fetch_add(1, Ordering::AcqRel);
-    WorkerNativeGuard
+pub(crate) fn enter_worker_native() -> Option<WorkerNativeGuard> {
+    IN_FLIGHT_WORKER_NATIVES
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            (value < NATIVES_CLOSED - 1).then(|| value + 1)
+        })
+        .ok()
+        .map(|_| WorkerNativeGuard)
 }
 
 /// Wait up to `timeout` for all in-flight worker JNI natives to exit.
 /// Returns `Ok(())` once drained, or `Err(remaining)` on timeout (m5).
-pub(crate) fn wait_in_flight_worker_natives(timeout: std::time::Duration) -> Result<(), usize> {
+pub(crate) fn wait_in_flight_worker_natives(
+    timeout: std::time::Duration,
+    caller: usize,
+) -> Result<(), usize> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        let count = IN_FLIGHT_WORKER_NATIVES.load(Ordering::Acquire);
+        let count = (IN_FLIGHT_WORKER_NATIVES.load(Ordering::Acquire) & !NATIVES_CLOSED)
+            .saturating_sub(caller);
         if count == 0 {
             return Ok(());
         }

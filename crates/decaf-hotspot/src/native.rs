@@ -29,6 +29,9 @@ pub fn boundary<'local, T: Copy>(
     fallback: T,
     body: impl FnOnce(&mut JNIEnv<'local>) -> T,
 ) -> T {
+    let Some(_native) = crate::vm::enter_worker_native() else {
+        return fallback;
+    };
     match catch(|| body(env)) {
         Some(value) => value,
         None => {

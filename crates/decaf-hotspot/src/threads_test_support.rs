@@ -46,7 +46,7 @@ pub fn close_empty_session() -> Result<(usize, usize, usize, StdHost), String> {
 }
 
 pub fn teardown_threads(env: &mut JNIEnv<'_>, session_id: u64, single_launch: bool) {
-    bridge::teardown_threads(env, session_id, single_launch);
+    let _ = bridge::teardown_threads(env, session_id, single_launch);
 }
 
 pub fn active_session_id() -> u64 {
@@ -139,4 +139,9 @@ pub fn compile_runtime_with_probe(
         String::from_utf8_lossy(&javac.stderr)
     );
     classes_dir
+}
+
+/// Hold the same admission ticket acquired by a registered JNI callback.
+pub fn native_ticket() -> Option<impl Drop> {
+    crate::vm::enter_worker_native()
 }

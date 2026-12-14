@@ -1080,6 +1080,178 @@ public class B8RefusePlugin implements IMixinConfigPlugin {
     assert_eq!(report["mixin"]["failed_transformations"], 1, "{report}");
 }
 
+/// M12', M13', m17, m20. Let Fabric select the same nested mixin from two roots.
+/// Config owner, plugin superclass, task submitter and target all have distinct owners.
+#[test]
+fn a_weave_inside_a_task_preserves_plugin_and_shared_mixin_owners() {
+    let work = work("thread-owners");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let harness = work.0.join("harness");
+    let probe = write(
+        &work.0.join("harness-src/threadtest/Owners.java"),
+        r#"package threadtest;
+import decaf.rt.sandbox.ModThreads;
+import java.util.*;
+import java.util.concurrent.*;
+public final class Owners {
+    private static final Map<String,Set<String>> seen = new ConcurrentHashMap<>();
+    public static void record(String site, Thread thread) {
+        var origin = ModThreads.originForTest(thread);
+        seen.put(site, origin == null ? Set.of() : origin.modIds());
+    }
+    public static void fallback() {
+        seen.put("fallback", ModThreads.resolveOrigin(null).modIds());
+    }
+    private static void expect(String site, String... owners) {
+        if (!Set.of(owners).equals(seen.get(site))) throw new AssertionError(site + " " + seen);
+    }
+    public static void run(Runnable body) throws Exception {
+        var pool = ModThreads.newSupervisedPoolForTest(1, 1, 60L, TimeUnit.SECONDS,
+                null, Executors.defaultThreadFactory(), null, "app/Main");
+        try {
+            ModThreads.getForTest(ModThreads.submitRunnableForTest(pool, body, "app/Main"));
+        } finally {
+            pool.shutdown();
+        }
+        for (String site : List.of("clinit", "argument", "super", "ctor", "load", "pre")) {
+            expect(site, "pluginconfig", "library");
+        }
+        for (String site : List.of("direct", "reference", "fallback")) {
+            expect(site, "submitter", "roota", "rootb");
+        }
+        expect("ordinary", "submitter", "targetmod");
+        expect("unregistered", "submitter", "library");
+    }
+}"#,
+    );
+    javac(&["-cp", &rt.classes.to_string_lossy()], &[probe], &harness);
+    rt.compile_with(
+        &[
+            (
+                "app/Main.java",
+                r#"package app;
+public class Main {
+    public static void run() throws Exception { threadtest.Owners.run(Main::body); }
+    private static void body() {
+        target.Target.call();
+        new lib.Base().onLoad("unregistered");
+    }
+}"#,
+            ),
+            (
+                "target/Target.java",
+                r#"package target;
+public class Target {
+    public static void call() { threadtest.Owners.record("ordinary", new Thread()); }
+}"#,
+            ),
+            (
+                "lib/Base.java",
+                r#"package lib;
+import java.util.*;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
+import threadtest.Owners;
+// No plugin interface here. Both callback implementations are inherited by the plugin.
+public class Base {
+    static { Owners.record("clinit", new Thread()); }
+    public Base() {}
+    public Base(Base arg) { Owners.record("super", new Thread()); }
+    public static Base argument(Base b) { Owners.record("argument", new Thread()); return b; }
+    public static void constructed() { Owners.record("ctor", new Thread()); }
+    public void onLoad(String name) {
+        Owners.record(name.equals("unregistered") ? name : "load", new Thread());
+    }
+    public String getRefMapperConfig() { return null; }
+    public boolean shouldApplyMixin(String t, String m) { return true; }
+    public void acceptTargets(Set<String> a, Set<String> b) {}
+    public List<String> getMixins() { return null; }
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {
+        Owners.record("pre", new Thread());
+    }
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
+}"#,
+            ),
+            (
+                "plugin/Concrete.java",
+                r#"package plugin;
+import lib.Base;
+import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
+public final class Concrete extends Base implements IMixinConfigPlugin {
+    public Concrete() { super(argument(new Base())); constructed(); }
+}"#,
+            ),
+            (
+                "shared/SharedMixin.java",
+                r#"package shared;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import java.util.function.Supplier;
+import threadtest.Owners;
+@Mixin(target.Target.class)
+public class SharedMixin {
+    @Inject(method = "call()V", at = @At("HEAD"), require = 1)
+    private static void capture(CallbackInfo ci) {
+        Owners.record("direct", new Thread());
+        Supplier<Thread> make = Thread::new;
+        Owners.record("reference", make.get());
+        Owners.fallback();
+    }
+}"#,
+            ),
+        ],
+        std::slice::from_ref(&harness),
+    );
+    let simple = |id: &str, name: &str| {
+        rt.jar(
+            &format!("{id}.jar"),
+            json!({"schemaVersion":1,"id":id,"version":"1"}),
+            &[name],
+            vec![],
+        )
+    };
+    let library = simple("library", "lib/Base");
+    let target = simple("targetmod", "target/Target");
+    let shared = fs::read(simple("nested", "shared/SharedMixin")).unwrap();
+    let root = |id: &str| {
+        rt.jar(
+            &format!("{id}.jar"),
+            json!({"schemaVersion":1,"id":id,"version":"1","jars":[{"file":"META-INF/jars/shared.jar"}]}),
+            &[],
+            vec![("META-INF/jars/shared.jar", shared.clone())],
+        )
+    };
+    let a = root("roota");
+    let b = root("rootb");
+    let plugin = rt.jar(
+        "plugin.jar",
+        json!({"schemaVersion":1,"id":"pluginconfig","version":"1","mixins":["plugin.mixins.json"]}),
+        &["plugin/Concrete"],
+        vec![(
+            "plugin.mixins.json",
+            br#"{"required":true,"package":"shared","plugin":"plugin.Concrete","mixins":["SharedMixin"]}"#.to_vec(),
+        )],
+    );
+    let app = rt.jar(
+        "app.jar",
+        json!({"schemaVersion":1,"id":"submitter","version":"1","entrypoints":{"main":["app.Main::run"]}}),
+        &["app/Main"],
+        vec![],
+    );
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    assert_clean(&rt.launch_with(
+        &cwd,
+        &[&app, &plugin, &library, &target, &b, &a],
+        "main",
+        &[harness],
+        "-Ddecaf.threads.test.hooks=1",
+    ));
+}
+
 /// A mixin that targets a mod class and a game class at once stays with H5a: the game
 /// class runs in Decaf's host, so Mixin never sees it, and the mod class would run without
 /// part of its real weave. Every load of that mod class counts.

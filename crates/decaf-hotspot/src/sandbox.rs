@@ -130,7 +130,7 @@ fn register_mod_threads(env: &mut JNIEnv<'_>) -> Result<(), String> {
             },
             NativeMethod {
                 name: "mergeOutcomeNative".into(),
-                sig: "(JJ[Ljava/lang/String;)V".into(),
+                sig: "(JJ[Ljava/lang/String;)I".into(),
                 fn_ptr: mt_merge_outcome as *mut c_void,
             },
             NativeMethod {
@@ -291,7 +291,13 @@ extern "system" fn mt_enter_task_window<'l>(
                 .map(String::from)
                 .unwrap_or_default()
         };
-        bridge::enter_task_window(session_id as u64, task_id as u64, mods, stage, name);
+        // A pending JNI exception makes enter throw in Java. Do not install a Rust
+        // frame which the caller would then have no way to know it must pop.
+        if !env.exception_check().expect("check pending JNI exception")
+            && !bridge::enter_task_window(session_id as u64, task_id as u64, mods, stage, name)
+        {
+            let _ = env.throw_new("java/lang/IllegalStateException", "unadmitted task window");
+        }
     });
 }
 
@@ -302,7 +308,10 @@ extern "system" fn mt_exit_task_window<'l>(
     task_id: i64,
 ) -> jobject {
     native::boundary(&mut env, std::ptr::null_mut(), |env| {
-        let (counted, refusals) = bridge::exit_task_window(session_id as u64, task_id as u64);
+        let Some((counted, refusals)) = bridge::exit_task_window(session_id as u64, task_id as u64)
+        else {
+            return std::ptr::null_mut();
+        };
         outcome_to_java(env, counted, refusals)
     })
 }
@@ -314,7 +323,11 @@ extern "system" fn mt_read_thread_outcome<'l>(
     thread_key: i64,
 ) -> jobject {
     native::boundary(&mut env, std::ptr::null_mut(), |env| {
-        let (counted, refusals) = bridge::read_thread_outcome(session_id as u64, thread_key as u64);
+        let Some((counted, refusals)) =
+            bridge::read_thread_outcome(session_id as u64, thread_key as u64)
+        else {
+            return std::ptr::null_mut();
+        };
         outcome_to_java(env, counted, refusals)
     })
 }
@@ -325,11 +338,14 @@ extern "system" fn mt_merge_outcome<'l>(
     session_id: i64,
     counted_delta: i64,
     refusals: JObjectArray<'l>,
-) {
-    native::boundary(&mut env, (), |env| {
+) -> i32 {
+    native::boundary(&mut env, -1, |env| {
         let list = read_string_array(env, &refusals);
-        bridge::merge_context_outcome(session_id as u64, counted_delta.max(0) as u64, list);
-    });
+        if env.exception_check().expect("check pending JNI exception") {
+            return -1;
+        }
+        bridge::merge_context_outcome(session_id as u64, counted_delta.max(0) as u64, list)
+    })
 }
 
 extern "system" fn mt_record_attributed_count<'l>(
@@ -453,7 +469,7 @@ extern "system" fn mt_wait_in_flight_worker_natives<'l>(
 ) -> jni::sys::jboolean {
     native::boundary(&mut env, 0, |_| {
         let timeout = std::time::Duration::from_millis(timeout_ms.max(0) as u64);
-        u8::from(crate::vm::wait_in_flight_worker_natives(timeout).is_ok())
+        u8::from(crate::vm::wait_in_flight_worker_natives(timeout, 1).is_ok())
     })
 }
 
@@ -649,6 +665,7 @@ extern "system" fn count<'l>(
         };
         let Some(answer) = with_context_model(env, |s| {
             let answer = s.host().unknown_operand_call(&call);
+            bridge::attribute_member(s, &call);
             // Review round 5 (`io_epoch.rs`): every counted call sets the epoch unless its
             // member is file-inert at the tier Java classified its operands as
             // (`Boundary.operandTier`).

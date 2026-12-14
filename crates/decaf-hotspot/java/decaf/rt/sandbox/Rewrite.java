@@ -57,8 +57,6 @@ public final class Rewrite {
     private static final ClassDesc OBJECTS = CD_Object.arrayType();
     private static final MethodTypeDesc ON_CONSTRUCT = MethodTypeDesc.of(
             CD_void, ClassDesc.of("java.lang.Thread"), CD_String);
-    private static final String MIXIN_PLUGIN_IFACE =
-            "org/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin";
     /** The name prefix of a method-reference forwarder ({@code lambda}); {@code MojangLogging} reads it. */
     static final String FORWARDER_PREFIX = "$decaf$sandbox$";
 
@@ -181,19 +179,11 @@ public final class Rewrite {
         ORIGIN_CLASS.remove();
     }
 
-    /** Stage 1 (M12', m20): whether {@code internalName} implements Mixin's {@code IMixinConfigPlugin}. */
-    public boolean isMixinPlugin(String internalName) {
-        if (internalName == null || internalName.isEmpty() || Policy.jdk(internalName)) return false;
-        if (internalName.equals(MIXIN_PLUGIN_IFACE)) return true;
-        Chain chain = chains.computeIfAbsent(internalName, this::chain);
-        inputs.dependAll(chain.inputs);
-        return chain.inputs.contains(MIXIN_PLUGIN_IFACE);
-    }
-
-    /** Stage 1 (M12', m20): whether {@code (name, desc)} is one of the 6 {@code IMixinConfigPlugin} callbacks. */
+    /** Instance signatures from IMixinConfigPlugin, including inherited implementations. */
     public static boolean isMixinPluginCallback(String name, String desc) {
         return switch (name) {
             case "onLoad" -> desc.equals("(Ljava/lang/String;)V");
+            case "getRefMapperConfig" -> desc.equals("()Ljava/lang/String;");
             case "shouldApplyMixin" -> desc.equals("(Ljava/lang/String;Ljava/lang/String;)Z");
             case "acceptTargets" -> desc.equals("(Ljava/util/Set;Ljava/util/Set;)V");
             case "preApply", "postApply" -> desc.equals(
@@ -249,7 +239,7 @@ public final class Rewrite {
             for (int p = 0; p < captured.parameterCount() && p < type.parameterCount(); p++) {
                 type = type.changeParameterType(p, captured.parameterType(p));
             }
-            forwarders.add(new Forwarder(name, type, site));
+            forwarders.add(new Forwarder(name, type, site, ORIGIN_CLASS.get()));
             DirectMethodHandleDesc.Kind kind = isInterface ? DirectMethodHandleDesc.Kind.INTERFACE_STATIC
                     : DirectMethodHandleDesc.Kind.STATIC;
             args.set(1, MethodHandleDesc.ofMethod(kind, owner, name, type));
@@ -280,7 +270,8 @@ public final class Rewrite {
                         for (int i = 0; i < f.type.parameterCount(); i++) {
                             code.loadLocal(TypeKind.from(f.type.parameterType(i)), code.parameterSlot(i));
                         }
-                        initialize(code, f.site, type, f.type.changeReturnType(CD_void));
+                        // finish() runs after the enclosing method's @MixinMerged origin was reset.
+                        initialize(code, f.site, type, f.type.changeReturnType(CD_void), f.originClass);
                         code.areturn();
                         return;
                     }
@@ -347,7 +338,7 @@ public final class Rewrite {
                     return true;
                 }
                 if (site.action == Action.INIT) {
-                    initialize(code, site, i.owner().asSymbol(), i.typeSymbol());
+                    initialize(code, site, i.owner().asSymbol(), i.typeSymbol(), ORIGIN_CLASS.get());
                 } else if (site.name.equals("<init>") && site.action == Action.MODEL
                         && swapped(site.owner) != null) {
                     // H6: the matching `new` made the modelled class (below); construct it.
@@ -773,7 +764,7 @@ public final class Rewrite {
         String key() { return owner + "#" + name + descriptor; }
     }
 
-    private record Forwarder(String name, MethodTypeDesc type, Site site) {}
+    private record Forwarder(String name, MethodTypeDesc type, Site site, String originClass) {}
 
     /**
      * A null receiver at a virtual or interface site the boundary links must raise the JVM's own
@@ -813,7 +804,8 @@ public final class Rewrite {
      * An INIT site: the receiver (uninitialized, from {@code new} or a constructor's own
      * {@code this}) and {@code ctor}'s arguments are on the stack.
      */
-    private static void initialize(CodeBuilder code, Site site, ClassDesc type, MethodTypeDesc ctor) {
+    private static void initialize(CodeBuilder code, Site site, ClassDesc type, MethodTypeDesc ctor,
+            String originCls) {
         if (site.owner.equals("java/lang/Thread")) {
             // Stage 1 (B2'a, B4, M13', m1, m8): construct as written, then record logical
             // daemon inheritance, explicit-name bit, and ThreadTag via ModThreads.
@@ -828,7 +820,6 @@ public final class Rewrite {
                 code.loadLocal(TypeKind.from(ctor.parameterType(p)), slots[p]);
             }
             code.invokespecial(type, "<init>", ctor);
-            String originCls = ORIGIN_CLASS.get();
             code.ldc(originCls == null ? "" : originCls);
             boolean named = ctor.descriptorString().contains("Ljava/lang/String;");
             code.invokestatic(MOD_THREADS, named ? "onConstructNamed" : "onConstruct", ON_CONSTRUCT);

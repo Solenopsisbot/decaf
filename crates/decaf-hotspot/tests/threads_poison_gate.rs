@@ -47,8 +47,11 @@ public final class PoisonGateProbe {
             ThreadPoolExecutor pool = ModThreads.newSupervisedPoolForTest(
                     1, 1, 60L, TimeUnit.SECONDS, null, Executors.defaultThreadFactory(), null,
                     "mod/poison/Main");
+            ModThreads.registerClassOwners("mod/consumer/Library", new String[]{"lib"});
+            ModThreads.pushDispatchOrigin("consumer", "main");
             CompletableFuture<String> cf = ModThreads.supplyAsyncForTest(
-                    () -> "done", pool, "mod/poison/Main");
+                    () -> "done", pool, "mod/consumer/Library");
+            ModThreads.popDispatchOrigin();
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
             while (!ModThreads.isDoneForTest(cf) && System.nanoTime() < deadline) {
                 Thread.sleep(1);
@@ -145,6 +148,7 @@ public class Access {
         .options
         .push("--enable-native-access=ALL-UNNAMED".into());
     config.options.push("-Ddecaf.threads.test.hooks=1".into());
+    config.options.push("-Ddecaf.spike.facts=1".into());
     let vm = Vm::create(&config).unwrap();
 
     {
@@ -186,20 +190,22 @@ public class Access {
 
             // Session 1 counts must include both poll counts and unjoined/outlived counts.
             let counts = s1::off_thread_counts_for(sid);
-            assert!(
-                counts
+            for (cause, owners) in [
+                ("mod thread outlived session", vec!["poison-mod"]),
+                ("mod thread not joined", vec!["consumer", "lib"]),
+            ] {
+                let matching: Vec<_> = counts
                     .iter()
-                    .any(|(_, k, _)| k.contains("mod thread outlived session")
-                        || k.contains("mod thread not joined")),
-                "expected outlived/not-joined count in Session 1 ledger, got: {counts:?}"
-            );
+                    .filter(|(_, key, _)| key.contains(cause))
+                    .collect();
+                assert_eq!(matching.len(), 1, "{cause}: {counts:?}");
+                assert_eq!(matching[0].0, owners);
+                assert_eq!(matching[0].2, 1);
+            }
 
             // Close Session 1 while late-worker is still blocked on POST_CLOSE_RELEASE.
             let (unknown, _refusals, _outside, _host) = s1::close_empty_session()?;
-            assert!(
-                unknown > 0,
-                "Session 1 must not be ran-clean (unknown={unknown})"
-            );
+            assert_eq!(unknown, 4, "isDone + state + each independent close cause");
 
             // Now release the blocked worker AFTER close_with_host!
             let done = env
@@ -235,6 +241,12 @@ public class Access {
         assert!(
             late.iter().any(|e| e.reason.contains("Thread#setName")),
             "late rename must be counted"
+        );
+
+        assert_eq!(
+            late.len(),
+            3,
+            "one event each for getName, setName and Refused: {late:?}"
         );
 
         // Attempting to open Session 2 must be refused by the grace-free poison gate.

@@ -181,7 +181,7 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     let mut session_id = 0u64;
     let mut report = bridge::scope(&mut env, |env| -> Result<serde_json::Value, String> {
         let t_bridge = Instant::now();
-        let _session = bridge::try_install(bridge::State::try_new(host, facts)?)?;
+        let _session = bridge::try_install(bridge::State::try_new(host, facts)?)?.single_launch();
         session_id = bridge::active_session_id();
         let bridge_init_ms = ms(t_bridge);
 
@@ -261,24 +261,6 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
         bridge::verify_rewrite_cache(env)?;
         let verify_cache_ms = ms(t_ver);
         let _ = bridge::finish_window(env)?;
-        // Fold attributed off-thread refusals into `failures` for every mod in each event's
-        // attribution set (M13').
-        if let Some(ledger) = bridge::ledger_for_session(session_id) {
-            let l = ledger.lock().unwrap_or_else(|e| e.into_inner());
-            for ev in l
-                .off_thread_refusals
-                .iter()
-                .chain(l.off_thread_bridge_refusals.iter())
-            {
-                if ev.mod_ids.is_empty() {
-                    failures.push(format!("mod-thread ({}): {}", ev.stage, ev.reason));
-                } else {
-                    for mod_id in &ev.mod_ids {
-                        failures.push(format!("mod-thread {mod_id} ({}): {}", ev.stage, ev.reason));
-                    }
-                }
-            }
-        }
         let t_trim = Instant::now();
         crate::scale::trim_malloc();
         let trim_ms = ms(t_trim);
@@ -286,9 +268,11 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
         let entry_ms = ms(t);
         let rss_after_entry = rss();
         if args.facts_json {
-            let mut report = bridge::with(|s| {
+            let mut report = bridge::try_with(|s| {
+                bridge::seal_report(s, &mut failures);
                 crate::parity::facts_json(s, &jar, server, ran, &failures, bootstrap, t_all)
-            });
+            })
+            .map_err(|fail| format!("report session: {fail:?}"))?;
             report["nested_entrypoints"] =
                 json!(fabric.as_ref().is_some_and(|p| p.nested_entrypoints));
             if fabric.is_none() {
@@ -304,7 +288,8 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
             .map_err(|e| format!("{e}: {}", java_error(env)))?;
 
         // 4. The report, in the probe's terms.
-        let mut report = bridge::with(|s| {
+        let mut report = bridge::try_with(|s| {
+            bridge::seal_report(s, &mut failures);
             // Re-verify mapped facts.bin and read the jar first: a mutated facts.bin or
             // refused re-parse of a dropped listener class (lazyparse) is counted, poisons
             // the session and refuses the verdict.
@@ -381,7 +366,7 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                     "after_open": rss_after_open.0, "after_entry": rss_after_entry.0, "hwm": rss_after_entry.1,
                 },
             })
-        });
+        }).map_err(|fail| format!("report session: {fail:?}"))?;
         if let Some(plan) = &fabric {
             report["nested_entrypoints"] = json!(plan.nested_entrypoints);
             report["mixin_configs"] = json!(plan.configs);
@@ -409,7 +394,6 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     })?;
     // Stage 1 (B1', m5, m6): cooperative teardown and post-teardown durable ledger re-read so
     // any late post-close refusal or count lands in Session 1's report and never yields ran-clean.
-    bridge::teardown_threads(&mut env, session_id, true);
     if let Some(ledger) = bridge::ledger_for_session(session_id) {
         let late = ledger
             .lock()
@@ -418,21 +402,11 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
             .clone();
         if !late.is_empty() {
             if let Some(failed) = report.get_mut("failed").and_then(|v| v.as_array_mut()) {
+                let mut failures = Vec::new();
                 for ev in &late {
-                    if ev.mod_ids.is_empty() {
-                        failed.push(json!(format!(
-                            "mod-thread late ({}): {}",
-                            ev.stage, ev.reason
-                        )));
-                    } else {
-                        for mod_id in &ev.mod_ids {
-                            failed.push(json!(format!(
-                                "mod-thread {mod_id} late ({}): {}",
-                                ev.stage, ev.reason
-                            )));
-                        }
-                    }
+                    bridge::append_failures(&mut failures, ev);
                 }
+                failed.extend(failures.into_iter().map(serde_json::Value::String));
             }
             if report.get("verdict").and_then(|v| v.as_str()) == Some("ran-clean") {
                 report["verdict"] = json!("refused");
