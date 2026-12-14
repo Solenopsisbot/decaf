@@ -81,7 +81,9 @@ fn inputs() -> Option<Inputs> {
     let facts = shims.join("facts.txt");
     assert!(
         fs::read(&facts).unwrap().starts_with(
-            b"# decaf-shims 1 a38186c5b7f1b00e3ddecb61dd7ab89ddba1a742c1daade72d90b2c68ef4a436\n"
+            // fdcd7c055's Fabric surface (docs/hotspot/shims.md, "Pinned releases"); 70d9b323f's
+            // is refused by every launch path (facts::STALE_SURFACES).
+            b"# decaf-shims 1 c7d02f8d9c00c8cf17c54e7efd5bc67dc18f331bb140c76a0ae6fe20b8ec44cd\n"
         ),
         "{} is not the audited shim release (fabric_api_audit.rs pins its digest)",
         facts.display()
