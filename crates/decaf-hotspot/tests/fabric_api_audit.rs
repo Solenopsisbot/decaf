@@ -296,6 +296,16 @@ fn launch(inputs: &Inputs, work: &Path, label: &str, api: &Path, jar: &Path, kin
                 "{pair:?}"
             );
         }
+    } else if kind == "main,main" {
+        // The full class path lets the first biome initializer register its types.
+        // The pinned API rejects the first duplicate on the second invocation.
+        let duplicate = concat!(
+            "main net.fabricmc.fabric.impl.biome.modification.data.BiomeModifiersImpl: ",
+            "java.lang.IllegalArgumentException: Biome modifier type already registered: ",
+            "fabric:add_features (at net.fabricmc.fabric.impl.biome.modification.data.",
+            "BiomeModifiersImpl.registerType(BiomeModifiersImpl.java:49))"
+        );
+        assert_eq!(failed.as_slice(), &[json!(duplicate)], "{label}");
     } else {
         assert!(failed.is_empty(), "{label}: {failed:?}");
     }
@@ -321,10 +331,19 @@ impl Launch {
     /// Every audited member stays counted, whatever the audit decided: the entry only keeps
     /// the epoch unset.
     fn assert_all_counted(&self, label: &str) {
+        self.assert_counts(label, 1);
+    }
+
+    fn assert_counts(&self, label: &str, expected: u64) {
         for member in AUDITED {
             let (class, method) = member.split_once('#').unwrap();
             let key = format!("{}#{method}()V", class.replace('.', "/"));
-            assert_eq!(self.counted(&key), 1, "{label}: {key}: {}", self.report);
+            assert_eq!(
+                self.counted(&key),
+                expected,
+                "{label}: {key}: {}",
+                self.report
+            );
         }
     }
 
@@ -555,13 +574,8 @@ fn duplicate_declaration() {
 fn repeated_stage() {
     let (i, w, jar) = fixture("r20fixture", None);
     let l = launch(&i, w.path(), "repeat", &i.api, &jar, "main,main");
-    assert_eq!(l.counted(LOOKUP.strip_suffix(" Other").unwrap()), 2);
-    assert_eq!(l.epoch_members.len(), 34);
-    assert!(
-        l.epoch_members
-            .iter()
-            .all(|(_, r)| r.contains("server main phase"))
-    );
+    l.assert_counts("repeat", 2);
+    l.assert_epoch_members("repeat", &AUDITED.repeat(2), "server main phase");
     assert_eq!(l.first_epoch.as_deref(), Some(LOOKUP));
     assert_eq!(l.counted(PROBE), 2);
 }

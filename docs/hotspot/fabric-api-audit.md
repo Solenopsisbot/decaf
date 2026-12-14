@@ -319,6 +319,8 @@ Run from `crates/decaf-hotspot` with the runtime compiled, the pinned resolver c
 launch. Explicit ignored tests fail on missing inputs.
 
 ```
+unset DECAF_AUDIT_MINIMAL_CP
+unshare -rn env -u RUSTC_WRAPPER cargo test --offline --lib loader::fabric::
 unshare -rn env -u RUSTC_WRAPPER cargo test --offline --lib fabric_api_audit -- --include-ignored
 unshare -rn env -u RUSTC_WRAPPER cargo test --offline --test fabric_api_audit -- --ignored --test-threads=1
 ```
@@ -334,8 +336,23 @@ factory. The test establishes conservative history handling and makes no dump-wr
 The embedder fixture retains old loaders across alternating plain launches, with one woven
 launch per JVM, and replaces a prepared root in an independent process.
 
-The ordinary test expects `DynamicRegistries.register` first on the full baseline. When
-testing without the Mojang libraries, set `DECAF_AUDIT_MINIMAL_CP=1` explicitly. This
+The full-library baseline expects `DynamicRegistries.register` first. The deliberately
+repeated `main,main` control invokes each of the 17 audited members twice. All 34 calls
+count and take the ordinary epoch path. There is exactly one initializer failure.
+In the pinned biome module (SHA-256 `defe40b4…9d74`), `BiomeModifiersImpl` registers
+`fabric:add_features` first. Its `registerType` calls `TYPES.putIfAbsent` and throws
+`IllegalArgumentException` at line 49 on a duplicate. The test checks that exact report
+on the full class path. Single-main launches still require zero failures.
+
+For the embedder control, standalone r20 runs the woven launch first. On a separate
+minimal-library reproduction with the same pair of patches, running the woven launch
+after four plain launches stalled in refusal logging during `ModProtocolInit`. The
+HotSpot bridge lifecycle correction belongs to the integration branch. Verify each order
+in a fresh JVM there, with one woven launch and four plain launches alternating escaped
+and unescaped property tables. Keep the loader references live and rerun the changed-root
+child for each order. The standalone result only covers the woven-first order.
+
+When testing without the Mojang libraries, set `DECAF_AUDIT_MINIMAL_CP=1` explicitly. This
 requires the separate `Identifier.CODEC` first event and the two known failures in biome
 and mod protocol (missing codec answer and Brigadier). It cannot establish a full-library
 launch. In either setting standalone r20 requires lookup first in the property case.
@@ -351,7 +368,7 @@ The separate combined build `547819cae` on 2026-12-14 changed the first transiti
 real-input fixture's dump-property case. On standalone r20 the plugin changes its properties
 copy and the first transition is `ApiLookupImpl#onInitialize`. With calls r4, the plugin's
 `java/util/Properties#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;`
-already counts once and sets the epoch. The combined run passed the baseline and mixin
+already counts once and sets the epoch with reason `Other`. The combined run passed the baseline and mixin
 cases and checked that all 17 property-case entries counted with the epoch. Its
 `Files#exists` probe counted once. The first-event assertion at
 `tests/fabric_api_audit.rs:412` then failed, so that run never exercised the repacked jar.
