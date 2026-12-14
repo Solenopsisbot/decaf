@@ -44,8 +44,11 @@ public class MultiSessionProbe {
         System.setProperty("decaf.m5.s2.added", "s2-val");
         // Dropping the counted placeholders is allowed. A key callback throwing
         // here must fail the test, so leave exceptions uncaught.
-        System.getProperties().put(new CollidingKey(), "evil");
-        System.getProperties().put(new ThrowingKey(), "evil");
+        // The first non-String write taints the table. A fresh getProperties()
+        // would itself count and prevent the second put from reaching the table.
+        var props = System.getProperties();
+        props.put(new CollidingKey(), "evil");
+        props.put(new ThrowingKey(), "evil");
         return "s2-done";
     }
 
