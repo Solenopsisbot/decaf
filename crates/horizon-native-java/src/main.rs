@@ -1226,10 +1226,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// What the jar's command registration callbacks build, run on a copy of
-/// the host as a dedicated server's command-tree build would: the root
-/// commands, the argument nodes whose type the façade does not model, and the
-/// first refusal of a callback.
+/// Run one server command build or one client login on a copy of the host.
+/// All listeners contribute to the same tree. Report its roots, unmodelled
+/// arguments and the first callback refusal.
 fn command_summary(
     jar: &horizon_native_java::NativeJar,
     host: &horizon_native_java::StdHost,
@@ -1240,37 +1239,31 @@ fn command_summary(
         events::{EventContext, EventFacade, EventFiring, GameEvent},
     };
     let mut host = host.clone();
+    let event = if server {
+        GameEvent::RegisterCommands
+    } else {
+        host.note_client_join();
+        GameEvent::ClientRegisterCommands
+    };
     let listeners: Vec<_> = host
         .game_listeners(jar, server)
         .listeners
         .into_iter()
-        .filter(|l| {
-            l.event
-                == if server {
-                    GameEvent::RegisterCommands
-                } else {
-                    GameEvent::ClientRegisterCommands
-                }
-        })
+        .filter(|l| l.event == event)
         .collect();
     if listeners.is_empty() {
         return serde_json::Value::Null;
     }
     let mut refused = None;
-    let event = if server {
-        GameEvent::RegisterCommands
-    } else {
-        GameEvent::ClientRegisterCommands
-    };
+    let mut firing = EventFiring::new(
+        event,
+        std::sync::Arc::new(EventFacade {
+            dedicated: server,
+            ..EventFacade::default()
+        }),
+        EventContext::default(),
+    );
     for listener in &listeners {
-        let mut firing = EventFiring::new(
-            event,
-            std::sync::Arc::new(EventFacade {
-                dedicated: true,
-                ..EventFacade::default()
-            }),
-            EventContext::default(),
-        );
         let budget = horizon_native_java::ExecutionBudget::deterministic(
             2_000_000,
             std::time::Duration::from_secs(300),
@@ -1279,7 +1272,12 @@ fn command_summary(
             refused.get_or_insert_with(|| error.to_string());
         }
     }
-    let tree = host.command_tree();
+    // Each side's callbacks build their own dispatcher's tree: report the one just filled.
+    let tree = if server {
+        host.command_tree()
+    } else {
+        host.client_command_tree()
+    };
     let roots: Vec<&str> = tree.roots().map(|(_, node)| node.kind.name()).collect();
     let unmodelled: Vec<String> = tree
         .nodes
@@ -1433,13 +1431,23 @@ fn frame_census(
                 )
         })
         .collect();
+    let join = EventFiring::new(
+        GameEvent::ClientJoin,
+        Arc::new(EventFacade::default()),
+        EventContext::default(),
+    );
+    join.notify_client_join(host);
     for listener in &listeners {
         host.begin_client_frame(snapshot.clone(), &keys);
-        let mut firing = EventFiring::new(
-            listener.event,
-            Arc::new(EventFacade::default()),
-            EventContext::default(),
-        );
+        let mut firing = if listener.event == GameEvent::ClientJoin {
+            join.clone()
+        } else {
+            EventFiring::new(
+                listener.event,
+                Arc::new(EventFacade::default()),
+                EventContext::default(),
+            )
+        };
         let result = jar.run_game_listener(listener, &mut firing, host, &budget);
         let draws = host.end_client_frame().draws.len();
         out.push(serde_json::json!({"what": listener.event.name(), "ok": result.is_ok(),

@@ -73,6 +73,16 @@ fn id_of(value: &Value) -> Option<String> {
 }
 
 impl SavedDataState {
+    /// The server stopped (`StdHost::end_server`): the next server's `SavedDataStorage` is a
+    /// new one (`MinecraftServer` builds it with its levels), so it holds none of this server's
+    /// data, and `get(type)` there is `null` until the next server sets one. The types stay
+    /// (`new SavedDataType(...)` objects are the jar's, usually static constants), and so does
+    /// each data object's dirty flag: it is the object's own, keyed by the object, so it never
+    /// answers for another server's object.
+    pub(crate) fn end_server(&mut self) {
+        self.data.clear();
+    }
+
     /// Every marker this state holds, for the heap's collector: stored data
     /// and the types' suppliers and codecs must outlive the call that built
     /// them.
@@ -357,6 +367,54 @@ mod tests {
         assert_eq!(
             state.call(&get, &storage, &[second]).unwrap().unwrap(),
             marker("eu/pb4/graves/GraveManager#4")
+        );
+    }
+
+    /// The next server's storage holds none of the stopped one's data (`StdHost::end_server`,
+    /// B1 of the r22 review: world 2's `getDataStorage().get(type)` answered world 1's object):
+    /// `get` is `null` there, while the type the jar built still answers and stores the next
+    /// server's object.
+    #[test]
+    fn the_next_servers_storage_starts_empty() {
+        let mut host = crate::StdHost::new();
+        let state = &mut host.saved_data;
+        let ty = "net/minecraft/world/level/saveddata/SavedDataType#1";
+        build(state, ty, "graves:graves");
+        let storage = marker(STORAGE);
+        let get = call(
+            STORAGE_CLASS,
+            "get",
+            "(Lnet/minecraft/world/level/saveddata/SavedDataType;)Lnet/minecraft/world/level/saveddata/SavedData;",
+        );
+        let set = call(
+            STORAGE_CLASS,
+            "set",
+            "(Lnet/minecraft/world/level/saveddata/SavedDataType;Lnet/minecraft/world/level/saveddata/SavedData;)V",
+        );
+        let world_one = marker("eu/pb4/graves/GraveManager#4");
+        state
+            .call(&set, &storage, &[marker(ty), world_one.clone()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state.call(&get, &storage, &[marker(ty)]).unwrap().unwrap(),
+            world_one
+        );
+        host.end_server();
+        let state = &mut host.saved_data;
+        assert_eq!(
+            state.call(&get, &storage, &[marker(ty)]).unwrap().unwrap(),
+            Value::Ref(None),
+            "world 2's storage read world 1's data"
+        );
+        let world_two = marker("eu/pb4/graves/GraveManager#9");
+        state
+            .call(&set, &storage, &[marker(ty), world_two.clone()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state.call(&get, &storage, &[marker(ty)]).unwrap().unwrap(),
+            world_two
         );
     }
 

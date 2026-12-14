@@ -16,8 +16,8 @@
 //!
 //! | kind | key | surely a | identity |
 //! |---|---|---|---|
-//! | [`HostKind::BrigadierDispatcher`] | none | `CommandDispatcher` | the server's: never canonical (a reload makes another) |
-//! | [`HostKind::CommandBuildContext`] | none | `CommandBuildContext`, a `HolderLookup.Provider` | never canonical |
+//! | [`HostKind::BrigadierDispatcher`] | whose: [`SERVER`] or [`CLIENT`] | `CommandDispatcher` | never canonical (a reload makes another); the server's ends with it |
+//! | [`HostKind::CommandBuildContext`] | whose: [`SERVER`] or [`CLIENT`] | `CommandBuildContext`, a `HolderLookup.Provider` | never canonical; the server's ends with it |
 //! | [`HostKind::CommandContext`] | the run's serial | `CommandContext` | one per run: canonical |
 //! | [`HostKind::CommandSource`] | the run's serial, the source's index in it | `CommandSourceStack` | one per run: canonical |
 //! | [`HostKind::CommandNode`] | arena id, kind, name | `LiteralCommandNode`/`ArgumentCommandNode`/`RootCommandNode`, a `CommandNode`, `Comparable` | one per id: canonical |
@@ -100,12 +100,56 @@ pub(crate) fn is(value: &Value, kind: HostKind) -> bool {
     matches!(value, Value::Host(handle) if handle.kind() == kind)
 }
 
-pub(crate) fn dispatcher() -> Value {
-    handle(HostKind::BrigadierDispatcher, &[])
+/// Whose dispatcher or build context a handle is, in its key: the running server's
+/// (`Commands`, built anew per server: `MinecraftServer` makes its `ReloadableServerResources`,
+/// whose `Commands` holds the dispatcher) or the client's (a client command API's, built per
+/// connection). The key keeps them apart, so a server that ends lets go of its own only
+/// ([`is_servers`], `game_object::ends_with_the_server`) and the client's stays.
+pub(crate) const SERVER: &str = "server";
+pub(crate) const CLIENT: &str = "client";
+
+/// The running server's `CommandDispatcher` (`Commands#getDispatcher`, the
+/// `RegisterCommandsEvent`'s and Fabric's `CommandRegistrationCallback`'s).
+pub fn dispatcher() -> Value {
+    handle(HostKind::BrigadierDispatcher, &[text(SERVER)])
 }
 
-pub(crate) fn build_context() -> Value {
-    handle(HostKind::CommandBuildContext, &[])
+/// The running server's `CommandBuildContext`, which its registration callbacks receive.
+pub fn build_context() -> Value {
+    handle(HostKind::CommandBuildContext, &[text(SERVER)])
+}
+
+/// The client's `CommandDispatcher`, which a client command registration receives.
+pub(crate) fn client_dispatcher() -> Value {
+    handle(HostKind::BrigadierDispatcher, &[text(CLIENT)])
+}
+
+/// The client's `CommandBuildContext`, which a client command registration receives.
+pub(crate) fn client_build_context() -> Value {
+    handle(HostKind::CommandBuildContext, &[text(CLIENT)])
+}
+
+/// Whether `value` is the client's dispatcher ([`client_dispatcher`]), whose tree is its own.
+pub(crate) fn is_client_dispatcher(value: &Value) -> bool {
+    matches!(values_of(value, HostKind::BrigadierDispatcher).as_deref(),
+        Some([Value::Ref(Some(side))]) if side == CLIENT)
+}
+
+/// Whether `handle` is one of the running server's own command objects, which the next server
+/// builds anew: its dispatcher or build context, or the context or a source of one of its
+/// command runs (`CommandSourceStack` holds the server and its level). A client's dispatcher
+/// or build context is not. A node, builder, argument type or permission is not either: the
+/// arena never reuses an id, so a node of one server is never another's, and the permission
+/// values are constants.
+pub(crate) fn is_servers(handle: &HostRef) -> bool {
+    match handle.kind() {
+        HostKind::BrigadierDispatcher | HostKind::CommandBuildContext => {
+            let values = handle.values();
+            matches!(values.as_deref(), Some([Value::Ref(Some(side))]) if side == SERVER)
+        }
+        HostKind::CommandContext | HostKind::CommandSource => true,
+        _ => false,
+    }
 }
 
 /// The context of command run `run`.

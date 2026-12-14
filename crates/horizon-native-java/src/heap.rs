@@ -3735,6 +3735,8 @@ mod tests {
             "next_random_source",
             // Counts of entrypoint declarations the runner reached (`lib.rs`).
             "entrypoint_declarations_run",
+            // A Rust login token with no Java references (`game_object.rs`).
+            "last_client_join",
             "next_unmodifiable_collection",
             "next_reversed_view",
             "next_ranged_attribute",

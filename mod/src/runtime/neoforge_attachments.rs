@@ -1751,6 +1751,18 @@ impl<H: Host> Runtime<'_, H> {
     }
 }
 
+/// Test helpers for other modules' tests: open `player`'s attachment map, as `getAttachmentMap`
+/// does, and say whether it is open.
+#[cfg(test)]
+pub(crate) fn allocate_for_test(host: &mut StdHost, player: u128) {
+    host.neoforge_attachments.allocated.insert(player);
+}
+
+#[cfg(test)]
+pub(crate) fn allocated_for_test(host: &StdHost, player: u128) -> bool {
+    host.neoforge_attachments.allocated.contains(&player)
+}
+
 #[cfg(test)]
 #[path = "neoforge_attachments_tests.rs"]
 pub(crate) mod tests;

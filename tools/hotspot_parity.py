@@ -306,7 +306,7 @@ def normalize(report, runtime, kind):
             # jar HotSpot never opened could grade MATCH against an interpreter discovery
             # refusal. The interpreter's census has no `stage`: its bare refusal is its only
             # one with no phase, and nothing else may pass for it.
-            if runtime == "hotspot" and (stage is None or not named):
+            if runtime == "hotspot" and (not stage or not named):
                 raise ValueError(f"refused HotSpot census without its stage and reason: "
                                  f"stage={stage!r} reason={named!r}")
             if runtime != "hotspot" and (stage is not None or named not in (None, "no entrypoint")):
@@ -853,8 +853,10 @@ def self_test():
     # HotSpot never opened graded MATCH against the interpreter's discovery refusal.
     stale = ("stale NeoForge shim release 70d9b323f: its refuse sites throw NoSuchMethodError "
              "instead of counting")
+    # r21 re-review FU3: an empty stage is no stage, with or without a reason.
     for broken in (refused, dict(refused, reason=stale), dict(refused, reason="no entrypoint"),
-                   dict(refused, stage="shims")):
+                   dict(refused, stage="shims"), dict(refused, stage="", reason=stale),
+                   dict(refused, stage="", reason="")):
         try:
             normalize(broken, "hotspot", "neoforge")
         except ValueError:

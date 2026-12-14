@@ -216,6 +216,17 @@ impl Handles {
         previous
     }
 
+    /// Every live handle whose value `matches`, in slot order. A full scan: for a rare event
+    /// (a server stopping, `State::end_server`), never a crossing.
+    pub(super) fn ids_where(&self, matches: impl Fn(&Value) -> bool) -> Vec<i64> {
+        self.slots
+            .iter()
+            .flatten()
+            .filter(|slot| matches(&slot.value))
+            .map(|slot| slot.live)
+            .collect()
+    }
+
     pub(super) fn remove(&mut self, id: i64) -> Option<Value> {
         let slot = self.slots.get_mut(id as u32 as usize)?;
         if !matches!(slot, Some(old) if old.live == id) {

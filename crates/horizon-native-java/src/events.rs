@@ -1584,6 +1584,9 @@ pub struct EventFiring {
     /// The event objects this firing handed its NeoForge/Forge listeners, one
     /// per event class: every listener of one firing gets the same object.
     objects: Vec<(String, Value)>,
+    /// One token per play login, shared by clones and all listeners. Each host independently
+    /// remembers whether it has seen this JOIN. Command registration carries no login signal.
+    client_join: Option<Arc<()>>,
 }
 
 impl EventFiring {
@@ -1602,6 +1605,15 @@ impl EventFiring {
             interaction: None,
             sounds: Vec::new(),
             objects: Vec::new(),
+            client_join: (event == GameEvent::ClientJoin).then(|| Arc::new(())),
+        }
+    }
+
+    /// A connection owner dispatching JOIN calls this once per host, even those with no
+    /// listeners, before any command callbacks. Reusing this firing for JOIN is idempotent.
+    pub fn notify_client_join(&self, host: &mut StdHost) {
+        if let Some(token) = &self.client_join {
+            host.note_client_connection(token);
         }
     }
 
@@ -1796,6 +1808,7 @@ impl StdHost {
     /// calls against server façade handles.
     pub fn set_game_event_firing(&mut self, firing: Option<EventFiring>) {
         if let Some(ref firing) = firing {
+            firing.notify_client_join(self);
             self.note_firing_levels(firing);
         }
         self.game_event = firing.map(Box::new);
@@ -2190,6 +2203,15 @@ impl StdHost {
                 ("getTickCount", "I") => int(facade.tick_count),
                 ("isDedicatedServer", "Z") => flag(facade.dedicated),
                 ("isSingleplayer", "Z") => flag(!facade.dedicated),
+                // Inside the stop firings `running` depends on how the server stopped, which the
+                // firing does not say: `halt` clears it before `stopServer` runs the listeners,
+                // a crash leaves it set (`MinecraftServer#runServer`). Counted there (r22 second
+                // read B7); every other firing runs on a running server.
+                ("isRunning", "Z")
+                    if matches!(event, GameEvent::ServerStopping | GameEvent::ServerStopped) =>
+                {
+                    None
+                }
                 ("isRunning" | "isSameThread", "Z") => flag(true),
                 ("getPlayerCount", "I") => int(facade.players.len() as i32),
                 // A server whose limit the host does not know refuses this read, so the
@@ -3119,8 +3141,8 @@ fn fabric_arguments(shape: Shape, firing: &EventFiring) -> Result<Vec<Value>, Na
             ]
         }
         Shape::ClientCommands => vec![
-            crate::host_brigadier::dispatcher(),
-            crate::host_brigadier::build_context(),
+            crate::host_brigadier::client_dispatcher(),
+            crate::host_brigadier::client_build_context(),
         ],
         Shape::Minecraft => vec![crate::game_object::client_value(
             crate::client_surface::MINECRAFT.into(),
@@ -3187,6 +3209,7 @@ impl NativeJar {
         {
             return Ok(ListenerRun::default());
         }
+        firing.notify_client_join(host);
         let event_args = match listener.shape {
             Some(shape) => fabric_arguments(shape, firing)?,
             None => vec![firing.event_object(&listener.source)],
@@ -3515,6 +3538,25 @@ mod tests {
     }
 
     #[test]
+    fn installed_join_snapshots_count_once_per_connection_and_host() {
+        let mut hosts = [StdHost::new(), StdHost::new()];
+        for expected in 0..3 {
+            let join = EventFiring::new(
+                GameEvent::ClientJoin,
+                Arc::new(EventFacade::default()),
+                EventContext::default(),
+            );
+            for host in &mut hosts {
+                for _ in 0..2 {
+                    host.set_game_event_firing(Some(join.clone()));
+                    host.set_game_event_firing(None);
+                    assert_eq!(host.unknown_host_call_count(), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn client_events_name_their_fabric_fields_and_bus_classes() {
         let field =
             |owner, name| fabric_field(&crate::host_events::fabric_field_event(owner, name));
@@ -3750,6 +3792,49 @@ mod tests {
             .unwrap();
         assert_eq!(answered, Value::Long(0));
         assert_eq!(host.unknown_host_call_count(), before + 1);
+    }
+
+    /// `MinecraftServer.isRunning()` inside the stop firings depends on how the server stopped
+    /// (`halt` clears `running` first, a crash leaves it), which the firing does not say: it is
+    /// counted there, and answers `true` in every other firing. `isSameThread` stays exact
+    /// throughout (r22 second read B7).
+    #[test]
+    fn a_stopping_servers_running_flag_is_counted() {
+        let call = |name: &str| MethodRef {
+            owner: "net/minecraft/server/MinecraftServer".into(),
+            name: name.into(),
+            descriptor: "()Z".into(),
+        };
+        let server = marker(SERVER.into());
+        for event in [
+            GameEvent::ServerStarting,
+            GameEvent::ServerStopping,
+            GameEvent::ServerStopped,
+        ] {
+            let mut host = StdHost::new();
+            host.game_event = Some(Box::new(EventFiring::new(
+                event,
+                Arc::new(EventFacade::default()),
+                EventContext::default(),
+            )));
+            let running = host.game_event_call(&call("isRunning"), &server, &[]);
+            if matches!(event, GameEvent::ServerStopping | GameEvent::ServerStopped) {
+                assert!(
+                    matches!(running, Some(Err(NativeError::UnknownHostCall(_)))),
+                    "{event:?}: {running:?}"
+                );
+            } else {
+                assert!(
+                    matches!(running, Some(Ok(Value::Int(1)))),
+                    "{event:?}: {running:?}"
+                );
+            }
+            let same = host.game_event_call(&call("isSameThread"), &server, &[]);
+            assert!(
+                matches!(same, Some(Ok(Value::Int(1)))),
+                "{event:?}: {same:?}"
+            );
+        }
     }
 
     /// Fabric `COPY_FROM(oldPlayer, newPlayer, alive)`: with the clone's original the two players

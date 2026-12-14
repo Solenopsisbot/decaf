@@ -115,7 +115,7 @@ const CAMERA: &str = "client/camera";
 const TEXTURE_MANAGER: &str = "client/texture-manager";
 /// `Minecraft.getSingleplayerServer()` in single player. The server runs on
 /// its own thread; the window's callbacks see only that it exists.
-const INTEGRATED_SERVER: &str = "client/integrated-server";
+pub(crate) const INTEGRATED_SERVER: &str = "client/integrated-server";
 /// `Minecraft.getUser()`.
 const USER: &str = "client/user";
 /// `options.<name>()`: `client/option/<name>`.
