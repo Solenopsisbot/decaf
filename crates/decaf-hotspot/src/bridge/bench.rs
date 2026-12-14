@@ -721,15 +721,14 @@ mod tests {
         assert_eq!(super::super::reentrant_refusals(), 0);
     }
 
-    #[test]
-    fn typed_calls_and_vm_shutdown_on_attached_threads() {
+    fn bridge_fixture(test: &str) -> Option<(crate::vm::Vm, PathBuf)> {
         // A process holds one HotSpot VM, and since H10 this test shares its binary with
         // `vm.rs`'s lifecycle tests. It runs in a child process of its own, as H6's does.
         if std::env::var_os("DECAF_BRIDGE_TEST_CHILD").is_none() {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "bridge::bench::tests::typed_calls_and_vm_shutdown_on_attached_threads",
+                    &format!("bridge::bench::tests::{test}"),
                     "--nocapture",
                 ])
                 .env("DECAF_BRIDGE_TEST_CHILD", "1")
@@ -743,7 +742,7 @@ mod tests {
                 "{stdout}\n{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            return;
+            return None;
         }
         let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let out = crate_dir.join(format!("../../scratch/bridge-test-{}", std::process::id()));
@@ -780,7 +779,95 @@ mod tests {
         config
             .options
             .push("--enable-native-access=ALL-UNNAMED".into());
-        let vm = Vm::create(&config).unwrap();
+        Some((Vm::create(&config).unwrap(), out))
+    }
+
+    #[test]
+    fn sequential_scopes_reopen_handles() {
+        let Some((vm, out)) = bridge_fixture("sequential_scopes_reopen_handles") else {
+            return;
+        };
+        // Only this test runs in the child. Bound even a stuck JNI call or shutdown.
+        thread::spawn(|| {
+            thread::sleep(Duration::from_secs(60));
+            eprintln!("sequential bridge scopes timed out");
+            std::process::exit(1);
+        });
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all JNI references stay within this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for scope in 1..=3 {
+            super::super::scope(&mut env, |env| {
+                for _ in 0..2 {
+                    let session = install(State::try_new(
+                        StdHost::with_counted_history(),
+                        Facts::default(),
+                    )?);
+                    let root = env
+                        .call_static_method(PROBE, "linkScopeRoot", "()J", &[])
+                        .and_then(|v| v.j())
+                        .map_err(|_| crate::java_error(env))?;
+                    assert!(seen.insert(root), "reused retired handle {root}");
+                    assert!(with(|s| s.handles.get(root).is_some()));
+
+                    let object = env.new_object("java/lang/Object", "()V", &[]).unwrap();
+                    let ephemeral = env
+                        .call_static_method(
+                            "decaf/rt/Bridge",
+                            "linkHandle",
+                            "(Ljava/lang/Object;)J",
+                            &[JValue::Object(&object)],
+                        )
+                        .and_then(|v| v.j())
+                        .map_err(|_| crate::java_error(env))?;
+                    assert!(seen.insert(ephemeral));
+                    assert!(with(|s| s.handles.get(ephemeral).is_some()));
+                    env.delete_local_ref(object).unwrap();
+                    assert!(
+                        env.call_static_method(PROBE, "awaitEntries", "(I)Z", &[JValue::Int(1)])
+                            .and_then(|v| v.z())
+                            .map_err(|_| crate::java_error(env))?
+                    );
+                    // Java removes the weak key just before entering the release native.
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while with(|s| s.handles.get(ephemeral).is_some()) {
+                        assert!(
+                            Instant::now() < deadline,
+                            "native handle was never released"
+                        );
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(with(|s| s.handles.get(root).is_some()));
+                    drop(session);
+                    env.call_static_method(
+                        PROBE,
+                        "checkRetiredHandles",
+                        "(Z)V",
+                        &[JValue::Bool(0)],
+                    )
+                    .map_err(|_| crate::java_error(env))?;
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("scope {scope}: {e}"));
+            assert!(super::super::is_quiesced());
+            env.call_static_method(PROBE, "checkRetiredHandles", "(Z)V", &[JValue::Bool(1)])
+                .unwrap_or_else(|_| panic!("{}", crate::java_error(&mut env)));
+        }
+        attachment.detach().unwrap();
+        // SAFETY: the last scope joined its reaper and the owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    fn typed_calls_and_vm_shutdown_on_attached_threads() {
+        let Some((vm, out)) = bridge_fixture("typed_calls_and_vm_shutdown_on_attached_threads")
+        else {
+            return;
+        };
         let vm_ref = &vm;
         let mut attachment = vm.attach().unwrap();
         // SAFETY: the scope and test release every reference before detaching.

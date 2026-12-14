@@ -126,6 +126,23 @@ public final class Bridge {
 
     /** Called by Rust from {@code register_on} once {@link #isShim} is bound via JNI. */
     private static void nativesRegistered() {
+        // Registration opens the Java side once per scope. Rust still gates admission
+        // on an active installation, and may replace it without leaving the scope.
+        synchronized (HANDLE_LOCK) {
+            if (reaper == null) {
+                Thread thread = Thread.ofPlatform().daemon().inheritInheritableThreadLocals(false)
+                        .name("decaf-handle-reaper").unstarted(Bridge::reap);
+                thread.setContextClassLoader(Bridge.class.getClassLoader());
+                reaper = thread;
+                try {
+                    thread.start();
+                } catch (RuntimeException | Error failure) {
+                    // Standalone registration can retry without an intervening shutdown.
+                    reaper = null;
+                    throw failure;
+                }
+            }
+        }
         isShimLinked = true;
     }
 
@@ -154,8 +171,8 @@ public final class Bridge {
     private static final ArrayList<Slot> OBJECTS = new ArrayList<>();
     private static final ArrayDeque<Integer> FREE = new ArrayDeque<>();
     private static final ThreadLocal<Lookup> LOOKUP = ThreadLocal.withInitial(Lookup::new);
-    private static final Thread REAPER;
-    private static volatile boolean closed;
+    /** Null outside a registered scope. Only this thread may release native handles. */
+    private static volatile Thread reaper;
     /** Active session's dispatch thread (Stage 0); null between sessions. */
     private static volatile Thread dispatchThread;
     /** Saved Java name of {@link #dispatchThread} before session open (M23), restored at close. */
@@ -210,25 +227,22 @@ public final class Bridge {
 
     static {
         OBJECTS.add(null); // Slot zero is reserved for null.
-        REAPER = Thread.ofPlatform().daemon().name("decaf-handle-reaper").unstarted(Bridge::reap);
-        REAPER.setContextClassLoader(Bridge.class.getClassLoader());
-        REAPER.start();
     }
 
     /**
-     * Clear per-session handle tables on {@code bridge::install} without stopping the reaper,
-     * so a second session in the same JVM never sees stale {@link #IDS} or {@link #NAMED} entries.
+     * Retire all entries on install, drop and scope exit. Keep slot zero and the generation
+     * of each slot so an ID from an earlier scope can never name a new object.
      */
     static void resetHandles() {
         synchronized (HANDLE_LOCK) {
-            if (closed) return;
             tableEpoch++;
             IDS.clear();
             FREE.clear();
+            boolean reuse = reaper != null;
             for (int i = 1; i < OBJECTS.size(); i++) {
                 Slot slot = OBJECTS.get(i);
                 slot.live = null;
-                if (slot.generation != Integer.MAX_VALUE) {
+                if (reuse && slot.generation != Integer.MAX_VALUE) {
                     slot.generation++;
                     if (slot.generation != Integer.MAX_VALUE) FREE.addLast(i);
                 }
@@ -242,29 +256,25 @@ public final class Bridge {
 
     /** Called by Rust after closing native admission, while the owner is still attached. */
     private static void shutdown() {
-        closed = true;
+        Thread retiring = reaper;
+        reaper = null;
         clearDispatchThread();
         isShimLinked = false;
-        REAPER.interrupt();
+        if (retiring == null) return; // Registration failed before starting the reaper.
+        retiring.interrupt();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         boolean interrupted = false;
         try {
-            while (REAPER.isAlive()) {
+            while (retiring.isAlive()) {
                 long remaining = deadline - System.nanoTime();
                 if (remaining <= 0) throw new IllegalStateException("bridge reaper did not stop");
                 try {
-                    REAPER.join(Duration.ofNanos(remaining));
+                    retiring.join(Duration.ofNanos(remaining));
                 } catch (InterruptedException ignored) {
                     interrupted = true;
                 }
             }
-            synchronized (HANDLE_LOCK) {
-                tableEpoch++;
-                IDS.clear();
-                OBJECTS.clear();
-                FREE.clear();
-            }
-            NAMED.clear();
+            resetHandles();
             LOOKUP.remove();
         } finally {
             if (interrupted) Thread.currentThread().interrupt();
@@ -354,7 +364,7 @@ public final class Bridge {
             key.used = 0;
             key.epoch = currentEpoch;
         }
-        if (!closed) {
+        if (reaper != null) {
             for (int at = 0; at < key.used; at++) {
                 Entry cached = key.recent[at];
                 if (cached.get() == object) {
@@ -366,7 +376,7 @@ public final class Bridge {
             }
         }
         synchronized (HANDLE_LOCK) {
-            if (closed) throw new Refused("no active bridge context");
+            if (reaper == null) throw new Refused("no active bridge context");
             long lockedEpoch = tableEpoch;
             if (key.epoch != lockedEpoch) {
                 for (int i = 0; i < key.used; i++) key.recent[i] = null;
@@ -402,7 +412,7 @@ public final class Bridge {
     }
 
     private static void reap() {
-        while (!closed) {
+        while (isReaper()) {
             Entry e;
             try {
                 e = (Entry) COLLECTED.remove();
@@ -419,10 +429,7 @@ public final class Bridge {
             try {
                 release(e.id);
             } catch (Refused shutdown) {
-                // Native admission closes both on permanent shutdown (closed == true) and
-                // transiently between sessions during Installation::drop (closed == false).
-                // Only terminate the static REAPER thread on permanent shutdown.
-                if (closed) return;
+                // Admission also closes between installations. Only scope exit retires us.
                 continue;
             }
             synchronized (HANDLE_LOCK) {
@@ -442,7 +449,7 @@ public final class Bridge {
     }
 
     private static boolean isReaper() {
-        return Thread.currentThread() == REAPER;
+        return Thread.currentThread() == reaper;
     }
 
     /** How many objects the identity table still tracks, for a test that it stays bounded. */

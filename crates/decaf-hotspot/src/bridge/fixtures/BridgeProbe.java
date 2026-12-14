@@ -830,6 +830,33 @@ public final class BridgeProbe {
         }
     }
 
+    private static final Object SCOPE_ROOT = new Object();
+    private static long previousId;
+    private static Thread scopeReaper;
+
+    static long linkScopeRoot() {
+        check(Bridge.identityEntries() == 0, "dirty identity table on install");
+        long id = Bridge.linkHandle(SCOPE_ROOT);
+        check(id > 0 && (int) id > 0 && Bridge.object(id) == SCOPE_ROOT, "invalid root handle");
+        check(Bridge.describe(SCOPE_ROOT) == id, "boxed and lane paths disagree");
+        check(Bridge.object(previousId) == null, "retired ID resolves again");
+        previousId = id;
+        var reapers = Thread.getAllStackTraces().keySet().stream()
+                .filter(t -> t.getName().equals("decaf-handle-reaper")).toList();
+        check(reapers.size() == 1 && reapers.getFirst().isDaemon(), "expected one daemon reaper");
+        Thread current = reapers.getFirst();
+        check(scopeReaper == null || scopeReaper == current, "reaper replaced during reinstall");
+        scopeReaper = current;
+        return id;
+    }
+
+    static void checkRetiredHandles(boolean scopeEnded) {
+        expectRefusal(() -> Bridge.linkHandle(SCOPE_ROOT));
+        check(Bridge.identityEntries() == 0 && Bridge.object(previousId) == null, "live retired handle");
+        check(scopeReaper.isAlive() != scopeEnded, "wrong reaper lifetime");
+        if (scopeEnded) scopeReaper = null;
+    }
+
     static void checkShutdown() throws InterruptedException {
         check(Thread.getAllStackTraces().keySet().stream()
                 .noneMatch(thread -> thread.getName().equals("decaf-handle-reaper")), "reaper still running");
