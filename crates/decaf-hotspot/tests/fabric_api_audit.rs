@@ -38,7 +38,7 @@ const EARLY: &str = "fabric-api-probe"; // after fabric-api-lookup-api-v1, befor
 struct Inputs {
     api: PathBuf,
     facts: PathBuf,
-    /// The launch class path: the release's shim jar, then DECAF_FABRIC_CP without the build's.
+    /// Keep the runtime first and replace the build's shim jar with the release jar in place.
     cp: String,
 }
 
@@ -280,7 +280,7 @@ fn launch(inputs: &Inputs, work: &Path, label: &str, api: &Path, jar: &Path, kin
             if kind == "main,main" { 4 } else { 2 },
             "{label}: {failed:?}"
         );
-        for pair in failed.chunks_exact(2) {
+        for pair in failed.as_chunks::<2>().0 {
             assert!(
                 pair[0]
                     .as_str()

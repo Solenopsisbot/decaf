@@ -212,10 +212,11 @@ fn canonical_slots(rows: &[String]) -> Result<HashMap<i32, String>, String> {
     let mut slots = HashMap::new();
     let mut seen = HashSet::new();
     let mut trusted = true;
-    if !rows.len().is_multiple_of(6) {
+    let (declarations, remainder) = rows.as_chunks::<6>();
+    if !remainder.is_empty() {
         return Err("incomplete declaration".into());
     }
-    for (slot, row) in rows.chunks_exact(6).enumerate() {
+    for (slot, row) in declarations.iter().enumerate() {
         if row[0] != "main" {
             continue;
         }
@@ -334,9 +335,7 @@ fn hex(digest: [u8; 32]) -> String {
 pub(crate) fn decide(
     session: &mut Session,
     facts_digest: Option<&str>,
-    owner: &str,
-    name: &str,
-    desc: &str,
+    (owner, name, desc): (&str, &str, &str),
     slot: i32,
     property_set: bool,
     mixins: Option<&[String]>,
@@ -722,9 +721,7 @@ mod tests {
         decide(
             s,
             Some(&digest),
-            API_LOOKUP,
-            "onInitialize",
-            "()V",
+            (API_LOOKUP, "onInitialize", "()V"),
             3,
             property,
             Some(rows),
@@ -749,9 +746,7 @@ mod tests {
             decide(
                 &mut s,
                 Some(&digest),
-                API_LOOKUP,
-                "onInitialize",
-                "(I)V",
+                (API_LOOKUP, "onInitialize", "(I)V"),
                 3,
                 false,
                 Some(&[])
@@ -762,9 +757,7 @@ mod tests {
             decide(
                 &mut s,
                 Some(&digest),
-                "net/x/Other",
-                "onInitialize",
-                "()V",
+                ("net/x/Other", "onInitialize", "()V"),
                 3,
                 false,
                 Some(&[])
@@ -819,9 +812,7 @@ mod tests {
         let err = decide(
             &mut s,
             Some("0".repeat(64).as_str()),
-            API_LOOKUP,
-            "onInitialize",
-            "()V",
+            (API_LOOKUP, "onInitialize", "()V"),
             3,
             false,
             Some(&[]),
@@ -837,9 +828,7 @@ mod tests {
             decide(
                 &mut session(),
                 Some(&digest),
-                API_LOOKUP,
-                "onInitialize",
-                "()V",
+                (API_LOOKUP, "onInitialize", "()V"),
                 3,
                 false,
                 None
@@ -877,6 +866,7 @@ mod tests {
     fn declarations_are_canonical_and_consumed_even_on_veto() {
         let original = rows();
         assert_eq!(canonical_slots(&original).unwrap().len(), 17);
+        assert!(canonical_slots(&original[..original.len() - 1]).is_err());
         for (field, value) in [
             (0, "server"),
             (2, "onInitialize"),

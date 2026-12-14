@@ -390,9 +390,7 @@ extern "system" fn count_audited<'l>(
             let verdict = crate::fabric_api_audit::decide(
                 &mut s.fabric_api_audit,
                 digest.as_deref(),
-                &call.owner,
-                &call.name,
-                &call.descriptor,
+                (&call.owner, &call.name, &call.descriptor),
                 slot,
                 property_set != 0,
                 rows.as_deref(),
