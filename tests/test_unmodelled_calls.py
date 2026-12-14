@@ -29,7 +29,7 @@ class UnmodelledCallsTests(unittest.TestCase):
         (">=0.9.3- <=0.9.3", "0.9.3-beta.1+mc26.3"): True,
         (">=1.0.0+26.x", "1.0.0+26.x"): True,
         (">=1.1.17 <1.2.0", "1.1.25"): True,
-        (">=1.9.3", "unspecified"): None,
+        (">=1.9.3", "unspecified"): False,
         (">=2.3.1+26.3.x", "2.3.1+26.3.x"): True,
         (">=6.9.0 <6.10", "6.9.0"): True,
     }
@@ -40,15 +40,17 @@ class UnmodelledCallsTests(unittest.TestCase):
         if not loader:
             self.skipTest("set FABRIC_LOADER_0195 for the real Java oracle")
         oracle = TOOL.FabricPredicateOracle(Path(loader))
-        valid = {pair for pair, answer in self.FABRIC_REVIEW_PAIRS.items() if answer is not None}
-        oracle.evaluate(valid)
-        self.assertEqual({pair: oracle.cache[pair] for pair in valid},
-                         {pair: answer for pair, answer in self.FABRIC_REVIEW_PAIRS.items()
-                          if answer is not None})
-        invalid = {pair for pair, answer in self.FABRIC_REVIEW_PAIRS.items() if answer is None}
-        oracle.evaluate(invalid)
-        self.assertFalse(oracle.cache[next(iter(invalid))])
-        self.assertTrue(oracle.parse_errors)
+        oracle.evaluate(set(self.FABRIC_REVIEW_PAIRS))
+        self.assertEqual(oracle.cache, self.FABRIC_REVIEW_PAIRS)
+        self.assertEqual(oracle.parse_errors, {})
+
+        # Loader accepts "unspecified" as a version but rejects an empty version.
+        invalid = (">=1.9.3", "")
+        oracle.evaluate({invalid})
+        self.assertFalse(oracle.cache[invalid])
+        self.assertEqual(set(oracle.parse_errors), {invalid})
+        self.assertIn("VersionParsingException", oracle.parse_errors[invalid])
+
     def test_aggregate_counts_jars_calls_and_sole_rows(self):
         corpora = {
             "wide": [
