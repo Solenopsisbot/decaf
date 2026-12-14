@@ -291,6 +291,9 @@ pub struct BrigadierState {
     /// Levels of `new Permission.HasCommandLevel(level)` and `new
     /// PermissionCheck.Require(permission)` objects, by object marker.
     permission_objects: BTreeMap<String, u8>,
+    /// One origin per resolved declaration in this host. The game classes live
+    /// across server restarts. A new host starts with no cached constants.
+    permission_constants: Vec<(MethodRef, Value)>,
     /// Messages of `new SimpleCommandExceptionType(message)`, by marker.
     /// A `SimpleCommandExceptionType`'s message object, read when an
     /// exception is made (Java keeps the `Message` and reads it then).
@@ -326,7 +329,27 @@ struct KeptRun {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandDispatch(usize);
 
+/// Public static final declarations verified in Fabric 26.3 shim facts
+/// (fdcd7c055). A shared operator level is no evidence of an alias.
+pub(crate) fn permission_constant_descriptor(r: &MethodRef) -> Option<&'static str> {
+    match (r.owner.as_str(), r.name.as_str()) {
+        ("net/minecraft/commands/Commands", "LEVEL_GAMEMASTERS" | "LEVEL_OWNERS") => {
+            Some("Lnet/minecraft/server/permissions/PermissionCheck;")
+        }
+        ("net/minecraft/server/permissions/Permissions", "COMMANDS_OWNER") => {
+            Some("Lnet/minecraft/server/permissions/Permission;")
+        }
+        _ => None,
+    }
+}
+
 impl BrigadierState {
+    pub(crate) fn holds_permission(&self, handle: &crate::HostRef) -> bool {
+        self.permission_constants.iter().any(|(_, value)| {
+            matches!(value, Value::Host(held) if held.same_object(handle) == Some(true))
+        })
+    }
+
     /// The server stopped (`StdHost::end_server`): the next server's `Commands` builds a new
     /// dispatcher, so its tree starts at a new root, and no run of the stopped server is
     /// running or kept (their contexts and sources were the server's,
@@ -1117,7 +1140,28 @@ impl StdHost {
     /// Statics of the command surface: permission levels, checks and sets,
     /// `Commands.CommandSelection` and its `includeDedicated` flags (an
     /// instance field of a host object reaches the host as a static read).
-    pub(crate) fn brigadier_static(&self, r: &MethodRef) -> Option<Value> {
+    pub(crate) fn brigadier_static(&mut self, r: &MethodRef) -> Option<Value> {
+        let Some(desc) = permission_constant_descriptor(r) else {
+            return self.brigadier_static_value(r);
+        };
+        if r.descriptor != desc {
+            return None;
+        }
+        // At most three entries. Keep the exact declaration, even if another
+        // value shares the semantic key. Only clones carry the same origin.
+        for (field, value) in &self.brigadier.permission_constants {
+            if field == r {
+                return Some(value.clone());
+            }
+        }
+        let value = self.brigadier_static_value(r)?;
+        self.brigadier
+            .permission_constants
+            .push((r.clone(), value.clone()));
+        Some(value)
+    }
+
+    fn brigadier_static_value(&self, r: &MethodRef) -> Option<Value> {
         let level = |l: u8| {
             Some(handles::permission(
                 match r.descriptor.as_str() {
@@ -2921,6 +2965,83 @@ mod tests {
             .map(|&c| tree.nodes[c].kind.name().to_owned())
             .collect();
         assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn command_permission_constants_keep_only_their_own_identity() {
+        use crate::{Host, HostRef};
+        let mut h = host();
+        let mut other = host();
+        let commands = "net/minecraft/commands/Commands";
+        let permissions = "net/minecraft/server/permissions/Permissions";
+        let permission = "Lnet/minecraft/server/permissions/Permission;";
+        let check = "Lnet/minecraft/server/permissions/PermissionCheck;";
+        let read = |h: &mut StdHost, owner: &str, name: &str, descriptor: &str| {
+            let field = MethodRef {
+                owner: owner.into(),
+                name: name.into(),
+                descriptor: descriptor.into(),
+            };
+            let Value::Host(value) = h.get_static(&field).unwrap() else {
+                panic!("missing {field:?}");
+            };
+            value
+        };
+        let mut held = Vec::new();
+        for (owner, name, desc, level) in [
+            (permissions, "COMMANDS_OWNER", permission, 4),
+            (commands, "LEVEL_OWNERS", check, 4),
+            (commands, "LEVEL_GAMEMASTERS", check, 2),
+        ] {
+            let first = read(&mut h, owner, name, desc);
+            assert_eq!(level_of(&Value::Host(first.clone())), Some(level));
+            assert!(!first.canonical());
+            let again = read(&mut h, owner, name, desc);
+            assert_eq!(first.same_object(&again), Some(true), "{name}");
+            assert!(h.is_strongly_reachable_handle(&first));
+            assert_ne!(first.origin(), read(&mut other, owner, name, desc).origin());
+            let fresh = HostRef::new(first.kind(), first.key());
+            assert_eq!(first.same_object(&fresh), None);
+            assert!(!h.is_strongly_reachable_handle(&fresh));
+            held.push(first);
+        }
+        assert_eq!(held[0].same_object(&held[1]), Some(false));
+        assert_eq!(held[1].same_object(&held[2]), Some(false));
+        // Equal levels cannot settle whether these two declarations alias.
+        let gm = read(&mut h, permissions, "COMMANDS_GAMEMASTER", permission);
+        let selectors = read(&mut h, permissions, "COMMANDS_ENTITY_SELECTORS", permission);
+        assert_eq!(gm.same_object(&selectors), None);
+        assert_ne!(gm.origin(), selectors.origin());
+        assert!(!h.is_strongly_reachable_handle(&gm));
+        let factory = |h: &mut StdHost| {
+            let Value::Host(predicate) = invoke(
+                h,
+                commands,
+                "hasPermission",
+                "(Lnet/minecraft/server/permissions/PermissionCheck;)Lnet/minecraft/server/permissions/PermissionProviderCheck;",
+                &[Value::Host(held[2].clone())],
+            ) else {
+                panic!("missing predicate");
+            };
+            predicate
+        };
+        let a = factory(&mut h);
+        let b = factory(&mut h);
+        assert_ne!(a.origin(), b.origin());
+        assert_eq!(a.same_object(&b), None);
+        assert!(!h.is_strongly_reachable_handle(&a));
+        assert_eq!(h.unknown_host_call_count(), 0);
+        let mut field = MethodRef {
+            owner: commands.into(),
+            name: "LEVEL_OWNERS".into(),
+            descriptor: permission.into(),
+        };
+        assert!(h.brigadier_static(&field).is_none());
+        field.descriptor = check.into();
+        let _ = h.get_field(&Value::Host(held[0].clone()), &field);
+        assert_eq!(h.unknown_host_call_count(), 1);
+        field.owner = "example/Commands".into();
+        assert!(h.brigadier_static(&field).is_none());
     }
 
     #[test]

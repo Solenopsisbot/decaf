@@ -772,6 +772,13 @@ mod tests {
     }
 
     fn bridge_fixture(test: &str) -> Option<(crate::vm::Vm, PathBuf)> {
+        bridge_fixture_with_shims(test, None)
+    }
+
+    fn bridge_fixture_with_shims(
+        test: &str,
+        shims: Option<&Path>,
+    ) -> Option<(crate::vm::Vm, PathBuf)> {
         // A process holds one HotSpot VM, and since H10 this test shares its binary with
         // `vm.rs`'s lifecycle tests. It runs in a child process of its own, as H6's does.
         if std::env::var_os("DECAF_BRIDGE_TEST_CHILD").is_none() {
@@ -779,6 +786,7 @@ mod tests {
                 .args([
                     "--exact",
                     &format!("bridge::bench::tests::{test}"),
+                    "--include-ignored",
                     "--nocapture",
                 ])
                 .env("DECAF_BRIDGE_TEST_CHILD", "1")
@@ -825,11 +833,122 @@ mod tests {
         }
         assert!(javac.status().unwrap().success());
         use decaf_hotspot::vm::{Vm, VmConfig};
-        let mut config = VmConfig::from_env(out.to_str().unwrap()).unwrap();
+        let mut cp = vec![out.clone()];
+        if let Some(dir) = shims {
+            cp.push(dir.join("shims.jar"));
+            cp.extend(std::env::split_paths(
+                &std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap(),
+            ));
+        }
+        let cp = std::env::join_paths(cp).unwrap();
+        let mut config = VmConfig::from_env(cp.to_str().unwrap()).unwrap();
         config
             .options
             .push("--enable-native-access=ALL-UNNAMED".into());
         Some((Vm::create(&config).unwrap(), out))
+    }
+
+    // Use the generated getters themselves, including the shim's route IDs and checkcasts.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn command_permission_constants_cross_as_session_objects() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims(
+            "command_permission_constants_cross_as_session_objects",
+            Some(&dir),
+        ) else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all JNI references stay within this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        let mut previous = Vec::new();
+        for _ in 0..2 {
+            super::super::scope(&mut env, |env| {
+                let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+                let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+                let commands = "net/minecraft/commands/Commands";
+                let permissions = "net/minecraft/server/permissions/Permissions";
+                let permission = "Lnet/minecraft/server/permissions/Permission;";
+                let check = "Lnet/minecraft/server/permissions/PermissionCheck;";
+                let mut held = Vec::new();
+                let mut failures = Vec::new();
+                for (owner, name, desc) in [
+                    (permissions, "COMMANDS_OWNER", permission),
+                    (commands, "LEVEL_OWNERS", check),
+                    (commands, "LEVEL_GAMEMASTERS", check),
+                ] {
+                    let get = format!("$decaf$get${name}");
+                    let sig = format!("(){desc}");
+                    let first = env
+                        .call_static_method(owner, &get, &sig, &[])
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    assert!(!first.is_null());
+                    let again = match env
+                        .call_static_method(owner, &get, &sig, &[])
+                        .and_then(|v| v.l())
+                    {
+                        Ok(obj) => obj,
+                        Err(_) => {
+                            failures.push(format!("{name}: {}", crate::java_error(env)));
+                            continue;
+                        }
+                    };
+                    assert!(env.is_same_object(&first, &again).unwrap());
+                    assert!(
+                        env.call_method(
+                            &first,
+                            "equals",
+                            "(Ljava/lang/Object;)Z",
+                            &[JValue::Object(&again)]
+                        )
+                        .and_then(|v| v.z())
+                        .map_err(|_| crate::java_error(env))?
+                    );
+                    with(|s| {
+                        let value = s.decode_value(env, &first, desc).ok().unwrap();
+                        let id = s.handles.id(&value).unwrap();
+                        assert!(s.session_pins.contains_key(&id), "unpinned {name}");
+                    });
+                    held.push(env.new_global_ref(first).unwrap());
+                }
+                assert!(failures.is_empty(), "{failures:?}");
+                for (i, object) in held.iter().enumerate() {
+                    for other in previous.iter().chain(&held[..i]) {
+                        assert!(!env.is_same_object(object, other).unwrap());
+                    }
+                }
+                previous = held;
+                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 0);
+                // Two permissions at level 2. Their declarations do not prove object identity.
+                let sig = format!("(){permission}");
+                let gm = env
+                    .call_static_method(permissions, "$decaf$get$COMMANDS_GAMEMASTER", &sig, &[])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(!gm.is_null());
+                assert!(
+                    env.call_static_method(
+                        permissions,
+                        "$decaf$get$COMMANDS_ENTITY_SELECTORS",
+                        &sig,
+                        &[]
+                    )
+                    .is_err()
+                );
+                let error = crate::java_error(env);
+                assert!(error.contains("unresolved host identity"), "{error}");
+                Ok(())
+            })
+            .unwrap();
+        }
+        drop(previous);
+        attachment.detach().unwrap();
+        // SAFETY: the last scope joined its reaper and the owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
     }
 
     #[test]

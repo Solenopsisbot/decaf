@@ -446,6 +446,7 @@ const EXACT: &[(&str, &str)] = &[
     // source throws Java's `ClassCastException` at the cast: a `String` is no
     // Brigadier, game or JDK object (#167).
     ("used", "cceccecceccecce"),
+    ("permissionTwice", "truetrue"),
 ];
 
 /// `(check, Java 25's answer, the calls counted instead)`.
@@ -482,22 +483,6 @@ const COUNTED: &[(&str, &str, &[(&str, usize)])] = &[
             ("java/lang/Object#toString()Ljava/lang/String;", 1),
         ],
     ),
-    // A constant read twice: one object on Java, two handles here (several
-    // constants share a level, so the kind is not canonical).
-    (
-        "permissionTwice",
-        "truetrue",
-        &[
-            (
-                "java/lang/Object#if_acmp(Ljava/lang/Object;Ljava/lang/Object;)Z",
-                1,
-            ),
-            (
-                "net/minecraft/server/permissions/PermissionCheck#equals(Ljava/lang/Object;)Z",
-                1,
-            ),
-        ],
-    ),
     (
         "sourceClass",
         "net.minecraft.commands.CommandSourceStack",
@@ -528,4 +513,30 @@ fn no_string_spells_a_command_object_and_they_answer_as_java_25() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn command_permission_constants_in_bytecode() {
+    let fixture = Fixture::build("p7b-identity", SOURCES);
+    let mut host = StdHost::with_counted_history();
+    let result = fixture
+        .jar
+        .invoke_method_with_args(
+            "demo/Checks",
+            "permissionTwice",
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        )
+        .unwrap();
+    assert!(
+        host.unknown_host_calls().is_empty(),
+        "{:?}",
+        host.unknown_host_calls()
+    );
+    assert_eq!(
+        result,
+        horizon_native_java::Value::Ref(Some("truetrue".into()))
+    );
 }

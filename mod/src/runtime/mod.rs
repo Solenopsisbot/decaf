@@ -10708,6 +10708,10 @@ impl Host for StdHost {
         if let Some(value) = self.facade_field(receiver, r) {
             return Ok(value);
         }
+        // Never reach a command static through the instance-field fallback.
+        if brigadier::permission_constant_descriptor(r).is_some() {
+            return self.unknown_host_call(r);
+        }
         // An object's codec field is its own: never a library constant's
         // one object (`get_static`), a counted neutral answer instead.
         if r.descriptor

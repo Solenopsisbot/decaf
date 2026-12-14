@@ -42,8 +42,8 @@ public final class Checks {
   /** Every check, in the order the runs take them. */
   public static final String[] NAMES = {"ran", "nodes", "builders", "argumentTypes", "permissions", "spelled",
       "identities", "generic", "builderAsOther", "argumentTypeAsOther", "hashed", "required", "forged", "argClass",
-      "forks", "keptSourceName", "used", "nodeTwins", "nodeHash", "argumentNodeText", "nodeClass", "argumentTypeState",
-      "permissionTwice", "sourceClass"};
+      "forks", "keptSourceName", "used", "permissionTwice", "nodeTwins", "nodeHash", "argumentNodeText", "nodeClass",
+      "argumentTypeState", "sourceClass"};
   static int step;
 
   /**

@@ -1021,6 +1021,9 @@ impl crate::runtime::StdHost {
     pub fn is_strongly_reachable_handle(&self, handle: &HostRef) -> bool {
         let neoforge = self.neoforge_game_classes.unwrap_or(false);
         match handle.kind() {
+            // Pin only this host's actual command constants, never a fresh
+            // check or predicate that happens to carry the same level.
+            HostKind::CommandPermission => self.brigadier.holds_permission(handle),
             // Exact `public static final` game codec fields (`ByteBufCodecs.*`, `ItemStack.*`,
             // `UUIDUtil.*`, `BlockPos.*`, `Identifier.*`, etc.); excludes non-static `opaque_codec`
             // and `particle_unit_codec`.
