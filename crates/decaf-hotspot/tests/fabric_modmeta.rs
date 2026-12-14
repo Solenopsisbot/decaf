@@ -1849,6 +1849,52 @@ public final class LoaderProbe implements ModInitializer {
     );
 }
 
+/// ModernFixEarlyConfig reads both flags. A reference checkcast on either boolean
+/// breaks rewriting the whole class, even when the read is on an untaken branch.
+#[test]
+fn lang3_machine_flags_are_exact_for_direct_and_reflective_reads() {
+    let Some(inputs) = inputs() else { return };
+    let work = work("lang3-flags");
+    let source = work.0.join("Flags.java");
+    fs::write(
+        &source,
+        r#"package probe;
+import org.apache.commons.lang3.SystemUtils;
+public class Flags {
+    public static void run() throws Exception {
+        String os = System.getProperty("os.name");
+        boolean mac = os.regionMatches(true, 0, "Mac", 0, 3);
+        boolean windows = os.regionMatches(true, 0, "Windows", 0, 7);
+        if (SystemUtils.IS_OS_MAC != mac || SystemUtils.IS_OS_WINDOWS != windows
+                || !SystemUtils.IS_JAVA_25
+                || !Boolean.valueOf(windows).equals(SystemUtils.class.getField("IS_OS_WINDOWS").get(null))) {
+            throw new AssertionError("SystemUtils disagrees with the JDK");
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let classes = work.0.join("classes");
+    javac(&["-cp", &inputs.cp], &[source], &classes);
+    let path = work.0.join("flags.jar");
+    let meta = br#"{"schemaVersion":1,"id":"flags","version":"1","entrypoints":{"main":["probe.Flags::run"]}}"#;
+    fs::write(
+        &path,
+        jar(&[
+            ("fabric.mod.json", meta.to_vec()),
+            (
+                "probe/Flags.class",
+                fs::read(classes.join("probe/Flags.class")).unwrap(),
+            ),
+        ]),
+    )
+    .unwrap();
+    let report = launch(&inputs, "main", &[path]);
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert!(counted(&report).is_empty(), "{report}");
+}
+
 /// calls-r3 review (B1 + P1): parent-loaded library property readers (Log4j `PropertiesUtil`,
 /// Guava `StandardSystemProperty`, commons-lang3 `SystemUtils`/`SystemProperties`, Netty
 /// `SystemPropertyUtil`) must observe mod-owned (c) writes via write-through, match direct

@@ -1444,7 +1444,7 @@ public final class Boundary {
             }
             if (ownerName.equals("org/apache/commons/lang3/SystemUtils")
                     && LibraryPolicy.library(ownerName)
-                    && LibraryPolicy.isCountedSystemUtilsField(name)) {
+                    && LibraryPolicy.isCountedSystemUtilsField(name, field.getType().descriptorString())) {
                 return Action.COUNT;
             }
             // calls-r4 ruling 1: every field of Guava's StandardSystemProperty counts.

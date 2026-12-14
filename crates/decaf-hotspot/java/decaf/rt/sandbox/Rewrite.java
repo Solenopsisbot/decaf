@@ -931,7 +931,7 @@ public final class Rewrite {
         String owner = f.owner().asInternalName();
         return switch (owner) {
             case "org/apache/commons/lang3/SystemUtils" -> LibraryPolicy.library(owner)
-                    && LibraryPolicy.isCountedSystemUtilsField(f.name().stringValue());
+                    && LibraryPolicy.isCountedSystemUtilsField(f.name().stringValue(), f.type().stringValue());
             // calls-r4 ruling 1: every static field, intrinsic constants included (an intrinsic
             // constant's getDeclaringClass().getEnumConstants() hands over the rest).
             case LibraryPolicy.STANDARD_SYSTEM_PROPERTY -> LibraryPolicy.library(owner);

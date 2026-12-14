@@ -366,7 +366,14 @@ final class LibraryPolicy {
      * {@code Rewrite} rewrites {@code GETSTATIC} on these fields to {@code Boundary.countedField},
      * and {@code Boundary.memberAction} counts reflective {@code Field#get} on them.
      */
-    static boolean isCountedSystemUtilsField(String fieldName) {
+    static boolean isCountedSystemUtilsField(String fieldName, String descriptor) {
+        // In lang3 3.20.0 all 80 boolean fields are intrinsic. IS_JAVA_* compares
+        // java.specification.version. IS_OS_* compares os.name and sometimes os.version,
+        // except ANDROID (java.vendor) and UNIX (a disjunction of the same OS flags).
+        // A boolean cannot go through countedField's reference checkcast.
+        if (descriptor.equals("Z") && (fieldName.startsWith("IS_OS_") || fieldName.startsWith("IS_JAVA_"))) {
+            return false;
+        }
         // calls-r4 re-read: derived from the field's key, so a reclassified key (the M1 and
         // environment moves out of (a)) can never leave a stale hand-written list behind. Every
         // String constant of SystemUtils 3.20.0 caches System.getProperty(key) at <clinit>, read
