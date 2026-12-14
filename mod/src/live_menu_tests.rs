@@ -2641,12 +2641,24 @@ fn a_bridges_counted_call_reaches_the_jars_line_and_report() {
                 )
             );
 
-            // The next server counts from its own start.
+            // The next server counts from its own start: world 1's calls are not in it, and the
+            // one thing it counts is that it is a second server on the same jar host (r22 second
+            // read B10), so it never reads clean.
             java.state.lock().unwrap().reset_server();
             stop_server(&mut host);
             let row = report_row(&java);
-            assert_eq!(row["summary"], "ran-clean");
-            assert_eq!(row["counted"]["since_start"], serde_json::json!({}));
+            let second = format!("bridge: {}", crate::runtime::SECOND_SERVER);
+            assert_eq!(row["summary"], "ran-clean, 1 counted call since start");
+            assert_eq!(
+                row["counted"]["since_start"],
+                serde_json::json!({ second.as_str(): 1 })
+            );
+            // The bench's use still dispatches to the jar and answers (`open_bench` asserts
+            // `Consume`), and the marker stays one count however much the server runs.
+            open_bench(&java, &mut host);
+            stop_server(&mut host);
+            let row = report_row(&java);
+            assert_eq!(row["counted"]["since_start"][second.as_str()], 1);
         });
     });
 }

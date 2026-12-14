@@ -1279,7 +1279,12 @@ fn command_summary(
             refused.get_or_insert_with(|| error.to_string());
         }
     }
-    let tree = host.command_tree();
+    // Each side's callbacks build their own dispatcher's tree: report the one just filled.
+    let tree = if server {
+        host.command_tree()
+    } else {
+        host.client_command_tree()
+    };
     let roots: Vec<&str> = tree.roots().map(|(_, node)| node.kind.name()).collect();
     let unmodelled: Vec<String> = tree
         .nodes

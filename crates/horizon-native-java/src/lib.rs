@@ -39,7 +39,7 @@ pub mod cow_io;
 mod interner;
 mod jar_bytes;
 mod jar_classes;
-pub use game_object::ends_with_the_server;
+pub use game_object::{SECOND_CLIENT_JOIN, SECOND_SERVER, ends_with_the_server};
 /// The running server's command dispatcher and build context, as the host hands them out
 /// (`Commands#getDispatcher`, the command registration callbacks), for an embedder that checks
 /// what ends with the server.
@@ -5105,6 +5105,9 @@ pub struct StdHost {
     /// callback receives (server, level, player, NeoForge event object) can
     /// answer from it. `None` outside [`NativeJar::run_game_listener`].
     game_event: Option<Box<events::EventFiring>>,
+    /// The client joins this host saw (a `ClientCommandRegistrationCallback` firing each,
+    /// `StdHost::note_client_join`): every one after the first is counted.
+    client_joins: u32,
     /// The client surface's registrations and current firing
     /// (`client_surface`): key mappings, HUD elements, the frame's snapshot.
     client: client_surface::ClientState,
@@ -5471,6 +5474,7 @@ impl StdHost {
             next_shape_extraction: 0,
             retained_shape_probes: false,
             game_event: None,
+            client_joins: 0,
             client: client_surface::ClientState::default(),
             render_objects: BTreeMap::new(),
             render_handles: BTreeSet::new(),

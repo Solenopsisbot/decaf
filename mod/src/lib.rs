@@ -3614,6 +3614,11 @@ impl State {
             // content and command registration, whose calls belong in this report).
             if later_server {
                 jar.row.counted_baseline = counted_by_name(&jar.host);
+                // The jar's host lives on from the first server, and this path never resets
+                // its server state (saved data, command callbacks, caches): the later server's
+                // report counts that, once per jar, so it cannot read clean (r22 second read
+                // B10). The server and its listeners still run as usual.
+                jar.host.note_unknown_game_hook(runtime::SECOND_SERVER);
             }
             jar.row.counted_since_start.clear();
             jar.row.callbacks_ran = 0;

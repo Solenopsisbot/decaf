@@ -851,7 +851,12 @@ impl BrigadierState {
     /// The tree the dispatcher's root reaches (children and redirects),
     /// renumbered from 0.
     fn tree(&self) -> CommandTree {
-        let Some(root) = self.root else {
+        self.tree_from(self.root)
+    }
+
+    /// The tree a root reaches (the server's, [`Self::tree`], or the client's).
+    fn tree_from(&self, root: Option<usize>) -> CommandTree {
+        let Some(root) = root else {
             return CommandTree::default();
         };
         let mut ids = BTreeMap::new();
@@ -977,6 +982,13 @@ impl StdHost {
     /// dispatcher's root. Empty when it registered none.
     pub fn command_tree(&self) -> CommandTree {
         self.brigadier.tree()
+    }
+
+    /// The command tree the jar's client registration callbacks built, from the client
+    /// dispatcher's own root (`ClientCommandRegistrationCallback`). Empty when it registered
+    /// none. The client census reads this one (r22 second read M1).
+    pub fn client_command_tree(&self) -> CommandTree {
+        self.brigadier.tree_from(self.brigadier.client_root)
     }
 
     /// Every text the Brigadier state holds that may name a jar object (a
@@ -2662,6 +2674,10 @@ mod tests {
         let tree = h.command_tree();
         let reported: Vec<_> = tree.roots().map(|(_, node)| node.kind.clone()).collect();
         assert_eq!(reported, [NodeKind::Literal("home".into())]);
+        // The client census reads the client's own tree (second read M1).
+        let tree = h.client_command_tree();
+        let reported: Vec<_> = tree.roots().map(|(_, node)| node.kind.clone()).collect();
+        assert_eq!(reported, [NodeKind::Literal("ping".into())]);
         // The server stops; the client's tree is the connection's, and stays.
         h.end_server();
         let client_again = call(&mut h, DISPATCHER, "getRoot", GET_ROOT, &client, &[]);

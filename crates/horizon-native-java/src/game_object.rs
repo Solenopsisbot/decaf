@@ -748,7 +748,8 @@ pub(crate) const REGISTRY_METHODS: Methods = Methods {
 ///   built-in one: a data-pack registry (`minecraft:enchantment`, worldgen) is the world's,
 ///   while the access hands out `BuiltInRegistries`' own object for a built-in one, which
 ///   lives for the JVM.
-/// - Its transients (`HostKind::GameTransient` under `game/`): a player's connection
+/// - Its transients (`HostKind::GameTransient` under `game/`, every family but the four below):
+///   a player's connection
 ///   (`game/connection/<uuid>`, `ServerPlayer.connection`) and packet sender, the stacks the
 ///   façade reads out of its players and levels (`game/stack/<uuid>/...`), damage sources
 ///   (`game/damage/`), block hits (`game/block-hit/`), the menus' slot accesses and the
@@ -756,15 +757,31 @@ pub(crate) const REGISTRY_METHODS: Methods = Methods {
 ///   by this server's game, and its key names what of the server it reads (a player's
 ///   connection by UUID, a stack by player and slot), so world 2 would answer a world-1
 ///   object's calls from world 2's state.
+/// - The client's handle of it (`client/integrated-server`, `Minecraft.getSingleplayerServer()`),
+///   which is the integrated server itself: a read of it between two worlds is refused and
+///   counted, and the next world's is a new object.
 /// - Its command objects (`host_brigadier::is_servers`): the dispatcher and build context its
 ///   `Commands` holds (keyed apart from the client's), and the contexts and sources of its
 ///   command runs.
 ///
+/// Four `game/` families fall into `GameTransient` by default but are no server's, so they
+/// stay (r22 second read B4): `game/stat-type/` (`Stats.ITEM_*`, made once in `Stats.<clinit>`
+/// per class loader), `game/stat/` (`StatType.get` keeps each `Stat` in the type's own map for
+/// the type's life), `game/bees/EMPTY` (`Bees.EMPTY`, a static constant) and `game/hit-result/`
+/// (the client's frame pick, `Minecraft.hitResult`, which a server stop does not touch). A
+/// `game/` family a model adds later without a row here ends: a late use of it is a counted
+/// refusal, never a silently new object.
+///
 /// Built-in registry entries (`game/item/`, `game/block/`, `game-rule/`, ...), value objects,
 /// the arena's command nodes, builders, argument types and permissions, and every client
-/// object (the client's dispatcher, `client/stack/`, ...) stay: none of them is the server's.
+/// object but its integrated server (the client's dispatcher, `client/stack/`, ...) stay:
+/// none of them is the server's.
 pub fn ends_with_the_server(handle: &HostRef) -> bool {
-    if crate::host_brigadier::is_servers(handle) {
+    // The client's integrated server (`Minecraft.getSingleplayerServer()`) is the server
+    // itself, a new `IntegratedServer` per world (r22 second read B3): its handle ends with it.
+    if crate::host_brigadier::is_servers(handle)
+        || handle.key() == crate::client_surface::INTEGRATED_SERVER
+    {
         return true;
     }
     let Some(rest) = handle.key().strip_prefix("game/") else {
@@ -788,12 +805,51 @@ pub fn ends_with_the_server(handle: &HostRef) -> bool {
         HostKind::GameRegistryObject => {
             family == "registry" && !crate::host_registry::is_stable_built_in(key)
         }
-        HostKind::GameTransient => true,
+        HostKind::GameTransient => !NOT_THE_SERVERS.contains(&family),
         _ => false,
     }
 }
 
+/// The `game/` families of `HostKind::GameTransient` that are no server's (see
+/// [`ends_with_the_server`]).
+const NOT_THE_SERVERS: &[&str] = &["stat-type", "stat", "bees", "hit-result"];
+
+/// [`ends_with_the_server`] for a key the host keeps rows under (a level's stream, an entity's
+/// sound facts): the handle that key names, by [`kind_of`]. Text that names no game object is
+/// no server's. The host's own reset decides by this, so it follows the same rule as the
+/// bridge's release (r22 second read M3).
+pub(crate) fn key_ends_with_the_server(key: &str) -> bool {
+    kind_of(key).is_some_and(|kind| ends_with_the_server(&HostRef::new(kind, key)))
+}
+
+/// What an embedder counts, once, when a server starts after another stopped in the same
+/// session (the HotSpot bridge's `State::start_server` after `State::end_server`, the
+/// interpreter's next `ServerAboutToStartEvent` in the same process, once per jar). The first
+/// server's objects are let go of at its stop (`ends_with_the_server`), but some of what it
+/// made can still reach the next server: a value held inside another host object, a
+/// collection under fixed text, the client's handles of the stopped server's world, the
+/// host's caches. Until each is closed with a test, the second server runs as usual and its
+/// run is never clean (r22 second read: B1, B2, B3, B9, B10, M2; `docs/hotspot/bridge.md`).
+pub const SECOND_SERVER: &str =
+    "second server in one session: per-server identity not yet verified";
+
+/// What the host counts on each client join after the first (`StdHost::note_client_join`):
+/// the client's dispatcher, its level and its player are keyed by side, so a second join's
+/// would be the first's (r22 second read B8, B3).
+pub const SECOND_CLIENT_JOIN: &str =
+    "second client join in one session: per-connection identity not yet verified";
+
 impl crate::StdHost {
+    /// A client joined a world (a `ClientCommandRegistrationCallback` firing, or an embedder's
+    /// join): every join after the first is counted once, under [`SECOND_CLIENT_JOIN`]. Its
+    /// listeners still run as usual.
+    pub fn note_client_join(&mut self) {
+        self.client_joins = self.client_joins.saturating_add(1);
+        if self.client_joins > 1 {
+            self.note_unknown_game_hook(SECOND_CLIENT_JOIN);
+        }
+    }
+
     /// The running server stopped: forget what this host knew of it, so the next server (in a
     /// client, the next world's new `IntegratedServer`) starts from none of it, as vanilla's
     /// does. The HotSpot bridge calls this from its own `end_server`, which lets go of every
@@ -829,16 +885,20 @@ impl crate::StdHost {
         self.block_use.active_use = None;
         self.block_use.taking.clear();
         self.reset_attachment_values();
-        self.level_sound
+        // Every row keyed by a server object goes by the one rule the bridge releases by.
+        let sound = &mut self.level_sound;
+        sound
             .level_random_handles
-            .retain(|level, _| !level.starts_with("game/level/"));
-        self.level_sound
+            .retain(|level, _| !key_ends_with_the_server(level));
+        sound
             .level_sound_seeds
-            .retain(|level, _| !level.starts_with("game/level/"));
-        self.forget_unknown_server_sound_streams();
-        self.level_sound
+            .retain(|level, _| !key_ends_with_the_server(level));
+        sound
+            .unknown_sound_streams
+            .retain(|stream| !key_ends_with_the_server(stream));
+        sound
             .entity_facts
-            .retain(|entity, _| !entity.starts_with("game/"));
+            .retain(|entity, _| !key_ends_with_the_server(entity));
     }
 }
 
@@ -897,7 +957,15 @@ mod tests {
             "game/stack/00000000000000000000000000000001/main",
             "game/block-hit/1,2,3/UP",
             "game/unknown/hand",
+            "game/unknown/level",
             "game/entity-hit/0",
+            "game/hand/0",
+            "game/carried-slot-access/7",
+            "game/destroyed-item-entity/7",
+            "game/dropped-item-entity/7",
+            // A family no model has given a row: a later use is refused and counted.
+            "game/some-new-family/1",
+            "client/integrated-server",
         ] {
             assert!(ends(marker), "{marker} outlived its server");
         }
@@ -934,6 +1002,14 @@ mod tests {
             "client/level",
             "client/player",
             "client/minecraft",
+            // The transients that are no server's (B4): `Stats.ITEM_*`, `StatType.get`'s
+            // cached `Stat`, `Bees.EMPTY` and the client's frame pick.
+            "game/stat-type/minecraft:used",
+            "game/stat-type/minecraft:crafted",
+            "game/stat/minecraft:used/minecraft:stone",
+            "game/bees/EMPTY",
+            "game/hit-result/block/1,2,3/1,2,3/UP",
+            "game/hit-result/miss/0,0,0",
         ] {
             assert!(!ends(marker), "{marker} ended with the server");
         }
@@ -997,6 +1073,41 @@ mod tests {
                 .contains_key(client_level)
         );
         assert!(host.level_sound.entity_facts.contains_key("client/player"));
+    }
+
+    /// The first client join is no second one; every later join counts once, under its name,
+    /// and counts nothing else (r22 second read B8).
+    #[test]
+    fn every_client_join_after_the_first_is_counted_once() {
+        let mut host = crate::StdHost::new();
+        host.note_client_join();
+        assert_eq!(host.unknown_host_call_count(), 0, "the first join counted");
+        for joins in 1..=2 {
+            host.note_client_join();
+            assert_eq!(host.unknown_host_call_count(), joins);
+        }
+        assert_eq!(
+            host.unknown_host_calls(),
+            vec![(format!("bridge: {SECOND_CLIENT_JOIN}"), 2)]
+        );
+    }
+
+    /// The host's reset decides by the bridge's rule (second read M3): a key the rule keeps
+    /// (the client's frame pick, the client's level) keeps its rows.
+    #[test]
+    fn the_host_reset_follows_the_release_rule() {
+        for (key, ends) in [
+            ("game/level/minecraft:overworld", true),
+            ("game/player/00000000000000000000000000000001/1.0", true),
+            ("game/entity/7", true),
+            ("game/hit-result/miss/0,0,0", false),
+            ("game/stat-type/minecraft:used", false),
+            ("client/level", false),
+            ("client/player", false),
+            ("not a marker", false),
+        ] {
+            assert_eq!(key_ends_with_the_server(key), ends, "{key}");
+        }
     }
 
     /// Every family names its kind; text of no game family names none.

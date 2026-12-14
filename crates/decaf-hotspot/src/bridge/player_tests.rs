@@ -239,6 +239,22 @@ fn with_vm(tag: &str, body: impl FnOnce(&mut JNIEnv) -> Result<(), String>) {
             "com/mojang/brigadier/CommandDispatcher.java",
             "package com.mojang.brigadier;\npublic class CommandDispatcher<S> { }\n",
         ),
+        (
+            "net/minecraft/stats/StatType.java",
+            "package net.minecraft.stats;\npublic class StatType<T> { }\n",
+        ),
+        (
+            "net/minecraft/stats/Stat.java",
+            "package net.minecraft.stats;\npublic class Stat<T> { }\n",
+        ),
+        (
+            "net/minecraft/world/item/component/Bees.java",
+            "package net.minecraft.world.item.component;\npublic class Bees { }\n",
+        ),
+        (
+            "net/minecraft/world/phys/HitResult.java",
+            "package net.minecraft.world.phys;\npublic abstract class HitResult { }\n",
+        ),
         ("decaf/rt/WorldThreadsProbe.java", WORLD_THREADS_PROBE),
     ] {
         sources.push(write_java(&src, rel, body));
@@ -316,6 +332,10 @@ fn facts() -> Facts {
         "net/minecraft/server/level/ServerLevel",
         "net/minecraft/server/network/ServerGamePacketListenerImpl",
         "com/mojang/brigadier/CommandDispatcher",
+        "net/minecraft/stats/StatType",
+        "net/minecraft/stats/Stat",
+        "net/minecraft/world/item/component/Bees",
+        "net/minecraft/world/phys/HitResult",
     ] {
         facts.insert_class(name, Shim::default());
     }
@@ -590,6 +610,8 @@ fn a_second_world_gets_a_new_player_list_and_new_players() {
         let mut state = State::try_new(StdHost::with_counted_history(), facts())?;
         state.start_server(false)?;
         let session = install(state);
+        // The session's first server is no second one: world 1 starts clean.
+        assert_eq!(refusals(), 0, "world 1's start counted");
 
         // World 1: its list and its player, held by the bridge, its overworld (an integrated
         // server's level: a carrier, which the test holds), the player's connection
@@ -672,8 +694,15 @@ fn a_second_world_gets_a_new_player_list_and_new_players() {
         // World 2 starts (it could be the other kind; it is not here). Its list, its player and
         // the player's connection, even under world 1's very keys, are new objects, held for
         // world 2; its dispatcher crosses as a new object (B1: world 1's no longer stands in
-        // its key's way).
+        // its key's way). The start is counted once, as a second server in the session (r22
+        // second read), and stops nothing: world 2 crosses and answers below as world 1 did.
+        let before = refusals();
         with(|s| s.start_server(false))?;
+        assert_eq!(refusals() - before, 1, "world 2's start was not counted");
+        assert_eq!(
+            with(|s| s.refusals.last().cloned()).as_deref(),
+            Some(horizon_native_java::SECOND_SERVER)
+        );
         let list2 = cross(env, &player_list(), PLAYER_LIST);
         let player2 = cross(env, &player(1, 0, 42), SERVER_PLAYER);
         let level2 = cross(env, &overworld(), SERVER_LEVEL);
@@ -720,9 +749,10 @@ fn a_second_world_gets_a_new_player_list_and_new_players() {
         // level cross as the very objects that crossed before, still held. The other kind is
         // refused (and counted), and the kind said first stays (ingame-r5's question for r22).
         // Starting the running server again is the same no-op.
+        let before = refusals();
         with(|s| s.set_player_list_class(false))?;
         with(|s| s.start_server(false))?;
-        let before = refusals();
+        assert_eq!(refusals(), before, "restarting the running server counted");
         let refused = with(|s| s.set_player_list_class(true)).unwrap_err();
         assert!(refused.contains("IntegratedPlayerList"), "{refused}");
         assert_eq!(refusals() - before, 1, "the other kind was not counted");
@@ -760,17 +790,36 @@ fn a_second_world_gets_a_new_player_list_and_new_players() {
 
         // World 2's player answers; world 1's, handed back, is refused, not answered from a
         // dead server.
+        // The refusal is a counted `decaf.rt.Refused` thrown into the caller, one per stale call;
+        // the live control counts nothing (second read m1: the one assertion that notices the
+        // refusal logging going away).
+        let before = refusals();
         let hash = env
             .call_method(player2.object.as_obj(), "hashCode", "()I", &[])
             .and_then(|v| v.i());
         assert_eq!(hash.ok(), Some(42), "world 2's player");
-        let stale = env.call_method(player1.object.as_obj(), "hashCode", "()I", &[]);
-        let threw = env.exception_check().unwrap();
-        env.exception_clear().unwrap();
-        assert!(
-            threw && stale.is_err(),
-            "world 1's player answered after its server stopped: {stale:?}"
-        );
+        assert_eq!(refusals(), before, "world 2's live player counted");
+        for call in 1..=2 {
+            let stale = env.call_method(player1.object.as_obj(), "hashCode", "()I", &[]);
+            let thrown = env.exception_occurred().unwrap();
+            env.exception_clear().unwrap();
+            assert!(
+                !thrown.is_null() && stale.is_err(),
+                "world 1's player answered after its server stopped: {stale:?}"
+            );
+            let class = env.get_object_class(&thrown).unwrap();
+            let name = env
+                .call_method(&class, "getName", "()Ljava/lang/String;", &[])
+                .and_then(|v| v.l())
+                .unwrap();
+            let name: String = env.get_string(&JString::from(name)).unwrap().into();
+            assert_eq!(name, "decaf.rt.Refused", "world 1's stale call threw");
+            assert_eq!(
+                refusals(),
+                before + call,
+                "each stale call counts one refusal"
+            );
+        }
 
         // The same for the level: world 2's answers its own `equals`; world 1's, handed back, is
         // refused.
@@ -823,6 +872,85 @@ fn a_second_world_gets_a_new_player_list_and_new_players() {
             !list2_weak.is_garbage_collected(env).unwrap(),
             "world 2's list was collected: the bridge did not hold it"
         );
+        drop(session);
+        Ok(())
+    });
+}
+
+/// The transients that are no server's (r22 second read B4) outlive a restart: `Stats.ITEM_*`
+/// (one `StatType` per class loader, `Stats.<clinit>`), a `Stat` that `StatType.get` keeps,
+/// `Bees.EMPTY` (a static constant) and the client's frame pick (`Minecraft.hitResult`). Each
+/// is the same Java object in world 1, between the worlds and in world 2, and reading it costs
+/// nothing at any point. The server's own transient (a player's connection) is the control: it
+/// is refused between the worlds.
+#[test]
+fn what_is_no_servers_is_the_same_object_after_a_restart() {
+    if in_child("bridge::player_tests::what_is_no_servers_is_the_same_object_after_a_restart") {
+        return;
+    }
+    with_vm("restart-identity", |env| {
+        let transient = |key: &str| Value::Host(HostRef::new(HostKind::GameTransient, key));
+        let families = [
+            (
+                transient("game/stat-type/minecraft:used"),
+                "Lnet/minecraft/stats/StatType;",
+                "Stats.ITEM_USED",
+            ),
+            (
+                transient("game/stat/minecraft:used/minecraft:stone"),
+                "Lnet/minecraft/stats/Stat;",
+                "ITEM_USED.get(STONE)",
+            ),
+            (
+                transient("game/bees/EMPTY"),
+                "Lnet/minecraft/world/item/component/Bees;",
+                "Bees.EMPTY",
+            ),
+            (
+                transient("game/hit-result/miss/0.5,64.0,0.5"),
+                "Lnet/minecraft/world/phys/HitResult;",
+                "the client's hit result",
+            ),
+        ];
+        let mut state = State::try_new(StdHost::with_counted_history(), facts())?;
+        state.start_server(false)?;
+        let session = install(state);
+        let first: Vec<Crossed> = families
+            .iter()
+            .map(|(value, descriptor, _)| cross(env, value, descriptor))
+            .collect();
+        let conn = cross(env, &connection(), CONNECTION);
+        let counted = || refusals() + with(|s| s.backend.host().unknown_host_call_count());
+
+        // World 1 stops: only the connection is let go of.
+        assert_eq!(with(|s| s.end_server()), 1, "only the connection ends");
+        let before = counted();
+        for ((value, descriptor, what), first) in families.iter().zip(&first) {
+            let gap = try_cross(env, value, descriptor)
+                .unwrap_or_else(|reason| panic!("{what} refused between the worlds: {reason}"));
+            assert!(
+                same(env, &gap.object, &first.object),
+                "{what} is a new object between the worlds"
+            );
+        }
+        assert_eq!(counted(), before, "reading them between the worlds counted");
+        assert!(
+            try_cross(env, &connection(), CONNECTION).is_err(),
+            "the server's connection crossed between the worlds"
+        );
+
+        // World 2: the very same objects, nothing counted.
+        with(|s| s.start_server(false))?;
+        let before = counted();
+        for ((value, descriptor, what), first) in families.iter().zip(&first) {
+            let again = cross(env, value, descriptor);
+            assert!(
+                same(env, &again.object, &first.object),
+                "{what} is a new object in world 2"
+            );
+        }
+        assert_eq!(counted(), before, "reading them in world 2 counted");
+        drop((first, conn));
         drop(session);
         Ok(())
     });

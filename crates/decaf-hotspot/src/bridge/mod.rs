@@ -1515,10 +1515,19 @@ impl State {
         dead_code,
         reason = "hand-off API (bridge.md, r22): the in-game embedder calls it; tests drive it here"
     )]
+    ///
+    /// A server started after another stopped in this session is counted once, under
+    /// [`horizon_native_java::SECOND_SERVER`] (r22 second read): what the first server made can
+    /// still reach the second through ways the release does not follow (a value inside another
+    /// host object, a collection under fixed text, the host's caches), so the second server's
+    /// run is never clean until each is closed with a test. The count stops nothing: the server
+    /// starts, and every call answers as it would.
     pub fn start_server(&mut self, dedicated: bool) -> Result<(), String> {
         if self.server_stopped {
             self.release_server_models();
             self.server_stopped = false;
+            self.refusals
+                .push(horizon_native_java::SECOND_SERVER.to_owned());
         }
         self.set_player_list_class(dedicated)
     }
