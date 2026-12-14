@@ -1006,6 +1006,12 @@ public final class Boundary {
             // library member returning Class) is GUARD; none may hand mod code Guava's
             // StandardSystemProperty, an array class of it, a constant or a MethodType naming it.
             if (exposesStandardSystemProperty(answer)) return counted(owner, name, desc, result);
+            // A library receiver (e.g. Mixin's ILogger) can put Object.getClass on
+            // the GUARD path. Apply the same stand-in mapping as Rewrite's PASS path
+            // after checking the raw result, including for method references.
+            if (!isStatic && name.equals("getClass") && desc.equals("()Ljava/lang/Class;")) {
+                return FileStreams.jdkClass((Class<?>) answer);
+            }
             return answer;
         }
 

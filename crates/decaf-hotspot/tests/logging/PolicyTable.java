@@ -8,7 +8,23 @@ package decaf.rt.sandbox;
  * {@code Policy.direct} as a call site would.
  */
 public final class PolicyTable {
-    public static void main(String[] rows) {
+    // Library methods returning Class can go through GUARD, including getClass on a
+    // logger. Exercise that call site with a stand-in available without Mixin's service.
+    private static void guardedGetClass() throws Throwable {
+        var type = java.lang.invoke.MethodType.methodType(Class.class, Object.class);
+        var getClass = Boundary.link(java.lang.invoke.MethodHandles.lookup(), "getClass", type,
+                "java/lang/Object", "getClass", "()Ljava/lang/Class;", Policy.Action.GUARD.ordinal(), 0)
+                .dynamicInvoker();
+        Object overlay = new SystemProperties.OverlayProperties(
+                new SystemProperties.State(), java.util.Map.of(), new String[0]);
+        Class<?> actual = (Class<?>) getClass.invokeExact(overlay);
+        if (actual != java.util.Properties.class) throw new AssertionError("guarded getClass leaked " + actual);
+        Object plain = "ordinary";
+        if ((Class<?>) getClass.invokeExact(plain) != String.class) throw new AssertionError("ordinary getClass");
+    }
+
+    public static void main(String[] rows) throws Throwable {
+        guardedGetClass();
         int wrong = 0;
         for (String row : rows) {
             String expected = row.substring(0, row.indexOf(' '));
