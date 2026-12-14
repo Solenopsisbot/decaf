@@ -10309,18 +10309,23 @@ public class M1StackClean {
         (
             // The method-reference (forwarder) forms of the array readers: the launcher tail
             // makes each count, as the direct calls above do.
+            "mstack_entrypoint_thread_get_all_stack_traces_method_ref",
+            "java/lang/Thread#getAllStackTraces",
+            "java.util.function.Supplier<java.util.Map<Thread, StackTraceElement[]>> s = Thread::getAllStackTraces; s.get();",
+        ),
+        (
             "mstack_entrypoint_thread_get_stack_trace_method_ref",
             "java/lang/Thread#getStackTrace",
             "java.util.function.Supplier<StackTraceElement[]> s = Thread.currentThread()::getStackTrace; s.get();",
         ),
         (
             "mstack_entrypoint_throwable_get_stack_trace_method_ref",
-            "java/lang/IllegalStateException#getStackTrace()",
+            "java/lang/Throwable#getStackTrace()",
             "java.util.function.Supplier<StackTraceElement[]> s = new IllegalStateException(\"mod-only\")::getStackTrace; s.get();",
         ),
         (
             "mstack_entrypoint_print_stack_trace_method_ref",
-            "java/lang/IllegalStateException#printStackTrace(Ljava/io/PrintWriter;)V",
+            "java/lang/Throwable#printStackTrace(Ljava/io/PrintWriter;)V",
             "java.util.function.Consumer<PrintWriter> c = new IllegalStateException(\"mod-only\")::printStackTrace; StringWriter sw = new StringWriter(); c.accept(new PrintWriter(sw)); if (!sw.toString().isEmpty()) throw new IllegalStateException(\"leaked launcher tail through a printStackTrace method reference: \" + sw);",
         ),
         (
@@ -10699,8 +10704,33 @@ public class CallerProbe {{
         "getCallerClass's exact answers must cost zero counts: {:?}\nhs={hs_caller}",
         hotspot_counts(&hs_caller)
     );
+}
 
-    // 5. Re-review r5 (B1): walk and forEach handed on as functions (`walker::walk`). The rewrite
+#[test]
+fn codecs_r5_walk_references_and_throwable_overrides() {
+    let s = surface();
+    let tag = "codecs-r5-references";
+    let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    // Use the pinned Fabric surface in the release gate. These probes name only
+    // JDK and library types, so the suite's local surface also works offline.
+    let (facts, shims) = if let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") {
+        let dir = PathBuf::from(dir).canonicalize().unwrap();
+        (dir.join("facts.txt"), dir.join("shims.jar"))
+    } else {
+        let api = [(
+            "net/minecraft/resources/Identifier.java".into(),
+            "package net.minecraft.resources; public final class Identifier {} // end".into(),
+        )];
+        let (_, shims, facts) = build_full_shim_surface(s, tag, &dfu_cp, &api);
+        (facts, shims)
+    };
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt, shims];
+    run_cp.extend(dfu_cp.iter().cloned());
+    let mod_cp = &dfu_cp;
+
+    // Re-review r5 (B1): walk and forEach handed on as functions (`walker::walk`). The rewrite
     //    gives such a method reference a forwarder in the mod's own class; in the game the hidden
     //    lambda proxy makes the call, so a walker without SHOW_HIDDEN_FRAMES shows the method that
     //    applied the function first. Same oracle shape as section 4: the plain JDK first, then
@@ -10708,16 +10738,21 @@ public class CallerProbe {{
     //    (a) the review's W1, default options; (b) RETAIN_CLASS_REFERENCE, declaring classes;
     //    (c) SHOW_REFLECT_FRAMES (reflection frames shown, never a lambda proxy); (d) applied one
     //    call further in, by a helper; (e) the first frame as a StackTraceElement.
+    //    Retained frames are usable after return, while the stream is closed. A class-only
+    //    walker must work too, and a mod method sharing the generated prefix stays visible.
     //    Every walk is cut short before the launcher tail, so this costs zero counts.
     const WALK_REF_EXPECTED: &str = "a=probe.WalkRefProbe.a<probe.WalkRefProbe.answers\n\
 b=probe.WalkRefProbe.b<probe.WalkRefProbe.answers\n\
 c=probe.WalkRefProbe.c<probe.WalkRefProbe.answers\n\
 d=probe.WalkRefProbe$Applier.apply<probe.WalkRefProbe.d\n\
-e=e:true";
+e=e:true\n\
+held=held<answers:closed\n\
+classes=probe.WalkRefProbe$Applier<probe.WalkRefProbe\n\
+ordinary=$decaf$sandbox$0";
     let walk_ref_jar = build_mod_jar_with_cp(
-        &s.dir.join("codecs-r5-m1-stack"),
+        &s.dir.join(tag),
         "r5_walk_method_ref",
-        &mod_cp,
+        mod_cp,
         "fabric",
         "probe/WalkRefProbe.java",
         &r#"package probe;
@@ -10751,6 +10786,9 @@ public class WalkRefProbe {
     }
 
     static final class Applier {
+        static String names(Function<Function<Stream<StackWalker.StackFrame>, String>, String> f) {
+            return f.apply(s -> s.limit(2).map(StackWalker.StackFrame::getClassName).collect(Collectors.joining("<")));
+        }
         static String apply(Function<Function<Stream<StackWalker.StackFrame>, String>, String> f) {
             return f.apply(WalkRefProbe::topTwo);
         }
@@ -10767,8 +10805,30 @@ public class WalkRefProbe {
                 .orElse("none"));
     }
 
+    static String held() {
+        Function<Function<Stream<StackWalker.StackFrame>, StackWalker.StackFrame[]>, StackWalker.StackFrame[]> f = PLAIN::walk;
+        StackWalker.StackFrame[] saved = f.apply(s -> s.limit(2).toArray(StackWalker.StackFrame[]::new));
+        Function<Function<Stream<StackWalker.StackFrame>, Stream<StackWalker.StackFrame>>, Stream<StackWalker.StackFrame>> leak = PLAIN::walk;
+        Stream<StackWalker.StackFrame> stream = leak.apply(s -> s);
+        try {
+            stream.findFirst();
+            return "open";
+        } catch (IllegalStateException expected) {
+            return saved[0].getMethodName() + "<" + saved[1].getMethodName() + ":closed";
+        }
+    }
+
+    static String classes() {
+        return Applier.names(StackWalker.getInstance(StackWalker.Option.DROP_METHOD_INFO)::walk);
+    }
+
+    static String $decaf$sandbox$0() {
+        return PLAIN.walk(s -> s.findFirst().orElseThrow().getMethodName());
+    }
+
     static String answers() {
-        return "a=" + a() + "\nb=" + b() + "\nc=" + c() + "\nd=" + d() + "\ne=" + e();
+        return "a=" + a() + "\nb=" + b() + "\nc=" + c() + "\nd=" + d() + "\ne=" + e()
+            + "\nheld=" + held() + "\nclasses=" + classes() + "\nordinary=" + $decaf$sandbox$0();
     }
 
     public static void main(String[] args) {
@@ -10822,9 +10882,9 @@ public class WalkRefProbe {
     // it counts nothing else and the frames the action saw match the JDK's.
     const FOREACH_REF_EXPECTED: &str = "f=probe.ForEachRefProbe.f<probe.ForEachRefProbe.answers";
     let foreach_ref_jar = build_mod_jar_with_cp(
-        &s.dir.join("codecs-r5-m1-stack"),
+        &s.dir.join(tag),
         "r5_foreach_method_ref",
-        &mod_cp,
+        mod_cp,
         "fabric",
         "probe/ForEachRefProbe.java",
         &r#"package probe;
@@ -10895,7 +10955,7 @@ public class ForEachRefProbe {
         "forEach through a method reference counts StackWalker#forEach (the launcher tail) and nothing else: {foreach_counts:?}\nhs={hs_foreach_ref}"
     );
 
-    // 6. Re-review r5 (B2): printStackTrace and the stack-trace readers never call a mod's own
+    // Re-review r5 (B2): printStackTrace and the stack-trace readers never call a mod's own
     //    getStackTrace() or getCause() to decide. Each case runs on the plain JDK first (the
     //    oracle line records what the game does: the JDK prints from its private trace, so a
     //    getStackTrace override is never called, and calls a getCause override once itself),
@@ -10968,6 +11028,20 @@ public class ForEachRefProbe {
             "return Throwables.getStackTraceAsString(new FakeEx());",
         ),
         (
+            "linked_cause",
+            "linked_cause calls=0 fixed=true",
+            0,
+            Some("#printStackTrace(Ljava/io/PrintWriter;)V"),
+            "RuntimeException root = new RuntimeException(new FakeEx()); root.setStackTrace(FIXED); StringWriter sw = new StringWriter(); root.printStackTrace(new PrintWriter(sw, true)); return sw.toString();",
+        ),
+        (
+            "linked_suppressed",
+            "linked_suppressed calls=0 fixed=true",
+            0,
+            Some("com/google/common/base/Throwables#getStackTraceAsString("),
+            "RuntimeException root = new RuntimeException(); root.setStackTrace(FIXED); root.addSuppressed(new FakeEx()); return Throwables.getStackTraceAsString(root);",
+        ),
+        (
             "cause_pst",
             "cause_pst calls=1 fixed=true",
             0,
@@ -11004,9 +11078,9 @@ public class ForEachRefProbe {
         ),
     ] {
         let jar = build_mod_jar_with_cp(
-            &s.dir.join("codecs-r5-m1-stack"),
+            &s.dir.join(tag),
             &format!("r5_override_{case}"),
-            &mod_cp,
+            mod_cp,
             "fabric",
             "probe/OverrideProbe.java",
             &r#"package probe;
@@ -11094,9 +11168,9 @@ public class OverrideProbe {
         );
         let failed = hs["failed"].as_array().cloned().unwrap_or_default();
         assert!(
-            !failed
-                .iter()
-                .any(|f| f.as_str().is_some_and(|f| f.contains("override-ran") || f.contains("differs from JDK"))),
+            !failed.iter().any(|f| f
+                .as_str()
+                .is_some_and(|f| f.contains("override-ran") || f.contains("differs from JDK"))),
             "{case}: the guard must not call the mod's override (JDK: {jdk_line}): {hs}"
         );
         let counts = hotspot_counts(&hs);
@@ -11106,8 +11180,15 @@ public class OverrideProbe {
                 "{case}: a throwable overriding getStackTrace/getCause must count {member}: {counts:?}\nhs={hs}"
             ),
             None => {
-                assert_eq!(failed, Vec::<Value>::new(), "{case} must answer as JDK 25 does: {hs}");
-                assert!(counts.is_empty(), "{case} is exact and must cost zero counts: {counts:?}\nhs={hs}");
+                assert_eq!(
+                    failed,
+                    Vec::<Value>::new(),
+                    "{case} must answer as JDK 25 does: {hs}"
+                );
+                assert!(
+                    counts.is_empty(),
+                    "{case} is exact and must cost zero counts: {counts:?}\nhs={hs}"
+                );
             }
         }
     }

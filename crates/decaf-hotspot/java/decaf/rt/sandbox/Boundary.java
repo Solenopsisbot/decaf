@@ -597,12 +597,32 @@ public final class Boundary {
      */
     private static final class WalkFrames implements java.util.function.Predicate<StackWalker.StackFrame> {
         private final boolean hideDecaf;
+        private final boolean forwarded;
         /** 0: leading dispatch frames; 1: the frame after a dropped forwarder; 2: the rest. */
         private int phase;
         boolean counts;
 
         WalkFrames(boolean hideDecaf) {
             this.hideDecaf = hideDecaf;
+            // DROP_METHOD_INFO makes even getMethodName() throw. Inspect the call site
+            // on our own walker, before handing the mod its stream of original frames.
+            forwarded = CALLER_WALKER.walk(stream -> stream
+                    .dropWhile(f -> isBoundaryGlueFrame(f.getClassName()))
+                    .findFirst().map(this::isForwarder).orElse(false));
+        }
+
+        private boolean isForwarder(StackWalker.StackFrame site) {
+            if (!isForwarderMethod(site.getMethodName())) return false;
+            // A mod can declare an ordinary method with the same prefix. Rewrite
+            // skips such names and emits only synthetic static forwarders.
+            try {
+                Method m = site.getDeclaringClass().getDeclaredMethod(
+                        site.getMethodName(), site.getMethodType().parameterArray());
+                return m.isSynthetic() && java.lang.reflect.Modifier.isStatic(m.getModifiers());
+            } catch (ReflectiveOperationException | LinkageError | SecurityException unavailable) {
+                counts = true;
+                return false;
+            }
         }
 
         @Override
@@ -610,7 +630,7 @@ public final class Boundary {
             String cls = f.getClassName();
             if (phase == 0) {
                 if (isBoundaryGlueFrame(cls)) return false;
-                if (isForwarderMethod(f.getMethodName())) {
+                if (forwarded) {
                     phase = 1;
                     return false;
                 }
@@ -619,7 +639,9 @@ public final class Boundary {
                 phase = 2;
                 if (cls.indexOf('/') >= 0) counts = true;
             }
-            if (cls.startsWith("decaf.") || isForwarderMethod(f.getMethodName())) {
+            // A deeper forwarder necessarily has a Boundary dispatch frame
+            // above it. Counting that frame also covers class-only walks.
+            if (cls.startsWith("decaf.")) {
                 counts = true;
                 return !hideDecaf;
             }
