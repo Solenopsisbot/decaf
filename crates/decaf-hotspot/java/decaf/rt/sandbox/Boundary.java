@@ -877,7 +877,25 @@ public final class Boundary {
             MethodType memberType = isStatic ? type : type.dropParameterTypes(0, 1);
             Site site = new Site(caller, internal(target), member, desc, plan, isStatic ? 1 : 0,
                     handle.asFixedArity(), type, memberType);
-            return site.callSite.dynamicInvoker().withVarargs(handle.isVarargsCollector());
+            MethodHandle invocation = site.callSite.dynamicInvoker();
+            // Handle calls lack the formatting checks emitted around a direct invocation.
+            // Apply them per call so a bound message is checked only when formatted.
+            if (!isStatic && member.equals("getFormattedMessage") && desc.equals("()Ljava/lang/String;")) {
+                var local = MethodHandles.lookup();
+                var receiver = type.parameterType(0);
+                MethodHandle before = local.findStatic(Site.class, "checkedMessage",
+                        MethodType.methodType(Object.class, Object.class));
+                invocation = MethodHandles.filterArguments(invocation, 0,
+                        before.asType(MethodType.methodType(receiver, receiver)));
+                invocation = MethodHandles.filterReturnValue(invocation, local.findStatic(ModThreads.class,
+                        "checkString", MethodType.methodType(String.class, String.class)));
+            }
+            return invocation.withVarargs(handle.isVarargsCollector());
+        }
+
+        private static Object checkedMessage(Object receiver) {
+            ModThreads.checkLogMessage(receiver, null, "getFormattedMessage");
+            return receiver;
         }
 
         private boolean reflectionPasses(Member member, Object receiver) {

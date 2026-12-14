@@ -586,7 +586,19 @@ import org.apache.logging.log4j.util.StringBuilderFormattable;
 public final class LoggingMod {
     public static final StringBuilder destination = new StringBuilder();
 
-    public static boolean controls() {
+    private static String viaHandle(ParameterizedMessage message, boolean reflect) throws Throwable {
+        var lookup = java.lang.invoke.MethodHandles.lookup();
+        var type = java.lang.invoke.MethodType.methodType(String.class);
+        var handle = reflect
+                ? lookup.unreflect(ParameterizedMessage.class.getMethod("getFormattedMessage"))
+                : lookup.findVirtual(ParameterizedMessage.class, "getFormattedMessage", type);
+        return reflect ? (String) handle.bindTo(message).invokeExact() : (String) handle.invokeExact(message);
+    }
+
+    public static boolean controls() throws Throwable {
+        for (boolean reflect : new boolean[] {false, true}) {
+            if (!"hello 7".equals(viaHandle(new ParameterizedMessage("hello {}", 7), reflect))) return false;
+        }
         StringBuilder output = new StringBuilder("old");
         StringBuilderFormattable custom = builder -> {
             if (builder != output) throw new AssertionError("substituted a custom output");
@@ -604,7 +616,7 @@ public final class LoggingMod {
     }
 
     public static char seen = '?';
-    public static String toStringCase(int which) {
+    public static String toStringCase(int which) throws Throwable {
         Message m = new ParameterizedMessage("{}", Thread.currentThread());
         return switch (which) {
             case 0 -> m.getFormattedMessage();
@@ -614,12 +626,13 @@ public final class LoggingMod {
                 ((StringBuilderFormattable) m).formatTo(destination);
                 yield "" + destination.charAt(8);
             }
-            case 4, 5, 6, 7, 8 -> {
+            case 4, 5, 6, 7, 8, 9, 10 -> {
                 StringBuilderFormattable observer = builder -> {
                     seen = builder.charAt(8);
                     if (which < 6) builder.setLength(0);
                 };
                 ParameterizedMessage message = new ParameterizedMessage("{}{}", Thread.currentThread(), observer);
+                if (which >= 9) yield viaHandle(message, which == 10);
                 if (which == 8) yield ((Supplier<String>) message::getFormattedMessage).get();
                 if ((which & 1) == 0) yield ((Message) message).getFormattedMessage();
                 message.formatTo(destination);
@@ -892,7 +905,7 @@ public final class Stage1Probe {
             long c0 = Counted.total();
             check((boolean) logging.getMethod("controls").invoke(null) && Counted.total() == c0,
                     "ordinary Log4j and custom formatTo must stay exact");
-            checkStringCases(logging, 9);
+            checkStringCases(logging, 11);
             check(logging.getField("seen").getChar(null) == '?', "Log4j callback received unchecked thread text");
             check(((StringBuilder) logging.getField("destination").get(null)).isEmpty(), "Log4j leaked thread text");
         }
