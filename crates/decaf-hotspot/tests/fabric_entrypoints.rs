@@ -1583,8 +1583,10 @@ public class Main {{
 /// On a client-role launch MC 26.3's `Main.main` renames the thread `"Render thread"` before
 /// `new Minecraft(...)`, where Fabric runs the `main` and `client` entrypoints, so there a mod's
 /// read counts (a `String` has no placeholder: it refuses at return), directly and through
-/// reflection; a method handle on it is refused. Reverting the count in `Models` makes the
-/// client launch read clean.
+/// reflection; a method handle on it is refused. String concatenation hands the thread to the
+/// JDK's `Thread#toString`, whose name and id differ from real Java on every kind, so Stage 1's
+/// string post-check (`ModThreads.checkString`) counts it as that `toString` even on a server
+/// launch. Reverting the count in `ModThreads.getName` makes the client launch read clean.
 #[test]
 fn the_dispatch_thread_name_is_exact_on_a_server_launch_and_counted_on_a_client_launch() {
     let work = work("thread-name-fixture");
@@ -1612,6 +1614,25 @@ public class Name {
         } catch (Throwable e) {
             throw new RuntimeException(e);
         }
+    }
+    public static void concat() {
+        kept = "on " + Thread.currentThread();
+    }
+    public static void id() {
+        kept = Thread.currentThread().threadId();
+    }
+    @SuppressWarnings("deprecation")
+    public static void legacyId() {
+        kept = Thread.currentThread().getId();
+    }
+    public static void stack() {
+        kept = Thread.currentThread().getStackTrace();
+    }
+    public static void loader() {
+        // Knot sets the thread context class loader to the loader that defines mod classes;
+        // Decaf's FabricClassLoader is that loader too (Class#getClassLoader is PASS).
+        ClassLoader context = Thread.currentThread().getContextClassLoader();
+        if (context != Name.class.getClassLoader()) throw new AssertionError("context " + context);
     }
 }"#,
     );
@@ -1656,6 +1677,41 @@ public class Name {
     let handle = mod_jar("handle.jar", "n.Name::handle");
     let client = launch(&rt, &[&handle], "main-client", true);
     assert_ne!(client["verdict"], "ran-clean", "{client}");
+
+    // The dispatch thread's id, legacy id and stack trace differ from real Java on every kind
+    // (an attached thread, and Decaf's frames under the entrypoint): each counts once.
+    for (entry, key) in [
+        ("n.Name::id", "java/lang/Thread#threadId()J"),
+        ("n.Name::legacyId", "java/lang/Thread#getId()J"),
+        (
+            "n.Name::stack",
+            "java/lang/Thread#getStackTrace()[Ljava/lang/StackTraceElement;",
+        ),
+    ] {
+        let file = format!("{}.jar", entry.rsplit(':').next().unwrap());
+        let jar = mod_jar(&file, entry);
+        let server = launch(&rt, &[&jar], "main", true);
+        assert_ne!(server["verdict"], "ran-clean", "{entry}: {server}");
+        assert_eq!(server["counted_calls"][key], 1, "{entry}: {server}");
+    }
+
+    // The context class loader is exact: the loader that defines the mod's classes, as Knot's
+    // is, on both roles. Its class name is the documented residue (docs/hotspot/fabric.md).
+    let loader = mod_jar("loader.jar", "n.Name::loader");
+    for kind in ["main", "main-client"] {
+        let report = launch(&rt, &[&loader], kind, true);
+        assert_eq!(report["verdict"], "ran-clean", "{kind}: {report}");
+        assert_eq!(report["counted_calls"], json!({}), "{kind}: {report}");
+    }
+
+    // Concatenation reaches Thread#toString inside the JDK: counted on a server launch too.
+    let concat = mod_jar("concat.jar", "n.Name::concat");
+    let server = launch(&rt, &[&concat], "main", true);
+    assert_ne!(server["verdict"], "ran-clean", "{server}");
+    assert_eq!(
+        server["counted_calls"]["java/lang/Thread#toString()Ljava/lang/String;"], 1,
+        "{server}"
+    );
 }
 
 /// `ScheduledThreadPoolExecutor` policy flag getters/setters pass on the exact JDK class (0

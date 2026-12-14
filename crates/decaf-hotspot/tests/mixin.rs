@@ -907,6 +907,176 @@ public class MissingMixin {
     assert!(calls.contains("demo/Target#<load>()V"), "{report}");
 }
 
+/// Threads Stage 1, B8(a) through a real Mixin weave (`docs/hotspot/threads.md` §4 item 7):
+/// a weave that runs inside a supervised task reads the refusal window of that task's
+/// `ExecContext`, so a refusal Mixin swallows while weaving there (a plugin's `preApply`
+/// catching H6's refusal of `new URL(String)`) still fails the transformation, as on the
+/// dispatch thread. The task comes from the Stage 1 test hooks (`-Ddecaf.threads.test.hooks=1`)
+/// through a harness class on the parent class path, which mod code calls like any non-JDK
+/// class; the target class is first loaded inside the task. The same jar with a quiet plugin
+/// weaves inside the task and reads clean, so the hooks themselves count nothing.
+#[test]
+fn a_weave_inside_a_task_sees_that_tasks_refusals() {
+    let work = work("b8a-weave");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let harness = work.0.join("harness");
+    fs::create_dir_all(&harness).unwrap();
+    let source = write(
+        &work.0.join("harness-src/threadtest/InTask.java"),
+        r#"package threadtest;
+import decaf.rt.sandbox.ModThreads;
+import java.util.concurrent.*;
+/** Runs a mod's body as one supervised task on a one-worker pool and blocks on it, untimed. */
+public final class InTask {
+    public static void run(Runnable body) throws Exception {
+        ThreadPoolExecutor pool = ModThreads.newSupervisedPoolForTest(1, 1, 60L, TimeUnit.SECONDS,
+                null, Executors.defaultThreadFactory(), null, "demo/B8Use");
+        try {
+            ModThreads.getForTest(ModThreads.submitRunnableForTest(pool, body, "demo/B8Use"));
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException r) throw r;
+            if (cause instanceof Error err) throw err;
+            throw e;
+        } finally {
+            pool.shutdown();
+        }
+    }
+}"#,
+    );
+    let rt_cp = rt.classes.to_string_lossy().into_owned();
+    javac(&["-cp", &rt_cp], &[source], &harness);
+    rt.compile(&[
+        (
+            "demo/B8Target.java",
+            "package demo; public class B8Target { public static int value() { return 5; } }",
+        ),
+        (
+            "demo/B8Body.java",
+            r#"package demo;
+public class B8Body {
+    // The first use of B8Target, so its weave runs on the task's worker.
+    public static void body() {
+        int value = B8Target.value();
+        if (value != 42) throw new AssertionError("unwoven " + value);
+    }
+}"#,
+        ),
+        (
+            "demo/B8Use.java",
+            r#"package demo;
+public class B8Use {
+    public static void run() throws Exception { threadtest.InTask.run(B8Body::body); }
+}"#,
+        ),
+        (
+            "demo/mixin/B8Mixin.java",
+            r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(demo.B8Target.class)
+public class B8Mixin {
+    @Inject(method = "value()I", at = @At("HEAD"), cancellable = true)
+    private static void value(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(42); }
+}"#,
+        ),
+        (
+            "demo/B8QuietPlugin.java",
+            r#"package demo;
+import java.util.*;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.*;
+public class B8QuietPlugin implements IMixinConfigPlugin {
+    public void onLoad(String mixinPackage) {}
+    public String getRefMapperConfig() { return null; }
+    public boolean shouldApplyMixin(String target, String mixin) { return true; }
+    public void acceptTargets(Set<String> mine, Set<String> others) {}
+    public List<String> getMixins() { return null; }
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
+}"#,
+        ),
+        (
+            "demo/B8RefusePlugin.java",
+            r#"package demo;
+import java.util.*;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.*;
+public class B8RefusePlugin implements IMixinConfigPlugin {
+    public void onLoad(String mixinPackage) {}
+    public String getRefMapperConfig() { return null; }
+    public boolean shouldApplyMixin(String target, String mixin) { return true; }
+    public void acceptTargets(Set<String> mine, Set<String> others) {}
+    public List<String> getMixins() { return null; }
+    // Runs while Mixin weaves B8Target, on the task's worker. The refusal is swallowed here.
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {
+        try {
+            new java.net.URL("http://example.invalid/");
+        } catch (Throwable ignored) {
+        }
+    }
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
+}"#,
+        ),
+    ]);
+    let jar = |file: &str, plugin: &str| {
+        let config = format!(
+            r#"{{"required":true,"package":"demo.mixin","plugin":"demo.{plugin}","mixins":["B8Mixin"]}}"#
+        );
+        rt.jar(
+            file,
+            json!({"schemaVersion":1,"id":"b8a","version":"1","mixins":["b8a.mixins.json"],
+                   "entrypoints":{"main":["demo.B8Use::run"]}}),
+            &[
+                "demo/B8Target",
+                "demo/B8Body",
+                "demo/B8Use",
+                "demo/mixin/B8Mixin",
+                &format!("demo/{plugin}"),
+            ],
+            vec![
+                ("b8a.mixins.json", config.into_bytes()),
+                ("decaf-test-jar.txt", file.as_bytes().to_vec()),
+            ],
+        )
+    };
+    let hooks = "-Ddecaf.threads.test.hooks=1";
+
+    let quiet = jar("b8a-quiet.jar", "B8QuietPlugin");
+    let cwd = work.0.join("cwd-quiet");
+    fs::create_dir_all(&cwd).unwrap();
+    let report = rt.launch_with(
+        &cwd,
+        &[&quiet],
+        "main",
+        std::slice::from_ref(&harness),
+        hooks,
+    );
+    assert_clean(&report);
+
+    let refuse = jar("b8a-refuse.jar", "B8RefusePlugin");
+    let cwd = work.0.join("cwd-refuse");
+    fs::create_dir_all(&cwd).unwrap();
+    let report = rt.launch_with(
+        &cwd,
+        &[&refuse],
+        "main",
+        std::slice::from_ref(&harness),
+        hooks,
+    );
+    assert_eq!(report["verdict"], "refused", "{report}");
+    let failed = report["failed"].to_string();
+    assert!(
+        failed.contains("Mixin transformation of demo.B8Target failed")
+            && failed.contains("refused while weaving"),
+        "the weave inside the task must see the task's refusal: {report}"
+    );
+    assert_eq!(report["mixin"]["failed_transformations"], 1, "{report}");
+}
+
 /// A mixin that targets a mod class and a game class at once stays with H5a: the game
 /// class runs in Decaf's host, so Mixin never sees it, and the mod class would run without
 /// part of its real weave. Every load of that mod class counts.
@@ -4159,6 +4329,83 @@ fn a_mods_logging_prints_nothing() {
         "{stderr}"
     );
     assert_eq!(files_under(&cwd), Vec::<String>::new(), "{report}");
+}
+
+/// Threads, Log4j `%t` on a client launch (`docs/hotspot/threads.md` §5, M11′/M20): real MC
+/// 26.3 logs a client's entrypoints from `"Render thread"`, Decaf's dispatch thread is named
+/// `"main"`, so a formatted `%t` would be wrong there. It never reaches a mod: a mod's logging
+/// is clean and prints nothing, and every way a mod could format or read a log event's thread
+/// itself (Log4j core's `PatternLayout`, `LogEvent#getThreadName`) is counted.
+#[test]
+fn a_client_mods_logging_never_answers_the_dispatch_thread_name() {
+    let work = work("logging-thread");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    rt.compile_with(
+        &[(
+            "tlog/Probe.java",
+            r#"package tlog;
+public class Probe {
+    public static void quiet() {
+        org.slf4j.LoggerFactory.getLogger("tlog").info("tlog-token slf4j");
+        org.apache.logging.log4j.LogManager.getLogger("tlog").warn("tlog-token log4j");
+    }
+    public static void layout() {
+        Object layout = org.apache.logging.log4j.core.layout.PatternLayout.newBuilder()
+                .withPattern("%t").build();
+        throw new AssertionError("OBSERVED layout=" + layout);
+    }
+    public static void event() {
+        org.apache.logging.log4j.core.LogEvent event =
+                org.apache.logging.log4j.core.impl.Log4jLogEvent.newBuilder().build();
+        throw new AssertionError("OBSERVED thread=" + event.getThreadName());
+    }
+}"#,
+        )],
+        &extra,
+    );
+    let jar = rt.jar(
+        "tlog.jar",
+        json!({"schemaVersion":1,"id":"tlog","version":"1","entrypoints":{
+            "quiet":["tlog.Probe::quiet"],
+            "layout":["tlog.Probe::layout"],
+            "event":["tlog.Probe::event"],
+        }}),
+        &["tlog/Probe"],
+        vec![("decaf-test-jar.txt", b"tlog.jar".to_vec())],
+    );
+
+    let cwd = work.0.join("cwd-quiet");
+    fs::create_dir_all(&cwd).unwrap();
+    let (report, stdout, stderr) = rt.launch_output(&cwd, &[&jar], "quiet,client", &extra);
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    assert!(!stdout.contains("tlog-token"), "{stdout}");
+    assert!(!stderr.contains("tlog-token"), "{stderr}");
+
+    for (kind, member) in [
+        (
+            "layout,client",
+            "org/apache/logging/log4j/core/layout/PatternLayout#newBuilder",
+        ),
+        (
+            "event,client",
+            "org/apache/logging/log4j/core/impl/Log4jLogEvent#newBuilder",
+        ),
+    ] {
+        let cwd = work
+            .0
+            .join(format!("cwd-{}", kind.split(',').next().unwrap()));
+        fs::create_dir_all(&cwd).unwrap();
+        let report = rt.launch_with(&cwd, &[&jar], kind, &extra, "");
+        assert_ne!(report["verdict"], "ran-clean", "{kind}: {report}");
+        assert!(report.to_string().contains(member), "{kind}: {report}");
+        assert_eq!(observed(&report), "", "{kind}: {report}");
+    }
 }
 
 /// realpack-r5: `System.getLogger(name)` runs as the JDK runs it for the game's mods. With no

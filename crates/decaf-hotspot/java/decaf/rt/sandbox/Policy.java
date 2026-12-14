@@ -157,12 +157,16 @@ final class Policy {
             case "java/lang/IO" -> Action.REFUSE;
             case "java/lang/Thread" -> switch (name) {
                 case "start", "sleep", "join", "yield", "onSpinWait", "interrupt", "interrupted", "setPriority", "activeCount",
-                        "setContextClassLoader", "getId", "threadId" -> Action.COUNT;
+                        "setContextClassLoader", "getId", "threadId", "getStackTrace" -> Action.COUNT;
                 case "<init>" -> Action.INIT;
                 case "setName", "getName", "isDaemon", "setDaemon", "getContextClassLoader",
                         "getUncaughtExceptionHandler", "setUncaughtExceptionHandler",
                         "setDefaultUncaughtExceptionHandler", "getDefaultUncaughtExceptionHandler" -> Action.MODEL;
-                case "currentThread", "getStackTrace", "run", "isInterrupted", "isAlive",
+                // getStackTrace counts (Stage 0 follow-up review): every trace from mod code ends in
+                // Decaf's frames (decaf.rt.fabric.Entrypoints, ModThreads wrappers) where real Java
+                // has Knot's and Minecraft's. Throwable#getStackTrace and StackWalker stay the
+                // documented residue (docs/hotspot/fabric.md).
+                case "currentThread", "run", "isInterrupted", "isAlive",
                         "holdsLock" -> Action.PASS;
                 default -> Action.COUNT;
             };
