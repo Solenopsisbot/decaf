@@ -9797,6 +9797,9 @@ public class R5Refuse {{
 ///   `ExceptionUtils.getStackTrace`, and `Throwables.getStackTraceAsString`, while throwing or
 ///   reading `getMessage()` without observing the trace, and observing normal mod-only traces,
 ///   cost zero counts.
+/// * Threads Stage 0 (M23) and M-stack compose: the dispatch thread reads as "main" with zero
+///   counts everywhere, and `Thread#getStackTrace` is still counted exactly where it reveals a
+///   Decaf frame.
 #[test]
 fn codecs_r5_m1_null_encode_cce_and_stack_trace_observation() {
     let s = surface();
@@ -10233,4 +10236,107 @@ public class MStackCount {{
             hotspot_counts(&hs_cnt)
         );
     }
+
+    // 3. Threads Stage 0 (M23) composes with M-stack, in both directions. Stage 0 renames the
+    //    dispatch thread to "main" for the session (Decaf's own `Thread#setName`, never the mod's
+    //    MODEL path), and `Thread#getName` stays PASS. M-stack GUARDs `Thread#getStackTrace` by the
+    //    frames it would reveal, not by which thread or what name it carries. Neither may shadow
+    //    the other:
+    //    - the name stays "main" with zero counts, both at the entrypoint's top level and inside a
+    //      Decaf-driven codec callback (where a stack observation *would* count);
+    //    - a top-level Thread#getStackTrace stays clean on the renamed thread;
+    //    - inside the callback, Thread#getStackTrace is still counted under its own key, and the
+    //      name read beside it adds no Thread#getName/setName count.
+    let stage0_clean = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r5-m1-stack"),
+        "r5_stage0_name_clean",
+        &mod_cp,
+        "fabric",
+        "probe/Stage0NameClean.java",
+        r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.util.ExtraCodecs;
+public class Stage0NameClean {
+    static void check(boolean ok, String what) { if (!ok) throw new IllegalStateException(what); }
+    static String inCallback;
+    public void onInitialize() {
+        String top = Thread.currentThread().getName();
+        check("main".equals(top), "dispatch thread name at top level: " + top);
+        check(Thread.currentThread().getStackTrace().length > 0, "top-level Thread.getStackTrace on the renamed thread");
+        Codec<String> c = ExtraCodecs.idResolverCodec(Codec.STRING, x -> x, x -> { inCallback = Thread.currentThread().getName(); return x; });
+        c.encodeStart(JsonOps.INSTANCE, "a");
+        check("main".equals(inCallback), "dispatch thread name inside codec callback: " + inCallback);
+    }
+} // end"#,
+    );
+    let hs_stage0_clean = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &stage0_clean,
+    );
+    assert_eq!(
+        hs_stage0_clean["failed"],
+        serde_json::json!([]),
+        "Stage 0 name / M-stack clean probe failed: {hs_stage0_clean}"
+    );
+    assert!(
+        hotspot_counts(&hs_stage0_clean).is_empty(),
+        "Stage 0 \"main\" name and a mod-only Thread#getStackTrace must cost zero counts: {:?}\nhs={hs_stage0_clean}",
+        hotspot_counts(&hs_stage0_clean)
+    );
+
+    let stage0_count = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r5-m1-stack"),
+        "r5_stage0_name_count",
+        &mod_cp,
+        "fabric",
+        "probe/Stage0NameCount.java",
+        r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.util.ExtraCodecs;
+public class Stage0NameCount {
+    static String inCallback;
+    public void onInitialize() {
+        Codec<String> c = ExtraCodecs.idResolverCodec(Codec.STRING, x -> x, x -> {
+            inCallback = Thread.currentThread().getName();
+            Thread.currentThread().getStackTrace();
+            return x;
+        });
+        c.encodeStart(JsonOps.INSTANCE, "a");
+        if (!"main".equals(inCallback)) throw new IllegalStateException("name beside counted trace: " + inCallback);
+    }
+} // end"#,
+    );
+    let hs_stage0_count = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &stage0_count,
+    );
+    assert_eq!(
+        hs_stage0_count["failed"],
+        serde_json::json!([]),
+        "Stage 0 name must stay \"main\" beside a counted Thread#getStackTrace: {hs_stage0_count}"
+    );
+    let stage0_counts = hotspot_counts(&hs_stage0_count);
+    assert!(
+        stage0_counts
+            .iter()
+            .any(|c| c.0.contains("java/lang/Thread#getStackTrace")),
+        "Thread#getStackTrace in a Decaf-driven callback must still count on the renamed thread: {stage0_counts:?}\nhs={hs_stage0_count}"
+    );
+    assert!(
+        !stage0_counts
+            .iter()
+            .any(|c| c.0.contains("java/lang/Thread#getName")
+                || c.0.contains("java/lang/Thread#setName")),
+        "the Stage 0 name must not be counted beside the stack observation: {stage0_counts:?}\nhs={hs_stage0_count}"
+    );
 }
