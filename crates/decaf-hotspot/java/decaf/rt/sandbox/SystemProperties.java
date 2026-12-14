@@ -74,6 +74,15 @@ public final class SystemProperties {
      * dedicated-server model, which plain-jar ({@code Driver.open}) runs keep.
      */
     private static volatile boolean stockFabricServer = true;
+    /**
+     * calls-r4 ruling 3: a NeoForge launch ({@link #useLaunchModel}{@code ("neoforge")}). FML's
+     * server args file passes its own {@code -D}s ({@code libraryDirectory}, {@code ignoreList},
+     * {@code mergeModules}, {@code fml.*}), which Decaf's JVM never holds: on a NeoForge launch
+     * those keys count ({@link #NEOFORGE_COUNTED_EXACT}, {@link #NEOFORGE_COUNTED_PREFIXES})
+     * instead of answering a mod-owned null. The rest of NeoForge's property table is a known gap
+     * (docs/hotspot/sandbox.md, "System properties").
+     */
+    private static volatile boolean neoforgeLaunch;
 
     /**
      * (a) JVM- and machine-intrinsic keys. Mods run inside Decaf's embedded HotSpot JVM on this
@@ -125,7 +134,6 @@ public final class SystemProperties {
             "java.class.version",                   // Supported class file format version ("69.0")
             "java.home",                            // Embedded JDK installation directory
             // Default encodings, temp dir, and platform separators
-            "file.encoding",                        // Default charset name ("UTF-8" per JEP 400)
             "file.separator",                       // Platform path component separator ("/" or "\\")
             "path.separator",                       // Platform classpath entry separator (":" or ";")
             "line.separator",                       // Platform line terminator ("\n" or "\r\n")
@@ -148,6 +156,10 @@ public final class SystemProperties {
             // Stock dedicated server has no --gameDir, so MinecraftGameProvider#getLaunchDirectory
             // resolves "." == user.dir == FabricLoader#getGameDir() == host_path::SANDBOX_CWD.
             "user.dir", "/horizon/game",
+            // calls-r4 ruling 4: JEP 400, a JDK 25 launch with no -Dfile.encoding always has
+            // "UTF-8". The host's default charset is checked at open (checkHostCharset), so mod
+            // code's new String(bytes) agrees with this answer.
+            "file.encoding", "UTF-8",
             // fabric-loader-0.20.1.jar MinecraftGameProvider#setupLogHandler bc 0-7
             "log4j2.formatMsgNoLookups", "true");
 
@@ -260,6 +272,28 @@ public final class SystemProperties {
             "mixin.", "org.spongepowered."
     };
 
+    /**
+     * calls-r4 ruling 2: keys a parent library caches in a static initialiser at its first use
+     * in the JVM, unset on every stock launch (no launcher, Minecraft, Fabric or NeoForge code
+     * sets them) and in no counted namespace. Night-config 3.9.0
+     * {@code IoUtils$OptionHolder.<clinit>} caches both into {@code RETRY_DELAY_MILLIS} and
+     * {@code RETRY_MAX_TIMES}. Reads answer null from the model on every side (as (b2)), and a
+     * write counts and taints the key: on a real launch the write lands before or after the
+     * class initialises, and Decaf cannot say which. Every member that reads the cached fields
+     * ({@code IoUtils#retryIfAccessDenied}, {@code ConfigWriter#write}, {@code AsyncFileConfig}
+     * load/save) is already COUNT in {@link LibraryMembers}, so a stale cache never reaches a
+     * clean answer; the host-side half of the rule is {@link #canLibraryRead}'s check that the
+     * host JVM does not hold the key.
+     */
+    private static final Set<String> LIBRARY_CACHED_UNSET = Set.of(
+            "nightconfig.accessDeniedRetryDelayMillis",
+            "nightconfig.accessDeniedRetryMaxTimes");
+
+    /** calls-r4 ruling 3: NeoForge server args-file keys, counted on a NeoForge launch. */
+    private static final Set<String> NEOFORGE_COUNTED_EXACT = Set.of(
+            "libraryDirectory", "ignoreList", "mergeModules", "legacyClassPath", "legacyClassPath.file");
+    private static final String[] NEOFORGE_COUNTED_PREFIXES = {"fml.", "neoforge.", "forge.", "cpw."};
+
     private SystemProperties() {}
 
     /** (a) True iff {@code key} is a JVM- or machine-intrinsic property. */
@@ -274,6 +308,22 @@ public final class SystemProperties {
      */
     public static void useLaunchModel(String model) {
         stockFabricServer = "fabric-server".equals(model);
+        neoforgeLaunch = "neoforge".equals(model);
+        checkHostCharset(java.nio.charset.Charset.defaultCharset());
+    }
+
+    /**
+     * calls-r4 ruling 4: {@code file.encoding} answers "UTF-8" (JEP 400), so the host JVM's
+     * default charset must be UTF-8 too, or {@code new String(bytes)} in mod code would disagree
+     * with the property just answered. A host started with {@code -Dfile.encoding=COMPAT} (or
+     * any non-UTF-8 value) refuses the session at open. Package-private for the unit check.
+     */
+    static void checkHostCharset(java.nio.charset.Charset hostDefault) {
+        if (!java.nio.charset.StandardCharsets.UTF_8.equals(hostDefault)) {
+            throw decaf.rt.Bridge.refuse("host JVM default charset is " + hostDefault.name()
+                    + ", not UTF-8 (started with -Dfile.encoding=COMPAT or another non-UTF-8"
+                    + " -Dfile.encoding?): a stock JDK 25 launch has file.encoding=UTF-8");
+        }
     }
 
     /** The (b1) value of {@code key} in this launch's model, or null when it has none. */
@@ -294,17 +344,25 @@ public final class SystemProperties {
         for (String prefix : LAUNCH_COUNTED_PREFIXES) {
             if (key.startsWith(prefix)) return true;
         }
+        if (neoforgeLaunch) {
+            if (NEOFORGE_COUNTED_EXACT.contains(key)) return true;
+            for (String prefix : NEOFORGE_COUNTED_PREFIXES) {
+                if (key.startsWith(prefix)) return true;
+            }
+        }
         // Off the dedicated-server model, the (b2) keys have no verified value: counted.
         return !stockFabricServer && stockUnsetShape(key);
     }
 
     /** (b2) True iff {@code key} is verified unset ({@code null}) on a stock Fabric 0.20.1 server launch. */
     static boolean isStockUnset(String key) {
-        if (key == null || !stockFabricServer || INTRINSIC_EXACT.contains(key) || STOCK_FIXED.containsKey(key)
+        if (key == null || INTRINSIC_EXACT.contains(key) || STOCK_FIXED.containsKey(key)
                 || isLaunchCounted(key)) {
             return false;
         }
-        return stockUnsetShape(key);
+        // Library static caches are unset on every side (LIBRARY_CACHED_UNSET).
+        if (LIBRARY_CACHED_UNSET.contains(key)) return true;
+        return stockFabricServer && stockUnsetShape(key);
     }
 
     /** Whether {@code key} is on the (b2) lists, regardless of the launch model. */
@@ -485,6 +543,7 @@ public final class SystemProperties {
      */
     public static void reset() {
         stockFabricServer = true;
+        neoforgeLaunch = false;
         List<State> active;
         synchronized (STATES) {
             if (!dirty && STATES.isEmpty()) return;

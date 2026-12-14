@@ -38,7 +38,7 @@ caught='try { new java.net.URL("https://example.invalid/"); } catch (Throwable e
 helper='    static void caughtRefusal() { '"$caught"'; }'
 # Jars whose whole class is written here: a class on no class path, a primitive constructor
 # parameter, and the caught refusal in the constructor.
-for variant in missing primitive constructor props; do
+for variant in missing primitive constructor props fmlprops libdir; do
     mkdir -p "$variant/META-INF" "$variant-src"
     cp mod/META-INF/neoforge.mods.toml "$variant/META-INF/"
     case "$variant" in
@@ -47,6 +47,10 @@ for variant in missing primitive constructor props; do
         constructor) body="public Example() { $caught; }" ;;
         # calls-r4: FML's launcher is not Fabric's, so user.dir (b1 on a Fabric server) counts.
         props) body='public Example() { System.getProperty("user.dir"); }' ;;
+        # calls-r4 ruling 3: FML's server args file passes -Dfml.* and -DlibraryDirectory, which
+        # Decaf's JVM never holds: on a NeoForge launch they count, never a mod-owned null.
+        fmlprops) body='public Example() { System.getProperty("fml.modFolders"); }' ;;
+        libdir) body='public Example() { System.getProperty("libraryDirectory"); }' ;;
     esac
     echo "package fixture; @net.neoforged.fml.common.Mod(\"example\") public class Example { $body }" >"$variant-src/Example.java"
     javac --release 25 -cp annotations:dependencies:runtime -d "$variant" "$variant-src/Example.java"

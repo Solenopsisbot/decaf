@@ -123,6 +123,18 @@ final class LibraryPolicy {
 
     /** The action for a member of a library owner; callers check {@link #library} first. */
     static Action action(String owner, String name, String type) {
+        Action action = familyAction(owner, name, type);
+        // calls-r4 ruling 1: a library member that hands mod code a Class (commons-lang3
+        // ClassUtils#getClass(String), log4j LoaderUtil#loadClass, Guava ClassPath$ClassInfo#load)
+        // may resolve StandardSystemProperty by name: GUARD runs it and checks the result
+        // (Boundary.exposesStandardSystemProperty).
+        if (action == Action.PASS && (type.endsWith(")Ljava/lang/Class;") || type.endsWith(")[Ljava/lang/Class;"))) {
+            return Action.GUARD;
+        }
+        return action;
+    }
+
+    private static Action familyAction(String owner, String name, String type) {
         return switch (family(owner)) {
             case MIXIN -> {
                 if (owner.startsWith("org/objectweb/asm/")) yield asm(owner, name, type);
@@ -304,12 +316,8 @@ final class LibraryPolicy {
      */
     static Action libraryPropertyAction(String owner, String name, String type) {
         return switch (owner) {
-            case "com/google/common/base/StandardSystemProperty" ->
-                    (name.equals("value") || name.equals("toString")) && type.equals("()Ljava/lang/String;")
-                            ? Action.GUARD
-                    // Both hand over constants whose key may be (b): see isCountedStandardSystemPropertyField.
-                    : name.equals("values") || name.equals("valueOf") ? Action.COUNT
-                    : null;
+            // calls-r4 ruling 1: the whole class counts for mod code (see standardSystemProperty).
+            case "com/google/common/base/StandardSystemProperty" -> Action.COUNT;
             case "org/apache/commons/lang3/SystemUtils" -> switch (name) {
                 case "getUserDir", "getUserDirPath", "isJavaAwtHeadless",
                         "getEnvironmentVariable", "getHostName" -> Action.COUNT;
@@ -372,17 +380,27 @@ final class LibraryPolicy {
         };
     }
 
+    /** Guava's {@code StandardSystemProperty}, internal name. */
+    static final String STANDARD_SYSTEM_PROPERTY = "com/google/common/base/StandardSystemProperty";
+
     /**
-     * calls-r4 re-read (M2 follow-up): Guava {@code StandardSystemProperty} constants whose key is
-     * not (a) intrinsic. A constant's {@code toString()} is {@code key + "=" + value()} read from
-     * the host JVM, and any JDK code reaching it ({@code String.format("%s", c)},
-     * {@code Arrays.toString(values())}, {@code List.of(c).toString()}) leaks the host's value with
-     * no call of the mod's to guard. So the constant itself is never handed to mod code:
-     * {@code Rewrite} counts {@code GETSTATIC} on these, {@code Boundary.memberAction} the
-     * reflective read, and {@link #libraryPropertyAction} {@code values()}/{@code valueOf}.
+     * calls-r4 ruling 1: whether a class name, descriptor or signature names Guava's
+     * {@code StandardSystemProperty} (internal or binary form, any array depth). A constant's
+     * {@code toString()} is {@code key + "=" + value()} read from Decaf's host JVM, and JDK code
+     * reaching it ({@code String.format("%s", c)}, {@code Arrays.toString(values())}, a
+     * collection's {@code toString}) leaks the host value with no mod call to guard. An
+     * intrinsic constant is no way out either: {@code c.getDeclaringClass().getEnumConstants()}
+     * hands over the rest. So for mod code the whole class counts, with no intrinsic exception:
+     * every member ({@link #libraryPropertyAction}), every static field read
+     * ({@code Rewrite.countedLibraryField}), the reflective {@code Field#get}
+     * ({@code Boundary.memberAction}), and every way to the {@code Class}: a class constant
+     * ({@code Rewrite}), a mod class declaring the type ({@code Rewrite.validate}), and every
+     * name-to-class route, checked on its result ({@code Boundary.exposesStandardSystemProperty}).
+     * Library-internal use stays under the library tables. No realpack jar references the class.
      */
-    static boolean isCountedStandardSystemPropertyField(String fieldName) {
-        return !SystemProperties.isIntrinsic(fieldName.toLowerCase(java.util.Locale.ROOT).replace('_', '.'));
+    static boolean standardSystemProperty(String name) {
+        return name != null && (name.contains(STANDARD_SYSTEM_PROPERTY)
+                || name.contains("com.google.common.base.StandardSystemProperty"));
     }
 
     /**

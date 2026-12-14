@@ -746,7 +746,15 @@ public final class LibraryGen {
                     // The caller's own action, analysed as its own lambda or class.
                     "java/security/PrivilegedAction#run", "java/security/PrivilegedExceptionAction#run",
                     // The current thread's own interrupt flag (a residual).
-                    "java/lang/Thread#interrupted" -> {
+                    "java/lang/Thread#interrupted",
+                    // calls-r4 ruling 1: GUARD for mod code only, so the result can be checked
+                    // for Guava's StandardSystemProperty; a library resolving a class is no sink.
+                    "java/lang/ClassLoader#loadClass", "java/lang/ClassLoader#findClass",
+                    "java/lang/ClassLoader#findSystemClass", "java/lang/ClassLoader#findLoadedClass",
+                    "java/lang/invoke/MethodType#fromMethodDescriptorString",
+                    "java/lang/constant/ClassDesc#resolveConstantDesc", "java/lang/constant/ConstantDesc#resolveConstantDesc",
+                    "java/lang/constant/MethodTypeDesc#resolveConstantDesc",
+                    "java/lang/Enum$EnumDesc#resolveConstantDesc" -> {
                 return true;
             }
             default -> {}

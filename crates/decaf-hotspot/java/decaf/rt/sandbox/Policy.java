@@ -279,8 +279,17 @@ final class Policy {
                         "getSystemResources", "getSystemResourceAsStream", "resources" -> Action.MODEL;
                 case "defineClass", "definePackage", "getParent", "getPlatformClassLoader",
                         "getSystemClassLoader", "setDefaultAssertionStatus" -> Action.REFUSE;
+                // calls-r4 ruling 1: name-to-class routes run and their result is checked
+                // (Boundary.exposesStandardSystemProperty); LibraryGen.harmless keeps library use.
+                case "loadClass", "findClass", "findSystemClass", "findLoadedClass" -> Action.GUARD;
                 default -> Action.PASS;
             };
+            // calls-r4 ruling 1: descriptors and nominal descriptors resolve classes by name.
+            case "java/lang/invoke/MethodType" -> name.equals("fromMethodDescriptorString")
+                    ? Action.GUARD : other(owner, name, type);
+            case "java/lang/constant/ClassDesc", "java/lang/constant/ConstantDesc",
+                    "java/lang/constant/MethodTypeDesc", "java/lang/Enum$EnumDesc" ->
+                    name.equals("resolveConstantDesc") ? Action.GUARD : other(owner, name, type);
             case "java/lang/Class" -> switch (name) {
                 case "getResource", "getResourceAsStream" -> Action.MODEL;
                 // realpack-r8: the domain's code source is the jar Decaf's class loader read

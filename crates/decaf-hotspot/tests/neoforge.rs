@@ -127,6 +127,21 @@ fn neoforge_lifecycle_matches_the_interpreter() {
         "{props}"
     );
 
+    // calls-r4 ruling 3: FML's own args-file keys count on a NeoForge launch. Before, they fell
+    // to the mod-owned (c) class and answered a clean null that a real FML server never gives.
+    for jar in ["fmlprops.jar", "libdir.jar"] {
+        let report = probe(jar);
+        assert_ne!(report["verdict"], "ran-clean", "{jar}: {report}");
+        assert_eq!(
+            counted(
+                &report,
+                "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;"
+            ),
+            1,
+            "{jar}: {report}"
+        );
+    }
+
     // `--link` supplies the missing class as a sibling. HotSpot runs its bytecode; the host
     // models receive the sibling's metadata, resources and service providers, and no classes.
     let jar = horizon_native_java::NativeJar::from_path(&work.join("example.jar")).unwrap();

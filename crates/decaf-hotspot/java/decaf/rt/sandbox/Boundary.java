@@ -316,10 +316,13 @@ public final class Boundary {
         // Guava's StandardSystemProperty) refuses at the read instead of failing Rewrite's
         // checkcast with a ClassCastException the mod could catch.
         Class<?> result = desc.equals("Ljava/lang/String;") ? String.class : Object.class;
-        if (desc.startsWith("L") && !desc.equals("Ljava/lang/String;")) {
+        if ((desc.startsWith("L") || desc.startsWith("[")) && !desc.equals("Ljava/lang/String;")) {
             try {
-                result = Class.forName(desc.substring(1, desc.length() - 1).replace('/', '.'), false,
-                        Boundary.class.getClassLoader());
+                // An array type (Guava's private `$VALUES`) resolves to its array class, which
+                // has no placeholder either.
+                String binary = desc.startsWith("[") ? desc.replace('/', '.')
+                        : desc.substring(1, desc.length() - 1).replace('/', '.');
+                result = Class.forName(binary, false, Boundary.class.getClassLoader());
             } catch (ClassNotFoundException | LinkageError e) {
                 result = Object.class;
             }
@@ -789,14 +792,6 @@ public final class Boundary {
             } else if (FileStreams.modelledClass(owner) != null) {
                 // H6 ("File streams"): only a modelled stream answers, from its overrides.
                 if (!isStatic && !FileStreams.modelled(receiver)) return counted(owner, name, desc, result);
-            } else if (owner.equals("com/google/common/base/StandardSystemProperty")) {
-                // calls-r3 review (P1): Guava StandardSystemProperty reads System.getProperty for
-                // the enum constant's key (e.g. JAVA_CLASS_PATH -> "java.class.path"). Pass (a)
-                // untainted intrinsic keys; count (b) launch-dependent or tainted keys.
-                String key = ((Enum<?>) receiver).name().toLowerCase(java.util.Locale.ROOT).replace('_', '.');
-                if (!SystemProperties.canLibraryRead(lookup.lookupClass().getClassLoader(), key)) {
-                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
-                }
             } else if (owner.equals("org/apache/commons/lang3/SystemUtils")) {
                 String key = switch (name) {
                     case "getJavaHome", "getJavaHomePath" -> "java.home";
@@ -920,7 +915,13 @@ public final class Boundary {
                     return counted(owner, name, desc, result);
                 }
             }
-            return (Object) originalArray.invokeExact(args);
+            Object answer = (Object) originalArray.invokeExact(args);
+            // calls-r4 ruling 1: every name-to-class route (ClassLoader#loadClass and find*,
+            // MethodType.fromMethodDescriptorString, resolveConstantDesc, Lookup#findClass, a
+            // library member returning Class) is GUARD; none may hand mod code Guava's
+            // StandardSystemProperty, an array class of it, a constant or a MethodType naming it.
+            if (exposesStandardSystemProperty(answer)) return counted(owner, name, desc, result);
+            return answer;
         }
 
         private boolean reflectionPasses(Member member, Object receiver) {
@@ -1285,20 +1286,44 @@ public final class Boundary {
     }
 
     /**
-     * calls-r3 re-review (M2): Guava {@code StandardSystemProperty#toString()} returns
-     * {@code key() + "=" + value()}, reading real {@code System.getProperty}. When mod code
-     * triggers it indirectly ({@code Object#toString}, {@code String.valueOf},
-     * {@code Objects.toString}, {@code StringBuilder}/{@code StringBuffer#append}, or
-     * {@code StringConcatFactory}), enforce the same {@link SystemProperties#canLibraryRead} rule.
+     * calls-r3 re-review (M2), calls-r4 ruling 1: Guava {@code StandardSystemProperty#toString()}
+     * returns {@code key() + "=" + value()}, reading Decaf's host {@code System.getProperty}. Mod
+     * code never gets a constant (every way to one is gated), so this is a backstop at the
+     * indirect toString sites ({@code Object#toString}, {@code String.valueOf},
+     * {@code Objects.toString}, {@code StringBuilder}/{@code StringBuffer#append},
+     * {@code StringConcatFactory}): any constant counts, intrinsic or not.
      */
     public static void checkStandardSystemPropertyToString(Object operand) {
         if (!(operand instanceof Enum<?> e)) return;
-        if (!e.getClass().getName().equals("com.google.common.base.StandardSystemProperty")) return;
-        String key = e.name().toLowerCase(java.util.Locale.ROOT).replace('_', '.');
-        if (!SystemProperties.canLibraryRead(decaf.rt.Driver.loader, key)) {
-            counted("com/google/common/base/StandardSystemProperty", "toString",
-                    "()Ljava/lang/String;", String.class);
+        if (!standardSystemPropertyClass(e.getDeclaringClass())) return;
+        counted(LibraryPolicy.STANDARD_SYSTEM_PROPERTY, "toString", "()Ljava/lang/String;", String.class);
+    }
+
+    /**
+     * calls-r4 ruling 1: whether a value would hand mod code Guava's {@code StandardSystemProperty}:
+     * the class or an array class of it, a {@code Class[]} holding one, a constant (or an array
+     * of them), or a {@code MethodType} naming it. Compared by name, so the check never loads
+     * the class.
+     */
+    static boolean exposesStandardSystemProperty(Object value) {
+        if (value == null) return false;
+        if (value instanceof Class<?> type) return standardSystemPropertyClass(type);
+        if (value instanceof Class<?>[] types) {
+            for (Class<?> type : types) if (type != null && standardSystemPropertyClass(type)) return true;
+            return false;
         }
+        if (value instanceof MethodType type) {
+            if (standardSystemPropertyClass(type.returnType())) return true;
+            for (Class<?> p : type.parameterArray()) if (standardSystemPropertyClass(p)) return true;
+            return false;
+        }
+        if (value instanceof Enum<?> e && standardSystemPropertyClass(e.getDeclaringClass())) return true;
+        return standardSystemPropertyClass(value.getClass());
+    }
+
+    private static boolean standardSystemPropertyClass(Class<?> type) {
+        while (type.isArray()) type = type.getComponentType();
+        return type.getName().equals("com.google.common.base.StandardSystemProperty");
     }
 
     private static boolean log4jPropertyCallAllowed(ClassLoader loader, String methodName, Object[] args) {
@@ -1337,10 +1362,8 @@ public final class Boundary {
                     && LibraryPolicy.isCountedSystemUtilsField(name)) {
                 return Action.COUNT;
             }
-            if (ownerName.equals("com/google/common/base/StandardSystemProperty")
-                    && LibraryPolicy.library(ownerName)
-                    && field.getType() == owner
-                    && LibraryPolicy.isCountedStandardSystemPropertyField(name)) {
+            // calls-r4 ruling 1: every field of Guava's StandardSystemProperty counts.
+            if (ownerName.equals(LibraryPolicy.STANDARD_SYSTEM_PROPERTY) && LibraryPolicy.library(ownerName)) {
                 return Action.COUNT;
             }
             if (!Policy.internal(ownerName) && !(owner == System.class && consoleField(name))) {

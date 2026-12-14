@@ -623,7 +623,7 @@ public class ModClassLoader extends URLClassLoader {
 
     private byte[] rewriteClass(byte[] bytes) {
         ClassModel cm = plainClassFile.parse(bytes);
-        sandbox.validate(cm);
+        sandbox.validate(cm, bytes);
         Set<String> methods = rewrittenMethods(cm);
         if (methods.isEmpty()) return bytes;
         transformed++;

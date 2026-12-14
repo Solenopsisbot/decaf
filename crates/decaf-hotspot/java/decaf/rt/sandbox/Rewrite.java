@@ -103,9 +103,25 @@ public final class Rewrite {
     }
 
     public void validate(ClassModel model) {
+        validate(model, null);
+    }
+
+    /**
+     * {@code bytes}, when given, are the class file {@code model} parsed: the calls-r4 ruling 1
+     * scan ({@link StandardSystemPropertyScan}) then runs only on a class file that contains the
+     * bytes {@code StandardSystemProperty} at all, which almost none do.
+     */
+    public void validate(ClassModel model, byte[] bytes) {
         for (var m : model.methods()) {
             if ((m.flags().flagsMask() & ClassFile.ACC_NATIVE) != 0) {
                 throw Bridge.refuse(model.thisClass().asInternalName() + "#native member");
+            }
+        }
+        if (bytes == null || StandardSystemPropertyScan.mayMention(bytes)) {
+            String where = StandardSystemPropertyScan.declared(model);
+            if (where != null) {
+                throw Bridge.refuse(model.thisClass().asInternalName() + " names "
+                        + LibraryPolicy.STANDARD_SYSTEM_PROPERTY + " (" + where + ")");
             }
         }
     }
@@ -116,7 +132,8 @@ public final class Rewrite {
         return switch (element) {
             case FieldInstruction f -> consoleField(f) || deniedField(f) || countedLibraryField(f);
             case TypeCheckInstruction t -> executorCast(t);
-            case LoadConstantInstruction c -> unsafeConstant(c.constantValue());
+            case LoadConstantInstruction c -> unsafeConstant(c.constantValue())
+                    || StandardSystemPropertyScan.constant(c.constantValue());
             // H6: a construction of a modelled JDK stream class is swapped for its stand-in
             // (`Pass.rewrite`). A string switch, so it belongs with the O(1) checks, which
             // `ModClassLoader.rewrittenMethods`' single-pass scan reads directly.
@@ -326,6 +343,12 @@ public final class Rewrite {
                 code.invokestatic(BOUNDARY, "countedField",
                         MethodTypeDesc.of(CD_Object, CD_String, CD_String, CD_String));
                 code.checkcast(f.typeSymbol());
+                return true;
+            }
+            case LoadConstantInstruction c when StandardSystemPropertyScan.constant(c.constantValue()) -> {
+                // calls-r4 ruling 1: `StandardSystemProperty.class`, its array classes, or a
+                // MethodType naming it would hand mod code the Class (getEnumConstants, ...).
+                refuse(code, "class constant " + LibraryPolicy.STANDARD_SYSTEM_PROPERTY);
                 return true;
             }
             case LoadConstantInstruction c when unsafeConstant(c.constantValue()) -> {
@@ -903,9 +926,9 @@ public final class Rewrite {
         return switch (owner) {
             case "org/apache/commons/lang3/SystemUtils" -> LibraryPolicy.library(owner)
                     && LibraryPolicy.isCountedSystemUtilsField(f.name().stringValue());
-            case "com/google/common/base/StandardSystemProperty" -> LibraryPolicy.library(owner)
-                    && f.type().equalsString("Lcom/google/common/base/StandardSystemProperty;")
-                    && LibraryPolicy.isCountedStandardSystemPropertyField(f.name().stringValue());
+            // calls-r4 ruling 1: every static field, intrinsic constants included (an intrinsic
+            // constant's getDeclaringClass().getEnumConstants() hands over the rest).
+            case LibraryPolicy.STANDARD_SYSTEM_PROPERTY -> LibraryPolicy.library(owner);
             default -> false;
         };
     }

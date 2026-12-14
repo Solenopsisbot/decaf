@@ -88,6 +88,9 @@ final class Models {
             if (!(args[0] instanceof String binaryName)) return Boundary.counted(owner, name, desc, Class.class);
             ClassLoader requested = args.length == 1 ? loader : (ClassLoader) args[2];
             Class<?> type = Class.forName(binaryName, false, requested);
+            // calls-r4 ruling 1: never Guava's StandardSystemProperty (or an array class of it,
+            // "[Lcom.google.common.base.StandardSystemProperty;"), resolved by name.
+            if (Boundary.exposesStandardSystemProperty(type)) return Boundary.counted(owner, name, desc, Class.class);
             if ((args.length == 1 || (boolean) args[1]) && type.getClassLoader() == loader) {
                 return Class.forName(binaryName, true, loader);
             }

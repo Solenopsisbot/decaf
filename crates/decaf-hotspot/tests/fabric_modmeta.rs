@@ -1868,9 +1868,13 @@ fn parent_library_property_readers_follow_overlay_and_launch_key_policy() {
 import com.google.common.base.StandardSystemProperty;
 import com.google.gson.reflect.TypeToken;
 import io.netty.util.internal.SystemPropertyUtil;
+import java.lang.constant.ClassDesc;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import org.apache.commons.lang3.ClassUtils;
 import org.apache.commons.lang3.SystemProperties;
 import org.apache.commons.lang3.SystemUtils;
 import org.apache.commons.lang3.time.DurationUtils;
@@ -1896,8 +1900,6 @@ public final class LibPropsProbe {
         String javaVer = System.getProperty("java.version");
         check(osArch != null && !osArch.isEmpty(), "os.arch missing");
         check(javaVer != null && !javaVer.isEmpty(), "java.version missing");
-        check(Objects.equals(osArch, StandardSystemProperty.OS_ARCH.value()), "guava os.arch");
-        check(Objects.equals(javaVer, StandardSystemProperty.JAVA_VERSION.value()), "guava java.version");
         check(Objects.equals(osArch, SystemUtils.OS_ARCH), "lang3 SystemUtils.OS_ARCH");
         check(Objects.equals(javaVer, SystemUtils.JAVA_VERSION), "lang3 SystemUtils.JAVA_VERSION");
         check(Objects.equals(osArch, SystemProperties.getOsArch()), "lang3 SystemProperties.getOsArch");
@@ -1905,14 +1907,8 @@ public final class LibPropsProbe {
         check(Objects.equals(osArch, SystemPropertyUtil.get("os.arch")), "netty os.arch");
         check(Objects.equals(osArch, SystemPropertyUtil.get("os.arch", "")), "netty os.arch default");
         check(Objects.equals(osArch, Util.safeGetSystemProperty("os.arch")), "slf4j os.arch");
-        // Indirect toString/concat on (a) intrinsic StandardSystemProperty passes cleanly.
-        // (A (b) constant such as USER_DIR is never handed to mod code, even for .key():
-        // see guavaUserDirKeyCounted.)
-        String expectedOsArchEntry = "os.arch=" + osArch;
-        check(expectedOsArchEntry.equals("" + StandardSystemProperty.OS_ARCH), "guava concat os.arch");
-        check(expectedOsArchEntry.equals(String.valueOf(StandardSystemProperty.OS_ARCH)), "guava valueOf os.arch");
-        check(expectedOsArchEntry.equals(new StringBuilder().append(StandardSystemProperty.OS_ARCH).toString()), "guava sb os.arch");
-        check(expectedOsArchEntry.equals(((Object) StandardSystemProperty.OS_ARCH).toString()), "guava obj toString os.arch");
+        // (Guava's StandardSystemProperty is counted whole for mod code, intrinsic keys
+        // included: calls-r4 ruling 1, the guava* probes below.)
         // Gson TypeToken (fixed-literal (c) key gson.allowCapturingTypeVariables) stays uncounted.
         check(new TypeToken<List<String>>() {}.getRawType() == List.class, "gson TypeToken");
 
@@ -1943,6 +1939,8 @@ public final class LibPropsProbe {
         check("false".equals(SystemPropertyUtil.get("fabric.development", "false")), "netty stock-unset fabric.dev");
         check(SystemProperties.getProperty("fabric-api.datagen") == null, "lang3 stock-unset datagen");
         check(Util.safeGetSystemProperty("fabric-api.datagen") == null, "slf4j stock-unset datagen");
+        // calls-r4 ruling 2: night-config's static-cached keys read null, uncounted (a write counts).
+        check(System.getProperty("nightconfig.accessDeniedRetryMaxTimes") == null, "nightconfig read");
 
         // Netty SystemPropertyUtil null/empty key validation passes through unchanged.
         boolean gotNpe = false;
@@ -2057,15 +2055,56 @@ public final class LibPropsProbe {
         kept = StandardSystemProperty.valueOf("USER_DIR").toString();
     }
     public static void guavaTmpdirConstantCounted() { kept = StandardSystemProperty.JAVA_IO_TMPDIR.value(); }
-    public static void guavaUserDirReflectCounted() throws Exception {
+    // calls-r4 ruling 1: the whole class counts for mod code. A class literal of it (or of its
+    // array type) refuses where it is loaded; every by-name route counts.
+    public static void guavaClassLiteralGetFieldRefused() throws Exception {
         kept = StandardSystemProperty.class.getField("USER_DIR").get(null).toString();
     }
-    // Residual door (reflective enumeration, docs/hotspot/sandbox.md): the toString-site check
-    // still counts a (b) constant that reaches a concatenation.
-    public static void guavaReflectiveConstantConcatCounted() {
+    public static void guavaClassLiteralEnumConstantsRefused() {
         for (StandardSystemProperty c : StandardSystemProperty.class.getEnumConstants()) {
             if (((Enum<?>) c).name().equals("USER_DIR")) kept = "" + c;
         }
+    }
+    public static void guavaArrayClassLiteralRefused() {
+        kept = Arrays.toString(StandardSystemProperty[].class.getComponentType().getEnumConstants());
+    }
+    // An intrinsic constant counts too: its declaring class would hand over every other one.
+    public static void guavaOsArchValueCounted() { kept = StandardSystemProperty.OS_ARCH.value(); }
+    public static void guavaJavaVersionConcatCounted() { kept = "" + StandardSystemProperty.JAVA_VERSION; }
+    public static void guavaOsArchDeclaringClassCounted() {
+        Enum<?> e = StandardSystemProperty.OS_ARCH;
+        kept = "" + Arrays.toString(e.getDeclaringClass().getEnumConstants());
+    }
+    static final String SSP = "com.google.common.base.StandardSystemProperty";
+    public static void guavaForNameCounted() throws Exception {
+        kept = Arrays.toString(Class.forName(SSP).getEnumConstants());
+    }
+    public static void guavaForNameArrayCounted() throws Exception {
+        kept = Arrays.toString(Class.forName("[L" + SSP + ";").getComponentType().getEnumConstants());
+    }
+    public static void guavaLoadClassCounted() throws Exception {
+        kept = Arrays.toString(LibPropsProbe.class.getClassLoader().loadClass(SSP).getEnumConstants());
+    }
+    public static void guavaLookupFindClassCounted() throws Exception {
+        kept = Arrays.toString(MethodHandles.lookup().findClass(SSP).getEnumConstants());
+    }
+    public static void guavaMethodTypeCounted() {
+        kept = Arrays.toString(MethodType.fromMethodDescriptorString(
+                "()Lcom/google/common/base/StandardSystemProperty;", LibPropsProbe.class.getClassLoader())
+                .returnType().getEnumConstants());
+    }
+    public static void guavaClassDescCounted() throws Exception {
+        kept = Arrays.toString(ClassDesc.of(SSP).resolveConstantDesc(MethodHandles.lookup()).getEnumConstants());
+    }
+    public static void guavaEnumDescCounted() throws Exception {
+        kept = "" + Enum.EnumDesc.of(ClassDesc.of(SSP), "USER_DIR").resolveConstantDesc(MethodHandles.lookup());
+    }
+    public static void lang3ClassUtilsGetClassCounted() throws Exception {
+        kept = Arrays.toString(ClassUtils.getClass(SSP).getEnumConstants());
+    }
+    // calls-r4 ruling 2: a write to a key night-config caches at class init counts.
+    public static void nightconfigWriteCounted() {
+        System.setProperty("nightconfig.accessDeniedRetryMaxTimes", "5");
     }
     // calls-r4 re-read, (a) audit: environment-dependent keys are (b3).
     public static void userLanguageCounted() { kept = System.getProperty("user.language"); }
@@ -2084,33 +2123,72 @@ public final class LibPropsProbe {
         check(System.getProperty("FabricMcEmu") == null, "server FabricMcEmu");
         check("/horizon/game".equals(System.getProperty("user.dir")), "server user.dir");
         check("true".equals(System.getProperty("log4j2.formatMsgNoLookups")), "server formatMsgNoLookups");
+        check("UTF-8".equals(System.getProperty("file.encoding")), "server file.encoding");
     }
     public static void clientFabricDevelopmentCounted() { kept = System.getProperty("fabric.development"); }
     public static void clientUserDirCounted() { kept = System.getProperty("user.dir"); }
     public static void clientMcEmuCounted() { kept = System.getProperty("FabricMcEmu"); }
+    // calls-r4 ruling 4: file.encoding is (b1) "UTF-8": the server's answer, counted on a client.
+    public static void clientFileEncodingCounted() { kept = System.getProperty("file.encoding"); }
+}
+"#,
+    )
+    .unwrap();
+    // calls-r4 ruling 1: a mod class whose own shape names StandardSystemProperty (here a field
+    // type) is refused when it is defined, before any of its code runs.
+    fs::write(
+        src.join("SspHolder.java"),
+        r#"package libprops;
+
+import com.google.common.base.StandardSystemProperty;
+
+public final class SspHolder {
+    static StandardSystemProperty held;
+
+    public static void touch() { LibPropsProbe.kept = "loaded"; }
 }
 "#,
     )
     .unwrap();
     let classes = work.0.join("classes");
-    javac(&["-cp", &cp], &[src.join("LibPropsProbe.java")], &classes);
-    let bytes = fs::read(classes.join("libprops/LibPropsProbe.class")).unwrap();
-    let mod_value = fs::read(classes.join("libprops/LibPropsProbe$ModValue.class")).unwrap();
+    javac(
+        &["-cp", &cp],
+        &[src.join("LibPropsProbe.java"), src.join("SspHolder.java")],
+        &classes,
+    );
+    let holder = fs::read(classes.join("libprops/SspHolder.class")).unwrap();
+    // Every class of LibPropsProbe, nested and anonymous ones included (`$ModValue`, the gson
+    // `TypeToken` subclass `$1`): a class missing from the jar fails its first use.
+    let mut probe_classes: Vec<(String, Vec<u8>)> = fs::read_dir(classes.join("libprops"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|f| f.starts_with("LibPropsProbe"))
+        .map(|f| {
+            let bytes = fs::read(classes.join("libprops").join(&f)).unwrap();
+            (format!("libprops/{f}"), bytes)
+        })
+        .collect();
+    probe_classes.sort();
+    assert!(
+        probe_classes
+            .iter()
+            .any(|(n, _)| n == "libprops/LibPropsProbe$1.class"),
+        "{:?}",
+        probe_classes.iter().map(|(n, _)| n).collect::<Vec<_>>()
+    );
+    let probe_jar = |meta: String, extra: &[(&str, Vec<u8>)]| {
+        let mut entries: Vec<(&str, Vec<u8>)> = vec![("fabric.mod.json", meta.into_bytes())];
+        entries.extend(probe_classes.iter().map(|(n, b)| (n.as_str(), b.clone())));
+        entries.extend(extra.iter().cloned());
+        jar(&entries)
+    };
 
     let make_jar = |name: &str| {
         let path = work.0.join(format!("libprops-{name}.jar"));
         let meta = format!(
             r#"{{"schemaVersion":1,"id":"libprops","version":"1.0.0","entrypoints":{{"main":["libprops.LibPropsProbe::{name}"]}}}}"#
         );
-        fs::write(
-            &path,
-            jar(&[
-                ("fabric.mod.json", meta.into_bytes()),
-                ("libprops/LibPropsProbe.class", bytes.clone()),
-                ("libprops/LibPropsProbe$ModValue.class", mod_value.clone()),
-            ]),
-        )
-        .unwrap();
+        fs::write(&path, probe_jar(meta, &[])).unwrap();
         path
     };
 
@@ -2261,12 +2339,16 @@ public final class LibPropsProbe {
             "com/google/common/base/StandardSystemProperty#JAVA_IO_TMPDIRLcom/google/common/base/StandardSystemProperty;",
         ),
         (
-            "guavaUserDirReflectCounted",
-            "java/lang/reflect/Field#get(Ljava/lang/Object;)Ljava/lang/Object;",
+            "guavaOsArchValueCounted",
+            "com/google/common/base/StandardSystemProperty#OS_ARCHLcom/google/common/base/StandardSystemProperty;",
         ),
         (
-            "guavaReflectiveConstantConcatCounted",
-            "com/google/common/base/StandardSystemProperty#toString()Ljava/lang/String;",
+            "guavaJavaVersionConcatCounted",
+            "com/google/common/base/StandardSystemProperty#JAVA_VERSIONLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "guavaOsArchDeclaringClassCounted",
+            "com/google/common/base/StandardSystemProperty#OS_ARCHLcom/google/common/base/StandardSystemProperty;",
         ),
         (
             "userLanguageCounted",
@@ -2311,6 +2393,44 @@ public final class LibPropsProbe {
             "propsRemoveModEqualsCounted",
             "java/util/Properties#remove(Ljava/lang/Object;Ljava/lang/Object;)Z",
         ),
+        // calls-r4 ruling 1: every by-name route to the class (or its array class) counts.
+        (
+            "guavaForNameCounted",
+            "java/lang/Class#forName(Ljava/lang/String;)Ljava/lang/Class;",
+        ),
+        (
+            "guavaForNameArrayCounted",
+            "java/lang/Class#forName(Ljava/lang/String;)Ljava/lang/Class;",
+        ),
+        (
+            "guavaLoadClassCounted",
+            "java/lang/ClassLoader#loadClass(Ljava/lang/String;)Ljava/lang/Class;",
+        ),
+        (
+            "guavaLookupFindClassCounted",
+            "java/lang/invoke/MethodHandles$Lookup#findClass(Ljava/lang/String;)Ljava/lang/Class;",
+        ),
+        (
+            "guavaMethodTypeCounted",
+            "java/lang/invoke/MethodType#fromMethodDescriptorString(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/invoke/MethodType;",
+        ),
+        (
+            "guavaClassDescCounted",
+            "java/lang/constant/ClassDesc#resolveConstantDesc(Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/Class;",
+        ),
+        (
+            "guavaEnumDescCounted",
+            "java/lang/Enum$EnumDesc#resolveConstantDesc(Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/Enum;",
+        ),
+        (
+            "lang3ClassUtilsGetClassCounted",
+            "org/apache/commons/lang3/ClassUtils#getClass(Ljava/lang/String;)Ljava/lang/Class;",
+        ),
+        // calls-r4 ruling 2: night-config caches this key at class init; a write counts.
+        (
+            "nightconfigWriteCounted",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        ),
     ] {
         let j = make_jar(entry);
         let rep = launch(&inputs, "main", &[j]);
@@ -2330,6 +2450,7 @@ public final class LibPropsProbe {
         "clientFabricDevelopmentCounted",
         "clientUserDirCounted",
         "clientMcEmuCounted",
+        "clientFileEncodingCounted",
     ] {
         let rep = launch(&inputs, "main-client", &[make_jar(entry)]);
         assert_eq!(rep["verdict"], "refused", "{entry}: {rep}");
@@ -2340,6 +2461,40 @@ public final class LibPropsProbe {
             counted(&rep)
         );
     }
+
+    // calls-r4 ruling 1: a class literal of StandardSystemProperty or its array type refuses
+    // where mod code loads it (no count: the refusal names the constant).
+    for entry in [
+        "guavaClassLiteralGetFieldRefused",
+        "guavaClassLiteralEnumConstantsRefused",
+        "guavaArrayClassLiteralRefused",
+    ] {
+        let rep = launch(&inputs, "main", &[make_jar(entry)]);
+        assert_eq!(rep["verdict"], "refused", "{entry}: {rep}");
+        assert!(
+            rep["bridge_refusals"]
+                .to_string()
+                .contains("class constant com/google/common/base/StandardSystemProperty"),
+            "{entry}: {rep}"
+        );
+    }
+    let holder_jar = work.0.join("libprops-holder.jar");
+    fs::write(
+        &holder_jar,
+        probe_jar(
+            r#"{"schemaVersion":1,"id":"libprops","version":"1.0.0","entrypoints":{"main":["libprops.SspHolder::touch"]}}"#.to_owned(),
+            &[("libprops/SspHolder.class", holder)],
+        ),
+    )
+    .unwrap();
+    let holder_rep = launch(&inputs, "main", &[holder_jar]);
+    assert_eq!(holder_rep["verdict"], "refused", "{holder_rep}");
+    assert!(
+        holder_rep["bridge_refusals"].to_string().contains(
+            "libprops/SspHolder names com/google/common/base/StandardSystemProperty (field held)"
+        ),
+        "{holder_rep}"
+    );
 
     // Primitive boolean return from SLF4J Util.safeGetBooleanSystemProperty counts (hollow).
     let slf4j_bool = make_jar("slf4jHeadlessBoolCounted");
@@ -2352,6 +2507,84 @@ public final class LibPropsProbe {
         "slf4jHeadlessBoolCounted: {:?}",
         counted(&slf4j_bool_rep)
     );
+}
+
+/// calls-r4 ruling 4: `file.encoding` answers `"UTF-8"` (JEP 400), so a host JVM whose
+/// default charset is not UTF-8 (started with `-Dfile.encoding=COMPAT` under a C locale) refuses
+/// the session at open, naming the flag: mod code's `new String(bytes)` would otherwise decode
+/// with a charset that disagrees with the property it was just told.
+#[test]
+fn a_host_jvm_with_a_non_utf8_default_charset_refuses_at_open() {
+    let Some(inputs) = inputs() else { return };
+    let work = work("host-charset");
+    let src = work.0.join("src/enc/EncProbe.java");
+    fs::create_dir_all(src.parent().unwrap()).unwrap();
+    fs::write(
+        &src,
+        r#"package enc;
+
+public final class EncProbe {
+    public static Object kept;
+
+    public static void run() { kept = new String(new byte[] {(byte) 0xC3, (byte) 0xA9}); }
+}
+"#,
+    )
+    .unwrap();
+    let classes = work.0.join("classes");
+    javac(&[], &[src], &classes);
+    let enc_jar = work.0.join("enc.jar");
+    fs::write(
+        &enc_jar,
+        jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"enc_probe","version":"1.0.0","entrypoints":{"main":["enc.EncProbe::run"]}}"#.to_vec(),
+            ),
+            (
+                "enc/EncProbe.class",
+                fs::read(classes.join("enc/EncProbe.class")).unwrap(),
+            ),
+        ]),
+    )
+    .unwrap();
+
+    // Control: the same jar on a UTF-8 host runs clean.
+    let ok = launch(&inputs, "main", std::slice::from_ref(&enc_jar));
+    assert_eq!(ok["verdict"], "ran-clean", "{ok}");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+        .args(["run", "--kind", "main", "--facts"])
+        .arg(&inputs.facts)
+        .arg("--cp")
+        .arg(&inputs.cp)
+        .arg(&enc_jar)
+        .env("JAVA_TOOL_OPTIONS", "-Dfile.encoding=COMPAT")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The embedded JVM did see the flag (else this test proves nothing).
+    assert!(text.contains("Picked up JAVA_TOOL_OPTIONS"), "{text}");
+    assert!(
+        text.contains("not UTF-8 (started with -Dfile.encoding=COMPAT"),
+        "{text}"
+    );
+    let report = out
+        .stdout
+        .split(|&b| b == b'\n')
+        .rev()
+        .find_map(|line| serde_json::from_slice::<Value>(line).ok());
+    if let Some(report) = report {
+        assert_ne!(report["verdict"], "ran-clean", "{report}");
+    } else {
+        assert!(!out.status.success(), "{text}");
+    }
 }
 
 #[test]
