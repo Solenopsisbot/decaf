@@ -52,8 +52,11 @@ order; the first failure is the reason `DECAF_FABRIC_API_AUDIT_LOG=1` prints on 
    `fabric-api` or one of the 45 audited modules hashes to the audited SHA-256. The outer jar is
    `74a96ced…f94f`, and each nested module has its own entry. A launch without the outer
    `fabric-api` jar fails this condition. At decision time, the shim facts' `# decaf-shims 1`
-   digest is the audited `a38186c5…a436`. The unit test `pins_are_the_audited_inputs` fails if
-   either pin changes. A new Fabric API version, or a new shim release, needs a new audit.
+   digest is the audited `c7d02f8d…44cd` (Fabric shim release `fdcd7c055`). The unit test
+   `pins_are_the_audited_inputs` fails if either pin changes. A new Fabric API version, or a new
+   shim release, needs a new audit. Re-auditing on `fdcd7c055` (it replaced `70d9b323f`, whose
+   digest `a38186c5…a436` the runtime now refuses as a stale surface) changed only this digest:
+   the members, the callback tier and the closures report are identical.
 3. **No dump property.** `fabric.event.dumpInvokers` is unset in the launch's own property
    state at the moment of the call (`Models.propertyPresent`). That state is the host's launch
    properties plus every `System.getProperties()` copy a mod loader handed out, because a mod can

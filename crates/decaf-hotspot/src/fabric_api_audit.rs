@@ -512,7 +512,7 @@ mod tests {
         );
         assert_eq!(
             audit.facts_digest,
-            "a38186c5b7f1b00e3ddecb61dd7ab89ddba1a742c1daade72d90b2c68ef4a436"
+            "c7d02f8d9c00c8cf17c54e7efd5bc67dc18f331bb140c76a0ae6fe20b8ec44cd"
         );
         assert_eq!(audit.member_count(), 17);
         assert_eq!(
