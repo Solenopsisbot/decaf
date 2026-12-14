@@ -38,18 +38,42 @@ second scope in that JVM does not restore a usable handle table.
 
 Stage 1 leaves mod starts gated. Its trusted supervision tests run real workers.
 At finish, new submissions close and the supervisor drains registered tasks and
-checks for JDK idle parks or clean worker exit. An unobserved task is charged to
-its submitter. A worker blocked in a queue callback is charged to its pool owner.
+checks for JDK idle parks or clean worker exit. It classifies raw threads without
+waiting for their exit. Only a mod-observed untimed join can establish that
+edge. An unobserved task is charged to its submitter. A worker blocked in a queue
+callback is charged to its pool owner. For a terminated worker, the supervisor
+compares its count and refusal totals at normal return from the pool runnable
+and after termination. Extra activity by a custom factory invalidates the exit
+marker and incurs a pool-owner charge.
+
+The trusted future hooks distinguish manual completion from completion by the
+underlying function. An untimed wait for a manually completed stage imports
+neither the function's effects nor the effects of its inputs. The hooks reject
+`completeAsync`, `obtrudeValue` and `obtrudeException` with
+`UnsupportedOperationException`. Real asynchronous mod starts remain gated.
+
 The embedder shares its launch deadline with both drain and teardown. A standalone
 launch with no deadline gives those two steps one second together. A surviving
 worker, an unobserved task or an uncertified shutdown prevents JVM reuse, even
 if the worker exits later. Native admission closes before VM destruction waits
 for the last in-flight callback.
 
+Dispatch waits for shutdown through a private latch. A queue callback holding
+the teardown thread's monitor cannot prevent that wait from expiring. A rename
+takes the target monitor before updating session metadata and rechecks the
+binding. On a poisoned JVM, restoring the host's Java thread name is best effort.
+If a survivor holds the monitor for over 50 ms or half the remaining budget,
+whichever is shorter, close cancels the pending rename and proceeds.
+
 The CLI and `FabricStart` take the worker failure list under the same lock as
 the host report. A refusal logged by its constructor is charged once. A
 placeholder diagnostic remains visible to stage guards and adds no second
 charge. Tagged callbacks after the cutoff report to the originating ledger.
+Through the post-teardown snapshot, each late event adds one unknown call
+and one failure per attributed owner. CLI, facts and embedded reports use the
+same count key. A launch with a successful stage and a late failure becomes
+partial unless the report was already refused. Later events remain in the
+durable ledger and cannot amend an already returned report.
 
 ### Native admission and unwind handling
 

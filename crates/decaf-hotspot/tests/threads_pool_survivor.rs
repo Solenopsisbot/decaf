@@ -15,6 +15,10 @@ public final class PoolSurvivor {
     static final CountDownLatch shutdownEntered = new CountDownLatch(1);
     static volatile Thread worker;
     static volatile boolean watchdog;
+    static volatile long contested;
+    public static long elapsedMillis() {
+        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - contested);
+    }
 
     public static void run(boolean blockShutdown) throws Exception {
         var queue = new LinkedBlockingQueue<Runnable>() {
@@ -25,6 +29,7 @@ public final class PoolSurvivor {
             }
             @Override public int drainTo(Collection<? super Runnable> target) {
                 synchronized (Thread.currentThread()) {
+                    contested = System.nanoTime();
                     shutdownEntered.countDown();
                     if (blockShutdown) {
                         try { watchdog = !release.tryAcquire(3, TimeUnit.SECONDS); }
@@ -137,7 +142,22 @@ fn exercise(mode: &str) {
                     .unwrap(),
                 "shutdown returned only after helper monitor watchdog fired"
             );
-            assert!(result.unwrap_err().contains("teardown supervision"));
+            let elapsed = env
+                .call_static_method(class, "elapsedMillis", "()J", &[])
+                .unwrap()
+                .j()
+                .unwrap();
+            assert!(
+                elapsed < 1000,
+                "shutdown exceeded its 150ms deadline by too much: {elapsed}ms"
+            );
+            let error = result.unwrap_err();
+            assert!(
+                error.contains("teardown supervision")
+                    && error.contains("worker shutdown or native drain not certified"),
+                "{error}"
+            );
+            eprintln!("shutdown refused after {elapsed}ms while monitor held: {error}");
         } else {
             assert_eq!(
                 result.err().as_deref(),

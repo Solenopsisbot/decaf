@@ -2125,19 +2125,23 @@ public final class ModThreads {
         long now = System.nanoTime();
         long left = closeDeadline - now;
         if (left <= 0) return;
-        AtomicBoolean pending = new AtomicBoolean(true);
+        boolean[] pending = {true};
         try {
             // Reserve at least half the remaining time for pool shutdown.
             runUntil("decaf-restore-name", now + Math.min(left / 2, TimeUnit.MILLISECONDS.toNanos(50)), () -> {
                 synchronized (thread) {
-                    if (pending.compareAndSet(true, false)) thread.setName(saved);
+                    // Cancel and write are mutually exclusive. The helper only
+                    // takes this private lock once it owns the public monitor.
+                    synchronized (pending) {
+                        if (pending[0]) thread.setName(saved);
+                    }
                 }
                 return true;
             });
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
-            pending.set(false);
+            synchronized (pending) { pending[0] = false; }
         }
     }
 

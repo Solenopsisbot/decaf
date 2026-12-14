@@ -44,6 +44,23 @@ counted, and the interpreter counts `store`, so HotSpot counts it too. Setting
 launch's time), so it would trade one wrong answer for another. `storeToXML` writes no date and
 stays the JDK's own. The gates below take precedence over package defaults.
 
+### Thread text in formatters
+
+Thread text can expose the JVM's numeric thread ID. Rewritten formatting calls
+and reflective invocation guard conversions before later callbacks can see
+the text. Supported mutable destinations remain live during formatting.
+
+With nonempty argument arrays, mutable `MessageFormat` counts and refuses
+subclasses, custom `FieldPosition` callbacks, explicit subformats (including
+ones installed during conversion), and more than 64 arguments or format
+elements. For Log4j's `ParameterizedMessage`, the guard inspects the trusted
+implementation's arguments. It conservatively rejects inherited base methods
+on subclasses, more than 64 arguments, recursive containers, JDK thread text
+and arguments that could invoke callbacks before the last slot. This can
+refuse an unused argument. A final observer can still read the real builder.
+These checks cover the supported formatting paths. Custom formatters may
+perform conversions outside those paths.
+
 ### Inline executor identity
 
 Modeled pool tasks run on the dispatch thread until real starts are enabled.
