@@ -225,6 +225,12 @@ impl StdHost {
         self.server_views.phase == Phase::Stopped && self.server_views.scope.is_none()
     }
 
+    // Integrated cleanup closes dispatch, but does not establish missing facts.
+    // A subsequent failed-open notification must still start a new attempt.
+    pub(crate) fn failed_server_attempt(&self) -> bool {
+        self.server_views.attempt.is_some() && self.server_views.scope.is_none()
+    }
+
     /// A distinct SDK attempt reached STOPPED before any real start. No old
     /// membership or view, including a verified empty one, belongs to it.
     pub fn begin_failed_server_stopped(&mut self) {
@@ -276,7 +282,7 @@ impl StdHost {
         if self.stale_server(receiver) {
             return true;
         }
-        if !self.failed_server_stopped() {
+        if !self.failed_server_attempt() {
             return false;
         }
         let Some(key) = crate::game_object::text(receiver) else {
@@ -531,10 +537,8 @@ impl StdHost {
             && player_list(source)
             && matches!(r.name.as_str(), "removeAll" | "retainAll" | "addAll")
             && let Some(marker) = crate::expect_ref(receiver)
-            && let Some(answer) = self.unmodifiable_member(r, marker, args)
+            && let Some(answer) = self.immutable_player_bulk(r, marker, args)
         {
-            // EmptyList returns false. List.of and unconditional immutable
-            // mutators throw before consulting a non-null collection.
             return Some(answer);
         }
         if let Some(source) = operand
@@ -557,7 +561,13 @@ impl StdHost {
             && !crate::is_map_owner(&r.owner)
             && self.unavailable_server_collection(source)
         {
-            return Some(self.unknown_host_call(r));
+            let answer = self.unknown_host_call(r);
+            if r.name == "<init>" && self.emit_unknown_value_markers {
+                // A void constructor cannot return an opaque reference to
+                // Java. Stop here before the uninitialized copy is observed.
+                return Some(answer.and(Err(NativeError::UnknownValueUsed { call: r.clone() })));
+            }
+            return Some(answer);
         }
         if r.name == "equals"
             && r.descriptor == "(Ljava/lang/Object;)Z"
@@ -576,7 +586,7 @@ impl StdHost {
         }
         if self.unavailable_server_read(receiver, r) {
             let answer = self.unknown_host_call(r);
-            if self.failed_server_stopped()
+            if self.failed_server_attempt()
                 && !self.stale_server(receiver)
                 && handle.kind() == HostKind::GameSingleton
                 && handle.key() == "game/server"

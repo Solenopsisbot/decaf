@@ -41,6 +41,13 @@ public class Entry implements net.fabricmc.api.ModInitializer {
     public static int countPlayers(net.minecraft.server.MinecraftServer server) {
         return server.getPlayerList().getPlayerCount();
     } // countPlayers
+    public static boolean ListaddAll(java.util.List<Object> dst, java.util.Collection<?> p) { return dst.addAll(p); }
+    public static boolean ListaddAt(java.util.List<Object> dst, java.util.Collection<?> p) { return dst.addAll(0, p); }
+    public static boolean ListremoveAll(java.util.List<Object> dst, java.util.Collection<?> p) { return dst.removeAll(p); }
+    public static boolean ListretainAll(java.util.List<Object> dst, java.util.Collection<?> p) { return dst.retainAll(p); }
+    public static boolean SetaddAll(java.util.Set<Object> dst, java.util.Collection<?> p) { return dst.addAll(p); }
+    public static boolean SetremoveAll(java.util.Set<Object> dst, java.util.Collection<?> p) { return dst.removeAll(p); }
+    public static boolean SetretainAll(java.util.Set<Object> dst, java.util.Collection<?> p) { return dst.retainAll(p); }
     public static int queue(java.util.List<?> players) {
         return new java.util.concurrent.ArrayBlockingQueue<>(10, false, players).size();
     } // queue
@@ -500,6 +507,17 @@ fn ma3_an_indirect_player_list_read_cannot_bypass_retirement() {
                 host.end_server();
             }
             for op in ["copy", "append", "indirect"] {
+                let (owner, name, desc) = match op {
+                    "copy" => ("java/util/ArrayList", "<init>", "(Ljava/util/Collection;)V"),
+                    "append" => ("java/util/ArrayList", "addAll", "(Ljava/util/Collection;)Z"),
+                    _ => ("java/util/List", "size", "()I"),
+                };
+                let method = MethodRef {
+                    owner: owner.into(),
+                    name: name.into(),
+                    descriptor: desc.into(),
+                };
+                let prior = host.counted_unknown_method_calls(&method);
                 let before = host.unknown_host_call_count();
                 let result = fixture.jar.invoke_method_with_args(
                     "demo.Entry",
@@ -514,6 +532,21 @@ fn ma3_an_indirect_player_list_read_cannot_bypass_retirement() {
                     usize::from(phase != 0),
                     "{op} local={local} phase={phase}: {result:?}"
                 );
+                assert_eq!(
+                    host.counted_unknown_method_calls(&method) - prior,
+                    usize::from(phase != 0),
+                    "{op} {result:?}"
+                );
+                assert!(
+                    !matches!(result, Err(horizon_native_java::NativeError::Metadata(_))),
+                    "{op} {result:?}"
+                );
+                if phase != 0 && op == "copy" {
+                    assert!(
+                        matches!(&result,Err(horizon_native_java::NativeError::UnknownValueUsed{call}) if call==&method),
+                        "{op} {result:?}"
+                    );
+                }
                 if phase == 0 {
                     assert_eq!(result.unwrap(), Value::Int(1), "{op}");
                 }
@@ -666,6 +699,17 @@ fn operand_cases(ops: &[&str]) {
                 }
                 for list in [&root, &sub, &wrapper] {
                     for &op in ops {
+                        if matches!(op, "directBulk" | "javaBulk") {
+                            bulk_destinations(
+                                &fixture.jar,
+                                &mut host,
+                                list,
+                                len,
+                                phase,
+                                op == "javaBulk",
+                            );
+                            continue;
+                        }
                         if op == "matching" && (len == 0 || phase != 0) {
                             continue;
                         }
@@ -721,6 +765,12 @@ fn operand_cases(ops: &[&str]) {
                             assert_eq!(result.unwrap(), Value::Int(1), "{observed}");
                         } else if phase != 0 || matches!(op, "ordinary" | "reverse" | "queue") {
                             assert_eq!(delta, 1, "{observed}");
+                            if op == "queue" {
+                                assert!(
+                                    matches!(&result,Err(horizon_native_java::NativeError::UnknownValueUsed{call}) if format!("{}#{}{}",call.owner,call.name,call.descriptor)==key),
+                                    "{observed}"
+                                );
+                            }
                             assert!(
                                 !matches!(
                                     result,
@@ -840,5 +890,184 @@ fn ma3_failed_open_list_presence_is_unknown_at_the_producer() {
             usize::from(failed)
         );
         host.end_server();
+    }
+}
+
+#[test]
+fn ma3_direct_inherited_collection_operations_consult_only_required_sources() {
+    operand_cases(&["directBulk"]);
+}
+#[test]
+fn ma3_interpreted_inherited_collection_operations_consult_only_required_sources() {
+    operand_cases(&["javaBulk"]);
+}
+
+fn bulk_destinations(
+    jar: &NativeJar,
+    h: &mut StdHost,
+    p: &Value,
+    len: i32,
+    phase: i32,
+    java: bool,
+) {
+    use horizon_native_java::{Host, MethodRef, NativeError};
+    let make = |h: &mut StdHost, owner: &str, name: &str, d: &str, args: &[Value]| {
+        h.invoke(
+            &MethodRef {
+                owner: owner.into(),
+                name: name.into(),
+                descriptor: d.into(),
+            },
+            args,
+        )
+        .unwrap()
+    };
+    let collections = "java/util/Collections";
+    let x = Value::Ref(Some("x".into()));
+    let empty = make(h, collections, "emptyList", "()Ljava/util/List;", &[]);
+    let wrapper = make(
+        h,
+        collections,
+        "unmodifiableList",
+        "(Ljava/util/List;)Ljava/util/List;",
+        std::slice::from_ref(&empty),
+    );
+    let copies = |h: &mut StdHost, n| {
+        make(
+            h,
+            collections,
+            "nCopies",
+            "(ILjava/lang/Object;)Ljava/util/List;",
+            &[Value::Int(n), x.clone()],
+        )
+    };
+    let mut destinations = vec![
+        ("emptyList", empty),
+        (
+            "singletonList",
+            make(
+                h,
+                collections,
+                "singletonList",
+                "(Ljava/lang/Object;)Ljava/util/List;",
+                std::slice::from_ref(&x),
+            ),
+        ),
+        ("zero", copies(h, 0)),
+        ("large", copies(h, 1_000_001)),
+        (
+            "emptySet",
+            make(h, collections, "emptySet", "()Ljava/util/Set;", &[]),
+        ),
+        (
+            "singletonSet",
+            make(
+                h,
+                collections,
+                "singleton",
+                "(Ljava/lang/Object;)Ljava/util/Set;",
+                std::slice::from_ref(&x),
+            ),
+        ),
+        (
+            "of",
+            make(h, "java/util/List", "of", "()Ljava/util/List;", &[]),
+        ),
+        ("wrapper", wrapper),
+    ];
+    if phase == 0 && len == 1 {
+        let player = h
+            .invoke_instance(
+                &MethodRef {
+                    owner: "java/util/List".into(),
+                    name: "get".into(),
+                    descriptor: "(I)Ljava/lang/Object;".into(),
+                },
+                p,
+                &[Value::Int(0)],
+            )
+            .unwrap();
+        destinations.push((
+            "matchingList",
+            make(
+                h,
+                collections,
+                "singletonList",
+                "(Ljava/lang/Object;)Ljava/util/List;",
+                std::slice::from_ref(&player),
+            ),
+        ));
+        destinations.push((
+            "matchingSet",
+            make(
+                h,
+                collections,
+                "singleton",
+                "(Ljava/lang/Object;)Ljava/util/Set;",
+                &[player],
+            ),
+        ));
+    }
+    for (kind, dst) in destinations {
+        let set = kind.ends_with("Set");
+        let ty = if set { "Set" } else { "List" };
+        for op in ["addAll", "addAt", "removeAll", "retainAll"] {
+            if set && op == "addAt" {
+                continue;
+            }
+            let adding = op.starts_with("add");
+            let empty = matches!(kind, "emptyList" | "zero" | "emptySet");
+            let always_throws = matches!(kind, "of" | "wrapper");
+            let reads =
+                !always_throws && (adding || !empty || (kind == "emptySet" && op == "removeAll"));
+            let throws = always_throws
+                || (adding && len != 0)
+                || (!adding && !empty && (op == "removeAll") == kind.starts_with("matching"));
+            let r = MethodRef {
+                owner: format!("java/util/{ty}"),
+                name: if adding { "addAll" } else { op }.into(),
+                descriptor: if op == "addAt" {
+                    "(ILjava/util/Collection;)Z"
+                } else {
+                    "(Ljava/util/Collection;)Z"
+                }
+                .into(),
+            };
+            let before = (
+                h.unknown_host_call_count(),
+                h.counted_unknown_method_calls(&r),
+            );
+            let result = if java {
+                jar.invoke_method_with_args(
+                    "demo.Entry",
+                    &format!("{ty}{op}"),
+                    &format!("(Ljava/util/{ty};Ljava/util/Collection;)Z"),
+                    None,
+                    &[dst.clone(), p.clone()],
+                    h,
+                )
+            } else if op == "addAt" {
+                h.invoke_instance(&r, &dst, &[Value::Int(0), p.clone()])
+            } else {
+                h.invoke_instance(&r, &dst, std::slice::from_ref(p))
+            };
+            let delta = (
+                h.unknown_host_call_count() - before.0,
+                h.counted_unknown_method_calls(&r) - before.1,
+            );
+            let expected = usize::from(phase != 0 && reads);
+            let label = format!("{kind}.{op} java={java} phase={phase} len={len}: {result:?}");
+            assert_eq!(delta, (expected, expected), "{label}");
+            if expected != 0 {
+                assert!(result.is_ok(), "{label}");
+            } else if throws {
+                assert!(
+                    matches!(result,Err(NativeError::UncaughtException{class,..}) if class=="java/lang/UnsupportedOperationException"),
+                    "{label}"
+                );
+            } else {
+                assert!(matches!(result, Ok(Value::Int(0))), "{label}");
+            }
+        }
     }
 }

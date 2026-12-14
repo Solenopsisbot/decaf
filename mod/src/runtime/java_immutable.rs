@@ -887,6 +887,109 @@ impl StdHost {
         self.mutable_values(&source)
     }
 
+    // JDK 25 AbstractCollection, AbstractList and AbstractSet inspect their
+    // operands at different points. Only classify the concrete destinations
+    // whose implementations we know. This runs before the generic UOE route.
+    pub(crate) fn immutable_player_bulk(
+        &mut self,
+        r: &MethodRef,
+        marker: &str,
+        args: &[Value],
+    ) -> Option<Result<Value, NativeError>> {
+        let (index, source) = match (r.name.as_str(), r.descriptor.as_str(), args) {
+            ("addAll" | "removeAll" | "retainAll", "(Ljava/util/Collection;)Z", [source]) => {
+                (None, source)
+            }
+            ("addAll", "(ILjava/util/Collection;)Z", [Value::Int(index), source]) => {
+                (Some(*index), source)
+            }
+            _ => return None,
+        };
+        if !crate::runtime::server_views::player_list(source)
+            || !crate::runtime::is_collection_owner(&r.owner)
+            || crate::runtime::is_map_owner(&r.owner)
+        {
+            return None;
+        }
+        let unsupported = || Err(throw("java/lang/UnsupportedOperationException", None));
+        let class = crate::runtime::jar_object::collection_class(marker);
+        let is_set = match class {
+            "java/util/ImmutableCollections$List12"
+            | "java/util/ImmutableCollections$ListN"
+            | "java/util/ImmutableCollections$SubList"
+            | "java/util/ImmutableCollections$Set12"
+            | "java/util/ImmutableCollections$SetN"
+            | "java/util/Collections$UnmodifiableCollection"
+            | "java/util/Collections$UnmodifiableList"
+            | "java/util/Collections$UnmodifiableRandomAccessList"
+            | "java/util/Collections$UnmodifiableSet" => return Some(unsupported()),
+            "java/util/Collections$EmptyList"
+            | "java/util/Collections$SingletonList"
+            | "java/util/Collections$CopiesList" => false,
+            "java/util/Collections$EmptySet" | "java/util/Collections$SingletonSet" => true,
+            _ => return None,
+        };
+        // A CopiesList stores a single repeated value even when its full
+        // expansion exceeds the runtime's materialization budget.
+        let (size, element) = if let Some((count, value)) = self.repeated_collections.get(marker) {
+            (*count, Some(value))
+        } else {
+            let row = self.mutable_collections.get(marker)?;
+            (row.len(), row.first())
+        };
+        let add = r.name == "addAll";
+        let remove = r.name == "removeAll";
+        if let Some(index) = index
+            && (index < 0 || index as usize > size)
+        {
+            return Some(Err(throw(
+                "java/lang/IndexOutOfBoundsException",
+                Some(format!("Index: {index}, Size: {size}")),
+            )));
+        }
+        // AbstractSet.removeAll compares both sizes even for an empty set.
+        if size == 0 && !add && !(is_set && remove) {
+            return Some(Ok(Value::Int(0)));
+        }
+        let Some(rows) = self.server_collection_contents(source) else {
+            return Some(self.unknown_host_call(r));
+        };
+        let mutates = if add {
+            !rows.is_empty()
+        } else if size == 0 {
+            false
+        } else {
+            let found = match element? {
+                _ if rows.is_empty() => false,
+                Value::Ref(_) => false, // null and strings cannot equal players
+                Value::Host(needle) if needle.kind() == crate::runtime::HostKind::GameEntity => {
+                    let mut found = false;
+                    for candidate in rows.iter() {
+                        let Value::Host(player) = candidate else {
+                            return Some(self.unknown_host_call(r));
+                        };
+                        match needle.same_object(player) {
+                            Some(true) => {
+                                found = true;
+                                break;
+                            }
+                            Some(false) => (),
+                            None => return Some(self.unknown_host_call(r)),
+                        }
+                    }
+                    found
+                }
+                _ => return Some(self.unknown_host_call(r)),
+            };
+            found == remove
+        };
+        Some(if mutates {
+            unsupported()
+        } else {
+            Ok(Value::Int(0))
+        })
+    }
+
     /// A collection member this module answers first: a mutator on an
     /// unmodifiable collection throws, and `equals` compares contents.
     pub(crate) fn unmodifiable_member(
@@ -896,6 +999,9 @@ impl StdHost {
         args: &[Value],
     ) -> Option<Result<Value, NativeError>> {
         let class = crate::runtime::jar_object::collection_class(marker);
+        if let Some(answer) = self.immutable_player_bulk(r, marker, args) {
+            return Some(answer);
+        }
         let repeated = self.repeated_collections.get(marker).cloned();
         let repeated_size = repeated.as_ref().map(|(size, _)| *size);
         let owned_by_this_model = matches!(

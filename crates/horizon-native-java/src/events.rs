@@ -1763,7 +1763,7 @@ impl StdHost {
     /// yet unloaded, so a listener at `server_started` (before any level tick)
     /// still sees the levels the server opened.
     pub fn note_firing_levels(&mut self, firing: &EventFiring) {
-        if self.failed_server_stopped() {
+        if self.failed_server_attempt() {
             return;
         }
         for level in &firing.facade.levels {
@@ -1935,7 +1935,7 @@ impl StdHost {
             facade_server::channel_of(value, |marker| self.packet_types.get(marker).cloned())
         });
         let answer = facade_server::can_send(&firing.facade.server, r, player, channel.as_deref())?;
-        if self.failed_server_stopped() {
+        if self.failed_server_attempt() {
             return Some(self.unknown_host_call(r));
         }
         Some(answer)

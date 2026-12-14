@@ -594,6 +594,8 @@ fn ma3_failed_open_rejects_supplied_old_facts_only_when_read() {
                 host.start_server_views();
             }
             if stage == "C" {
+                std::sync::Arc::make_mut(&mut facts.server).world_dir =
+                    Some("/fresh-c/world".into());
                 facts.tick_count = 902;
                 facts.players.clear();
             }
@@ -672,7 +674,10 @@ fn ma3_failed_open_rejects_supplied_old_facts_only_when_read() {
                         "getPlayerCount" => {
                             assert_eq!(value, Value::Int(facts.players.len() as i32))
                         }
-                        _ => assert_eq!(crate::host_path::path_key(&value), Some("/old-a")),
+                        _ => assert_eq!(
+                            crate::host_path::path_key(&value),
+                            Some(if stage == "C" { "/fresh-c" } else { "/old-a" })
+                        ),
                     }
                 }
             }
@@ -683,6 +688,39 @@ fn ma3_failed_open_rejects_supplied_old_facts_only_when_read() {
                 host.begin_server_stopped(None);
             }
             host.end_server();
+            if failed {
+                for late in [false, true] {
+                    if late {
+                        host.set_game_event_firing(None);
+                        host.set_game_event_firing(Some(EventFiring::new(
+                            GameEvent::ServerStopped,
+                            facts.clone().into(),
+                            EventContext::default(),
+                        )));
+                    }
+                    for (receiver, class, name, desc) in [
+                        (&s, owner, "getTickCount", "()I"),
+                        (&s, owner, "getPlayerCount", "()I"),
+                        (&list, list_owner, "getPlayerCount", "()I"),
+                        (&s, owner, "getServerDirectory", "()Ljava/nio/file/Path;"),
+                    ] {
+                        let r = MethodRef {
+                            owner: class.into(),
+                            name: name.into(),
+                            descriptor: desc.into(),
+                        };
+                        let n = host.counted_unknown_method_calls(&r);
+                        let before = host.unknown_host_call_count();
+                        let result = host.invoke_instance(&r, receiver, &[]);
+                        assert_eq!(
+                            host.counted_unknown_method_calls(&r),
+                            n + 1,
+                            "failed gap late={late} {name}: {result:?}"
+                        );
+                        assert_eq!(host.unknown_host_call_count(), before + 1);
+                    }
+                }
+            }
         }
         assert_eq!(
             observations,
@@ -812,4 +850,64 @@ fn ma3_server_aliases_carry_their_attempt_even_across_failed_opens() {
     let current = levels(&mut h);
     assert_eq!(size(&mut h, &current), Value::Int(2));
     assert_eq!(h.unknown_host_call_count(), 4);
+}
+
+#[test]
+fn ma3_block_use_server_alias_preserves_client_null_and_retires_on_restart() {
+    use crate::block_use::{ActiveBlockUse, BlockUseSide, PlayerContainer};
+    let mut h = StdHost::new();
+    h.start_server_views();
+    for side in [BlockUseSide::Client, BlockUseSide::Server] {
+        let level = match side {
+            BlockUseSide::Server => h.view_level("demo:moon"),
+            BlockUseSide::Client => crate::game_object::client_value("client/level".into()),
+        };
+        h.block_use.active_use = Some(ActiveBlockUse {
+            side,
+            level: level.clone(),
+            dimension: "demo:moon".into(),
+            block: None,
+            player: Value::Ref(None),
+            player_data: Default::default(),
+            player_inventory: Value::Ref(None),
+            container: PlayerContainer::Inventory,
+            menu_effects: vec![],
+            facts: None,
+            live_effects: vec![],
+            wrapped_click_cause: None,
+        });
+        let alias = call(
+            &mut h,
+            &level,
+            "net/minecraft/world/level/Level",
+            "getServer",
+            "()Lnet/minecraft/server/MinecraftServer;",
+        );
+        h.block_use.active_use = None;
+        if side == BlockUseSide::Client {
+            assert_eq!(alias, Value::Ref(None));
+            continue;
+        }
+        let server = h.scope_server_level(crate::game_object::server_value("game/server".into()));
+        let recipe = MethodRef {
+            owner: "net/minecraft/server/MinecraftServer".into(),
+            name: "recipeAccess".into(),
+            descriptor: "()Lnet/minecraft/world/item/crafting/RecipeAccess;".into(),
+        };
+        let value = h.invoke_instance(&recipe, &alias, &[]).unwrap();
+        assert_eq!(
+            h.unknown_host_call_count(),
+            0,
+            "fresh block-use alias counted"
+        );
+        assert_eq!(value, h.invoke_instance(&recipe, &server, &[]).unwrap());
+        let (Value::Host(a), Value::Host(s)) = (&alias, &server) else {
+            panic!()
+        };
+        assert_eq!(a.same_object(s), Some(true));
+        h.start_server_views();
+        let _ = h.invoke_instance(&recipe, &alias, &[]);
+        assert_eq!(h.counted_unknown_method_calls(&recipe), 1);
+        assert_eq!(h.unknown_host_call_count(), 1);
+    }
 }

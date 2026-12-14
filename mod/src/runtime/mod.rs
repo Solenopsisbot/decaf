@@ -44809,6 +44809,13 @@ impl<H: Host> Runtime<'_, H> {
         {
             return None;
         }
+        // Repeated destinations need no expansion to decide whether the
+        // operand is consulted. Leave them to the immutable host model.
+        if args.first().is_some_and(server_views::player_list)
+            && self.host.repeated_collection(receiver).is_some()
+        {
+            return None;
+        }
         Some((|| -> Result<Value, NativeError> {
             let values = self.collection_elements(receiver)?;
             let would_remove = match r.name.as_str() {

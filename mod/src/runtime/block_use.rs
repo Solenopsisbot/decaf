@@ -1565,7 +1565,7 @@ fn active_level_call(
             if active.side == BlockUseSide::Client {
                 Ok(Value::Ref(None))
             } else {
-                Ok(game_object::server_value("game/server".into()))
+                Ok(host.scope_server_level(game_object::server_value("game/server".into())))
             }
         }
         // `ServerLevel.recipeAccess()`: the server's one `RecipeManager` (`recipe_models.rs`).

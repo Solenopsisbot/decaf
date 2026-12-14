@@ -2003,7 +2003,9 @@ impl StdHost {
                 let wanted = int_arg(args, 0).ok_or_else(unknown)?;
                 Ok(Value::Int(i32::from(i32::from(source.level) >= wanted)))
             }
-            ("getServer", _) => Ok(crate::game_object::server_value("game/server".into())),
+            ("getServer", _) => {
+                Ok(self.scope_server_level(crate::game_object::server_value("game/server".into())))
+            }
             // A source whose level is unknown (a player: no mod API dimension read) refuses the
             // same way any unmodelled host call does, and the call is counted.
             ("getLevel", _) => match source.dimension.as_deref() {
@@ -2548,6 +2550,81 @@ mod tests {
             },
         );
         (result, host.unknown_host_call_count() - before)
+    }
+
+    #[test]
+    fn ma3_command_source_server_is_current_only_for_its_attempt() {
+        use crate::Host;
+        let jar = NativeJar::from_classes(std::iter::empty());
+        let mut host = StdHost::new();
+        host.start_server_views();
+        host.set_server_levels(Some(&crate::ServerLevels {
+            epoch: 51,
+            ordered: vec![("demo:moon".into(), 1)],
+        }));
+        let source = CommandSource {
+            name: "Ana".into(),
+            level: 0,
+            player: Some(7),
+            dimension: Some("demo:moon".into()),
+        };
+        let run = host.brigadier.new_run();
+        let get = MethodRef {
+            owner: "net/minecraft/commands/CommandSourceStack".into(),
+            name: "getServer".into(),
+            descriptor: "()Lnet/minecraft/server/MinecraftServer;".into(),
+        };
+        let levels = MethodRef {
+            owner: "net/minecraft/server/MinecraftServer".into(),
+            name: "getAllLevels".into(),
+            descriptor: "()Ljava/lang/Iterable;".into(),
+        };
+        let tick = MethodRef {
+            owner: levels.owner.clone(),
+            name: "getTickCount".into(),
+            descriptor: "()I".into(),
+        };
+        let (alias, _) = jar.with_command_execution(
+            &mut host,
+            Arc::new(EventFacade {
+                tick_count: 68,
+                ..Default::default()
+            }),
+            run,
+            None,
+            vec![source],
+            |_, host| {
+                let alias = host
+                    .invoke_instance(&get, &handles::source(run, 0), &[])
+                    .unwrap();
+                let fresh =
+                    host.scope_server_level(crate::game_object::server_value("game/server".into()));
+                let got = host.invoke_instance(&levels, &alias, &[]);
+                assert!(got.is_ok(), "command alias map: {got:?}");
+                assert_eq!(
+                    got.unwrap(),
+                    host.invoke_instance(&levels, &fresh, &[]).unwrap()
+                );
+                assert_eq!(
+                    host.invoke_instance(&tick, &alias, &[]).unwrap(),
+                    Value::Int(68)
+                );
+                let (Value::Host(x), Value::Host(y)) = (&alias, &fresh) else {
+                    panic!()
+                };
+                assert_eq!(x.same_object(y), Some(true));
+                alias
+            },
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+        host.start_server_views();
+        host.set_server_levels(Some(&crate::ServerLevels {
+            epoch: 52,
+            ordered: vec![],
+        }));
+        let _ = host.invoke_instance(&levels, &alias, &[]);
+        assert_eq!(host.counted_unknown_method_calls(&levels), 1);
+        assert_eq!(host.unknown_host_call_count(), 1);
     }
 
     #[test]

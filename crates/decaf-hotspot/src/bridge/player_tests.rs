@@ -2036,6 +2036,7 @@ fn ma3_failed_b_server_cannot_reinstall_a_facts() {
         use horizon_native_java::events::{
             EventContext, EventFacade, EventFiring, FacadePlayer, GameEvent,
         };
+        use horizon_native_java::{Host, MethodRef};
         let session = install(State::try_new(StdHost::with_counted_history(), facts())?);
         let server = Value::Host(HostRef::new(HostKind::GameSingleton, "game/server"));
         let ty = "Lnet/minecraft/server/MinecraftServer;";
@@ -2082,6 +2083,13 @@ fn ma3_failed_b_server_cannot_reinstall_a_facts() {
                 ("getTickCount", f.tick_count),
                 ("getPlayerCount", f.players.len() as i32),
             ] {
+                let r = MethodRef {
+                    owner: "net/minecraft/server/MinecraftServer".into(),
+                    name: name.into(),
+                    descriptor: "()I".into(),
+                };
+                let named = || with(|s| s.backend.host().counted_unknown_method_calls(&r));
+                let key = named();
                 let before = count();
                 let answer = env
                     .call_method(&current.object, name, "()I", &[])
@@ -2089,7 +2097,9 @@ fn ma3_failed_b_server_cannot_reinstall_a_facts() {
                     .i()
                     .unwrap();
                 let delta = count() - before;
+                assert_eq!(named() - key, usize::from(failed), "{stage} {name}");
                 if failed {
+                    assert_eq!(answer, 0, "counted primitive placeholder for {name}");
                     deltas.push(delta);
                 } else {
                     assert_eq!((answer, delta), (expected, 0));
