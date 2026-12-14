@@ -127,7 +127,7 @@ public final class Rewrite {
 
     public boolean needsInvoke(InvokeInstruction i) {
         // H6: `getClass()` through any owner is rewritten so a stand-in reports its JDK class.
-        return site(i).action != Action.PASS || getClassCall(i);
+        return site(i).action != Action.PASS || getClassCall(i) || memoryPrinterConstructor(i);
     }
 
     public boolean needsInvokeDynamic(InvokeDynamicInstruction i) {
@@ -283,6 +283,10 @@ public final class Rewrite {
             case InvokeInstruction i -> {
                 Site site = site(i);
                 if (site.action == Action.PASS) {
+                    if (memoryPrinterConstructor(i)) {
+                        memoryPrinter(code, i);
+                        return true;
+                    }
                     if (!getClassCall(i)) return false;
                     // H6 ("File streams"): a stand-in stream reports the JDK class it stands for.
                     code.with(i);
@@ -341,6 +345,30 @@ public final class Rewrite {
                 return guarded;
             }
         }
+    }
+
+    private static boolean memoryPrinterConstructor(InvokeInstruction i) {
+        if (!i.name().equalsString("<init>")) return false;
+        String desc = i.type().stringValue();
+        return switch (i.owner().asInternalName()) {
+            case "java/io/PrintWriter" -> desc.equals("(Ljava/io/Writer;)V") || desc.equals("(Ljava/io/Writer;Z)V");
+            case "java/io/PrintStream" -> desc.equals("(Ljava/io/OutputStream;)V") || desc.equals("(Ljava/io/OutputStream;Z)V");
+            default -> false;
+        };
+    }
+
+    /** Preserve the original constructor and remember the output it wraps. */
+    private static void memoryPrinter(CodeBuilder code, InvokeInstruction i) {
+        int flush = i.type().stringValue().endsWith("Z)V") ? code.allocateLocal(TypeKind.INT) : -1;
+        if (flush >= 0) code.istore(flush);
+        int sink = code.allocateLocal(TypeKind.REFERENCE);
+        code.astore(sink);
+        code.dup();
+        code.aload(sink);
+        if (flush >= 0) code.iload(flush);
+        code.with(i);
+        code.aload(sink);
+        code.invokestatic(BOUNDARY, "memoryPrinter", MethodTypeDesc.of(CD_void, CD_Object, CD_Object));
     }
 
     // ---- H2: placeholder guard (docs/hotspot/bridge.md, "Placeholders") ----------------------

@@ -534,10 +534,16 @@ public final class Boundary {
                 break;
             }
         }
-        if (site == null || site.getMethodName().startsWith(Rewrite.FORWARDER_PREFIX)) return null;
+        if (site == null || isForwarder(site)) return null;
         while (it.hasNext()) {
             StackWalker.StackFrame caller = it.next();
-            if (!isBoundaryGlueFrame(caller.getClassName())) return caller.getDeclaringClass();
+            // The virtual target can be a mod override. Its caller is the
+            // method applying the reference, even on the first dispatch.
+            // Reflection can also leave Boundary dispatch between the target
+            // and the mod method that invoked it.
+            if (isBoundaryGlueFrame(caller.getClassName())) continue;
+            if (isForwarder(caller)) continue;
+            return caller.getDeclaringClass();
         }
         return null;
     }
@@ -561,87 +567,78 @@ public final class Boundary {
         return false;
     }
 
-    /**
-     * Whether a frame's method is one of the rewrite's method-reference forwarders
-     * ({@code private static $decaf$sandbox$N}, emitted into the mod's own class). Re-review r5
-     * (B1): in the game no such frame exists; the call it forwards is made by the hidden lambda
-     * proxy, which traces and default walkers never show. So a forwarder frame is Decaf's own,
-     * like a {@code decaf.} frame. At the top of a walk it is dropped (the JDK's answer exactly,
-     * {@link WalkFrames}); in a {@code StackTraceElement[]} it counts. Every mod call runs on the
-     * dispatch thread ({@code Thread#start} is counted), under Decaf's launcher tail, which counts
-     * a whole trace anyway, so in a trace this is defence in depth, as is a forwarder further
-     * down a walk (a forwarder's call always goes through a {@code decaf.} Boundary frame).
-     */
-    private static boolean isForwarderMethod(String methodName) {
-        return methodName != null && methodName.startsWith(Rewrite.FORWARDER_PREFIX);
+    private static boolean isForwarderMethod(String name) {
+        return name != null && name.startsWith(Rewrite.FORWARDER_PREFIX);
     }
 
+    // Rewrite skips occupied names. An ordinary user method with the same
+    // prefix is still visible. Both callers use a private retaining walker.
+    private static boolean isForwarder(StackWalker.StackFrame frame) {
+        if (!isForwarderMethod(frame.getMethodName())) return false;
+        try {
+            Method m = frame.getDeclaringClass().getDeclaredMethod(
+                    frame.getMethodName(), frame.getMethodType().parameterArray());
+            return m.isSynthetic() && Modifier.isStatic(m.getModifiers());
+        } catch (ReflectiveOperationException | LinkageError | SecurityException unavailable) {
+            // Do not guess when another method's signature cannot be resolved.
+            throw new UnknownFrame();
+        }
+    }
+
+    private static final class UnknownFrame extends RuntimeException {}
+
     /**
-     * Re-review r5 (B1): the frames a mod's {@code StackWalker#walk} function or
-     * {@code StackWalker#forEach} action sees, filtered to what the JDK would show, recording
-     * whether the walk reached anything Decaf can't stand behind ({@link #counts}).
-     * <ul>
-     * <li>The leading Boundary dispatch frames are dropped.
-     * <li>If the first frame past them is a rewrite forwarder (the mod passed {@code walker::walk}
-     *     or {@code walker::forEach} as a function), it is dropped too: in the game the hidden
-     *     lambda proxy makes that call, and a walker without {@code SHOW_HIDDEN_FRAMES} never
-     *     shows it, so the next frame (the method that applied the function) is the JDK's first
-     *     frame. A walker with {@code SHOW_HIDDEN_FRAMES} shows the proxy next (a hidden class,
-     *     whose name holds a {@code '/'}); that walk counts rather than standing behind a proxy
-     *     Decaf spun for its forwarder.
-     * <li>A {@code decaf.} frame or a forwarder further down counts. {@code forEach} also hides it
-     *     from the action ({@code hideDecaf}); {@code walk} lets the function see it, and the
-     *     walk's answer is counted.
-     * </ul>
-     * One instance serves one walk on the calling thread.
+     * Virtual dispatch can run a mod override directly under a forwarder, without
+     * a Boundary frame in between. Align application frames with a private walk
+     * that retains method information even for DROP_METHOD_INFO. Reflection and
+     * hidden-frame options change which JDK and proxy frames are visible, so
+     * those frames never advance the application cursor. Return the mod's own
+     * frames, preserving its access restrictions and the lifetime of its stream.
      */
     private static final class WalkFrames implements java.util.function.Predicate<StackWalker.StackFrame> {
         private final boolean hideDecaf;
-        private final boolean forwarded;
-        /** 0: leading dispatch frames; 1: the frame after a dropped forwarder; 2: the rest. */
-        private int phase;
+        private final java.util.Iterator<StackWalker.StackFrame> application;
+        private boolean leading = true;
+        private boolean afterForwarder;
         boolean counts;
 
         WalkFrames(boolean hideDecaf) {
             this.hideDecaf = hideDecaf;
-            // DROP_METHOD_INFO makes even getMethodName() throw. Inspect the call site
-            // on our own walker, before handing the mod its stream of original frames.
-            forwarded = CALLER_WALKER.walk(stream -> stream
-                    .dropWhile(f -> isBoundaryGlueFrame(f.getClassName()))
-                    .findFirst().map(this::isForwarder).orElse(false));
+            application = CALLER_WALKER.walk(stream -> stream
+                    .filter(f -> applicationFrame(f.getClassName()))
+                    .toList()).iterator();
         }
 
-        private boolean isForwarder(StackWalker.StackFrame site) {
-            if (!isForwarderMethod(site.getMethodName())) return false;
-            // A mod can declare an ordinary method with the same prefix. Rewrite
-            // skips such names and emits only synthetic static forwarders.
-            try {
-                Method m = site.getDeclaringClass().getDeclaredMethod(
-                        site.getMethodName(), site.getMethodType().parameterArray());
-                return m.isSynthetic() && Modifier.isStatic(m.getModifiers());
-            } catch (ReflectiveOperationException | LinkageError | SecurityException unavailable) {
-                counts = true;
-                return false;
-            }
+        private static boolean applicationFrame(String cls) {
+            return cls.indexOf('/') < 0 && !cls.startsWith("decaf.") && !Policy.jdk(cls.replace('.', '/'));
         }
 
         @Override
         public boolean test(StackWalker.StackFrame f) {
             String cls = f.getClassName();
-            if (phase == 0) {
-                if (isBoundaryGlueFrame(cls)) return false;
-                if (forwarded) {
-                    phase = 1;
+            if (leading && isBoundaryGlueFrame(cls)) return false;
+            leading = false;
+            if (cls.startsWith("decaf.")) {
+                counts = true;
+                return !hideDecaf;
+            }
+            // A visible proxy following a forwarder belongs to rewritten code.
+            // Hidden method-handle frames can also precede the forwarder when
+            // the target was selected virtually.
+            if ((afterForwarder && cls.indexOf('/') >= 0) || cls.startsWith("java.lang.invoke.")) counts = true;
+            afterForwarder = false;
+            if (!applicationFrame(cls)) return true;
+            StackWalker.StackFrame original = application.hasNext() ? application.next() : null;
+            if (original == null || !cls.equals(original.getClassName())) {
+                counts = true;
+                return !hideDecaf;
+            }
+            try {
+                if (isForwarder(original)) {
+                    afterForwarder = true;
                     return false;
                 }
-                phase = 2;
-            } else if (phase == 1) {
-                phase = 2;
-                if (cls.indexOf('/') >= 0) counts = true;
-            }
-            // A deeper forwarder necessarily has a Boundary dispatch frame
-            // above it. Counting that frame also covers class-only walks.
-            if (cls.startsWith("decaf.")) {
+            } catch (UnknownFrame unavailable) {
                 counts = true;
                 return !hideDecaf;
             }
@@ -650,15 +647,10 @@ public final class Boundary {
     }
 
     /**
-     * Re-review r5 (B2): whether a throwable's class takes over {@code getStackTrace()} or
-     * {@code getCause()} anywhere below the JDK's own classes. The printStackTrace and
-     * stack-trace-reader guards must not call such an override to make their decision: the game
-     * never makes that call (the JDK prints from the private {@code getOurStackTrace()}), so the
-     * mod could see it, and the override's answer isn't the trace the JDK then prints. The JDK's
-     * private trace can't be read without that call (no {@code --add-opens}), so such a
-     * throwable counts outright. A JDK class's own override (say
-     * {@code InvocationTargetException#getCause}) runs no mod code and is fine. A class whose
-     * methods can't be listed counts too.
+     * The guard must never call mod accessors to predict the JDK's private
+     * trace. Even with plain accessors, a mod's formatting callback can change
+     * the chain between printing the header and enumerating suppressed errors.
+     * Check all declarations in non-JDK subclasses before reading the chain.
      */
     private static final ClassValue<Boolean> TRACE_OVERRIDDEN = new ClassValue<>() {
         @Override
@@ -668,10 +660,13 @@ public final class Boundary {
                     ClassLoader loader = c.getClassLoader();
                     if (loader == null || loader == ClassLoader.getPlatformClassLoader()) continue;
                     for (Method m : c.getDeclaredMethods()) {
-                        if (m.getParameterCount() == 0
-                                && (m.getName().equals("getStackTrace") || m.getName().equals("getCause"))) {
-                            return Boolean.TRUE;
-                        }
+                        if (m.getParameterCount() == 0 && switch (m.getName()) {
+                            case "getStackTrace", "getCause", "toString", "getMessage", "getLocalizedMessage" -> true;
+                            default -> false;
+                        }) return Boolean.TRUE;
+                        if (m.getName().equals("printStackTrace") && m.getParameterCount() == 1
+                                && (m.getParameterTypes()[0] == PrintStream.class
+                                    || m.getParameterTypes()[0] == java.io.PrintWriter.class)) return Boolean.TRUE;
                     }
                 }
                 return Boolean.FALSE;
@@ -684,9 +679,8 @@ public final class Boundary {
     /**
      * M-stack verdict for a throwable a mod hands to {@code printStackTrace} or a stack-trace
      * reader: true (count) if the throwable, its causes or its suppressed throwables (the ones
-     * the JDK prints) hold a Decaf frame, or if any of them overrides {@code getStackTrace} or
-     * {@code getCause} ({@link #TRACE_OVERRIDDEN}). Only JDK implementations are called, so no
-     * mod code runs ({@code getSuppressed} is final). Re-review r5 (B2).
+     * the JDK prints) hold a Decaf frame or can run mod code during inspection
+     * or formatting. Suppression is read through the final getSuppressed method.
      */
     private static boolean printedTraceCounts(Throwable root) {
         if (root == null) return false;
@@ -707,10 +701,30 @@ public final class Boundary {
         return false;
     }
 
+    // A plain PrintWriter can wrap a mod Writer whose first write changes the
+    // suppressed chain. Only register exact JDK pairs observed at construction.
+    // Both key types inherit Object equality and the weak set retains no sink.
+    private static final Set<Object> MEMORY_PRINTERS =
+            java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+
+    public static synchronized void memoryPrinter(Object printer, Object sink) {
+        if (sink == null) return;
+        if ((printer.getClass() == java.io.PrintWriter.class && sink.getClass() == java.io.StringWriter.class)
+                || (printer.getClass() == PrintStream.class && sink.getClass() == java.io.ByteArrayOutputStream.class)) {
+            MEMORY_PRINTERS.add(printer);
+        }
+    }
+
+    private static synchronized boolean unknownPrinter(Object arg) {
+        if (!(arg instanceof java.io.PrintWriter || arg instanceof PrintStream)) return false;
+        return (arg.getClass() != java.io.PrintWriter.class && arg.getClass() != PrintStream.class)
+                || !MEMORY_PRINTERS.contains(arg);
+    }
+
     private static boolean argsContainDecafThrowable(Object[] args, int fromIndex) {
         if (args == null) return false;
         for (int i = fromIndex; i < args.length; i++) {
-            if (args[i] instanceof Throwable t && printedTraceCounts(t)) {
+            if (unknownPrinter(args[i]) || (args[i] instanceof Throwable t && printedTraceCounts(t))) {
                 return true;
             }
         }
@@ -1135,7 +1149,9 @@ public final class Boundary {
                                         || member.getName().equals("printStackTrace"))) {
                             Object targetObj = args.length > 1 ? args[1] : null;
                             if (member.getName().equals("printStackTrace")) {
-                                if (targetObj instanceof Throwable t && printedTraceCounts(t)) {
+                                if (targetObj instanceof Throwable t && (printedTraceCounts(t)
+                                        || (args.length > 2 && args[2] instanceof Object[] actual
+                                            && actual.length == 1 && unknownPrinter(actual[0])))) {
                                     return counted(owner, name, desc, result);
                                 }
                             } else if (targetObj instanceof Throwable t && hasDecafRuntimeFrame(t.getStackTrace())) {
@@ -1289,6 +1305,11 @@ public final class Boundary {
                 } else if (!Models.isLocalModel(receiver)) {
                     return counted(owner, name, desc, result);
                 }
+            } else if (receiver instanceof StackWalker.StackFrame frame && name.equals("getByteCodeIndex")) {
+                // Preserve DROP_METHOD_INFO's exception. A successful index names
+                // transformed bytecode and cannot be mapped back after the walk.
+                frame.getByteCodeIndex();
+                return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
             } else if (owner.equals("java/lang/StackWalker")) {
                 if (receiver instanceof StackWalker walker) {
                     if (name.equals("getCallerClass")) {
@@ -1300,7 +1321,12 @@ public final class Boundary {
                         // The answer is then found on a private walker with default options:
                         // getCallerClass drops reflection, method-handle and hidden frames
                         // whatever options the mod's walker has, and so do default options.
-                        Class<?> callerCls = CALLER_WALKER.walk(Boundary::callerOfGuardedSite);
+                        Class<?> callerCls;
+                        try {
+                            callerCls = CALLER_WALKER.walk(Boundary::callerOfGuardedSite);
+                        } catch (UnknownFrame unavailable) {
+                            callerCls = null;
+                        }
                         if (callerCls == null || callerCls.getName().startsWith("decaf.")) {
                             return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                         }
@@ -1373,7 +1399,7 @@ public final class Boundary {
             } else if (receiver instanceof Throwable t
                     && (name.equals("getStackTrace") || name.equals("printStackTrace"))) {
                 if (name.equals("printStackTrace")) {
-                    if (printedTraceCounts(t)) {
+                    if (printedTraceCounts(t) || (args.length > 1 && unknownPrinter(args[1]))) {
                         return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                     }
                 } else {

@@ -54,7 +54,7 @@ final class Policy {
     private static boolean named(String name) {
         return switch (name) {
             case "java/lang/Object", "java/lang/System", "java/lang/Runtime", "java/lang/IO",
-                    "java/lang/StackWalker",
+                    "java/lang/StackWalker", "java/lang/StackWalker$StackFrame",
                     "java/lang/Boolean", "java/lang/Integer", "java/lang/Long", "java/lang/Math",
                     "java/lang/StrictMath", "java/util/Arrays", "java/util/Collections",
                     "java/util/Collection", "java/util/List", "java/util/Set", "java/util/Random",
@@ -169,6 +169,8 @@ final class Policy {
                         "holdsLock" -> Action.PASS;
                 default -> Action.COUNT;
             };
+            case "java/lang/StackWalker$StackFrame", "java/lang/StackFrameInfo", "java/lang/ClassFrameInfo" ->
+                    name.equals("getByteCodeIndex") && type.equals("()I") ? Action.GUARD : Action.PASS;
             case "java/lang/StackWalker" -> switch (name) {
                 case "walk", "forEach", "getCallerClass" -> Action.GUARD;
                 default -> Action.PASS;

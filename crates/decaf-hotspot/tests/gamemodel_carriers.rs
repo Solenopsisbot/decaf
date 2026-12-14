@@ -10418,6 +10418,13 @@ public class MStackCount {{
             "-Ddecaf.rewrite.cache=off",
             &jar,
         );
+        if expected_member.contains("#printStackTrace(") {
+            assert_eq!(
+                hs_cnt["failed"],
+                serde_json::json!([]),
+                "{name} must leave the writer empty: {hs_cnt}"
+            );
+        }
         assert!(
             hotspot_counts(&hs_cnt)
                 .iter()
@@ -10706,13 +10713,9 @@ public class CallerProbe {{
     );
 }
 
-#[test]
-fn codecs_r5_walk_references_and_throwable_overrides() {
+fn stack_probe_surface(tag: &str) -> Option<(PathBuf, Vec<PathBuf>, Vec<PathBuf>)> {
     let s = surface();
-    let tag = "codecs-r5-references";
-    let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
-        return;
-    };
+    let (dfu_cp, logging_rt) = dfu_libs_and_logging_rt(s, tag)?;
     // Use the pinned Fabric surface in the release gate. These probes name only
     // JDK and library types, so the suite's local surface also works offline.
     let (facts, shims) = if let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") {
@@ -10728,6 +10731,16 @@ fn codecs_r5_walk_references_and_throwable_overrides() {
     };
     let mut run_cp = vec![s.dir.join("runtime"), logging_rt, shims];
     run_cp.extend(dfu_cp.iter().cloned());
+    Some((facts, run_cp, dfu_cp))
+}
+
+#[test]
+fn codecs_r5_walk_references_and_throwable_overrides() {
+    let s = surface();
+    let tag = "codecs-r5-references";
+    let Some((facts, run_cp, dfu_cp)) = stack_probe_surface(tag) else {
+        return;
+    };
     let mod_cp = &dfu_cp;
 
     // Re-review r5 (B1): walk and forEach handed on as functions (`walker::walk`). The rewrite
@@ -11139,12 +11152,14 @@ public class OverrideProbe {
         } finally {
             if (calls != DECAF_CALLS) throw new IllegalStateException("override-ran calls=" + calls);
         }
+        if (@VOID@ && !out.isEmpty()) throw new IllegalStateException("counted print wrote output: " + out);
         if (EXACT && !JDK.equals(summary(out))) throw new IllegalStateException("differs from JDK 25: " + summary(out));
     }
 } // end"#
                 .replace("@CASE@", case)
                 .replace("@JDK@", jdk_line)
                 .replace("@CALLS@", &decaf_calls.to_string())
+                .replace("@VOID@", &matches!(case, "pst_writer" | "pst_stream" | "linked_cause" | "cause_pst" | "eu_print_root_cause" | "refl_pst").to_string())
                 .replace("@EXACT@", if member.is_none() { "true" } else { "false" })
                 .replace("@BODY@", body),
         );
@@ -11182,10 +11197,15 @@ public class OverrideProbe {
         );
         let counts = hotspot_counts(&hs);
         match member {
-            Some(member) => assert!(
-                counts.iter().any(|c| c.0.contains(member)),
-                "{case}: a throwable overriding getStackTrace/getCause must count {member}: {counts:?}\nhs={hs}"
-            ),
+            Some(member) => {
+                assert!(
+                    counts.len() == 1 && counts[0].0.contains(member),
+                    "{case}: expected only {member}: {counts:?}\nhs={hs}"
+                );
+                let void = member.contains("#printStackTrace(") || case == "eu_print_root_cause";
+                assert!(failed.is_empty() || (!void && failed.len() == 1 && failed[0].as_str().is_some_and(|f| f.contains(member) && f.contains("unknown value"))),
+                    "{case}: unexpected failure: {failed:?}");
+            }
             None => {
                 assert_eq!(
                     failed,
@@ -11199,4 +11219,116 @@ public class OverrideProbe {
             }
         }
     }
+}
+
+#[test]
+fn codecs_r5_overridden_method_reference_observations() {
+    let s = surface();
+    let tag = "codecs-r5-observations";
+    let Some((facts, run_cp, libs)) = stack_probe_surface(tag) else {
+        return;
+    };
+    let mut mismatches = Vec::new();
+    for (case, expected, count, both) in [
+        ("caller", "probe.StackObservation$Reader", "", true),
+        ("walk", "read", "", true),
+        ("classes", "probe.StackObservation$Reader", "", true),
+        ("each", "read", "", true),
+        ("eachClasses", "probe.StackObservation$Reader", "", true),
+        ("hidden", "proxy", "java/lang/StackWalker#walk", true),
+        ("index", "2", "#getByteCodeIndex()I", false),
+        ("savedIndex", "2", "#getByteCodeIndex()I", false),
+        ("classIndex", "unsupported", "", false),
+        (
+            "header",
+            "added",
+            "#printStackTrace(Ljava/io/PrintWriter;)V",
+            false,
+        ),
+        ("library", "added", "ExceptionUtils#getStackTrace(", false),
+        (
+            "message",
+            "added",
+            "#printStackTrace(Ljava/io/PrintWriter;)V",
+            false,
+        ),
+        (
+            "localized",
+            "added",
+            "#printStackTrace(Ljava/io/PrintWriter;)V",
+            false,
+        ),
+        ("print", "override", "ExceptionUtils#getStackTrace(", false),
+        (
+            "sink",
+            "added",
+            "#printStackTrace(Ljava/io/PrintWriter;)V",
+            false,
+        ),
+        ("fixed", "fixed", "", false),
+        ("fixedStream", "fixed", "", false),
+        ("fixedReader", "fixed", "", false),
+    ] {
+        for bound in [true, false].into_iter().take(if both { 2 } else { 1 }) {
+            let id = format!("observation_{}_{bound}", case.to_lowercase());
+            let jar = build_mod_jar_with_cp(
+                &s.dir.join(tag),
+                &id,
+                &libs,
+                "fabric",
+                "probe/StackObservation.java",
+                &include_str!("fixtures/StackObservation.java")
+                    .replace("@CASE@", case)
+                    .replace("@EXPECTED@", expected)
+                    .replace("@BOUND@", &bound.to_string())
+                    .replace("@COUNT@", &(!count.is_empty()).to_string()),
+            );
+            let cp = std::env::join_paths(std::iter::once(&jar).chain(&libs)).unwrap();
+            let oracle = Command::new("java")
+                .arg("-cp")
+                .arg(cp)
+                .arg("probe.StackObservation")
+                .output()
+                .unwrap();
+            assert!(
+                oracle.status.success(),
+                "{id}: {}",
+                String::from_utf8_lossy(&oracle.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&oracle.stdout),
+                format!("{expected}|{expected}"),
+                "JDK 25 {id}"
+            );
+            let hs = run_hotspot_full(
+                s,
+                "main",
+                &facts,
+                &run_cp,
+                "-Ddecaf.rewrite.cache=off",
+                &jar,
+            );
+            let counts = hotspot_counts(&hs);
+            let failed = hs["failed"].as_array().unwrap();
+            let ok = if count.is_empty() {
+                counts.is_empty() && failed.is_empty()
+            } else {
+                counts.len() == 1
+                    && counts[0].0.contains(count)
+                    && ((failed.is_empty() && counts[0].1 == 2)
+                        || (matches!(case, "hidden" | "library" | "print")
+                            && counts[0].1 == 1
+                            && failed.len() == 1
+                            && failed[0]
+                                .as_str()
+                                .is_some_and(|f| f.contains(count) && f.contains("unknown value"))))
+            };
+            if !ok {
+                mismatches.push(format!(
+                    "{id} JDK={expected} counts={counts:?} failed={failed:?}"
+                ));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
