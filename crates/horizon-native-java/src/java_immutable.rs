@@ -706,6 +706,25 @@ impl StdHost {
         r: &MethodRef,
         args: &[Value],
     ) -> Option<Result<Value, NativeError>> {
+        // A refused copy must leave here before the factory tries to read
+        // the placeholder as the newly made collection.
+        if r.name == "copyOf"
+            && let [source] = args
+            && match r.owner.as_str() {
+                "java/util/List" | "java/util/Set" => {
+                    r.descriptor.starts_with("(Ljava/util/Collection;)")
+                }
+                "com/google/common/collect/ImmutableList"
+                | "com/google/common/collect/ImmutableSet" => {
+                    r.descriptor.starts_with("(Ljava/util/Collection;")
+                        || r.descriptor.starts_with("(Ljava/lang/Iterable;")
+                }
+                _ => false,
+            }
+            && self.unavailable_server_collection(source)
+        {
+            return Some(self.unknown_host_call(r));
+        }
         let varargs = r.descriptor.starts_with("([");
         if let Some(arg) = args.first()
             && args.len() == 1
@@ -799,6 +818,15 @@ impl StdHost {
                     "unmodifiableMap" => "map",
                     _ => return None,
                 };
+                if name == "unmodifiableList"
+                    && r.descriptor == "(Ljava/util/List;)Ljava/util/List;"
+                    && crate::server_views::player_list(args.first()?)
+                {
+                    return Some(
+                        self.wrap_server_list(&args[0])
+                            .map_or_else(|| self.unknown_host_call(r), Ok),
+                    );
+                }
                 return self.unmodifiable_view(kind, args.first()?).map(Ok);
             }
             _ => return None,

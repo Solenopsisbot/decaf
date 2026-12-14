@@ -937,10 +937,17 @@ impl<H: Host> Runtime<'_, H> {
                 Ok(Some(Value::Int(1)))
             }
             ("containsAll", "(Ljava/util/Collection;)Z", [collection]) => {
-                if self.host_collection_kind(collection).is_none() {
-                    return Ok(None);
-                }
-                let wanted = self.collection_elements(collection)?;
+                let wanted = if crate::runtime::server_views::player_list(collection) {
+                    let Some(rows) = self.host.mutable_collection_values(collection) else {
+                        return self.host.unknown_operand_call(r).map(Some);
+                    };
+                    rows
+                } else {
+                    if self.host_collection_kind(collection).is_none() {
+                        return Ok(None);
+                    }
+                    self.collection_elements(collection)?
+                };
                 if !wanted.iter().any(|value| self.jar_equals(value)) {
                     return Ok(None);
                 }
@@ -959,7 +966,20 @@ impl<H: Host> Runtime<'_, H> {
                     return Err(null_pointer());
                 }
                 let elements = self.collection_elements(receiver)?;
-                let wanted = self.collection_elements(collection).unwrap_or_default();
+                let player_source = crate::runtime::server_views::player_list(collection);
+                let wanted = if player_source {
+                    // ArrayList.batchRemove calls source.contains only inside
+                    // the destination loop. No elements means no source read.
+                    if elements.is_empty() && rules.array_list {
+                        return Ok(Some(Value::Int(0)));
+                    }
+                    let Some(rows) = self.host.mutable_collection_values(collection) else {
+                        return self.host.unknown_operand_call(r).map(Some);
+                    };
+                    rows
+                } else {
+                    self.collection_elements(collection).unwrap_or_default()
+                };
                 if !elements
                     .iter()
                     .chain(&wanted)
@@ -967,14 +987,20 @@ impl<H: Host> Runtime<'_, H> {
                 {
                     return Ok(None);
                 }
-                if !self.argument_contains_is_exact(collection, &elements)? {
+                if !player_source && !self.argument_contains_is_exact(collection, &elements)? {
                     // A hash or tree set's lookup with a jar `equals`.
                     return self.host.unknown_operand_call(r).map(Some);
                 }
                 let retain = name == "retainAll";
                 let mut kept = Vec::with_capacity(elements.len());
                 for (index, element) in elements.iter().enumerate() {
-                    let contained = match self.argument_contains(collection, element) {
+                    let contains = if player_source {
+                        self.list_index_of(ARRAY_LIST, &wanted, element, false)
+                            .map(|index| Some(index >= 0))
+                    } else {
+                        self.argument_contains(collection, element)
+                    };
+                    let contained = match contains {
                         Ok(Some(contained)) => contained,
                         Ok(None) => return self.host.unknown_operand_call(r).map(Some),
                         Err(error) => {

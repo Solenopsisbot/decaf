@@ -1581,6 +1581,11 @@ impl<H: Host> Runtime<'_, H> {
                 Contract::Set => "java/util/Set",
                 Contract::Map => "java/util/Map",
             };
+            // A typed server player list is a List, including a sublist or
+            // retained wrapper. A key comparison cannot prove element equality.
+            if matches!(contract, Contract::List) && crate::server_views::player_list(other) {
+                return self.host.unknown_operand_call(r).map(Some);
+            }
             let same_family = match self.equality_contract(other) {
                 Some(theirs) => theirs == contract,
                 None if *other == Value::Ref(None) => false,

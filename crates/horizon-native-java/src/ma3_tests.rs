@@ -440,3 +440,127 @@ fn ma3_a_new_failed_attempt_cannot_reuse_the_gap() {
         assert_eq!(host.unknown_host_call_count(), 2);
     }
 }
+
+#[test]
+fn ma3_clock_evidence_ends_at_a_real_start_even_without_end() {
+    let mut h = StdHost::new();
+    let id = "demo:moon";
+    let visit = |h: &mut StdHost, time: Option<i64>, context: bool| {
+        let mut facade = EventFacade::default();
+        if let Some(game_time) = time {
+            facade.levels.push(FacadeLevel {
+                id: id.into(),
+                game_time,
+                day_time: game_time + 1,
+                ..Default::default()
+            });
+        }
+        h.set_game_event_firing(Some(EventFiring::new(
+            GameEvent::LevelTickStart,
+            facade.into(),
+            EventContext {
+                level: context.then(|| id.to_owned()),
+                ..Default::default()
+            },
+        )));
+    };
+    let clock = |h: &mut StdHost, name: &str| {
+        let level = h.view_level(id);
+        let r = MethodRef {
+            owner: "net/minecraft/server/level/ServerLevel".into(),
+            name: name.into(),
+            descriptor: "()J".into(),
+        };
+        h.invoke_instance(&r, &level, &[])
+    };
+    h.start_server_views();
+    h.set_server_levels(Some(&snapshot(11, 1)));
+    visit(&mut h, Some(41), true);
+    assert_eq!(clock(&mut h, "getGameTime").unwrap(), Value::Long(41));
+    h.start_server_views();
+    h.set_server_levels(Some(&snapshot(12, 1)));
+    let _ = clock(&mut h, "getGameTime");
+    assert_eq!(
+        h.unknown_host_call_count(),
+        1,
+        "a previous firing survived the next start"
+    );
+    for context in [false, true] {
+        visit(&mut h, None, context);
+        for name in ["getGameTime", "getDayTime"] {
+            let before = h.unknown_host_call_count();
+            let result = clock(&mut h, name);
+            assert_eq!(
+                h.unknown_host_call_count(),
+                before + 1,
+                "missing {name} context={context}: {result:?}"
+            );
+        }
+    }
+    visit(&mut h, Some(68), true);
+    assert_eq!(clock(&mut h, "getGameTime").unwrap(), Value::Long(68));
+    visit(&mut h, None, true);
+    assert_eq!(clock(&mut h, "getDayTime").unwrap(), Value::Long(69));
+    assert_eq!(h.unknown_host_call_count(), 5);
+}
+
+#[test]
+fn ma3_direct_bulk_operands_are_observed_only_when_used() {
+    let mut h = StdHost::new();
+    h.start_server_views();
+    player_firing(&mut h, 2, "demo:moon");
+    let view = players(&mut h, false);
+    let target = Value::Ref(Some("java/util/ArrayList#target".into()));
+    let invoke = |h: &mut StdHost, name: &str, desc: &str, args: &[Value]| {
+        let answer = h.invoke_instance(
+            &MethodRef {
+                owner: "java/util/ArrayList".into(),
+                name: name.into(),
+                descriptor: desc.into(),
+            },
+            &target,
+            args,
+        );
+        assert!(answer.is_ok(), "bulk operand {name}: {answer:?}");
+        answer.unwrap()
+    };
+    invoke(&mut h, "<init>", "()V", &[]);
+    h.begin_server_stopped(None);
+    for op in ["removeAll", "retainAll"] {
+        assert_eq!(
+            invoke(
+                &mut h,
+                op,
+                "(Ljava/util/Collection;)Z",
+                std::slice::from_ref(&view)
+            ),
+            Value::Int(0)
+        );
+    }
+    assert_eq!(
+        h.unknown_host_call_count(),
+        0,
+        "no destination entries read the source"
+    );
+    invoke(
+        &mut h,
+        "add",
+        "(Ljava/lang/Object;)Z",
+        std::slice::from_ref(&view),
+    );
+    assert_eq!(
+        h.unknown_host_call_count(),
+        0,
+        "storing a view is not a read"
+    );
+    for op in ["removeAll", "retainAll", "containsAll"] {
+        counted(&mut h, |h| {
+            invoke(
+                h,
+                op,
+                "(Ljava/util/Collection;)Z",
+                std::slice::from_ref(&view),
+            )
+        });
+    }
+}

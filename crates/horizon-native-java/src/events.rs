@@ -1766,7 +1766,8 @@ impl StdHost {
         for level in &firing.facade.levels {
             self.note_level(level.clone());
         }
-        if let Some(id) = firing.context.level.as_deref()
+        if !self.manages_level_views()
+            && let Some(id) = firing.context.level.as_deref()
             && !self.levels.iter().any(|level| level.id == id)
         {
             self.note_level(FacadeLevel {
@@ -2191,6 +2192,14 @@ impl StdHost {
             }
         }
         let answer = self.facade_answer(&kind, text, r, args);
+        if answer.is_none()
+            && matches!(kind, Facade::Level(_))
+            && self.manages_level_views()
+            && matches!(r.name.as_str(), "getGameTime" | "getDayTime")
+            && r.descriptor == "()J"
+        {
+            return Some(self.unknown_host_call(r));
+        }
         Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())))
     }
 

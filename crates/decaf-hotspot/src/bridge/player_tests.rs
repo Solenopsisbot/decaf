@@ -339,6 +339,7 @@ import decaf.rt.Bridge;
 
 public class ServerLevel {
     public boolean equals(Object o) { return Bridge.unZ(Bridge.call(3, this, new Object[] { o })); }
+    public long getGameTime() { return Bridge.unJ(Bridge.call(5, this, new Object[0])); }
 } // ServerLevel
 "#;
 
@@ -384,6 +385,13 @@ fn facts() -> Facts {
         "net/minecraft/server/MinecraftServer",
         "getAllLevels",
         "()Ljava/lang/Iterable;",
+    );
+    facts.push_member(
+        false,
+        false,
+        "net/minecraft/server/level/ServerLevel",
+        "getGameTime",
+        "()J",
     );
     facts
 }
@@ -1901,6 +1909,87 @@ fn ma3_failed_initializer_counts_once_and_discards_evidence() {
         super::begin_server_stopped(env, None)?;
         with(|s| s.end_server());
         assert_eq!(refusals(), 1);
+        drop(session);
+        Ok(())
+    });
+}
+
+#[test]
+fn ma3_fresh_map_member_does_not_inherit_the_previous_clock() {
+    if in_child("bridge::player_tests::ma3_fresh_map_member_does_not_inherit_the_previous_clock") {
+        return;
+    }
+    with_vm("ma3-clock", |env| {
+        use horizon_native_java::events::{
+            EventContext, EventFacade, EventFiring, FacadeLevel, GameEvent, ServerLevels,
+        };
+        let session = install(State::try_new(StdHost::with_counted_history(), facts())?);
+        let end = "minecraft:the_end";
+        let fire = |clock: Option<i64>| {
+            let mut facade = EventFacade::default();
+            let mut context = EventContext::default();
+            let event = if let Some(game_time) = clock {
+                facade.levels.push(FacadeLevel {
+                    id: end.into(),
+                    game_time,
+                    ..Default::default()
+                });
+                context.level = Some(end.into());
+                GameEvent::LevelTickStart
+            } else {
+                GameEvent::ServerStarted
+            };
+            with(|s| {
+                s.backend
+                    .host()
+                    .set_game_event_firing(Some(EventFiring::new(event, facade.into(), context)))
+            });
+        };
+        let start = |env: &mut JNIEnv, epoch| -> Result<(), String> {
+            with(|s| s.start_server(false))?;
+            super::set_server_levels(
+                env,
+                Some(&ServerLevels {
+                    epoch,
+                    ordered: vec![(end.into(), 0)],
+                }),
+            )
+        };
+        let time = |env: &mut JNIEnv, level: &GlobalRef| {
+            let answer = env
+                .call_method(level, "getGameTime", "()J", &[])
+                .and_then(|v| v.j());
+            env.exception_clear().unwrap();
+            answer.ok()
+        };
+        let count = || with(|s| s.backend.host().unknown_host_call_count());
+        start(env, 41)?;
+        fire(Some(101));
+        let tick = StdHost::server_level_handle(end);
+        let old = cross(env, &tick, SERVER_LEVEL);
+        assert_eq!(time(env, &old.object), Some(101));
+        assert_eq!((count(), refusals()), (0, 0));
+        start(env, 42)?;
+        fire(None);
+        let map = ma3_view(env);
+        let iter = object_method(env, &map.object, "iterator", "()Ljava/util/Iterator;");
+        let fresh = object_method(env, &iter, "next", "()Ljava/lang/Object;");
+        assert!(!same(env, &old.object, &fresh));
+        assert_eq!((count(), refusals()), (0, 1));
+        let answer = time(env, &fresh);
+        assert_ne!(answer, Some(101), "B read A's clock after a missed stop");
+        assert_eq!(
+            (count(), refusals()),
+            (1, 1),
+            "B's missing clock must count exactly once"
+        );
+        fire(Some(902));
+        let current = cross(env, &tick, SERVER_LEVEL);
+        assert!(same(env, &fresh, &current.object));
+        assert_eq!(time(env, &fresh), Some(902));
+        assert_eq!((count(), refusals()), (1, 1));
+        assert_eq!(time(env, &old.object), None);
+        assert_eq!((count(), refusals()), (1, 2));
         drop(session);
         Ok(())
     });

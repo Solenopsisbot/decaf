@@ -1879,6 +1879,20 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         receiver: &Value,
         args: &[Value],
     ) -> Result<Value, NativeError> {
+        if r.name == "getAllLevels"
+            && r.descriptor == "()Ljava/lang/Iterable;"
+            && Self::is_game_object(receiver) == Some("game/server")
+            && self
+                .context
+                .object("game/server")
+                .is_some_and(|o| o.kind == GameObjectKind::Server)
+            && self
+                .inner
+                .as_std_host()
+                .is_some_and(|host| host.manages_level_views())
+        {
+            return self.inner.invoke_instance(r, receiver, args);
+        }
         if self
             .inner
             .as_std_host()
@@ -2898,6 +2912,90 @@ mod tests {
             panic!("not a handle")
         };
         assert_eq!(respawned.same_object(&event_respawned), Some(true));
+    }
+
+    fn stopped_hook(failed: bool, empty: bool) {
+        let mut inner = StdHost::new();
+        inner.start_server_views();
+        let mut rows = vec![("demo:moon".to_owned(), 1), ("demo:earth".to_owned(), 1)];
+        if empty {
+            rows.clear();
+        }
+        inner.begin_server_stopped(Some(&crate::ServerLevels {
+            epoch: 9,
+            ordered: rows.clone(),
+        }));
+        if failed {
+            inner.end_server();
+            inner.begin_failed_server_stopped();
+        }
+        assert!(inner.game_event.is_none());
+        let mut context = GameHookContext::default();
+        let server = context.insert(GameObject::server(false));
+        let model = MixinModel::default();
+        let mut initialized = BTreeSet::new();
+        let mut hook = GameHookHost {
+            inner: &mut inner,
+            context: &mut context,
+            model: &model,
+            initialized: &mut initialized,
+        };
+        let mut call = |receiver: &Value, owner: &str, name: &str, desc: &str| {
+            hook.invoke_instance(
+                &MethodRef {
+                    owner: owner.into(),
+                    name: name.into(),
+                    descriptor: desc.into(),
+                },
+                receiver,
+                &[],
+            )
+        };
+        let result = call(
+            &server,
+            "net/minecraft/server/MinecraftServer",
+            "getAllLevels",
+            "()Ljava/lang/Iterable;",
+        );
+        if failed {
+            assert_eq!(
+                hook.inner.unknown_host_call_count(),
+                1,
+                "failed hook: {result:?}"
+            );
+            return;
+        }
+        let view = result.expect("verified hook membership");
+        let iter = call(
+            &view,
+            "java/lang/Iterable",
+            "iterator",
+            "()Ljava/util/Iterator;",
+        )
+        .unwrap();
+        for (id, _) in rows {
+            let level = call(&iter, "java/util/Iterator", "next", "()Ljava/lang/Object;").unwrap();
+            assert_eq!(level, StdHost::server_level_handle(&id));
+        }
+        assert_eq!(
+            call(&iter, "java/util/Iterator", "hasNext", "()Z").unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(hook.inner.unknown_host_call_count(), 0);
+    }
+
+    #[test]
+    fn ma3_verified_stopped_hook_without_an_event() {
+        for empty in [false, true] {
+            stopped_hook(false, empty);
+        }
+    }
+
+    #[test]
+    fn ma3_failed_stopped_hook_without_an_event() {
+        for empty in [false, true] {
+            stopped_hook(true, empty);
+        }
     }
 
     #[test]

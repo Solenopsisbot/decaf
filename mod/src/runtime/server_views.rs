@@ -28,6 +28,11 @@ pub(crate) fn declared_types(key: &str) -> &'static [&'static str] {
     }
 }
 
+/// The declared List surface survives invalidation of the underlying token.
+pub(crate) fn player_list(value: &Value) -> bool {
+    matches!(value,Value::Host(h) if h.kind()==HostKind::ServerView && h.key().starts_with("players/"))
+}
+
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 enum Source {
     Levels,
@@ -38,6 +43,7 @@ enum Source {
 struct View {
     source: Source,
     range: Option<(usize, usize)>,
+    unmodifiable: bool,
     next: Option<usize>,
     revision: u64,
 }
@@ -148,6 +154,7 @@ impl ServerViews {
                 source: source.clone(),
                 next: None,
                 range: None,
+                unmodifiable: false,
                 revision: self.revision,
             },
         );
@@ -196,6 +203,13 @@ impl StdHost {
     // Sunrise 814d486 fresh_epoch allocates monotonically across the process.
     // Only a nonempty visit can advance the high-water mark.
     fn reset_server_views(&mut self, scope: Option<u64>, phase: Phase) {
+        // Only this server's visits can prove clock facts. The current map
+        // may contain a dimension for which no clock has ever been reported.
+        self.levels.clear();
+        if self.server_views.managed {
+            // An interrupted dispatch can also leave the previous firing installed.
+            self.game_event = None;
+        }
         *self.server_views = ServerViews {
             managed: true,
             scope,
@@ -213,6 +227,9 @@ impl StdHost {
     /// A distinct SDK attempt reached STOPPED before any real start. No old
     /// membership or view, including a verified empty one, belongs to it.
     pub fn begin_failed_server_stopped(&mut self) {
+        if self.failed_server_stopped() {
+            return;
+        }
         self.reset_server_views(None, Phase::Stopped);
     }
 
@@ -396,18 +413,75 @@ impl StdHost {
         Some(values)
     }
 
+    pub(crate) fn manages_level_views(&self) -> bool {
+        self.server_views.managed
+    }
+
+    // Both 26.3 getters expose ArrayList fields. Collections.unmodifiableList
+    // on a root or sublist creates a distinct view. JDK 25 reuses that wrapper
+    // on a second wrapping. Neither operation reads any member.
+    pub(crate) fn wrap_server_list(&mut self, value: &Value) -> Option<Value> {
+        let mut view = self.server_views.view(value)?.clone();
+        if !matches!(view.source, Source::Players(_)) || view.next.is_some() {
+            return None;
+        }
+        if view.unmodifiable {
+            return Some(value.clone());
+        }
+        view.unmodifiable = true;
+        Some(Value::Host(self.server_views.mint("players", view)))
+    }
+
+    pub(crate) fn unavailable_server_collection(&self, source: &Value) -> bool {
+        matches!(source,Value::Host(h) if h.kind()==HostKind::ServerView)
+            && self.server_collection_contents(source).is_none()
+    }
+
     pub(crate) fn server_view_call(
         &mut self,
         r: &MethodRef,
         receiver: &Value,
         args: &[Value],
     ) -> Option<Result<Value, NativeError>> {
-        if matches!(r.name.as_str(), "<init>" | "addAll")
-            && r.descriptor.contains("Ljava/util/Collection;")
-            && args.iter().any(|arg| {
-                matches!(arg,Value::Host(h) if h.kind()==HostKind::ServerView)
-                    && self.server_collection_contents(arg).is_none()
-            })
+        // Only an operation consuming a Collection reads this operand.
+        // add(Object), List.of(Object), etc. can still store a closed view.
+        let operand = match (r.name.as_str(), r.descriptor.as_str(), args) {
+            ("<init>", "(Ljava/util/Collection;)V", [source])
+            | (
+                "containsAll" | "addAll" | "removeAll" | "retainAll",
+                "(Ljava/util/Collection;)Z",
+                [source],
+            )
+            | ("addAll", "(ILjava/util/Collection;)Z", [_, source]) => Some(source),
+            _ => None,
+        };
+        if let Some(source) = operand
+            && player_list(source)
+            && matches!(r.name.as_str(), "removeAll" | "retainAll")
+            && matches!(
+                r.owner.as_str(),
+                "java/util/ArrayList" | "java/util/List" | "java/util/Collection"
+            )
+            && crate::runtime::jar_object::value_marker_class(receiver) == Some("java/util/ArrayList")
+            && self
+                .collection_contents(receiver)
+                .is_some_and(|values| values.is_empty())
+        {
+            // The direct host path has the same empty batchRemove loop as the interpreter.
+            return Some(Ok(Value::Int(0)));
+        }
+        if let Some(source) = operand
+            && crate::runtime::is_collection_owner(&r.owner)
+            && !crate::runtime::is_map_owner(&r.owner)
+            && self.unavailable_server_collection(source)
+        {
+            return Some(self.unknown_host_call(r));
+        }
+        if r.name == "equals"
+            && r.descriptor == "(Ljava/lang/Object;)Z"
+            && let [other] = args
+            && player_list(other)
+            && crate::runtime::is_list_owner(&r.owner)
         {
             return Some(self.unknown_host_call(r));
         }
@@ -418,16 +492,22 @@ impl StdHost {
             let result = self.read_view(r, receiver, args);
             return Some(result.map_or_else(|| self.unknown_host_call(r), Ok));
         }
+        if handle.kind() == HostKind::GameSingleton
+            && handle.key() == "game/server"
+            && r.name == "getAllLevels"
+            && r.descriptor == "()Ljava/lang/Iterable;"
+            && (self.server_views.managed || self.server_views_stopped())
+        {
+            // A STOPPED hook can have a server and sealed membership with no
+            // event firing. The owner proof alone decides this answer.
+            let result = self.levels_view();
+            return Some(result.map_or_else(|| self.unknown_host_call(r), Ok));
+        }
         if self.closed_level(receiver)
             || (handle.kind() == HostKind::GameSingleton
-                && match (handle.key(), r.name.as_str()) {
-                    ("game/player-list", "getPlayers") => self.server_views_stopped(),
-                    ("game/server", "getAllLevels") => {
-                        (self.server_views.managed || self.server_views_stopped())
-                            && self.server_views.ordered.is_none()
-                    }
-                    _ => false,
-                })
+                && handle.key() == "game/player-list"
+                && r.name == "getPlayers"
+                && self.server_views_stopped())
         {
             return Some(self.unknown_host_call(r));
         }

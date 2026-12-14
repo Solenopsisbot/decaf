@@ -35,8 +35,37 @@ public class Entry implements net.fabricmc.api.ModInitializer {
     } // cursor
     public static Object step(java.util.Iterator<?> it) { return it.next(); }
     public static boolean has(java.util.Iterator<?> it) { return it.hasNext(); }
+    public static long clock(net.minecraft.server.level.ServerLevel level) { return level.getGameTime(); }
     static net.minecraft.server.level.ServerLevel previous;
     public static int checks;
+    public static int ordinary(java.util.List<?> players) { return new java.util.ArrayList<>().equals(players) ? 1 : 0; }
+    public static int reverse(java.util.List<?> players) { return players.equals(new java.util.ArrayList<>()) ? 1 : 0; }
+    public static int copyOf(java.util.List<?> players) { return java.util.List.copyOf(players).size(); }
+    public static int contains(java.util.List<?> players) { return new java.util.ArrayList<>().containsAll(players) ? 1 : 0; }
+    public static int remove(java.util.List<?> players) {
+        var target = new java.util.ArrayList<String>();
+        target.add("absent");
+        return target.removeAll(players) ? 1 : 0;
+    } // remove
+    public static int retain(java.util.List<?> players) {
+        var target = new java.util.ArrayList<String>();
+        target.add("absent");
+        return target.retainAll(players) ? 1 : 0;
+    } // retain
+    public static int unused(java.util.List<?> players) {
+        var target = new java.util.ArrayList<Object>();
+        return !target.removeAll(players) && !target.retainAll(players) ? 1 : 0;
+    } // unused
+    public static int store(java.util.List<?> players) {
+        java.util.List<Object> list = new java.util.ArrayList<>();
+        list.add(players);
+        return list.get(0) == players && java.util.List.of(players).get(0) == players
+            && !new Object().equals(players) ? 1 : 0;
+    } // store
+    public static int wrapperIdentity(java.util.List<?> players) {
+        var w = java.util.Collections.unmodifiableList(players);
+        return w != players && java.util.Collections.unmodifiableList(w) == w ? 1 : 0;
+    } // wrapperIdentity
     public static int copy(java.util.List<?> players) {
         return new java.util.ArrayList<>(players).size();
     } // copy
@@ -51,9 +80,10 @@ public class Entry implements net.fabricmc.api.ModInitializer {
     @Override
     public void onInitialize() {
         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.START_LEVEL_TICK.register(level -> {
-            Object fromMap = level.getServer().getAllLevels().iterator().next();
-            if (fromMap == level) checks++;
-            if (previous != null && previous != level && previous != fromMap) checks += 10;
+            for (net.minecraft.server.level.ServerLevel fromMap : level.getServer().getAllLevels()) {
+                if (fromMap == level) checks++;
+                if (previous != null && previous != level && previous != fromMap) checks += 10;
+            } // typed loop
             previous = level;
         });
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
@@ -123,7 +153,7 @@ public final class ServerLifecycleEvents {
         r#"package net.minecraft.server;
 
 public abstract class MinecraftServer {
-    public abstract Iterable<Object> getAllLevels();
+    public abstract Iterable<net.minecraft.server.level.ServerLevel> getAllLevels();
 }
 "#,
     ),
@@ -455,7 +485,7 @@ fn ma3_an_indirect_player_list_read_cannot_bypass_retirement() {
 
 #[test]
 fn ma3_fabric_tick_and_view_agree_within_each_world_only() {
-    use horizon_native_java::{Host, MethodRef, events::FacadeLevel};
+    use horizon_native_java::{Host, events::FacadeLevel};
     let fixture = Fixture::build("ma3-ticks");
     let jar = &fixture.jar;
     let mut host = StdHost::new();
@@ -499,20 +529,141 @@ fn ma3_fabric_tick_and_view_agree_within_each_world_only() {
         );
         let current = fields["demo/Entry#previousLnet/minecraft/server/level/ServerLevel;"].clone();
         host.set_game_event_firing(Some(event));
-        let time = MethodRef {
-            owner: "net/minecraft/server/level/ServerLevel".into(),
-            name: "getGameTime".into(),
-            descriptor: "()J".into(),
+        let clock = |level: &Value, host: &mut StdHost| {
+            jar.invoke_method_with_args(
+                "demo.Entry",
+                "clock",
+                "(Lnet/minecraft/server/level/ServerLevel;)J",
+                None,
+                std::slice::from_ref(level),
+                host,
+            )
         };
         assert_eq!(
-            host.invoke_instance(&time, &current, &[]).unwrap(),
+            clock(&current, &mut host).unwrap(),
             Value::Long(epoch as i64)
         );
         assert_eq!(host.unknown_host_call_count(), 0);
         if let Some(old) = previous {
-            let _ = host.invoke_instance(&time, &old, &[]);
+            let _ = clock(&old, &mut host);
             assert_eq!(host.unknown_host_call_count(), 1);
         }
         previous = Some(current);
     }
+}
+
+fn operand_cases(ops: &[&str]) {
+    use horizon_native_java::{Host, MethodRef, events::FacadePlayer};
+    let fixture = Fixture::build(ops[0]);
+    for local in [false, true] {
+        for len in 0..=1 {
+            let mut host = fixture
+                .jar
+                .seed_host(StdHost::new().with_environment_type("SERVER"));
+            host.start_server_views();
+            let mut f = EventFacade::default();
+            let id = "demo:moon";
+            if len == 1 {
+                f.players.push(FacadePlayer {
+                    uuid: 54,
+                    level: Some(id.into()),
+                    ..Default::default()
+                });
+            }
+            host.set_game_event_firing(Some(EventFiring::new(
+                GameEvent::ServerStopping,
+                f.into(),
+                EventContext::default(),
+            )));
+            let (owner, name, receiver) = if local {
+                (
+                    "net/minecraft/server/level/ServerLevel",
+                    "players",
+                    host.scope_server_level(StdHost::server_level_handle(id)),
+                )
+            } else {
+                (
+                    "net/minecraft/server/players/PlayerList",
+                    "getPlayers",
+                    Value::Host(HostRef::new(HostKind::GameSingleton, "game/player-list")),
+                )
+            };
+            let r = |o: &str, n: &str, d: &str| MethodRef {
+                owner: o.into(),
+                name: n.into(),
+                descriptor: d.into(),
+            };
+            let root = host
+                .invoke_instance(&r(owner, name, "()Ljava/util/List;"), &receiver, &[])
+                .unwrap();
+            let sub = host
+                .invoke_instance(
+                    &r("java/util/List", "subList", "(II)Ljava/util/List;"),
+                    &root,
+                    &[Value::Int(0), Value::Int(len)],
+                )
+                .unwrap();
+            assert_eq!(host.unknown_host_call_count(), 0);
+            for phase in 0..3 {
+                if phase == 1 {
+                    host.begin_server_stopped(None);
+                }
+                if phase == 2 {
+                    host.end_server();
+                }
+                for list in [&root, &sub] {
+                    for &op in ops {
+                        let before = host.unknown_host_call_count();
+                        let result = fixture.jar.invoke_method_with_args(
+                            "demo.Entry",
+                            op,
+                            "(Ljava/util/List;)I",
+                            None,
+                            std::slice::from_ref(list),
+                            &mut host,
+                        );
+                        let delta = host.unknown_host_call_count() - before;
+                        let observed =
+                            format!("{op} local={local} len={len} phase={phase} result={result:?}");
+                        if matches!(op, "store" | "wrapperIdentity" | "unused") {
+                            assert_eq!(delta, 0, "{observed}");
+                            assert_eq!(result.unwrap(), Value::Int(1), "{observed}");
+                        } else if phase != 0 || matches!(op, "ordinary" | "reverse") {
+                            assert_eq!(delta, 1, "{observed}");
+                        } else {
+                            assert_eq!(delta, 0, "{observed}");
+                            let expected = match op {
+                                "copyOf" => len,
+                                "contains" => 1 - len,
+                                "retain" => 1,
+                                _ => 0,
+                            };
+                            assert_eq!(result.unwrap(), Value::Int(expected), "{observed}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ma3_list_equality_in_both_orders_counts() {
+    operand_cases(&["ordinary", "reverse"]);
+}
+#[test]
+fn ma3_static_copy_counts_retired_sources() {
+    operand_cases(&["copyOf"]);
+}
+#[test]
+fn ma3_bulk_operations_count_retired_sources() {
+    operand_cases(&["contains", "remove", "retain"]);
+}
+#[test]
+fn ma3_storing_a_view_preserves_identity() {
+    operand_cases(&["store", "unused"]);
+}
+#[test]
+fn ma3_unmodifiable_list_has_its_own_identity() {
+    operand_cases(&["wrapperIdentity"]);
 }
