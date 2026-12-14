@@ -41,6 +41,32 @@ public class Entry implements net.fabricmc.api.ModInitializer {
     public static java.util.List<?> range(java.util.List<?> list, int from, int to) { return list.subList(from, to); }
     public static java.util.List<?> sync(java.util.List<?> list) { return java.util.Collections.synchronizedList(list); }
     public static Class<?> typeOf(Object value) { return value.getClass(); }
+    public static int keyLength(String key) { return key.length(); }
+    public static boolean keyPrefix(String key, String prefix) { return key.startsWith(prefix); }
+    public static void reverseRange(java.util.List<String> root, boolean sync, int from, int to) {
+        java.util.List<String> parent = sync ? java.util.Collections.synchronizedList(root) : root;
+        java.util.Collections.reverse(parent.subList(from,to));
+    } // reverseRange
+    public static void flip(java.util.List<String> list) { java.util.Collections.reverse(list); }
+    public static void compare(java.util.List<String> list) {
+        java.util.Collections.sort(list, (a,b) -> { throw new IllegalStateException("compared"); });
+    } // compare
+    public static void natural(java.util.List<String> list) { java.util.Collections.sort(list); }
+    public static void replace(java.util.List<String> list) {
+        list.replaceAll(x -> { throw new IllegalStateException("replaced"); });
+    } // replace
+    public static void removeIf(java.util.List<String> list) {
+        list.removeIf(x -> { throw new IllegalStateException("predicate"); });
+    } // removeIf
+    public static void write(java.util.List<String> list) { list.set(0, "modified"); }
+    public static java.util.List<String> mutable(boolean sync) {
+        java.util.List<String> list = new java.util.ArrayList<>();
+        list.add("a");
+        list.add("b");
+        if (sync) list = java.util.Collections.synchronizedList(list);
+        java.util.Collections.reverse(list);
+        return list;
+    } // mutable
     public static boolean badIndex(java.util.List<Object> dst, java.util.Collection<?> p) { return dst.addAll(-1,p); }
     public static int countPlayers(net.minecraft.server.MinecraftServer server) {
         return server.getPlayerList().getPlayerCount();
@@ -1671,4 +1697,326 @@ fn ma3_guava_direct_ranges_preserve_the_shared_list() {
 #[test]
 fn ma3_guava_interpreted_ranges_preserve_the_shared_list() {
     check_guava_views(true);
+}
+
+fn assert_unsupported(answer: &Result<Value, horizon_native_java::NativeError>, what: &str) {
+    assert!(
+        matches!(answer, Err(horizon_native_java::NativeError::UncaughtException{class,..}) if class=="java/lang/UnsupportedOperationException"),
+        "{what}: {answer:?}"
+    );
+}
+
+#[test]
+fn ma3_reverse_preserves_guava_roots_and_slices() {
+    use horizon_native_java::Host;
+    let f = Fixture::build("reverse-guava");
+    let g = Guava {
+        jar: &f.jar,
+        java: true,
+    };
+    let mut failures = vec![];
+    for sync in [false, true] {
+        for (input, from, to) in [
+            (&["a", "b"][..], 0, 2),
+            (&["before", "a", "b", "after"][..], 1, 3),
+            (&["a"][..], 0, 1),
+            (&[][..], 0, 0),
+        ] {
+            let mut h = StdHost::new();
+            let root = Guava::of(&mut h, input);
+            let before = h.mutable_collection_values(&root).unwrap();
+            let answer = f.jar.invoke_method_with_args(
+                "demo.Entry",
+                "reverseRange",
+                "(Ljava/util/List;ZII)V",
+                None,
+                &[
+                    root.clone(),
+                    Value::Int(sync as i32),
+                    Value::Int(from),
+                    Value::Int(to),
+                ],
+                &mut h,
+            );
+            let after = h.mutable_collection_values(&root).unwrap();
+            let expected = if to - from < 2 {
+                matches!(answer, Ok(Value::Void))
+            } else {
+                matches!(&answer,Err(horizon_native_java::NativeError::UncaughtException{class,..}) if class=="java/lang/UnsupportedOperationException")
+            };
+            if !expected || before != after || h.unknown_host_call_count() != 0 {
+                failures.push(format!(
+                    "sync={sync} {input:?} {answer:?} root={after:?} counts={}",
+                    h.unknown_host_call_count()
+                ));
+            }
+            if input.len() == 4 {
+                let parent = if sync {
+                    g.sync(&mut h, &root)
+                } else {
+                    root.clone()
+                };
+                let part = g.range(&mut h, &parent, from, to);
+                let orig = h.mutable_collection_values(&part).unwrap();
+                let flipped = f.jar.invoke_method_with_args(
+                    "demo.Entry",
+                    "flip",
+                    "(Ljava/util/List;)V",
+                    None,
+                    std::slice::from_ref(&part),
+                    &mut h,
+                );
+                let now = h.mutable_collection_values(&part).unwrap();
+                if orig != now {
+                    failures.push(format!("slice changed sync={sync} {now:?}"));
+                } else {
+                    assert_unsupported(&flipped, "held reverse");
+                }
+                assert_eq!(h.mutable_collection_values(&root).unwrap(), before);
+                assert_eq!(h.unknown_host_call_count(), 0);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "reverse Guava: {failures:?}");
+}
+
+#[test]
+fn ma3_guava_sort_refuses_before_comparison() {
+    use horizon_native_java::Host;
+    let f = Fixture::build("guava-sort");
+    let g = Guava {
+        jar: &f.jar,
+        java: true,
+    };
+    for sync in [false, true] {
+        for input in [&["b", "a"][..], &["x"][..], &[][..]] {
+            let mut h = StdHost::new();
+            let root = Guava::of(&mut h, input);
+            let parent = if sync {
+                g.sync(&mut h, &root)
+            } else {
+                root.clone()
+            };
+            let full = g.range(&mut h, &parent, 0, input.len() as i32);
+            let before = h.mutable_collection_values(&root).unwrap();
+            for op in ["compare", "natural"] {
+                let result = f.jar.invoke_method_with_args(
+                    "demo.Entry",
+                    op,
+                    "(Ljava/util/List;)V",
+                    None,
+                    std::slice::from_ref(&full),
+                    &mut h,
+                );
+                assert_eq!(
+                    h.mutable_collection_values(&root).unwrap(),
+                    before,
+                    "sort root sync={sync}"
+                );
+                assert_unsupported(&result, &format!("sort {op} sync={sync}"));
+                assert_eq!(h.unknown_host_call_count(), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn ma3_guava_write_and_mutable_controls() {
+    use horizon_native_java::{Host, MethodRef, NativeError};
+    let f = Fixture::build("guava-writes");
+    let g = Guava {
+        jar: &f.jar,
+        java: true,
+    };
+    for sync in [false, true] {
+        let mut h = StdHost::new();
+        let root = Guava::of(&mut h, &["a", "b"]);
+        let parent = if sync {
+            g.sync(&mut h, &root)
+        } else {
+            root.clone()
+        };
+        let full = g.range(&mut h, &parent, 0, 2);
+        let before = h.mutable_collection_values(&root).unwrap();
+        let result = h.invoke_instance(
+            &MethodRef {
+                owner: "java/util/List".into(),
+                name: "set".into(),
+                descriptor: "(ILjava/lang/Object;)Ljava/lang/Object;".into(),
+            },
+            &full,
+            &[Value::Int(0), Value::Ref(Some("modified".into()))],
+        );
+        assert_unsupported(&result, "direct set");
+        assert_eq!(h.mutable_collection_values(&root).unwrap(), before);
+        for op in ["write", "replace", "removeIf"] {
+            let result = f.jar.invoke_method_with_args(
+                "demo.Entry",
+                op,
+                "(Ljava/util/List;)V",
+                None,
+                std::slice::from_ref(&full),
+                &mut h,
+            );
+            assert_eq!(
+                h.mutable_collection_values(&root).unwrap(),
+                before,
+                "{op} root sync={sync}"
+            );
+            assert_unsupported(&result, op);
+        }
+        let mutable = f
+            .jar
+            .invoke_method_with_args(
+                "demo.Entry",
+                "mutable",
+                "(Z)Ljava/util/List;",
+                None,
+                &[Value::Int(sync as i32)],
+                &mut h,
+            )
+            .unwrap();
+        let sorted = f.jar.invoke_method_with_args(
+            "demo.Entry",
+            "compare",
+            "(Ljava/util/List;)V",
+            None,
+            std::slice::from_ref(&mutable),
+            &mut h,
+        );
+        assert!(
+            matches!(&sorted,Err(NativeError::UncaughtException{class,..}) if class=="java/lang/IllegalStateException"),
+            "mutable comparator {sorted:?}"
+        );
+        assert_eq!(
+            h.mutable_collection_values(&mutable).unwrap(),
+            [Value::Ref(Some("b".into())), Value::Ref(Some("a".into()))]
+        );
+        assert_eq!(h.unknown_host_call_count(), 0);
+        // The static utility lives in the interpreter. A direct host
+        // invocation must at least count and leave the root alone.
+        let reverse = MethodRef {
+            owner: "java/util/Collections".into(),
+            name: "reverse".into(),
+            descriptor: "(Ljava/util/List;)V".into(),
+        };
+        let answer = h.invoke(&reverse, std::slice::from_ref(&full));
+        assert_eq!(answer.unwrap(), Value::Void);
+        assert_eq!(h.counted_unknown_method_calls(&reverse), 1);
+        assert_eq!(h.unknown_host_call_count(), 1);
+        assert_eq!(h.mutable_collection_values(&root).unwrap(), before);
+    }
+}
+
+fn key_calls(java: bool) {
+    use horizon_native_java::{Host, MethodRef};
+    let f = Fixture::build(if java { "key-java" } else { "key-host" });
+    let g = Guava { jar: &f.jar, java };
+    let mut h = StdHost::new();
+    let root = Guava::of(&mut h, &["a", "b"]);
+    let view = g.sync(&mut h, &root);
+    let part = g.range(&mut h, &view, 0, 2);
+    let mut checks = vec![(part, "List", 2), (view, "List", 2), (root, "List", 2)];
+    for (kind, name, arity) in [("Map", "singletonMap", 2), ("Set", "singleton", 1)] {
+        let v = h
+            .invoke(
+                &MethodRef {
+                    owner: "java/util/Collections".into(),
+                    name: name.into(),
+                    descriptor: format!(
+                        "({})Ljava/util/{kind};",
+                        "Ljava/lang/Object;".repeat(arity)
+                    ),
+                },
+                &vec![Value::Ref(Some("x".into())); arity],
+            )
+            .unwrap();
+        let sync = h
+            .invoke(
+                &MethodRef {
+                    owner: "java/util/Collections".into(),
+                    name: format!("synchronized{kind}"),
+                    descriptor: format!("(Ljava/util/{kind};)Ljava/util/{kind};"),
+                },
+                &[v],
+            )
+            .unwrap();
+        checks.push((sync, kind, 1));
+    }
+    let mut failures = vec![];
+    for (handle, kind, size) in checks {
+        let Value::Host(obj) = &handle else {
+            panic!("expected typed view")
+        };
+        let key = obj.key();
+        let text = Value::Ref(Some(key.into()));
+        let prefix = Value::Ref(Some(key.split_once('#').unwrap().0.into()));
+        for (name, method, sig, tail, want) in [
+            (
+                "length",
+                "keyLength",
+                "",
+                vec![],
+                key.encode_utf16().count() as i32,
+            ),
+            (
+                "startsWith",
+                "keyPrefix",
+                "Ljava/lang/String;",
+                vec![prefix],
+                1,
+            ),
+        ] {
+            let result = if java {
+                let mut args = vec![text.clone()];
+                args.extend(tail);
+                f.jar.invoke_method_with_args(
+                    "demo.Entry",
+                    method,
+                    &format!(
+                        "(Ljava/lang/String;{sig}){}",
+                        if name == "length" { "I" } else { "Z" }
+                    ),
+                    None,
+                    &args,
+                    &mut h,
+                )
+            } else {
+                h.invoke_instance(
+                    &MethodRef {
+                        owner: "java/lang/String".into(),
+                        name: name.into(),
+                        descriptor: format!("({sig}){}", if name == "length" { "I" } else { "Z" }),
+                    },
+                    &text,
+                    &tail,
+                )
+            };
+            if !matches!(&result,Ok(Value::Int(n)) if *n==want) {
+                failures.push(format!("{key} {name} expected {want}, got {result:?}"));
+            }
+        }
+        let actual = h
+            .invoke_instance(
+                &MethodRef {
+                    owner: format!("java/util/{kind}"),
+                    name: "size".into(),
+                    descriptor: "()I".into(),
+                },
+                &handle,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(actual, Value::Int(size), "typed {kind}");
+    }
+    assert!(failures.is_empty(), "key text java={java}: {failures:?}");
+    assert_eq!(h.unknown_host_call_count(), 0);
+}
+#[test]
+fn ma3_synchronized_key_direct_string() {
+    key_calls(false);
+}
+#[test]
+fn ma3_synchronized_key_interpreted_string() {
+    key_calls(true);
 }

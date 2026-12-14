@@ -106,7 +106,9 @@ impl StdHost {
 
     /// The wrapped collection when `receiver` is a synchronized view.
     pub(crate) fn synchronized_receiver(&self, receiver: &Value) -> Option<Value> {
-        let marker = expect_ref(receiver)?;
+        // List, set and map wrappers are typed collection objects. The
+        // same text in a Java String must retain String dispatch.
+        let marker = crate::runtime::jar_object::object_key(receiver)?;
         self.synchronized_views.get(marker).cloned()
     }
 }
