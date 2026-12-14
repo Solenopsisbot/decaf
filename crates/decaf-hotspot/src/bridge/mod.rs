@@ -7651,6 +7651,25 @@ mod upcall_allocation_floor_tests {
                         "model {model:?} resolves to live JVM object {java:?}"
                     );
                     assert_ne!(number(&java), number(&model));
+                    // Simulate the reaper dropping the handle. A model can retain just
+                    // its key, but encoding that key must never mint a replacement.
+                    let id = s.handles.id(&java).unwrap();
+                    let released = s.handles.remove(id).unwrap();
+                    s.backend.host().release(&released);
+                    s.handle_released(id);
+                    let Value::Host(handle) = released else {
+                        unreachable!()
+                    };
+                    let rebuilt = Value::Host(HostRef::new(HostKind::JarObject, handle.key()));
+                    assert!(matches!(
+                        s.encode_value(env, rebuilt, "Lnet/minecraft/world/item/Item$Properties;"),
+                        Err(Fail::Refuse(reason)) if reason == "Java-origin object is no longer live"
+                    ));
+                    assert!(s.handles.id(&java).is_none());
+                    let next = s
+                        .java_object("net/minecraft/world/item/Item$Properties")
+                        .unwrap();
+                    assert!(number(&next) > number(&model));
                 });
                 return Ok(());
             }
@@ -7684,6 +7703,8 @@ mod upcall_allocation_floor_tests {
             };
             let first = make();
             let second = make();
+            assert!(!first.is_null(), "first builder was null");
+            assert!(!second.is_null(), "second builder was null");
             assert!(!env.is_same_object(&first, &second).unwrap());
             let same = env
                 .call_method(
