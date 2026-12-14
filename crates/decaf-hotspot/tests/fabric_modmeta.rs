@@ -1868,6 +1868,7 @@ fn parent_library_property_readers_follow_overlay_and_launch_key_policy() {
 import com.google.common.base.StandardSystemProperty;
 import com.google.gson.reflect.TypeToken;
 import io.netty.util.internal.SystemPropertyUtil;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import org.apache.commons.lang3.SystemProperties;
@@ -1878,6 +1879,12 @@ import org.slf4j.helpers.Util;
 
 public final class LibPropsProbe {
     public static Object kept;
+
+    /** A mod value whose equals answers true for "v": ConcurrentHashMap runs it on remove(k, v). */
+    static final class ModValue {
+        @Override public boolean equals(Object o) { return "v".equals(o); }
+        @Override public int hashCode() { return "v".hashCode(); }
+    }
 
     static void check(boolean cond, String msg) {
         if (!cond) throw new AssertionError(msg);
@@ -1898,14 +1905,14 @@ public final class LibPropsProbe {
         check(Objects.equals(osArch, SystemPropertyUtil.get("os.arch")), "netty os.arch");
         check(Objects.equals(osArch, SystemPropertyUtil.get("os.arch", "")), "netty os.arch default");
         check(Objects.equals(osArch, Util.safeGetSystemProperty("os.arch")), "slf4j os.arch");
-        // Indirect toString/concat on (a) intrinsic StandardSystemProperty passes cleanly;
-        // .key() on a (b) constant is pure metadata and passes cleanly.
+        // Indirect toString/concat on (a) intrinsic StandardSystemProperty passes cleanly.
+        // (A (b) constant such as USER_DIR is never handed to mod code, even for .key():
+        // see guavaUserDirKeyCounted.)
         String expectedOsArchEntry = "os.arch=" + osArch;
         check(expectedOsArchEntry.equals("" + StandardSystemProperty.OS_ARCH), "guava concat os.arch");
         check(expectedOsArchEntry.equals(String.valueOf(StandardSystemProperty.OS_ARCH)), "guava valueOf os.arch");
         check(expectedOsArchEntry.equals(new StringBuilder().append(StandardSystemProperty.OS_ARCH).toString()), "guava sb os.arch");
         check(expectedOsArchEntry.equals(((Object) StandardSystemProperty.OS_ARCH).toString()), "guava obj toString os.arch");
-        check("user.dir".equals(StandardSystemProperty.USER_DIR.key()), "guava user.dir key");
         // Gson TypeToken (fixed-literal (c) key gson.allowCapturingTypeVariables) stays uncounted.
         check(new TypeToken<List<String>>() {}.getRawType() == List.class, "gson TypeToken");
 
@@ -2034,6 +2041,53 @@ public final class LibPropsProbe {
     public static void lang3DurationUtilsPropCounted() {
         kept = DurationUtils.getMillis("java.class.path", 0L);
     }
+    // calls-r4 re-read: a (b) StandardSystemProperty constant is counted where mod code takes
+    // it, so no JDK toString path (String.format, Arrays.toString, collections) can leak it.
+    public static void guavaUserDirKeyCounted() { kept = StandardSystemProperty.USER_DIR.key(); }
+    public static void guavaFormatUserDirCounted() {
+        kept = String.format("%s", StandardSystemProperty.USER_DIR);
+    }
+    public static void guavaListOfClassPathCounted() {
+        kept = List.of(StandardSystemProperty.JAVA_CLASS_PATH).toString();
+    }
+    public static void guavaValuesArraysToStringCounted() {
+        kept = Arrays.toString(StandardSystemProperty.values());
+    }
+    public static void guavaValueOfUserDirCounted() {
+        kept = StandardSystemProperty.valueOf("USER_DIR").toString();
+    }
+    public static void guavaTmpdirConstantCounted() { kept = StandardSystemProperty.JAVA_IO_TMPDIR.value(); }
+    public static void guavaUserDirReflectCounted() throws Exception {
+        kept = StandardSystemProperty.class.getField("USER_DIR").get(null).toString();
+    }
+    // Residual door (reflective enumeration, docs/hotspot/sandbox.md): the toString-site check
+    // still counts a (b) constant that reaches a concatenation.
+    public static void guavaReflectiveConstantConcatCounted() {
+        for (StandardSystemProperty c : StandardSystemProperty.class.getEnumConstants()) {
+            if (((Enum<?>) c).name().equals("USER_DIR")) kept = "" + c;
+        }
+    }
+    // calls-r4 re-read, (a) audit: environment-dependent keys are (b3).
+    public static void userLanguageCounted() { kept = System.getProperty("user.language"); }
+    public static void nativeEncodingCounted() { kept = System.getProperty("native.encoding"); }
+    public static void tmpdirCounted() { kept = System.getProperty("java.io.tmpdir"); }
+    public static void lang3UserLanguageFieldCounted() { kept = SystemUtils.USER_LANGUAGE; }
+    // calls-r4 re-read: CHM's remove(k, v) runs the caller value's equals (mod code).
+    public static void propsRemoveModEqualsCounted() {
+        System.setProperty("mymod.chm", "v");
+        kept = System.getProperties().remove("mymod.chm", new ModValue());
+    }
+    // calls-r4 re-read, stock-launch condition 4: the (b1)/(b2) answers are a dedicated
+    // server's. On the server they are exact; on a client launch each one counts.
+    public static void serverStockModel() {
+        check(System.getProperty("fabric.development") == null, "server fabric.development");
+        check(System.getProperty("FabricMcEmu") == null, "server FabricMcEmu");
+        check("/horizon/game".equals(System.getProperty("user.dir")), "server user.dir");
+        check("true".equals(System.getProperty("log4j2.formatMsgNoLookups")), "server formatMsgNoLookups");
+    }
+    public static void clientFabricDevelopmentCounted() { kept = System.getProperty("fabric.development"); }
+    public static void clientUserDirCounted() { kept = System.getProperty("user.dir"); }
+    public static void clientMcEmuCounted() { kept = System.getProperty("FabricMcEmu"); }
 }
 "#,
     )
@@ -2041,6 +2095,7 @@ public final class LibPropsProbe {
     let classes = work.0.join("classes");
     javac(&["-cp", &cp], &[src.join("LibPropsProbe.java")], &classes);
     let bytes = fs::read(classes.join("libprops/LibPropsProbe.class")).unwrap();
+    let mod_value = fs::read(classes.join("libprops/LibPropsProbe$ModValue.class")).unwrap();
 
     let make_jar = |name: &str| {
         let path = work.0.join(format!("libprops-{name}.jar"));
@@ -2052,6 +2107,7 @@ public final class LibPropsProbe {
             jar(&[
                 ("fabric.mod.json", meta.into_bytes()),
                 ("libprops/LibPropsProbe.class", bytes.clone()),
+                ("libprops/LibPropsProbe$ModValue.class", mod_value.clone()),
             ]),
         )
         .unwrap();
@@ -2074,11 +2130,11 @@ public final class LibPropsProbe {
     for (entry, expected_key) in [
         (
             "guavaClassPathCounted",
-            "com/google/common/base/StandardSystemProperty#value()Ljava/lang/String;",
+            "com/google/common/base/StandardSystemProperty#JAVA_CLASS_PATHLcom/google/common/base/StandardSystemProperty;",
         ),
         (
             "guavaUserDirCounted",
-            "com/google/common/base/StandardSystemProperty#value()Ljava/lang/String;",
+            "com/google/common/base/StandardSystemProperty#USER_DIRLcom/google/common/base/StandardSystemProperty;",
         ),
         (
             "lang3UserDirFieldCounted",
@@ -2166,27 +2222,67 @@ public final class LibPropsProbe {
         ),
         (
             "guavaConcatUserDirCounted",
-            "com/google/common/base/StandardSystemProperty#toString()Ljava/lang/String;",
+            "com/google/common/base/StandardSystemProperty#USER_DIRLcom/google/common/base/StandardSystemProperty;",
         ),
         (
             "guavaValueOfClassPathCounted",
-            "com/google/common/base/StandardSystemProperty#toString()Ljava/lang/String;",
+            "com/google/common/base/StandardSystemProperty#JAVA_CLASS_PATHLcom/google/common/base/StandardSystemProperty;",
         ),
         (
             "guavaStringBuilderUserDirCounted",
-            "com/google/common/base/StandardSystemProperty#toString()Ljava/lang/String;",
+            "com/google/common/base/StandardSystemProperty#USER_DIRLcom/google/common/base/StandardSystemProperty;",
         ),
         (
             "guavaObjectToStringUserDirCounted",
-            "com/google/common/base/StandardSystemProperty#toString()Ljava/lang/String;",
+            "com/google/common/base/StandardSystemProperty#USER_DIRLcom/google/common/base/StandardSystemProperty;",
         ),
         (
             "guavaObjectsToStringClassPathCounted",
-            "com/google/common/base/StandardSystemProperty#toString()Ljava/lang/String;",
+            "com/google/common/base/StandardSystemProperty#JAVA_CLASS_PATHLcom/google/common/base/StandardSystemProperty;",
         ),
         (
             "lang3DurationUtilsPropCounted",
             "org/apache/commons/lang3/time/DurationUtils#getMillis(Ljava/lang/String;J)Ljava/time/Duration;",
+        ),
+        (
+            "guavaUserDirKeyCounted",
+            "com/google/common/base/StandardSystemProperty#USER_DIRLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "guavaFormatUserDirCounted",
+            "com/google/common/base/StandardSystemProperty#USER_DIRLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "guavaListOfClassPathCounted",
+            "com/google/common/base/StandardSystemProperty#JAVA_CLASS_PATHLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "guavaTmpdirConstantCounted",
+            "com/google/common/base/StandardSystemProperty#JAVA_IO_TMPDIRLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "guavaUserDirReflectCounted",
+            "java/lang/reflect/Field#get(Ljava/lang/Object;)Ljava/lang/Object;",
+        ),
+        (
+            "guavaReflectiveConstantConcatCounted",
+            "com/google/common/base/StandardSystemProperty#toString()Ljava/lang/String;",
+        ),
+        (
+            "userLanguageCounted",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "nativeEncodingCounted",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "tmpdirCounted",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "lang3UserLanguageFieldCounted",
+            "org/apache/commons/lang3/SystemUtils#USER_LANGUAGELjava/lang/String;",
         ),
     ] {
         let j = make_jar(entry);
@@ -2195,6 +2291,52 @@ public final class LibPropsProbe {
         assert!(
             counted(&rep).contains_key(expected_key),
             "{entry}: expected {expected_key} in {:?}",
+            counted(&rep)
+        );
+    }
+
+    // Counted calls whose placeholder the probe never uses: not ran-clean, and the count is
+    // the member's. (values()/valueOf hand over (b) constants; remove(k, v) would run the
+    // mod value's equals under ConcurrentHashMap.)
+    for (entry, expected_key) in [
+        (
+            "guavaValuesArraysToStringCounted",
+            "com/google/common/base/StandardSystemProperty#values()[Lcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "guavaValueOfUserDirCounted",
+            "com/google/common/base/StandardSystemProperty#valueOf(Ljava/lang/String;)Lcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "propsRemoveModEqualsCounted",
+            "java/util/Properties#remove(Ljava/lang/Object;Ljava/lang/Object;)Z",
+        ),
+    ] {
+        let j = make_jar(entry);
+        let rep = launch(&inputs, "main", &[j]);
+        assert_ne!(rep["verdict"], "ran-clean", "{entry}: {rep}");
+        assert!(
+            counted(&rep).contains_key(expected_key),
+            "{entry}: expected {expected_key} in {:?}",
+            counted(&rep)
+        );
+    }
+
+    // Stock-launch condition 4: exact on the dedicated server, counted on a client launch.
+    let server = launch(&inputs, "main", &[make_jar("serverStockModel")]);
+    assert_eq!(server["verdict"], "ran-clean", "{server}");
+    assert_eq!(counted(&server), BTreeMap::new(), "{server}");
+    for entry in [
+        "clientFabricDevelopmentCounted",
+        "clientUserDirCounted",
+        "clientMcEmuCounted",
+    ] {
+        let rep = launch(&inputs, "main-client", &[make_jar(entry)]);
+        assert_eq!(rep["verdict"], "refused", "{entry}: {rep}");
+        assert!(
+            counted(&rep)
+                .contains_key("java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;"),
+            "{entry}: {:?}",
             counted(&rep)
         );
     }
@@ -2610,7 +2752,7 @@ public final class UserDirProbe {
         ),
         (
             "guavaUserDirCounted",
-            "com/google/common/base/StandardSystemProperty#value()Ljava/lang/String;",
+            "com/google/common/base/StandardSystemProperty#USER_DIRLcom/google/common/base/StandardSystemProperty;",
         ),
         (
             "lang3UserDirCounted",

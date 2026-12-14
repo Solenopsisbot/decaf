@@ -312,7 +312,18 @@ public final class Boundary {
      * field on a parent-loaded library (e.g. {@code org.apache.commons.lang3.SystemUtils#USER_DIR}).
      */
     public static Object countedField(String owner, String name, String desc) {
+        // The declared type, so a type that cannot have a placeholder (a final enum such as
+        // Guava's StandardSystemProperty) refuses at the read instead of failing Rewrite's
+        // checkcast with a ClassCastException the mod could catch.
         Class<?> result = desc.equals("Ljava/lang/String;") ? String.class : Object.class;
+        if (desc.startsWith("L") && !desc.equals("Ljava/lang/String;")) {
+            try {
+                result = Class.forName(desc.substring(1, desc.length() - 1).replace('/', '.'), false,
+                        Boundary.class.getClassLoader());
+            } catch (ClassNotFoundException | LinkageError e) {
+                result = Object.class;
+            }
+        }
         return counted(owner, name, desc, result);
     }
 
@@ -1324,6 +1335,12 @@ public final class Boundary {
             if (ownerName.equals("org/apache/commons/lang3/SystemUtils")
                     && LibraryPolicy.library(ownerName)
                     && LibraryPolicy.isCountedSystemUtilsField(name)) {
+                return Action.COUNT;
+            }
+            if (ownerName.equals("com/google/common/base/StandardSystemProperty")
+                    && LibraryPolicy.library(ownerName)
+                    && field.getType() == owner
+                    && LibraryPolicy.isCountedStandardSystemPropertyField(name)) {
                 return Action.COUNT;
             }
             if (!Policy.internal(ownerName) && !(owner == System.class && consoleField(name))) {

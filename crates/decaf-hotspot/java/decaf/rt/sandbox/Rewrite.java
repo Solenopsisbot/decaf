@@ -898,10 +898,16 @@ public final class Rewrite {
     }
 
     private static boolean countedLibraryField(FieldInstruction f) {
-        return f.opcode() == Opcode.GETSTATIC
-                && f.owner().asInternalName().equals("org/apache/commons/lang3/SystemUtils")
-                && LibraryPolicy.library("org/apache/commons/lang3/SystemUtils")
-                && LibraryPolicy.isCountedSystemUtilsField(f.name().stringValue());
+        if (f.opcode() != Opcode.GETSTATIC) return false;
+        String owner = f.owner().asInternalName();
+        return switch (owner) {
+            case "org/apache/commons/lang3/SystemUtils" -> LibraryPolicy.library(owner)
+                    && LibraryPolicy.isCountedSystemUtilsField(f.name().stringValue());
+            case "com/google/common/base/StandardSystemProperty" -> LibraryPolicy.library(owner)
+                    && f.type().equalsString("Lcom/google/common/base/StandardSystemProperty;")
+                    && LibraryPolicy.isCountedStandardSystemPropertyField(f.name().stringValue());
+            default -> false;
+        };
     }
 
     private static boolean unsafeConstant(ConstantDesc value) {

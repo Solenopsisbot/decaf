@@ -306,7 +306,10 @@ final class LibraryPolicy {
         return switch (owner) {
             case "com/google/common/base/StandardSystemProperty" ->
                     (name.equals("value") || name.equals("toString")) && type.equals("()Ljava/lang/String;")
-                            ? Action.GUARD : null;
+                            ? Action.GUARD
+                    // Both hand over constants whose key may be (b): see isCountedStandardSystemPropertyField.
+                    : name.equals("values") || name.equals("valueOf") ? Action.COUNT
+                    : null;
             case "org/apache/commons/lang3/SystemUtils" -> switch (name) {
                 case "getUserDir", "getUserDirPath", "isJavaAwtHeadless",
                         "getEnvironmentVariable", "getHostName" -> Action.COUNT;
@@ -352,14 +355,34 @@ final class LibraryPolicy {
      * and {@code Boundary.memberAction} counts reflective {@code Field#get} on them.
      */
     static boolean isCountedSystemUtilsField(String fieldName) {
+        // calls-r4 re-read: derived from the field's key, so a reclassified key (the M1 and
+        // environment moves out of (a)) can never leave a stale hand-written list behind. Every
+        // String constant of SystemUtils 3.20.0 caches System.getProperty(key) at <clinit>, read
+        // from Decaf's host JVM: only an (a) intrinsic key's host value is the launch's.
+        if (fieldName.endsWith("_KEY")) return false; // USER_HOME_KEY = "user.home" etc.: the name
+        return !SystemProperties.isIntrinsic(systemUtilsKey(fieldName));
+    }
+
+    /** The property key a {@code SystemUtils} String constant caches (3.20.0's own spelling). */
+    private static String systemUtilsKey(String fieldName) {
         return switch (fieldName) {
-            case "USER_DIR", "USER_TIMEZONE", "JAVA_CLASS_PATH", "JAVA_LIBRARY_PATH",
-                    "JAVA_VM_INFO", "JAVA_AWT_HEADLESS", "JAVA_AWT_FONTS",
-                    "JAVA_AWT_GRAPHICSENV", "JAVA_AWT_PRINTERJOB", "AWT_TOOLKIT",
-                    "JAVA_COMPILER", "JAVA_ENDORSED_DIRS", "JAVA_EXT_DIRS",
-                    "JAVA_UTIL_PREFS_PREFERENCES_FACTORY" -> true;
-            default -> false;
+            case "AWT_TOOLKIT" -> "awt.toolkit";
+            case "JAVA_UTIL_PREFS_PREFERENCES_FACTORY" -> "java.util.prefs.PreferencesFactory";
+            default -> fieldName.toLowerCase(java.util.Locale.ROOT).replace('_', '.');
         };
+    }
+
+    /**
+     * calls-r4 re-read (M2 follow-up): Guava {@code StandardSystemProperty} constants whose key is
+     * not (a) intrinsic. A constant's {@code toString()} is {@code key + "=" + value()} read from
+     * the host JVM, and any JDK code reaching it ({@code String.format("%s", c)},
+     * {@code Arrays.toString(values())}, {@code List.of(c).toString()}) leaks the host's value with
+     * no call of the mod's to guard. So the constant itself is never handed to mod code:
+     * {@code Rewrite} counts {@code GETSTATIC} on these, {@code Boundary.memberAction} the
+     * reflective read, and {@link #libraryPropertyAction} {@code values()}/{@code valueOf}.
+     */
+    static boolean isCountedStandardSystemPropertyField(String fieldName) {
+        return !SystemProperties.isIntrinsic(fieldName.toLowerCase(java.util.Locale.ROOT).replace('_', '.'));
     }
 
     /**

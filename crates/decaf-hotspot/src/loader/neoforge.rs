@@ -118,6 +118,17 @@ pub fn run(
             &[JValue::Object(&jjars), JValue::Object(&jfacts)],
         )
         .map_err(|_| java_error(env))?;
+        // Stock-launch condition 4: the (b1)/(b2) system property tables model a Fabric
+        // dedicated server. FML's launcher sets its own properties, so here they all count
+        // (docs/hotspot/sandbox.md, "System properties").
+        let model = env.new_string("neoforge").map_err(|e| e.to_string())?;
+        env.call_static_method(
+            "decaf/rt/sandbox/SystemProperties",
+            "useLaunchModel",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&model)],
+        )
+        .map_err(|_| java_error(env))?;
 
         let (ran, phases) = load(env, &jar, &entrypoints, server)?;
         let entry_ms = crate::ms(t);

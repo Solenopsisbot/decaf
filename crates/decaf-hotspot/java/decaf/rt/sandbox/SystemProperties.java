@@ -63,6 +63,17 @@ public final class SystemProperties {
      */
     private static final Map<String, Object> HOST_ORIGINALS = new HashMap<>();
     private static volatile boolean dirty;
+    /**
+     * calls-r4 re-read (stock-launch condition 4, "apply it per side"): whether this launch is
+     * the one the (b1)/(b2) tables describe, a stock Fabric 0.20.1 <em>dedicated server</em>.
+     * {@code Entrypoints.open} sets it from the launch's side and the NeoForge launcher clears it
+     * ({@link #useLaunchModel}). Off, every (b1)/(b2) key is (b3) counted: a client launch's
+     * launcher passes its own {@code -D}s (the vanilla launcher's Fabric profile sets
+     * {@code FabricMcEmu}, and its working directory is the launcher's choice), and a NeoForge
+     * launch runs FML's launcher, not Fabric's. {@link #reset()} restores the default, the
+     * dedicated-server model, which plain-jar ({@code Driver.open}) runs keep.
+     */
+    private static volatile boolean stockFabricServer = true;
 
     /**
      * (a) JVM- and machine-intrinsic keys. Mods run inside Decaf's embedded HotSpot JVM on this
@@ -74,6 +85,15 @@ public final class SystemProperties {
      * ({@code stdout.encoding}, {@code stderr.encoding}, {@code stdin.encoding}), or lazy
      * initialization/environment mutation ({@code user.timezone}) are NOT here and stay (b3)
      * launch-counted.
+     *
+     * <p>calls-r4 re-read (the coordinator's (a) test: does the value depend on anything but the
+     * JDK build and the machine?): the default locale ({@code user.language}, {@code user.country},
+     * {@code user.script}, {@code user.variant}) and {@code sun.jnu.encoding} /
+     * {@code native.encoding} come from the process environment on Unix ({@code LC_ALL},
+     * {@code LC_CTYPE}, {@code LANG}); {@code java.io.tmpdir} comes from {@code TMP}/{@code TEMP}
+     * on Windows; {@code user.region} is only ever a {@code -D} input. The embedded JVM's
+     * environment is the game process's, not the server's, and the parity board pins
+     * {@code -Duser.language}/{@code -Duser.country} on it. All of them are (b3).
      */
     private static final Set<String> INTRINSIC_EXACT = Set.of(
             // OS / hardware / CPU / endianness (machine-intrinsic)
@@ -83,7 +103,6 @@ public final class SystemProperties {
             "sun.arch.data.model",                  // Embedded JVM address width ("64")
             "sun.cpu.endian",                       // Host CPU byte order ("little" / "big")
             "sun.io.unicode.encoding",              // Platform UTF-16 endianness
-            "sun.jnu.encoding",                     // Platform path/filename encoding
             // Embedded HotSpot JVM identity, specification, and home (same JAVA_HOME premise)
             "java.version",                         // Embedded HotSpot feature/update version (e.g. 25.0.5)
             "java.version.date",                    // Release date of embedded HotSpot
@@ -107,19 +126,12 @@ public final class SystemProperties {
             "java.home",                            // Embedded JDK installation directory
             // Default encodings, temp dir, and platform separators
             "file.encoding",                        // Default charset name ("UTF-8" per JEP 400)
-            "native.encoding",                      // Host OS native charset name
             "file.separator",                       // Platform path component separator ("/" or "\\")
             "path.separator",                       // Platform classpath entry separator (":" or ";")
             "line.separator",                       // Platform line terminator ("\n" or "\r\n")
-            "java.io.tmpdir",                       // OS default temporary directory
-            // Host user account and default locale (user.timezone and *.format/*.display stay b3)
+            // Host user account (getpwuid on Unix, the account on Windows)
             "user.name",                            // Host OS user account name
-            "user.home",                            // Host OS user home directory
-            "user.language",                        // Host default locale language
-            "user.country",                         // Host default locale country
-            "user.region",                          // Optional host default locale region
-            "user.variant",                         // Optional host default locale variant
-            "user.script");                         // Optional host default locale script
+            "user.home");                           // Host OS user home directory
 
     /**
      * (b1) Stock Fabric 0.20.1 dedicated-server fixed keys: unconditionally set to fixed
@@ -159,6 +171,16 @@ public final class SystemProperties {
             "stderr.encoding",
             "stdin.encoding",
             "user.timezone",
+            // Environment-dependent (calls-r4 re-read); the prefixes would catch all but
+            // native.encoding, listed together so the reason sits in one place.
+            "user.language",
+            "user.country",
+            "user.region",
+            "user.variant",
+            "user.script",
+            "sun.jnu.encoding",
+            "native.encoding",
+            "java.io.tmpdir",
             // MC 26.3 26.3.json / JNA natives (also covered by "jna.")
             "jna.tmpdir",
             // MC 26.3 26.3.json / LWJGL natives (also covered by "org.lwjgl.")
@@ -217,7 +239,11 @@ public final class SystemProperties {
             // server-26.3.jar net.minecraft.util.Util#getMaxThreads reads only; 0 setProperty calls
             "max.bg.threads",
             // fabric-loader-0.20.1.jar BundlerProcessor clears via System.clearProperty in finally
-            "bundlerMainClass");
+            "bundlerMainClass",
+            // Set only by the vanilla launcher's Fabric client profile
+            // (-DFabricMcEmu= net.minecraft.client.main.Main); fabric-server-mc.26.3-loader.0.20.1-
+            // launcher.1.1.2.jar's ServerLauncher sets only fabric.gameJarPath. Client: counted.
+            "FabricMcEmu");
 
     /**
      * (b2) Explicit Fabric &amp; Sponge Mixin namespaces verified via {@code javap} across
@@ -241,26 +267,48 @@ public final class SystemProperties {
         return key != null && INTRINSIC_EXACT.contains(key);
     }
 
+    /**
+     * Select the launch the (b1)/(b2) tables apply to: {@code "fabric-server"} (the default) or
+     * anything else ({@code "fabric-client"}, {@code "neoforge"}), which counts every (b1)/(b2)
+     * key. Called once per launch, after {@link #reset()}.
+     */
+    public static void useLaunchModel(String model) {
+        stockFabricServer = "fabric-server".equals(model);
+    }
+
+    /** The (b1) value of {@code key} in this launch's model, or null when it has none. */
+    private static String stockFixed(String key) {
+        return stockFabricServer ? STOCK_FIXED.get(key) : null;
+    }
+
     /** (b1) True iff {@code key} has a fixed constant value on a stock Fabric 0.20.1 server launch. */
     static boolean isStockFixed(String key) {
-        return key != null && STOCK_FIXED.containsKey(key);
+        return key != null && stockFabricServer && STOCK_FIXED.containsKey(key);
     }
 
     /** (b3) True iff {@code key} is launch-/host-dependent or JVM-cached (reads and writes both count). */
     static boolean isLaunchCounted(String key) {
-        if (key == null || INTRINSIC_EXACT.contains(key) || STOCK_FIXED.containsKey(key)) return false;
+        if (key == null || INTRINSIC_EXACT.contains(key)) return false;
+        if (STOCK_FIXED.containsKey(key)) return !stockFabricServer;
         if (LAUNCH_COUNTED_EXACT.contains(key)) return true;
         for (String prefix : LAUNCH_COUNTED_PREFIXES) {
             if (key.startsWith(prefix)) return true;
         }
-        return false;
+        // Off the dedicated-server model, the (b2) keys have no verified value: counted.
+        return !stockFabricServer && stockUnsetShape(key);
     }
 
     /** (b2) True iff {@code key} is verified unset ({@code null}) on a stock Fabric 0.20.1 server launch. */
     static boolean isStockUnset(String key) {
-        if (key == null || INTRINSIC_EXACT.contains(key) || STOCK_FIXED.containsKey(key) || isLaunchCounted(key)) {
+        if (key == null || !stockFabricServer || INTRINSIC_EXACT.contains(key) || STOCK_FIXED.containsKey(key)
+                || isLaunchCounted(key)) {
             return false;
         }
+        return stockUnsetShape(key);
+    }
+
+    /** Whether {@code key} is on the (b2) lists, regardless of the launch model. */
+    private static boolean stockUnsetShape(String key) {
         if (STOCK_UNSET_EXACT.contains(key)) return true;
         for (String prefix : STOCK_UNSET_PREFIXES) {
             if (key.startsWith(prefix)) return true;
@@ -345,7 +393,7 @@ public final class SystemProperties {
         if (isLaunchCounted(key)) {
             return new OverlayLookup(OverlayStatus.UNKNOWN, null);
         }
-        String fixed = STOCK_FIXED.get(key);
+        String fixed = stockFixed(key);
         if (fixed != null) {
             return new OverlayLookup(OverlayStatus.SET, fixed);
         }
@@ -376,7 +424,7 @@ public final class SystemProperties {
                     ? new OverlayLookup(OverlayStatus.UNSET, null)
                     : new OverlayLookup(OverlayStatus.SET, val);
         }
-        String fixed = STOCK_FIXED.get(key);
+        String fixed = stockFixed(key);
         if (fixed != null) {
             return new OverlayLookup(OverlayStatus.SET, fixed);
         }
@@ -436,6 +484,7 @@ public final class SystemProperties {
      * {@code Bridge.shutdown}).
      */
     public static void reset() {
+        stockFabricServer = true;
         List<State> active;
         synchronized (STATES) {
             if (!dirty && STATES.isEmpty()) return;
@@ -656,7 +705,7 @@ public final class SystemProperties {
         if (isIntrinsic(key)) {
             return state.intrinsicSnapshot.get(key);
         }
-        String fixed = STOCK_FIXED.get(key);
+        String fixed = stockFixed(key);
         if (fixed != null) {
             return fixed;
         }
@@ -714,8 +763,10 @@ public final class SystemProperties {
             for (Map.Entry<String, String> entry : intrinsic.entrySet()) {
                 super.put(entry.getKey(), entry.getValue());
             }
-            for (Map.Entry<String, String> entry : STOCK_FIXED.entrySet()) {
-                super.put(entry.getKey(), entry.getValue());
+            if (stockFabricServer) {
+                for (Map.Entry<String, String> entry : STOCK_FIXED.entrySet()) {
+                    super.put(entry.getKey(), entry.getValue());
+                }
             }
             for (int i = 0; i + 1 < modEntries.length; i += 2) {
                 super.put(modEntries[i], modEntries[i + 1]);
@@ -887,9 +938,12 @@ public final class SystemProperties {
                             "(Ljava/lang/Object;Ljava/lang/Object;)Z", boolean.class);
                 }
                 if (!(value instanceof String v)) {
-                    // OverlayProperties stores only String values; String.equals(nonString) is false
-                    // without ever invoking mod equals/hashCode.
-                    return false;
+                    // ConcurrentHashMap#replaceNode tests `cv.equals(ev)` with the caller's value
+                    // as the receiver, so the real JDK runs the mod's equals here and may answer
+                    // true. Decaf never runs mod code under its lock: counted instead.
+                    if (!isDetached()) state.taintKey(key);
+                    return (boolean) Boundary.counted("java/util/Properties", "remove",
+                            "(Ljava/lang/Object;Ljava/lang/Object;)Z", boolean.class);
                 }
                 String k = (String) key;
                 boolean removed = super.remove(k, v);
@@ -921,7 +975,10 @@ public final class SystemProperties {
                             "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z", boolean.class);
                 }
                 if (!(oldValue instanceof String ov)) {
-                    return false;
+                    // As remove(Object, Object): CHM runs `oldValue.equals(current)`, mod code.
+                    if (!isDetached()) state.taintKey(key);
+                    return (boolean) Boundary.counted("java/util/Properties", "replace",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z", boolean.class);
                 }
                 String k = (String) key;
                 String nv = (String) newValue;
@@ -1461,7 +1518,12 @@ public final class SystemProperties {
                         return (boolean) Boundary.counted("java/util/Set", "contains",
                                 "(Ljava/lang/Object;)Z", boolean.class);
                     }
-                    if (!(v instanceof String vs)) return false;
+                    // CHM EntrySetView#contains runs `v.equals(current)` (the entry's value,
+                    // mod code) once the key is present: counted for a non-String value.
+                    if (!(v instanceof String vs)) {
+                        return (boolean) Boundary.counted("java/util/Set", "contains",
+                                "(Ljava/lang/Object;)Z", boolean.class);
+                    }
                     Object cur = OverlayProperties.super.get((String) k);
                     return cur instanceof String cs && cs.equals(vs);
                 }
@@ -1477,7 +1539,12 @@ public final class SystemProperties {
                         return (boolean) Boundary.counted("java/util/Set", "remove",
                                 "(Ljava/lang/Object;)Z", boolean.class);
                     }
-                    if (!(v instanceof String vs)) return false;
+                    if (!(v instanceof String vs)) {
+                        // CHM EntrySetView#remove is map.remove(k, v): mod equals, as above.
+                        if (!isDetached()) state.taintKey(k);
+                        return (boolean) Boundary.counted("java/util/Set", "remove",
+                                "(Ljava/lang/Object;)Z", boolean.class);
+                    }
                     String ks = (String) k;
                     boolean removed = OverlayProperties.super.remove(ks, vs);
                     if (removed && !isDetached()) writeThroughRemove(ks);

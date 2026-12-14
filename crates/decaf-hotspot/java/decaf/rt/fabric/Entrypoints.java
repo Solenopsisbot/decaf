@@ -68,6 +68,9 @@ public final class Entrypoints {
             declarations[i] = new Declaration(rows[n], rows[n + 1], rows[n + 2], rows[n + 3], rows[n + 4], rows[n + 5]);
         }
         resetLaunchState();
+        // Stock-launch condition 4: the (b1)/(b2) property tables model a dedicated server only.
+        decaf.rt.sandbox.SystemProperties.useLaunchModel(
+                "SERVER".equals(side) ? "fabric-server" : "fabric-client");
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
                 pluginCounted, side, mixinRows);
         decaf.rt.DfuCodecs.resetSession();
