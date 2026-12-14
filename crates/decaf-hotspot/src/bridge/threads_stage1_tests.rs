@@ -132,6 +132,7 @@ public final class IdentityMod {
     public static long callGetId() { return Thread.currentThread().getId(); }
     public static long callThreadId() { return Thread.currentThread().threadId(); }
     public static long callJulLongThreadId() { return new LogRecord(Level.INFO, "hi").getLongThreadID(); }
+    public static int callJulThreadId() { return new LogRecord(Level.INFO, "hi").getThreadID(); }
     public static String callUnnamedGetName() { return new Thread(() -> {}).getName(); }
     public static boolean callIsDaemonOn(Thread t) { return t.isDaemon(); }
 
@@ -291,6 +292,8 @@ public final class Stage1Probe {
         check(Counted.total() == beforeCounted + 2, "threadId must count once");
         mod.getMethod("callJulLongThreadId").invoke(null);
         check(Counted.total() == beforeCounted + 3, "JUL getLongThreadID must count once");
+        mod.getMethod("callJulThreadId").invoke(null);
+        check(Counted.total() == beforeCounted + 4, "JUL getThreadID must count once");
 
         // Unregistered thread isDaemon() must fail closed (COUNT, B2'a)
         Thread unregistered = new Thread(() -> {});
@@ -484,6 +487,26 @@ public final class Stage1Probe {
             check(Counted.total() == obsRegBefore, "observed non-async registration must be free");
             check("hi!".equals(ModThreads.cfJoinForTest(obsDep)), "observed dep return mismatch");
 
+            // B8(a) inline: a dependent registered on an observed, completed future runs its
+            // TaskWindow ON the dispatch thread. Window readers inside it must read the task's
+            // own ExecContext, not the dispatch thread's (which already holds the M8 and B8(a)
+            // refusals). Reverting to executing-thread keying makes r0/c0 the dispatch totals.
+            check(Boundary.refusalCount() > 0, "B8(a) inline precondition: dispatch window holds refusals");
+            Thread dispatch = Thread.currentThread();
+            AtomicReference<String> inlineWindow = new AtomicReference<>();
+            CompletableFuture<String> inlineDep = ModThreads.thenApplyForTest(obsUp, s -> {
+                boolean onDispatch = Thread.currentThread() == dispatch;
+                int r0 = Boundary.refusalCount();
+                long c0 = Counted.total();
+                Boundary.logRaised("b8a-inline-refusal");
+                inlineWindow.set(onDispatch + ":" + r0 + ":" + c0 + ":" + Boundary.refusalCount());
+                return s;
+            }, "mod/b8/Main");
+            ModThreads.cfJoinForTest(inlineDep);
+            check("true:0:0:1".equals(inlineWindow.get()),
+                    "B8(a) inline TaskWindow must read its own ExecContext window (onDispatch:r0:c0:r1), got: "
+                            + inlineWindow.get());
+
             // M15: per-task window isolation (fast inline vs slow worker) does not mutate dispatch until join!
             for (int mode = 0; mode < 2; mode++) {
                 final int m = mode;
@@ -528,6 +551,43 @@ public final class Stage1Probe {
                 2, 2, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
                 Executors.defaultThreadFactory(), null, "mod/b1/Main");
         try {
+            // Poll test 1 (B1''', M3, M19): Task 1 (clean) and Task 2 (counted + refused) run on
+            // the SAME single worker. Pre-get polls on Task 2 count once per future and call key
+            // and return the real value; observing Task 1 inherits nothing of Task 2; observing
+            // Task 2 merges its count and refusal; a post-get poll is free.
+            ThreadPoolExecutor one = ModThreads.newSupervisedPoolForTest(
+                    1, 1, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
+                    Executors.defaultThreadFactory(), null, "mod/b1/Main");
+            Future<String> task1 = ModThreads.submitForTest(one, () -> "t1", "mod/b1/Main");
+            Future<String> task2 = ModThreads.submitForTest(one, () -> {
+                Boundary.count("java/lang/Thread", "getId", "()J", Boundary.OTHER);
+                Boundary.logRaised("poll1-task2-refusal");
+                return "t2";
+            }, "mod/b1/Main");
+            // Raw Future#isDone here is test-harness code (not rewritten, never counted).
+            long pollDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!task2.isDone() && System.nanoTime() < pollDeadline) Thread.sleep(1);
+            check(task2.isDone(), "poll test 1: task2 did not complete");
+            long cPre = Counted.total();
+            int rPre = Boundary.refusalCount();
+            check(ModThreads.stateForTest(task2) == Future.State.SUCCESS, "pre-get state() must return the real value");
+            check(ModThreads.stateForTest(task2) == Future.State.SUCCESS, "pre-get state() again");
+            check(Counted.total() == cPre + 1, "pre-get state() on Task 2 must count exactly once (delta="
+                    + (Counted.total() - cPre) + ")");
+            check(Boundary.refusalCount() == rPre, "a poll must not merge Task 2's refusal");
+            long cMid = Counted.total();
+            check("t1".equals(ModThreads.getForTest(task1)), "task1 value");
+            check(Counted.total() == cMid && Boundary.refusalCount() == rPre,
+                    "observing Task 1 must not inherit Task 2's count or refusal");
+            check("t2".equals(ModThreads.getForTest(task2)), "task2 value");
+            check(Counted.total() == cMid + 1 && Boundary.refusalCount() == rPre + 1
+                            && "poll1-task2-refusal".equals(Boundary.refusalAt(rPre)),
+                    "observing Task 2 via untimed get must merge its count and refusal");
+            long cPost = Counted.total();
+            check(ModThreads.stateForTest(task2) == Future.State.SUCCESS && Counted.total() == cPost,
+                    "post-get state() must be exact and free");
+            one.shutdown();
+
             // B1''' two-thread test: worker t observes f via get(), dispatch polls f.isDone() BEFORE t.join().
             CompletableFuture<String> f = ModThreads.supplyAsyncForTest(() -> "v", pool, "mod/b1/Main");
             CountDownLatch workerObserved = new CountDownLatch(1);
@@ -646,15 +706,11 @@ public final class Stage1Probe {
                 new String[] { "targetmod" });
         Driver.open(new String[] { pluginJar, targetJar }, factsPath);
 
-        // Simulate Service.findClass pre-load push BEFORE Class.forName initializes AbstractSharedPlugin.<clinit>!
-        Set<String> p1Mods = ModThreads.pluginModsFor("pluginmod1.Mod1Plugin");
-        ModThreads.pushDispatchOrigin(p1Mods, "mixin-plugin:<clinit>");
-        Class<?> p1Cls;
-        try {
-            p1Cls = Class.forName("pluginmod1.Mod1Plugin", true, Driver.loader);
-        } finally {
-            ModThreads.popDispatchOrigin();
-        }
+        // Load the plugin exactly as Service.findClass does (it delegates to loadPluginClass):
+        // the plugin origin is pushed BEFORE Class.forName initializes AbstractSharedPlugin.<clinit>.
+        // Reverting the push inside loadPluginClass leaves the <clinit> thread unattributed.
+        check(ModThreads.resolveOrigin(null).modIds().isEmpty(), "M12' precondition: no dispatch origin");
+        Class<?> p1Cls = ModThreads.loadPluginClass("pluginmod1.Mod1Plugin", true, Driver.loader);
         Class<?> baseCls = Class.forName("pluginlib.AbstractSharedPlugin", false, Driver.loader);
         Thread clinitThread = (Thread) baseCls.getField("clinitThread").get(null);
         ModThreads.ThreadTag clinitTag;
@@ -751,8 +807,46 @@ public final class Stage1Probe {
             }, cp, "mod/cap/Main");
             check("OK".equals(ModThreads.cfJoinForTest(cpCheck)), "commonPool worker observables failed");
 
-            // M21 deterministic cap: reserve up to 64 total mod-requested threads -> 65th refuses!
-            // Reset cap counter via fresh session or exhaust remaining budget.
+            // M21: a bounded pool reserves maximumPoolSize at construction; the workers its factory
+            // makes later never charge the cap (their creation depends on timing).
+            int reservedBefore = ModThreads.modRequestedStartsForTest();
+            ThreadPoolExecutor four = ModThreads.newSupervisedPoolForTest(
+                    4, 4, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
+                    Executors.defaultThreadFactory(), null, "mod/cap/Main");
+            check(ModThreads.modRequestedStartsForTest() == reservedBefore + 4,
+                    "M21: a 4-thread fixed pool must reserve exactly 4 (reserved "
+                            + (ModThreads.modRequestedStartsForTest() - reservedBefore) + ")");
+            CountDownLatch allWorkers = new CountDownLatch(4);
+            CountDownLatch releaseWorkers = new CountDownLatch(1);
+            List<Future<String>> workerTasks = new java.util.ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                // Four tasks held on one latch force the factory to create all four workers.
+                workerTasks.add(ModThreads.submitForTest(four, () -> {
+                    allWorkers.countDown();
+                    releaseWorkers.await(5, TimeUnit.SECONDS);
+                    // Default factory names are pool-N-thread-M: getName() counts (file-inert).
+                    long c0 = Counted.total();
+                    try {
+                        return "EXACT:" + ModThreads.getName(Thread.currentThread());
+                    } catch (Refused r) {
+                        return Counted.total() == c0 + 1 ? "OK" : "refused-without-count";
+                    }
+                }, "mod/cap/Main"));
+            }
+            check(allWorkers.await(5, TimeUnit.SECONDS), "M21: four pool workers did not start");
+            releaseWorkers.countDown();
+            for (Future<String> wt : workerTasks) {
+                String got = ModThreads.getForTest(wt);
+                check("OK".equals(got), "default pool-N-thread-M getName() must count and refuse, got: " + got);
+            }
+            check(ModThreads.modRequestedStartsForTest() == reservedBefore + 4,
+                    "M21: factory-created pool workers must not charge the mod-requested cap");
+            four.shutdown();
+
+            // M21 deterministic cap: start & join mod-requested threads until the cap refuses;
+            // exactly the remaining budget starts, and the next start refuses.
+            int budget = 64 - ModThreads.modRequestedStartsForTest();
+            check(budget > 0, "M21: budget exhausted before the cap test (" + budget + ")");
             int started = 0;
             boolean hitCap = false;
             for (int i = 0; i < 70; i++) {
@@ -768,8 +862,9 @@ public final class Stage1Probe {
                     throw r;
                 }
             }
-            check(hitCap && started > 0 && started <= 64,
-                    "M21 cap must refuse at 65th mod-requested thread (hitCap=" + hitCap + ", started=" + started + ")");
+            check(hitCap && started == budget,
+                    "M21 cap must refuse exactly at the 65th mod-requested reservation (hitCap=" + hitCap
+                            + ", started=" + started + ", budget=" + budget + ")");
             return "OK";
         } finally {
             ModThreads.popDispatchOrigin();

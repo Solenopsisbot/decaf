@@ -562,6 +562,31 @@ public final class ModThreads {
     }
 
     /**
+     * Load (and optionally initialize) a class Mixin's service asked for, with the declaring
+     * mod(s)' plugin origin pushed BEFORE {@link Class#forName} runs (M12'). Initialization runs
+     * every superclass {@code <clinit>} first, so a library base plugin class that starts a
+     * worker in its static initializer (DH's {@code AbstractDhMixinPlugin}) is attributed to the
+     * mod whose config named the plugin, not left unattributed. A class no config names as a
+     * plugin loads with no push. {@code Service.findClass} is the only production caller; the
+     * Stage 1 test calls it directly so its revert proof exercises this exact code.
+     */
+    public static Class<?> loadPluginClass(String binaryName, boolean initialize, ClassLoader loader)
+            throws ClassNotFoundException {
+        Set<String> pluginMods = pluginModsFor(binaryName);
+        boolean pushed = !pluginMods.isEmpty();
+        if (pushed) {
+            pushDispatchOrigin(pluginMods, "mixin-plugin:<clinit>");
+        }
+        try {
+            return Class.forName(binaryName, initialize, loader);
+        } finally {
+            if (pushed) {
+                popDispatchOrigin();
+            }
+        }
+    }
+
+    /**
      * Resolve the current attribution set {@code dispatching_mods ∪ constructing_class_mods}
      * (M2, M13', m10, m17).
      */
@@ -679,8 +704,16 @@ public final class ModThreads {
     /** {@code Thread#setDaemon(boolean)} model (B4, JDK 25 exact isAlive() rule). */
     public static void setDaemon(Thread t, boolean on) {
         if (t == null) throw new NullPointerException("Cannot invoke \"java.lang.Thread.setDaemon(boolean)\" because \"this\" is null");
+        // JDK 25 Thread#setDaemon order: the virtual-thread argument check comes before the
+        // isAlive() check, and a virtual thread's daemon status never changes (always true).
+        if (t.isVirtual() && !on) {
+            throw new IllegalArgumentException("'false' not legal for virtual threads");
+        }
         if (t.isAlive()) {
             throw new IllegalThreadStateException();
+        }
+        if (t.isVirtual()) {
+            return;
         }
         synchronized (STATE_LOCK) {
             LOGICAL_DAEMON.put(t, on);
@@ -1476,14 +1509,18 @@ public final class ModThreads {
 
     /**
      * Count a non-blocking poll ({@code isDone}, {@code state}, {@code resultNow}, {@code getNow},
-     * etc.) or unobserved non-async dependent registration once per future (file-inert, B1''', B8, M19).
+     * etc.) or unobserved non-async dependent registration once per future, call key and polling
+     * {@code ExecContext} (file-inert, B1''', B8, M19).
      */
     private static void countUnobservedFutureAccess(
             TrackedTask task, String owner, String name, String desc) {
         if (task == null || currentContextObserved(task)) {
             return;
         }
-        String key = task.taskId + ":" + owner + "#" + name + desc;
+        // Deduplicated per (polling ExecContext, future, call key) -- B8's one execution context:
+        // a poll another context already counted went into THAT context's window, so it says
+        // nothing about this one, which must count its own timing-dependent read.
+        String key = currentExecContextIdNative() + ":" + task.taskId + ":" + owner + "#" + name + desc;
         if (COUNTED_FUTURE_POLLS.add(key)) {
             countThreadProtocol(owner, name, desc);
         }
@@ -1749,6 +1786,12 @@ public final class ModThreads {
         t.setDaemon(true);
         t.start();
         return t;
+    }
+
+    /** Mod-requested thread-cap reservations so far this session (M21 exact-accounting tests). */
+    public static int modRequestedStartsForTest() {
+        requireTestHooks();
+        return MOD_REQUESTED_STARTS.get();
     }
 
     /** Create a supervised ThreadPoolExecutor for Stage 1 tests (M9, M16, M17, M21, m8, m19). */
