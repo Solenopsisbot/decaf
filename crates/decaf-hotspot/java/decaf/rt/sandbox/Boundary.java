@@ -497,43 +497,62 @@ public final class Boundary {
         return !decaf.rt.DfuCodecs.hasUnverifiedHiddenClasses();
     }
 
-    /**
-     * Frames belonging strictly to the bottom entrypoint launcher harness (below a mod's
-     * entrypoint method). Any {@code decaf.*} frame outside this trailing bottom tail is an
-     * internal Decaf runtime frame (e.g. {@code decaf.rt.DfuCodecs}, {@code decaf.rt.ops.*},
-     * {@code decaf.rt.Bridge}, {@code decaf.rt.sandbox.Boundary} dispatch) whose observation must
-     * be counted (M-stack).
-     */
-    private static boolean isLauncherHarnessTailFrame(StackTraceElement frame) {
-        if (frame == null) return false;
-        String cls = frame.getClassName();
-        if (cls.equals("decaf.rt.Driver") || cls.startsWith("decaf.rt.Driver$")
-                || cls.equals("decaf.rt.fabric.Entrypoints") || cls.startsWith("decaf.rt.fabric.Entrypoints$")
-                || cls.equals("decaf.rt.neoforge.Lifecycle") || cls.startsWith("decaf.rt.neoforge.Lifecycle$")) {
-            return true;
-        }
-        if (cls.equals("decaf.rt.sandbox.Boundary") && "stageGuard".equals(frame.getMethodName())) {
-            return true;
-        }
-        return cls.startsWith("jdk.internal.reflect.")
-                || cls.equals("java.lang.reflect.Method")
-                || cls.equals("java.lang.reflect.Constructor")
-                || cls.startsWith("java.lang.invoke.");
-    }
-
     private static boolean isBoundaryGlueFrame(String className) {
         return className.equals("decaf.rt.sandbox.Boundary")
                 || className.startsWith("decaf.rt.sandbox.Boundary$")
                 || className.startsWith("java.lang.invoke.");
     }
 
+    /**
+     * Private walker for the {@code StackWalker#getCallerClass} guard: default options plus
+     * {@code RETAIN_CLASS_REFERENCE}, so reflection, method-handle and hidden frames are already
+     * gone, as they are from the JDK's own {@code getCallerClass} answer.
+     */
+    private static final StackWalker CALLER_WALKER =
+            StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+
+    /**
+     * The class {@code getCallerClass} answers for the mod frame that called it: past this guard's
+     * own frames, the first frame is the mod's (the method that called {@code getCallerClass}),
+     * and the next frame that is not Boundary dispatch is its caller. A frame the guard can't
+     * stand behind gives {@code null}, which counts:
+     * <ul>
+     * <li>no such frame;
+     * <li>the mod frame is one of the rewrite's method-reference forwarders: in the game the
+     *     lambda proxy (a hidden frame) calls {@code getCallerClass}, so the real answer is one
+     *     frame further out (as in {@link MojangLogging}).
+     * </ul>
+     * A {@code decaf.} answer (an entrypoint called by the launcher) counts at the call site.
+     */
+    private static Class<?> callerOfGuardedSite(java.util.stream.Stream<StackWalker.StackFrame> frames) {
+        var it = frames.iterator();
+        StackWalker.StackFrame site = null;
+        while (it.hasNext()) {
+            StackWalker.StackFrame f = it.next();
+            if (!isBoundaryGlueFrame(f.getClassName())) {
+                site = f;
+                break;
+            }
+        }
+        if (site == null || site.getMethodName().startsWith(Rewrite.FORWARDER_PREFIX)) return null;
+        while (it.hasNext()) {
+            StackWalker.StackFrame caller = it.next();
+            if (!isBoundaryGlueFrame(caller.getClassName())) return caller.getDeclaringClass();
+        }
+        return null;
+    }
+
+    /**
+     * M-stack: whether a trace a mod is about to observe holds any {@code decaf.} frame. Every
+     * one counts, the launcher tail included ({@code decaf.rt.fabric.Entrypoints},
+     * {@code decaf.rt.Driver}, {@code decaf.rt.neoforge.Lifecycle}): in the game that tail is the
+     * loader's and the game's frames, which Decaf can't give, and it doesn't fake them. Review r5
+     * (item 2): the tail used to be trimmed off first, so a trace taken in an entrypoint passed
+     * with Decaf's launcher frames in it.
+     */
     private static boolean hasDecafRuntimeFrame(StackTraceElement[] trace) {
         if (trace == null || trace.length == 0) return false;
-        int end = trace.length;
-        while (end > 0 && isLauncherHarnessTailFrame(trace[end - 1])) {
-            end--;
-        }
-        for (int i = 0; i < end; i++) {
+        for (int i = 0; i < trace.length; i++) {
             StackTraceElement el = trace[i];
             if (el != null && el.getClassName().startsWith("decaf.")) {
                 return true;
@@ -1139,30 +1158,15 @@ public final class Boundary {
             } else if (owner.equals("java/lang/StackWalker")) {
                 if (receiver instanceof StackWalker walker) {
                     if (name.equals("getCallerClass")) {
-                        // First preserve StackWalker's exact UnsupportedOperationException when
-                        // RETAIN_CLASS_REFERENCE was not requested.
-                        walker.walk(s -> {
-                            s.findFirst().ifPresent(StackWalker.StackFrame::getDeclaringClass);
-                            return null;
-                        });
-                        Class<?> callerCls = walker.walk(stream -> {
-                            var it = stream.iterator();
-                            while (it.hasNext()) {
-                                StackWalker.StackFrame f = it.next();
-                                if (!isBoundaryGlueFrame(f.getClassName())) {
-                                    while (it.hasNext()) {
-                                        StackWalker.StackFrame caller = it.next();
-                                        String cn = caller.getClassName();
-                                        if (!cn.startsWith("jdk.internal.reflect.")
-                                                && !cn.equals("java.lang.reflect.Method")) {
-                                            return caller.getDeclaringClass();
-                                        }
-                                    }
-                                    return null;
-                                }
-                            }
-                            return null;
-                        });
+                        // Review r5 (B1): delegate, don't reimplement. The JDK's own call throws
+                        // its own UnsupportedOperationException (its message, not ours) when the
+                        // mod's walker lacks RETAIN_CLASS_REFERENCE. Its answer is discarded: from
+                        // here it would name this guard's caller, not the mod's.
+                        walker.getCallerClass();
+                        // The answer is then found on a private walker with default options:
+                        // getCallerClass drops reflection, method-handle and hidden frames
+                        // whatever options the mod's walker has, and so do default options.
+                        Class<?> callerCls = CALLER_WALKER.walk(Boundary::callerOfGuardedSite);
                         if (callerCls == null || callerCls.getName().startsWith("decaf.")) {
                             return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                         }

@@ -4748,13 +4748,19 @@ public final class DfuCodecs {
                 }
                 return (Supplier<String>) ctor.invoke(input, ex);
             }
+            // Review r5 (item 3): the fallback can't hold the exact IdentifierException real MC
+            // captures, so making one counts, every time, at the constructor real MC would have
+            // run. The shape is then unverified, and Boundary's walk over Class metadata and
+            // library reflection readers on it stays only as defence in depth: it has routes it
+            // can't see (a static field, a mod ParameterizedType, a registered serializer...).
+            decaf.rt.sandbox.Boundary.countTrusted(IDENTIFIER_EXCEPTION, "<init>", "(Ljava/lang/String;)V");
             MethodHandle ctor;
             synchronized (st) {
                 if (st.identifierReadErrFallbackCtor == null) {
                     // When IdentifierException is absent (e.g. stripped test surface), keep the
                     // exact Identifier$$Lambda owner name (no decaf. leak) and mark
-                    // verifiedShape=false so Boundary's B1 safety net counts Class metadata reads
-                    // and parent-library reflection readers on it.
+                    // verifiedShape=false so Boundary's B1 walk also counts the Class metadata
+                    // reads and parent-library reflection readers it can see on it.
                     st.identifierReadErrFallbackCtor = defineExactLambda(
                             IDENTIFIER,
                             SUP_DESC,

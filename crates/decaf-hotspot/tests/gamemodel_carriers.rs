@@ -984,6 +984,10 @@ fn hotspot(s: &Surface, jar: &Path) -> Value {
     report
 }
 
+/// Review r5 (item 3): what building `Identifier.CODEC`'s unverified error-supplier fallback
+/// counts, on a surface without a verified `IdentifierException(String)` constructor.
+const IDEX_FALLBACK_COUNT: &str = "net/minecraft/IdentifierException#<init>(Ljava/lang/String;)V";
+
 fn hotspot_counts(report: &Value) -> Vec<(String, usize)> {
     let mut out: Vec<(String, usize)> = report["unknown_host_calls"]
         .as_array()
@@ -8273,6 +8277,10 @@ public class BpPoolRefuse {{
 /// - B1 safety net: `Class#getDeclared*`, `getRecordComponents`, `getNestMembers` (direct and via
 ///   `Method.invoke`) on an unverified Decaf hidden class are COUNTED, while normal classes and
 ///   verified-shape hidden lambdas pass with 0 counts.
+/// - Review r5 (item 3): building the unverified fallback itself counts
+///   `net/minecraft/IdentifierException#<init>`, so the five routes the argument walk can't follow
+///   (`getAdapter(Object.class)`, a static field, a mod `ParameterizedType`, an array class, a
+///   serializer registered on `GsonBuilder`) are counted too; the walk is defence in depth.
 /// - B2: all 15 DFU `DataResult.Error#messageSupplier()` sites use exact owner-named hidden
 ///   lambdas (singleton for non-capturing, shared class per site for capturing), with zero
 ///   `decaf.` substrings anywhere.
@@ -8852,9 +8860,11 @@ public class B12ValProbe {{
     );
 
     // 2. B1 safety net: when IdentifierException is absent so Identifier.CODEC's error supplier
-    //    uses verifiedShape=false, err.message() and getClass().getName() still succeed with 0
-    //    counts and no `decaf.`, while getDeclaredFields / getDeclaredConstructors /
-    //    getRecordComponents / getNestMembers (direct and via Method.invoke) ARE COUNTED.
+    //    uses verifiedShape=false, err.message() and getClass().getName() still succeed with no
+    //    `decaf.`, and the only count is the fallback's construction (review r5 item 3: real MC
+    //    captures an IdentifierException Decaf can't make here), while getDeclaredFields /
+    //    getDeclaredConstructors / getRecordComponents / getNestMembers (direct and via
+    //    Method.invoke) are counted under their own keys as well.
     let safety_clean_jar = build_mod_jar_with_cp(
         &s.dir.join("codecs-r4-b12"),
         "codecs_r4_b1_safety_clean",
@@ -8934,10 +8944,10 @@ public class B1SafetyClean {
         serde_json::json!([]),
         "B1 safety clean path failed: {hs_sc}"
     );
+    let sc_counts = hotspot_counts(&hs_sc);
     assert!(
-        hotspot_counts(&hs_sc).is_empty(),
-        "B1 safety clean path counted unexpectedly: {:?}\nhs={hs_sc}",
-        hotspot_counts(&hs_sc)
+        sc_counts.len() == 1 && sc_counts[0].0.contains(IDEX_FALLBACK_COUNT),
+        "B1 safety clean path must count the unverified fallback's construction ({IDEX_FALLBACK_COUNT}) and nothing else: {sc_counts:?}\nhs={hs_sc}"
     );
 
     for (name, expected_member, expr) in [
@@ -9032,6 +9042,82 @@ public class B1SafetyCount {{
                 .any(|c| c.0.contains(expected_member)),
             "{name} must count {expected_member}: {:?}\nhs={hs_cnt}",
             hotspot_counts(&hs_cnt)
+        );
+    }
+
+    // 2b. Review r5 (item 3): the argument walk does not fail closed. These five routes reach the
+    //     unverified hidden class where it can't see it (Gson's runtime-type adapter, a static
+    //     field the walk skips, a mod `ParameterizedType` whose raw type is only computed, an
+    //     array class, a serializer registered on the builder). Each one still counts, because
+    //     building the fallback counted already: that is the mechanism kept, and the walk stays as
+    //     defence in depth. What each route then reads is not asserted: the session is counted.
+    for (name, body) in [
+        (
+            "r5_walk_w1_adapter_object",
+            "String j = new Gson().getAdapter(Object.class).toJson(sup); seen(j);",
+        ),
+        (
+            "r5_walk_w2_static_field",
+            "Holder.S = sup; String j = new GsonBuilder().excludeFieldsWithModifiers(Modifier.TRANSIENT).create().toJson(new Holder()); seen(j);",
+        ),
+        (
+            "r5_walk_w3_mod_parameterized_type",
+            "SupType.SUP = sup; Object o = new Gson().fromJson(\"{}\", new SupType()); seen(o == null ? \"null\" : o.getClass().getName());",
+        ),
+        (
+            "r5_walk_w4_array_class",
+            "Object o = new Gson().fromJson(\"[{}]\", sup.getClass().arrayType()); seen(o.getClass().getName());",
+        ),
+        (
+            "r5_walk_w5_registered_serializer",
+            "Gson g = new GsonBuilder().registerTypeAdapter(Marker.class, (JsonSerializer<Marker>) (m, t, ctx) -> ctx.serialize(sup)).create(); seen(g.toJson(new Marker()));",
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join("codecs-r4-b12"),
+            name,
+            &mod_cp,
+            "fabric",
+            "probe/R5Walk.java",
+            &format!(
+                r#"package probe;
+import com.google.gson.*;
+import com.mojang.serialization.JsonOps;
+import java.lang.reflect.*;
+import java.util.function.Supplier;
+import net.minecraft.resources.Identifier;
+public class R5Walk {{
+    public static final class Holder {{ static Object S; int x = 1; }}
+    public static final class Marker {{ int y = 2; }}
+    public static final class SupType implements ParameterizedType {{
+        static Object SUP;
+        public Type getRawType() {{ return SUP.getClass(); }}
+        public Type[] getActualTypeArguments() {{ return new Type[0]; }}
+        public Type getOwnerType() {{ return null; }}
+    }}
+    static String last;
+    static void seen(String s) {{ last = s; }}
+    public void onInitialize() throws Exception {{
+        Supplier<String> sup = Identifier.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive("BAD:ID")).error().orElseThrow().messageSupplier();
+        {body}
+    }}
+}} // end"#
+            ),
+        );
+        let hs_w = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp_no_idex,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        assert!(
+            hotspot_counts(&hs_w)
+                .iter()
+                .any(|c| c.0.contains(IDEX_FALLBACK_COUNT)),
+            "{name}: a walk-bypass route on the unverified fallback must be counted ({IDEX_FALLBACK_COUNT}): {:?}\nhs={hs_w}",
+            hotspot_counts(&hs_w)
         );
     }
 
@@ -9984,9 +10070,10 @@ public class SinglePoolElement extends StructurePoolElement {
 
     // 1. M-M1 + m1 + M-stack clean paths (0 counts):
     //    - All 8 null-encode NPE messages match MC 26.3 oracle verbatim (without observing traces).
-    //    - All 8 raw-cast CCEs match HotSpot format AND have ZERO `decaf.` frames (so even
-    //      `cce.getStackTrace()` passes with 0 counts!).
-    //    - Normal mod-only stack observations pass with 0 counts.
+    //    - All 8 raw-cast CCEs match HotSpot format (message only: every trace taken in an
+    //      entrypoint holds Decaf's launcher tail, so reading it counts, in section 2).
+    //    - Stack observations that never reach a `decaf.` frame pass with 0 counts: a mod
+    //      helper's getCallerClass, a walk that stops at the top frame, a cut-short walk.
     let clean_jar = build_mod_jar_with_cp(
         &s.dir.join("codecs-r5-m1-stack"),
         "r5_m1_stack_clean",
@@ -10042,12 +10129,6 @@ public class M1StackClean {
             String ifacePrefix = "class java.lang.String cannot be cast to class " + targetClass;
             check(msg != null && (msg.startsWith(prefix) || msg.startsWith(ifacePrefix)),
                 label + " expected HotSpot CCE for " + targetClass + ", got: " + msg);
-            // CCE runs inside the hidden lambda -> ZERO decaf.* runtime frames -> getStackTrace passes cleanly!
-            for (StackTraceElement el : e.getStackTrace()) {
-                check(!el.getClassName().startsWith("decaf.rt.DfuCodecs")
-                        && !el.getClassName().startsWith("decaf.rt.ops."),
-                    label + " CCE leaked decaf frame: " + el);
-            }
             return;
         }
         throw new IllegalStateException("assertion failed: " + label + " did not throw CCE");
@@ -10103,18 +10184,20 @@ public class M1StackClean {
         expectHotSpotCce("CommonInfo.MAP_CODEC(cce)", "net.minecraft.world.item.crafting.Recipe$CommonInfo", () -> ci.encodeStart(JsonOps.INSTANCE, "x"));
         expectHotSpotCce("StructurePoolElement.projectionCodec(cce)", "net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement", () -> proj.encodeStart(JsonOps.INSTANCE, "x"));
 
-        // Clean mod-only stack observations pass with 0 counts.
+        // Stack observations that see no `decaf.` frame pass with 0 counts. A whole trace taken
+        // here would include the launcher tail under onInitialize, and counts (section 2).
         IllegalStateException modEx = new IllegalStateException("mod-only");
-        check(modEx.getStackTrace().length > 0, "modEx.getStackTrace");
-        StringWriter sw = new StringWriter();
-        modEx.printStackTrace(new PrintWriter(sw));
-        check(sw.toString().contains("mod-only"), "modEx.printStackTrace");
-        check(Thread.currentThread().getStackTrace().length > 0, "Thread.getStackTrace");
+        check("mod-only".equals(modEx.getMessage()), "modEx.getMessage");
         check(modHelperCaller() == M1StackClean.class, "StackWalker.getCallerClass from mod helper");
         String topFrame = StackWalker.getInstance().walk(st -> st.findFirst().orElseThrow().getClassName());
         check("probe.M1StackClean".equals(topFrame), "StackWalker.walk findFirst: " + topFrame);
-        check(ExceptionUtils.getStackTrace(modEx).contains("mod-only"), "ExceptionUtils clean");
-        check(Throwables.getStackTraceAsString(modEx).contains("mod-only"), "Throwables clean");
+        java.util.List<String> top2 = topTwo();
+        check(java.util.List.of("topTwo", "onInitialize").equals(top2), "StackWalker.walk limit(2) from a mod helper: " + top2);
+    }
+
+    /** A walk cut short at this frame and its caller, both the mod's: no `decaf.` frame is consumed. */
+    static java.util.List<String> topTwo() {
+        return StackWalker.getInstance().walk(st -> st.limit(2).map(StackWalker.StackFrame::getMethodName).toList());
     }
 } // end"#,
     );
@@ -10137,8 +10220,68 @@ public class M1StackClean {
         hotspot_counts(&hs_clean)
     );
 
-    // 2. M-stack: every observation of a stack trace containing a `decaf.*` runtime frame is COUNTED.
+    // 2. M-stack: every observation of a stack trace containing a `decaf.*` frame is COUNTED,
+    //    Decaf's launcher tail under the entrypoint included (review r5 item 2: in the game those
+    //    frames are the loader's and the game's, and Decaf doesn't fake them).
     for (name, expected_member, body) in [
+        (
+            "mstack_entrypoint_mod_throwable_get_stack_trace",
+            "java/lang/IllegalStateException#getStackTrace()",
+            "new IllegalStateException(\"mod-only\").getStackTrace();",
+        ),
+        (
+            "mstack_entrypoint_mod_print_stack_trace_writer",
+            "java/lang/IllegalStateException#printStackTrace(Ljava/io/PrintWriter;)V",
+            "StringWriter sw = new StringWriter(); new IllegalStateException(\"mod-only\").printStackTrace(new PrintWriter(sw)); if (!sw.toString().isEmpty()) throw new IllegalStateException(\"leaked launcher tail into PrintWriter: \" + sw);",
+        ),
+        (
+            "mstack_entrypoint_mod_print_stack_trace_stream",
+            "java/lang/IllegalStateException#printStackTrace(Ljava/io/PrintStream;)V",
+            "java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(); new IllegalStateException(\"mod-only\").printStackTrace(new java.io.PrintStream(baos)); if (baos.size() != 0) throw new IllegalStateException(\"leaked launcher tail into PrintStream\");",
+        ),
+        (
+            "mstack_entrypoint_thread_get_stack_trace",
+            "java/lang/Thread#getStackTrace",
+            "Thread.currentThread().getStackTrace();",
+        ),
+        (
+            "mstack_entrypoint_get_all_stack_traces",
+            "java/lang/Thread#getAllStackTraces",
+            "Thread.getAllStackTraces();",
+        ),
+        (
+            "mstack_entrypoint_exception_utils",
+            "org/apache/commons/lang3/exception/ExceptionUtils#getStackTrace",
+            "ExceptionUtils.getStackTrace(new IllegalStateException(\"mod-only\"));",
+        ),
+        (
+            "mstack_entrypoint_guava_throwables",
+            "com/google/common/base/Throwables#getStackTraceAsString",
+            "Throwables.getStackTraceAsString(new IllegalStateException(\"mod-only\"));",
+        ),
+        (
+            "mstack_entrypoint_stack_walker_full_walk",
+            "java/lang/StackWalker#walk",
+            "StackWalker.getInstance().walk(st -> st.map(StackWalker.StackFrame::getClassName).toList());",
+        ),
+        (
+            "mstack_entrypoint_stack_walker_foreach",
+            "java/lang/StackWalker#forEach",
+            "StackWalker.getInstance().forEach(f -> {});",
+        ),
+        (
+            // A codec's CCE carries no DfuCodecs frame, but its trace still ends in the launcher.
+            "mstack_entrypoint_codec_cce_get_stack_trace",
+            "java/lang/ClassCastException#getStackTrace()",
+            "try { ((Codec) Vec3i.CODEC).encodeStart(JsonOps.INSTANCE, \"x\"); } catch (ClassCastException e) { e.getStackTrace(); }",
+        ),
+        (
+            // The rewrite's method-reference forwarder stands where the game has a hidden lambda
+            // frame, so the guard can't name the real caller: counted.
+            "mstack_get_caller_class_method_ref_forwarder",
+            "java/lang/StackWalker#getCallerClass",
+            "java.util.function.Supplier<Class<?>> s = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)::getCallerClass; s.get();",
+        ),
         (
             "mstack_throwable_get_stack_trace",
             // Counted under the member the mod's bytecode names (javac: the static type).
@@ -10214,6 +10357,7 @@ import net.minecraft.util.ExtraCodecs;
 import net.minecraft.world.level.levelgen.structure.pools.SinglePoolElement;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 public class MStackCount {{
+    @SuppressWarnings({{"unchecked", "rawtypes"}})
     public void onInitialize() {{
         {body}
     }}
@@ -10243,10 +10387,10 @@ public class MStackCount {{
     //    frames it would reveal, not by which thread or what name it carries. Neither may shadow
     //    the other:
     //    - the name stays "main" with zero counts, both at the entrypoint's top level and inside a
-    //      Decaf-driven codec callback (where a stack observation *would* count);
-    //    - a top-level Thread#getStackTrace stays clean on the renamed thread;
-    //    - inside the callback, Thread#getStackTrace is still counted under its own key, and the
-    //      name read beside it adds no Thread#getName/setName count.
+    //      Decaf-driven codec callback (where a stack observation counts);
+    //    - Thread#getStackTrace is counted under its own key on the renamed thread, at the top
+    //      level (the launcher tail, review r5 item 2) and inside the callback, and the name read
+    //      beside it adds no Thread#getName/setName count.
     let stage0_clean = build_mod_jar_with_cp(
         &s.dir.join("codecs-r5-m1-stack"),
         "r5_stage0_name_clean",
@@ -10263,7 +10407,6 @@ public class Stage0NameClean {
     public void onInitialize() {
         String top = Thread.currentThread().getName();
         check("main".equals(top), "dispatch thread name at top level: " + top);
-        check(Thread.currentThread().getStackTrace().length > 0, "top-level Thread.getStackTrace on the renamed thread");
         Codec<String> c = ExtraCodecs.idResolverCodec(Codec.STRING, x -> x, x -> { inCallback = Thread.currentThread().getName(); return x; });
         c.encodeStart(JsonOps.INSTANCE, "a");
         check("main".equals(inCallback), "dispatch thread name inside codec callback: " + inCallback);
@@ -10285,7 +10428,7 @@ public class Stage0NameClean {
     );
     assert!(
         hotspot_counts(&hs_stage0_clean).is_empty(),
-        "Stage 0 \"main\" name and a mod-only Thread#getStackTrace must cost zero counts: {:?}\nhs={hs_stage0_clean}",
+        "Stage 0 \"main\" name must cost zero counts: {:?}\nhs={hs_stage0_clean}",
         hotspot_counts(&hs_stage0_clean)
     );
 
@@ -10349,5 +10492,170 @@ public class Stage0NameCount {
             .any(|c| c.0.contains("java/lang/Thread#getName")
                 || c.0.contains("java/lang/Thread#setName")),
         "the Stage 0 name must not be counted beside the stack observation: {stage0_counts:?}\nhs={hs_stage0_count}"
+    );
+
+    // The same at the entrypoint's top level: the launcher tail makes a whole-thread trace count
+    // there too, and the "main" name read just before it stays clean.
+    let stage0_top = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r5-m1-stack"),
+        "r5_stage0_name_top_count",
+        &mod_cp,
+        "fabric",
+        "probe/Stage0TopCount.java",
+        r#"package probe;
+public class Stage0TopCount {
+    public void onInitialize() {
+        String top = Thread.currentThread().getName();
+        if (!"main".equals(top)) throw new IllegalStateException("stage0-name-beside-counted-trace: " + top);
+        Thread.currentThread().getStackTrace();
+    }
+} // end"#,
+    );
+    let hs_stage0_top = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &stage0_top,
+    );
+    let top_failed = hs_stage0_top["failed"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        top_failed.len() == 1
+            && top_failed[0]
+                .as_str()
+                .is_some_and(|f| f.contains("java/lang/Thread#getStackTrace")
+                    && !f.contains("stage0-name-beside-counted-trace")),
+        "a top-level Thread#getStackTrace on the renamed thread must be the one failure: {hs_stage0_top}"
+    );
+    let top_counts = hotspot_counts(&hs_stage0_top);
+    assert!(
+        top_counts
+            .iter()
+            .any(|c| c.0.contains("java/lang/Thread#getStackTrace"))
+            && !top_counts
+                .iter()
+                .any(|c| c.0.contains("java/lang/Thread#getName")
+                    || c.0.contains("java/lang/Thread#setName")),
+        "top level: Thread#getStackTrace counts, the Stage 0 name doesn't: {top_counts:?}\nhs={hs_stage0_top}"
+    );
+
+    // 4. Review r5 (item 1, the blocker): StackWalker#getCallerClass answers what JDK 25 answers.
+    //    The same probe runs on the plain JDK first (the oracle, in this box) and must print the
+    //    expected answers; then on HotSpot-Decaf, where it must give them with zero counts.
+    //    (a) a walker without RETAIN_CLASS_REFERENCE throws the JDK's own exception and message;
+    //    (b) SHOW_HIDDEN_FRAMES, called from a lambda body: the lambda proxy is dropped anyway,
+    //        so the answer is the class that ran the Supplier, not the hidden `$$Lambda` class;
+    //    (c) SHOW_REFLECT_FRAMES, called from a constructor run by Constructor.newInstance: the
+    //        reflection frames are dropped anyway, so the answer is the class that called
+    //        newInstance, not java.lang.reflect.Constructor.
+    const CALLER_EXPECTED: &str = "a=java.lang.UnsupportedOperationException: This stack walker does not have RETAIN_CLASS_REFERENCE access\n\
+b=probe.CallerProbe$Runner\n\
+c=probe.CallerProbe$Maker";
+    let caller_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r5-m1-stack"),
+        "r5_get_caller_class",
+        &mod_cp,
+        "fabric",
+        "probe/CallerProbe.java",
+        &format!(
+            r#"package probe;
+import java.util.Set;
+import java.util.function.Supplier;
+public class CallerProbe {{
+    static final String EXPECTED = "{expected}";
+    static final StackWalker HIDDEN = StackWalker.getInstance(
+        Set.of(StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_HIDDEN_FRAMES));
+    static final StackWalker REFLECT = StackWalker.getInstance(
+        Set.of(StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_REFLECT_FRAMES));
+
+    static String a() {{
+        try {{
+            return "returned " + StackWalker.getInstance().getCallerClass();
+        }} catch (RuntimeException e) {{
+            return e.getClass().getName() + ": " + e.getMessage();
+        }}
+    }}
+
+    static final class Runner {{
+        static Class<?> run(Supplier<Class<?>> s) {{ return s.get(); }}
+    }}
+
+    static String b() {{
+        Supplier<Class<?>> s = () -> HIDDEN.getCallerClass();
+        return Runner.run(s).getName();
+    }}
+
+    static final class Target {{
+        final Class<?> caller;
+        Target() {{ caller = REFLECT.getCallerClass(); }}
+    }}
+
+    static final class Maker {{
+        static Class<?> make() throws ReflectiveOperationException {{
+            return Target.class.getDeclaredConstructor().newInstance().caller;
+        }}
+    }}
+
+    static String c() {{
+        try {{
+            return Maker.make().getName();
+        }} catch (ReflectiveOperationException e) {{
+            return "threw " + e;
+        }}
+    }}
+
+    static String answers() {{
+        return "a=" + a() + "\nb=" + b() + "\nc=" + c();
+    }}
+
+    public static void main(String[] args) {{
+        System.out.print(answers());
+    }}
+
+    public void onInitialize() {{
+        String got = answers();
+        if (!EXPECTED.equals(got)) throw new IllegalStateException("getCallerClass differs from JDK 25:\n" + got);
+    }}
+}} // end"#,
+            expected = CALLER_EXPECTED.replace('\n', "\\n")
+        ),
+    );
+    let oracle = Command::new("java")
+        .args(["-cp"])
+        .arg(&caller_jar)
+        .arg("probe.CallerProbe")
+        .output()
+        .unwrap();
+    assert!(
+        oracle.status.success(),
+        "JDK oracle run failed: {}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&oracle.stdout),
+        CALLER_EXPECTED,
+        "the plain JDK 25 must give the expected getCallerClass answers"
+    );
+    let hs_caller = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &caller_jar,
+    );
+    assert_eq!(
+        hs_caller["failed"],
+        serde_json::json!([]),
+        "getCallerClass must answer as JDK 25 does: {hs_caller}"
+    );
+    assert!(
+        hotspot_counts(&hs_caller).is_empty(),
+        "getCallerClass's exact answers must cost zero counts: {:?}\nhs={hs_caller}",
+        hotspot_counts(&hs_caller)
     );
 }
