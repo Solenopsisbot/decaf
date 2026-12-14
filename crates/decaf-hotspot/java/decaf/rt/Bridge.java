@@ -27,6 +27,7 @@ public final class Bridge {
     /** Compatibility for shims generated before library-method IDs were linked in the stub. */
     public static Object callNamed(String owner, String name, String desc, Object receiver,
             Object[] args) {
+        requireAdmitted();
         var methods = NAMED.computeIfAbsent(owner, unused -> new ConcurrentHashMap<>());
         var signatures = methods.computeIfAbsent(name, unused -> new ConcurrentHashMap<>());
         Integer route = signatures.get(desc);
@@ -155,8 +156,57 @@ public final class Bridge {
     private static final ThreadLocal<Lookup> LOOKUP = ThreadLocal.withInitial(Lookup::new);
     private static final Thread REAPER;
     private static volatile boolean closed;
+    /** Active session's dispatch thread (Stage 0); null between sessions. */
+    private static volatile Thread dispatchThread;
+    /** Saved Java name of {@link #dispatchThread} before session open (M23), restored at close. */
+    private static volatile String savedDispatchName;
     /** Monotonic table epoch bumped by {@link #resetHandles} and {@link #shutdown}. */
     private static volatile long tableEpoch;
+
+    /**
+     * Called by Rust on session open / register so the hot path avoids a JNI check, and
+     * sets the dispatch thread's Java name to {@code "main"} (matching stock Fabric Loader 0.20.1
+     * across Mixin selection, preLaunch, and pre-server entrypoints, M23) while saving its actual
+     * previous Java name for restoration at session close.
+     */
+    static void bindDispatchThread() {
+        Thread cur = Thread.currentThread();
+        if (dispatchThread != cur) {
+            savedDispatchName = cur.getName();
+            dispatchThread = cur;
+        }
+        if (!"main".equals(cur.getName())) {
+            cur.setName("main");
+        }
+    }
+
+    /** Called by Rust on session close / drop; restores the dispatch thread's actual previous name. */
+    static void clearDispatchThread() {
+        Thread prev = dispatchThread;
+        String saved = savedDispatchName;
+        dispatchThread = null;
+        savedDispatchName = null;
+        if (prev != null && saved != null && Thread.currentThread() == prev && !saved.equals(prev.getName())) {
+            prev.setName(saved);
+        }
+    }
+
+    static boolean isDispatchThread() {
+        return Thread.currentThread() == dispatchThread;
+    }
+
+    private static native void checkAdmitted();
+
+    /**
+     * Stage 0 (`docs/hotspot/threads.md`): gate Bridge entry points before touching
+     * {@link #LOOKUP}, {@link #HANDLE_LOCK} ({@link #IDS}/{@link #OBJECTS}/{@link #FREE}), or
+     * {@link #NAMED} so an un-admitted thread refuses without mutating handle tables.
+     */
+    private static void requireAdmitted() {
+        if (Thread.currentThread() != dispatchThread) {
+            checkAdmitted();
+        }
+    }
 
     static {
         OBJECTS.add(null); // Slot zero is reserved for null.
@@ -194,6 +244,7 @@ public final class Bridge {
     /** Called by Rust after closing native admission, while the owner is still attached. */
     private static void shutdown() {
         closed = true;
+        clearDispatchThread();
         isShimLinked = false;
         REAPER.interrupt();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
@@ -410,6 +461,7 @@ public final class Bridge {
     /** Link a reference lane. Callers must fence the original object after using the ID. */
     public static long linkHandle(Object object) {
         if (object == null) return 0;
+        requireAdmitted();
         Entry e = entry(object);
         try {
             if (!e.linked) {
@@ -429,6 +481,7 @@ public final class Bridge {
      */
     public static long linkReceiver(Object object) {
         if (object == null) return 0;
+        requireAdmitted();
         Entry e = entry(object);
         try {
             if (!e.linked) {

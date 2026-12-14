@@ -67,6 +67,7 @@ public final class Entrypoints {
             int n = 6 * i;
             declarations[i] = new Declaration(rows[n], rows[n + 1], rows[n + 2], rows[n + 3], rows[n + 4], rows[n + 5]);
         }
+        Driver.resetDispatchThread();
         resetLaunchState();
         // Stock-launch condition 4: the (b1)/(b2) property tables model a dedicated server only.
         decaf.rt.sandbox.SystemProperties.useLaunchModel(

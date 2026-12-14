@@ -103,7 +103,7 @@ public final class MixinWeaver implements Weaving {
     private final Field configsField;
     private final Field pendingConfigsField;
     /** How many selected configs {@link #readSelection} last read (see {@link #reselect}). */
-    private int selectedRead = -1;
+    private volatile int selectedRead = -1;
     /**
      * Every class a mixin may target: the listed mixins' targets before any plugin answered,
      * and the selected ones. A selection that ran after a count may have rejected a target
@@ -409,6 +409,11 @@ public final class MixinWeaver implements Weaving {
         }
         if (now == selectedRead) return;
         synchronized (this) {
+            try {
+                if (selectedConfigCount() == selectedRead) return;
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(e);
+            }
             Set<String> keptBefore = Set.copyOf(configs.keptBy.keySet());
             Set<String> parentsBefore = Set.copyOf(configs.unwovenParents);
             try {
