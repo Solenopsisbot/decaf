@@ -7809,7 +7809,9 @@ fn is_verified_dfu_codec_shim(class: &str) -> bool {
 /// real game too, so running it on the shim (where it calls the shim's routed methods, as it
 /// calls the real class's) is what the game runs. Each row was checked by reflection over the
 /// real 26.3 server jar and NeoForge 26.3.0.101's patched one for registries, or over
-/// Fabric Loader 0.20.1 and the fdcd7c055 shim for AnyVersionPredicate. `B4B5Scanner.auditAllowlist` refuses every other non-shim default. A row
+/// Fabric Loader 0.20.1 and the fdcd7c055 shim for AnyVersionPredicate and the two
+/// CustomValue iterables (custom_value_tests). `B4B5Scanner.auditAllowlist` refuses every other
+/// non-shim default. A row
 /// names the method with its descriptor, so an overload of an exempt default is still refused
 /// (r21 review F6.5).
 // Only the audits read it (B4B5Scanner.auditAllowlist and the lock tests); nothing at run time.
@@ -7821,6 +7823,20 @@ pub(crate) const REAL_INHERITED_DEFAULTS: &[(&str, &[&str])] = &[
             "java/util/function/Predicate#and(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;",
             "java/util/function/Predicate#negate()Ljava/util/function/Predicate;",
             "java/util/function/Predicate#or(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;",
+        ],
+    ),
+    (
+        crate::loader::exact::CUSTOM_VALUE_OBJECT,
+        &[
+            "java/lang/Iterable#forEach(Ljava/util/function/Consumer;)V",
+            "java/lang/Iterable#spliterator()Ljava/util/Spliterator;",
+        ],
+    ),
+    (
+        crate::loader::exact::CUSTOM_VALUE_ARRAY,
+        &[
+            "java/lang/Iterable#forEach(Ljava/util/function/Consumer;)V",
+            "java/lang/Iterable#spliterator()Ljava/util/Spliterator;",
         ],
     ),
     (
@@ -9742,14 +9758,17 @@ mod lock_tests {
         // ones the real classes inherit too, and each is listed. The list is exactly what
         // reflection over the real 26.3 classes resolves to Iterable's own defaults; anything
         // else would let a shim default leak (the bench scan proves it on the shipped jar).
-        for registry in [
+        // The same exact pair is inherited by both Fabric custom-value containers.
+        for class in [
+            crate::loader::exact::CUSTOM_VALUE_OBJECT,
+            crate::loader::exact::CUSTOM_VALUE_ARRAY,
             "net/minecraft/core/MappedRegistry",
             "net/minecraft/core/DefaultedMappedRegistry",
         ] {
-            assert!(super::is_verified_exact_shim(registry), "{registry}");
+            assert!(super::is_verified_exact_shim(class), "{class}");
             let listed = super::REAL_INHERITED_DEFAULTS
                 .iter()
-                .find(|(class, _)| *class == registry)
+                .find(|(owner, _)| *owner == class)
                 .map(|(_, defaults)| *defaults);
             assert_eq!(
                 listed,
@@ -9759,7 +9778,7 @@ mod lock_tests {
                         "java/lang/Iterable#spliterator()Ljava/util/Spliterator;"
                     ][..]
                 ),
-                "{registry}: its inherited defaults"
+                "{class}: its inherited defaults"
             );
         }
         // Every exemption names an allow-listed class.
@@ -10261,6 +10280,8 @@ mod door_host_epoch_tests {
     }
 }
 
+#[cfg(test)]
+mod custom_value_tests;
 #[cfg(test)]
 mod game_rule_tests;
 #[cfg(test)]

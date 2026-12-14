@@ -1555,6 +1555,8 @@ mod tests {
         }
         java_sources(&crate_dir.join("java/decaf/rt"), &mut sources);
 
+        sources.push(crate_dir.join("tests/oracle/CustomValueAudit.java"));
+
         // External non-shim library classes (NOT in Facts).
         sources.push(write_java(
             &src,
@@ -2545,6 +2547,13 @@ public final class B4B5Scanner {
                 let obj_arr = make_arr(env, &str_cls, &obj_classes);
                 let ident_arr = make_arr(env, &str_cls, &ident_classes);
                 let inherited_arr = make_arr(env, &str_cls, &inherited);
+                env.call_static_method(
+                    "decaf/rt/CustomValueAudit",
+                    "negatives",
+                    "([Ljava/lang/String;)V",
+                    &[JValue::Object(&inherited_arr)],
+                )
+                .map_err(|_| crate::java_error(env))?;
                 env.call_static_method(
                     "decaf/rt/B4B5Scanner",
                     "auditAllowlist",
