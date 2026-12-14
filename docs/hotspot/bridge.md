@@ -42,9 +42,17 @@ checks for JDK idle parks or clean worker exit. It classifies raw threads withou
 waiting for their exit. Only a mod-observed untimed join can establish that
 edge. An unobserved task is charged to its submitter. A worker blocked in a queue
 callback is charged to its pool owner. For a terminated worker, the supervisor
-compares its count and refusal totals at normal return from the pool runnable
-and after termination. Extra activity by a custom factory invalidates the exit
-marker and incurs a pool-owner charge.
+compares its own counts and refusals at normal return from the pool runnable
+and after termination. The pool retains numeric identities and exit evidence
+through classification even if the JVM collects the worker. New factory
+effects invalidate the marker and incur a pool-owner charge. Effects imported
+by observing an already completed task are excluded.
+
+Queues must be physically empty, including cancelled entries. A custom queue
+or a queue with a potentially contended lock is queried on a daemon under
+the shared deadline. A failed or blocked query cannot certify reuse. This is
+a snapshot and assumes a truthful queue implementation. Fork/join counts
+are the JDK's estimates. The supervisor also checks worker parks and joins.
 
 The trusted future hooks distinguish manual completion from completion by the
 underlying function. An untimed wait for a manually completed stage imports
@@ -73,7 +81,16 @@ Through the post-teardown snapshot, each late event adds one unknown call
 and one failure per attributed owner. CLI, facts and embedded reports use the
 same count key. A launch with a successful stage and a late failure becomes
 partial unless the report was already refused. Later events remain in the
-durable ledger and cannot amend an already returned report.
+durable ledger and cannot amend an already returned report. A raw runner
+starting its body after close can still bind to that ledger for reporting.
+Model access requires the matching active session and an unsealed report.
+
+The Fabric CLI sends owned JSON to the process main thread before the JVM
+owner detaches. Detach may need the dispatch thread's public monitor. Once
+the output is flushed, the main thread waits at most five seconds for detach
+before exiting with status 124. Only the JVM owner handles JNI references,
+detaches, and then invokes bounded VM destruction. This process-level fallback
+does not cover an embedder's own detach or a blocked output stream.
 
 ### Native admission and unwind handling
 

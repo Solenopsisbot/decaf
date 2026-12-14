@@ -180,15 +180,6 @@ public final class ModThreads {
             entries.clear();
             drain();
         }
-        List<K> keys() {
-            drain();
-            List<K> live = new ArrayList<>();
-            for (Key<K> key : entries.keySet()) {
-                K k = key.get();
-                if (k != null) live.add(k);
-            }
-            return live;
-        }
     }
 
     private static final WeakIdentityMap<Thread, Boolean> LOGICAL_DAEMON = new WeakIdentityMap<>();
@@ -318,7 +309,16 @@ public final class ModThreads {
             Object[] raw = readThreadOutcomeNative(tag.sessionId, tag.threadKey);
             if (raw == null || raw.length != 2 || !(raw[0] instanceof Long count)
                     || !(raw[1] instanceof String[] messages)) return null;
-            return new WorkerExit(count, messages.length);
+            // A successful join imports the observed task's ledger into this
+            // context. Only operations emitted by the worker dirty its exit.
+            long own = count;
+            int refusals = messages.length;
+            Merges imports = CONTEXT_MERGES.get(tag.threadKey);
+            if (imports != null) {
+                for (long n : imports.counts.values()) own -= n;
+                refusals -= imports.refusalSources.size();
+            }
+            return own < 0 || refusals < 0 ? null : new WorkerExit(own, refusals);
         }
     }
 
@@ -474,6 +474,12 @@ public final class ModThreads {
         }
     }
 
+    // Keep the evidence through classification, independently of collection
+    // of terminated Thread objects. ThreadTag has no reference to the thread.
+    private record PoolWorker(WeakReference<Thread> thread, ThreadTag tag) {
+        PoolWorker(Thread thread, ThreadTag tag) { this(new WeakReference<>(thread), tag); }
+    }
+
     static final class SupervisedPool {
         final long sessionId;
         final ExecutorService pool;
@@ -481,7 +487,7 @@ public final class ModThreads {
         final boolean isForkJoin;
         final boolean unbounded;
         final boolean saturable;
-        final WeakIdentityMap<Thread, Boolean> workers = new WeakIdentityMap<>();
+        final List<PoolWorker> workers = new ArrayList<>();
         boolean quiescent;
         boolean trustedFactory = true;
 
@@ -1622,7 +1628,7 @@ public final class ModThreads {
                     }
                     THREAD_TAGS.put(t, tag);
                     if (ownerPool != null) {
-                        ownerPool.workers.put(t, Boolean.TRUE);
+                        ownerPool.workers.add(new PoolWorker(t, tag));
                     }
                 }
                 t.setUncaughtExceptionHandler(makeWorkerUeh());
@@ -1679,7 +1685,7 @@ public final class ModThreads {
                     COMMON_POOL_WORKERS.put(w, Boolean.TRUE);
                     THREAD_TAGS.put(w, tag);
                     if (holder[0] != null) {
-                        holder[0].workers.put(w, Boolean.TRUE);
+                        holder[0].workers.add(new PoolWorker(w, tag));
                     }
                 }
                 w.setUncaughtExceptionHandler(makeWorkerUeh());
@@ -2016,7 +2022,7 @@ public final class ModThreads {
             appendReason(poisonReasons, "task not joined (" + task.origin.modIds() + ")");
         }
         for (SupervisedPool pool : pools) {
-            boolean idle = poolWorkersSettled(pool, true);
+            boolean idle = poolWorkersSettled(pool, true) && emptyQueue(pool, deadline);
             pool.quiescent = idle && !unjoined.contains(pool);
             if (!idle) {
                 recordAttributedCountNative(sid, pool.origin.modIdsArray(), "hotspot",
@@ -2070,24 +2076,43 @@ public final class ModThreads {
         return false;
     }
 
-    private static List<Thread> workers(SupervisedPool pool) {
-        synchronized (STATE_LOCK) { return pool.workers.keys(); }
+    private static List<PoolWorker> workers(SupervisedPool pool) {
+        synchronized (STATE_LOCK) { return List.copyOf(pool.workers); }
     }
 
     private static boolean poolWorkersSettled(SupervisedPool pool, boolean certifyExit) {
-        for (Thread w : workers(pool)) {
-            if (w.isAlive()) {
+        for (PoolWorker worker : workers(pool)) {
+            Thread w = worker.thread.get();
+            if (w != null && w.isAlive()) {
                 if (!trustedPark(w, pool)) return false;
             } else {
-                if (w.getThreadGroup() != null) return false; // NEW
+                if (w != null && w.getThreadGroup() != null) return false; // NEW
                 if (certifyExit && !pool.isForkJoin) {
-                    ThreadTag tag;
-                    synchronized (STATE_LOCK) { tag = THREAD_TAGS.get(w); }
-                    if (tag == null || tag.exit == null || !tag.exit.equals(WorkerExit.snapshot(tag))) return false;
+                    ThreadTag tag = worker.tag;
+                    if (tag.exit == null || !tag.exit.equals(WorkerExit.snapshot(tag))) return false;
                 }
             }
         }
         return true;
+    }
+
+    // A cancelled FutureTask can remain queued even with no workers. Require
+    // physical emptiness. A custom queue's callback (or a contended queue lock)
+    // must never block the dispatcher.
+    private static boolean emptyQueue(SupervisedPool pool, long deadline) {
+        if (pool.isForkJoin) {
+            ForkJoinPool fj = (ForkJoinPool) pool.pool;
+            return !fj.hasQueuedSubmissions() && fj.getQueuedTaskCount() == 0;
+        }
+        BlockingQueue<Runnable> queue = ((ThreadPoolExecutor) pool.pool).getQueue();
+        if (queue.getClass() == LinkedBlockingQueue.class
+                || queue.getClass() == java.util.concurrent.SynchronousQueue.class) return queue.isEmpty();
+        try {
+            return runUntil("decaf-queue-check", deadline, queue::isEmpty);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
     }
 
     // Even a timed Thread.join can wait indefinitely for the public Thread
@@ -2158,8 +2183,9 @@ public final class ModThreads {
                 if (singleLaunch && !pool.quiescent) continue;
                 if (!pool.pool.awaitTermination(Math.max(0, deadline - System.nanoTime()),
                         TimeUnit.NANOSECONDS)) return false;
-                for (Thread worker : workers(pool)) {
-                    if (worker.isAlive() && !worker.join(java.time.Duration.ofNanos(
+                for (PoolWorker record : workers(pool)) {
+                    Thread worker = record.thread.get();
+                    if (worker != null && worker.isAlive() && !worker.join(java.time.Duration.ofNanos(
                             Math.max(0, deadline - System.nanoTime())))) return false;
                 }
                 // Already charged dirty exits need only terminate. Recheck newly

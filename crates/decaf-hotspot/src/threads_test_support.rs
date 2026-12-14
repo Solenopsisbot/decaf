@@ -149,3 +149,9 @@ pub fn compile_runtime_with_probe(
 pub fn native_ticket() -> Option<impl Drop> {
     crate::vm::enter_worker_native()
 }
+
+/// Exercise the CLI interval between snapshotting the report and closing admission.
+pub fn seal_empty_report() -> Result<(), String> {
+    bridge::try_with(|state| bridge::seal_report(state, &mut Vec::new()))
+        .map_err(|fail| format!("seal report: {fail:?}"))
+}

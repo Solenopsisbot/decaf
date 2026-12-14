@@ -411,7 +411,7 @@ extern "system" fn mt_is_session_active<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
 ) -> jni::sys::jboolean {
-    native::boundary(&mut env, 0, |_| u8::from(bridge::is_lifecycle_active()))
+    native::boundary(&mut env, 0, |_| u8::from(bridge::thread_window_active()))
 }
 
 extern "system" fn mt_current_exec_context_id<'l>(mut env: JNIEnv<'l>, _: JClass<'l>) -> i64 {

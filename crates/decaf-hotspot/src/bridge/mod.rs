@@ -868,7 +868,9 @@ fn record_context_counted(ledger: &std::sync::Mutex<SessionLedger>, session_id: 
 }
 
 /// Bind the current OS thread permanently to `(session_id, thread_key)` as a supervised
-/// `ModWorker` (Stage 1, m1, m21). Returns `true` iff `session_id` exists in [`SESSIONS`].
+/// `ModWorker` (Stage 1, m1, m21). A runner may reach its first instruction
+/// after close. Its immutable binding still routes diagnostics to the old
+/// ledger. Model access separately requires ACTIVE, matching unsealed state.
 pub fn bind_worker(
     session_id: u64,
     thread_key: u64,
@@ -876,7 +878,7 @@ pub fn bind_worker(
     stage: String,
     thread_name: String,
 ) -> bool {
-    if session_id == 0 || active_session_id() != session_id || !context_matches(session_id) {
+    if session_id == 0 || !context_matches(session_id) || ledger_for_session(session_id).is_none() {
         return false;
     }
     WORKER_BINDING.with(|slot| {
@@ -1066,6 +1068,20 @@ pub fn set_teardown_in_progress(session_id: u64, in_progress: bool) {
 /// Whether a bridge session is currently `ACTIVE` (used by Stage 1 dispatch-thread `getName` m18).
 pub fn is_lifecycle_active() -> bool {
     LIFECYCLE.load(Ordering::Acquire) == ACTIVE
+}
+
+/// Report sealing closes the worker's window before the CLI drops its
+/// installation. Keep the original member key on protocol counts in that gap.
+pub fn thread_window_active() -> bool {
+    if !is_lifecycle_active() {
+        return false;
+    }
+    let worker =
+        WORKER_BINDING.with(|slot| slot.borrow().as_ref().map(|binding| binding.session_id));
+    worker.is_none_or(|sid| {
+        ledger_for_session(sid)
+            .is_some_and(|ledger| !ledger.lock().unwrap_or_else(|e| e.into_inner()).closed)
+    })
 }
 
 /// Active session ID, or `0` if none is currently active.
