@@ -432,6 +432,12 @@ public final class Boundary {
 
     private static final String MIXIN_SERVICE_NAME = Policy.MIXIN_SERVICE.replace('/', '.');
 
+    /** Identify the real stand-in without linking the optional Mixin runtime. */
+    static boolean isMixinLogger(Object value) {
+        return value != null && value.getClass().getClassLoader() == Boundary.class.getClassLoader()
+                && value.getClass().getName().equals("decaf.rt.mixin.impl.Log");
+    }
+
     private static boolean notMixinServiceClass(Object receiver) {
         return !isMixinServiceClass(receiver);
     }
@@ -669,9 +675,21 @@ public final class Boundary {
                     FileStreams.poison(args[1]);
                     return counted(owner, name, desc, result);
                 } else {
-                    var decision = reflectionRule(member).decision(args.length > 1 ? args[1] : null);
+                    Object target = args.length > 1 ? args[1] : null;
+                    var decision = reflectionRule(member).decision(target);
                     if (decision.denied) throw Bridge.refuse(memberKey(decision.member));
-                    if (decision.action != Action.PASS) {
+                    if (decision.action == Action.MODEL && member.getDeclaringClass() == java.util.Objects.class
+                            && member.getName().equals("toIdentityString") && name.equals("invoke")) {
+                        // Read the caller's argument once. Leave invalid arity and null handling
+                        // (including InvocationTargetException) to Method.invoke itself.
+                        if (args[2] instanceof Object[] supplied && supplied.length == 1) {
+                            Object value = supplied[0];
+                            if (value != null) return Models.identityString(value);
+                            args[2] = new Object[] {null};
+                        }
+                        return (Object) originalArray.invokeExact(args);
+                    }
+                    if (!decision.passes(target)) {
                         // A counted reflective call may be any member: it sets the epoch
                         // (review round 5: reflection is on no allow-list).
                         return counted(owner, name, desc, result);
@@ -688,7 +706,7 @@ public final class Boundary {
                 boolean mixinLookup = internal(DecafNames.element(lk.lookupClass())).startsWith("org/spongepowered/asm/mixin/");
                 // Re-review 2 B3: `findClass` resolves a name in the lookup class's loader, where
                 // Decaf's runtime is parent-first: by any spelling, refused.
-                if (name.equals("findClass") && args[1] instanceof String className && DecafNames.isDecafName(className)) {
+                if (name.equals("findClass") && args[1] instanceof String className && DecafNames.unsupportedLookup(className)) {
                     throw Bridge.refuse(owner + "#" + name + desc + " " + className);
                 }
                 if (args[1] instanceof Member target) {
@@ -770,12 +788,12 @@ public final class Boundary {
                 // runtime (parent-first, FabricClassLoader), arrays through their element. Knot
                 // has no such class. Any name argument counts (`findClass(module, name)`).
                 for (int i = isStatic ? 0 : 1; i < args.length; i++) {
-                    if (args[i] instanceof String className && DecafNames.isDecafName(className)) {
+                    if (args[i] instanceof String className && DecafNames.unsupportedLookup(className)) {
                         throw Bridge.refuse(owner + "#" + name + desc + " " + className);
                     }
                 }
             } else if (owner.equals("java/lang/invoke/MethodType")) {
-                if (args[0] instanceof String descriptor && DecafNames.descriptorNamesDecaf(descriptor)) {
+                if (args[0] instanceof String descriptor && DecafNames.unsupportedDescriptor(descriptor)) {
                     throw Bridge.refuse(owner + "#" + name + desc + " " + descriptor);
                 }
             } else if (name.equals("resolveConstantDesc") && owner.startsWith("java/lang/constant/")) {
@@ -788,7 +806,7 @@ public final class Boundary {
                         && !(receiver instanceof String || receiver instanceof Number)) {
                     throw Bridge.refuse(owner + "#" + name + desc);
                 }
-                if (descriptor != null && DecafNames.descriptorNamesDecaf(descriptor)) {
+                if (descriptor != null && DecafNames.unsupportedDescriptor(descriptor)) {
                     throw Bridge.refuse(owner + "#" + name + desc + " " + descriptor);
                 }
             } else if (receiver instanceof Class<?> target && name.equals("newInstance")) {
@@ -861,7 +879,7 @@ public final class Boundary {
         private boolean reflectionPasses(Member member, Object receiver) {
             if (member == null || FileStreams.standIn(receiver)) return false;
             var decision = reflectionRule(member).decision(receiver);
-            return !decision.denied && decision.action == Action.PASS;
+            return !decision.denied && decision.passes(receiver);
         }
 
         private MemberRule reflectionRule(Member member) {
@@ -872,7 +890,21 @@ public final class Boundary {
             return rule;
         }
 
-        private record MemberDecision(Member member, Action action, boolean denied) {}
+        private record MemberDecision(Member member, Action action, boolean denied) {
+            // Both reflection paths must test the value on every invocation. Class objects
+            // all have the same runtime class, so a cached decision cannot distinguish them.
+            boolean passes(Object receiver) {
+                if (action == Action.GUARD && member.getDeclaringClass() == Class.class
+                        && member instanceof Method method && !Modifier.isStatic(method.getModifiers())
+                        && !method.getName().equals("newInstance")) {
+                    return receiver instanceof Class<?> && !isMixinServiceClass(receiver);
+                }
+                // Object.getClass is final, so reflective invocation never selects an override
+                // and never runs the direct call's FileStreams.jdkClass filter.
+                return action == Action.PASS && !(member.getDeclaringClass() == Object.class
+                        && member.getName().equals("getClass") && isMixinLogger(receiver));
+            }
+        }
 
         private MemberDecision memberDecision(Member member) {
             Class<?> owner = member.getDeclaringClass();

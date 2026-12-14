@@ -30,6 +30,23 @@ public final class DecafNames {
         return path.equals("decaf") || path.startsWith("decaf/");
     }
 
+    // Fabric's package-private MixinLogger is observable even without access to its
+    // constructor. Neither a missing class nor a shim is the type of Service.logger's Log.
+    private static final String MIXIN_LOGGER = "net/fabricmc/loader/impl/launch/knot/MixinLogger";
+
+    static boolean unsupportedLookup(String name) {
+        String type = element(name);
+        return isDecafName(type) || type.endsWith("MixinLogger") && type.replace('.', '/').equals(MIXIN_LOGGER);
+    }
+
+    /** The service has Knot's name and shape but its method bodies delegate to Decaf. */
+    public static boolean unsupportedMixinBytes(String name) {
+        if (!name.endsWith("MixinServiceKnot") && !name.endsWith("MixinLogger")) return false;
+        // Check the path classBytes actually requests, including mixed separators and empty segments.
+        String path = normalized(name.replace('.', '/'));
+        return path.equals(Policy.MIXIN_SERVICE) || path.equals(MIXIN_LOGGER);
+    }
+
     /**
      * Re-review 2 B2/B3: the element class an array name or descriptor names, in its own spelling
      * ({@code [Ldecaf.rt.Bridge;} and {@code [[Ldecaf/rt/Bridge;} name {@code decaf.rt.Bridge} and
@@ -64,10 +81,19 @@ public final class DecafNames {
      * {@code java.lang.constant} descriptors resolve every class they name.
      */
     public static boolean descriptorNamesDecaf(String descriptor) {
+        return namesType(descriptor, DecafNames::isDecafName);
+    }
+
+    /** Resolving a ClassDesc or MethodType has the same lookup restrictions as Class.forName. */
+    static boolean unsupportedDescriptor(String descriptor) {
+        return namesType(descriptor, DecafNames::unsupportedLookup);
+    }
+
+    private static boolean namesType(String descriptor, java.util.function.Predicate<String> refused) {
         for (int i = descriptor.indexOf('L'); i >= 0; i = descriptor.indexOf('L', i + 1)) {
             int end = descriptor.indexOf(';', i);
             if (end < 0) return false;
-            if (isDecafName(descriptor.substring(i + 1, end))) return true;
+            if (refused.test(descriptor.substring(i + 1, end))) return true;
             i = end;
         }
         return false;
@@ -79,7 +105,8 @@ public final class DecafNames {
      * Re-review 2 B3: the first class of Decaf's runtime that class file {@code bytes} names
      * where the JVM would resolve it through the defining loader, or null. That covers a class
      * entry ({@code ldc}, {@code checkcast}, {@code instanceof}, {@code new}, an array of any
-     * dimension, a catch type, a supertype, a member's owner) and a method type constant. Decaf's
+     * dimension, a catch type, a supertype, a member's owner), method type constants and
+     * descriptors of declared and referenced members. Decaf's
      * runtime is parent-first in the mod loader, so mod bytecode that names one would get Decaf's
      * class, where Knot has none. The scan only parses a class whose bytes contain
      * {@code decaf/}. None of the settled pack's 88,005 classes do, nested jars included.
@@ -100,6 +127,20 @@ public final class DecafNames {
                     && descriptorNamesDecaf(m.descriptor().stringValue())) {
                 return m.descriptor().stringValue();
             }
+            if (entry instanceof java.lang.classfile.constantpool.NameAndTypeEntry n
+                    && descriptorNamesDecaf(n.type().stringValue())) {
+                return n.type().stringValue();
+            }
+        }
+        // A declaration alone needs only a UTF-8 descriptor, with no Class or NameAndType
+        // constant for the declared type. Never treat arbitrary UTF-8 strings as descriptors.
+        for (var field : model.fields()) {
+            String descriptor = field.fieldType().stringValue();
+            if (descriptorNamesDecaf(descriptor)) return descriptor;
+        }
+        for (var method : model.methods()) {
+            String descriptor = method.methodType().stringValue();
+            if (descriptorNamesDecaf(descriptor)) return descriptor;
         }
         return null;
     }

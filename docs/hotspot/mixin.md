@@ -415,8 +415,9 @@ Review r19 B2: what a mod can read of that logger and of the service now matches
 each one):
 - `getType` is "Fabric Mixin Logger"; it was "Decaf console";
 - the service's `getName` is "Knot/Fabric"; it was "Decaf/HotSpot";
-- the logger's `toString` names `MixinLogger`. The service is Fabric's `MixinServiceKnot` itself ("The service's
-  class" below), and neither overrides `Object`'s;
+- Fabric's logger inherits `Object.toString`. Decaf's `Log` overrides it to print the same `MixinLogger` name and
+  hexadecimal identity hash. The model for `Objects.toIdentityString` returns this same text for that final logger
+  class and calls the JDK for other values. Both services inherit `Object.toString`.
 - a message is formatted only at a level Fabric logs: INFO and above, under the dedicated server's root-INFO
   `log4j2.xml`. Formatting uses `MixinLogger`'s own loop, so a DEBUG argument's `toString` never runs, and an INFO
   one's does;
@@ -427,7 +428,8 @@ These are counted:
   `decaf.` classes a mod can reach (the bridge's `decaf.impl.carrier.*`, the JUL handler) are other lanes'
   documented residuals. The service is now Fabric's own class ("The service's class" below), and its `getClass`
   passes. That holds through any Mixin type (Ksyxis calls it on `IClassBytecodeProvider`): `getClass` on a
-  `org.spongepowered.asm` owner is a pass site, so `jdkClass` decides;
+  `org.spongepowered.asm` owner is a pass site, so `jdkClass` decides. Reflective `Object.getClass` on the logger
+  counts `Method.invoke` because that path bypasses `jdkClass`.
 - a logged exception unless every throwable in its cause and suppressed graph is trusted (review r19 B2').
   Trusted means every class in its chain is one of two kinds. It is Mixin's own `org.spongepowered.asm` class (by
   package and defining loader), or a `java.base` class that holds nothing a mod could supply. Re-review 2 B1: being
@@ -460,8 +462,9 @@ Everything else counts:
 - `util.Files`, shaded Guava and the annotation processor;
 - every ASM `main`.
 
-A counted member that answers an object (`getResourceAsStream`, `Extensions#getExtensions`) is
-refused at its return, as every counted host call is since #705: Decaf has no object to hand back.
+A counted call can return a placeholder. Using it is refused, so an unused `getResourceAsStream` result can
+leave the caller running with a count. When the result type cannot hold a placeholder (for example `Class`),
+the refusal happens at return.
 
 ### The service's class
 
@@ -505,8 +508,14 @@ What a mod reaches, member by member:
   answers over the caller's loader (`Models.mixinFindClass`; it initializes as a mod's own `Class.forName` does here).
   The class is only handed to the mod. What the mod then does with it (a constructor, a method) is its own call, gated
   as any other. Mixin's own calls still go through `Service.findClass`, which loads only the mods' and the weaver's
-  classes (H7 above). A Decaf name is refused either way. Any other receiver of `findClass` (a mod's own provider) is
+  classes (H7 above). A Decaf name is refused either way. Both provider overloads refuse the Fabric
+  `MixinLogger` name, including arrays. A caught lookup failure or a shim would give the wrong answer for
+  `isInstance(service.getLogger(name))`. The same restriction applies to direct `Class.forName`, loader and
+  `Lookup.findClass` lookups and to resolution of class and method descriptors. Any other provider receiver is
   counted.
+- **Bytecode.** All three `getClassNode` overloads read mod classes through `Service.classBytes`. That common
+  path refuses the service and logger by resource path, including dotted and internal names. The service's
+  `getLogger` bytecode calls Decaf's `Service.logger` where Knot calls `MixinLogger.get`.
 - **Counted.**
   - `findAgentClass`: Knot loads from its own app class path, which Decaf does not have. `getClassPath` too.
   - `isClassLoaded`: Knot asks its class loader; Decaf's owners only approximate it.
@@ -524,8 +533,10 @@ it implements (`Boundary.published`).
 name and shape is Decaf's: declared members and their order, the loader, the protection domain, the package, the
 module, the nest and resources. So every `java/lang/Class` member outside `Policy.serviceClassExact` (name, modifiers,
 supertypes, kind predicates, `isInstance`/`cast`/`asSubclass`, annotations, `toString`) is a GUARD site. It runs as
-written on any other class, through a constant `guardWithTest` on the receiver, and counts on the service's.
-`getResource` and `getResourceAsStream` on it are counted in their model.
+written on other classes through a constant `guardWithTest` on the receiver, and counts on the service's.
+`Method.invoke` checks the represented class on every invocation of these guarded instance methods, even when
+the same reflected method was just called on a mod class. `Class.newInstance` keeps its separate constructor rule.
+`getResource` and `getResourceAsStream` on the service class are counted in their model.
 
 Re-review 2 B2/B3: every identity check reads the element class, because an array of a class shares its loader,
 module and resources:
@@ -545,9 +556,10 @@ name, arrays included:
 - `MethodType.fromMethodDescriptorString` and `ClassDesc`/`MethodTypeDesc#resolveConstantDesc`, which resolve every
   class a descriptor names;
 - the mod's own bytecode. A class entry (`ldc`, cast, `instanceof`, `new`, an array of any dimension, a catch type, a
-  supertype, an owner) or a method type constant that names a Decaf class refuses the class as it is defined
-  (`DecafNames.runtimeReference`, over the woven bytes, since a mixin's code lands in its target). Only a class whose
-  bytes contain `decaf/` is parsed. None of the settled pack's 88,005 classes do, nested jars included.
+  supertype, an owner), a method type constant or a member descriptor naming a Decaf class causes refusal at
+  definition. `DecafNames.runtimeReference` reads the woven bytes, including field and method declarations whose
+  descriptors can exist only as UTF-8 entries. A descriptor-shaped string literal alone is harmless. Only a class
+  whose bytes contain `decaf/` is parsed. None of the settled pack's 88,005 classes do, nested jars included.
 
 `ModClassLoader.isShim` is deliberately not canonicalised. An array of a shim class has only the JVM's own members
 (`clone`, `length`), never host answers, so treating it as a shim would refuse `Item[]::clone`

@@ -158,6 +158,9 @@ public final class Service {
     public static byte[] classBytes(String name) throws ClassNotFoundException, IOException {
         // H7 adversarial round: Mixin never reads Decaf's runtime classes for a mod.
         refuseDecaf(name, "class bytes");
+        if (decaf.rt.sandbox.DecafNames.unsupportedMixinBytes(name)) {
+            throw decaf.rt.Bridge.refuse("Mixin service class bytes " + name);
+        }
         URL url = loader.getResource(name.replace('.', '/') + ".class");
         if (url == null) throw new ClassNotFoundException(name.replace('/', '.'));
         try (InputStream in = open(url)) {

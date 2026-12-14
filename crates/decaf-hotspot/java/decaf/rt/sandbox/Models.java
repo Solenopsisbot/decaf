@@ -81,7 +81,13 @@ final class Models {
 
     private Models() {}
 
+    static String identityString(Object value) {
+        // Log is final. Its toString is exactly Fabric's binary name + '@' + identity hash.
+        return Boundary.isMixinLogger(value) ? value.toString() : java.util.Objects.toIdentityString(value);
+    }
+
     static Object invoke(ClassLoader loader, String owner, String name, String desc, Object[] args) throws Throwable {
+        if (owner.equals("java/util/Objects") && name.equals("toIdentityString")) return identityString(args[0]);
         if (name.equals("printStackTrace")) {
             ((Throwable) args[0]).printStackTrace(Boundary.console(true));
             return null;
@@ -90,7 +96,7 @@ final class Models {
             if (!(args[0] instanceof String binaryName)) return Boundary.counted(owner, name, desc, Class.class);
             // Re-review 2 B3: Decaf's runtime is parent-first in every loader a mod reaches, so a
             // `decaf.` name, an array of one included, would answer a class Knot does not have.
-            if (DecafNames.isDecafName(binaryName)) throw Bridge.refuse(owner + "#" + name + desc + " " + binaryName);
+            if (DecafNames.unsupportedLookup(binaryName)) throw Bridge.refuse(owner + "#" + name + desc + " " + binaryName);
             ClassLoader requested = args.length == 1 ? loader : (ClassLoader) args[2];
             Class<?> type = Class.forName(binaryName, false, requested);
             if ((args.length == 1 || (boolean) args[1]) && type.getClassLoader() == loader) {
@@ -504,7 +510,7 @@ final class Models {
             return Boundary.counted(owner, "findClass", desc, Class.class);
         }
         String binaryName = (String) args[1];
-        if (binaryName != null && DecafNames.isDecafName(binaryName)) {
+        if (binaryName != null && DecafNames.unsupportedLookup(binaryName)) {
             throw Bridge.refuse("Mixin service findClass " + binaryName);
         }
         if (args.length == 2) return loader.loadClass(binaryName);

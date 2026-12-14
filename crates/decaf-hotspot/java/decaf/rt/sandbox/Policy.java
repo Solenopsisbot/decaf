@@ -186,6 +186,9 @@ final class Policy {
                 !internal(owner) && !refusedPackage(owner) && Audited.throwable(owner)) return Action.MODEL;
         if (name.equals("<init>") && jdk(owner) && !internal(owner) && !refusedPackage(owner)
                 && Audited.throwable(owner)) return Action.PASS;
+        // Objects reads the runtime class directly, bypassing both Log.toString and jdkClass.
+        if (owner.equals("java/util/Objects") && name.equals("toIdentityString")
+                && type.equals("(Ljava/lang/Object;)Ljava/lang/String;")) return Action.MODEL;
         // Re-review 2 B3: a load by name answers a class Decaf's runtime declares (by any
         // spelling, arrays included) only through a check (Boundary, `guarded`).
         if (classLoaderLookup(owner, name)) return Action.GUARD;
