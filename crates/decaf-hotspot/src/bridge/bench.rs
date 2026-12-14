@@ -257,6 +257,13 @@ extern "system" fn upcall_loop(
     object: JObject,
     n: jint,
 ) -> jdoubleArray {
+    // Guard the entire registered callback, outside either timed loop.
+    decaf_hotspot::native::boundary(&mut env, std::ptr::null_mut(), |env| {
+        measure_upcalls(env, object, n)
+    })
+}
+
+fn measure_upcalls(env: &mut JNIEnv, object: JObject, n: jint) -> jdoubleArray {
     let run =
         |env: &mut JNIEnv, n: i32, by_name: bool, cached: Option<(JClass, JStaticMethodID)>| {
             let start = std::time::Instant::now();
@@ -289,12 +296,12 @@ extern "system" fn upcall_loop(
             std::hint::black_box(sink);
             start.elapsed().as_nanos() as f64 / f64::from(n)
         };
-    let named = run(&mut env, n, true, None);
+    let named = run(env, n, true, None);
     let class = env.find_class("decaf/rt/Bridge").expect("Bridge");
     let method = env
         .get_static_method_id(&class, "describe", "(Ljava/lang/Object;)J")
         .expect("describe");
-    let cached = run(&mut env, n, false, Some((class, method)));
+    let cached = run(env, n, false, Some((class, method)));
     let out = env.new_double_array(3).expect("double array").into_raw();
     // SAFETY: `out` is a fresh double array of length 3 and `env` is attached.
     unsafe {
