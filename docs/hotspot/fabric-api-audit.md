@@ -359,8 +359,10 @@ launch. In either setting standalone r20 requires lookup first in the property c
 
 On `7e7bd8fe1` the codec model covers `ExtraCodecs#idResolverCodec`, the previous suspect
 in `BiomeModifiersImpl`. The first recorded transition in 14 of the 29 standalone traces
-is now `DynamicRegistries#register(ResourceKey, Codec)`. That call is outside this audit.
-No launch in the original 20-mod group kept file state known throughout.
+was `DynamicRegistries#register(ResourceKey, Codec)`. That call is outside this audit.
+The [stricter server-prefix check](scale.md#standalone-r20-after-the-mixin-and-fabric-api-corrections)
+moves those 14 back to lookup. No launch in the original 20-mod group kept file
+state known throughout.
 
 ### Integration with the calls property model
 

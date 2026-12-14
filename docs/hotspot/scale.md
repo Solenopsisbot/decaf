@@ -2279,6 +2279,78 @@ The separate combined scan found the registration first in 20 of 37 file cases.
 The [integration notes](fabric-api-audit.md#integration-with-the-calls-property-model)
 cover the different inputs and the earlier property count in the combined fixture.
 
+##### Standalone r20 after the Mixin and Fabric API corrections
+
+The earlier table records the original r20 run. The follow-up compares the same
+runtime at `eb2362dcc` (measurements from `7e7bd8fe1`, before documentation and
+report formatting) with `167be6295`. It uses the same 198 inputs and release shims,
+the 27-library class path, and no calls, bridge or class-tweaker integration changes.
+
+All 198 per-mod verdicts and counts stayed the same, including Controlify and
+Ksyxis. The greedy output is identical, with 194 kept and the same four drops.
+The 198-mod launch still resolves, then refuses at Kiwi during selection. Its 236
+counted calls match member for member. Two fields changed in the per-mod report.
+
+- Rechiseled's `Entrypoints.run` frame moved from line 835 to 839. The attempt to
+  override final `Item.getDescriptionId` still fails.
+- BetterEnd contributed one failure instead of three, so the raw total fell from
+  113 to 111. Its first stop and all 16 counts stayed the same. Six new dependency
+  and full-group pairs per revision each reported 12 and 13 failures respectively.
+  All 12 pairs attributed one to BetterEnd even before normalizing the loader
+  identity hashes described above. There is no evidence of a new success here.
+
+The full-library [audit fixture](fabric-api-audit.md#regression-tests-and-interpretation)
+counts all 17 entries. Six event registrations may leave known file state intact
+on a verified server main prefix. The remaining eleven follow the ordinary rule.
+The baseline first records `DynamicRegistries#register`. Both the property and
+repacked-jar controls first record `ApiLookupImpl#onInitialize` and count the
+`Files.exists` probe once. The early probe between lookup and biome answers
+absent with zero file counts.
+
+In the 29 standalone traces, 18 now record `ApiLookupImpl` first. This includes
+all 14 that previously recorded the registry call first.
+All 29 retain the same verdicts, counts, counted members and failed entrypoints.
+These are the first reasons the audit recorded for the 14 changes.
+
+| Reason | Mods |
+|---|---|
+| Lookup outside the verified server main prefix | Custom Villager Trades, Emotecraft, Lithostitched, Tectonic, Terralith |
+| Unverified mixin | FallingTree, Not Enough Recipe Book, Repurposed Structures, RightClickHarvest (JamLib), ShulkerBoxTooltip, Sparse Structures, TCDCommons, TerraBlender |
+| Unverified resource (`assets/pingwheel/textures/ping.png`) | Ping Wheel |
+
+The 20 of 37 combined traces above predate this correction. Recheck them when
+integrating the calls and HotSpot branches. A veto records insufficient evidence
+to preserve known file state. It does not establish that a file was written.
+
+**Parity board.** Three repetitions per jar used the same inputs. Across 70 jars the
+only differences were timing and memory measurements. All classifications, verdicts,
+stops, registrations, events, per-member counts and the union of 63 counted members
+matched. There were no unstable rows or process failures.
+
+**Launch cost.** Six pairs per input on one arm64 worker, alternating revision
+order. Each process used the release executable, packaged runtime, JDK 25,
+low-memory profile and no archive. Cold runs started with fresh directories
+set explicitly through `-Ddecaf.rewrite.cache` and `DECAF_CACHE_DIR`. The next
+process reused those directories. Setting `HOME` alone did not isolate Java's
+rewrite cache, so the table excludes that first series.
+
+| Input | Cache | Seconds before | Seconds after | Peak MiB before | Peak MiB after |
+|---|---|---:|---:|---:|---:|
+| Fabric API alone | Cold | 0.907 | 0.931 | 133.2 | 133.0 |
+| Fabric API alone | Warm | 0.641 | 0.675 | 128.1 | 128.3 |
+| Greedy 194 | Cold | 8.021 | 7.922 | 411.6 | 420.0 |
+| Greedy 194 | Warm | 5.788 | 5.924 | 394.3 | 393.6 |
+| Full 198 to refusal | Cold | 5.452 | 5.362 | 444.6 | 452.9 |
+| Full 198 to refusal | Warm | 5.270 | 5.165 | 443.4 | 444.2 |
+
+The table reports median wall time and median child peak RSS. Ranges overlapped
+for both measurements in every comparison. Other jobs shared the host. The
+194-mod group recorded two rewrite hits cold and 4,084–4,085 warm. Its cold
+median RSS rose 8.4 MiB. Every launch in that group was partial, with 223 declared
+entrypoints, 117 failures, 967 counts and 44 bridge refusals. The 198-mod figures
+measure time to the selection refusal. Neither cache condition had rewrite hits
+there. These runs do not establish a speedup.
+
 ### Reproduce
 
 ```
