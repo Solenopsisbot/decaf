@@ -211,14 +211,17 @@ fn runes_stops_only_on_counted_calls_and_the_feature_flag_set_refusal() {
         ],
         "{report}"
     );
-    // bundle-api stops on a counted codec operation.
-    let counted = "net/minecraft/network/codec/StreamCodec#apply(Lnet/minecraft/network/codec/StreamCodec$CodecOperation;)Lnet/minecraft/network/codec/StreamCodec;";
-    assert!(
-        failed[0].contains(&format!(
-            "unknown value from counted host call {counted} was used"
-        )),
-        "{}",
-        failed[0]
+    // bundle-api clears StreamCodec#apply + ByteBufCodecs.list() (codecs-r4) and the full
+    // CollectionPredicate.codec(ItemPredicate.CODEC) chain (codecs-r5), finishes
+    // CustomBundleContentsPredicate.<clinit> and BundleAPI.<clinit>, and now stops in
+    // BundleAPI.init() at `synchronized (ContainerComponentManipulators.ALL_MANIPULATORS)`.
+    let counted = "net/minecraft/world/level/storage/loot/ContainerComponentManipulators#ALL_MANIPULATORSLjava/util/Map;";
+    assert_eq!(
+        failed[0],
+        format!(
+            "main com.github.theredbrain.fabric.FabricMod: monitorenter: unknown value from counted host call {counted} was used"
+        ),
+        "{report}"
     );
     // Runes stops on exactly the one refusal this test allows, and it is the launch's only
     // bridge refusal.

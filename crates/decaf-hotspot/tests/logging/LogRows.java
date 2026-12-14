@@ -31,7 +31,12 @@ public final class LogRows {
         }
     }
 
-    /** Counts how often logging reads it as a throwable. */
+    /**
+     * Counts how often logging reads it as a throwable. Its trace is one fixed frame, on the real
+     * game and on Decaf alike: a trace from {@code super.getStackTrace()} would end in whatever
+     * launched the mod (the loader and the game, or Decaf's launcher), which Decaf counts (M-stack,
+     * docs/hotspot/bridge.md). How often logging reads a trace doesn't depend on its frames.
+     */
     static final class Boom extends RuntimeException {
         int message;
         int localized;
@@ -56,7 +61,7 @@ public final class LogRows {
         @Override
         public StackTraceElement[] getStackTrace() {
             trace++;
-            return super.getStackTrace();
+            return new StackTraceElement[] {new StackTraceElement("probe.LogRows$Boom", "boom", "LogRows.java", 1)};
         }
 
         String counts() {

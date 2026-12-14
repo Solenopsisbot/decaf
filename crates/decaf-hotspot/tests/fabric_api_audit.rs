@@ -268,7 +268,19 @@ fn launch(inputs: &Inputs, work: &Path, label: &str, api: &Path, jar: &Path, kin
             "fabric:add_features (at net.fabricmc.fabric.impl.biome.modification.data.",
             "BiomeModifiersImpl.registerType(BiomeModifiersImpl.java:49))"
         );
-        assert_eq!(failed.as_slice(), &[json!(duplicate)], "{label}");
+        // The second main also reaches ModProtocolInit. It registers the
+        // response before the request. The serverbound configuration
+        // registry still holds the first response under this id.
+        let response = concat!(
+            "main net.fabricmc.fabric.impl.modprotocol.ModProtocolInit: ",
+            "java.lang.IllegalArgumentException: Packet type Type[id=fabric:mod_protocol/response/v1] ",
+            "is already registered! (at decaf.rt.Bridge.call(Native Method))"
+        );
+        assert_eq!(
+            failed.as_slice(),
+            &[json!(duplicate), json!(response)],
+            "{label}"
+        );
     } else {
         assert!(failed.is_empty(), "{label}: {failed:?}");
     }

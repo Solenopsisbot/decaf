@@ -132,7 +132,7 @@ final class LibraryPolicy {
         return action;
     }
 
-    private static boolean classLookup(String owner, String name, String type) {
+    static boolean classLookup(String owner, String name, String type) {
         return type.endsWith(")Ljava/lang/Class;") || type.endsWith(")[Ljava/lang/Class;")
                 || bulkClassLookup(owner, name, type);
     }
@@ -160,8 +160,23 @@ final class LibraryPolicy {
         return generated == Action.GUARD || generated == Action.INIT;
     }
 
-    static boolean inlineOnly(String owner, String name, String type) {
+    // A captured handle goes through the same argument checks as a direct call.
+    static boolean inlineHandle(String owner, String name, String type) {
         return library(owner) && generatedInline(owner, name, type) && !classLookup(owner, name, type)
+                && libraryPropertyAction(owner, name, type) == null;
+    }
+
+    static boolean inlineOnly(String owner, String name, String type) {
+        return inlineHandle(owner, name, type)
+                && !unverifiedHiddenClassReader(owner, name) && !stackTraceReader(owner, name);
+    }
+
+    // A session with no hidden classes may skip only the hidden-class argument walk.
+    // A class lookup still needs its result checked. A captured handle can run in a
+    // task later, so test the member's policy here and the task at each invocation.
+    static boolean hiddenOnly(String owner, String name, String type) {
+        return unverifiedHiddenClassReader(owner, name) && !classLookup(owner, name, type)
+                && !inlineSensitive(owner, name, type) && !stackTraceReader(owner, name)
                 && libraryPropertyAction(owner, name, type) == null;
     }
 
@@ -198,7 +213,12 @@ final class LibraryPolicy {
                 if (propAction != null) yield propAction;
                 int slash = owner.lastIndexOf('/');
                 if (!LibraryMembers.analysed(owner.substring(0, Math.max(slash, 0)))) yield counted(name);
-                yield LibraryMembers.action(owner, name, type);
+                Action action = LibraryMembers.action(owner, name, type);
+                if (action == Action.PASS
+                        && (unverifiedHiddenClassReader(owner, name) || stackTraceReader(owner, name))) {
+                    yield Action.GUARD;
+                }
+                yield action;
             }
         };
     }
@@ -533,6 +553,85 @@ final class LibraryPolicy {
             case "getUserScript" -> "user.script";
             case "getUserVariant" -> "user.variant";
             default -> null;
+        };
+    }
+
+    /**
+     * B1″(b): parent-library classes that inspect {@code Class} reflection metadata (exempted in
+     * {@code LibraryGen.harmless} so normal DTO serialisation is not statically tainted). Upgrading
+     * their {@code PASS} members to {@code GUARD} lets {@code Boundary} pass normal classes and
+     * oracle-verified hidden classes at zero count while still counting any read of an unverified
+     * Decaf hidden class (e.g. {@code FieldUtils.getAllFields} or {@code new Gson().toJson(sup)}).
+     *
+     * <p>Composition contract: generated inline guards still inspect arguments on dispatch.
+     * A task counts before invoking a thread-sensitive reader. The {@code <init>} is
+     * always excluded, so any {@code MODEL}/{@code COUNT}/{@code REFUSE} rule on constructors or
+     * factories (such as ingame's {@code GameGson} / {@code ReflectionAccessFilter} hooks on
+     * {@code GsonBuilder#create}, {@code ReflectiveTypeAdapterFactory#<init>}, and
+     * {@code ReflectionHelper#makeAccessible}) takes precedence cleanly.
+     */
+    static boolean unverifiedHiddenClassReader(String owner, String name) {
+        if (name.equals("<init>")) return false;
+        if (gsonUnverifiedHiddenReader(owner, name)) return true;
+        return switch (owner) {
+            case "org/apache/commons/lang3/reflect/FieldUtils",
+                    "org/apache/commons/lang3/reflect/MethodUtils",
+                    "org/apache/commons/lang3/reflect/ConstructorUtils",
+                    "org/apache/commons/lang3/ClassUtils",
+                    "org/apache/commons/lang3/builder/ReflectionToStringBuilder",
+                    "org/apache/commons/lang3/builder/ToStringBuilder",
+                    "org/apache/commons/lang3/builder/EqualsBuilder",
+                    "org/apache/commons/lang3/builder/HashCodeBuilder",
+                    "org/apache/commons/lang3/builder/CompareToBuilder",
+                    "org/apache/commons/lang3/builder/ReflectionDiffBuilder",
+                    "com/google/common/reflect/TypeToken",
+                    "com/google/common/reflect/Invokable",
+                    "com/google/common/reflect/TypeResolver",
+                    "com/electronwill/nightconfig/core/conversion/ObjectConverter",
+                    "com/electronwill/nightconfig/core/serde/ObjectSerializer",
+                    "com/electronwill/nightconfig/core/serde/ObjectDeserializer" -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * B1″(b) Gson-specific {@code GUARD} entries (kept separate for mechanical rebase with
+     * ingame's {@code GameGson} / {@code ReflectionAccessFilter} rules):
+     * <ul>
+     *   <li>{@code com/google/gson/Gson} (all non-{@code <init>} {@code PASS} methods: {@code toJson},
+     *       {@code toJsonTree}, {@code getAdapter}, {@code getDelegateAdapter}, {@code fromJson}, etc.)</li>
+     *   <li>{@code com/google/gson/reflect/TypeToken} (all non-{@code <init>} {@code PASS} methods)</li>
+     *   <li>{@code com/google/gson/internal/bind/ReflectiveTypeAdapterFactory} (all non-{@code <init>}
+     *       {@code PASS} methods; {@code <init>} is never upgraded here)</li>
+     * </ul>
+     * {@code Boundary} preserves the caller's exact {@code Gson} instance identity and only counts
+     * calls whose arguments reach an unverified Decaf hidden class; all other calls run directly on
+     * the caller's {@code Gson} so any installed {@code ReflectionAccessFilter} runs unchanged.
+     */
+    private static boolean gsonUnverifiedHiddenReader(String owner, String name) {
+        if (name.equals("<init>")) return false;
+        return switch (owner) {
+            case "com/google/gson/Gson",
+                    "com/google/gson/reflect/TypeToken",
+                    "com/google/gson/internal/bind/ReflectiveTypeAdapterFactory" -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * M-stack: parent-library helpers that format a {@link Throwable}'s stack trace into a
+     * mod-visible string or array. Guarded in {@code Boundary} so observing any {@code decaf.*}
+     * runtime frame is counted while normal mod exceptions pass with zero counts.
+     */
+    static boolean stackTraceReader(String owner, String name) {
+        return switch (owner) {
+            case "org/apache/commons/lang3/exception/ExceptionUtils" -> switch (name) {
+                case "getStackTrace", "getStackFrames", "getRootCauseStackTrace",
+                        "getRootCauseStackTraceList", "printRootCauseStackTrace" -> true;
+                default -> false;
+            };
+            case "com/google/common/base/Throwables" -> name.equals("getStackTraceAsString");
+            default -> false;
         };
     }
 

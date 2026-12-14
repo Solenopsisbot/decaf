@@ -781,6 +781,31 @@ public final class LibraryGen {
                     "java/time/ZoneId#systemDefault", "java/time/Instant#now",
                     // Pure answers Policy counts only because it never audited them.
                     "java/util/Date#toInstant", "java/nio/charset/Charset#equals", "java/nio/charset/Charset#hashCode",
+                    // B1 safety net (codecs-r4): Policy guards Class metadata inspection only to
+                    // count mod calls targeting unverified Decaf hidden classes at runtime; these
+                    // methods have no host effect, and static library tainting cannot inspect the
+                    // receiver class without tainting Gson/Guava/Fastutil/Commons-Lang on normal DTOs.
+                    "java/lang/Class#getMethods", "java/lang/Class#getMethod",
+                    "java/lang/Class#getDeclaredMethods", "java/lang/Class#getDeclaredMethod",
+                    "java/lang/Class#getFields", "java/lang/Class#getField",
+                    "java/lang/Class#getDeclaredFields", "java/lang/Class#getDeclaredField",
+                    "java/lang/Class#getConstructor", "java/lang/Class#getConstructors",
+                    "java/lang/Class#getDeclaredConstructor", "java/lang/Class#getDeclaredConstructors",
+                    "java/lang/Class#getClasses", "java/lang/Class#getDeclaredClasses",
+                    "java/lang/Class#getRecordComponents", "java/lang/Class#getNestMembers",
+                    "java/lang/Class#getNestHost", "java/lang/Class#getPermittedSubclasses",
+                    "java/lang/Class#getSigners", "java/lang/Class#getDeclaredAnnotations",
+                    "java/lang/Class#getDeclaredAnnotation", "java/lang/Class#getDeclaredAnnotationsByType",
+                    // M-stack: Policy guards stack-trace observation so mod calls seeing decaf.*
+                    // runtime frames are counted. Mod-facing library readers (ExceptionUtils,
+                    // Throwables) are runtime-guarded in LibraryPolicy/Boundary. Open (re-review
+                    // r5): library code that walks the stack itself is NOT guarded, and some of it
+                    // is public API a mod can call: Log4j StackLocatorUtil (getCallerClass(int),
+                    // getCurrentStackTrace(), getStackTraceElement(int)) and slf4j
+                    // Util.getCallingClass() answer Decaf's launcher frames uncounted.
+                    "java/lang/Throwable#getStackTrace",
+                    "java/lang/StackWalker#walk", "java/lang/StackWalker#forEach",
+                    "java/lang/StackWalker#getCallerClass",
                     // The caller's own action, analysed as its own lambda or class.
                     "java/security/PrivilegedAction#run", "java/security/PrivilegedExceptionAction#run",
                     // The current thread's own interrupt flag (a residual).

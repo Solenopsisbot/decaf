@@ -221,9 +221,10 @@ impl<H: Host> Runtime<'_, H> {
             (Parsed::TooDeep(message), false) if matches!(target, GenericType::Class(class) if class == "java/lang/Object") => {
                 Err(self.json_syntax_exception(message))
             }
-            (Parsed::Value(_), true) | (Parsed::TooDeep(_), _) | (Parsed::Unsupported, _) => {
-                Ok(None)
-            }
+            (Parsed::Value(_), true)
+            | (Parsed::TooDeep(_), _)
+            | (Parsed::StrictSyntaxError, _)
+            | (Parsed::Unsupported, _) => Ok(None),
         }
     }
 

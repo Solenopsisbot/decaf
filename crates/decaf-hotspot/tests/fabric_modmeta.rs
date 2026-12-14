@@ -2174,6 +2174,13 @@ public final class LibPropsProbe {
     public static void lang3ClassUtilsGetClassCounted() throws Exception {
         kept = Arrays.toString(ClassUtils.getClass(SSP).getEnumConstants());
     }
+    public static void explicitLookupOrdinary() throws Exception {
+        var loader = LibPropsProbe.class.getClassLoader();
+        check(ClassUtils.getClass(loader, "java.lang.String") == String.class, "class lookup");
+    }
+    public static void explicitLookupEnum() throws Exception {
+        kept = ClassUtils.getClass(LibPropsProbe.class.getClassLoader(), SSP);
+    }
     public static void bulkOrdinary() {
         var classes = ClassUtils.convertClassNamesToClasses(List.of("java.lang.String", "missing.NoSuchClass"));
         check(classes.size() == 2 && classes.get(0) == String.class && classes.get(1) == null, "lookup slots");
@@ -2182,6 +2189,10 @@ public final class LibPropsProbe {
     // Only generated inline-only guards permit ordinary reflection and lookup.
     public static void guardedLibraryReflect() throws Exception {
         kept = SystemPropertyUtil.class.getMethod("get", String.class).invoke(null, "user.dir");
+    }
+    public static void bulkEnumReflect() throws Exception {
+        kept = ClassUtils.class.getMethod("convertClassNamesToClasses", List.class)
+                .invoke(null, List.of(SSP));
     }
     public static void guardedLibraryFind() throws Exception {
         kept = MethodHandles.lookup().findStatic(SystemPropertyUtil.class, "get",
@@ -2344,6 +2355,12 @@ public final class SspHolder {
     let directory = "org/apache/commons/lang3/SystemUtils#USER_DIRLjava/lang/String;";
     let allocator = "io/netty/buffer/ByteBufAllocator#DEFAULTLio/netty/buffer/ByteBufAllocator;";
     for (entry, count, refusal) in [
+        ("explicitLookupOrdinary", "", ""),
+        (
+            "explicitLookupEnum",
+            "org/apache/commons/lang3/ClassUtils#getClass(Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/Class;",
+            "",
+        ),
         ("bulkOrdinary", "", ""),
         ("ordinaryFields", "", ""),
         ("ordinaryAllocator", "", ""),
@@ -2351,6 +2368,11 @@ public final class SspHolder {
         ("bulkEnumArray", bulk, ""),
         (
             "guardedLibraryReflect",
+            "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+            "",
+        ),
+        (
+            "bulkEnumReflect",
             "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
             "",
         ),

@@ -333,6 +333,8 @@ C 0x0021 net/neoforged/neoforge/registries/DeferredHolder java/lang/Object - kno
 M 0x0001 net/neoforged/neoforge/registries/DeferredHolder get ()Ljava/lang/Object; known
 C 0x0001 net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate java/lang/Object - known
 F 0x0019 net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate CODEC Lcom/mojang/serialization/Codec; known
+C 0x0001 net/minecraft/world/effect/MobEffectInstance java/lang/Object - known
+F 0x0019 net/minecraft/world/effect/MobEffectInstance CODEC Lcom/mojang/serialization/Codec; known
 C 0x0001 net/minecraft/world/level/block/state/BlockState java/lang/Object - known
 F 0x0019 net/minecraft/world/level/block/state/BlockState CODEC Lcom/mojang/serialization/Codec; known
 C 0x0001 net/minecraft/network/chat/ComponentSerialization java/lang/Object - known
@@ -797,7 +799,13 @@ public class DeferredRegister<T> {
             &api_src.join("net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate.java"),
             r#"package net.minecraft.world.level.levelgen.blockpredicates;
 import com.mojang.serialization.Codec;
-public class BlockPredicate { public static final Codec<BlockPredicate> CODEC = null; }"#,
+public class BlockPredicate { public static final Codec<BlockPredicate> CODEC = null; } // end"#,
+        ),
+        write_file(
+            &api_src.join("net/minecraft/world/effect/MobEffectInstance.java"),
+            r#"package net.minecraft.world.effect;
+import com.mojang.serialization.Codec;
+public class MobEffectInstance { public static final Codec<MobEffectInstance> CODEC = null; } // end"#,
         ),
         write_file(
             &api_src.join("net/minecraft/world/level/block/state/BlockState.java"),
@@ -872,6 +880,7 @@ import java.util.function.*;
 import net.fabricmc.loader.api.*;
 import net.fabricmc.loader.api.metadata.*;
 import net.fabricmc.loader.impl.util.version.SemanticVersionImpl;
+import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.level.levelgen.blockpredicates.BlockPredicate;
 import net.minecraft.core.*;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -974,6 +983,22 @@ fn hotspot(s: &Surface, jar: &Path) -> Value {
     assert!(output.status.success(), "{command:?}: {report}");
     report
 }
+
+/// `net.minecraft.IdentifierException` as the production shim (fabric `fdcd7c055`) has it: MC
+/// 26.3's exact `super(StringEscapeUtils.escapeJava(msg)[, cause])` prologue. A surface that
+/// parses a bad identifier carries it, so `Identifier.CODEC`'s error supplier takes the verified
+/// `[String, IdentifierException]` shape there, as in production; without it the unverified
+/// fallback runs and counts (`IDEX_FALLBACK_COUNT`).
+const IDENTIFIER_EXCEPTION_SRC: &str = r#"package net.minecraft;
+import org.apache.commons.lang3.StringEscapeUtils;
+public class IdentifierException extends RuntimeException {
+    public IdentifierException(String msg) { super(StringEscapeUtils.escapeJava(msg)); }
+    public IdentifierException(String msg, Throwable cause) { super(StringEscapeUtils.escapeJava(msg), cause); }
+} // end"#;
+
+/// Review r5 (item 3): what building `Identifier.CODEC`'s unverified error-supplier fallback
+/// counts, on a surface without a verified `IdentifierException(String)` constructor.
+const IDEX_FALLBACK_COUNT: &str = "net/minecraft/IdentifierException#<init>(Ljava/lang/String;)V";
 
 fn hotspot_counts(report: &Value) -> Vec<(String, usize)> {
     let mut out: Vec<(String, usize)> = report["unknown_host_calls"]
@@ -1397,18 +1422,18 @@ fn b3_static_codecs_and_identifier_codec_are_placeholders_on_hotspot_and_exact_o
     // StringRepresentable$EnumCodec blocked by F4 unguarded DFU Codec defaults).
     assert_hotspot_placeholder_and_interpreter_exact_or_counted(
         s,
-        "b3_bp_exact_dc_placeholder_hs",
+        "b3_mei_exact_dc_placeholder_hs",
         "1.0.0",
         r#"
-        Object c = BlockPredicate.CODEC;
+        Object c = MobEffectInstance.CODEC;
         check(c instanceof Codec, "Codec");
         check(c instanceof Record, "MapCodecCodec is Record");
         check(c instanceof MapCodec.MapCodecCodec, "MapCodecCodec");
         check(c.getClass() == MapCodec.MapCodecCodec.class, "exact MapCodecCodec.class");
-        check(c.equals(BlockPredicate.CODEC), "reflexive value-equals");
+        check(c.equals(MobEffectInstance.CODEC), "reflexive value-equals");
         check(!c.equals(null), "null value-equals");
         "#,
-        "BlockPredicate#CODEC",
+        "MobEffectInstance#CODEC",
         true,
         None,
     );
@@ -1459,19 +1484,19 @@ fn b3_static_codecs_and_identifier_codec_are_placeholders_on_hotspot_and_exact_o
     // Value-equals cross comparison and toString/hashCode count on interpreter, refuse placeholder on HotSpot.
     assert_hotspot_placeholder_and_interpreter_exact_or_counted(
         s,
-        "b3_bp_equals_bs",
+        "b3_mei_equals_bs",
         "1.0.0",
-        "BOOL = BlockPredicate.CODEC.equals(BlockState.CODEC);",
-        "BlockPredicate#CODEC",
+        "BOOL = MobEffectInstance.CODEC.equals(BlockState.CODEC);",
+        "MobEffectInstance#CODEC",
         true,
         Some("#equals(Ljava/lang/Object;)Z"),
     );
     assert_hotspot_placeholder_and_interpreter_exact_or_counted(
         s,
-        "b3_bp_tostring",
+        "b3_mei_tostring",
         "1.0.0",
-        "SINK = BlockPredicate.CODEC.toString();",
-        "BlockPredicate#CODEC",
+        "SINK = MobEffectInstance.CODEC.toString();",
+        "MobEffectInstance#CODEC",
         true,
         Some("#toString()Ljava/lang/String;"),
     );
@@ -1634,10 +1659,10 @@ fn f1_method_refs_on_exact_shims_and_codec_placeholders() {
         "1.0.0",
         r#"
         Function<Object, Class<?>> f = Object::getClass;
-        Class<?> cls = f.apply(BlockPredicate.CODEC);
+        Class<?> cls = f.apply(MobEffectInstance.CODEC);
         check(cls == MapCodec.MapCodecCodec.class, "interpreter exact MapCodecCodec");
         "#,
-        "BlockPredicate#CODEC",
+        "MobEffectInstance#CODEC",
         false,
         None,
     );
@@ -1647,9 +1672,9 @@ fn f1_method_refs_on_exact_shims_and_codec_placeholders() {
         "1.0.0",
         r#"
         Predicate<Object> p = Record.class::isInstance;
-        check(p.test(BlockPredicate.CODEC), "interpreter exact Record.class::isInstance");
+        check(p.test(MobEffectInstance.CODEC), "interpreter exact Record.class::isInstance");
         "#,
-        "BlockPredicate#CODEC",
+        "MobEffectInstance#CODEC",
         false,
         None,
     );
@@ -1659,9 +1684,9 @@ fn f1_method_refs_on_exact_shims_and_codec_placeholders() {
         "1.0.0",
         r#"
         Function<Object, ?> f = MapCodec.MapCodecCodec.class::cast;
-        SINK = f.apply(BlockPredicate.CODEC);
+        SINK = f.apply(MobEffectInstance.CODEC);
         "#,
-        "BlockPredicate#CODEC",
+        "MobEffectInstance#CODEC",
         false,
         None,
     );
@@ -1709,14 +1734,14 @@ fn f2_reflection_and_method_handles_on_exact_shims_and_codec_placeholders() {
         );
     }
 
-    // Codec placeholder on HotSpot: reflective getClass / isInstance is counted at BlockPredicate#CODEC.
+    // Codec placeholder on HotSpot: reflective getClass / isInstance is counted at MobEffectInstance#CODEC.
     let jar = mod_jar(
         s,
         "f2_codec_reflection",
         "1.0.0",
         r#"
         Method getClassM = Object.class.getMethod("getClass");
-        SINK = getClassM.invoke(BlockPredicate.CODEC);
+        SINK = getClassM.invoke(MobEffectInstance.CODEC);
         "#,
     );
     let hs = hotspot(s, &jar);
@@ -1724,8 +1749,8 @@ fn f2_reflection_and_method_handles_on_exact_shims_and_codec_placeholders() {
     assert!(
         hs_counts
             .iter()
-            .any(|(c, _)| c.contains("BlockPredicate#CODEC")),
-        "f2 codec reflection must count BlockPredicate#CODEC: {hs_counts:?} (hs={hs})"
+            .any(|(c, _)| c.contains("MobEffectInstance#CODEC")),
+        "f2 codec reflection must count MobEffectInstance#CODEC: {hs_counts:?} (hs={hs})"
     );
     let (dc_res, dc_counts) = interpreter(&jar);
     assert!(
@@ -1786,31 +1811,31 @@ fn f3_typed_array_stores_and_jdk_checks_on_exact_shims_and_codec_placeholders() 
     );
 
     // Codec placeholder on HotSpot: aastore, arraycopy, Arrays.copyOf, checkedList, toIdentityString
-    // all count BlockPredicate#CODEC (and aastore/arraycopy/toIdentityString refuse at the guard).
+    // all count MobEffectInstance#CODEC (and aastore/arraycopy/toIdentityString refuse at the guard).
     for (name, body, expect_refusal) in [
         (
             "f3_codec_aastore",
-            "Object[] arr = new Record[1]; arr[0] = BlockPredicate.CODEC;",
+            "Object[] arr = new Record[1]; arr[0] = MobEffectInstance.CODEC;",
             true,
         ),
         (
             "f3_codec_arraycopy",
-            "Object[] src = new Object[]{ BlockPredicate.CODEC }; Record[] dst = new Record[1]; System.arraycopy(src, 0, dst, 0, 1);",
+            "Object[] src = new Object[]{ MobEffectInstance.CODEC }; Record[] dst = new Record[1]; System.arraycopy(src, 0, dst, 0, 1);",
             true,
         ),
         (
             "f3_codec_copyof",
-            "SINK = Arrays.copyOf(new Object[]{ BlockPredicate.CODEC }, 1, Record[].class);",
+            "SINK = Arrays.copyOf(new Object[]{ MobEffectInstance.CODEC }, 1, Record[].class);",
             false,
         ),
         (
             "f3_codec_checkedlist",
-            "List<Object> raw = (List) Collections.checkedList(new ArrayList<>(), Record.class); raw.add(BlockPredicate.CODEC);",
+            "List<Object> raw = (List) Collections.checkedList(new ArrayList<>(), Record.class); raw.add(MobEffectInstance.CODEC);",
             false,
         ),
         (
             "f3_codec_to_identity_string",
-            "SINK = Objects.toIdentityString(BlockPredicate.CODEC);",
+            "SINK = Objects.toIdentityString(MobEffectInstance.CODEC);",
             false,
         ),
     ] {
@@ -1820,8 +1845,8 @@ fn f3_typed_array_stores_and_jdk_checks_on_exact_shims_and_codec_placeholders() 
         assert!(
             hs_counts
                 .iter()
-                .any(|(c, _)| c.contains("BlockPredicate#CODEC")),
-            "{name} hotspot must count BlockPredicate#CODEC: {hs_counts:?} (hs={hs})"
+                .any(|(c, _)| c.contains("MobEffectInstance#CODEC")),
+            "{name} hotspot must count MobEffectInstance#CODEC: {hs_counts:?} (hs={hs})"
         );
         if expect_refusal {
             assert_ne!(
@@ -2029,15 +2054,15 @@ fn f5_type_switch_enum_labels_string_integer_labels_and_primitive_class_cast() {
         "interpreter either answers or refuses cleanly"
     );
 
-    // 4. F5 enum-constant label on BlockPredicate.CODEC: HotSpot refuses on the counted
-    //    BlockPredicate#CODEC placeholder; interpreter refuses unmodelled EnumDesc label cleanly.
+    // 4. F5 enum-constant label on MobEffectInstance.CODEC: HotSpot refuses on the counted
+    //    MobEffectInstance#CODEC placeholder; interpreter refuses unmodelled EnumDesc label cleanly.
     let jar = mod_jar(
         s,
         "f5_codec_enum_switch",
         "1.0.0",
         r#"
         @SuppressWarnings("rawtypes")
-        Codec codec = BlockPredicate.CODEC;
+        Codec codec = MobEffectInstance.CODEC;
         INT = switch (codec) {
             case LocalCodec.A -> 1;
             case Codec x -> 2;
@@ -2049,8 +2074,8 @@ fn f5_type_switch_enum_labels_string_integer_labels_and_primitive_class_cast() {
     assert!(
         hs_counts
             .iter()
-            .any(|(c, _)| c.contains("BlockPredicate#CODEC")),
-        "f5 codec switch must count BlockPredicate#CODEC: {hs_counts:?} (hs={hs})"
+            .any(|(c, _)| c.contains("MobEffectInstance#CODEC")),
+        "f5 codec switch must count MobEffectInstance#CODEC: {hs_counts:?} (hs={hs})"
     );
     assert_ne!(
         hs["failed"],
@@ -2844,9 +2869,9 @@ fn r6_b2_deferred_work_completable_future_matches_neoforge_oracle() {
     }
     void onCommonSetup(FMLCommonSetupEvent event) {
         REFUSED_FUTURE = event.enqueueWork((Runnable) () -> {
-            // BlockPredicate.CODEC is a counted #705 placeholder -> using it throws decaf.rt.Refused!
-            Object bp = net.minecraft.world.level.levelgen.blockpredicates.BlockPredicate.CODEC;
-            System.out.println(bp.toString());
+            // MobEffectInstance.CODEC is a counted #705 placeholder -> using it throws decaf.rt.Refused!
+            Object mei = net.minecraft.world.effect.MobEffectInstance.CODEC;
+            System.out.println(mei.toString());
         });
         REFUSED_FUTURE.exceptionally(ex -> {
             LEAKED_CALLBACKS.add("ex:" + ex);
@@ -3249,8 +3274,8 @@ fn r7_b3_deferred_work_exact_completable_future_and_nb2() {
     }
     void onCommonSetup(FMLCommonSetupEvent event) {
         REFUSED_F = event.enqueueWork(() -> {
-            Object bp = net.minecraft.world.level.levelgen.blockpredicates.BlockPredicate.CODEC;
-            return bp.toString();
+            Object mei = net.minecraft.world.effect.MobEffectInstance.CODEC;
+            return mei.toString();
         });
         REFUSED_F.exceptionally(e -> {
             SEEN_CAUSE = e.getClass().getName() + "->" + (e.getCause() == null ? "null" : e.getCause().getClass().getName());
@@ -3886,7 +3911,12 @@ fn r10_t1_exact_dfu_static_codecs_and_honest_unmodeled_placeholders() {
         libs.join("log4j-slf4j2-impl-2.26.0.jar"),
         libs.join("commons-lang3-3.20.0.jar"),
     ];
+    // Production's IdentifierException, so bad identifiers take the verified error shape.
     let api_files = vec![
+        (
+            "net/minecraft/IdentifierException.java".into(),
+            IDENTIFIER_EXCEPTION_SRC.into(),
+        ),
         (
             "net/minecraft/resources/Identifier.java".into(),
             r#"package net.minecraft.resources;
@@ -3936,6 +3966,10 @@ public class ExtraCodecs {
     public static final Codec<Integer> POSITIVE_INT = null;
 }"#
             .into(),
+        ),
+        (
+            "net/minecraft/util/Util.java".into(),
+            "package net.minecraft.util; public class Util {} // end".into(),
         ),
         (
             "net/minecraft/world/item/ItemStackTemplate.java".into(),
@@ -6596,6 +6630,10 @@ fn codecs_r1_runes_common_info_ingredient_item_stack_template_and_component_code
             "package net.minecraft.core.component; public final class DataComponentPatch {} // end".into(),
         ),
         (
+            "net/minecraft/util/ExtraCodecs.java".into(),
+            "package net.minecraft.util; public class ExtraCodecs {} // end".into(),
+        ),
+        (
             "net/minecraft/resources/Identifier.java".into(),
             r#"package net.minecraft.resources;
 import com.mojang.serialization.Codec;
@@ -7052,7 +7090,12 @@ fn codecs_r1_wover_int_providers_vec3i_non_empty_list_and_resource_key() {
     let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r1-wover") else {
         return;
     };
+    // Production's IdentifierException, so a bad identifier takes the verified error shape.
     let api_files: Vec<(String, String)> = vec![
+        (
+            "net/minecraft/IdentifierException.java".into(),
+            IDENTIFIER_EXCEPTION_SRC.into(),
+        ),
         (
             "net/minecraft/core/Registry.java".into(),
             "package net.minecraft.core; public interface Registry<T> {} // end".into(),
@@ -7111,18 +7154,22 @@ public class ExtraCodecs {
                 .into(),
         ),
         (
+            "net/minecraft/util/Util.java".into(),
+            "package net.minecraft.util; public class Util {} // end".into(),
+        ),
+        (
             "net/minecraft/util/valueproviders/IntProvider.java".into(),
             r#"package net.minecraft.util.valueproviders;
-public abstract class IntProvider {
-    public abstract int minInclusive();
-    public abstract int maxInclusive();
+public interface IntProvider {
+    int minInclusive();
+    int maxInclusive();
 } // end"#
                 .into(),
         ),
         (
             "net/minecraft/util/valueproviders/ConstantInt.java".into(),
             r#"package net.minecraft.util.valueproviders;
-public class ConstantInt extends IntProvider {
+public class ConstantInt implements IntProvider {
     public static ConstantInt of(int value) { throw new AssertionError(); }
     public int value() { throw new AssertionError(); }
     @Override public int minInclusive() { throw new AssertionError(); }
@@ -7398,7 +7445,7 @@ import net.minecraft.util.valueproviders.IntProvider;
 import net.minecraft.util.valueproviders.IntProviders;
 
 public class WoverValidate {
-    static final class RangeProvider extends IntProvider {
+    static final class RangeProvider implements IntProvider {
         final int lo, hi;
         RangeProvider(int lo, int hi) { this.lo = lo; this.hi = hi; }
         @Override public int minInclusive() { return lo; }
@@ -7482,7 +7529,7 @@ import com.mojang.serialization.JsonOps;
 import net.minecraft.util.valueproviders.IntProvider;
 import net.minecraft.util.valueproviders.IntProviders;
 public class WoverRefuse {{
-    static final class CustomIp extends IntProvider {{
+    static final class CustomIp implements IntProvider {{
         @Override public int minInclusive() {{ return 1; }}
         @Override public int maxInclusive() {{ return 2; }}
     }}
@@ -7513,4 +7560,4119 @@ public class WoverRefuse {{
             hotspot_counts(&hs_r)
         );
     }
+}
+
+/// R4: `StreamCodec#apply` / `StreamCodec$CodecOperation#apply`, `ByteBufCodecs#list()`,
+/// `list(int)`, `collection(IntFunction[, int])`, `fixedSizeList(int)`, and
+/// `fixedSizeCollection(IntFunction, int)` — exact MC 26.3 hidden-lambda classes, nestmate host,
+/// session-scoped singleton/class identity, exact `ByteBufCodecs$26`/`$27` / `StreamCodec$4`
+/// results, exact NPE on `apply(null)`, null-factory tolerance, mod-defined `CodecOperation`,
+/// and zero `decaf.` substrings anywhere.
+#[test]
+fn codecs_r4_stream_codec_apply_and_byte_buf_codec_operations() {
+    let s = surface();
+
+    let mut bb_anons = String::new();
+    for i in 1..=27 {
+        bb_anons.push_str(&format!(
+            "    static final StreamCodec<Object, Object> ANON_{i} = new StreamCodec<Object, Object>() {{}};\n"
+        ));
+    }
+    let byte_buf_codecs_src = format!(
+        r#"package net.minecraft.network.codec;
+import java.util.Collection;
+import java.util.List;
+import java.util.Optional;
+import java.util.function.IntFunction;
+public interface ByteBufCodecs {{
+{bb_anons}
+    StreamCodec<Object, Integer> VAR_INT = null;
+    StreamCodec<Object, String> STRING_UTF8 = null;
+    static <B, V> StreamCodec.CodecOperation<B, V, List<V>> list() {{ throw new AssertionError(); }}
+    static <B, V> StreamCodec.CodecOperation<B, V, List<V>> list(int maxSize) {{ throw new AssertionError(); }}
+    static <B, V, C extends Collection<V>> StreamCodec.CodecOperation<B, V, C> collection(IntFunction<C> factory) {{ throw new AssertionError(); }}
+    static <B, V, C extends Collection<V>> StreamCodec.CodecOperation<B, V, C> collection(IntFunction<C> factory, int maxSize) {{ throw new AssertionError(); }}
+    static <B, V> StreamCodec.CodecOperation<B, V, List<V>> fixedSizeList(int size) {{ throw new AssertionError(); }}
+    static <B, V, C extends Collection<V>> StreamCodec.CodecOperation<B, V, C> fixedSizeCollection(IntFunction<C> factory, int size) {{ throw new AssertionError(); }}
+    static <B, V, C extends Collection<V>> StreamCodec<B, C> collection(IntFunction<C> factory, StreamCodec<? super B, V> codec) {{ throw new AssertionError(); }}
+    static <B, V, C extends Collection<V>> StreamCodec<B, C> collection(IntFunction<C> factory, StreamCodec<? super B, V> codec, int maxSize) {{ throw new AssertionError(); }}
+    static <B, V, C extends Collection<V>> StreamCodec<B, C> fixedSizeCollection(IntFunction<C> factory, StreamCodec<? super B, V> codec, int size) {{ throw new AssertionError(); }}
+    static <B, V> StreamCodec<B, Optional<V>> optional(StreamCodec<B, V> codec) {{ throw new AssertionError(); }}
+}} // end"#
+    );
+
+    let api_files: Vec<(String, String)> = vec![
+        (
+            "net/minecraft/network/codec/StreamCodec.java".into(),
+            r#"package net.minecraft.network.codec;
+import java.util.function.Function;
+public interface StreamCodec<B, V> {
+    StreamCodec<Object, Object> S1 = new StreamCodec<Object, Object>() {};
+    StreamCodec<Object, Object> S2 = new StreamCodec<Object, Object>() {};
+    StreamCodec<Object, Object> S3 = new StreamCodec<Object, Object>() {};
+    StreamCodec<Object, Object> S4 = new StreamCodec<Object, Object>() {};
+    @FunctionalInterface
+    interface CodecOperation<B, S, T> {
+        StreamCodec<B, T> apply(StreamCodec<B, S> codec);
+    }
+    default <O> StreamCodec<B, O> apply(CodecOperation<B, V, O> operation) { throw new AssertionError(); }
+    default <O> StreamCodec<B, O> map(Function<? super V, ? extends O> to, Function<? super O, ? extends V> from) { throw new AssertionError(); }
+    default <U extends B> StreamCodec<U, V> cast() { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/network/codec/ByteBufCodecs.java".into(),
+            byte_buf_codecs_src,
+        ),
+    ];
+
+    let (api_classes, shims_jar, facts) =
+        build_full_shim_surface(s, "codecs-r4-stream", &[], &api_files);
+    let mod_cp = vec![api_classes];
+    let run_cp = vec![s.dir.join("runtime"), shims_jar];
+
+    let exact_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r4-stream"),
+        "codecs_r4_stream_exact",
+        &mod_cp,
+        "fabric",
+        "probe/StreamExact.java",
+        r#"package probe;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.function.IntFunction;
+import net.minecraft.network.codec.ByteBufCodecs;
+import net.minecraft.network.codec.StreamCodec;
+
+public class StreamExact {
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }
+    static void checkNoDecaf(String label, Object o) {
+        String s = String.valueOf(o);
+        check(!s.contains("decaf."), label + " leaked decaf.: " + s);
+        check(!o.getClass().getName().contains("decaf."), label + " class leaked decaf.: " + o.getClass().getName());
+    }
+
+    public void onInitialize() {
+        String lambdaRegex = "net\\.minecraft\\.network\\.codec\\.ByteBufCodecs\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+";
+
+        // 1. ByteBufCodecs.list() is a non-capturing lambda: identical instance per session.
+        StreamCodec.CodecOperation<Object, Integer, List<Integer>> opList1 = ByteBufCodecs.list();
+        StreamCodec.CodecOperation<Object, Integer, List<Integer>> opList2 = ByteBufCodecs.list();
+        check(opList1 == opList2, "ByteBufCodecs.list() must return same singleton per session");
+        check(opList1.toString().matches(lambdaRegex), "list() toString=" + opList1);
+        check(opList1.getClass().getNestHost() == ByteBufCodecs.class, "list() nestHost=" + opList1.getClass().getNestHost());
+        check(opList1.getClass().getModifiers() == 0x1010, "list() modifiers=" + Integer.toHexString(opList1.getClass().getModifiers()));
+        checkNoDecaf("ByteBufCodecs.list()", opList1);
+
+        // 2. Capturing ByteBufCodecs CodecOperation factories: fresh instances sharing one hidden class per callsite.
+        StreamCodec.CodecOperation<Object, Integer, List<Integer>> opBounded1 = ByteBufCodecs.list(16);
+        StreamCodec.CodecOperation<Object, Integer, List<Integer>> opBounded2 = ByteBufCodecs.list(32);
+        check(opBounded1 != opBounded2, "list(int) returns fresh instance");
+        check(opBounded1.getClass() == opBounded2.getClass(), "list(int) shares hidden class");
+        check(opBounded1.getClass() != opList1.getClass(), "list(int) distinct class from list()");
+        check(opBounded1.toString().matches(lambdaRegex), "list(int) toString=" + opBounded1);
+        check(opBounded1.getClass().getNestHost() == ByteBufCodecs.class, "list(int) nestHost");
+        check(opBounded1.getClass().getModifiers() == 0x1010, "list(int) modifiers");
+        checkNoDecaf("ByteBufCodecs.list(int)", opBounded1);
+
+        IntFunction<Set<Integer>> setFactory = HashSet::new;
+        StreamCodec.CodecOperation<Object, Integer, Set<Integer>> opCol1 = ByteBufCodecs.collection(setFactory);
+        StreamCodec.CodecOperation<Object, Integer, Set<Integer>> opCol2 = ByteBufCodecs.collection(setFactory);
+        check(opCol1 != opCol2 && opCol1.getClass() == opCol2.getClass(), "collection(IntFunction) class sharing");
+        check(opCol1.toString().matches(lambdaRegex), "collection(IntFunction) toString=" + opCol1);
+        checkNoDecaf("ByteBufCodecs.collection(IntFunction)", opCol1);
+
+        StreamCodec.CodecOperation<Object, Integer, Set<Integer>> opColB1 = ByteBufCodecs.collection(setFactory, 10);
+        StreamCodec.CodecOperation<Object, Integer, Set<Integer>> opColB2 = ByteBufCodecs.collection(setFactory, 20);
+        check(opColB1 != opColB2 && opColB1.getClass() == opColB2.getClass(), "collection(IntFunction, int) class sharing");
+        check(opColB1.toString().matches(lambdaRegex), "collection(IntFunction, int) toString=" + opColB1);
+        checkNoDecaf("ByteBufCodecs.collection(IntFunction, int)", opColB1);
+
+        StreamCodec.CodecOperation<Object, Integer, List<Integer>> opFix1 = ByteBufCodecs.fixedSizeList(4);
+        StreamCodec.CodecOperation<Object, Integer, List<Integer>> opFix2 = ByteBufCodecs.fixedSizeList(8);
+        check(opFix1 != opFix2 && opFix1.getClass() == opFix2.getClass(), "fixedSizeList(int) class sharing");
+        check(opFix1.toString().matches(lambdaRegex), "fixedSizeList(int) toString=" + opFix1);
+        checkNoDecaf("ByteBufCodecs.fixedSizeList(int)", opFix1);
+
+        StreamCodec.CodecOperation<Object, Integer, Set<Integer>> opFixCol1 = ByteBufCodecs.fixedSizeCollection(setFactory, 4);
+        StreamCodec.CodecOperation<Object, Integer, Set<Integer>> opFixCol2 = ByteBufCodecs.fixedSizeCollection(setFactory, 8);
+        check(opFixCol1 != opFixCol2 && opFixCol1.getClass() == opFixCol2.getClass(), "fixedSizeCollection(IntFunction, int) class sharing");
+        check(opFixCol1.toString().matches(lambdaRegex), "fixedSizeCollection(IntFunction, int) toString=" + opFixCol1);
+        checkNoDecaf("ByteBufCodecs.fixedSizeCollection(IntFunction, int)", opFixCol1);
+
+        // 3. Direct CodecOperation.apply(codec) AND StreamCodec.apply(CodecOperation) (Jade & runes patterns).
+        StreamCodec<Object, List<Integer>> cListDirect = opList1.apply(ByteBufCodecs.VAR_INT);
+        StreamCodec<Object, List<Integer>> cListApplied = ByteBufCodecs.VAR_INT.apply(ByteBufCodecs.list());
+        check("net.minecraft.network.codec.ByteBufCodecs$26".equals(cListDirect.getClass().getName()),
+            "list().apply class=" + cListDirect.getClass().getName());
+        check("net.minecraft.network.codec.ByteBufCodecs$26".equals(cListApplied.getClass().getName()),
+            "VAR_INT.apply(list()) class=" + cListApplied.getClass().getName());
+        check(cListDirect != cListApplied, "each apply returns a distinct ByteBufCodecs$26");
+        checkNoDecaf("list().apply(VAR_INT)", cListDirect);
+        checkNoDecaf("VAR_INT.apply(list())", cListApplied);
+
+        StreamCodec<Object, List<Integer>> cBounded = ByteBufCodecs.VAR_INT.apply(opBounded1);
+        StreamCodec<Object, Set<Integer>> cCol = ByteBufCodecs.VAR_INT.apply(opCol1);
+        StreamCodec<Object, Set<Integer>> cColB = ByteBufCodecs.VAR_INT.apply(opColB1);
+        StreamCodec<Object, List<Integer>> cFix = ByteBufCodecs.VAR_INT.apply(opFix1);
+        StreamCodec<Object, Set<Integer>> cFixCol = ByteBufCodecs.VAR_INT.apply(opFixCol1);
+        check("net.minecraft.network.codec.ByteBufCodecs$26".equals(cBounded.getClass().getName()), "list(int) apply class");
+        check("net.minecraft.network.codec.ByteBufCodecs$26".equals(cCol.getClass().getName()), "collection apply class");
+        check("net.minecraft.network.codec.ByteBufCodecs$26".equals(cColB.getClass().getName()), "collection(int) apply class");
+        check("net.minecraft.network.codec.ByteBufCodecs$27".equals(cFix.getClass().getName()), "fixedSizeList apply class=" + cFix.getClass().getName());
+        check("net.minecraft.network.codec.ByteBufCodecs$27".equals(cFixCol.getClass().getName()), "fixedSizeCollection apply class=" + cFixCol.getClass().getName());
+
+        // 4. Chaining: VAR_INT.apply(ByteBufCodecs.list()).map(...) (runes bundle-api pattern)
+        //    and VAR_INT.apply(ByteBufCodecs::optional) (Jade method-ref CodecOperation pattern).
+        StreamCodec<Object, Integer> mapped = ByteBufCodecs.VAR_INT.apply(ByteBufCodecs.list()).map(List::size, n -> List.of(n));
+        check("net.minecraft.network.codec.StreamCodec$4".equals(mapped.getClass().getName()),
+            "apply(list()).map class=" + mapped.getClass().getName());
+        checkNoDecaf("apply(list()).map", mapped);
+
+        StreamCodec<Object, Optional<Integer>> optApplied = ByteBufCodecs.VAR_INT.apply(ByteBufCodecs::optional);
+        check("net.minecraft.network.codec.ByteBufCodecs$25".equals(optApplied.getClass().getName()),
+            "VAR_INT.apply(ByteBufCodecs::optional) class=" + optApplied.getClass().getName());
+
+        // Mod-defined CodecOperation lambda and null-returning CodecOperation.
+        StreamCodec<Object, Integer>[] seen = new StreamCodec[1];
+        StreamCodec<Object, Integer> identityApplied = ByteBufCodecs.VAR_INT.apply(c -> {
+            seen[0] = c;
+            return c;
+        });
+        check(seen[0] == ByteBufCodecs.VAR_INT && identityApplied == ByteBufCodecs.VAR_INT,
+            "custom CodecOperation receives exact receiver");
+        StreamCodec<Object, Integer> nullReturned = ByteBufCodecs.VAR_INT.apply(c -> null);
+        check(nullReturned == null, "CodecOperation returning null must pass through null");
+
+        // 5. Exact null/negative edge cases verified against MC 26.3 oracle.
+        boolean gotApplyNpe = false;
+        try {
+            ByteBufCodecs.VAR_INT.apply(null);
+        } catch (NullPointerException expected) {
+            gotApplyNpe = "Cannot invoke \"net.minecraft.network.codec.StreamCodec$CodecOperation.apply(net.minecraft.network.codec.StreamCodec)\" because \"operation\" is null"
+                .equals(expected.getMessage());
+        }
+        check(gotApplyNpe, "VAR_INT.apply(null) exact NPE");
+        check("net.minecraft.network.codec.ByteBufCodecs$26".equals(ByteBufCodecs.list().apply(null).getClass().getName()),
+            "list().apply(null) returns ByteBufCodecs$26");
+        check(ByteBufCodecs.list(-1) != null, "list(-1) succeeds");
+        check(ByteBufCodecs.fixedSizeList(-1) != null, "fixedSizeList(-1) succeeds");
+        StreamCodec.CodecOperation<Object, Integer, Set<Integer>> nullFactoryOp = ByteBufCodecs.collection(null);
+        check("net.minecraft.network.codec.ByteBufCodecs$26".equals(nullFactoryOp.apply(ByteBufCodecs.VAR_INT).getClass().getName()),
+            "collection(null).apply(VAR_INT) returns ByteBufCodecs$26");
+    }
+} // end"#,
+    );
+    let hs = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &exact_jar,
+    );
+    assert_eq!(
+        hs["failed"],
+        serde_json::json!([]),
+        "r4 stream codec tests failed: {hs}"
+    );
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "r4 stream codec tests counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
+    );
+
+    // No named `$DecafLambdaHost` class in `net.minecraft.network.codec`.
+    let no_host_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r4-stream"),
+        "codecs_r4_stream_no_host",
+        &mod_cp,
+        "fabric",
+        "probe/NoStreamHost.java",
+        r#"package probe;
+import net.minecraft.network.codec.ByteBufCodecs;
+public class NoStreamHost {
+    public void onInitialize() {
+        if (ByteBufCodecs.list().toString().isEmpty()) {
+            throw new IllegalStateException("empty toString");
+        }
+        boolean threwCnfe = false;
+        try {
+            Class.forName("net.minecraft.network.codec.$DecafLambdaHost");
+        } catch (ClassNotFoundException expected) {
+            threwCnfe = true;
+        }
+        if (!threwCnfe) {
+            throw new IllegalStateException("assertion failed: net.minecraft.network.codec.$DecafLambdaHost must not exist");
+        }
+    }
+} // end"#,
+    );
+    let hs_nh = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &no_host_jar,
+    );
+    assert_eq!(
+        hs_nh["failed"],
+        serde_json::json!([]),
+        "r4 stream no-lambda-host check failed: {hs_nh}"
+    );
+}
+
+/// R4: `BlockPredicate#CODEC` and `SinglePoolElement.{templateCodec(), processorsCodec(),
+/// overrideLiquidSettingsCodec(), TEMPLATE_CODEC}` + `StructurePoolElement.projectionCodec()` +
+/// `StructureTemplatePool$Projection.CODEC` + `LiquidSettings.CODEC`.
+/// Verifies exact MC 26.3 oracle `toString()` (with `\1` backreference on `WithLifecycle`),
+/// session-scoped identity sharing, exact decode/encode behaviour, honest lazy refusal,
+/// `SingleEndPoolElement`-style `RecordCodecBuilder.mapCodec` construction, `checkNoDecaf`,
+/// and no named `$DecafLambdaHost` class.
+#[test]
+fn codecs_r4_block_predicate_and_single_pool_element_codecs() {
+    let s = surface();
+    let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r4-bp-pool") else {
+        return;
+    };
+
+    let api_files: Vec<(String, String)> = vec![
+        (
+            "net/minecraft/resources/Identifier.java".into(),
+            r#"package net.minecraft.resources;
+import com.mojang.serialization.Codec;
+public final class Identifier implements Comparable<Identifier> {
+    public static final Codec<Identifier> CODEC = null;
+    public static Identifier fromNamespaceAndPath(String ns, String path) { throw new AssertionError(); }
+    public static Identifier parse(String s) { throw new AssertionError(); }
+    public int compareTo(Identifier o) { throw new AssertionError(); }
+    @Override public String toString() { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/core/Registry.java".into(),
+            r#"package net.minecraft.core;
+public interface Registry<T> {} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/StringRepresentable.java".into(),
+            r#"package net.minecraft.util;
+import com.mojang.datafixers.util.Pair;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.DynamicOps;
+public interface StringRepresentable {
+    String getSerializedName();
+    class StringRepresentableCodec<S extends StringRepresentable> implements Codec<S> {
+        public <T> DataResult<Pair<S, T>> decode(DynamicOps<T> ops, T input) { throw new AssertionError(); }
+        public <T> DataResult<T> encode(S input, DynamicOps<T> ops, T prefix) { throw new AssertionError(); }
+    }
+    class EnumCodec<E extends Enum<E> & StringRepresentable> extends StringRepresentableCodec<E> {
+        public E byName(String name) { throw new AssertionError(); }
+    }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate.java".into(),
+            r#"package net.minecraft.world.level.levelgen.blockpredicates;
+import com.mojang.serialization.Codec;
+public interface BlockPredicate {
+    Codec<BlockPredicate> CODEC = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/level/levelgen/structure/templatesystem/LiquidSettings.java".into(),
+            r#"package net.minecraft.world.level.levelgen.structure.templatesystem;
+import com.mojang.serialization.Codec;
+import net.minecraft.util.StringRepresentable;
+public enum LiquidSettings implements StringRepresentable {
+    IGNORE_WATERLOGGING, APPLY_WATERLOGGING;
+    public static final Codec<LiquidSettings> CODEC = null;
+    @Override public String getSerializedName() { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool.java".into(),
+            r#"package net.minecraft.world.level.levelgen.structure.pools;
+import net.minecraft.util.StringRepresentable;
+public class StructureTemplatePool {
+    public enum Projection implements StringRepresentable {
+        TERRAIN_MATCHING, RIGID;
+        public static final StringRepresentable.EnumCodec<Projection> CODEC = null;
+        @Override public String getSerializedName() { throw new AssertionError(); }
+    }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/level/levelgen/structure/pools/StructurePoolElement.java".into(),
+            r#"package net.minecraft.world.level.levelgen.structure.pools;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+public abstract class StructurePoolElement {
+    protected static <E extends StructurePoolElement> RecordCodecBuilder<E, StructureTemplatePool.Projection> projectionCodec() {
+        throw new AssertionError();
+    }
+    public StructureTemplatePool.Projection getProjection() { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/core/component/DataComponentPatch.java".into(),
+            "package net.minecraft.core.component; public final class DataComponentPatch {} // end"
+                .into(),
+        ),
+        (
+            "net/minecraft/util/ExtraCodecs.java".into(),
+            "package net.minecraft.util; public class ExtraCodecs {} // end".into(),
+        ),
+        (
+            "net/minecraft/world/item/ItemStackTemplate.java".into(),
+            r#"package net.minecraft.world.item;
+import com.mojang.serialization.Codec;
+public final class ItemStackTemplate {
+    public static final Codec<ItemStackTemplate> CODEC = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/valueproviders/IntProvider.java".into(),
+            r#"package net.minecraft.util.valueproviders;
+public interface IntProvider {
+    int minInclusive();
+    int maxInclusive();
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/valueproviders/ConstantInt.java".into(),
+            r#"package net.minecraft.util.valueproviders;
+public final class ConstantInt implements IntProvider {
+    public static ConstantInt of(int value) { throw new AssertionError(); }
+    public int value() { throw new AssertionError(); }
+    @Override public int minInclusive() { throw new AssertionError(); }
+    @Override public int maxInclusive() { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/valueproviders/IntProviders.java".into(),
+            r#"package net.minecraft.util.valueproviders;
+import com.mojang.serialization.Codec;
+public class IntProviders {
+    public static final Codec<IntProvider> CODEC = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement.java".into(),
+            r#"package net.minecraft.world.level.levelgen.structure.pools;
+import com.mojang.datafixers.util.Either;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import java.util.Optional;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.level.levelgen.structure.templatesystem.LiquidSettings;
+public class SinglePoolElement extends StructurePoolElement {
+    public static final Codec<Either<Identifier, Object>> TEMPLATE_CODEC = null;
+    protected static <E extends SinglePoolElement> RecordCodecBuilder<E, Either<Identifier, Object>> templateCodec() {
+        throw new AssertionError();
+    }
+    protected static <E extends SinglePoolElement> RecordCodecBuilder<E, Object> processorsCodec() {
+        throw new AssertionError();
+    }
+    protected static <E extends SinglePoolElement> RecordCodecBuilder<E, Optional<LiquidSettings>> overrideLiquidSettingsCodec() {
+        throw new AssertionError();
+    }
+} // end"#
+                .into(),
+        ),
+    ];
+
+    let (api_classes, shims_jar, facts) =
+        build_full_shim_surface(s, "codecs-r4-bp-pool", &dfu_cp, &api_files);
+    let mut mod_cp = vec![api_classes];
+    mod_cp.extend(dfu_cp.iter().cloned());
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt, shims_jar];
+    run_cp.extend(dfu_cp.iter().cloned());
+
+    let exact_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r4-bp-pool"),
+        "codecs_r4_bp_pool_exact",
+        &mod_cp,
+        "fabric",
+        "probe/BpPoolExact.java",
+        r#"package probe;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+import com.mojang.datafixers.util.Either;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.JsonOps;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import java.util.List;
+import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import net.minecraft.resources.Identifier;
+import net.minecraft.util.valueproviders.IntProvider;
+import net.minecraft.util.valueproviders.IntProviders;
+import net.minecraft.world.item.ItemStackTemplate;
+import net.minecraft.world.level.levelgen.blockpredicates.BlockPredicate;
+import net.minecraft.world.level.levelgen.structure.pools.SinglePoolElement;
+import net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement;
+import net.minecraft.world.level.levelgen.structure.pools.StructureTemplatePool;
+import net.minecraft.world.level.levelgen.structure.templatesystem.LiquidSettings;
+
+public class BpPoolExact {
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }
+    static void checkNoDecaf(String label, Codec<?> c) {
+        String[] forms = {
+            c.toString(),
+            c.listOf().toString(),
+            c.fieldOf("x").toString(),
+            c.optionalFieldOf("x").toString(),
+            c.fieldOf("x").codec().toString()
+        };
+        for (String s : forms) {
+            check(!s.contains("decaf."), label + " leaked decaf.: " + s);
+        }
+    }
+    static void checkNoDecafMap(String label, MapCodec<?> mc) {
+        String[] forms = {
+            mc.toString(),
+            mc.codec().toString(),
+            mc.codec().listOf().toString()
+        };
+        for (String s : forms) {
+            check(!s.contains("decaf."), label + " leaked decaf.: " + s);
+        }
+    }
+
+    static final class SampleEndPool extends SinglePoolElement {
+        static <E extends SinglePoolElement> RecordCodecBuilder<E, Either<Identifier, Object>> tmpl() {
+            return SinglePoolElement.templateCodec();
+        }
+        static <E extends SinglePoolElement> RecordCodecBuilder<E, Object> procs() {
+            return SinglePoolElement.processorsCodec();
+        }
+        static <E extends SinglePoolElement> RecordCodecBuilder<E, Optional<LiquidSettings>> ls() {
+            return SinglePoolElement.overrideLiquidSettingsCodec();
+        }
+        static <E extends StructurePoolElement> RecordCodecBuilder<E, StructureTemplatePool.Projection> proj() {
+            return StructurePoolElement.projectionCodec();
+        }
+        static <E extends SinglePoolElement> RecordCodecBuilder<E, StructureTemplatePool.Projection> projViaSingle() {
+            return SinglePoolElement.projectionCodec();
+        }
+    }
+
+    public void onInitialize() {
+        // 1. BlockPredicate.CODEC: exact MapCodec$MapCodecCodec, exact MC 26.3 oracle toString with \1 backreference.
+        Codec<BlockPredicate> bp = BlockPredicate.CODEC;
+        check(bp == BlockPredicate.CODEC, "BlockPredicate.CODEC pinned");
+        check("com.mojang.serialization.MapCodec$MapCodecCodec".equals(bp.getClass().getName()),
+            "BlockPredicate.CODEC class=" + bp.getClass().getName());
+        check(bp instanceof Record, "BlockPredicate.CODEC is Record");
+        String bpRegex = "KeyDispatchCodec\\[Field\\[type: String\\[comapFlatMapped\\]\\[comapFlatMapped\\]\\[mapResult WithLifecycle\\[(net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+) \\1\\]\\]\\[flatComapMapped\\]\\] java\\.util\\.function\\.Function\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+ java\\.util\\.function\\.Function\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\]";
+        String bpStr = bp.toString();
+        check(bpStr.matches(bpRegex), "BlockPredicate.CODEC toString=" + bpStr);
+        check(("ListCodec[" + bpStr + "]").equals(bp.listOf().toString()), "BlockPredicate.CODEC listOf");
+        check(("Field[predicate: " + bpStr + "]").equals(bp.fieldOf("predicate").toString()), "BlockPredicate.CODEC fieldOf");
+        checkNoDecaf("BlockPredicate.CODEC", bp);
+
+        // Missing "type" key fails cleanly in DFU without hitting registry lookup.
+        DataResult<BlockPredicate> missingType = bp.parse(JsonOps.INSTANCE, new JsonObject());
+        check(missingType.isError() && "No key type in MapLike[{}]".equals(missingType.error().orElseThrow().message()),
+            "BlockPredicate.CODEC empty map error=" + missingType);
+
+        // m1'': Registry$$Lambda hidden class token must be IDENTICAL across BlockPredicate.CODEC,
+        // IntProviders.CODEC, and ItemStackTemplate.CODEC (single Registry.referenceHolderWithLifecycle
+        // indy site), while each codec gets its own distinct @hash instance token.
+        Codec<IntProvider> ip = IntProviders.CODEC;
+        Codec<ItemStackTemplate> ist = ItemStackTemplate.CODEC;
+        String ipStr = ip.toString();
+        String istStr = ist.toString();
+        checkNoDecaf("IntProviders.CODEC", ip);
+        checkNoDecaf("ItemStackTemplate.CODEC", ist);
+        Pattern sharedRegCls = Pattern.compile(
+            "WithLifecycle\\[(net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+)@([0-9a-f]+) \\1@\\2\\]"
+            + ".*\\n.*"
+            + "WithLifecycle\\[\\1@([0-9a-f]+) \\1@\\3\\]"
+            + ".*\\n.*"
+            + "WithLifecycle\\[\\1@([0-9a-f]+) \\1@\\4\\]"
+            + ".*"
+            + "WithLifecycle\\[\\1@\\4 \\1@\\4\\]"
+        );
+        Matcher regMatch = sharedRegCls.matcher(bpStr + "\n" + ipStr + "\n" + istStr);
+        check(regMatch.find(),
+            "m1'': BlockPredicate/IntProviders/ItemStackTemplate must share ONE Registry$$Lambda class token:\n  bp="
+                + bpStr + "\n  ip=" + ipStr + "\n  ist=" + istStr);
+        String bpHash = regMatch.group(2);
+        String ipHash = regMatch.group(3);
+        String istHash = regMatch.group(4);
+        check(!bpHash.equals(ipHash) && !bpHash.equals(istHash) && !ipHash.equals(istHash),
+            "m1'': distinct Registry$$Lambda instances per codec: bp=" + bpHash + " ip=" + ipHash + " ist=" + istHash);
+
+        // 2. SinglePoolElement.TEMPLATE_CODEC & templateCodec(): fresh RecordCodecBuilder sharing ONE TEMPLATE_CODEC.
+        Codec<Either<Identifier, Object>> tmpl = SinglePoolElement.TEMPLATE_CODEC;
+        check(tmpl == SinglePoolElement.TEMPLATE_CODEC, "SinglePoolElement.TEMPLATE_CODEC pinned");
+        String tmplRegex = "Codec\\[net\\.minecraft\\.world\\.level\\.levelgen\\.structure\\.pools\\.SinglePoolElement\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+ String\\[comapFlatMapped\\]\\[mapped\\]\\]";
+        String tmplStr = tmpl.toString();
+        check(tmplStr.matches(tmplRegex), "TEMPLATE_CODEC toString=" + tmplStr);
+        checkNoDecaf("SinglePoolElement.TEMPLATE_CODEC", tmpl);
+
+        // Exact decode & encode on TEMPLATE_CODEC.
+        Either<Identifier, Object> decodedLoc = tmpl.parse(JsonOps.INSTANCE, new JsonPrimitive("betterend:end_city/tower")).getOrThrow();
+        check(decodedLoc.left().isPresent() && "betterend:end_city/tower".equals(decodedLoc.left().get().toString()),
+            "TEMPLATE_CODEC decode=" + decodedLoc);
+        JsonElement encLeft = tmpl.encodeStart(JsonOps.INSTANCE, decodedLoc).getOrThrow();
+        check("betterend:end_city/tower".equals(encLeft.getAsString()), "TEMPLATE_CODEC encode left=" + encLeft);
+        DataResult<JsonElement> encRight = tmpl.encodeStart(JsonOps.INSTANCE, Either.right(new Object()));
+        check(encRight.isError() && "Can not serialize a runtime pool element".equals(encRight.error().orElseThrow().message()),
+            "TEMPLATE_CODEC encode right error=" + encRight);
+
+        RecordCodecBuilder<SampleEndPool, Either<Identifier, Object>> tc1 = SampleEndPool.tmpl();
+        RecordCodecBuilder<SampleEndPool, Either<Identifier, Object>> tc2 = SampleEndPool.tmpl();
+        check(tc1 != tc2, "templateCodec() returns fresh RecordCodecBuilder per call");
+        @SuppressWarnings("unchecked")
+        Either<Identifier, Object>[] seenLoc = new Either[1];
+        MapCodec<SampleEndPool> mcT1 = RecordCodecBuilder.mapCodec(i -> i.group(tc1).apply(i, loc -> {
+            seenLoc[0] = loc;
+            return null;
+        }));
+        MapCodec<SampleEndPool> mcT2 = RecordCodecBuilder.mapCodec(i -> i.group(tc2).apply(i, loc -> null));
+        String expectedField = "Field[location: " + tmplStr + "]";
+        check(mcT1.toString().contains(expectedField), "templateCodec() must wrap shared TEMPLATE_CODEC: " + mcT1);
+        check(mcT2.toString().contains(expectedField), "repeat templateCodec() must wrap SAME TEMPLATE_CODEC: " + mcT2);
+        checkNoDecafMap("SinglePoolElement.templateCodec()", mcT1);
+
+        JsonObject locObj = new JsonObject();
+        locObj.addProperty("location", "worldweaver:village/house");
+        DataResult<SampleEndPool> parsedField = mcT1.codec().parse(JsonOps.INSTANCE, locObj);
+        check(!parsedField.isError() && seenLoc[0] != null && seenLoc[0].left().isPresent()
+            && "worldweaver:village/house".equals(seenLoc[0].left().get().toString()),
+            "templateCodec() field decode=" + seenLoc[0] + " dr=" + parsedField);
+
+        // 3. StructureTemplatePool$Projection.CODEC & StructurePoolElement.projectionCodec().
+        Codec<StructureTemplatePool.Projection> projC = StructureTemplatePool.Projection.CODEC;
+        check(projC == StructureTemplatePool.Projection.CODEC, "Projection.CODEC pinned");
+        check("net.minecraft.util.StringRepresentable$EnumCodec".equals(projC.getClass().getName()),
+            "Projection.CODEC class=" + projC.getClass().getName());
+        checkNoDecaf("Projection.CODEC", projC);
+        RecordCodecBuilder<SampleEndPool, StructureTemplatePool.Projection> pc1 = SampleEndPool.proj();
+        RecordCodecBuilder<SampleEndPool, StructureTemplatePool.Projection> pc2 = SampleEndPool.projViaSingle();
+        check(pc1 != pc2, "projectionCodec() returns fresh RecordCodecBuilder per call");
+        MapCodec<SampleEndPool> mcP1 = RecordCodecBuilder.mapCodec(i -> i.group(pc1).apply(i, x -> null));
+        MapCodec<SampleEndPool> mcP2 = RecordCodecBuilder.mapCodec(i -> i.group(pc2).apply(i, x -> null));
+        String expectedProjField = "Field[projection: " + projC + "]";
+        check(mcP1.toString().contains(expectedProjField), "projectionCodec() wraps shared Projection.CODEC: " + mcP1);
+        check(mcP2.toString().contains(expectedProjField), "repeat projectionCodec() wraps SAME Projection.CODEC: " + mcP2);
+        checkNoDecafMap("StructurePoolElement.projectionCodec()", mcP1);
+
+        // 4. LiquidSettings.CODEC & SinglePoolElement.overrideLiquidSettingsCodec().
+        Codec<LiquidSettings> lsC = LiquidSettings.CODEC;
+        check(lsC == LiquidSettings.CODEC, "LiquidSettings.CODEC pinned");
+        check("net.minecraft.util.StringRepresentable$StringRepresentableCodec".equals(lsC.getClass().getName()),
+            "LiquidSettings.CODEC class=" + lsC.getClass().getName());
+        checkNoDecaf("LiquidSettings.CODEC", lsC);
+        RecordCodecBuilder<SampleEndPool, Optional<LiquidSettings>> lc1 = SampleEndPool.ls();
+        RecordCodecBuilder<SampleEndPool, Optional<LiquidSettings>> lc2 = SampleEndPool.ls();
+        check(lc1 != lc2, "overrideLiquidSettingsCodec() returns fresh RecordCodecBuilder per call");
+        MapCodec<SampleEndPool> mcL1 = RecordCodecBuilder.mapCodec(i -> i.group(lc1).apply(i, x -> null));
+        MapCodec<SampleEndPool> mcL2 = RecordCodecBuilder.mapCodec(i -> i.group(lc2).apply(i, x -> null));
+        String expectedLsField = "OptionalFieldCodec[override_liquid_settings: " + lsC + "]";
+        check(mcL1.toString().contains(expectedLsField), "overrideLiquidSettingsCodec() wraps shared LiquidSettings.CODEC: " + mcL1);
+        check(mcL2.toString().contains(expectedLsField), "repeat overrideLiquidSettingsCodec() wraps SAME LiquidSettings.CODEC: " + mcL2);
+        checkNoDecafMap("SinglePoolElement.overrideLiquidSettingsCodec()", mcL1);
+
+        // 5. worldweaver SingleEndPoolElement pattern: group(templateCodec(), processorsCodec(), projectionCodec()) with 0 counts.
+        MapCodec<SampleEndPool> endPoolMc = RecordCodecBuilder.mapCodec(i -> i.group(
+            SampleEndPool.tmpl(),
+            SampleEndPool.procs(),
+            SampleEndPool.proj()
+        ).apply(i, (loc, procs, proj) -> null));
+        check("com.mojang.serialization.codecs.RecordCodecBuilder$2".equals(endPoolMc.getClass().getName()),
+            "SingleEndPoolElement MapCodec class=" + endPoolMc.getClass().getName());
+        List<String> keys = endPoolMc.keys(JsonOps.INSTANCE).map(JsonElement::getAsString).distinct().collect(Collectors.toList());
+        check(List.of("location", "processors", "projection").equals(keys), "SingleEndPoolElement keys=" + keys);
+    }
+} // end"#,
+    );
+    let hs = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &exact_jar,
+    );
+    assert_eq!(
+        hs["failed"],
+        serde_json::json!([]),
+        "r4 BlockPredicate / SinglePoolElement codecs failed: {hs}"
+    );
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "r4 BlockPredicate / SinglePoolElement codecs counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
+    );
+
+    // No named `$DecafLambdaHost` class in SinglePoolElement's package.
+    let no_host_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r4-bp-pool"),
+        "codecs_r4_pool_no_host",
+        &mod_cp,
+        "fabric",
+        "probe/NoPoolHost.java",
+        r#"package probe;
+import net.minecraft.world.level.levelgen.structure.pools.SinglePoolElement;
+public class NoPoolHost {
+    public void onInitialize() {
+        if (SinglePoolElement.TEMPLATE_CODEC.toString().isEmpty()) {
+            throw new IllegalStateException("empty toString");
+        }
+        boolean threwCnfe = false;
+        try {
+            Class.forName("net.minecraft.world.level.levelgen.structure.pools.$DecafLambdaHost");
+        } catch (ClassNotFoundException expected) {
+            threwCnfe = true;
+        }
+        if (!threwCnfe) {
+            throw new IllegalStateException("assertion failed: pools.$DecafLambdaHost must not exist");
+        }
+    }
+} // end"#,
+    );
+    let hs_nh = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &no_host_jar,
+    );
+    assert_eq!(
+        hs_nh["failed"],
+        serde_json::json!([]),
+        "r4 pool no-lambda-host check failed: {hs_nh}"
+    );
+
+    // Honest lazy refusal checks:
+    // - BlockPredicate.CODEC parse with type / derived fieldOf / encode counts & refuses BlockPredicate#CODEC
+    // - SinglePoolElement.processorsCodec() toString / decode counts & refuses SinglePoolElement#processorsCodec
+    for (name, expected_member, body) in [
+        (
+            "bp_parse_with_type",
+            "BlockPredicate#CODEC",
+            r#"JsonObject o = new JsonObject(); o.addProperty("type", "minecraft:true"); BlockPredicate.CODEC.parse(JsonOps.INSTANCE, o);"#,
+        ),
+        (
+            "bp_derived_field_parse",
+            "BlockPredicate#CODEC",
+            r#"JsonObject inner = new JsonObject(); inner.addProperty("type", "minecraft:true"); JsonObject o = new JsonObject(); o.add("pred", inner); BlockPredicate.CODEC.fieldOf("pred").codec().parse(JsonOps.INSTANCE, o);"#,
+        ),
+        (
+            "bp_encode",
+            "BlockPredicate#CODEC",
+            r#"BlockPredicate.CODEC.encodeStart(JsonOps.INSTANCE, new BlockPredicate() {});"#,
+        ),
+        (
+            "processors_tostring",
+            "SinglePoolElement#processorsCodec",
+            r#"MapCodec<SinglePoolElement> mc = RecordCodecBuilder.mapCodec(i -> i.group(PoolAccess.procs()).apply(i, x -> null)); mc.toString();"#,
+        ),
+        (
+            "processors_decode",
+            "SinglePoolElement#processorsCodec",
+            r#"MapCodec<SinglePoolElement> mc = RecordCodecBuilder.mapCodec(i -> i.group(PoolAccess.procs()).apply(i, x -> null)); JsonObject o = new JsonObject(); o.addProperty("processors", "minecraft:empty"); mc.codec().parse(JsonOps.INSTANCE, o);"#,
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join("codecs-r4-bp-pool"),
+            name,
+            &mod_cp,
+            "fabric",
+            "probe/BpPoolRefuse.java",
+            &format!(
+                r#"package probe;
+import com.google.gson.JsonObject;
+import com.mojang.serialization.JsonOps;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.world.level.levelgen.blockpredicates.BlockPredicate;
+import net.minecraft.world.level.levelgen.structure.pools.SinglePoolElement;
+public class BpPoolRefuse {{
+    static final class PoolAccess extends SinglePoolElement {{
+        static <E extends SinglePoolElement> RecordCodecBuilder<E, Object> procs() {{
+            return SinglePoolElement.processorsCodec();
+        }}
+    }}
+    public void onInitialize() {{
+        {body}
+        throw new IllegalStateException("must refuse before here");
+    }}
+}} // end"#
+            ),
+        );
+        let hs_r = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        assert!(
+            !hs_r["failed"].as_array().unwrap().is_empty(),
+            "{name} must refuse: {hs_r}"
+        );
+        assert!(
+            hotspot_counts(&hs_r)
+                .iter()
+                .any(|c| c.0.contains(expected_member)),
+            "{name} must count {expected_member}: {:?}\nhs={hs_r}",
+            hotspot_counts(&hs_r)
+        );
+    }
+}
+
+/// R4 review fixes B1, B2, M1, n1, n2:
+/// - B1: exact `InnerClassLambdaMetafactory` reflection shape for every Decaf-defined hidden
+///   lambda checked line-for-line against the MC 26.3 oracle fixture (`lambda_shapes_26_3.txt`).
+/// - B1 safety net: `Class#getDeclared*`, `getRecordComponents`, `getNestMembers` (direct and via
+///   `Method.invoke`) on an unverified Decaf hidden class are COUNTED, while normal classes and
+///   verified-shape hidden lambdas pass with 0 counts.
+/// - Review r5 (item 3): building the unverified fallback itself counts
+///   `net/minecraft/IdentifierException#<init>`, so the five routes the argument walk can't follow
+///   (`getAdapter(Object.class)`, a static field, a mod `ParameterizedType`, an array class, a
+///   serializer registered on `GsonBuilder`) are counted too; the walk is defence in depth.
+/// - B2: all 15 DFU `DataResult.Error#messageSupplier()` sites use exact owner-named hidden
+///   lambdas (singleton for non-capturing, shared class per site for capturing), with zero
+///   `decaf.` substrings anywhere.
+/// - M1 + n1: `SinglePoolElement.TEMPLATE_CODEC` and all other NPE/CCE sites produce exact
+///   HotSpot bytecode exception messages (honouring `-XX:-ShowCodeDetailsInExceptionMessages`).
+/// - n2: `encode` and `decode` on applied `ByteBufCodecs` stream codecs are COUNTED.
+#[test]
+fn codecs_r4_b1_b2_m1_n1_n2_exact_lambda_shapes_errors_and_exceptions() {
+    let s = surface();
+    let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r4-b12") else {
+        return;
+    };
+
+    const ORACLE_SHAPES: &str = include_str!("fixtures/lambda_shapes_26_3.txt");
+    let mut expected_puts = String::new();
+    let mut expected_count = 0usize;
+    for raw_line in ORACLE_SHAPES.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (site, shape) = line
+            .split_once(" => ")
+            .unwrap_or_else(|| panic!("bad oracle fixture line: {line}"));
+        expected_puts.push_str(&format!("        expected.put({:?}, {:?});\n", site, shape));
+        expected_count += 1;
+    }
+    assert_eq!(
+        expected_count, 20,
+        "expected 20 oracle lambda shape entries"
+    );
+
+    let mut bb_anons = String::new();
+    for i in 1..=27 {
+        bb_anons.push_str(&format!(
+            "    static final StreamCodec<Object, Object> ANON_{i} = new StreamCodec<Object, Object>() {{\n\
+             \t@Override public void encode(Object buf, Object val) {{ throw new AssertionError(); }}\n\
+             \t@Override public Object decode(Object buf) {{ throw new AssertionError(); }}\n\
+             }};\n"
+        ));
+    }
+    let byte_buf_codecs_src = format!(
+        r#"package net.minecraft.network.codec;
+import java.util.Collection;
+import java.util.List;
+import java.util.function.IntFunction;
+public interface ByteBufCodecs {{
+{bb_anons}
+    StreamCodec<Object, Integer> VAR_INT = null;
+    static <B, V> StreamCodec.CodecOperation<B, V, List<V>> list() {{ throw new AssertionError(); }}
+    static <B, V> StreamCodec.CodecOperation<B, V, List<V>> list(int maxSize) {{ throw new AssertionError(); }}
+    static <B, V, C extends Collection<V>> StreamCodec.CodecOperation<B, V, C> collection(IntFunction<C> factory) {{ throw new AssertionError(); }}
+    static <B, V, C extends Collection<V>> StreamCodec.CodecOperation<B, V, C> collection(IntFunction<C> factory, int maxSize) {{ throw new AssertionError(); }}
+    static <B, V> StreamCodec.CodecOperation<B, V, List<V>> fixedSizeList(int size) {{ throw new AssertionError(); }}
+    static <B, V, C extends Collection<V>> StreamCodec.CodecOperation<B, V, C> fixedSizeCollection(IntFunction<C> factory, int size) {{ throw new AssertionError(); }}
+    static <B, V, C extends Collection<V>> StreamCodec<B, C> collection(IntFunction<C> factory, StreamCodec<? super B, V> codec) {{ throw new AssertionError(); }}
+    static <B, V, C extends Collection<V>> StreamCodec<B, C> collection(IntFunction<C> factory, StreamCodec<? super B, V> codec, int maxSize) {{ throw new AssertionError(); }}
+    static <B, V, C extends Collection<V>> StreamCodec<B, C> fixedSizeCollection(IntFunction<C> factory, StreamCodec<? super B, V> codec, int size) {{ throw new AssertionError(); }}
+}} // end"#
+    );
+
+    let api_files: Vec<(String, String)> = vec![
+        (
+            "net/minecraft/resources/Identifier.java".into(),
+            r#"package net.minecraft.resources;
+import com.mojang.serialization.Codec;
+public final class Identifier implements Comparable<Identifier> {
+    public static final Codec<Identifier> CODEC = null;
+    public static Identifier parse(String s) { throw new AssertionError(); }
+    public static Identifier fromNamespaceAndPath(String ns, String path) { throw new AssertionError(); }
+    @Override public int compareTo(Identifier o) { throw new AssertionError(); }
+    @Override public String toString() { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/core/Vec3i.java".into(),
+            r#"package net.minecraft.core;
+import com.mojang.serialization.Codec;
+public class Vec3i {
+    public static final Codec<Vec3i> CODEC = null;
+    public Vec3i(int x, int y, int z) { throw new AssertionError(); }
+    public static Codec<Vec3i> offsetCodec(int maxOffset) { throw new AssertionError(); }
+    public int getX() { throw new AssertionError(); }
+    public int getY() { throw new AssertionError(); }
+    public int getZ() { throw new AssertionError(); }
+    @Override public String toString() { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/core/BlockPos.java".into(),
+            r#"package net.minecraft.core;
+import com.mojang.serialization.Codec;
+public class BlockPos extends Vec3i {
+    public static final Codec<BlockPos> CODEC = null;
+    public BlockPos(int x, int y, int z) { super(x, y, z); throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/Util.java".into(),
+            "package net.minecraft.util; public class Util {} // end".into(),
+        ),
+        (
+            "net/minecraft/util/ExtraCodecs.java".into(),
+            r#"package net.minecraft.util;
+import com.mojang.serialization.Codec;
+import java.util.List;
+import java.util.function.Function;
+import java.util.function.IntFunction;
+import java.util.function.ToIntFunction;
+public class ExtraCodecs {
+    public static final Codec<Integer> NON_NEGATIVE_INT = null;
+    public static final Codec<Integer> POSITIVE_INT = null;
+    public static Codec<Integer> intRange(int minInclusive, int maxInclusive) { throw new AssertionError(); }
+    public static <E> Codec<List<E>> nonEmptyList(Codec<List<E>> listCodec) { throw new AssertionError(); }
+    public static <I, E> Codec<E> idResolverCodec(Codec<I> value, Function<E, I> toId, Function<I, E> fromId) { throw new AssertionError(); }
+    public static <E> Codec<E> idResolverCodec(ToIntFunction<E> toInt, IntFunction<E> fromInt, int unknown) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/valueproviders/IntProvider.java".into(),
+            r#"package net.minecraft.util.valueproviders;
+public interface IntProvider {
+    int minInclusive();
+    int maxInclusive();
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/valueproviders/IntProviders.java".into(),
+            r#"package net.minecraft.util.valueproviders;
+import com.mojang.serialization.Codec;
+public class IntProviders {
+    public static <T extends IntProvider> Codec<T> validateCodec(int minInclusive, int maxInclusive, Codec<T> codec) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement.java".into(),
+            r#"package net.minecraft.world.level.levelgen.structure.pools;
+import com.mojang.datafixers.util.Either;
+import com.mojang.serialization.Codec;
+import net.minecraft.resources.Identifier;
+public class SinglePoolElement {
+    public static final Codec<Either<Identifier, Object>> TEMPLATE_CODEC = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/network/codec/StreamCodec.java".into(),
+            r#"package net.minecraft.network.codec;
+public interface StreamCodec<B, V> {
+    @FunctionalInterface
+    interface CodecOperation<B, S, T> {
+        StreamCodec<B, T> apply(StreamCodec<B, S> codec);
+    }
+    void encode(B buf, V value);
+    V decode(B buf);
+    default <O> StreamCodec<B, O> apply(CodecOperation<B, V, O> operation) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/network/codec/ByteBufCodecs.java".into(),
+            byte_buf_codecs_src,
+        ),
+    ];
+
+    // Build TWO surfaces:
+    //  - prod_surface: includes ShimGen-compiled `net.minecraft.IdentifierException` (matching
+    //    fdcd7c055's exact `super(StringEscapeUtils.escapeJava(msg)[, cause])` prologue + Marker
+    //    ctor), proving B1″(a) runs the exact verified `[String, IdentifierException]` shape on
+    //    the production shim surface (with 0 counts on FieldUtils/Gson).
+    //  - noidex_surface: omits `IdentifierException` so `newIdentifierReadErr` takes the
+    //    unverified `[String, String]` fallback, proving B1″(b) counts direct Class reflection
+    //    AND unrewritten parent-library reflection (`FieldUtils.getAllFields`, `new Gson().toJson`).
+    let mut prod_api_files = api_files.clone();
+    prod_api_files.push((
+        "net/minecraft/IdentifierException.java".into(),
+        IDENTIFIER_EXCEPTION_SRC.into(),
+    ));
+    let (prod_api_classes, prod_shims_jar, prod_facts) =
+        build_full_shim_surface(s, "codecs-r4-b12-prod", &dfu_cp, &prod_api_files);
+    let (api_classes, shims_jar, facts) =
+        build_full_shim_surface(s, "codecs-r4-b12", &dfu_cp, &api_files);
+
+    let mut prod_mod_cp = vec![prod_api_classes];
+    prod_mod_cp.extend(dfu_cp.iter().cloned());
+    let mut mod_cp = vec![api_classes];
+    mod_cp.extend(dfu_cp.iter().cloned());
+    let mut run_cp_no_idex = vec![s.dir.join("runtime"), logging_rt.clone(), shims_jar];
+    run_cp_no_idex.extend(dfu_cp.iter().cloned());
+    let mut run_cp_with_idex = vec![s.dir.join("runtime"), logging_rt, prod_shims_jar];
+    run_cp_with_idex.extend(dfu_cp.iter().cloned());
+
+    // 1. B1 (exact reflection shape vs checked-in MC 26.3 oracle) + B2 (all 15 error suppliers)
+    //    + M1 (exact TEMPLATE_CODEC NPE & HotSpot CCE).
+    let probe_src = format!(
+        r#"package probe;
+import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonIOException;
+import com.google.gson.JsonPrimitive;
+import com.mojang.datafixers.util.Either;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.JsonOps;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Supplier;
+import net.minecraft.IdentifierException;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Vec3i;
+import net.minecraft.network.codec.ByteBufCodecs;
+import net.minecraft.resources.Identifier;
+import net.minecraft.util.ExtraCodecs;
+import net.minecraft.util.valueproviders.IntProvider;
+import net.minecraft.util.valueproviders.IntProviders;
+import net.minecraft.world.level.levelgen.structure.pools.SinglePoolElement;
+import org.apache.commons.lang3.reflect.FieldUtils;
+
+public class B12M1Probe {{
+    static void check(boolean ok, String msg) {{
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }}
+
+    static String formatShape(Class<?> c) {{
+        String normName = c.getName().replaceAll("/0x[0-9a-f]+", "/0xX");
+        StringBuilder sb = new StringBuilder();
+        sb.append("name=").append(normName)
+          .append(" mods=0x").append(Integer.toHexString(c.getModifiers()))
+          .append(" nest=").append(c.getNestHost().getName())
+          .append(" fields=[");
+        for (Field f : c.getDeclaredFields()) {{
+            sb.append(Modifier.toString(f.getModifiers())).append(" ")
+              .append(f.getType().getName()).append(" ").append(f.getName()).append(";");
+        }}
+        sb.append("] ctors=[");
+        for (Constructor<?> ct : c.getDeclaredConstructors()) {{
+            sb.append(Modifier.toString(ct.getModifiers()))
+              .append(Arrays.toString(ct.getParameterTypes())).append(";");
+        }}
+        sb.append("] methods=[");
+        for (Method m : c.getDeclaredMethods()) {{
+            sb.append(Modifier.toString(m.getModifiers())).append(" ")
+              .append(m.getName()).append(Arrays.toString(m.getParameterTypes())).append(";");
+        }}
+        sb.append("] ifaces=").append(Arrays.toString(c.getInterfaces()));
+        return sb.toString();
+    }}
+
+    static void checkShape(Map<String, String> expected, String site, Object obj) {{
+        String want = expected.get(site);
+        check(want != null, "missing expected fixture entry for " + site);
+        Class<?> c = obj.getClass();
+        String clsName = c.getName();
+        String str = String.valueOf(obj);
+        check(!clsName.contains("decaf."), site + " class leaked decaf.: " + clsName);
+        check(!str.contains("decaf."), site + " toString leaked decaf.: " + str);
+        String got = formatShape(c);
+        check(want.equals(got), site + " shape mismatch:\n  want: " + want + "\n  got : " + got);
+    }}
+
+    @SuppressWarnings({{"unchecked", "rawtypes"}})
+    public void onInitialize() {{
+        Map<String, String> expected = new LinkedHashMap<>();
+{expected_puts}
+        // B1: all 6 ByteBufCodecs CodecOperation lambdas.
+        checkShape(expected, "bb.list()", ByteBufCodecs.list());
+        checkShape(expected, "bb.list(int)", ByteBufCodecs.list(16));
+        checkShape(expected, "bb.collection(f)", ByteBufCodecs.collection(HashSet::new));
+        checkShape(expected, "bb.collection(f,int)", ByteBufCodecs.collection(HashSet::new, 16));
+        checkShape(expected, "bb.fixedSizeList(int)", ByteBufCodecs.fixedSizeList(4));
+        checkShape(expected, "bb.fixedSizeCollection(f,int)", ByteBufCodecs.fixedSizeCollection(HashSet::new, 4));
+
+        // B2: all 15 DFU error messageSupplier() sites.
+        // 1-2: ExtraCodecs.idResolverCodec(Codec, toId, fromId)
+        Codec<String> idRes = ExtraCodecs.idResolverCodec(Codec.STRING, s -> null, s -> null);
+        Supplier<String> sFromId1 = idRes.parse(JsonOps.INSTANCE, new JsonPrimitive("a")).error().orElseThrow().messageSupplier();
+        Supplier<String> sFromId2 = idRes.parse(JsonOps.INSTANCE, new JsonPrimitive("b")).error().orElseThrow().messageSupplier();
+        checkShape(expected, "idResolverCodec.fromId", sFromId1);
+        check(sFromId1 != sFromId2 && sFromId1.getClass() == sFromId2.getClass(), "idResolverCodec.fromId shared class");
+        check("Unknown element id: a".equals(sFromId1.get()), "idResolverCodec.fromId msg");
+
+        Supplier<String> sToId1 = idRes.encodeStart(JsonOps.INSTANCE, "x").error().orElseThrow().messageSupplier();
+        Supplier<String> sToId2 = idRes.encodeStart(JsonOps.INSTANCE, "y").error().orElseThrow().messageSupplier();
+        checkShape(expected, "idResolverCodec.toId", sToId1);
+        check(sToId1 != sToId2 && sToId1.getClass() == sToId2.getClass(), "idResolverCodec.toId shared class");
+        check("Element with unknown id: x".equals(sToId1.get()), "idResolverCodec.toId msg");
+
+        // 3-4: ExtraCodecs.idResolverCodec(ToIntFunction, IntFunction, int)
+        Codec<String> idResInt = ExtraCodecs.idResolverCodec(s -> -1, i -> null, -1);
+        Supplier<String> sFromInt = idResInt.parse(JsonOps.INSTANCE, new JsonPrimitive(7)).error().orElseThrow().messageSupplier();
+        checkShape(expected, "idResolverCodecInt.fromInt", sFromInt);
+        check("Unknown element id: 7".equals(sFromInt.get()), "idResolverCodecInt.fromInt msg");
+
+        Supplier<String> sToInt = idResInt.encodeStart(JsonOps.INSTANCE, "z").error().orElseThrow().messageSupplier();
+        checkShape(expected, "idResolverCodecInt.toInt", sToInt);
+        check("Element with unknown id: z".equals(sToInt.get()), "idResolverCodecInt.toInt msg");
+
+        // 5-7: ExtraCodecs.intRange, POSITIVE_INT, NON_NEGATIVE_INT (all share ONE error lambda class).
+        Supplier<String> sIntRange = ExtraCodecs.intRange(1, 5).parse(JsonOps.INSTANCE, new JsonPrimitive(9)).error().orElseThrow().messageSupplier();
+        Supplier<String> sPosInt = ExtraCodecs.POSITIVE_INT.parse(JsonOps.INSTANCE, new JsonPrimitive(0)).error().orElseThrow().messageSupplier();
+        Supplier<String> sNonNeg = ExtraCodecs.NON_NEGATIVE_INT.parse(JsonOps.INSTANCE, new JsonPrimitive(-1)).error().orElseThrow().messageSupplier();
+        checkShape(expected, "ExtraCodecs.intRange", sIntRange);
+        checkShape(expected, "ExtraCodecs.POSITIVE_INT", sPosInt);
+        checkShape(expected, "ExtraCodecs.NON_NEGATIVE_INT", sNonNeg);
+        check(sIntRange.getClass() == sPosInt.getClass() && sPosInt.getClass() == sNonNeg.getClass(),
+            "intRange/POSITIVE_INT/NON_NEGATIVE_INT must share ONE ExtraCodecs$$Lambda error class");
+        check("Value must be within range [1;5]: 9".equals(sIntRange.get()), "intRange msg=" + sIntRange.get());
+        check("Value must be positive: 0".equals(sPosInt.get()), "POSITIVE_INT msg=" + sPosInt.get());
+        check("Value must be non-negative: -1".equals(sNonNeg.get()), "NON_NEGATIVE_INT msg=" + sNonNeg.get());
+
+        // 8-9: IntProviders.validateCodec low & high are verified in the dedicated sub-probe below
+        // (because subclassing the unmodeled IntProvider shim counts IntProvider#<init>).
+
+        // 10: Vec3i.offsetCodec
+        JsonArray bigVec = new JsonArray(); bigVec.add(17); bigVec.add(0); bigVec.add(0);
+        Supplier<String> sOff = Vec3i.offsetCodec(16).parse(JsonOps.INSTANCE, bigVec).error().orElseThrow().messageSupplier();
+        checkShape(expected, "Vec3i.offsetCodec", sOff);
+        check("Position out of range, expected at most 16: Vec3i{{x=17, y=0, z=0}}".equals(sOff.get()), "offset msg");
+
+        // 11: ExtraCodecs.nonEmptyList (non-capturing singleton).
+        Codec<List<String>> nel = ExtraCodecs.nonEmptyList(Codec.STRING.listOf());
+        Supplier<String> sNel1 = nel.parse(JsonOps.INSTANCE, new JsonArray()).error().orElseThrow().messageSupplier();
+        Supplier<String> sNel2 = nel.parse(JsonOps.INSTANCE, new JsonArray()).error().orElseThrow().messageSupplier();
+        checkShape(expected, "ExtraCodecs.nonEmptyList", sNel1);
+        check(sNel1 == sNel2, "ExtraCodecs.nonEmptyList error supplier must be per-session singleton");
+        check("List must have contents".equals(sNel1.get()), "nonEmptyList msg");
+
+        // 12: SinglePoolElement.TEMPLATE_CODEC (non-capturing singleton).
+        Supplier<String> sTmpl1 = SinglePoolElement.TEMPLATE_CODEC.encodeStart(JsonOps.INSTANCE, Either.right(new Object())).error().orElseThrow().messageSupplier();
+        Supplier<String> sTmpl2 = SinglePoolElement.TEMPLATE_CODEC.encodeStart(JsonOps.INSTANCE, Either.right(new Object())).error().orElseThrow().messageSupplier();
+        checkShape(expected, "SinglePoolElement.TEMPLATE_CODEC", sTmpl1);
+        check(sTmpl1 == sTmpl2, "SinglePoolElement.TEMPLATE_CODEC error supplier must be per-session singleton");
+        check("Can not serialize a runtime pool element".equals(sTmpl1.get()), "TEMPLATE_CODEC err msg");
+
+        // 13-14: Util.fixedSize shared by Vec3i.CODEC and BlockPos.CODEC.
+        JsonArray two = new JsonArray(); two.add(1); two.add(2);
+        JsonArray four = new JsonArray(); four.add(1); four.add(2); four.add(3); four.add(4);
+        Supplier<String> sVec3iSize = Vec3i.CODEC.parse(JsonOps.INSTANCE, two).error().orElseThrow().messageSupplier();
+        Supplier<String> sBlockPosSize = BlockPos.CODEC.parse(JsonOps.INSTANCE, four).error().orElseThrow().messageSupplier();
+        checkShape(expected, "Util.fixedSize", sVec3iSize);
+        checkShape(expected, "Util.fixedSize", sBlockPosSize);
+        check(sVec3iSize.getClass() == sBlockPosSize.getClass(), "Vec3i.CODEC and BlockPos.CODEC must share Util$$Lambda class");
+        check("Input is not a list of 3 ints".equals(sVec3iSize.get()), "Util.fixedSize msg");
+
+        // 15: Identifier.CODEC invalid input on the PRODUCTION shim surface (ShimGen-compiled
+        // IdentifierException with Marker ctor + StringEscapeUtils.escapeJava prologue).
+        boolean hasMarkerCtor = false;
+        for (Constructor<?> ct : IdentifierException.class.getDeclaredConstructors()) {{
+            if (ct.getParameterCount() == 1 && ct.getParameterTypes()[0].getName().equals("decaf.rt.Marker")) {{
+                hasMarkerCtor = true;
+            }}
+        }}
+        check(hasMarkerCtor, "IdentifierException must be a ShimGen production shim with Marker ctor");
+        IdentifierException directIdex = new IdentifierException("BAD\n:ID");
+        check("BAD\\n:ID".equals(directIdex.getMessage()), "IdentifierException(String) must escapeJava: " + directIdex.getMessage());
+        Throwable cause = new IllegalStateException("root");
+        IdentifierException causedIdex = new IdentifierException("BAD\t:ID", cause);
+        check("BAD\\t:ID".equals(causedIdex.getMessage()) && causedIdex.getCause() == cause,
+            "IdentifierException(String, Throwable) mismatch");
+
+        Supplier<String> sIdErr = Identifier.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive("BAD:ID")).error().orElseThrow().messageSupplier();
+        checkShape(expected, "Identifier.CODEC", sIdErr);
+        check("Not a valid resource location: BAD:ID Non [a-z0-9_.-] character in namespace of identifier: BAD:ID".equals(sIdErr.get()),
+            "Identifier.CODEC err msg=" + sIdErr.get());
+
+        // Verify no double-escaping on newline input (matches local MC 26.3 oracle verbatim).
+        Supplier<String> sIdNl = Identifier.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive("BAD\n:ID")).error().orElseThrow().messageSupplier();
+        checkShape(expected, "Identifier.CODEC", sIdNl);
+        check("Not a valid resource location: BAD\n:ID Non [a-z0-9_.-] character in namespace of identifier: BAD\\n:ID".equals(sIdNl.get()),
+            "Identifier.CODEC newline err msg=" + sIdNl.get());
+
+        // Production shim surface: FieldUtils and Gson see the exact MC 26.3 shape with 0 counts.
+        Field[] fuFields = FieldUtils.getAllFields(sIdErr.getClass());
+        check(fuFields.length == 2
+                && fuFields[0].getType() == String.class
+                && fuFields[1].getType() == IdentifierException.class,
+            "FieldUtils.getAllFields mismatch: " + Arrays.toString(fuFields));
+        List<Field> fuList = FieldUtils.getAllFieldsList(sIdErr.getClass());
+        check(fuList.size() == 2 && fuList.get(1).getType() == IdentifierException.class,
+            "FieldUtils.getAllFieldsList mismatch: " + fuList);
+        boolean gotGsonIoEx = false;
+        try {{
+            new Gson().toJson(sIdErr);
+        }} catch (JsonIOException expectedGson) {{
+            gotGsonIoEx = expectedGson.getMessage() != null
+                && expectedGson.getMessage().contains("java.lang.Throwable#detailMessage");
+            check(gotGsonIoEx, "Gson.toJson(sup) unexpected JsonIOException: " + expectedGson.getMessage());
+        }}
+        check(gotGsonIoEx, "Gson.toJson(sup) must throw JsonIOException matching MC 26.3");
+
+        // M1: SinglePoolElement.TEMPLATE_CODEC encode exceptions match real HotSpot bytecode.
+        boolean gotTmplNpe = false;
+        try {{
+            SinglePoolElement.TEMPLATE_CODEC.encodeStart(JsonOps.INSTANCE, null);
+        }} catch (NullPointerException expectedNpe) {{
+            gotTmplNpe = "Cannot invoke \"com.mojang.datafixers.util.Either.left()\" because \"template\" is null"
+                .equals(expectedNpe.getMessage());
+            check(gotTmplNpe, "TEMPLATE_CODEC(null) NPE mismatch: " + expectedNpe.getMessage());
+        }}
+        check(gotTmplNpe, "TEMPLATE_CODEC(null) must throw NullPointerException");
+
+        boolean gotOuterCce = false;
+        try {{
+            ((Codec) SinglePoolElement.TEMPLATE_CODEC).encodeStart(JsonOps.INSTANCE, "x");
+        }} catch (ClassCastException expectedCce) {{
+            String m = expectedCce.getMessage();
+            gotOuterCce = m != null
+                && m.startsWith("class java.lang.String cannot be cast to class com.mojang.datafixers.util.Either");
+            check(gotOuterCce, "TEMPLATE_CODEC(\"x\") CCE mismatch: " + m);
+        }}
+        check(gotOuterCce, "TEMPLATE_CODEC(\"x\") must throw HotSpot ClassCastException");
+
+        boolean gotInnerCce = false;
+        try {{
+            ((Codec) SinglePoolElement.TEMPLATE_CODEC).encodeStart(JsonOps.INSTANCE, Either.left("a:b"));
+        }} catch (ClassCastException expectedCce) {{
+            String m = expectedCce.getMessage();
+            gotInnerCce = m != null
+                && m.startsWith("class java.lang.String cannot be cast to class net.minecraft.resources.Identifier");
+            check(gotInnerCce, "TEMPLATE_CODEC(Either.left(\"a:b\")) CCE mismatch: " + m);
+        }}
+        check(gotInnerCce, "TEMPLATE_CODEC(Either.left(\"a:b\")) must throw HotSpot ClassCastException");
+
+        // Identifier.CODEC.encodeStart(null) throws NPE with null message (hidden lambda Identifier::toString).
+        boolean gotIdNullNpe = false;
+        try {{
+            Identifier.CODEC.encodeStart(JsonOps.INSTANCE, null);
+        }} catch (NullPointerException expectedNpe) {{
+            gotIdNullNpe = expectedNpe.getMessage() == null;
+            check(gotIdNullNpe, "Identifier.CODEC.encodeStart(null) expected null msg, got: " + expectedNpe.getMessage());
+        }}
+        check(gotIdNullNpe, "Identifier.CODEC.encodeStart(null) must throw NullPointerException");
+    }}
+}} // end"#
+    );
+    let probe_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r4-b12"),
+        "codecs_r4_b12_m1_exact",
+        &prod_mod_cp,
+        "fabric",
+        "probe/B12M1Probe.java",
+        &probe_src,
+    );
+    let hs = run_hotspot_full(
+        s,
+        "main",
+        &prod_facts,
+        &run_cp_with_idex,
+        "-Ddecaf.rewrite.cache=off",
+        &probe_jar,
+    );
+    assert_eq!(
+        hs["failed"],
+        serde_json::json!([]),
+        "B1/B2/M1 probe failed: {hs}"
+    );
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "B1/B2/M1 probe counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
+    );
+
+    // 1b. IntProviders.validateCodec low & high error supplier shapes vs checked-in oracle.
+    let val_shape_src = format!(
+        r#"package probe;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JsonOps;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.function.Supplier;
+import net.minecraft.util.valueproviders.IntProvider;
+import net.minecraft.util.valueproviders.IntProviders;
+
+public class B12ValProbe {{
+    static final class RangeProvider implements IntProvider {{
+        final int lo, hi;
+        RangeProvider(int lo, int hi) {{ this.lo = lo; this.hi = hi; }}
+        @Override public int minInclusive() {{ return lo; }}
+        @Override public int maxInclusive() {{ return hi; }}
+    }}
+    static void check(boolean ok, String msg) {{
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }}
+    static String formatShape(Class<?> c) {{
+        String normName = c.getName().replaceAll("/0x[0-9a-f]+", "/0xX");
+        StringBuilder sb = new StringBuilder();
+        sb.append("name=").append(normName)
+          .append(" mods=0x").append(Integer.toHexString(c.getModifiers()))
+          .append(" nest=").append(c.getNestHost().getName())
+          .append(" fields=[");
+        for (Field f : c.getDeclaredFields()) {{
+            sb.append(Modifier.toString(f.getModifiers())).append(" ")
+              .append(f.getType().getName()).append(" ").append(f.getName()).append(";");
+        }}
+        sb.append("] ctors=[");
+        for (Constructor<?> ct : c.getDeclaredConstructors()) {{
+            sb.append(Modifier.toString(ct.getModifiers()))
+              .append(Arrays.toString(ct.getParameterTypes())).append(";");
+        }}
+        sb.append("] methods=[");
+        for (Method m : c.getDeclaredMethods()) {{
+            sb.append(Modifier.toString(m.getModifiers())).append(" ")
+              .append(m.getName()).append(Arrays.toString(m.getParameterTypes())).append(";");
+        }}
+        sb.append("] ifaces=").append(Arrays.toString(c.getInterfaces()));
+        return sb.toString();
+    }}
+    public void onInitialize() {{
+        Map<String, String> expected = new LinkedHashMap<>();
+{expected_puts}
+        Codec<RangeProvider> valRange = IntProviders.validateCodec(0, 16, Codec.STRING.xmap(
+            s -> {{ String[] p = s.split(","); return new RangeProvider(Integer.parseInt(p[0]), Integer.parseInt(p[1])); }},
+            p -> p.lo + "," + p.hi));
+        Supplier<String> sLow = valRange.parse(JsonOps.INSTANCE, new JsonPrimitive("-1,5")).error().orElseThrow().messageSupplier();
+        Supplier<String> sHigh = valRange.parse(JsonOps.INSTANCE, new JsonPrimitive("1,17")).error().orElseThrow().messageSupplier();
+        check(!sLow.getClass().getName().contains("decaf.") && !sHigh.getClass().getName().contains("decaf."), "no decaf.");
+        check(expected.get("IntProviders.validateCodec.low").equals(formatShape(sLow.getClass())),
+            "low shape mismatch: got=" + formatShape(sLow.getClass()));
+        check(expected.get("IntProviders.validateCodec.high").equals(formatShape(sHigh.getClass())),
+            "high shape mismatch: got=" + formatShape(sHigh.getClass()));
+        check("Value provider too low: 0 [-1-5]".equals(sLow.get()), "tooLow msg");
+        check("Value provider too high: 16 [1-17]".equals(sHigh.get()), "tooHigh msg");
+    }}
+}} // end"#
+    );
+    let val_shape_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r4-b12"),
+        "codecs_r4_b12_val_shape",
+        &mod_cp,
+        "fabric",
+        "probe/B12ValProbe.java",
+        &val_shape_src,
+    );
+    let hs_val = run_hotspot_full(
+        s,
+        "main",
+        &prod_facts,
+        &run_cp_with_idex,
+        "-Ddecaf.rewrite.cache=off",
+        &val_shape_jar,
+    );
+    assert_eq!(
+        hs_val["failed"],
+        serde_json::json!([]),
+        "B1/B2 IntProviders.validateCodec shape probe failed: {hs_val}"
+    );
+    assert!(
+        hotspot_counts(&hs_val).is_empty(),
+        "B1/B2 IntProviders.validateCodec counted unexpectedly: {:?}\nhs={hs_val}",
+        hotspot_counts(&hs_val)
+    );
+
+    // 2. B1 safety net: when IdentifierException is absent so Identifier.CODEC's error supplier
+    //    uses verifiedShape=false, err.message() and getClass().getName() still succeed with no
+    //    `decaf.`, and the only count is the fallback's construction (review r5 item 3: real MC
+    //    captures an IdentifierException Decaf can't make here), while getDeclaredFields /
+    //    getDeclaredConstructors / getRecordComponents / getNestMembers (direct and via
+    //    Method.invoke) are counted under their own keys as well.
+    let safety_clean_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r4-b12"),
+        "codecs_r4_b1_safety_clean",
+        &mod_cp,
+        "fabric",
+        "probe/B1SafetyClean.java",
+        r#"package probe;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonIOException;
+import com.google.gson.JsonPrimitive;
+import com.google.gson.ReflectionAccessFilter;
+import com.mojang.serialization.JsonOps;
+import java.util.Map;
+import java.util.function.Supplier;
+import net.minecraft.network.codec.ByteBufCodecs;
+import net.minecraft.resources.Identifier;
+import org.apache.commons.lang3.reflect.FieldUtils;
+public class B1SafetyClean {
+    static final class BlockedTarget { final int x = 1; }
+    static int iterations;
+    /** An Iterable that is not a Collection: Gson serialises its fields, and nothing else may call iterator(). */
+    static final class Once implements Iterable<String> {
+        final java.util.List<String> items = new java.util.ArrayList<>(java.util.List.of("x"));
+        public java.util.Iterator<String> iterator() { iterations++; return items.iterator(); }
+    }
+    public void onInitialize() {
+        // Normal class and verified-shape hidden lambda pass direct and library reflection with 0 counts.
+        if (String.class.getDeclaredFields().length == 0) throw new IllegalStateException("String fields");
+        if (ByteBufCodecs.list().getClass().getDeclaredFields().length != 0) throw new IllegalStateException("bb.list() fields");
+        if (FieldUtils.getAllFields(ByteBufCodecs.list().getClass()).length != 0) throw new IllegalStateException("FieldUtils bb.list()");
+        if (!"{\"a\":1}".equals(new Gson().toJson(Map.of("a", 1)))) throw new IllegalStateException("Gson normal DTO");
+        // Unverified hidden class: message() and getName() still pass with 0 counts and no decaf.
+        Supplier<String> sup = Identifier.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive("BAD:ID")).error().orElseThrow().messageSupplier();
+        if (!sup.getClass().getName().startsWith("net.minecraft.resources.Identifier$$Lambda/0x")) {
+            throw new IllegalStateException("unexpected name: " + sup.getClass().getName());
+        }
+        if (sup.getClass().getName().contains("decaf.") || !sup.get().startsWith("Not a valid resource location: BAD:ID ")) {
+            throw new IllegalStateException("unexpected supplier: " + sup + " / " + sup.get());
+        }
+        // Composition with Gson ReflectionAccessFilter: mod's Gson keeps exact identity, normal DTOs
+        // pass with 0 counts even after an unverified hidden class exists, and ReflectionAccessFilter
+        // still blocks filtered classes with JsonIOException at 0 counts.
+        Gson filtered = new GsonBuilder()
+            .addReflectionAccessFilter(raw -> raw == BlockedTarget.class
+                ? ReflectionAccessFilter.FilterResult.BLOCK_ALL
+                : ReflectionAccessFilter.FilterResult.INDECISIVE)
+            .create();
+        Gson ref = filtered;
+        if (filtered != ref || filtered.getClass() != Gson.class) throw new IllegalStateException("Gson identity");
+        if (!"{\"b\":2}".equals(filtered.toJson(Map.of("b", 2)))) throw new IllegalStateException("Gson normal DTO after unverified");
+        boolean blocked = false;
+        try {
+            filtered.toJson(new BlockedTarget());
+        } catch (JsonIOException expected) {
+            blocked = expected.getMessage() != null && expected.getMessage().contains("ReflectionAccessFilter");
+        }
+        if (!blocked) throw new IllegalStateException("ReflectionAccessFilter must still block BlockedTarget");
+        // The guard's argument walk reads fields and never runs mod code: a mod Iterable's
+        // iterator() (which may consume or mutate) is not called before Gson runs.
+        String once = new Gson().toJson(new Once());
+        if (iterations != 0) throw new IllegalStateException("guard walk ran Once.iterator(): " + iterations);
+        if (!"{\"items\":[\"x\"]}".equals(once)) throw new IllegalStateException("Once json: " + once);
+    }
+} // end"#,
+    );
+    let hs_sc = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp_no_idex,
+        "-Ddecaf.rewrite.cache=off",
+        &safety_clean_jar,
+    );
+    assert_eq!(
+        hs_sc["failed"],
+        serde_json::json!([]),
+        "B1 safety clean path failed: {hs_sc}"
+    );
+    let sc_counts = hotspot_counts(&hs_sc);
+    assert!(
+        sc_counts.len() == 1 && sc_counts[0].0.contains(IDEX_FALLBACK_COUNT),
+        "B1 safety clean path must count the unverified fallback's construction ({IDEX_FALLBACK_COUNT}) and nothing else: {sc_counts:?}\nhs={hs_sc}"
+    );
+
+    for (name, expected_member, expr) in [
+        (
+            "b1_safety_declared_fields",
+            "java/lang/Class#getDeclaredFields",
+            "sup.getClass().getDeclaredFields();",
+        ),
+        (
+            "b1_safety_declared_ctors",
+            "java/lang/Class#getDeclaredConstructors",
+            "sup.getClass().getDeclaredConstructors();",
+        ),
+        (
+            "b1_safety_record_components",
+            "java/lang/Class#getRecordComponents",
+            "sup.getClass().getRecordComponents();",
+        ),
+        (
+            "b1_safety_nest_members",
+            "java/lang/Class#getNestMembers",
+            "sup.getClass().getNestMembers();",
+        ),
+        (
+            "b1_safety_reflective_declared_fields",
+            "java/lang/reflect/Method#invoke",
+            "Class.class.getMethod(\"getDeclaredFields\").invoke(sup.getClass());",
+        ),
+        (
+            "b1_safety_fieldutils_get_all_fields",
+            "org/apache/commons/lang3/reflect/FieldUtils#getAllFields",
+            "org.apache.commons.lang3.reflect.FieldUtils.getAllFields(sup.getClass());",
+        ),
+        (
+            "b1_safety_fieldutils_get_all_fields_list",
+            "org/apache/commons/lang3/reflect/FieldUtils#getAllFieldsList",
+            "org.apache.commons.lang3.reflect.FieldUtils.getAllFieldsList(sup.getClass());",
+        ),
+        (
+            "b1_safety_gson_to_json",
+            "com/google/gson/Gson#toJson",
+            "new com.google.gson.Gson().toJson(sup);",
+        ),
+        (
+            "b1_safety_gson_to_json_nested",
+            "com/google/gson/Gson#toJson",
+            "new com.google.gson.Gson().toJson(java.util.List.of(sup));",
+        ),
+        (
+            // Past the walk's depth budget the call counts instead of guessing "no hidden class".
+            "b1_safety_gson_deep_nested",
+            "com/google/gson/Gson#toJson",
+            "Object o = sup; for (int i = 0; i < 40; i++) o = new Object[] {o}; new com.google.gson.Gson().toJson(o);",
+        ),
+        (
+            "b1_safety_gson_filtered_composed",
+            "com/google/gson/Gson#toJson",
+            "com.google.gson.Gson g = new com.google.gson.GsonBuilder().addReflectionAccessFilter(raw -> raw == Object.class ? com.google.gson.ReflectionAccessFilter.FilterResult.BLOCK_ALL : com.google.gson.ReflectionAccessFilter.FilterResult.INDECISIVE).create(); g.toJson(java.util.List.of(sup, new Object()));",
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join("codecs-r4-b12"),
+            name,
+            &mod_cp,
+            "fabric",
+            "probe/B1SafetyCount.java",
+            &format!(
+                r#"package probe;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.JsonOps;
+import java.util.function.Supplier;
+import net.minecraft.resources.Identifier;
+public class B1SafetyCount {{
+    public void onInitialize() throws Exception {{
+        Supplier<String> sup = Identifier.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive("BAD:ID")).error().orElseThrow().messageSupplier();
+        {expr}
+    }}
+}} // end"#
+            ),
+        );
+        let hs_cnt = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp_no_idex,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        assert!(
+            hotspot_counts(&hs_cnt)
+                .iter()
+                .any(|c| c.0.contains(expected_member)),
+            "{name} must count {expected_member}: {:?}\nhs={hs_cnt}",
+            hotspot_counts(&hs_cnt)
+        );
+    }
+
+    // 2b. Review r5 (item 3): the argument walk does not fail closed. These five routes reach the
+    //     unverified hidden class where it can't see it (Gson's runtime-type adapter, a static
+    //     field the walk skips, a mod `ParameterizedType` whose raw type is only computed, an
+    //     array class, a serializer registered on the builder). Each one still counts, because
+    //     building the fallback counted already: that is the mechanism kept, and the walk stays as
+    //     defence in depth. What each route then reads is not asserted: the session is counted.
+    for (name, body) in [
+        (
+            "r5_walk_w1_adapter_object",
+            "String j = new Gson().getAdapter(Object.class).toJson(sup); seen(j);",
+        ),
+        (
+            "r5_walk_w2_static_field",
+            "Holder.S = sup; String j = new GsonBuilder().excludeFieldsWithModifiers(Modifier.TRANSIENT).create().toJson(new Holder()); seen(j);",
+        ),
+        (
+            "r5_walk_w3_mod_parameterized_type",
+            "SupType.SUP = sup; Object o = new Gson().fromJson(\"{}\", new SupType()); seen(o == null ? \"null\" : o.getClass().getName());",
+        ),
+        (
+            "r5_walk_w4_array_class",
+            "Object o = new Gson().fromJson(\"[{}]\", sup.getClass().arrayType()); seen(o.getClass().getName());",
+        ),
+        (
+            "r5_walk_w5_registered_serializer",
+            "Gson g = new GsonBuilder().registerTypeAdapter(Marker.class, (JsonSerializer<Marker>) (m, t, ctx) -> ctx.serialize(sup)).create(); seen(g.toJson(new Marker()));",
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join("codecs-r4-b12"),
+            name,
+            &mod_cp,
+            "fabric",
+            "probe/R5Walk.java",
+            &format!(
+                r#"package probe;
+import com.google.gson.*;
+import com.mojang.serialization.JsonOps;
+import java.lang.reflect.*;
+import java.util.function.Supplier;
+import net.minecraft.resources.Identifier;
+public class R5Walk {{
+    public static final class Holder {{ static Object S; int x = 1; }}
+    public static final class Marker {{ int y = 2; }}
+    public static final class SupType implements ParameterizedType {{
+        static Object SUP;
+        public Type getRawType() {{ return SUP.getClass(); }}
+        public Type[] getActualTypeArguments() {{ return new Type[0]; }}
+        public Type getOwnerType() {{ return null; }}
+    }}
+    static String last;
+    static void seen(String s) {{ last = s; }}
+    public void onInitialize() throws Exception {{
+        Supplier<String> sup = Identifier.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive("BAD:ID")).error().orElseThrow().messageSupplier();
+        {body}
+    }}
+}} // end"#
+            ),
+        );
+        let hs_w = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp_no_idex,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        assert!(
+            hotspot_counts(&hs_w)
+                .iter()
+                .any(|c| c.0.contains(IDEX_FALLBACK_COUNT)),
+            "{name}: a walk-bypass route on the unverified fallback must be counted ({IDEX_FALLBACK_COUNT}): {:?}\nhs={hs_w}",
+            hotspot_counts(&hs_w)
+        );
+    }
+
+    // 3. n1: under `-XX:-ShowCodeDetailsInExceptionMessages`, generated LVT op helpers produce
+    //    `NullPointerException` with `getMessage() == null` across all sites (zero hand-written strings).
+    let n1_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r4-b12"),
+        "codecs_r4_n1_no_details",
+        &mod_cp,
+        "fabric",
+        "probe/N1NoDetails.java",
+        r#"package probe;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.core.BlockPos;
+import net.minecraft.network.codec.ByteBufCodecs;
+import net.minecraft.util.ExtraCodecs;
+import net.minecraft.util.valueproviders.IntProviders;
+import net.minecraft.world.level.levelgen.structure.pools.SinglePoolElement;
+
+public class N1NoDetails {
+    static void expectNullMsgNpe(String label, Runnable r) {
+        try {
+            r.run();
+        } catch (NullPointerException expected) {
+            if (expected.getMessage() != null) {
+                throw new IllegalStateException("assertion failed: " + label + " had non-null NPE message under -XX:-ShowCodeDetailsInExceptionMessages: " + expected.getMessage());
+            }
+            return;
+        }
+        throw new IllegalStateException("assertion failed: " + label + " did not throw NullPointerException");
+    }
+
+    public void onInitialize() {
+        expectNullMsgNpe("StreamCodec.apply(null)", () -> ByteBufCodecs.VAR_INT.apply(null));
+        expectNullMsgNpe("TEMPLATE_CODEC.encodeStart(null)", () -> SinglePoolElement.TEMPLATE_CODEC.encodeStart(JsonOps.INSTANCE, null));
+        expectNullMsgNpe("ExtraCodecs.nonEmptyList(null)", () -> ExtraCodecs.nonEmptyList(null));
+        expectNullMsgNpe("ExtraCodecs.idResolverCodec(null,...)", () -> ExtraCodecs.idResolverCodec(null, x -> x, x -> x));
+        expectNullMsgNpe("IntProviders.validateCodec(null)", () -> IntProviders.validateCodec(0, 16, null));
+        expectNullMsgNpe("BlockPos.CODEC.encodeStart(null)", () -> BlockPos.CODEC.encodeStart(JsonOps.INSTANCE, null));
+        expectNullMsgNpe("Vec3i.CODEC.encodeStart(null)", () -> net.minecraft.core.Vec3i.CODEC.encodeStart(JsonOps.INSTANCE, null));
+        expectNullMsgNpe("Vec3i.offsetCodec(16).encodeStart(null)", () -> net.minecraft.core.Vec3i.offsetCodec(16).encodeStart(JsonOps.INSTANCE, null));
+        expectNullMsgNpe("IntProviders.validateCodec.encodeStart(null)", () -> IntProviders.validateCodec(0, 16, com.mojang.serialization.Codec.INT.xmap(i -> (net.minecraft.util.valueproviders.IntProvider) null, p -> 0)).encodeStart(JsonOps.INSTANCE, null));
+    }
+} // end"#,
+    );
+    let hs_n1 = run_hotspot_full(
+        s,
+        "main",
+        &prod_facts,
+        &run_cp_with_idex,
+        "-Ddecaf.rewrite.cache=off -XX:-ShowCodeDetailsInExceptionMessages",
+        &n1_jar,
+    );
+    assert_eq!(
+        hs_n1["failed"],
+        serde_json::json!([]),
+        "n1 -XX:-ShowCodeDetailsInExceptionMessages test failed: {hs_n1}"
+    );
+    assert!(
+        hotspot_counts(&hs_n1).is_empty(),
+        "n1 test counted unexpectedly: {:?}\nhs={hs_n1}",
+        hotspot_counts(&hs_n1)
+    );
+
+    // 4. n2: `encode` and `decode` on applied ByteBufCodecs stream codecs stay COUNTED.
+    for (name, method, body) in [
+        (
+            "n2_applied_stream_encode",
+            "encode",
+            "ByteBufCodecs.VAR_INT.apply(ByteBufCodecs.list()).encode(new Object(), java.util.List.of(1));",
+        ),
+        (
+            "n2_applied_stream_decode",
+            "decode",
+            "ByteBufCodecs.VAR_INT.apply(ByteBufCodecs.list()).decode(new Object());",
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join("codecs-r4-b12"),
+            name,
+            &mod_cp,
+            "fabric",
+            "probe/N2StreamCount.java",
+            &format!(
+                r#"package probe;
+import net.minecraft.network.codec.ByteBufCodecs;
+public class N2StreamCount {{
+    public void onInitialize() {{
+        {body}
+        throw new IllegalStateException("must refuse before here");
+    }}
+}} // end"#
+            ),
+        );
+        let hs_n2 = run_hotspot_full(
+            s,
+            "main",
+            &prod_facts,
+            &run_cp_with_idex,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        assert!(
+            hs_n2["failed"].as_array().is_some_and(|f| !f.is_empty()),
+            "{name} must refuse: {hs_n2}"
+        );
+        assert!(
+            hotspot_counts(&hs_n2)
+                .iter()
+                .any(|c| c.0.contains(&format!("#{method}"))),
+            "{name} must count #{method}: {:?}\nhs={hs_n2}",
+            hotspot_counts(&hs_n2)
+        );
+    }
+}
+
+/// R5: `CollectionPredicate.codec`, `CollectionContentsPredicate.codec`,
+/// `CollectionCountsPredicate.{codec,Entry.codec}`, `MinMaxBounds$Ints.CODEC`,
+/// `ItemPredicate.CODEC`, `DataComponentMatchers.CODEC`, `DataComponentType.*`,
+/// `DataComponentExactPredicate.CODEC`, `DataComponentPredicate.{Type.CODEC,CODEC}`,
+/// `MobEffect.CODEC`, and `MobEffectInstance.CODEC`.
+/// Verifies exact MC 26.3 oracle classes, `toString()` shapes (with backreferences),
+/// cross-codec session identity sharing (`Registry$$Lambda` class, `MinMaxBounds$Bounds$$Lambda`,
+/// `DataComponentType$$Lambda`, `DataComponentMatchers$$Lambda`, `Entry$$Lambda`,
+/// `CollectionPredicate$$Lambda`), `CustomBundleContentsPredicate` RecordCodecBuilder construction,
+/// `checkNoDecaf`, exact LVT NPEs (with & without `-XX:-ShowCodeDetailsInExceptionMessages`),
+/// honest lazy counted refusal, and no named `$DecafLambdaHost` classes.
+#[test]
+fn codecs_r5_collection_predicate_item_predicate_and_mob_effect_codecs() {
+    let s = surface();
+    let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r5") else {
+        return;
+    };
+
+    let api_files: Vec<(String, String)> = vec![
+        (
+            "net/minecraft/resources/Identifier.java".into(),
+            r#"package net.minecraft.resources;
+import com.mojang.serialization.Codec;
+public final class Identifier implements Comparable<Identifier> {
+    public static final Codec<Identifier> CODEC = null;
+    public static Identifier parse(String s) { throw new AssertionError(); }
+    public static Identifier fromNamespaceAndPath(String ns, String path) { throw new AssertionError(); }
+    @Override public int compareTo(Identifier o) { throw new AssertionError(); }
+    @Override public String toString() { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/core/Registry.java".into(),
+            "package net.minecraft.core; public interface Registry<T> {} // end".into(),
+        ),
+        (
+            "net/minecraft/core/registries/codec/HolderSetCodec.java".into(),
+            r#"package net.minecraft.core.registries.codec;
+import com.mojang.datafixers.util.Pair;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.DynamicOps;
+public class HolderSetCodec<E> implements Codec<Object> {
+    @Override public <T> DataResult<Pair<Object, T>> decode(DynamicOps<T> ops, T input) { throw new AssertionError(); }
+    @Override public <T> DataResult<T> encode(Object input, DynamicOps<T> ops, T prefix) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/core/component/DataComponentType.java".into(),
+            r#"package net.minecraft.core.component;
+import com.mojang.serialization.Codec;
+import java.util.Map;
+public interface DataComponentType<T> {
+    Codec<DataComponentType<?>> CODEC = null;
+    Codec<DataComponentType<?>> PERSISTENT_CODEC = null;
+    Codec<Map<DataComponentType<?>, Object>> VALUE_MAP_CODEC = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/core/component/DataComponentExactPredicate.java".into(),
+            r#"package net.minecraft.core.component;
+import com.mojang.serialization.Codec;
+public final class DataComponentExactPredicate {
+    public static final Codec<DataComponentExactPredicate> CODEC = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/core/component/predicates/DataComponentPredicate.java".into(),
+            r#"package net.minecraft.core.component.predicates;
+import com.mojang.serialization.Codec;
+import java.util.Map;
+public interface DataComponentPredicate {
+    Codec<Map<Type<?>, DataComponentPredicate>> CODEC = null;
+    interface Type<T extends DataComponentPredicate> {
+        Codec<Type<?>> CODEC = null;
+    }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/advancements/predicates/DataComponentMatchers.java".into(),
+            r#"package net.minecraft.advancements.predicates;
+import com.mojang.serialization.MapCodec;
+public final class DataComponentMatchers {
+    public static final MapCodec<DataComponentMatchers> CODEC = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/advancements/predicates/MinMaxBounds.java".into(),
+            r#"package net.minecraft.advancements.predicates;
+import com.mojang.serialization.Codec;
+public interface MinMaxBounds<T extends Number & Comparable<T>> {
+    final class Bounds<T extends Number & Comparable<T>> {}
+    final class Ints implements MinMaxBounds<Integer> {
+        public static final Codec<Ints> CODEC = null;
+    }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/advancements/predicates/ItemPredicate.java".into(),
+            r#"package net.minecraft.advancements.predicates;
+import com.mojang.serialization.Codec;
+import java.util.function.Predicate;
+public final class ItemPredicate implements Predicate<Object> {
+    public static final Codec<ItemPredicate> CODEC = null;
+    @Override public boolean test(Object o) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/advancements/predicates/CollectionContentsPredicate.java".into(),
+            r#"package net.minecraft.advancements.predicates;
+import com.mojang.serialization.Codec;
+import java.util.function.Predicate;
+public interface CollectionContentsPredicate<T, P extends Predicate<T>> extends Predicate<Iterable<? extends T>> {
+    static <T, P extends Predicate<T>> Codec<CollectionContentsPredicate<T, P>> codec(Codec<P> elementCodec) {
+        throw new AssertionError();
+    }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/advancements/predicates/CollectionCountsPredicate.java".into(),
+            r#"package net.minecraft.advancements.predicates;
+import com.mojang.serialization.Codec;
+import java.util.function.Predicate;
+public interface CollectionCountsPredicate<T, P extends Predicate<T>> extends Predicate<Iterable<? extends T>> {
+    final class Entry<T, P extends Predicate<T>> {
+        public static <T, P extends Predicate<T>> Codec<Entry<T, P>> codec(Codec<P> elementCodec) {
+            throw new AssertionError();
+        }
+    }
+    static <T, P extends Predicate<T>> Codec<CollectionCountsPredicate<T, P>> codec(Codec<P> elementCodec) {
+        throw new AssertionError();
+    }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/advancements/predicates/CollectionPredicate.java".into(),
+            r#"package net.minecraft.advancements.predicates;
+import com.mojang.serialization.Codec;
+import java.util.function.Predicate;
+public final class CollectionPredicate<T, P extends Predicate<T>> implements Predicate<Iterable<? extends T>> {
+    public static <T, P extends Predicate<T>> Codec<CollectionPredicate<T, P>> codec(Codec<P> elementCodec) {
+        throw new AssertionError();
+    }
+    @Override public boolean test(Iterable<? extends T> o) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/effect/MobEffect.java".into(),
+            r#"package net.minecraft.world.effect;
+import com.mojang.serialization.Codec;
+public class MobEffect {
+    public static final Codec<Object> CODEC = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/effect/MobEffectInstance.java".into(),
+            r#"package net.minecraft.world.effect;
+import com.mojang.serialization.Codec;
+public class MobEffectInstance {
+    public static final Codec<MobEffectInstance> CODEC = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate.java".into(),
+            r#"package net.minecraft.world.level.levelgen.blockpredicates;
+import com.mojang.serialization.Codec;
+public interface BlockPredicate {
+    Codec<BlockPredicate> CODEC = null;
+} // end"#
+                .into(),
+        ),
+    ];
+
+    let (api_classes, shims_jar, facts) =
+        build_full_shim_surface(s, "codecs-r5", &dfu_cp, &api_files);
+    let mut mod_cp = vec![api_classes];
+    mod_cp.extend(dfu_cp.iter().cloned());
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt, shims_jar];
+    run_cp.extend(dfu_cp.iter().cloned());
+
+    let exact_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r5"),
+        "codecs_r5_exact",
+        &mod_cp,
+        "fabric",
+        "probe/R5Exact.java",
+        r#"package probe;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.JsonOps;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import java.util.List;
+import java.util.Optional;
+import java.util.function.Predicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import net.minecraft.advancements.predicates.CollectionContentsPredicate;
+import net.minecraft.advancements.predicates.CollectionCountsPredicate;
+import net.minecraft.advancements.predicates.CollectionPredicate;
+import net.minecraft.advancements.predicates.DataComponentMatchers;
+import net.minecraft.advancements.predicates.ItemPredicate;
+import net.minecraft.advancements.predicates.MinMaxBounds;
+import net.minecraft.core.component.DataComponentExactPredicate;
+import net.minecraft.core.component.DataComponentType;
+import net.minecraft.core.component.predicates.DataComponentPredicate;
+import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.level.levelgen.blockpredicates.BlockPredicate;
+
+public class R5Exact {
+    record BundlePred(Optional<CollectionPredicate<Object, ItemPredicate>> items) {
+        static final Codec<BundlePred> CODEC = RecordCodecBuilder.create(i -> i.group(
+            CollectionPredicate.codec(ItemPredicate.CODEC).optionalFieldOf("items").forGetter(BundlePred::items)
+        ).apply(i, BundlePred::new));
+    }
+
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }
+    static void checkNoDecaf(String label, Codec<?> c) {
+        String[] forms = {
+            c.toString(),
+            c.listOf().toString(),
+            c.fieldOf("x").toString(),
+            c.optionalFieldOf("x").toString(),
+            c.fieldOf("x").codec().toString()
+        };
+        for (String s : forms) {
+            check(!s.contains("decaf."), label + " leaked decaf.: " + s);
+        }
+    }
+    static void checkNoDecafMap(String label, MapCodec<?> mc) {
+        String[] forms = { mc.toString(), mc.codec().toString(), mc.codec().listOf().toString() };
+        for (String s : forms) {
+            check(!s.contains("decaf."), label + " leaked decaf.: " + s);
+        }
+    }
+
+    public void onInitialize() {
+        // 1. DataComponentType.{CODEC, PERSISTENT_CODEC, VALUE_MAP_CODEC} & DataComponentExactPredicate.CODEC
+        Codec<?> dct = DataComponentType.CODEC;
+        Codec<?> dctP = DataComponentType.PERSISTENT_CODEC;
+        Codec<?> dctMap = DataComponentType.VALUE_MAP_CODEC;
+        Codec<?> dcep = DataComponentExactPredicate.CODEC;
+        check(dct == DataComponentType.CODEC && dctP == DataComponentType.PERSISTENT_CODEC
+            && dctMap == DataComponentType.VALUE_MAP_CODEC && dcep == DataComponentExactPredicate.CODEC, "DataComponent* pinned");
+        check("com.mojang.serialization.Codec$RecursiveCodec".equals(dct.getClass().getName()), "DataComponentType.CODEC cls");
+        check("com.mojang.serialization.Codec$2".equals(dctP.getClass().getName()), "PERSISTENT_CODEC cls");
+        check("com.mojang.serialization.codecs.DispatchedMapCodec".equals(dctMap.getClass().getName()), "VALUE_MAP_CODEC cls");
+        check("com.mojang.serialization.Codec$2".equals(dcep.getClass().getName()), "DataComponentExactPredicate.CODEC cls");
+        String dctStr = dct.toString();
+        check(dctStr.matches("RecursiveCodec\\[net\\.minecraft\\.core\\.component\\.DataComponentType\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\]"),
+            "DataComponentType.CODEC str=" + dctStr);
+        check((dctStr + "[flatXmapped]").equals(dctP.toString()), "PERSISTENT_CODEC wraps SAME CODEC");
+        String dctMapStr = dctMap.toString();
+        check(dctMapStr.startsWith("DispatchedMapCodec[keyCodec=" + dctStr + "[flatXmapped], valueCodecFunction=net.minecraft.core.component.DataComponentType$$Lambda/0x"),
+            "VALUE_MAP_CODEC str=" + dctMapStr);
+        check((dctMapStr + "[xmapped]").equals(dcep.toString()), "DataComponentExactPredicate.CODEC wraps SAME VALUE_MAP_CODEC");
+        checkNoDecaf("DataComponentType.CODEC", dct);
+        checkNoDecaf("DataComponentType.VALUE_MAP_CODEC", dctMap);
+        checkNoDecaf("DataComponentExactPredicate.CODEC", dcep);
+
+        // 2. DataComponentPredicate.Type.CODEC & DataComponentPredicate.CODEC (sharing Registry$$Lambda class!)
+        Codec<?> dcpt = DataComponentPredicate.Type.CODEC;
+        Codec<?> dcp = DataComponentPredicate.CODEC;
+        check(dcpt == DataComponentPredicate.Type.CODEC && dcp == DataComponentPredicate.CODEC, "DataComponentPredicate* pinned");
+        String dcptStr = dcpt.toString();
+        String dcpStr = dcp.toString();
+        check("com.mojang.serialization.Codec$2".equals(dcpt.getClass().getName()), "Type.CODEC cls");
+        check("com.mojang.serialization.codecs.DispatchedMapCodec".equals(dcp.getClass().getName()), "DataComponentPredicate.CODEC cls");
+        check(dcptStr.matches("EitherCodec\\[first=String\\[comapFlatMapped\\]\\[comapFlatMapped\\]\\[mapResult WithLifecycle\\[(net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+)@([0-9a-f]+) \\1@\\2\\]\\]\\[flatComapMapped\\], second=String\\[comapFlatMapped\\]\\[comapFlatMapped\\]\\[mapResult WithLifecycle\\[\\1@([0-9a-f]+) \\1@\\3\\]\\]\\[flatComapMapped\\]\\]\\[xmapped\\]"),
+            "DataComponentPredicate.Type.CODEC str=" + dcptStr);
+        check(dcpStr.startsWith("DispatchedMapCodec[keyCodec=" + dcptStr + ", valueCodecFunction=net.minecraft.core.component.predicates.DataComponentPredicate$$Lambda/0x"),
+            "DataComponentPredicate.CODEC str=" + dcpStr);
+        checkNoDecaf("DataComponentPredicate.Type.CODEC", dcpt);
+        checkNoDecaf("DataComponentPredicate.CODEC", dcp);
+
+        // 3. DataComponentMatchers.CODEC
+        MapCodec<DataComponentMatchers> dcm = DataComponentMatchers.CODEC;
+        check(dcm == DataComponentMatchers.CODEC, "DataComponentMatchers.CODEC pinned");
+        check("com.mojang.serialization.codecs.RecordCodecBuilder$2".equals(dcm.getClass().getName()), "DataComponentMatchers.CODEC cls=" + dcm.getClass().getName());
+        String dcmStr = dcm.toString();
+        check(dcmStr.matches("RecordCodec\\[UnitDecoder\\[net\\.minecraft\\.advancements\\.predicates\\.DataComponentMatchers\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\] \\* OptionalFieldCodec\\[components: .*\\]\\[xmapped\\] \\* OptionalFieldCodec\\[predicates: .*\\]\\[xmapped\\]\\]"),
+            "DataComponentMatchers.CODEC str=" + dcmStr);
+        check(dcmStr.contains("OptionalFieldCodec[components: " + dcep.toString() + "][xmapped]"), "Matchers embeds exact DataComponentExactPredicate.CODEC");
+        check(dcmStr.contains("OptionalFieldCodec[predicates: " + dcpStr + "][xmapped]"), "Matchers embeds exact DataComponentPredicate.CODEC");
+        List<String> dcmKeys = dcm.keys(JsonOps.INSTANCE).map(JsonElement::getAsString).collect(Collectors.toList());
+        check(List.of("components", "components", "predicates", "predicates").equals(dcmKeys), "DataComponentMatchers keys=" + dcmKeys);
+        checkNoDecafMap("DataComponentMatchers.CODEC", dcm);
+
+        // 4. MinMaxBounds.Ints.CODEC
+        Codec<MinMaxBounds.Ints> intsC = MinMaxBounds.Ints.CODEC;
+        check(intsC == MinMaxBounds.Ints.CODEC, "MinMaxBounds.Ints.CODEC pinned");
+        check("com.mojang.serialization.Codec$2".equals(intsC.getClass().getName()), "MinMaxBounds.Ints.CODEC cls");
+        String intsStr = intsC.toString();
+        check(intsStr.matches("EitherCodec\\[first=RecordCodec\\[UnitDecoder\\[net\\.minecraft\\.advancements\\.predicates\\.MinMaxBounds\\$Bounds\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\] \\* OptionalFieldCodec\\[min: Int\\] \\* OptionalFieldCodec\\[max: Int\\]\\], second=Int\\]\\[xmapped\\]\\[flatXmapped\\]\\[xmapped\\]"),
+            "MinMaxBounds.Ints.CODEC str=" + intsStr);
+        DataResult<MinMaxBounds.Ints> badInts = intsC.parse(JsonOps.INSTANCE, new JsonPrimitive("bad"));
+        check(badInts.isError() && "Failed to parse either. First: Not a JSON object: \"bad\"; Second: Not a number: \"bad\"".equals(badInts.error().orElseThrow().message()),
+            "Ints.parse(\"bad\")=" + badInts);
+        checkNoDecaf("MinMaxBounds.Ints.CODEC", intsC);
+
+        // 5. ItemPredicate.CODEC
+        Codec<ItemPredicate> ipC = ItemPredicate.CODEC;
+        check(ipC == ItemPredicate.CODEC, "ItemPredicate.CODEC pinned");
+        check("com.mojang.serialization.MapCodec$MapCodecCodec".equals(ipC.getClass().getName()), "ItemPredicate.CODEC cls");
+        String ipStr = ipC.toString();
+        check(ipStr.matches("RecordCodec\\[UnitDecoder\\[net\\.minecraft\\.advancements\\.predicates\\.ItemPredicate\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\] \\* OptionalFieldCodec\\[items: net\\.minecraft\\.core\\.registries\\.codec\\.HolderSetCodec@[0-9a-f]+\\] \\* OptionalFieldCodec\\[count: .*\\]\\[xmapped\\] \\* RecordCodec\\[.*\\]\\]"),
+            "ItemPredicate.CODEC str=" + ipStr);
+        check(ipStr.contains("OptionalFieldCodec[count: " + intsStr + "][xmapped]"), "ItemPredicate embeds SAME MinMaxBounds.Ints.CODEC");
+        check(ipStr.endsWith(" * " + dcmStr + "]"), "ItemPredicate embeds SAME DataComponentMatchers.CODEC");
+        List<String> ipKeys = ((MapCodec.MapCodecCodec<?>) ipC).codec().keys(JsonOps.INSTANCE).map(JsonElement::getAsString).collect(Collectors.toList());
+        check(List.of("items", "count", "count", "components", "components", "predicates", "predicates").equals(ipKeys), "ItemPredicate keys=" + ipKeys);
+        DataResult<ItemPredicate> ipBad = ipC.parse(JsonOps.INSTANCE, new JsonPrimitive(123));
+        check(ipBad.isError() && "Not a JSON object: 123".equals(ipBad.error().orElseThrow().message()), "ItemPredicate.parse(123)=" + ipBad);
+        checkNoDecaf("ItemPredicate.CODEC", ipC);
+
+        // 6. CollectionContentsPredicate / CollectionCountsPredicate / CollectionPredicate factories
+        Codec<Predicate<String>> pred = Codec.STRING.xmap(s -> s::equals, p -> "x");
+        Codec<?> ccp = CollectionContentsPredicate.codec(pred);
+        check("com.mojang.serialization.Codec$2".equals(ccp.getClass().getName()), "CollectionContentsPredicate cls");
+        check("ListCodec[String[xmapped]][xmapped]".equals(ccp.toString()), "CollectionContentsPredicate str=" + ccp);
+        checkNoDecaf("CollectionContentsPredicate.codec", ccp);
+
+        Codec<?> entry1 = CollectionCountsPredicate.Entry.codec(pred);
+        Codec<?> entry2 = CollectionCountsPredicate.Entry.codec(pred);
+        check(entry1 != entry2, "Entry.codec returns fresh codec");
+        check("com.mojang.serialization.MapCodec$MapCodecCodec".equals(entry1.getClass().getName()), "Entry.codec cls");
+        String entry1Str = entry1.toString();
+        check(entry1Str.equals(entry2.toString()), "Entry.codec shares ONE Entry$$Lambda singleton: " + entry1Str + " vs " + entry2);
+        check(entry1Str.matches("RecordCodec\\[UnitDecoder\\[net\\.minecraft\\.advancements\\.predicates\\.CollectionCountsPredicate\\$Entry\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\] \\* Field\\[test: String\\[xmapped\\]\\] \\* Field\\[count: .*\\]\\]"),
+            "Entry.codec str=" + entry1Str);
+        check(entry1Str.contains("Field[count: " + intsStr + "]"), "Entry.codec embeds SAME MinMaxBounds.Ints.CODEC");
+        DataResult<?> entryEmpty = entry1.parse(JsonOps.INSTANCE, new JsonObject());
+        check(entryEmpty.isError() && "No key count in MapLike[{}]; No key test in MapLike[{}]".equals(entryEmpty.error().orElseThrow().message()),
+            "Entry.parse({})=" + entryEmpty);
+        checkNoDecaf("CollectionCountsPredicate.Entry.codec", entry1);
+
+        Codec<?> countsC = CollectionCountsPredicate.codec(pred);
+        check("com.mojang.serialization.Codec$2".equals(countsC.getClass().getName()), "CollectionCountsPredicate cls");
+        check(("ListCodec[" + entry1Str + "][xmapped]").equals(countsC.toString()), "CollectionCountsPredicate wraps SAME Entry$$Lambda");
+        checkNoDecaf("CollectionCountsPredicate.codec", countsC);
+
+        Codec<?> cp1 = CollectionPredicate.codec(pred);
+        Codec<?> cp2 = CollectionPredicate.codec(pred);
+        check(cp1 != cp2, "CollectionPredicate.codec returns fresh codec");
+        check("com.mojang.serialization.MapCodec$MapCodecCodec".equals(cp1.getClass().getName()), "CollectionPredicate.codec cls");
+        String cp1Str = cp1.toString();
+        check(cp1Str.equals(cp2.toString()), "CollectionPredicate.codec shares ONE CollectionPredicate$$Lambda singleton");
+        check(cp1Str.matches("RecordCodec\\[UnitDecoder\\[net\\.minecraft\\.advancements\\.predicates\\.CollectionPredicate\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\] \\* OptionalFieldCodec\\[contains: ListCodec\\[String\\[xmapped\\]\\]\\[xmapped\\]\\] \\* OptionalFieldCodec\\[count: .*\\] \\* OptionalFieldCodec\\[size: .*\\]\\]"),
+            "CollectionPredicate.codec str=" + cp1Str);
+        check(cp1Str.contains("OptionalFieldCodec[count: " + countsC.toString() + "]"), "CollectionPredicate embeds SAME Entry$$Lambda");
+        check(cp1Str.endsWith("OptionalFieldCodec[size: " + intsStr + "]]"), "CollectionPredicate embeds SAME MinMaxBounds.Ints.CODEC");
+        List<String> cpKeys = ((MapCodec.MapCodecCodec<?>) cp1).codec().keys(JsonOps.INSTANCE).map(JsonElement::getAsString).collect(Collectors.toList());
+        check(List.of("contains", "count", "size").equals(cpKeys), "CollectionPredicate keys=" + cpKeys);
+        DataResult<?> cpBad = cp1.parse(JsonOps.INSTANCE, new JsonPrimitive(123));
+        check(cpBad.isError() && "Not a JSON object: 123".equals(cpBad.error().orElseThrow().message()), "CollectionPredicate.parse(123)=" + cpBad);
+        checkNoDecaf("CollectionPredicate.codec(pred)", cp1);
+
+        // BundleAPI CustomBundleContentsPredicate pattern!
+        Codec<BundlePred> bpCodec = BundlePred.CODEC;
+        check(bpCodec.toString().contains("OptionalFieldCodec[items: " + CollectionPredicate.codec(ItemPredicate.CODEC).toString() + "]"),
+            "BundlePred.CODEC embeds exact CollectionPredicate.codec(ItemPredicate.CODEC)");
+        checkNoDecaf("BundlePred.CODEC", bpCodec);
+
+        // Exact LVT NPEs for codec(null) on all 4 factories
+        checkNullNpe("CollectionPredicate.codec(null)", () -> CollectionPredicate.codec(null),
+            "Cannot invoke \"com.mojang.serialization.Codec.listOf()\" because \"elementCodec\" is null");
+        checkNullNpe("CollectionContentsPredicate.codec(null)", () -> CollectionContentsPredicate.codec(null),
+            "Cannot invoke \"com.mojang.serialization.Codec.listOf()\" because \"elementCodec\" is null");
+        checkNullNpe("CollectionCountsPredicate.codec(null)", () -> CollectionCountsPredicate.codec(null),
+            "Cannot invoke \"com.mojang.serialization.Codec.fieldOf(String)\" because \"elementCodec\" is null");
+        checkNullNpe("CollectionCountsPredicate.Entry.codec(null)", () -> CollectionCountsPredicate.Entry.codec(null),
+            "Cannot invoke \"com.mojang.serialization.Codec.fieldOf(String)\" because \"elementCodec\" is null");
+
+        // 7. MobEffect.CODEC & MobEffectInstance.CODEC
+        Codec<Object> meC = MobEffect.CODEC;
+        Codec<MobEffectInstance> meiC = MobEffectInstance.CODEC;
+        check(meC == MobEffect.CODEC && meiC == MobEffectInstance.CODEC, "MobEffect* pinned");
+        check("com.mojang.serialization.Codec$2".equals(meC.getClass().getName()), "MobEffect.CODEC cls");
+        check("com.mojang.serialization.MapCodec$MapCodecCodec".equals(meiC.getClass().getName()), "MobEffectInstance.CODEC cls");
+        String meStr = meC.toString();
+        String meiStr = meiC.toString();
+        check(meStr.matches("String\\[comapFlatMapped\\]\\[comapFlatMapped\\]\\[mapResult WithLifecycle\\[(net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+) \\1\\]\\]\\[flatComapMapped\\]"),
+            "MobEffect.CODEC str=" + meStr);
+        check(meiStr.matches("RecordCodec\\[UnitDecoder\\[net\\.minecraft\\.world\\.effect\\.MobEffectInstance\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+\\] \\* Field\\[id: .*\\] \\* RecursiveMapCodec\\[MobEffectInstance\\.Details\\]\\]"),
+            "MobEffectInstance.CODEC str=" + meiStr);
+        check(meiStr.contains("Field[id: " + meStr + "]"), "MobEffectInstance.CODEC embeds SAME MobEffect.CODEC");
+        checkNoDecaf("MobEffect.CODEC", meC);
+        checkNoDecaf("MobEffectInstance.CODEC", meiC);
+
+        // Cross-codec Registry$$Lambda hidden class sharing across MobEffect, DataComponentPredicate.Type, and BlockPredicate!
+        String bpStr = BlockPredicate.CODEC.toString();
+        Pattern sharedReg = Pattern.compile(
+            "WithLifecycle\\[(net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+)@([0-9a-f]+) \\1@\\2\\]"
+            + ".*\\n.*"
+            + "WithLifecycle\\[\\1@([0-9a-f]+) \\1@\\3\\]"
+            + ".*\\n.*"
+            + "WithLifecycle\\[\\1@([0-9a-f]+) \\1@\\4\\]"
+        );
+        Matcher rm = sharedReg.matcher(meStr + "\n" + dcptStr + "\n" + bpStr);
+        check(rm.find(), "MobEffect / DataComponentPredicate.Type / BlockPredicate must share ONE Registry$$Lambda class");
+        check(!rm.group(2).equals(rm.group(3)) && !rm.group(2).equals(rm.group(4)) && !rm.group(3).equals(rm.group(4)),
+            "distinct Registry$$Lambda instances per registry codec");
+    }
+
+    static void checkNullNpe(String label, Runnable r, String wantMsg) {
+        try {
+            r.run();
+        } catch (NullPointerException expected) {
+            check(wantMsg.equals(expected.getMessage()), label + " NPE msg mismatch: " + expected.getMessage());
+            return;
+        }
+        throw new IllegalStateException("assertion failed: " + label + " did not throw NPE");
+    }
+} // end"#,
+    );
+    let hs = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &exact_jar,
+    );
+    assert_eq!(
+        hs["failed"],
+        serde_json::json!([]),
+        "r5 codecs exact test failed: {hs}"
+    );
+    assert!(
+        hotspot_counts(&hs).is_empty(),
+        "r5 codecs exact test counted unexpectedly: {:?}\nhs={hs}",
+        hotspot_counts(&hs)
+    );
+
+    // No named `$DecafLambdaHost` classes in any r5 package (separate jar because Class.forName on
+    // a missing class counts `#<load>()V`).
+    let no_host_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r5"),
+        "codecs_r5_no_host",
+        &mod_cp,
+        "fabric",
+        "probe/R5NoHost.java",
+        r#"package probe;
+import net.minecraft.advancements.predicates.CollectionPredicate;
+import net.minecraft.advancements.predicates.ItemPredicate;
+import net.minecraft.world.effect.MobEffectInstance;
+public class R5NoHost {
+    public void onInitialize() {
+        if (CollectionPredicate.codec(ItemPredicate.CODEC).toString().isEmpty()
+                || MobEffectInstance.CODEC.toString().isEmpty()) {
+            throw new IllegalStateException("empty toString");
+        }
+        for (String pkg : new String[] {
+            "net.minecraft.advancements.predicates",
+            "net.minecraft.core.component",
+            "net.minecraft.core.component.predicates",
+            "net.minecraft.world.effect"
+        }) {
+            boolean cnfe = false;
+            try {
+                Class.forName(pkg + ".$DecafLambdaHost");
+            } catch (ClassNotFoundException expected) {
+                cnfe = true;
+            }
+            if (!cnfe) {
+                throw new IllegalStateException("assertion failed: " + pkg + ".$DecafLambdaHost must not exist");
+            }
+        }
+    }
+} // end"#,
+    );
+    let hs_nh = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &no_host_jar,
+    );
+    assert_eq!(
+        hs_nh["failed"],
+        serde_json::json!([]),
+        "r5 no-lambda-host check failed: {hs_nh}"
+    );
+
+    // n1 check: codec(null) honours `-XX:-ShowCodeDetailsInExceptionMessages` (`getMessage() == null`).
+    let n1_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r5"),
+        "codecs_r5_n1",
+        &mod_cp,
+        "fabric",
+        "probe/R5N1.java",
+        r#"package probe;
+import net.minecraft.advancements.predicates.CollectionContentsPredicate;
+import net.minecraft.advancements.predicates.CollectionCountsPredicate;
+import net.minecraft.advancements.predicates.CollectionPredicate;
+public class R5N1 {
+    static void checkNullMsg(String label, Runnable r) {
+        try { r.run(); } catch (NullPointerException e) {
+            if (e.getMessage() != null) throw new IllegalStateException(label + " non-null msg: " + e.getMessage());
+            return;
+        }
+        throw new IllegalStateException(label + " did not throw NPE");
+    }
+    public void onInitialize() {
+        checkNullMsg("CollectionPredicate.codec(null)", () -> CollectionPredicate.codec(null));
+        checkNullMsg("CollectionContentsPredicate.codec(null)", () -> CollectionContentsPredicate.codec(null));
+        checkNullMsg("CollectionCountsPredicate.codec(null)", () -> CollectionCountsPredicate.codec(null));
+        checkNullMsg("CollectionCountsPredicate.Entry.codec(null)", () -> CollectionCountsPredicate.Entry.codec(null));
+    }
+} // end"#,
+    );
+    let hs_n1 = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off -XX:-ShowCodeDetailsInExceptionMessages",
+        &n1_jar,
+    );
+    assert_eq!(
+        hs_n1["failed"],
+        serde_json::json!([]),
+        "r5 -XX:-ShowCodeDetailsInExceptionMessages failed: {hs_n1}"
+    );
+    assert!(
+        hotspot_counts(&hs_n1).is_empty(),
+        "r5 n1 counted unexpectedly: {:?}\nhs={hs_n1}",
+        hotspot_counts(&hs_n1)
+    );
+
+    // Honest lazy refusal checks on decode/encode/keys of unmodeled leaves.
+    for (name, expected_member, body) in [
+        (
+            "r5_mob_effect_parse",
+            "MobEffect#CODEC",
+            r#"MobEffect.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive("minecraft:speed"));"#,
+        ),
+        (
+            "r5_mob_effect_instance_parse",
+            "MobEffectInstance#CODEC",
+            r#"MobEffectInstance.CODEC.parse(JsonOps.INSTANCE, new JsonObject());"#,
+        ),
+        (
+            "r5_mob_effect_instance_keys",
+            "MobEffectInstance#CODEC",
+            r#"((MapCodec.MapCodecCodec<?>) MobEffectInstance.CODEC).codec().keys(JsonOps.INSTANCE).count();"#,
+        ),
+        (
+            "r5_item_predicate_parse_empty",
+            "DataComponentMatchers#CODEC",
+            r#"ItemPredicate.CODEC.parse(JsonOps.INSTANCE, new JsonObject());"#,
+        ),
+        (
+            "r5_collection_predicate_parse_empty",
+            "CollectionPredicate#codec",
+            r#"CollectionPredicate.codec(ItemPredicate.CODEC).parse(JsonOps.INSTANCE, new JsonObject());"#,
+        ),
+        (
+            "r5_min_max_ints_parse_int",
+            "MinMaxBounds$Ints#CODEC",
+            r#"MinMaxBounds.Ints.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive(3));"#,
+        ),
+        (
+            "r5_data_component_type_parse",
+            "DataComponentType#CODEC",
+            r#"DataComponentType.CODEC.parse(JsonOps.INSTANCE, new JsonPrimitive("minecraft:damage"));"#,
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join("codecs-r5"),
+            name,
+            &mod_cp,
+            "fabric",
+            "probe/R5Refuse.java",
+            &format!(
+                r#"package probe;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.JsonOps;
+import com.mojang.serialization.MapCodec;
+import net.minecraft.advancements.predicates.CollectionPredicate;
+import net.minecraft.advancements.predicates.ItemPredicate;
+import net.minecraft.advancements.predicates.MinMaxBounds;
+import net.minecraft.core.component.DataComponentType;
+import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.effect.MobEffectInstance;
+public class R5Refuse {{
+    public void onInitialize() {{
+        {body}
+        throw new IllegalStateException("must refuse before here");
+    }}
+}} // end"#
+            ),
+        );
+        let hs_r = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        assert!(
+            !hs_r["failed"].as_array().unwrap().is_empty(),
+            "{name} must refuse: {hs_r}"
+        );
+        assert!(
+            hotspot_counts(&hs_r)
+                .iter()
+                .any(|c| c.0.contains(expected_member)),
+            "{name} must count {expected_member}: {:?}\nhs={hs_r}",
+            hotspot_counts(&hs_r)
+        );
+    }
+}
+
+/// R5 re-review fixes M-M1, m1, and M-stack:
+/// - M-M1 + m1: every remaining codec getter/cast site (`Vec3i.CODEC`, `Vec3i.offsetCodec`,
+///   `BlockPos.CODEC`, `IntProviders.validateCodec`, `Weighted.codec`, `ResourceKey.codec`,
+///   `StructurePoolElement.projectionCodec`, `Recipe$CommonInfo.MAP_CODEC`) runs real bytecode
+///   (`checkcast` inside the hidden lambda + LVT op helper where MC 26.3 produces a helpful NPE),
+///   matching MC 26.3's exact NPE and HotSpot CCE text (and zero `decaf.` frames on CCEs).
+/// - M-stack: observing a stack trace containing a `decaf.*` runtime frame is COUNTED across
+///   `Throwable#getStackTrace`, `Throwable#printStackTrace(PrintWriter|PrintStream)` (including
+///   wrapped causes), `Thread#getStackTrace`, `StackWalker#walk`/`forEach`/`getCallerClass`,
+///   `ExceptionUtils.getStackTrace`, and `Throwables.getStackTraceAsString`, while throwing or
+///   reading `getMessage()` without observing the trace, and observing normal mod-only traces,
+///   cost zero counts.
+/// * Threads Stage 0 (M23) and M-stack compose: the dispatch thread reads as "main" with zero
+///   counts everywhere, and `Thread#getStackTrace` is still counted exactly where it reveals a
+///   Decaf frame.
+#[test]
+fn codecs_r5_m1_null_encode_cce_and_stack_trace_observation() {
+    let s = surface();
+    let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r5-m1-stack") else {
+        return;
+    };
+
+    let api_files: Vec<(String, String)> = vec![
+        (
+            "net/minecraft/resources/Identifier.java".into(),
+            r#"package net.minecraft.resources;
+import com.mojang.serialization.Codec;
+public final class Identifier {
+    public static final Codec<Identifier> CODEC = null;
+    public static Identifier parse(String s) { throw new AssertionError(); }
+    public String toString() { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/resources/ResourceKey.java".into(),
+            r#"package net.minecraft.resources;
+import com.mojang.serialization.Codec;
+public final class ResourceKey<T> {
+    public static <T> ResourceKey<T> create(ResourceKey<?> reg, Identifier id) { throw new AssertionError(); }
+    public static <T> Codec<ResourceKey<T>> codec(ResourceKey<?> reg) { throw new AssertionError(); }
+    public Identifier identifier() { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/core/registries/Registries.java".into(),
+            r#"package net.minecraft.core.registries;
+import net.minecraft.resources.ResourceKey;
+public final class Registries {
+    public static final ResourceKey<?> ITEM = null;
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/core/Vec3i.java".into(),
+            r#"package net.minecraft.core;
+import com.mojang.serialization.Codec;
+public class Vec3i {
+    public static final Codec<Vec3i> CODEC = null;
+    public Vec3i(int x, int y, int z) {}
+    public int getX() { throw new AssertionError(); }
+    public int getY() { throw new AssertionError(); }
+    public int getZ() { throw new AssertionError(); }
+    public static Codec<Vec3i> offsetCodec(int maxOffset) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/core/BlockPos.java".into(),
+            r#"package net.minecraft.core;
+import com.mojang.serialization.Codec;
+public class BlockPos extends Vec3i {
+    public static final Codec<BlockPos> CODEC = null;
+    public BlockPos(int x, int y, int z) { super(x, y, z); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/ExtraCodecs.java".into(),
+            r#"package net.minecraft.util;
+import com.mojang.serialization.Codec;
+import java.util.function.Function;
+public class ExtraCodecs {
+    public static final Codec<Integer> NON_NEGATIVE_INT = null;
+    public static <I, E> Codec<E> idResolverCodec(Codec<I> idCodec, Function<I, E> fromId, Function<E, I> toId) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/random/Weighted.java".into(),
+            r#"package net.minecraft.util.random;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.MapCodec;
+public record Weighted<T>(T value, int weight) {
+    public static <E> Codec<Weighted<E>> codec(Codec<E> elementCodec) { throw new AssertionError(); }
+    public static <E> Codec<Weighted<E>> codec(MapCodec<E> elementCodec) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/valueproviders/IntProvider.java".into(),
+            r#"package net.minecraft.util.valueproviders;
+public interface IntProvider {
+    int minInclusive();
+    int maxInclusive();
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/valueproviders/IntProviders.java".into(),
+            r#"package net.minecraft.util.valueproviders;
+import com.mojang.serialization.Codec;
+public class IntProviders {
+    public static <T extends IntProvider> Codec<T> validateCodec(int minInclusive, int maxInclusive, Codec<T> codec) { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/item/crafting/Recipe.java".into(),
+            r#"package net.minecraft.world.item.crafting;
+import com.mojang.serialization.MapCodec;
+public interface Recipe<T> {
+    record CommonInfo(boolean showNotification) {
+        public static final MapCodec<CommonInfo> MAP_CODEC = null;
+    }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool.java".into(),
+            // 26.3: `Projection implements StringRepresentable`, CODEC is a `StringRepresentable.EnumCodec`.
+            r#"package net.minecraft.world.level.levelgen.structure.pools;
+import net.minecraft.util.StringRepresentable;
+public class StructureTemplatePool {
+    public enum Projection implements StringRepresentable {
+        TERRAIN_MATCHING, RIGID;
+        public static final StringRepresentable.EnumCodec<Projection> CODEC = null;
+        @Override public String getSerializedName() { throw new AssertionError(); }
+    }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/util/StringRepresentable.java".into(),
+            r#"package net.minecraft.util;
+import com.mojang.datafixers.util.Pair;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.DynamicOps;
+public interface StringRepresentable {
+    String getSerializedName();
+    class StringRepresentableCodec<S extends StringRepresentable> implements Codec<S> {
+        public <T> DataResult<Pair<S, T>> decode(DynamicOps<T> ops, T input) { throw new AssertionError(); }
+        public <T> DataResult<T> encode(S input, DynamicOps<T> ops, T prefix) { throw new AssertionError(); }
+    }
+    class EnumCodec<E extends Enum<E> & StringRepresentable> extends StringRepresentableCodec<E> {
+        public E byName(String name) { throw new AssertionError(); }
+    }
+} // end"#
+                .into(),
+        ),
+        (
+            // Vec3i.CODEC / BlockPos.CODEC call `Util.fixedSize` in 26.3: the class must exist.
+            "net/minecraft/util/Util.java".into(),
+            "package net.minecraft.util; public class Util {} // end".into(),
+        ),
+        (
+            "net/minecraft/world/level/levelgen/structure/pools/StructurePoolElement.java".into(),
+            r#"package net.minecraft.world.level.levelgen.structure.pools;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+public abstract class StructurePoolElement {
+    protected static <E extends StructurePoolElement> RecordCodecBuilder<E, StructureTemplatePool.Projection> projectionCodec() { throw new AssertionError(); }
+    public StructureTemplatePool.Projection getProjection() { throw new AssertionError(); }
+} // end"#
+                .into(),
+        ),
+        (
+            "net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement.java".into(),
+            r#"package net.minecraft.world.level.levelgen.structure.pools;
+import com.mojang.datafixers.util.Either;
+import com.mojang.serialization.Codec;
+import net.minecraft.resources.Identifier;
+public class SinglePoolElement extends StructurePoolElement {
+    public static final Codec<Either<Identifier, Object>> TEMPLATE_CODEC = null;
+} // end"#
+                .into(),
+        ),
+    ];
+
+    let (api_classes, shims_jar, facts) =
+        build_full_shim_surface(s, "codecs-r5-m1-stack", &dfu_cp, &api_files);
+    let mut mod_cp = vec![api_classes];
+    mod_cp.extend(dfu_cp.iter().cloned());
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt, shims_jar];
+    run_cp.extend(dfu_cp.iter().cloned());
+
+    // 1. M-M1 + m1 + M-stack clean paths (0 counts):
+    //    - All 8 null-encode NPE messages match MC 26.3 oracle verbatim (without observing traces).
+    //    - All 8 raw-cast CCEs match HotSpot format (message only: every trace taken in an
+    //      entrypoint holds Decaf's launcher tail, so reading it counts, in section 2).
+    //    - Stack observations that never reach a `decaf.` frame pass with 0 counts: a mod
+    //      helper's getCallerClass, a walk that stops at the top frame, a cut-short walk.
+    let clean_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r5-m1-stack"),
+        "r5_m1_stack_clean",
+        &mod_cp,
+        "fabric",
+        "probe/M1StackClean.java",
+        r#"package probe;
+import com.google.common.base.Throwables;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JsonOps;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Vec3i;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.util.random.Weighted;
+import net.minecraft.util.valueproviders.IntProvider;
+import net.minecraft.util.valueproviders.IntProviders;
+import net.minecraft.world.item.crafting.Recipe;
+import net.minecraft.world.level.levelgen.structure.pools.SinglePoolElement;
+import net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement;
+import net.minecraft.world.level.levelgen.structure.pools.StructureTemplatePool;
+import org.apache.commons.lang3.exception.ExceptionUtils;
+
+public class M1StackClean {
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new IllegalStateException("assertion failed: " + msg);
+    }
+
+    static void expectNpe(String label, String expectedMsg, Runnable r) {
+        try {
+            r.run();
+        } catch (NullPointerException e) {
+            if (expectedMsg == null) {
+                check(e.getMessage() == null, label + " expected null NPE msg, got: " + e.getMessage());
+            } else {
+                check(expectedMsg.equals(e.getMessage()),
+                    label + " expected NPE [" + expectedMsg + "], got [" + e.getMessage() + "]");
+            }
+            return;
+        }
+        throw new IllegalStateException("assertion failed: " + label + " did not throw NPE");
+    }
+
+    static void expectHotSpotCce(String label, String targetClass, Runnable r) {
+        try {
+            r.run();
+        } catch (ClassCastException e) {
+            String msg = e.getMessage();
+            String prefix = "class java.lang.String cannot be cast to class " + targetClass;
+            String ifacePrefix = "class java.lang.String cannot be cast to class " + targetClass;
+            check(msg != null && (msg.startsWith(prefix) || msg.startsWith(ifacePrefix)),
+                label + " expected HotSpot CCE for " + targetClass + ", got: " + msg);
+            return;
+        }
+        throw new IllegalStateException("assertion failed: " + label + " did not throw CCE");
+    }
+
+    static Class<?> modHelperCaller() {
+        return StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).getCallerClass();
+    }
+
+    /** Never instantiated: only the subclass access to the protected static factory. */
+    abstract static class ProjectionAccess extends StructurePoolElement {
+        static <E extends StructurePoolElement> RecordCodecBuilder<E, StructureTemplatePool.Projection> proj() {
+            return StructurePoolElement.projectionCodec();
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public void onInitialize() {
+        Codec vec3i = Vec3i.CODEC;
+        Codec off = Vec3i.offsetCodec(16);
+        Codec bp = BlockPos.CODEC;
+        Codec w = Weighted.codec(Codec.STRING);
+        Codec rk = ResourceKey.codec(Registries.ITEM);
+        Codec ip = IntProviders.validateCodec(0, 16, Codec.INT.xmap(i -> (IntProvider) null, p -> 0));
+        Codec ci = Recipe.CommonInfo.MAP_CODEC.codec();
+        // projectionCodec() is protected in 26.3: a mod reaches it from a subclass, as worldweaver does.
+        Codec proj = RecordCodecBuilder.<StructurePoolElement>create(
+            inst -> inst.group(ProjectionAccess.<StructurePoolElement>proj()).apply(inst, p -> null));
+
+        // Exact MC 26.3 null-encode NPEs (catching & reading getMessage() without trace inspection -> 0 counts).
+        expectNpe("Vec3i.CODEC(null)", "Cannot invoke \"net.minecraft.core.Vec3i.getX()\" because \"pos\" is null",
+            () -> vec3i.encodeStart(JsonOps.INSTANCE, null));
+        expectNpe("Vec3i.offsetCodec(null)", "Cannot invoke \"net.minecraft.core.Vec3i.getX()\" because \"value\" is null",
+            () -> off.encodeStart(JsonOps.INSTANCE, null));
+        expectNpe("BlockPos.CODEC(null)", "Cannot invoke \"net.minecraft.core.BlockPos.getX()\" because \"pos\" is null",
+            () -> bp.encodeStart(JsonOps.INSTANCE, null));
+        expectNpe("IntProviders.validateCodec(null)", "Cannot invoke \"net.minecraft.util.valueproviders.IntProvider.minInclusive()\" because \"value\" is null",
+            () -> ip.encodeStart(JsonOps.INSTANCE, null));
+        expectNpe("Weighted.codec(null)", null, () -> w.encodeStart(JsonOps.INSTANCE, null));
+        expectNpe("ResourceKey.codec(null)", null, () -> rk.encodeStart(JsonOps.INSTANCE, null));
+        expectNpe("CommonInfo.MAP_CODEC(null)", null, () -> ci.encodeStart(JsonOps.INSTANCE, null));
+        expectNpe("StructurePoolElement.projectionCodec(null)", null, () -> proj.encodeStart(JsonOps.INSTANCE, null));
+        expectNpe("TEMPLATE_CODEC(null)", "Cannot invoke \"com.mojang.datafixers.util.Either.left()\" because \"template\" is null",
+            () -> SinglePoolElement.TEMPLATE_CODEC.encodeStart(JsonOps.INSTANCE, null));
+
+        // Exact HotSpot CCEs (zero Class#cast, zero decaf.* frames).
+        expectHotSpotCce("Vec3i.CODEC(cce)", "net.minecraft.core.Vec3i", () -> vec3i.encodeStart(JsonOps.INSTANCE, "x"));
+        expectHotSpotCce("Vec3i.offsetCodec(cce)", "net.minecraft.core.Vec3i", () -> off.encodeStart(JsonOps.INSTANCE, "x"));
+        expectHotSpotCce("BlockPos.CODEC(cce)", "net.minecraft.core.BlockPos", () -> bp.encodeStart(JsonOps.INSTANCE, "x"));
+        expectHotSpotCce("IntProviders.validateCodec(cce)", "net.minecraft.util.valueproviders.IntProvider", () -> ip.encodeStart(JsonOps.INSTANCE, "x"));
+        expectHotSpotCce("Weighted.codec(cce)", "net.minecraft.util.random.Weighted", () -> w.encodeStart(JsonOps.INSTANCE, "x"));
+        expectHotSpotCce("ResourceKey.codec(cce)", "net.minecraft.resources.ResourceKey", () -> rk.encodeStart(JsonOps.INSTANCE, "x"));
+        expectHotSpotCce("CommonInfo.MAP_CODEC(cce)", "net.minecraft.world.item.crafting.Recipe$CommonInfo", () -> ci.encodeStart(JsonOps.INSTANCE, "x"));
+        expectHotSpotCce("StructurePoolElement.projectionCodec(cce)", "net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement", () -> proj.encodeStart(JsonOps.INSTANCE, "x"));
+
+        // Stack observations that see no `decaf.` frame pass with 0 counts. A whole trace taken
+        // here would include the launcher tail under onInitialize, and counts (section 2).
+        IllegalStateException modEx = new IllegalStateException("mod-only");
+        check("mod-only".equals(modEx.getMessage()), "modEx.getMessage");
+        check(modHelperCaller() == M1StackClean.class, "StackWalker.getCallerClass from mod helper");
+        String topFrame = StackWalker.getInstance().walk(st -> st.findFirst().orElseThrow().getClassName());
+        check("probe.M1StackClean".equals(topFrame), "StackWalker.walk findFirst: " + topFrame);
+        java.util.List<String> top2 = topTwo();
+        check(java.util.List.of("topTwo", "onInitialize").equals(top2), "StackWalker.walk limit(2) from a mod helper: " + top2);
+    }
+
+    /** A walk cut short at this frame and its caller, both the mod's: no `decaf.` frame is consumed. */
+    static java.util.List<String> topTwo() {
+        return StackWalker.getInstance().walk(st -> st.limit(2).map(StackWalker.StackFrame::getMethodName).toList());
+    }
+} // end"#,
+    );
+    let hs_clean = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &clean_jar,
+    );
+    assert_eq!(
+        hs_clean["failed"],
+        serde_json::json!([]),
+        "M-M1/m1/M-stack clean probe failed: {hs_clean}"
+    );
+    assert!(
+        hotspot_counts(&hs_clean).is_empty(),
+        "M-M1/m1/M-stack clean probe counted unexpectedly: {:?}\nhs={hs_clean}",
+        hotspot_counts(&hs_clean)
+    );
+
+    // 2. M-stack: every observation of a stack trace containing a `decaf.*` frame is COUNTED,
+    //    Decaf's launcher tail under the entrypoint included (review r5 item 2: in the game those
+    //    frames are the loader's and the game's, and Decaf doesn't fake them).
+    for (name, expected_member, body) in [
+        (
+            "mstack_entrypoint_mod_throwable_get_stack_trace",
+            "java/lang/IllegalStateException#getStackTrace()",
+            "new IllegalStateException(\"mod-only\").getStackTrace();",
+        ),
+        (
+            "mstack_entrypoint_mod_print_stack_trace_writer",
+            "java/lang/IllegalStateException#printStackTrace(Ljava/io/PrintWriter;)V",
+            "StringWriter sw = new StringWriter(); new IllegalStateException(\"mod-only\").printStackTrace(new PrintWriter(sw)); if (!sw.toString().isEmpty()) throw new IllegalStateException(\"leaked launcher tail into PrintWriter: \" + sw);",
+        ),
+        (
+            "mstack_entrypoint_mod_print_stack_trace_stream",
+            "java/lang/IllegalStateException#printStackTrace(Ljava/io/PrintStream;)V",
+            "java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(); new IllegalStateException(\"mod-only\").printStackTrace(new java.io.PrintStream(baos)); if (baos.size() != 0) throw new IllegalStateException(\"leaked launcher tail into PrintStream\");",
+        ),
+        (
+            "mstack_entrypoint_thread_get_stack_trace",
+            "java/lang/Thread#getStackTrace",
+            "Thread.currentThread().getStackTrace();",
+        ),
+        (
+            "mstack_entrypoint_get_all_stack_traces",
+            "java/lang/Thread#getAllStackTraces",
+            "Thread.getAllStackTraces();",
+        ),
+        (
+            "mstack_entrypoint_exception_utils",
+            "org/apache/commons/lang3/exception/ExceptionUtils#getStackTrace",
+            "ExceptionUtils.getStackTrace(new IllegalStateException(\"mod-only\"));",
+        ),
+        (
+            "mstack_entrypoint_guava_throwables",
+            "com/google/common/base/Throwables#getStackTraceAsString",
+            "Throwables.getStackTraceAsString(new IllegalStateException(\"mod-only\"));",
+        ),
+        (
+            "mstack_entrypoint_stack_walker_full_walk",
+            "java/lang/StackWalker#walk",
+            "StackWalker.getInstance().walk(st -> st.map(StackWalker.StackFrame::getClassName).toList());",
+        ),
+        (
+            "mstack_entrypoint_stack_walker_foreach",
+            "java/lang/StackWalker#forEach",
+            "StackWalker.getInstance().forEach(f -> {});",
+        ),
+        (
+            // A codec's CCE carries no DfuCodecs frame, but its trace still ends in the launcher.
+            "mstack_entrypoint_codec_cce_get_stack_trace",
+            "java/lang/ClassCastException#getStackTrace()",
+            "try { ((Codec) Vec3i.CODEC).encodeStart(JsonOps.INSTANCE, \"x\"); } catch (ClassCastException e) { e.getStackTrace(); }",
+        ),
+        (
+            // The rewrite's method-reference forwarder stands where the game has a hidden lambda
+            // frame, so the guard can't name the real caller: counted.
+            "mstack_get_caller_class_method_ref_forwarder",
+            "java/lang/StackWalker#getCallerClass",
+            "java.util.function.Supplier<Class<?>> s = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)::getCallerClass; s.get();",
+        ),
+        (
+            // Re-review r5 (B1): `walker::walk` with SHOW_HIDDEN_FRAMES. The walk drops the
+            // rewrite's forwarder, and the next frame is the hidden lambda proxy Decaf's forwarder
+            // was spun for: counted, though the walk is cut short before any `decaf.` frame.
+            "mstack_walk_method_ref_show_hidden_frames",
+            "java/lang/StackWalker#walk",
+            "java.util.function.Function<java.util.function.Function<java.util.stream.Stream<StackWalker.StackFrame>, Object>, Object> f = StackWalker.getInstance(StackWalker.Option.SHOW_HIDDEN_FRAMES)::walk; f.apply(st -> st.limit(2).map(StackWalker.StackFrame::getClassName).toList());",
+        ),
+        (
+            // The method-reference (forwarder) forms of the array readers: the launcher tail
+            // makes each count, as the direct calls above do.
+            "mstack_entrypoint_thread_get_all_stack_traces_method_ref",
+            "java/lang/Thread#getAllStackTraces",
+            "java.util.function.Supplier<java.util.Map<Thread, StackTraceElement[]>> s = Thread::getAllStackTraces; s.get();",
+        ),
+        (
+            "mstack_entrypoint_thread_get_stack_trace_method_ref",
+            "java/lang/Thread#getStackTrace",
+            "java.util.function.Supplier<StackTraceElement[]> s = Thread.currentThread()::getStackTrace; s.get();",
+        ),
+        (
+            "mstack_entrypoint_throwable_get_stack_trace_method_ref",
+            "java/lang/Throwable#getStackTrace()",
+            "java.util.function.Supplier<StackTraceElement[]> s = new IllegalStateException(\"mod-only\")::getStackTrace; s.get();",
+        ),
+        (
+            "mstack_entrypoint_print_stack_trace_method_ref",
+            "java/lang/Throwable#printStackTrace(Ljava/io/PrintWriter;)V",
+            "java.util.function.Consumer<PrintWriter> c = new IllegalStateException(\"mod-only\")::printStackTrace; StringWriter sw = new StringWriter(); c.accept(new PrintWriter(sw)); if (!sw.toString().isEmpty()) throw new IllegalStateException(\"leaked launcher tail through a printStackTrace method reference: \" + sw);",
+        ),
+        (
+            "mstack_throwable_get_stack_trace",
+            // Counted under the member the mod's bytecode names (javac: the static type).
+            "java/lang/NullPointerException#getStackTrace()",
+            "try { Vec3i.CODEC.encodeStart(JsonOps.INSTANCE, null); } catch (NullPointerException e) { e.getStackTrace(); }",
+        ),
+        (
+            "mstack_print_stack_trace_writer",
+            "java/lang/NullPointerException#printStackTrace(Ljava/io/PrintWriter;)V",
+            "try { SinglePoolElement.TEMPLATE_CODEC.encodeStart(JsonOps.INSTANCE, null); } catch (NullPointerException e) { StringWriter sw = new StringWriter(); e.printStackTrace(new PrintWriter(sw)); if (!sw.toString().isEmpty()) throw new IllegalStateException(\"leaked trace into PrintWriter: \" + sw); }",
+        ),
+        (
+            "mstack_print_stack_trace_stream",
+            "java/lang/NullPointerException#printStackTrace(Ljava/io/PrintStream;)V",
+            "try { SinglePoolElement.TEMPLATE_CODEC.encodeStart(JsonOps.INSTANCE, null); } catch (NullPointerException e) { java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(); e.printStackTrace(new java.io.PrintStream(baos)); if (baos.size() != 0) throw new IllegalStateException(\"leaked trace into PrintStream\"); }",
+        ),
+        (
+            "mstack_wrapped_cause_print_stack_trace",
+            "java/lang/RuntimeException#printStackTrace(Ljava/io/PrintWriter;)V",
+            "try { Vec3i.CODEC.encodeStart(JsonOps.INSTANCE, null); } catch (NullPointerException e) { RuntimeException w = new RuntimeException(\"wrap\", e); StringWriter sw = new StringWriter(); w.printStackTrace(new PrintWriter(sw)); if (!sw.toString().isEmpty()) throw new IllegalStateException(\"leaked wrapped cause trace\"); }",
+        ),
+        (
+            "mstack_exception_utils",
+            "org/apache/commons/lang3/exception/ExceptionUtils#getStackTrace",
+            "try { Vec3i.CODEC.encodeStart(JsonOps.INSTANCE, null); } catch (NullPointerException e) { ExceptionUtils.getStackTrace(e); }",
+        ),
+        (
+            "mstack_guava_throwables",
+            "com/google/common/base/Throwables#getStackTraceAsString",
+            "try { Vec3i.CODEC.encodeStart(JsonOps.INSTANCE, null); } catch (NullPointerException e) { Throwables.getStackTraceAsString(e); }",
+        ),
+        (
+            "mstack_callback_throwable_get_stack_trace",
+            "java/lang/Throwable#getStackTrace",
+            "Codec<String> c = ExtraCodecs.idResolverCodec(Codec.STRING, x -> x, x -> { new Throwable().getStackTrace(); return x; }); c.encodeStart(JsonOps.INSTANCE, \"a\");",
+        ),
+        (
+            "mstack_callback_thread_get_stack_trace",
+            "java/lang/Thread#getStackTrace",
+            "Codec<String> c = ExtraCodecs.idResolverCodec(Codec.STRING, x -> x, x -> { Thread.currentThread().getStackTrace(); return x; }); c.encodeStart(JsonOps.INSTANCE, \"a\");",
+        ),
+        (
+            "mstack_callback_stack_walker_walk",
+            "java/lang/StackWalker#walk",
+            "Codec<String> c = ExtraCodecs.idResolverCodec(Codec.STRING, x -> x, x -> { StackWalker.getInstance().walk(st -> st.map(StackWalker.StackFrame::getClassName).toList()); return x; }); c.encodeStart(JsonOps.INSTANCE, \"a\");",
+        ),
+        (
+            "mstack_callback_stack_walker_foreach",
+            "java/lang/StackWalker#forEach",
+            "Codec<String> c = ExtraCodecs.idResolverCodec(Codec.STRING, x -> x, x -> { StackWalker.getInstance().forEach(f -> {}); return x; }); c.encodeStart(JsonOps.INSTANCE, \"a\");",
+        ),
+        (
+            "mstack_stack_walker_get_caller_class_on_decaf",
+            "java/lang/StackWalker#getCallerClass",
+            "StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).getCallerClass();",
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join("codecs-r5-m1-stack"),
+            name,
+            &mod_cp,
+            "fabric",
+            "probe/MStackCount.java",
+            &format!(
+                r#"package probe;
+import com.google.common.base.Throwables;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JsonOps;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import net.minecraft.core.Vec3i;
+import net.minecraft.util.ExtraCodecs;
+import net.minecraft.world.level.levelgen.structure.pools.SinglePoolElement;
+import org.apache.commons.lang3.exception.ExceptionUtils;
+public class MStackCount {{
+    @SuppressWarnings({{"unchecked", "rawtypes"}})
+    public void onInitialize() {{
+        {body}
+    }}
+}} // end"#
+            ),
+        );
+        let hs_cnt = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        if expected_member.contains("#printStackTrace(") {
+            assert_eq!(
+                hs_cnt["failed"],
+                serde_json::json!([]),
+                "{name} must leave the writer empty: {hs_cnt}"
+            );
+        }
+        assert!(
+            hotspot_counts(&hs_cnt)
+                .iter()
+                .any(|c| c.0.contains(expected_member)),
+            "{name} must count {expected_member}: {:?}\nhs={hs_cnt}",
+            hotspot_counts(&hs_cnt)
+        );
+    }
+
+    // 3. Threads Stage 0 (M23) composes with M-stack, in both directions. Stage 0 renames the
+    //    dispatch thread to "main" for the session (Decaf's own `Thread#setName`, never the mod's
+    //    MODEL path), and `Thread#getName` stays PASS. M-stack GUARDs `Thread#getStackTrace` by the
+    //    frames it would reveal, not by which thread or what name it carries. Neither may shadow
+    //    the other:
+    //    - the name stays "main" with zero counts, both at the entrypoint's top level and inside a
+    //      Decaf-driven codec callback (where a stack observation counts);
+    //    - Thread#getStackTrace is counted under its own key on the renamed thread, at the top
+    //      level (the launcher tail, review r5 item 2) and inside the callback, and the name read
+    //      beside it adds no Thread#getName/setName count.
+    let stage0_clean = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r5-m1-stack"),
+        "r5_stage0_name_clean",
+        &mod_cp,
+        "fabric",
+        "probe/Stage0NameClean.java",
+        r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.util.ExtraCodecs;
+public class Stage0NameClean {
+    static void check(boolean ok, String what) { if (!ok) throw new IllegalStateException(what); }
+    static String inCallback;
+    public void onInitialize() {
+        String top = Thread.currentThread().getName();
+        check("main".equals(top), "dispatch thread name at top level: " + top);
+        Codec<String> c = ExtraCodecs.idResolverCodec(Codec.STRING, x -> x, x -> { inCallback = Thread.currentThread().getName(); return x; });
+        c.encodeStart(JsonOps.INSTANCE, "a");
+        check("main".equals(inCallback), "dispatch thread name inside codec callback: " + inCallback);
+    }
+} // end"#,
+    );
+    let hs_stage0_clean = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &stage0_clean,
+    );
+    assert_eq!(
+        hs_stage0_clean["failed"],
+        serde_json::json!([]),
+        "Stage 0 name / M-stack clean probe failed: {hs_stage0_clean}"
+    );
+    assert!(
+        hotspot_counts(&hs_stage0_clean).is_empty(),
+        "Stage 0 \"main\" name must cost zero counts: {:?}\nhs={hs_stage0_clean}",
+        hotspot_counts(&hs_stage0_clean)
+    );
+
+    let stage0_count = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r5-m1-stack"),
+        "r5_stage0_name_count",
+        &mod_cp,
+        "fabric",
+        "probe/Stage0NameCount.java",
+        r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.util.ExtraCodecs;
+public class Stage0NameCount {
+    static String inCallback;
+    public void onInitialize() {
+        Codec<String> c = ExtraCodecs.idResolverCodec(Codec.STRING, x -> x, x -> {
+            inCallback = Thread.currentThread().getName();
+            // Checked before the stack observation: the counted StackTraceElement[] refuses on
+            // its return here, so nothing after getStackTrace() runs.
+            if (!"main".equals(inCallback)) throw new IllegalStateException("stage0-name-beside-counted-trace: " + inCallback);
+            Thread.currentThread().getStackTrace();
+            return x;
+        });
+        c.encodeStart(JsonOps.INSTANCE, "a");
+    }
+} // end"#,
+    );
+    let hs_stage0_count = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &stage0_count,
+    );
+    // The counted StackTraceElement[] refuses where it returns, so the entrypoint fails on that
+    // and on nothing else: the name check ahead of it passed.
+    let stage0_failed = hs_stage0_count["failed"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        stage0_failed.len() == 1
+            && stage0_failed[0]
+                .as_str()
+                .is_some_and(|f| f.contains("java/lang/Thread#getStackTrace")
+                    && !f.contains("stage0-name-beside-counted-trace")),
+        "Stage 0 name must stay \"main\" beside a counted Thread#getStackTrace, which alone fails: {hs_stage0_count}"
+    );
+    let stage0_counts = hotspot_counts(&hs_stage0_count);
+    assert!(
+        stage0_counts
+            .iter()
+            .any(|c| c.0.contains("java/lang/Thread#getStackTrace")),
+        "Thread#getStackTrace in a Decaf-driven callback must still count on the renamed thread: {stage0_counts:?}\nhs={hs_stage0_count}"
+    );
+    assert!(
+        !stage0_counts
+            .iter()
+            .any(|c| c.0.contains("java/lang/Thread#getName")
+                || c.0.contains("java/lang/Thread#setName")),
+        "the Stage 0 name must not be counted beside the stack observation: {stage0_counts:?}\nhs={hs_stage0_count}"
+    );
+
+    // The same at the entrypoint's top level: the launcher tail makes a whole-thread trace count
+    // there too, and the "main" name read just before it stays clean.
+    let stage0_top = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r5-m1-stack"),
+        "r5_stage0_name_top_count",
+        &mod_cp,
+        "fabric",
+        "probe/Stage0TopCount.java",
+        r#"package probe;
+public class Stage0TopCount {
+    public void onInitialize() {
+        String top = Thread.currentThread().getName();
+        if (!"main".equals(top)) throw new IllegalStateException("stage0-name-beside-counted-trace: " + top);
+        Thread.currentThread().getStackTrace();
+    }
+} // end"#,
+    );
+    let hs_stage0_top = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &stage0_top,
+    );
+    let top_failed = hs_stage0_top["failed"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        top_failed.len() == 1
+            && top_failed[0]
+                .as_str()
+                .is_some_and(|f| f.contains("java/lang/Thread#getStackTrace")
+                    && !f.contains("stage0-name-beside-counted-trace")),
+        "a top-level Thread#getStackTrace on the renamed thread must be the one failure: {hs_stage0_top}"
+    );
+    let top_counts = hotspot_counts(&hs_stage0_top);
+    assert!(
+        top_counts
+            .iter()
+            .any(|c| c.0.contains("java/lang/Thread#getStackTrace"))
+            && !top_counts
+                .iter()
+                .any(|c| c.0.contains("java/lang/Thread#getName")
+                    || c.0.contains("java/lang/Thread#setName")),
+        "top level: Thread#getStackTrace counts, the Stage 0 name doesn't: {top_counts:?}\nhs={hs_stage0_top}"
+    );
+
+    // 4. Review r5 (item 1, the blocker): StackWalker#getCallerClass answers what JDK 25 answers.
+    //    The same probe runs on the plain JDK first (the oracle, in this box) and must print the
+    //    expected answers; then on HotSpot-Decaf, where it must give them with zero counts.
+    //    (a) a walker without RETAIN_CLASS_REFERENCE throws the JDK's own exception and message;
+    //    (b) SHOW_HIDDEN_FRAMES, called from a lambda body: the lambda proxy is dropped anyway,
+    //        so the answer is the class that ran the Supplier, not the hidden `$$Lambda` class;
+    //    (c) SHOW_REFLECT_FRAMES, called from a constructor run by Constructor.newInstance: the
+    //        reflection frames are dropped anyway, so the answer is the class that called
+    //        newInstance, not java.lang.reflect.Constructor.
+    const CALLER_EXPECTED: &str = "a=java.lang.UnsupportedOperationException: This stack walker does not have RETAIN_CLASS_REFERENCE access\n\
+b=probe.CallerProbe$Runner\n\
+c=probe.CallerProbe$Maker";
+    let caller_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r5-m1-stack"),
+        "r5_get_caller_class",
+        &mod_cp,
+        "fabric",
+        "probe/CallerProbe.java",
+        &format!(
+            r#"package probe;
+import java.util.Set;
+import java.util.function.Supplier;
+public class CallerProbe {{
+    static final String EXPECTED = "{expected}";
+    static final StackWalker HIDDEN = StackWalker.getInstance(
+        Set.of(StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_HIDDEN_FRAMES));
+    static final StackWalker REFLECT = StackWalker.getInstance(
+        Set.of(StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_REFLECT_FRAMES));
+
+    static String a() {{
+        try {{
+            return "returned " + StackWalker.getInstance().getCallerClass();
+        }} catch (RuntimeException e) {{
+            return e.getClass().getName() + ": " + e.getMessage();
+        }}
+    }}
+
+    static final class Runner {{
+        static Class<?> run(Supplier<Class<?>> s) {{ return s.get(); }}
+    }}
+
+    static String b() {{
+        Supplier<Class<?>> s = () -> HIDDEN.getCallerClass();
+        return Runner.run(s).getName();
+    }}
+
+    static final class Target {{
+        final Class<?> caller;
+        Target() {{ caller = REFLECT.getCallerClass(); }}
+    }}
+
+    static final class Maker {{
+        static Class<?> make() throws ReflectiveOperationException {{
+            return Target.class.getDeclaredConstructor().newInstance().caller;
+        }}
+    }}
+
+    static String c() {{
+        try {{
+            return Maker.make().getName();
+        }} catch (ReflectiveOperationException e) {{
+            return "threw " + e;
+        }}
+    }}
+
+    static String answers() {{
+        return "a=" + a() + "\nb=" + b() + "\nc=" + c();
+    }}
+
+    public static void main(String[] args) {{
+        System.out.print(answers());
+    }}
+
+    public void onInitialize() {{
+        String got = answers();
+        if (!EXPECTED.equals(got)) throw new IllegalStateException("getCallerClass differs from JDK 25:\n" + got);
+    }}
+}} // end"#,
+            expected = CALLER_EXPECTED.replace('\n', "\\n")
+        ),
+    );
+    let oracle = Command::new("java")
+        .args(["-cp"])
+        .arg(&caller_jar)
+        .arg("probe.CallerProbe")
+        .output()
+        .unwrap();
+    assert!(
+        oracle.status.success(),
+        "JDK oracle run failed: {}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&oracle.stdout),
+        CALLER_EXPECTED,
+        "the plain JDK 25 must give the expected getCallerClass answers"
+    );
+    let hs_caller = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &caller_jar,
+    );
+    assert_eq!(
+        hs_caller["failed"],
+        serde_json::json!([]),
+        "getCallerClass must answer as JDK 25 does: {hs_caller}"
+    );
+    assert!(
+        hotspot_counts(&hs_caller).is_empty(),
+        "getCallerClass's exact answers must cost zero counts: {:?}\nhs={hs_caller}",
+        hotspot_counts(&hs_caller)
+    );
+}
+
+fn stack_probe_surface(tag: &str) -> Option<(PathBuf, Vec<PathBuf>, Vec<PathBuf>)> {
+    let s = surface();
+    let (dfu_cp, logging_rt) = dfu_libs_and_logging_rt(s, tag)?;
+    // Use the pinned Fabric surface in the release gate. These probes name only
+    // JDK and library types, so the suite's local surface also works offline.
+    let (facts, shims) = if let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") {
+        let dir = PathBuf::from(dir).canonicalize().unwrap();
+        (dir.join("facts.txt"), dir.join("shims.jar"))
+    } else {
+        let api = [(
+            "net/minecraft/resources/Identifier.java".into(),
+            "package net.minecraft.resources; public final class Identifier {} // end".into(),
+        )];
+        let (_, shims, facts) = build_full_shim_surface(s, tag, &dfu_cp, &api);
+        (facts, shims)
+    };
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt, shims];
+    run_cp.extend(dfu_cp.iter().cloned());
+    Some((facts, run_cp, dfu_cp))
+}
+
+fn trace_reader_refusal(failed: &[Value], member: &str) -> bool {
+    let [Value::String(message)] = failed else {
+        return false;
+    };
+    message.contains(&format!(
+        "unknown value from counted host call {member} was used"
+    ))
+}
+
+#[test]
+fn codecs_r5_walk_references_and_throwable_overrides() {
+    let s = surface();
+    let tag = "codecs-r5-references";
+    let Some((facts, run_cp, dfu_cp)) = stack_probe_surface(tag) else {
+        return;
+    };
+    let mod_cp = &dfu_cp;
+
+    // Re-review r5 (B1): walk and forEach handed on as functions (`walker::walk`). The rewrite
+    //    gives such a method reference a forwarder in the mod's own class; in the game the hidden
+    //    lambda proxy makes the call, so a walker without SHOW_HIDDEN_FRAMES shows the method that
+    //    applied the function first. Same oracle shape as section 4: the plain JDK first, then
+    //    HotSpot-Decaf, which must give the same answers:
+    //    (a) the review's W1, default options; (b) RETAIN_CLASS_REFERENCE, declaring classes;
+    //    (c) SHOW_REFLECT_FRAMES (reflection frames shown, never a lambda proxy); (d) applied one
+    //    call further in, by a helper; (e) the first frame as a StackTraceElement.
+    //    Retained frames are usable after return, while the stream is closed. A class-only
+    //    walker must work too, and a mod method sharing the generated prefix stays visible.
+    //    Every walk is cut short before the launcher tail, so this costs zero counts.
+    const WALK_REF_EXPECTED: &str = "a=probe.WalkRefProbe.a<probe.WalkRefProbe.answers\n\
+b=probe.WalkRefProbe.b<probe.WalkRefProbe.answers\n\
+c=probe.WalkRefProbe.c<probe.WalkRefProbe.answers\n\
+d=probe.WalkRefProbe$Applier.apply<probe.WalkRefProbe.d\n\
+e=e:true\n\
+held=held<answers:closed\n\
+classes=probe.WalkRefProbe$Applier<probe.WalkRefProbe\n\
+ordinary=$decaf$sandbox$0";
+    let walk_ref_jar = build_mod_jar_with_cp(
+        &s.dir.join(tag),
+        "r5_walk_method_ref",
+        mod_cp,
+        "fabric",
+        "probe/WalkRefProbe.java",
+        &r#"package probe;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+public class WalkRefProbe {
+    static final String EXPECTED = "@EXPECTED@";
+    static final StackWalker PLAIN = StackWalker.getInstance();
+    static final StackWalker RETAIN = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+    static final StackWalker REFLECT = StackWalker.getInstance(StackWalker.Option.SHOW_REFLECT_FRAMES);
+
+    static String topTwo(Stream<StackWalker.StackFrame> s) {
+        return s.limit(2).map(f -> f.getClassName() + "." + f.getMethodName()).collect(Collectors.joining("<"));
+    }
+
+    static String a() {
+        Function<Function<Stream<StackWalker.StackFrame>, String>, String> f = PLAIN::walk;
+        return f.apply(WalkRefProbe::topTwo);
+    }
+
+    static String b() {
+        Function<Function<Stream<StackWalker.StackFrame>, String>, String> f = RETAIN::walk;
+        return f.apply(s -> s.limit(2).map(fr -> fr.getDeclaringClass().getName() + "." + fr.getMethodName())
+                .collect(Collectors.joining("<")));
+    }
+
+    static String c() {
+        Function<Function<Stream<StackWalker.StackFrame>, String>, String> f = REFLECT::walk;
+        return f.apply(WalkRefProbe::topTwo);
+    }
+
+    static final class Applier {
+        static String names(Function<Function<Stream<StackWalker.StackFrame>, String>, String> f) {
+            return f.apply(s -> s.limit(2).map(StackWalker.StackFrame::getClassName).collect(Collectors.joining("<")));
+        }
+        static String apply(Function<Function<Stream<StackWalker.StackFrame>, String>, String> f) {
+            return f.apply(WalkRefProbe::topTwo);
+        }
+    }
+
+    static String d() {
+        return Applier.apply(PLAIN::walk);
+    }
+
+    static String e() {
+        Function<Function<Stream<StackWalker.StackFrame>, String>, String> f = PLAIN::walk;
+        return f.apply(s -> s.findFirst()
+                .map(fr -> fr.toStackTraceElement().getMethodName() + ":" + (fr.getLineNumber() > 0))
+                .orElse("none"));
+    }
+
+    static String held() {
+        Function<Function<Stream<StackWalker.StackFrame>, StackWalker.StackFrame[]>, StackWalker.StackFrame[]> f = PLAIN::walk;
+        StackWalker.StackFrame[] saved = f.apply(s -> s.limit(2).toArray(StackWalker.StackFrame[]::new));
+        Function<Function<Stream<StackWalker.StackFrame>, Stream<StackWalker.StackFrame>>, Stream<StackWalker.StackFrame>> leak = PLAIN::walk;
+        Stream<StackWalker.StackFrame> stream = leak.apply(s -> s);
+        try {
+            stream.findFirst();
+            return "open";
+        } catch (IllegalStateException expected) {
+            return saved[0].getMethodName() + "<" + saved[1].getMethodName() + ":closed";
+        }
+    }
+
+    static String classes() {
+        return Applier.names(StackWalker.getInstance(StackWalker.Option.DROP_METHOD_INFO)::walk);
+    }
+
+    static String $decaf$sandbox$0() {
+        return PLAIN.walk(s -> s.findFirst().orElseThrow().getMethodName());
+    }
+
+    static String answers() {
+        return "a=" + a() + "\nb=" + b() + "\nc=" + c() + "\nd=" + d() + "\ne=" + e()
+            + "\nheld=" + held() + "\nclasses=" + classes() + "\nordinary=" + $decaf$sandbox$0();
+    }
+
+    public static void main(String[] args) {
+        System.out.print(answers());
+    }
+
+    public void onInitialize() {
+        String got = answers();
+        if (!EXPECTED.equals(got)) throw new IllegalStateException("walk through a method reference differs from JDK 25:\n" + got);
+    }
+} // end"#
+            .replace("@EXPECTED@", &WALK_REF_EXPECTED.replace('\n', "\\n")),
+    );
+    let walk_oracle = Command::new("java")
+        .args(["-cp"])
+        .arg(&walk_ref_jar)
+        .arg("probe.WalkRefProbe")
+        .output()
+        .unwrap();
+    assert!(
+        walk_oracle.status.success(),
+        "JDK oracle run (walk method reference) failed: {}",
+        String::from_utf8_lossy(&walk_oracle.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&walk_oracle.stdout),
+        WALK_REF_EXPECTED,
+        "the plain JDK 25 must give the expected walk answers through a method reference"
+    );
+    let hs_walk_ref = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &walk_ref_jar,
+    );
+    assert_eq!(
+        hs_walk_ref["failed"],
+        serde_json::json!([]),
+        "a walk through a method reference must answer as JDK 25 does: {hs_walk_ref}"
+    );
+    assert!(
+        hotspot_counts(&hs_walk_ref).is_empty(),
+        "a cut-short walk through a method reference must cost zero counts: {:?}\nhs={hs_walk_ref}",
+        hotspot_counts(&hs_walk_ref)
+    );
+
+    // forEach through a method reference: the action sees the JDK's frames (no forwarder) first.
+    // A forEach visits the whole stack, so on Decaf it reaches the launcher tail and counts, but
+    // it counts nothing else and the frames the action saw match the JDK's.
+    const FOREACH_REF_EXPECTED: &str = "f=probe.ForEachRefProbe.f<probe.ForEachRefProbe.answers";
+    let foreach_ref_jar = build_mod_jar_with_cp(
+        &s.dir.join(tag),
+        "r5_foreach_method_ref",
+        mod_cp,
+        "fabric",
+        "probe/ForEachRefProbe.java",
+        &r#"package probe;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Consumer;
+public class ForEachRefProbe {
+    static final String EXPECTED = "@EXPECTED@";
+    static final StackWalker PLAIN = StackWalker.getInstance();
+
+    static String f() {
+        Consumer<Consumer<StackWalker.StackFrame>> fe = PLAIN::forEach;
+        List<String> seen = new ArrayList<>();
+        fe.accept(fr -> { if (seen.size() < 2) seen.add(fr.getClassName() + "." + fr.getMethodName()); });
+        return String.join("<", seen);
+    }
+
+    static String answers() {
+        return "f=" + f();
+    }
+
+    public static void main(String[] args) {
+        System.out.print(answers());
+    }
+
+    public void onInitialize() {
+        String got = answers();
+        if (!EXPECTED.equals(got)) throw new IllegalStateException("forEach through a method reference differs from JDK 25:\n" + got);
+    }
+} // end"#
+            .replace("@EXPECTED@", FOREACH_REF_EXPECTED),
+    );
+    let foreach_oracle = Command::new("java")
+        .args(["-cp"])
+        .arg(&foreach_ref_jar)
+        .arg("probe.ForEachRefProbe")
+        .output()
+        .unwrap();
+    assert!(
+        foreach_oracle.status.success(),
+        "JDK oracle run (forEach method reference) failed: {}",
+        String::from_utf8_lossy(&foreach_oracle.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&foreach_oracle.stdout),
+        FOREACH_REF_EXPECTED,
+        "the plain JDK 25 must give the expected forEach frames through a method reference"
+    );
+    let hs_foreach_ref = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &foreach_ref_jar,
+    );
+    assert_eq!(
+        hs_foreach_ref["failed"],
+        serde_json::json!([]),
+        "forEach through a method reference must show the action the JDK's frames: {hs_foreach_ref}"
+    );
+    let foreach_counts = hotspot_counts(&hs_foreach_ref);
+    assert!(
+        !foreach_counts.is_empty()
+            && foreach_counts
+                .iter()
+                .all(|c| c.0.contains("java/lang/StackWalker#forEach")),
+        "forEach through a method reference counts StackWalker#forEach (the launcher tail) and nothing else: {foreach_counts:?}\nhs={hs_foreach_ref}"
+    );
+
+    // Re-review r5 (B2): printStackTrace and the stack-trace readers never call a mod's own
+    //    getStackTrace() or getCause() to decide. Each case runs on the plain JDK first (the
+    //    oracle line records what the game does: the JDK prints from its private trace, so a
+    //    getStackTrace override is never called, and calls a getCause override once itself),
+    //    then on HotSpot-Decaf:
+    //    - a throwable whose class overrides either method counts outright, and the override
+    //      must not have run (`override-ran` otherwise; the counted call itself doesn't run, so
+    //      a getCause override isn't called either);
+    //    - a reflective getStackTrace() on such a throwable selects the mod's own override (the
+    //      reflection rule goes by the receiver's class), so it runs once, as on the JDK, and is
+    //      exact: the fixed frame, zero counts.
+    //    The fixed frames carry no `decaf.` frame, so the old guard, which asked the overrides,
+    //    passed these uncounted after calling the override.
+    let mut override_cp = vec![PathBuf::new()];
+    override_cp.extend(dfu_cp.iter().cloned());
+    for (case, jdk_line, decaf_calls, member, body) in [
+        (
+            "pst_writer",
+            "pst_writer calls=0 fixed=false",
+            0,
+            Some("#printStackTrace(Ljava/io/PrintWriter;)V"),
+            "new FakeEx().printStackTrace(new PrintWriter(sw, true)); return sw.toString();",
+        ),
+        (
+            "pst_stream",
+            "pst_stream calls=0 fixed=false",
+            0,
+            Some("#printStackTrace(Ljava/io/PrintStream;)V"),
+            "new FakeEx().printStackTrace(new PrintStream(b, true)); return b.toString();",
+        ),
+        (
+            "eu_get_stack_trace",
+            "eu_get_stack_trace calls=0 fixed=false",
+            0,
+            Some("org/apache/commons/lang3/exception/ExceptionUtils#getStackTrace("),
+            "return ExceptionUtils.getStackTrace(new FakeEx());",
+        ),
+        (
+            "eu_get_stack_frames",
+            "eu_get_stack_frames calls=0 fixed=false",
+            0,
+            Some("org/apache/commons/lang3/exception/ExceptionUtils#getStackFrames("),
+            "return String.join(\"\\n\", ExceptionUtils.getStackFrames(new FakeEx()));",
+        ),
+        (
+            "eu_root_cause_stack_trace",
+            "eu_root_cause_stack_trace calls=0 fixed=false",
+            0,
+            Some("org/apache/commons/lang3/exception/ExceptionUtils#getRootCauseStackTrace("),
+            "return String.join(\"\\n\", ExceptionUtils.getRootCauseStackTrace(new FakeEx()));",
+        ),
+        (
+            "eu_root_cause_stack_trace_list",
+            "eu_root_cause_stack_trace_list calls=0 fixed=false",
+            0,
+            Some("org/apache/commons/lang3/exception/ExceptionUtils#getRootCauseStackTraceList("),
+            "return String.join(\"\\n\", ExceptionUtils.getRootCauseStackTraceList(new FakeEx()));",
+        ),
+        (
+            "eu_print_root_cause",
+            "eu_print_root_cause calls=0 fixed=false",
+            0,
+            Some("org/apache/commons/lang3/exception/ExceptionUtils#printRootCauseStackTrace("),
+            "ExceptionUtils.printRootCauseStackTrace(new FakeEx(), new PrintStream(b, true)); return b.toString();",
+        ),
+        (
+            "guava",
+            "guava calls=0 fixed=false",
+            0,
+            Some("com/google/common/base/Throwables#getStackTraceAsString("),
+            "return Throwables.getStackTraceAsString(new FakeEx());",
+        ),
+        (
+            "linked_cause",
+            "linked_cause calls=0 fixed=true",
+            0,
+            Some("#printStackTrace(Ljava/io/PrintWriter;)V"),
+            "RuntimeException root = new RuntimeException(new FakeEx()); root.setStackTrace(FIXED); root.printStackTrace(new PrintWriter(sw, true)); return sw.toString();",
+        ),
+        (
+            "linked_suppressed",
+            "linked_suppressed calls=0 fixed=true",
+            0,
+            Some("com/google/common/base/Throwables#getStackTraceAsString("),
+            "RuntimeException root = new RuntimeException(); root.setStackTrace(FIXED); root.addSuppressed(new FakeEx()); return Throwables.getStackTraceAsString(root);",
+        ),
+        (
+            "cause_pst",
+            "cause_pst calls=1 fixed=true",
+            0,
+            Some("#printStackTrace(Ljava/io/PrintWriter;)V"),
+            "new CauseEx().printStackTrace(new PrintWriter(sw, true)); return sw.toString();",
+        ),
+        (
+            "cause_eu",
+            "cause_eu calls=1 fixed=true",
+            0,
+            Some("org/apache/commons/lang3/exception/ExceptionUtils#getStackTrace("),
+            "return ExceptionUtils.getStackTrace(new CauseEx());",
+        ),
+        (
+            "cause_guava",
+            "cause_guava calls=1 fixed=true",
+            0,
+            Some("com/google/common/base/Throwables#getStackTraceAsString("),
+            "return Throwables.getStackTraceAsString(new CauseEx());",
+        ),
+        (
+            "refl_pst",
+            "refl_pst calls=0 fixed=false",
+            0,
+            Some("java/lang/reflect/Method#invoke"),
+            "Throwable.class.getMethod(\"printStackTrace\", PrintWriter.class).invoke(new FakeEx(), new PrintWriter(sw, true)); return sw.toString();",
+        ),
+        (
+            "refl_reader",
+            "refl_reader calls=0 fixed=false",
+            0,
+            Some("java/lang/reflect/Method#invoke"),
+            "return (String) ExceptionUtils.class.getMethod(\"getStackTrace\", Throwable.class).invoke(null, new FakeEx());",
+        ),
+        (
+            "refl_get_stack_trace",
+            "refl_get_stack_trace calls=1 fixed=true",
+            1,
+            None,
+            "return java.util.Arrays.toString((StackTraceElement[]) Throwable.class.getMethod(\"getStackTrace\").invoke(new FakeEx()));",
+        ),
+    ] {
+        let void = matches!(
+            case,
+            "pst_writer"
+                | "pst_stream"
+                | "linked_cause"
+                | "cause_pst"
+                | "eu_print_root_cause"
+                | "refl_pst"
+        );
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            &format!("r5_override_{case}"),
+            mod_cp,
+            "fabric",
+            "probe/OverrideProbe.java",
+            &r#"package probe;
+import com.google.common.base.Throwables;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import org.apache.commons.lang3.exception.ExceptionUtils;
+public class OverrideProbe {
+    static final String CASE = "@CASE@";
+    static final String JDK = "@JDK@";
+    static final int DECAF_CALLS = @CALLS@;
+    static final boolean EXACT = @EXACT@;
+    static int calls;
+    static final StringWriter sw = new StringWriter();
+    static final ByteArrayOutputStream b = new ByteArrayOutputStream();
+    static final StackTraceElement[] FIXED = { new StackTraceElement("x.Fixed", "frame", "Fixed.java", 1) };
+
+    /** A mod throwable whose getStackTrace() answers one fixed frame and counts its calls. */
+    static final class FakeEx extends RuntimeException {
+        FakeEx() { super("fake"); }
+        @Override public StackTraceElement[] getStackTrace() { calls++; return FIXED.clone(); }
+    }
+
+    /** A fixed-trace mod throwable whose getCause() answers a fixed-trace cause and counts its calls. */
+    static final class CauseEx extends RuntimeException {
+        final RuntimeException inner = new RuntimeException("inner");
+        CauseEx() { super("outer"); setStackTrace(FIXED.clone()); inner.setStackTrace(FIXED.clone()); }
+        @Override public synchronized Throwable getCause() { calls++; return inner; }
+    }
+
+    static String run() throws ReflectiveOperationException {
+        @BODY@
+    }
+
+    static String summary(String out) {
+        return CASE + " calls=" + calls + " fixed=" + out.contains("x.Fixed.frame");
+    }
+
+    public static void main(String[] args) throws ReflectiveOperationException {
+        System.out.print(summary(run()));
+    }
+
+    public void onInitialize() {
+        String out = null;
+        try {
+            out = run();
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("reflective call threw: " + e, e);
+        } finally {
+            if (@VOID@ && (!sw.toString().isEmpty() || b.size() != 0)) throw new IllegalStateException("counted print wrote output");
+            if (calls != DECAF_CALLS) throw new IllegalStateException("override-ran calls=" + calls);
+        }
+        if (EXACT && !JDK.equals(summary(out))) throw new IllegalStateException("differs from JDK 25: " + summary(out));
+    }
+} // end"#
+                .replace("@CASE@", case)
+                .replace("@JDK@", jdk_line)
+                .replace("@CALLS@", &decaf_calls.to_string())
+                .replace("@VOID@", &void.to_string())
+                .replace("@EXACT@", if member.is_none() { "true" } else { "false" })
+                .replace("@BODY@", body),
+        );
+        override_cp[0] = jar.clone();
+        let oracle = Command::new("java")
+            .args(["-cp"])
+            .arg(std::env::join_paths(&override_cp).unwrap())
+            .arg("probe.OverrideProbe")
+            .output()
+            .unwrap();
+        assert!(
+            oracle.status.success(),
+            "JDK oracle run ({case}) failed: {}",
+            String::from_utf8_lossy(&oracle.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&oracle.stdout),
+            jdk_line,
+            "the plain JDK 25 must give the recorded answer for {case}"
+        );
+        let hs = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        let failed = hs["failed"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !failed.iter().any(|f| f
+                .as_str()
+                .is_some_and(|f| f.contains("override-ran") || f.contains("differs from JDK"))),
+            "{case}: the guard must not call the mod's override (JDK: {jdk_line}): {hs}"
+        );
+        let counts = hotspot_counts(&hs);
+        match member {
+            Some(member) => {
+                assert!(
+                    counts.len() == 1 && counts[0].1 == 1 && counts[0].0.contains(member),
+                    "{case}: expected only {member}: {counts:?}\nhs={hs}"
+                );
+                assert!(
+                    failed.is_empty() || (!void && trace_reader_refusal(&failed, &counts[0].0)),
+                    "{case}: unexpected failure: {failed:?}"
+                );
+            }
+            None => {
+                assert_eq!(
+                    failed,
+                    Vec::<Value>::new(),
+                    "{case} must answer as JDK 25 does: {hs}"
+                );
+                assert!(
+                    counts.is_empty(),
+                    "{case} is exact and must cost zero counts: {counts:?}\nhs={hs}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn codecs_r5_overridden_method_reference_observations() {
+    let s = surface();
+    let tag = "codecs-r5-observations";
+    let Some((facts, run_cp, libs)) = stack_probe_surface(tag) else {
+        return;
+    };
+    let mut mismatches = Vec::new();
+    for (case, expected, count, both) in [
+        (
+            "bulkHidden",
+            "java.lang.StackStreamFactory$StackFrameTraverser",
+            "java/lang/StackWalker#walk",
+            false,
+        ),
+        (
+            "bulkClasses",
+            "java.lang.StackStreamFactory$StackFrameTraverser",
+            "java/lang/StackWalker#walk",
+            false,
+        ),
+        (
+            "bulkDiscard",
+            "java.lang.StackStreamFactory$StackFrameTraverser",
+            "java/lang/StackWalker#walk",
+            false,
+        ),
+        (
+            "bulkFirst",
+            "probe.StackObservation$HiddenAction",
+            "",
+            false,
+        ),
+        (
+            "bulkClassesFirst",
+            "probe.StackObservation$HiddenAction",
+            "",
+            false,
+        ),
+        (
+            "bulkUnordered",
+            "wrapping adapter",
+            "java/lang/StackWalker#walk",
+            false,
+        ),
+        ("bulkFiltered", "wrapping adapter", "", false),
+        (
+            "bulkFilteredSink",
+            "java.util.stream.ReferencePipeline$2$1",
+            "",
+            false,
+        ),
+        (
+            "bulkInnerFiltered",
+            "java.lang.StackStreamFactory$StackFrameTraverser",
+            "java/lang/StackWalker#walk",
+            false,
+        ),
+        ("bulkPlain", "wrapping adapter", "", false),
+        (
+            "nestedFilteredDeep",
+            "java.util.stream.AbstractPipeline",
+            "java/lang/StackWalker#walk",
+            false,
+        ),
+        (
+            "splitCaller",
+            "java.lang.StackStreamFactory$StackFrameTraverser",
+            "java/lang/StackWalker#getCallerClass",
+            false,
+        ),
+        (
+            "splitFull",
+            "java.lang.StackStreamFactory$StackFrameTraverser",
+            "java/lang/StackWalker#walk",
+            false,
+        ),
+        (
+            "splitClasses",
+            "java.lang.StackStreamFactory$StackFrameTraverser",
+            "java/lang/StackWalker#walk",
+            false,
+        ),
+        ("splitFirst", "probe.StackObservation", "", false),
+        (
+            "splitRemainingCaller",
+            "java.lang.StackStreamFactory$StackFrameTraverser",
+            "",
+            false,
+        ),
+        (
+            "splitDeep",
+            "probe.StackObservation",
+            "java/lang/StackWalker#walk",
+            false,
+        ),
+        (
+            "plainSplit",
+            "java.util.stream.StreamSpliterators$WrappingSpliterator",
+            "",
+            false,
+        ),
+        (
+            "runtimeClassIndex",
+            "java.lang.IllegalAccessException",
+            "",
+            false,
+        ),
+        (
+            "runtimeFullIndex",
+            "java.lang.IllegalAccessException",
+            "",
+            false,
+        ),
+        (
+            "equalArray",
+            "refilled",
+            "ExceptionUtils#getRootCauseStackTrace(",
+            true,
+        ),
+        (
+            "equalList",
+            "refilled",
+            "ExceptionUtils#getRootCauseStackTraceList(",
+            true,
+        ),
+        (
+            "equalPrint",
+            "refilled",
+            "ExceptionUtils#printRootCauseStackTrace(",
+            true,
+        ),
+        ("equalJdk", "fixed", "", false),
+        ("plainRootArray", "fixed", "", true),
+        ("plainRootList", "fixed", "", true),
+        ("plainRootPrint", "fixed", "", true),
+        (
+            "nestedCaller",
+            "java.lang.StackStreamFactory$StackFrameTraverser",
+            "",
+            true,
+        ),
+        ("nestedWalk", "forEachRemaining", "", true),
+        (
+            "nestedClasses",
+            "java.lang.StackStreamFactory$StackFrameTraverser",
+            "",
+            true,
+        ),
+        ("nestedFirst", "probe.StackObservation", "", true),
+        (
+            "nestedFiltered",
+            "java.util.stream.ForEachOps$ForEachOp$OfRef",
+            "",
+            false,
+        ),
+        (
+            "ordinaryStream",
+            "java.util.stream.ForEachOps$ForEachOp$OfRef",
+            "",
+            false,
+        ),
+        (
+            "nestedDeep",
+            "java.util.stream.ReferencePipeline$Head",
+            "java/lang/StackWalker#walk",
+            true,
+        ),
+        (
+            "reasonUri",
+            "added",
+            "#printStackTrace(Ljava/io/PrintWriter;)V",
+            false,
+        ),
+        (
+            "reasonPath",
+            "added",
+            "#printStackTrace(Ljava/io/PrintWriter;)V",
+            false,
+        ),
+        ("reflectCaller", "probe.StackObservation$Reader", "", false),
+        (
+            "reflectClassIndex",
+            "java.lang.UnsupportedOperationException",
+            "",
+            false,
+        ),
+        (
+            "reflectIndex",
+            "2",
+            "java/lang/reflect/Method#invoke",
+            false,
+        ),
+        (
+            "reason",
+            "added",
+            "#printStackTrace(Ljava/io/PrintWriter;)V",
+            false,
+        ),
+        (
+            "reasonLibrary",
+            "added",
+            "ExceptionUtils#getStackTrace(",
+            false,
+        ),
+        (
+            "reasonReflect",
+            "added",
+            "java/lang/reflect/Method#invoke",
+            false,
+        ),
+        ("plainFile", "fixed", "", false),
+        ("caller", "probe.StackObservation$Reader", "", true),
+        ("walk", "read", "", true),
+        ("classes", "probe.StackObservation$Reader", "", true),
+        ("each", "read", "", true),
+        ("eachClasses", "probe.StackObservation$Reader", "", true),
+        ("hidden", "proxy", "java/lang/StackWalker#walk", true),
+        ("index", "2", "#getByteCodeIndex()I", false),
+        ("savedIndex", "2", "#getByteCodeIndex()I", false),
+        ("classIndex", "unsupported", "", false),
+        (
+            "header",
+            "added",
+            "#printStackTrace(Ljava/io/PrintWriter;)V",
+            false,
+        ),
+        ("library", "added", "ExceptionUtils#getStackTrace(", false),
+        (
+            "message",
+            "added",
+            "#printStackTrace(Ljava/io/PrintWriter;)V",
+            false,
+        ),
+        (
+            "localized",
+            "added",
+            "#printStackTrace(Ljava/io/PrintWriter;)V",
+            false,
+        ),
+        ("print", "override", "ExceptionUtils#getStackTrace(", false),
+        (
+            "sink",
+            "added",
+            "#printStackTrace(Ljava/io/PrintWriter;)V",
+            false,
+        ),
+        ("fixed", "fixed", "", false),
+        ("fixedStream", "fixed", "", false),
+        ("fixedReader", "fixed", "", false),
+        (
+            "benignMessage",
+            "benign",
+            "#printStackTrace(Ljava/io/PrintWriter;)V",
+            false,
+        ),
+        // These destinations are safe on the JDK, but we have no constructor
+        // record for a method reference or an explicit charset overload.
+        (
+            "factoryWriter",
+            "fixed",
+            "#printStackTrace(Ljava/io/PrintWriter;)V",
+            false,
+        ),
+        (
+            "utfStream",
+            "fixed",
+            "#printStackTrace(Ljava/io/PrintStream;)V",
+            false,
+        ),
+    ] {
+        for bound in [true, false].into_iter().take(if both { 2 } else { 1 }) {
+            let count = if !bound && case.starts_with("equal") {
+                "java/lang/reflect/Method#invoke"
+            } else {
+                count
+            };
+            // A one-visit entrypoint checks cold multiplicity independently.
+            // Repeat with two visits only when the first can actually return.
+            let first = if count.is_empty() && !case.starts_with("bulk") {
+                2
+            } else {
+                1
+            };
+            for visits in first..=2 {
+                let id = format!("observation_{}_{bound}_{visits}", case.to_lowercase());
+                let jar = build_mod_jar_with_cp(
+                    &s.dir.join(tag),
+                    &id,
+                    &libs,
+                    "fabric",
+                    "probe/StackObservation.java",
+                    &include_str!("fixtures/StackObservation.java")
+                        .replace("@CASE@", case)
+                        .replace("@EXPECTED@", expected)
+                        .replace("@BOUND@", &bound.to_string())
+                        .replace("@VISITS@", &visits.to_string())
+                        .replace("@COUNT@", &(!count.is_empty()).to_string()),
+                );
+                let cp = std::env::join_paths(std::iter::once(&jar).chain(&libs)).unwrap();
+                let oracle = Command::new("java")
+                    .arg("-cp")
+                    .arg(cp)
+                    .arg("probe.StackObservation")
+                    .output()
+                    .unwrap();
+                assert!(
+                    oracle.status.success(),
+                    "{id}: {}",
+                    String::from_utf8_lossy(&oracle.stderr)
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&oracle.stdout),
+                    format!("{expected}|{expected}"),
+                    "JDK 25 {id}"
+                );
+                let hs = run_hotspot_full(
+                    s,
+                    "main",
+                    &facts,
+                    &run_cp,
+                    "-Ddecaf.rewrite.cache=off",
+                    &jar,
+                );
+                let counts = hotspot_counts(&hs);
+                let failed = hs["failed"].as_array().unwrap();
+                let refuses = counts.len() == 1 && trace_reader_refusal(failed, &counts[0].0);
+                let ok = if count.is_empty() {
+                    counts.is_empty() && failed.is_empty()
+                } else {
+                    let output_ok = if matches!(
+                        case,
+                        "reflectIndex"
+                            | "bulkHidden"
+                            | "bulkClasses"
+                            | "bulkUnordered"
+                            | "bulkInnerFiltered"
+                            | "nestedFilteredDeep"
+                    ) {
+                        refuses
+                    } else {
+                        failed.is_empty()
+                            || (matches!(
+                                case,
+                                "hidden"
+                                    | "library"
+                                    | "print"
+                                    | "reasonLibrary"
+                                    | "nestedDeep"
+                                    | "equalArray"
+                                    | "equalList"
+                                    | "splitCaller"
+                                    | "splitFull"
+                                    | "splitClasses"
+                                    | "splitDeep"
+                            ) && refuses)
+                    };
+                    counts.len() == 1
+                        && counts[0].0.contains(count)
+                        && counts[0].1 == visits
+                        && output_ok
+                };
+                if !ok {
+                    mismatches.push(format!(
+                        "{id} JDK={expected} counts={counts:?} failed={failed:?}"
+                    ));
+                }
+                if !ok || refuses {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }

@@ -453,16 +453,36 @@ def stages(jar, loader):
     return ["main", "server", "client"]
 
 
+# The VM prints a varying identity hash after a loader name in linkage errors.
+# Restrict normalization to that diagnostic. Other name@value strings can be
+# module versions or mod data, even when the suffix happens to be hexadecimal.
+IDENTITY_HASH = re.compile(r"\b(loader (?:'[^']+'|[\w.$]+) )@[0-9a-f]{1,8}\b")
+
+
 def summarize(samples):
     first = samples[0].copy()
     snapshots = [{k: v for k, v in sample.items() if k not in ("peak_rss_kib", "timings_ms")}
                  for sample in samples]
+
+    def sample_stop(stop):
+        # Only failure text varies for this reason. Registrations, events and
+        # counted member names can legitimately contain strings like Foo@1.
+        def mask(text):
+            return IDENTITY_HASH.sub(r"\1@<identity-hash>", text) if text else text
+
+        clean = stop.copy()
+        for key in ("message", "detail"):
+            clean[key] = mask(stop.get(key))
+        if "causes" in stop:
+            clean["causes"] = [mask(cause) for cause in stop["causes"]]
+        return stop_identity(clean)
+
     def identity(snapshot):
         if not snapshot["stops"]:
             return snapshot
         # Raw details repeat in reason and the phase failure strings. Preserve
         # them for triage, but compare the same normalized stops on every axis.
-        return dict(snapshot, reason=None, stops=[stop_identity(s) for s in snapshot["stops"]],
+        return dict(snapshot, reason=None, stops=[sample_stop(s) for s in snapshot["stops"]],
                     phases=[{k: v for k, v in p.items() if k != "failures"} for p in snapshot["phases"]])
     if any(identity(s) != identity(snapshots[0]) for s in snapshots[1:]):
         first["sample_variants"] = snapshots

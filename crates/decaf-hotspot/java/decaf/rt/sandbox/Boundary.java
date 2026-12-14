@@ -24,7 +24,9 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -44,8 +46,9 @@ public final class Boundary {
         static final MethodHandle EXACT_RECEIVER;
         static final MethodHandle RECEIVER_TARGET;
         static final MethodHandle REFLECTION_PASSES;
+        static final MethodHandle CLASS_REFLECTION_PASSES;
+        static final MethodHandle NO_UNVERIFIED_HIDDEN;
         static final MethodHandle RUNS_DIRECT;
-        static final MethodHandle NOT_MIXIN_SERVICE_CLASS;
 
         static {
             try {
@@ -58,9 +61,11 @@ public final class Boundary {
                         MethodType.methodType(MethodHandle.class, Object.class));
                 REFLECTION_PASSES = lookup.findVirtual(Site.class, "reflectionPasses",
                         MethodType.methodType(boolean.class, Member.class, Object.class));
+                CLASS_REFLECTION_PASSES = lookup.findStatic(Boundary.class, "classReflectionPasses",
+                        MethodType.methodType(boolean.class, String.class, Class.class));
+                NO_UNVERIFIED_HIDDEN = lookup.findStatic(Boundary.class, "noUnverifiedHidden",
+                        MethodType.methodType(boolean.class));
                 RUNS_DIRECT = lookup.findVirtual(Site.class, "runsDirect",
-                        MethodType.methodType(boolean.class, Object.class));
-                NOT_MIXIN_SERVICE_CLASS = lookup.findStatic(Boundary.class, "notMixinServiceClass",
                         MethodType.methodType(boolean.class, Object.class));
             } catch (ReflectiveOperationException e) {
                 throw new ExceptionInInitializerError(e);
@@ -581,10 +586,6 @@ public final class Boundary {
                 && value.getClass().getName().equals("decaf.rt.mixin.impl.Log");
     }
 
-    private static boolean notMixinServiceClass(Object receiver) {
-        return !isMixinServiceClass(receiver);
-    }
-
     /** Whether the runtime declares {@code type}: {@code decaf/...}, or the Mixin service under Fabric's name. */
     private static boolean runtimeDeclared(Class<?> type) {
         type = DecafNames.element(type);
@@ -594,6 +595,550 @@ public final class Boundary {
 
     private static boolean sameReceiverClass(Class<?> expected, Object receiver) {
         return receiver != null && receiver.getClass() == expected;
+    }
+
+    private static boolean classReflectionPasses(String name, Class<?> target) {
+        if (target == null) return true;
+        if (!Policy.serviceClassExact(name) && isMixinServiceClass(target)) return false;
+        return !Policy.hiddenClassShape(name) || !target.isHidden()
+                || !decaf.rt.DfuCodecs.isUnverifiedHiddenClass(target);
+    }
+
+    private static boolean noUnverifiedHidden() {
+        return !decaf.rt.DfuCodecs.hasUnverifiedHiddenClasses();
+    }
+
+    private static boolean isBoundaryGlueFrame(String className) {
+        return className.equals("decaf.rt.sandbox.Boundary")
+                || className.startsWith("decaf.rt.sandbox.Boundary$")
+                || className.startsWith("java.lang.invoke.");
+    }
+
+    /**
+     * Private walker for the {@code StackWalker#getCallerClass} guard: default options plus
+     * {@code RETAIN_CLASS_REFERENCE}, so reflection, method-handle and hidden frames are already
+     * gone, as they are from the JDK's own {@code getCallerClass} answer.
+     */
+    private static final StackWalker CALLER_WALKER =
+            StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+
+    /**
+     * The class {@code getCallerClass} answers for the mod frame that called it: past this guard's
+     * own frames, the first frame is the mod's (the method that called {@code getCallerClass}),
+     * and the next frame that is not Boundary dispatch is its caller. A frame the guard can't
+     * stand behind gives {@code null}, which counts:
+     * <ul>
+     * <li>no such frame;
+     * <li>the mod frame is one of the rewrite's method-reference forwarders: in the game the
+     *     lambda proxy (a hidden frame) calls {@code getCallerClass}, so the real answer is one
+     *     frame further out (as in {@link MojangLogging}).
+     * </ul>
+     * A {@code decaf.} answer (an entrypoint called by the launcher) counts at the call site.
+     */
+    private static Class<?> callerOfGuardedSite(java.util.stream.Stream<StackWalker.StackFrame> frames) {
+        WalkPath path = new WalkPath(frames);
+        var it = path.frames.iterator();
+        StackWalker.StackFrame site = null;
+        while (it.hasNext()) {
+            StackWalker.StackFrame f = it.next();
+            if (!isBoundaryGlueFrame(f.getClassName())) {
+                site = f;
+                break;
+            }
+        }
+        if (site == null || isForwarder(site)) return null;
+        while (it.hasNext()) {
+            StackWalker.StackFrame caller = it.next();
+            // The virtual target can be a mod override. Its caller is the
+            // method applying the reference, even on the first dispatch.
+            // Reflection can also leave Boundary dispatch between the target
+            // and the mod method that invoked it.
+            if (isBoundaryGlueFrame(caller.getClassName())) continue;
+            if (path.uncertain.contains(caller)) return null;
+            if (path.injected.contains(caller) || isForwarder(caller)) continue;
+            return caller.getDeclaringClass();
+        }
+        return null;
+    }
+
+    /**
+     * M-stack: whether a trace a mod is about to observe holds any {@code decaf.} frame. Every
+     * one counts, the launcher tail included ({@code decaf.rt.fabric.Entrypoints},
+     * {@code decaf.rt.Driver}, {@code decaf.rt.neoforge.Lifecycle}): in the game that tail is the
+     * loader's and the game's frames, which Decaf can't give, and it doesn't fake them. Review r5
+     * (item 2): the tail used to be trimmed off first, so a trace taken in an entrypoint passed
+     * with Decaf's launcher frames in it.
+     */
+    private static boolean hasDecafRuntimeFrame(StackTraceElement[] trace) {
+        if (trace == null || trace.length == 0) return false;
+        for (int i = 0; i < trace.length; i++) {
+            StackTraceElement el = trace[i];
+            if (el != null && (el.getClassName().startsWith("decaf.") || isForwarderMethod(el.getMethodName()))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isForwarderMethod(String name) {
+        return name != null && name.startsWith(Rewrite.FORWARDER_PREFIX);
+    }
+
+    // Rewrite skips occupied names. An ordinary user method with the same
+    // prefix is still visible. Both callers use a private retaining walker.
+    private static boolean isForwarder(StackWalker.StackFrame frame) {
+        if (!isForwarderMethod(frame.getMethodName())) return false;
+        try {
+            Method m = frame.getDeclaringClass().getDeclaredMethod(
+                    frame.getMethodName(), frame.getMethodType().parameterArray());
+            return m.isSynthetic() && Modifier.isStatic(m.getModifiers());
+        } catch (ReflectiveOperationException | LinkageError | SecurityException unavailable) {
+            // Do not guess when another method's signature cannot be resolved.
+            throw new UnknownFrame();
+        }
+    }
+
+    private static final class UnknownFrame extends RuntimeException {}
+
+    /**
+     * JDK 25 invokes a sequential stream head's forEach action straight from
+     * StackFrameTraverser.forEachRemaining. Our extra filter introduces two
+     * accept calls there. Recognise them only on a guarded traversal, never
+     * on an ordinary stream or on a filter the mod added. The physical JDK
+     * traverser frame is still present, with the mod walker's own options.
+     */
+    private static final class WalkPath {
+        private static final String TRAVERSER = "java.lang.StackStreamFactory$StackFrameTraverser";
+        final List<StackWalker.StackFrame> frames;
+        final Set<StackWalker.StackFrame> injected = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        final Set<StackWalker.StackFrame> uncertain = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+
+        WalkPath(java.util.stream.Stream<StackWalker.StackFrame> stream) {
+            frames = stream.toList();
+            // A filtered spliterator can fill its buffer and return from
+            // StackFrameTraverser.tryAdvance *before* invoking the action.
+            // There is then no original caller frame to expose. Charge a
+            // nested observation only when it actually reaches that wrapper
+            // under our active walk. Ordinary stream traversals stay visible.
+            boolean guarded = false;
+            for (int i = frames.size() - 1; i >= 0; i--) {
+                if (i > 0 && at(i, TRAVERSER, "consumeFrames")
+                        && frames.get(i - 1).getDeclaringClass() == WalkFrames.class) guarded = true;
+                if (guarded && frames.get(i).getClassName().startsWith("java.util.stream.StreamSpliterators$")) {
+                    uncertain.add(frames.get(i));
+                }
+            }
+            for (int i = 2; i < frames.size(); i++) {
+                if (!at(i, TRAVERSER, "forEachRemaining") && !at(i, TRAVERSER, "tryAdvance")) continue;
+                int end = i + 1;
+                while (end < frames.size() && !at(end, TRAVERSER, "consumeFrames")) end++;
+                if (end == frames.size() || frames.get(end - 1).getDeclaringClass() != WalkFrames.class) continue;
+                if (!at(i - 1, "java.util.stream.ReferencePipeline$2$1", "accept")) {
+                    // A different pipeline shape cannot be attributed safely.
+                    for (int j = i - 1; j >= 0 && isStream(j); j--) uncertain.add(frames.get(j));
+                    continue;
+                }
+                injected.add(frames.get(i - 1));
+                if (at(i, TRAVERSER, "forEachRemaining")
+                        && at(i - 2, "java.util.stream.ForEachOps$ForEachOp$OfRef", "accept")) {
+                    injected.add(frames.get(i - 2));
+                }
+                // Spliterator.forEachRemaining can use consumer::accept
+                // instead of a terminal sink. Both paths have the additional
+                // filtered pipeline below the traverser.
+                for (int j = i + 1; j < end && isStream(j); j++) uncertain.add(frames.get(j));
+            }
+        }
+
+        private boolean at(int i, String cls, String method) {
+            var f = frames.get(i);
+            return f.getClassName().equals(cls) && f.getMethodName().equals(method);
+        }
+
+        private boolean isStream(int i) {
+            return frames.get(i).getClassName().startsWith("java.util.stream.");
+        }
+    }
+
+    /**
+     * Virtual dispatch can run a mod override directly under a forwarder, without
+     * a Boundary frame in between. Align application and stream frames with a
+     * private walk retaining method information even for DROP_METHOD_INFO.
+     * Hidden proxies and reflection frames do not advance the cursor. Return the
+     * mod's own frames, preserving its access restrictions and stream lifetime.
+     */
+    private static final class WalkFrames implements java.util.function.Predicate<StackWalker.StackFrame> {
+        private final boolean hideDecaf;
+        private final WalkPath path;
+        private final java.util.Iterator<StackWalker.StackFrame> application;
+        private StackWalker.StackFrame pending;
+        private boolean leading = true;
+        private boolean afterForwarder;
+        boolean counts;
+
+        WalkFrames(boolean hideDecaf) {
+            this.hideDecaf = hideDecaf;
+            path = CALLER_WALKER.walk(WalkPath::new);
+            application = path.frames.stream().filter(f -> aligned(f.getClassName())).iterator();
+        }
+
+        // The lambda immediately above consumeFrames marks *our* traversal.
+        Object walk(StackWalker walker, java.util.function.Function<
+                java.util.stream.Stream<StackWalker.StackFrame>, Object> fn) {
+            return walker.walk(stream -> fn.apply(stream.filter(this)));
+        }
+
+        private static boolean aligned(String cls) {
+            return cls.indexOf('/') < 0 && !cls.startsWith("decaf.")
+                    && (cls.startsWith("java.util.stream.") || !Policy.jdk(cls.replace('.', '/')));
+        }
+
+        private StackWalker.StackFrame peekApplication() {
+            if (pending == null && application.hasNext()) pending = application.next();
+            return pending;
+        }
+
+        @Override
+        public boolean test(StackWalker.StackFrame f) {
+            String cls = f.getClassName();
+            if (leading && isBoundaryGlueFrame(cls)) return false;
+            leading = false;
+            if (cls.startsWith("decaf.")) {
+                counts = true;
+                return !hideDecaf;
+            }
+            // A visible proxy following a forwarder belongs to rewritten code.
+            // Hidden method-handle frames can also precede the forwarder when
+            // the target was selected virtually.
+            if ((afterForwarder && cls.indexOf('/') >= 0) || cls.startsWith("java.lang.invoke.")) counts = true;
+            afterForwarder = false;
+            if (cls.startsWith("java.util.stream.StreamSpliterators$WrappingSpliterator$$Lambda/")) {
+                // JDK 25 bulk traversal wraps consumer::accept. A hidden
+                // adapter directly above our filter may be ours alone, or
+                // also present in the original stream (unordered adds a
+                // stage with no sink frame). Don't drop it or trust it.
+                // The private walker omits it, so only peek at the sink.
+                StackWalker.StackFrame sink = peekApplication();
+                if (sink == null || path.injected.contains(sink)) counts = true;
+                return true;
+            }
+            if (!aligned(cls)) return true;
+            StackWalker.StackFrame original = peekApplication();
+            pending = null;
+            if (original == null || !cls.equals(original.getClassName())) {
+                counts = true;
+                return !hideDecaf;
+            }
+            if (path.injected.contains(original)) return false;
+            if (path.uncertain.contains(original)) counts = true;
+            try {
+                if (isForwarder(original)) {
+                    afterForwarder = true;
+                    return false;
+                }
+            } catch (UnknownFrame unavailable) {
+                counts = true;
+                return !hideDecaf;
+            }
+            return true;
+        }
+    }
+
+    private static boolean reasonOwner(Class<?> type) {
+        return type == java.nio.file.FileSystemException.class || type == java.net.URISyntaxException.class
+                || type == java.nio.file.InvalidPathException.class;
+    }
+
+    private static boolean reasonFormatter(Class<?> type) {
+        return java.nio.file.FileSystemException.class.isAssignableFrom(type)
+                || java.net.URISyntaxException.class.isAssignableFrom(type)
+                || java.nio.file.InvalidPathException.class.isAssignableFrom(type);
+    }
+
+    /**
+     * The guard must never call mod accessors to predict the JDK's private
+     * trace. Even with plain accessors, a mod's formatting callback can change
+     * the chain between printing the header and enumerating suppressed errors.
+     * Check declarations through the full hierarchy before reading the chain.
+     * An inherited JDK formatter can also call a mod override indirectly.
+     */
+    private static final ClassValue<Boolean> TRACE_OVERRIDDEN = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            try {
+                for (Class<?> c = type; c != null && c != Throwable.class; c = c.getSuperclass()) {
+                    for (Method m : c.getDeclaredMethods()) {
+                        if (m.getParameterCount() == 0 && switch (m.getName()) {
+                            case "getStackTrace", "toString", "getLocalizedMessage" -> true;
+                            case "getCause" -> c != java.lang.reflect.InvocationTargetException.class;
+                            // These JDK message implementations call getReason
+                            // virtually. Allow the original declaration only.
+                            case "getReason" -> reasonFormatter(type) && !reasonOwner(c);
+                            case "getMessage" -> !reasonOwner(c) && c != NullPointerException.class;
+                            default -> false;
+                        }) return Boolean.TRUE;
+                        if (m.getName().equals("printStackTrace") && m.getParameterCount() == 1
+                                && (m.getParameterTypes()[0] == PrintStream.class
+                                    || m.getParameterTypes()[0] == java.io.PrintWriter.class)) return Boolean.TRUE;
+                    }
+                }
+                return Boolean.FALSE;
+            } catch (LinkageError | SecurityException e) {
+                return Boolean.TRUE;
+            }
+        }
+    };
+
+    /**
+     * M-stack verdict for a throwable a mod hands to {@code printStackTrace} or a stack-trace
+     * reader: true (count) if the throwable, its causes or its suppressed throwables (the ones
+     * the JDK prints) hold a Decaf frame or can run mod code during inspection
+     * or formatting. Suppression is read through the final getSuppressed method.
+     */
+    private static boolean printedTraceCounts(Throwable root) {
+        if (root == null) return false;
+        IdentityHashMap<Throwable, Boolean> seen = new IdentityHashMap<>();
+        Deque<Throwable> queue = new ArrayDeque<>();
+        queue.add(root);
+        while (!queue.isEmpty()) {
+            Throwable cur = queue.poll();
+            if (cur == null || seen.put(cur, Boolean.TRUE) != null) continue;
+            if (TRACE_OVERRIDDEN.get(cur.getClass())) return true;
+            if (hasDecafRuntimeFrame(cur.getStackTrace())) return true;
+            Throwable cause = cur.getCause();
+            if (cause != null) queue.add(cause);
+            for (Throwable suppressed : cur.getSuppressed()) {
+                if (suppressed != null) queue.add(suppressed);
+            }
+        }
+        return false;
+    }
+
+    // A plain PrintWriter can wrap a mod Writer whose first write changes the
+    // suppressed chain. Only register exact JDK pairs observed at construction.
+    // Both key types inherit Object equality and the weak set retains no sink.
+    private static final Set<Object> MEMORY_PRINTERS =
+            java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+
+    public static synchronized void memoryPrinter(Object printer, Object sink) {
+        if (sink == null) return;
+        if ((printer.getClass() == java.io.PrintWriter.class && sink.getClass() == java.io.StringWriter.class)
+                || (printer.getClass() == PrintStream.class && sink.getClass() == java.io.ByteArrayOutputStream.class)) {
+            MEMORY_PRINTERS.add(printer);
+        }
+    }
+
+    private static synchronized boolean unknownPrinter(Object arg) {
+        if (!(arg instanceof java.io.PrintWriter || arg instanceof PrintStream)) return false;
+        return (arg.getClass() != java.io.PrintWriter.class && arg.getClass() != PrintStream.class)
+                || !MEMORY_PRINTERS.contains(arg);
+    }
+
+    // Commons builds the root-cause list with ArrayList.contains. A cause's
+    // equals can replace its trace after our check. JDK printing uses identity,
+    // as do our own checks. Inspect this hook only on the Commons cause path,
+    // after printedTraceCounts has verified the accessors for the whole graph.
+    private static boolean customCauseEquality(Throwable root) {
+        var seen = new IdentityHashMap<Throwable, Boolean>();
+        try {
+            for (Throwable t = root.getCause(); t != null && seen.put(t, true) == null; t = t.getCause()) {
+                if (t.getClass().getMethod("equals", Object.class).getDeclaringClass() != Object.class) return true;
+            }
+            return false;
+        } catch (ReflectiveOperationException | LinkageError | SecurityException unavailable) {
+            return true;
+        }
+    }
+
+    private static boolean traceReaderCounts(String method, Object[] args, int fromIndex) {
+        boolean rootCause = switch (method) {
+            case "getRootCauseStackTrace", "getRootCauseStackTraceList", "printRootCauseStackTrace" -> true;
+            default -> false;
+        };
+        if (args == null) return false;
+        for (int i = fromIndex; i < args.length; i++) {
+            if (unknownPrinter(args[i]) || (args[i] instanceof Throwable t
+                    && (printedTraceCounts(t) || (rootCause && customCauseEquality(t))))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * B1″(b): whether any argument (starting at {@code fromIndex}) directly or transitively
+     * references an unverified Decaf hidden class (either as a {@link Class} or an instance).
+     * Only does any work when {@link decaf.rt.DfuCodecs#hasUnverifiedHiddenClasses()} is
+     * {@code true}, so a session that never built an unverified hidden class pays nothing.
+     *
+     * <p>A receiver ({@code receiverIndex}, or -1 for a static call) is not walked the way an
+     * argument is: it only counts when its own class is an unverified hidden class or it is a
+     * type carrier ({@link java.lang.reflect.Type}, or Gson's/Guava's {@code TypeToken}). Walking
+     * a {@code Gson} receiver's internals would find its unmodifiable factory list and count
+     * every call, and a receiver can only have absorbed a hidden class through an earlier guarded
+     * call, which was already counted (and returned a placeholder instead of running).
+     *
+     * <p>The walk itself fails closed and never runs foreign code. It reads fields reflectively
+     * and iterates only JDK containers whose iteration is pure ({@link #PURE_JDK_CONTAINERS});
+     * any other JDK container, a field it cannot open, or a graph past the depth or size budget
+     * counts the call, because "no hidden class found" would then be a guess.
+     */
+    private static boolean argsContainUnverifiedHidden(Object[] args, int fromIndex, int receiverIndex) {
+        if (!decaf.rt.DfuCodecs.hasUnverifiedHiddenClasses() || args == null) return false;
+        IdentityHashMap<Object, Boolean> seen = new IdentityHashMap<>();
+        for (int i = fromIndex; i < args.length; i++) {
+            Object arg = args[i];
+            if (i == receiverIndex && arg != null && !typeCarrier(arg)) {
+                Class<?> cls = arg.getClass();
+                if (cls.isHidden() && decaf.rt.DfuCodecs.isUnverifiedHiddenClass(cls)) return true;
+                continue;
+            }
+            if (containsUnverifiedHidden(arg, seen, 0)) return true;
+        }
+        return false;
+    }
+
+    /** A receiver whose state is a type: walking it is how a hidden class would be read. */
+    private static boolean typeCarrier(Object obj) {
+        if (obj instanceof java.lang.reflect.Type) return true;
+        for (Class<?> cur = obj.getClass(); cur != null; cur = cur.getSuperclass()) {
+            String n = cur.getName();
+            if (n.equals("com.google.gson.reflect.TypeToken") || n.equals("com.google.common.reflect.TypeToken")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The walk's budget: past either, the walk counts instead of guessing. */
+    private static final int WALK_MAX_DEPTH = 16, WALK_MAX_OBJECTS = 4096;
+
+    /**
+     * JDK containers whose iteration runs no code but the JDK's own: their iterators read the
+     * backing array or nodes directly. A wrapper or view ({@code Collections.unmodifiableList},
+     * {@code keySet()}, a {@code TreeMap} sub-map, ...) may delegate to a mod's collection, so
+     * it is not here and counts.
+     */
+    private static final Set<String> PURE_JDK_CONTAINERS = Set.of(
+            "java.util.ArrayList", "java.util.LinkedList", "java.util.ArrayDeque",
+            "java.util.HashMap", "java.util.LinkedHashMap", "java.util.TreeMap",
+            "java.util.HashSet", "java.util.LinkedHashSet", "java.util.TreeSet",
+            "java.util.IdentityHashMap", "java.util.Arrays$ArrayList",
+            "java.util.ImmutableCollections$List12", "java.util.ImmutableCollections$ListN",
+            "java.util.ImmutableCollections$Set12", "java.util.ImmutableCollections$SetN",
+            "java.util.ImmutableCollections$Map1", "java.util.ImmutableCollections$MapN",
+            "java.util.Collections$EmptyList", "java.util.Collections$EmptySet",
+            "java.util.Collections$EmptyMap", "java.util.Collections$SingletonList",
+            "java.util.Collections$SingletonSet", "java.util.Collections$SingletonMap",
+            "java.util.concurrent.ConcurrentHashMap", "java.util.concurrent.CopyOnWriteArrayList",
+            "java.util.KeyValueHolder", "java.util.AbstractMap$SimpleEntry",
+            "java.util.AbstractMap$SimpleImmutableEntry");
+
+    private static boolean containsUnverifiedHidden(Object obj, IdentityHashMap<Object, Boolean> seen, int depth) {
+        if (obj == null) return false;
+        if (depth > WALK_MAX_DEPTH || seen.size() > WALK_MAX_OBJECTS) return true;
+        if (obj instanceof Class<?> cls) {
+            return cls.isHidden() && decaf.rt.DfuCodecs.isUnverifiedHiddenClass(cls);
+        }
+        Class<?> cls = obj.getClass();
+        if (cls.isHidden() && decaf.rt.DfuCodecs.isUnverifiedHiddenClass(cls)) {
+            return true;
+        }
+        if (obj instanceof String || obj instanceof Number || obj instanceof Boolean
+                || obj instanceof Character || cls.isEnum()) {
+            return false;
+        }
+        if (seen.put(obj, Boolean.TRUE) != null) return false;
+        if (cls.isArray()) {
+            if (cls.getComponentType().isPrimitive()) return false;
+            for (Object elem : (Object[]) obj) {
+                if (containsUnverifiedHidden(elem, seen, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (cls.getClassLoader() != null) return fieldsContainUnverifiedHidden(obj, cls, seen, depth);
+        // A JDK object: its fields are closed to reflection, so only what the JDK exposes purely.
+        if (obj instanceof java.lang.reflect.ParameterizedType pt) {
+            if (containsUnverifiedHidden(pt.getRawType(), seen, depth + 1)
+                    || containsUnverifiedHidden(pt.getOwnerType(), seen, depth + 1)) {
+                return true;
+            }
+            for (var arg : pt.getActualTypeArguments()) {
+                if (containsUnverifiedHidden(arg, seen, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (obj instanceof java.lang.reflect.GenericArrayType gat) {
+            return containsUnverifiedHidden(gat.getGenericComponentType(), seen, depth + 1);
+        }
+        if (obj instanceof java.lang.reflect.WildcardType wt) {
+            for (var b : wt.getUpperBounds()) {
+                if (containsUnverifiedHidden(b, seen, depth + 1)) return true;
+            }
+            for (var b : wt.getLowerBounds()) {
+                if (containsUnverifiedHidden(b, seen, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (obj instanceof java.lang.reflect.TypeVariable<?>) return false;
+        boolean container = obj instanceof Iterable<?> || obj instanceof Map<?, ?> || obj instanceof Map.Entry<?, ?>
+                || obj instanceof java.util.Optional<?> || obj instanceof java.util.concurrent.atomic.AtomicReference<?>
+                || obj instanceof java.lang.ref.Reference<?>;
+        if (!container) return false; // a JDK leaf (a Writer, a Path, a UUID, ...) holds no mod object
+        if (!PURE_JDK_CONTAINERS.contains(cls.getName())) {
+            if (obj instanceof java.util.Optional<?> opt) return containsUnverifiedHidden(opt.orElse(null), seen, depth + 1);
+            if (obj instanceof java.util.concurrent.atomic.AtomicReference<?> ref) {
+                return containsUnverifiedHidden(ref.get(), seen, depth + 1);
+            }
+            return true; // a wrapper, view or unknown JDK container: count rather than run its iterator
+        }
+        if (obj instanceof Map<?, ?> map) {
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                if (containsUnverifiedHidden(entry.getKey(), seen, depth + 1)
+                        || containsUnverifiedHidden(entry.getValue(), seen, depth + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (obj instanceof Map.Entry<?, ?> entry) {
+            return containsUnverifiedHidden(entry.getKey(), seen, depth + 1)
+                    || containsUnverifiedHidden(entry.getValue(), seen, depth + 1);
+        }
+        for (Object elem : (Iterable<?>) obj) {
+            if (containsUnverifiedHidden(elem, seen, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * A mod or library object: every instance field, read reflectively (no getter, iterator or
+     * {@code toString} of the object runs). A field that will not open counts the call.
+     */
+    private static boolean fieldsContainUnverifiedHidden(Object obj, Class<?> cls,
+            IdentityHashMap<Object, Boolean> seen, int depth) {
+        for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            if (cur.getClassLoader() == null) {
+                // A JDK superclass (AbstractList, Thread, ...): its own fields are closed. Only
+                // the abstract collection bases hold no instance state a subclass could hide in.
+                String n = cur.getName();
+                if (n.startsWith("java.util.Abstract") || n.equals("java.lang.Number")
+                        || n.equals("java.lang.Record") || n.equals("java.lang.Enum")) {
+                    break;
+                }
+                return true;
+            }
+            for (Field f : cur.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) continue;
+                if (!f.trySetAccessible()) return true;
+                try {
+                    if (containsUnverifiedHidden(f.get(obj), seen, depth + 1)) return true;
+                } catch (IllegalAccessException closed) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static final class Site {
@@ -672,12 +1217,13 @@ public final class Boundary {
                 MethodHandle test = Handles.REFLECTION_PASSES.bindTo(this)
                         .asType(MethodType.methodType(boolean.class, type.parameterType(0), Object.class));
                 callSite = new ConstantCallSite(MethodHandles.guardWithTest(test, original.asType(type), slow));
-            } else if (plan == Action.GUARD && kind != 1 && owner.equals("java/lang/Class")
-                    && !name.equals("newInstance")) {
-                // Realpack-r20 (Policy.serviceClassExact): a `Class` member that may differ on
-                // the Mixin service's class runs as written on every other receiver.
-                MethodHandle test = Handles.NOT_MIXIN_SERVICE_CLASS
+            } else if (plan == Action.GUARD && !isStatic && owner.equals("java/lang/Class") && !name.equals("newInstance")) {
+                MethodHandle test = Handles.CLASS_REFLECTION_PASSES.bindTo(name)
                         .asType(MethodType.methodType(boolean.class, type.parameterType(0)));
+                callSite = new ConstantCallSite(MethodHandles.guardWithTest(test, original.asType(type), slow));
+            } else if (plan == Action.GUARD && LibraryPolicy.hiddenOnly(owner, name, desc)
+                    && (isStatic || Modifier.isFinal(type.parameterType(0).getModifiers()))) {
+                MethodHandle test = MethodHandles.dropArguments(Handles.NO_UNVERIFIED_HIDDEN, 0, type.parameterList());
                 callSite = new ConstantCallSite(MethodHandles.guardWithTest(test, original.asType(type), slow));
             } else {
                 callSite = new ConstantCallSite(slow);
@@ -852,9 +1398,63 @@ public final class Boundary {
                                 && target instanceof SystemProperties.OverlayProperties table) {
                             table.skippedMutation();
                         }
-                        // A counted reflective call may be any member: it sets the epoch
-                        // (review round 5: reflection is on no allow-list).
-                        return counted(owner, name, desc, result);
+                        // A reflection reader can also be a class lookup or use caller thread
+                        // state. Argument checks alone do not cover either observation.
+                        if (decision.action == Action.GUARD && decision.member instanceof Method selected) {
+                            String type = internal(selected.getDeclaringClass());
+                            if (LibraryPolicy.library(type)
+                                    && (LibraryPolicy.classLookup(type, selected.getName(), descriptor(selected))
+                                        || (InlineExecutor.inTask() && LibraryPolicy.inlineSensitive(
+                                                type, selected.getName(), descriptor(selected))))) {
+                                return counted(owner, name, desc, result);
+                            }
+                        }
+                        if (decision.action == Action.GUARD
+                                && LibraryPolicy.unverifiedHiddenClassReader(
+                                        internal(member.getDeclaringClass()), member.getName())) {
+                            if (argsContainUnverifiedHidden(args, 1, 1)) {
+                                return counted(owner, name, desc, result);
+                            }
+                        } else if (decision.action == Action.GUARD
+                                && LibraryPolicy.stackTraceReader(
+                                        internal(member.getDeclaringClass()), member.getName())) {
+                            // Method.invoke(target, Object... arguments) keeps the reader's
+                            // arguments in a single array. The static target is ignored.
+                            if (args.length > 2 && args[2] instanceof Object[] actual
+                                    && traceReaderCounts(member.getName(), actual, 0)) {
+                                return counted(owner, name, desc, result);
+                            }
+                        } else if (decision.action == Action.GUARD
+                                && StackWalker.StackFrame.class.isAssignableFrom(member.getDeclaringClass())
+                                && member.getName().equals("getByteCodeIndex")) {
+                            // Method.invoke checks access to the package-private JDK frame
+                            // classes before calling the accessor. Through the public interface
+                            // it wraps the class-only UnsupportedOperationException. Discard a
+                            // successful index, which can describe the rewritten method.
+                            Object ignored = (Object) originalArray.invokeExact(args);
+                            return counted(owner, name, desc, result);
+                        } else if (decision.action == Action.GUARD
+                                && Throwable.class.isAssignableFrom(member.getDeclaringClass())
+                                && (member.getName().equals("getStackTrace")
+                                        || member.getName().equals("printStackTrace"))) {
+                            Object targetObj = args.length > 1 ? args[1] : null;
+                            if (member.getName().equals("printStackTrace")) {
+                                if (targetObj instanceof Throwable t && (printedTraceCounts(t)
+                                        || (args.length > 2 && args[2] instanceof Object[] actual
+                                            && actual.length == 1 && unknownPrinter(actual[0])))) {
+                                    return counted(owner, name, desc, result);
+                                }
+                            } else if (targetObj instanceof Throwable t && hasDecafRuntimeFrame(t.getStackTrace())) {
+                                // Only the JDK's getStackTrace() reaches here: the rule selects by
+                                // the receiver's class, so a mod override is the mod's own method
+                                // and passes. Calling it runs no mod code.
+                                return counted(owner, name, desc, result);
+                            }
+                        } else {
+                            // A counted reflective call may be any member: it sets the epoch
+                            // (review round 5: reflection is on no allow-list).
+                            return counted(owner, name, desc, result);
+                        }
                     }
                     if (formatMember(decision.member)) return invokeFormatter((Method) decision.member, args);
                 }
@@ -993,10 +1593,6 @@ public final class Boundary {
                 if (args[1] instanceof Module other && other != module && !other.isNamed()) {
                     throw Bridge.refuse(owner + "#" + name + desc);
                 }
-            } else if (owner.equals("java/lang/Class") && !name.equals("newInstance") && isMixinServiceClass(receiver)) {
-                // Realpack-r20: what reflection sees of the Mixin service's class beyond its
-                // name and shape (Policy.serviceClassExact) is Decaf's: counted.
-                return counted(owner, name, desc, result);
             } else if (Policy.classLoaderLookup(owner, name)) {
                 // Re-review 2 B3: every loader a mod reaches delegates `decaf.` names to Decaf's
                 // runtime (parent-first, FabricClassLoader), arrays through their element. Knot
@@ -1026,6 +1622,10 @@ public final class Boundary {
             } else if (receiver instanceof Class<?> target && name.equals("newInstance")) {
                 if (action(target, "<init>", "()V") != Action.PASS || shim(target)) {
                     throw Bridge.refuse(internal(target) + "#<init>()V");
+                }
+            } else if (receiver instanceof Class<?> target) {
+                if (!classReflectionPasses(name, target)) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
             } else if (owner.startsWith("java/util/logging/")) {
                 // realpack-r6 NB1 (JulErrors): a handler still holding the JDK's ErrorManager
@@ -1213,6 +1813,94 @@ public final class Boundary {
                 } else if (!Models.isLocalModel(receiver)) {
                     return counted(owner, name, desc, result);
                 }
+            } else if (receiver instanceof StackWalker.StackFrame frame && name.equals("getByteCodeIndex")) {
+                // Preserve DROP_METHOD_INFO's exception. A successful index names
+                // transformed bytecode and cannot be mapped back after the walk.
+                frame.getByteCodeIndex();
+                return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+            } else if (owner.equals("java/lang/StackWalker")) {
+                if (receiver instanceof StackWalker walker) {
+                    if (name.equals("getCallerClass")) {
+                        // Review r5 (B1): delegate, don't reimplement. The JDK's own call throws
+                        // its own UnsupportedOperationException (its message, not ours) when the
+                        // mod's walker lacks RETAIN_CLASS_REFERENCE. Its answer is discarded: from
+                        // here it would name this guard's caller, not the mod's.
+                        walker.getCallerClass();
+                        // The answer is then found on a private walker with default options:
+                        // getCallerClass drops reflection, method-handle and hidden frames
+                        // whatever options the mod's walker has, and so do default options.
+                        Class<?> callerCls;
+                        try {
+                            callerCls = CALLER_WALKER.walk(Boundary::callerOfGuardedSite);
+                        } catch (UnknownFrame unavailable) {
+                            callerCls = null;
+                        }
+                        if (callerCls == null || callerCls.getName().startsWith("decaf.")) {
+                            return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                        }
+                        return callerCls;
+                    } else if (name.equals("walk") && args.length > 1 && args[1] != null) {
+                        @SuppressWarnings("unchecked")
+                        var fn = (java.util.function.Function<
+                                java.util.stream.Stream<StackWalker.StackFrame>, Object>) args[1];
+                        WalkFrames frames = new WalkFrames(false);
+                        boolean normal = false;
+                        try {
+                            Object out = frames.walk(walker, fn);
+                            normal = true;
+                            if (frames.counts) {
+                                return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                            }
+                            return out;
+                        } finally {
+                            if (!normal && frames.counts) {
+                                count(owner, name, desc, operandTier(owner, name, desc, args));
+                            }
+                        }
+                    } else if (name.equals("forEach") && args.length > 1 && args[1] != null) {
+                        @SuppressWarnings("unchecked")
+                        var action = (java.util.function.Consumer<StackWalker.StackFrame>) args[1];
+                        WalkFrames frames = new WalkFrames(true);
+                        boolean normal = false;
+                        try {
+                            frames.walk(walker, stream -> {
+                                stream.forEach(action);
+                                return null;
+                            });
+                            normal = true;
+                            if (frames.counts) {
+                                return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                            }
+                            return null;
+                        } finally {
+                            if (!normal && frames.counts) {
+                                count(owner, name, desc, operandTier(owner, name, desc, args));
+                            }
+                        }
+                    }
+                }
+            } else if (receiver instanceof Throwable t
+                    && (name.equals("getStackTrace") || name.equals("printStackTrace"))) {
+                if (name.equals("printStackTrace")) {
+                    if (printedTraceCounts(t) || (args.length > 1 && unknownPrinter(args[1]))) {
+                        return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                    }
+                } else {
+                    // invokeExact needs the handle's own (Object[])Object type at the call site.
+                    StackTraceElement[] trace = (StackTraceElement[]) (Object) originalArray.invokeExact(args);
+                    if (hasDecafRuntimeFrame(trace)) {
+                        return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                    }
+                    return trace;
+                }
+            } else if (LibraryPolicy.stackTraceReader(owner, name)) {
+                if (traceReaderCounts(name, args, isStatic ? 0 : 1)) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
+            } else if (LibraryPolicy.unverifiedHiddenClassReader(owner, name)) {
+                if (argsContainUnverifiedHidden(args, 0, isStatic ? -1 : 0)) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
             }
             Object answer = (Object) originalArray.invokeExact(args);
             // calls-r4 ruling 1: every name-to-class route (ClassLoader#loadClass and find*,
@@ -1244,7 +1932,7 @@ public final class Boundary {
 
         private boolean conditionalLibraryMethod(Class<?> target, String member, String desc) {
             String owner = internal(target);
-            return !shim(target) && LibraryPolicy.inlineOnly(owner, member, desc)
+            return !shim(target) && LibraryPolicy.inlineHandle(owner, member, desc)
                     && LibraryPolicy.action(owner, member, desc) == Action.GUARD;
         }
 
@@ -1357,7 +2045,7 @@ public final class Boundary {
                 if (action == Action.GUARD && member.getDeclaringClass() == Class.class
                         && member instanceof Method method && !Modifier.isStatic(method.getModifiers())
                         && !method.getName().equals("newInstance")) {
-                    return receiver instanceof Class<?> && !isMixinServiceClass(receiver);
+                    return !(receiver instanceof Class<?> c) || classReflectionPasses(method.getName(), c);
                 }
                 // Object.getClass is final, so reflective invocation never selects an override
                 // and never runs the direct call's FileStreams.jdkClass filter.

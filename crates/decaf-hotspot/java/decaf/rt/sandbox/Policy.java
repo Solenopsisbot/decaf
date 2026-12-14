@@ -64,6 +64,7 @@ final class Policy {
     private static boolean named(String name) {
         return switch (name) {
             case "java/lang/Object", "java/lang/System", "java/lang/Runtime", "java/lang/IO",
+                    "java/lang/StackWalker", "java/lang/StackWalker$StackFrame",
                     "java/lang/Boolean", "java/lang/Integer", "java/lang/Long", "java/lang/Math",
                     "java/lang/StrictMath", "java/util/Arrays", "java/util/Collections",
                     "java/util/Collection", "java/util/List", "java/util/Set", "java/util/Random",
@@ -187,6 +188,21 @@ final class Policy {
             "flush(Ljava/nio/CharBuffer;)Ljava/nio/charset/CoderResult;",
             "reset()Ljava/nio/charset/CharsetDecoder;");
 
+    // Shape inspection on unverified hidden lambdas is guarded independently
+    // of the Mixin service model. Share this list with both reflection paths.
+    static boolean hiddenClassShape(String name) {
+        return switch (name) {
+            case "getMethods", "getMethod", "getDeclaredMethods", "getDeclaredMethod",
+                    "getFields", "getField", "getDeclaredFields", "getDeclaredField",
+                    "getConstructor", "getConstructors", "getDeclaredConstructor", "getDeclaredConstructors",
+                    "getClasses", "getDeclaredClasses",
+                    "getRecordComponents", "getNestMembers", "getNestHost",
+                    "getPermittedSubclasses", "getSigners",
+                    "getDeclaredAnnotations", "getDeclaredAnnotation", "getDeclaredAnnotationsByType" -> true;
+            default -> false;
+        };
+    }
+
     static Action direct(String owner, String name, String type) {
         if (owner.equals(MIXIN_SERVICE)) return mixinService(name, type);
         // Re-review 2 B1: a throwable of a refused package (`javax.management`'s
@@ -196,6 +212,8 @@ final class Policy {
                 !internal(owner) && !refusedPackage(owner) && Audited.throwable(owner)) return Action.MODEL;
         if (name.equals("<init>") && jdk(owner) && !internal(owner) && !refusedPackage(owner)
                 && Audited.throwable(owner)) return Action.PASS;
+        if (stackTraceObservation(name, type) && jdk(owner) && !internal(owner)
+                && !refusedPackage(owner) && Audited.throwable(owner)) return Action.GUARD;
         // Objects reads the runtime class directly, bypassing both Log.toString and jdkClass.
         if (owner.equals("java/util/Objects") && name.equals("toIdentityString")
                 && type.equals("(Ljava/lang/Object;)Ljava/lang/String;")) return Action.MODEL;
@@ -247,10 +265,7 @@ final class Policy {
                 case "setName", "getName", "isDaemon", "setDaemon", "getContextClassLoader",
                         "getUncaughtExceptionHandler", "setUncaughtExceptionHandler",
                         "setDefaultUncaughtExceptionHandler", "getDefaultUncaughtExceptionHandler" -> Action.MODEL;
-                // getStackTrace counts (Stage 0 follow-up review): every trace from mod code ends in
-                // Decaf's frames (decaf.rt.fabric.Entrypoints, ModThreads wrappers) where real Java
-                // has Knot's and Minecraft's. Throwable#getStackTrace and StackWalker stay the
-                // documented residue (docs/hotspot/fabric.md).
+                // Keep Stage 1 thread traces counted, including on simulated workers.
                 case "currentThread" -> Action.MODEL;
                 case "holdsLock" -> Action.GUARD;
                 case "run", "isInterrupted", "isAlive" -> Action.PASS;
@@ -264,6 +279,12 @@ final class Policy {
                 case "getPool", "getPoolIndex" -> Action.MODEL;
                 case "<init>" -> Action.REFUSE;
                 default -> Action.COUNT;
+            };
+            case "java/lang/StackWalker$StackFrame", "java/lang/StackFrameInfo", "java/lang/ClassFrameInfo" ->
+                    name.equals("getByteCodeIndex") && type.equals("()I") ? Action.GUARD : Action.PASS;
+            case "java/lang/StackWalker" -> switch (name) {
+                case "walk", "forEach", "getCallerClass" -> Action.GUARD;
+                default -> Action.PASS;
             };
             case "java/lang/ThreadGroup", "java/util/Timer" -> Action.REFUSE;
             case "java/util/concurrent/RecursiveTask", "java/util/concurrent/RecursiveAction" ->
@@ -425,18 +446,7 @@ final class Policy {
                 case "getProtectionDomain" -> Action.COUNT;
                 case "newInstance" -> Action.GUARD;
                 case "forName" -> Action.MODEL;
-                case "getName", "getSimpleName", "getCanonicalName", "getPackageName", "getClassLoader",
-                        "getSuperclass", "getInterfaces", "getDeclaringClass", "getEnclosingClass", "getComponentType",
-                        "isInstance", "isAssignableFrom", "isInterface", "isArray", "isPrimitive", "isEnum",
-                        "isRecord", "isAnnotation", "cast", "asSubclass", "getAnnotations",
-                        "getDeclaredAnnotations", "getAnnotation", "getDeclaredAnnotation", "isAnnotationPresent",
-                        "getMethods", "getMethod", "getDeclaredMethods", "getDeclaredMethod", "getFields", "getField",
-                        "getDeclaredFields", "getDeclaredField", "getConstructor", "getConstructors",
-                        "getDeclaredConstructor", "getDeclaredConstructors", "getEnumConstants",
-                        "desiredAssertionStatus", "descriptorString", "toString" ->
-                        serviceClassExact(name) ? Action.PASS : Action.GUARD;
-                // Realpack-r20: counted on the Mixin service's class (serviceClassExact).
-                default -> serviceClassExact(name) ? Action.PASS : Action.GUARD;
+                default -> serviceClassExact(name) && !hiddenClassShape(name) ? Action.PASS : Action.GUARD;
             };
             case "java/nio/charset/Charset" -> switch (name) {
                 case "defaultCharset" -> Action.MODEL;
@@ -730,6 +740,12 @@ final class Policy {
      */
     static boolean trusted(String owner) {
         return jdk(owner) || internal(owner) || LibraryPolicy.library(owner);
+    }
+
+    private static boolean stackTraceObservation(String name, String type) {
+        return name.equals("getStackTrace") && type.equals("()[Ljava/lang/StackTraceElement;")
+                || name.equals("printStackTrace")
+                        && (type.equals("(Ljava/io/PrintStream;)V") || type.equals("(Ljava/io/PrintWriter;)V"));
     }
 
     static boolean internal(String owner) {
