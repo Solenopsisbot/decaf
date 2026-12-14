@@ -618,7 +618,7 @@ public final class Boundary {
             try {
                 Method m = site.getDeclaringClass().getDeclaredMethod(
                         site.getMethodName(), site.getMethodType().parameterArray());
-                return m.isSynthetic() && java.lang.reflect.Modifier.isStatic(m.getModifiers());
+                return m.isSynthetic() && Modifier.isStatic(m.getModifiers());
             } catch (ReflectiveOperationException | LinkageError | SecurityException unavailable) {
                 counts = true;
                 return false;
@@ -1123,7 +1123,10 @@ public final class Boundary {
                         } else if (decision.action == Action.GUARD
                                 && LibraryPolicy.stackTraceReader(
                                         internal(member.getDeclaringClass()), member.getName())) {
-                            if (argsContainDecafThrowable(args, 1)) {
+                            // Method.invoke(target, Object... arguments) keeps the reader's
+                            // arguments in a single array. The static target is ignored.
+                            if (args.length > 2 && args[2] instanceof Object[] actual
+                                    && argsContainDecafThrowable(actual, 0)) {
                                 return counted(owner, name, desc, result);
                             }
                         } else if (decision.action == Action.GUARD

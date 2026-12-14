@@ -11070,6 +11070,13 @@ public class ForEachRefProbe {
             "StringWriter sw = new StringWriter(); Throwable.class.getMethod(\"printStackTrace\", PrintWriter.class).invoke(new FakeEx(), new PrintWriter(sw, true)); return sw.toString();",
         ),
         (
+            "refl_reader",
+            "refl_reader calls=0 fixed=false",
+            0,
+            Some("java/lang/reflect/Method#invoke"),
+            "return (String) ExceptionUtils.class.getMethod(\"getStackTrace\", Throwable.class).invoke(null, new FakeEx());",
+        ),
+        (
             "refl_get_stack_trace",
             "refl_get_stack_trace calls=1 fixed=true",
             1,
