@@ -758,8 +758,11 @@ public final class LibraryGen {
                     "java/lang/Class#getDeclaredAnnotation", "java/lang/Class#getDeclaredAnnotationsByType",
                     // M-stack: Policy guards stack-trace observation so mod calls seeing decaf.*
                     // runtime frames are counted. Mod-facing library readers (ExceptionUtils,
-                    // Throwables) are runtime-guarded in LibraryPolicy/Boundary; internal library
-                    // logging uses (e.g. Log4j StackLocator/ThrowableProxy) are non-mod-observable.
+                    // Throwables) are runtime-guarded in LibraryPolicy/Boundary. Open (re-review
+                    // r5): library code that walks the stack itself is NOT guarded, and some of it
+                    // is public API a mod can call: Log4j StackLocatorUtil (getCallerClass(int),
+                    // getCurrentStackTrace(), getStackTraceElement(int)) and slf4j
+                    // Util.getCallingClass() answer Decaf's launcher frames uncounted.
                     "java/lang/Throwable#getStackTrace", "java/lang/Thread#getStackTrace",
                     "java/lang/StackWalker#walk", "java/lang/StackWalker#forEach",
                     "java/lang/StackWalker#getCallerClass",

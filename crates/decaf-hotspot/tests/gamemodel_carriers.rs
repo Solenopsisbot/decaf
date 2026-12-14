@@ -10299,6 +10299,31 @@ public class M1StackClean {
             "java.util.function.Supplier<Class<?>> s = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)::getCallerClass; s.get();",
         ),
         (
+            // Re-review r5 (B1): `walker::walk` with SHOW_HIDDEN_FRAMES. The walk drops the
+            // rewrite's forwarder, and the next frame is the hidden lambda proxy Decaf's forwarder
+            // was spun for: counted, though the walk is cut short before any `decaf.` frame.
+            "mstack_walk_method_ref_show_hidden_frames",
+            "java/lang/StackWalker#walk",
+            "java.util.function.Function<java.util.function.Function<java.util.stream.Stream<StackWalker.StackFrame>, Object>, Object> f = StackWalker.getInstance(StackWalker.Option.SHOW_HIDDEN_FRAMES)::walk; f.apply(st -> st.limit(2).map(StackWalker.StackFrame::getClassName).toList());",
+        ),
+        (
+            // The method-reference (forwarder) forms of the array readers: the launcher tail
+            // makes each count, as the direct calls above do.
+            "mstack_entrypoint_thread_get_stack_trace_method_ref",
+            "java/lang/Thread#getStackTrace",
+            "java.util.function.Supplier<StackTraceElement[]> s = Thread.currentThread()::getStackTrace; s.get();",
+        ),
+        (
+            "mstack_entrypoint_throwable_get_stack_trace_method_ref",
+            "java/lang/IllegalStateException#getStackTrace()",
+            "java.util.function.Supplier<StackTraceElement[]> s = new IllegalStateException(\"mod-only\")::getStackTrace; s.get();",
+        ),
+        (
+            "mstack_entrypoint_print_stack_trace_method_ref",
+            "java/lang/IllegalStateException#printStackTrace(Ljava/io/PrintWriter;)V",
+            "java.util.function.Consumer<PrintWriter> c = new IllegalStateException(\"mod-only\")::printStackTrace; StringWriter sw = new StringWriter(); c.accept(new PrintWriter(sw)); if (!sw.toString().isEmpty()) throw new IllegalStateException(\"leaked launcher tail through a printStackTrace method reference: \" + sw);",
+        ),
+        (
             "mstack_throwable_get_stack_trace",
             // Counted under the member the mod's bytecode names (javac: the static type).
             "java/lang/NullPointerException#getStackTrace()",
@@ -10674,4 +10699,416 @@ public class CallerProbe {{
         "getCallerClass's exact answers must cost zero counts: {:?}\nhs={hs_caller}",
         hotspot_counts(&hs_caller)
     );
+
+    // 5. Re-review r5 (B1): walk and forEach handed on as functions (`walker::walk`). The rewrite
+    //    gives such a method reference a forwarder in the mod's own class; in the game the hidden
+    //    lambda proxy makes the call, so a walker without SHOW_HIDDEN_FRAMES shows the method that
+    //    applied the function first. Same oracle shape as section 4: the plain JDK first, then
+    //    HotSpot-Decaf, which must give the same answers:
+    //    (a) the review's W1, default options; (b) RETAIN_CLASS_REFERENCE, declaring classes;
+    //    (c) SHOW_REFLECT_FRAMES (reflection frames shown, never a lambda proxy); (d) applied one
+    //    call further in, by a helper; (e) the first frame as a StackTraceElement.
+    //    Every walk is cut short before the launcher tail, so this costs zero counts.
+    const WALK_REF_EXPECTED: &str = "a=probe.WalkRefProbe.a<probe.WalkRefProbe.answers\n\
+b=probe.WalkRefProbe.b<probe.WalkRefProbe.answers\n\
+c=probe.WalkRefProbe.c<probe.WalkRefProbe.answers\n\
+d=probe.WalkRefProbe$Applier.apply<probe.WalkRefProbe.d\n\
+e=e:true";
+    let walk_ref_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r5-m1-stack"),
+        "r5_walk_method_ref",
+        &mod_cp,
+        "fabric",
+        "probe/WalkRefProbe.java",
+        &r#"package probe;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+public class WalkRefProbe {
+    static final String EXPECTED = "@EXPECTED@";
+    static final StackWalker PLAIN = StackWalker.getInstance();
+    static final StackWalker RETAIN = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+    static final StackWalker REFLECT = StackWalker.getInstance(StackWalker.Option.SHOW_REFLECT_FRAMES);
+
+    static String topTwo(Stream<StackWalker.StackFrame> s) {
+        return s.limit(2).map(f -> f.getClassName() + "." + f.getMethodName()).collect(Collectors.joining("<"));
+    }
+
+    static String a() {
+        Function<Function<Stream<StackWalker.StackFrame>, String>, String> f = PLAIN::walk;
+        return f.apply(WalkRefProbe::topTwo);
+    }
+
+    static String b() {
+        Function<Function<Stream<StackWalker.StackFrame>, String>, String> f = RETAIN::walk;
+        return f.apply(s -> s.limit(2).map(fr -> fr.getDeclaringClass().getName() + "." + fr.getMethodName())
+                .collect(Collectors.joining("<")));
+    }
+
+    static String c() {
+        Function<Function<Stream<StackWalker.StackFrame>, String>, String> f = REFLECT::walk;
+        return f.apply(WalkRefProbe::topTwo);
+    }
+
+    static final class Applier {
+        static String apply(Function<Function<Stream<StackWalker.StackFrame>, String>, String> f) {
+            return f.apply(WalkRefProbe::topTwo);
+        }
+    }
+
+    static String d() {
+        return Applier.apply(PLAIN::walk);
+    }
+
+    static String e() {
+        Function<Function<Stream<StackWalker.StackFrame>, String>, String> f = PLAIN::walk;
+        return f.apply(s -> s.findFirst()
+                .map(fr -> fr.toStackTraceElement().getMethodName() + ":" + (fr.getLineNumber() > 0))
+                .orElse("none"));
+    }
+
+    static String answers() {
+        return "a=" + a() + "\nb=" + b() + "\nc=" + c() + "\nd=" + d() + "\ne=" + e();
+    }
+
+    public static void main(String[] args) {
+        System.out.print(answers());
+    }
+
+    public void onInitialize() {
+        String got = answers();
+        if (!EXPECTED.equals(got)) throw new IllegalStateException("walk through a method reference differs from JDK 25:\n" + got);
+    }
+} // end"#
+            .replace("@EXPECTED@", &WALK_REF_EXPECTED.replace('\n', "\\n")),
+    );
+    let walk_oracle = Command::new("java")
+        .args(["-cp"])
+        .arg(&walk_ref_jar)
+        .arg("probe.WalkRefProbe")
+        .output()
+        .unwrap();
+    assert!(
+        walk_oracle.status.success(),
+        "JDK oracle run (walk method reference) failed: {}",
+        String::from_utf8_lossy(&walk_oracle.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&walk_oracle.stdout),
+        WALK_REF_EXPECTED,
+        "the plain JDK 25 must give the expected walk answers through a method reference"
+    );
+    let hs_walk_ref = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &walk_ref_jar,
+    );
+    assert_eq!(
+        hs_walk_ref["failed"],
+        serde_json::json!([]),
+        "a walk through a method reference must answer as JDK 25 does: {hs_walk_ref}"
+    );
+    assert!(
+        hotspot_counts(&hs_walk_ref).is_empty(),
+        "a cut-short walk through a method reference must cost zero counts: {:?}\nhs={hs_walk_ref}",
+        hotspot_counts(&hs_walk_ref)
+    );
+
+    // forEach through a method reference: the action sees the JDK's frames (no forwarder) first.
+    // A forEach visits the whole stack, so on Decaf it reaches the launcher tail and counts, but
+    // it counts nothing else and the frames the action saw match the JDK's.
+    const FOREACH_REF_EXPECTED: &str = "f=probe.ForEachRefProbe.f<probe.ForEachRefProbe.answers";
+    let foreach_ref_jar = build_mod_jar_with_cp(
+        &s.dir.join("codecs-r5-m1-stack"),
+        "r5_foreach_method_ref",
+        &mod_cp,
+        "fabric",
+        "probe/ForEachRefProbe.java",
+        &r#"package probe;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Consumer;
+public class ForEachRefProbe {
+    static final String EXPECTED = "@EXPECTED@";
+    static final StackWalker PLAIN = StackWalker.getInstance();
+
+    static String f() {
+        Consumer<Consumer<StackWalker.StackFrame>> fe = PLAIN::forEach;
+        List<String> seen = new ArrayList<>();
+        fe.accept(fr -> { if (seen.size() < 2) seen.add(fr.getClassName() + "." + fr.getMethodName()); });
+        return String.join("<", seen);
+    }
+
+    static String answers() {
+        return "f=" + f();
+    }
+
+    public static void main(String[] args) {
+        System.out.print(answers());
+    }
+
+    public void onInitialize() {
+        String got = answers();
+        if (!EXPECTED.equals(got)) throw new IllegalStateException("forEach through a method reference differs from JDK 25:\n" + got);
+    }
+} // end"#
+            .replace("@EXPECTED@", FOREACH_REF_EXPECTED),
+    );
+    let foreach_oracle = Command::new("java")
+        .args(["-cp"])
+        .arg(&foreach_ref_jar)
+        .arg("probe.ForEachRefProbe")
+        .output()
+        .unwrap();
+    assert!(
+        foreach_oracle.status.success(),
+        "JDK oracle run (forEach method reference) failed: {}",
+        String::from_utf8_lossy(&foreach_oracle.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&foreach_oracle.stdout),
+        FOREACH_REF_EXPECTED,
+        "the plain JDK 25 must give the expected forEach frames through a method reference"
+    );
+    let hs_foreach_ref = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &foreach_ref_jar,
+    );
+    assert_eq!(
+        hs_foreach_ref["failed"],
+        serde_json::json!([]),
+        "forEach through a method reference must show the action the JDK's frames: {hs_foreach_ref}"
+    );
+    let foreach_counts = hotspot_counts(&hs_foreach_ref);
+    assert!(
+        !foreach_counts.is_empty()
+            && foreach_counts
+                .iter()
+                .all(|c| c.0.contains("java/lang/StackWalker#forEach")),
+        "forEach through a method reference counts StackWalker#forEach (the launcher tail) and nothing else: {foreach_counts:?}\nhs={hs_foreach_ref}"
+    );
+
+    // 6. Re-review r5 (B2): printStackTrace and the stack-trace readers never call a mod's own
+    //    getStackTrace() or getCause() to decide. Each case runs on the plain JDK first (the
+    //    oracle line records what the game does: the JDK prints from its private trace, so a
+    //    getStackTrace override is never called, and calls a getCause override once itself),
+    //    then on HotSpot-Decaf:
+    //    - a throwable whose class overrides either method counts outright, and the override
+    //      must not have run (`override-ran` otherwise; the counted call itself doesn't run, so
+    //      a getCause override isn't called either);
+    //    - a reflective getStackTrace() on such a throwable selects the mod's own override (the
+    //      reflection rule goes by the receiver's class), so it runs once, as on the JDK, and is
+    //      exact: the fixed frame, zero counts.
+    //    The fixed frames carry no `decaf.` frame, so the old guard, which asked the overrides,
+    //    passed these uncounted after calling the override.
+    let mut override_cp = vec![PathBuf::new()];
+    override_cp.extend(dfu_cp.iter().cloned());
+    for (case, jdk_line, decaf_calls, member, body) in [
+        (
+            "pst_writer",
+            "pst_writer calls=0 fixed=false",
+            0,
+            Some("#printStackTrace(Ljava/io/PrintWriter;)V"),
+            "StringWriter sw = new StringWriter(); new FakeEx().printStackTrace(new PrintWriter(sw, true)); return sw.toString();",
+        ),
+        (
+            "pst_stream",
+            "pst_stream calls=0 fixed=false",
+            0,
+            Some("#printStackTrace(Ljava/io/PrintStream;)V"),
+            "ByteArrayOutputStream b = new ByteArrayOutputStream(); new FakeEx().printStackTrace(new PrintStream(b, true)); return b.toString();",
+        ),
+        (
+            "eu_get_stack_trace",
+            "eu_get_stack_trace calls=0 fixed=false",
+            0,
+            Some("org/apache/commons/lang3/exception/ExceptionUtils#getStackTrace("),
+            "return ExceptionUtils.getStackTrace(new FakeEx());",
+        ),
+        (
+            "eu_get_stack_frames",
+            "eu_get_stack_frames calls=0 fixed=false",
+            0,
+            Some("org/apache/commons/lang3/exception/ExceptionUtils#getStackFrames("),
+            "return String.join(\"\\n\", ExceptionUtils.getStackFrames(new FakeEx()));",
+        ),
+        (
+            "eu_root_cause_stack_trace",
+            "eu_root_cause_stack_trace calls=0 fixed=false",
+            0,
+            Some("org/apache/commons/lang3/exception/ExceptionUtils#getRootCauseStackTrace("),
+            "return String.join(\"\\n\", ExceptionUtils.getRootCauseStackTrace(new FakeEx()));",
+        ),
+        (
+            "eu_root_cause_stack_trace_list",
+            "eu_root_cause_stack_trace_list calls=0 fixed=false",
+            0,
+            Some("org/apache/commons/lang3/exception/ExceptionUtils#getRootCauseStackTraceList("),
+            "return String.join(\"\\n\", ExceptionUtils.getRootCauseStackTraceList(new FakeEx()));",
+        ),
+        (
+            "eu_print_root_cause",
+            "eu_print_root_cause calls=0 fixed=false",
+            0,
+            Some("org/apache/commons/lang3/exception/ExceptionUtils#printRootCauseStackTrace("),
+            "ByteArrayOutputStream b = new ByteArrayOutputStream(); ExceptionUtils.printRootCauseStackTrace(new FakeEx(), new PrintStream(b, true)); return b.toString();",
+        ),
+        (
+            "guava",
+            "guava calls=0 fixed=false",
+            0,
+            Some("com/google/common/base/Throwables#getStackTraceAsString("),
+            "return Throwables.getStackTraceAsString(new FakeEx());",
+        ),
+        (
+            "cause_pst",
+            "cause_pst calls=1 fixed=true",
+            0,
+            Some("#printStackTrace(Ljava/io/PrintWriter;)V"),
+            "StringWriter sw = new StringWriter(); new CauseEx().printStackTrace(new PrintWriter(sw, true)); return sw.toString();",
+        ),
+        (
+            "cause_eu",
+            "cause_eu calls=1 fixed=true",
+            0,
+            Some("org/apache/commons/lang3/exception/ExceptionUtils#getStackTrace("),
+            "return ExceptionUtils.getStackTrace(new CauseEx());",
+        ),
+        (
+            "cause_guava",
+            "cause_guava calls=1 fixed=true",
+            0,
+            Some("com/google/common/base/Throwables#getStackTraceAsString("),
+            "return Throwables.getStackTraceAsString(new CauseEx());",
+        ),
+        (
+            "refl_pst",
+            "refl_pst calls=0 fixed=false",
+            0,
+            Some("java/lang/reflect/Method#invoke"),
+            "StringWriter sw = new StringWriter(); Throwable.class.getMethod(\"printStackTrace\", PrintWriter.class).invoke(new FakeEx(), new PrintWriter(sw, true)); return sw.toString();",
+        ),
+        (
+            "refl_get_stack_trace",
+            "refl_get_stack_trace calls=1 fixed=true",
+            1,
+            None,
+            "return java.util.Arrays.toString((StackTraceElement[]) Throwable.class.getMethod(\"getStackTrace\").invoke(new FakeEx()));",
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join("codecs-r5-m1-stack"),
+            &format!("r5_override_{case}"),
+            &mod_cp,
+            "fabric",
+            "probe/OverrideProbe.java",
+            &r#"package probe;
+import com.google.common.base.Throwables;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import org.apache.commons.lang3.exception.ExceptionUtils;
+public class OverrideProbe {
+    static final String CASE = "@CASE@";
+    static final String JDK = "@JDK@";
+    static final int DECAF_CALLS = @CALLS@;
+    static final boolean EXACT = @EXACT@;
+    static int calls;
+    static final StackTraceElement[] FIXED = { new StackTraceElement("x.Fixed", "frame", "Fixed.java", 1) };
+
+    /** A mod throwable whose getStackTrace() answers one fixed frame and counts its calls. */
+    static final class FakeEx extends RuntimeException {
+        FakeEx() { super("fake"); }
+        @Override public StackTraceElement[] getStackTrace() { calls++; return FIXED.clone(); }
+    }
+
+    /** A fixed-trace mod throwable whose getCause() answers a fixed-trace cause and counts its calls. */
+    static final class CauseEx extends RuntimeException {
+        final RuntimeException inner = new RuntimeException("inner");
+        CauseEx() { super("outer"); setStackTrace(FIXED.clone()); inner.setStackTrace(FIXED.clone()); }
+        @Override public synchronized Throwable getCause() { calls++; return inner; }
+    }
+
+    static String run() throws ReflectiveOperationException {
+        @BODY@
+    }
+
+    static String summary(String out) {
+        return CASE + " calls=" + calls + " fixed=" + out.contains("x.Fixed.frame");
+    }
+
+    public static void main(String[] args) throws ReflectiveOperationException {
+        System.out.print(summary(run()));
+    }
+
+    public void onInitialize() {
+        String out = null;
+        try {
+            out = run();
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("reflective call threw: " + e, e);
+        } finally {
+            if (calls != DECAF_CALLS) throw new IllegalStateException("override-ran calls=" + calls);
+        }
+        if (EXACT && !JDK.equals(summary(out))) throw new IllegalStateException("differs from JDK 25: " + summary(out));
+    }
+} // end"#
+                .replace("@CASE@", case)
+                .replace("@JDK@", jdk_line)
+                .replace("@CALLS@", &decaf_calls.to_string())
+                .replace("@EXACT@", if member.is_none() { "true" } else { "false" })
+                .replace("@BODY@", body),
+        );
+        override_cp[0] = jar.clone();
+        let oracle = Command::new("java")
+            .args(["-cp"])
+            .arg(std::env::join_paths(&override_cp).unwrap())
+            .arg("probe.OverrideProbe")
+            .output()
+            .unwrap();
+        assert!(
+            oracle.status.success(),
+            "JDK oracle run ({case}) failed: {}",
+            String::from_utf8_lossy(&oracle.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&oracle.stdout),
+            jdk_line,
+            "the plain JDK 25 must give the recorded answer for {case}"
+        );
+        let hs = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        let failed = hs["failed"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !failed
+                .iter()
+                .any(|f| f.as_str().is_some_and(|f| f.contains("override-ran") || f.contains("differs from JDK"))),
+            "{case}: the guard must not call the mod's override (JDK: {jdk_line}): {hs}"
+        );
+        let counts = hotspot_counts(&hs);
+        match member {
+            Some(member) => assert!(
+                counts.iter().any(|c| c.0.contains(member)),
+                "{case}: a throwable overriding getStackTrace/getCause must count {member}: {counts:?}\nhs={hs}"
+            ),
+            None => {
+                assert_eq!(failed, Vec::<Value>::new(), "{case} must answer as JDK 25 does: {hs}");
+                assert!(counts.is_empty(), "{case} is exact and must cost zero counts: {counts:?}\nhs={hs}");
+            }
+        }
+    }
 }

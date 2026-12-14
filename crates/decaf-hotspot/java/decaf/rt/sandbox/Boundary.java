@@ -554,24 +554,127 @@ public final class Boundary {
         if (trace == null || trace.length == 0) return false;
         for (int i = 0; i < trace.length; i++) {
             StackTraceElement el = trace[i];
-            if (el != null && el.getClassName().startsWith("decaf.")) {
+            if (el != null && (el.getClassName().startsWith("decaf.") || isForwarderMethod(el.getMethodName()))) {
                 return true;
             }
         }
         return false;
     }
 
-    private static boolean hasDecafRuntimeFrame(Throwable root, boolean includeLinked) {
-        if (root == null) return false;
-        if (!includeLinked) {
-            return hasDecafRuntimeFrame(root.getStackTrace());
+    /**
+     * Whether a frame's method is one of the rewrite's method-reference forwarders
+     * ({@code private static $decaf$sandbox$N}, emitted into the mod's own class). Re-review r5
+     * (B1): in the game no such frame exists; the call it forwards is made by the hidden lambda
+     * proxy, which traces and default walkers never show. So a forwarder frame is Decaf's own,
+     * like a {@code decaf.} frame. At the top of a walk it is dropped (the JDK's answer exactly,
+     * {@link WalkFrames}); in a {@code StackTraceElement[]} it counts. Every mod call runs on the
+     * dispatch thread ({@code Thread#start} is counted), under Decaf's launcher tail, which counts
+     * a whole trace anyway, so in a trace this is defence in depth, as is a forwarder further
+     * down a walk (a forwarder's call always goes through a {@code decaf.} Boundary frame).
+     */
+    private static boolean isForwarderMethod(String methodName) {
+        return methodName != null && methodName.startsWith(Rewrite.FORWARDER_PREFIX);
+    }
+
+    /**
+     * Re-review r5 (B1): the frames a mod's {@code StackWalker#walk} function or
+     * {@code StackWalker#forEach} action sees, filtered to what the JDK would show, recording
+     * whether the walk reached anything Decaf can't stand behind ({@link #counts}).
+     * <ul>
+     * <li>The leading Boundary dispatch frames are dropped.
+     * <li>If the first frame past them is a rewrite forwarder (the mod passed {@code walker::walk}
+     *     or {@code walker::forEach} as a function), it is dropped too: in the game the hidden
+     *     lambda proxy makes that call, and a walker without {@code SHOW_HIDDEN_FRAMES} never
+     *     shows it, so the next frame (the method that applied the function) is the JDK's first
+     *     frame. A walker with {@code SHOW_HIDDEN_FRAMES} shows the proxy next (a hidden class,
+     *     whose name holds a {@code '/'}); that walk counts rather than standing behind a proxy
+     *     Decaf spun for its forwarder.
+     * <li>A {@code decaf.} frame or a forwarder further down counts. {@code forEach} also hides it
+     *     from the action ({@code hideDecaf}); {@code walk} lets the function see it, and the
+     *     walk's answer is counted.
+     * </ul>
+     * One instance serves one walk on the calling thread.
+     */
+    private static final class WalkFrames implements java.util.function.Predicate<StackWalker.StackFrame> {
+        private final boolean hideDecaf;
+        /** 0: leading dispatch frames; 1: the frame after a dropped forwarder; 2: the rest. */
+        private int phase;
+        boolean counts;
+
+        WalkFrames(boolean hideDecaf) {
+            this.hideDecaf = hideDecaf;
         }
+
+        @Override
+        public boolean test(StackWalker.StackFrame f) {
+            String cls = f.getClassName();
+            if (phase == 0) {
+                if (isBoundaryGlueFrame(cls)) return false;
+                if (isForwarderMethod(f.getMethodName())) {
+                    phase = 1;
+                    return false;
+                }
+                phase = 2;
+            } else if (phase == 1) {
+                phase = 2;
+                if (cls.indexOf('/') >= 0) counts = true;
+            }
+            if (cls.startsWith("decaf.") || isForwarderMethod(f.getMethodName())) {
+                counts = true;
+                return !hideDecaf;
+            }
+            return true;
+        }
+    }
+
+    /**
+     * Re-review r5 (B2): whether a throwable's class takes over {@code getStackTrace()} or
+     * {@code getCause()} anywhere below the JDK's own classes. The printStackTrace and
+     * stack-trace-reader guards must not call such an override to make their decision: the game
+     * never makes that call (the JDK prints from the private {@code getOurStackTrace()}), so the
+     * mod could see it, and the override's answer isn't the trace the JDK then prints. The JDK's
+     * private trace can't be read without that call (no {@code --add-opens}), so such a
+     * throwable counts outright. A JDK class's own override (say
+     * {@code InvocationTargetException#getCause}) runs no mod code and is fine. A class whose
+     * methods can't be listed counts too.
+     */
+    private static final ClassValue<Boolean> TRACE_OVERRIDDEN = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            try {
+                for (Class<?> c = type; c != null && c != Throwable.class; c = c.getSuperclass()) {
+                    ClassLoader loader = c.getClassLoader();
+                    if (loader == null || loader == ClassLoader.getPlatformClassLoader()) continue;
+                    for (Method m : c.getDeclaredMethods()) {
+                        if (m.getParameterCount() == 0
+                                && (m.getName().equals("getStackTrace") || m.getName().equals("getCause"))) {
+                            return Boolean.TRUE;
+                        }
+                    }
+                }
+                return Boolean.FALSE;
+            } catch (LinkageError | SecurityException e) {
+                return Boolean.TRUE;
+            }
+        }
+    };
+
+    /**
+     * M-stack verdict for a throwable a mod hands to {@code printStackTrace} or a stack-trace
+     * reader: true (count) if the throwable, its causes or its suppressed throwables (the ones
+     * the JDK prints) hold a Decaf frame, or if any of them overrides {@code getStackTrace} or
+     * {@code getCause} ({@link #TRACE_OVERRIDDEN}). Only JDK implementations are called, so no
+     * mod code runs ({@code getSuppressed} is final). Re-review r5 (B2).
+     */
+    private static boolean printedTraceCounts(Throwable root) {
+        if (root == null) return false;
         IdentityHashMap<Throwable, Boolean> seen = new IdentityHashMap<>();
         Deque<Throwable> queue = new ArrayDeque<>();
         queue.add(root);
         while (!queue.isEmpty()) {
             Throwable cur = queue.poll();
             if (cur == null || seen.put(cur, Boolean.TRUE) != null) continue;
+            if (TRACE_OVERRIDDEN.get(cur.getClass())) return true;
             if (hasDecafRuntimeFrame(cur.getStackTrace())) return true;
             Throwable cause = cur.getCause();
             if (cause != null) queue.add(cause);
@@ -585,7 +688,7 @@ public final class Boundary {
     private static boolean argsContainDecafThrowable(Object[] args, int fromIndex) {
         if (args == null) return false;
         for (int i = fromIndex; i < args.length; i++) {
-            if (args[i] instanceof Throwable t && hasDecafRuntimeFrame(t, true)) {
+            if (args[i] instanceof Throwable t && printedTraceCounts(t)) {
                 return true;
             }
         }
@@ -1006,8 +1109,14 @@ public final class Boundary {
                                 && (member.getName().equals("getStackTrace")
                                         || member.getName().equals("printStackTrace"))) {
                             Object targetObj = args.length > 1 ? args[1] : null;
-                            if (targetObj instanceof Throwable t
-                                    && hasDecafRuntimeFrame(t, member.getName().equals("printStackTrace"))) {
+                            if (member.getName().equals("printStackTrace")) {
+                                if (targetObj instanceof Throwable t && printedTraceCounts(t)) {
+                                    return counted(owner, name, desc, result);
+                                }
+                            } else if (targetObj instanceof Throwable t && hasDecafRuntimeFrame(t.getStackTrace())) {
+                                // Only the JDK's getStackTrace() reaches here: the rule selects by
+                                // the receiver's class, so a mod override is the mod's own method
+                                // and passes. Calling it runs no mod code.
                                 return counted(owner, name, desc, result);
                             }
                         } else {
@@ -1175,61 +1284,37 @@ public final class Boundary {
                         @SuppressWarnings("unchecked")
                         var fn = (java.util.function.Function<
                                 java.util.stream.Stream<StackWalker.StackFrame>, Object>) args[1];
-                        boolean[] sawDecaf = new boolean[1];
+                        WalkFrames frames = new WalkFrames(false);
                         boolean normal = false;
                         try {
-                            Object out = walker.walk(stream -> {
-                                boolean[] pastGlue = new boolean[1];
-                                var filtered = stream.filter(f -> {
-                                    if (!pastGlue[0]) {
-                                        if (isBoundaryGlueFrame(f.getClassName())) return false;
-                                        pastGlue[0] = true;
-                                    }
-                                    if (f.getClassName().startsWith("decaf.")) {
-                                        sawDecaf[0] = true;
-                                    }
-                                    return true;
-                                });
-                                return fn.apply(filtered);
-                            });
+                            Object out = walker.walk(stream -> fn.apply(stream.filter(frames)));
                             normal = true;
-                            if (sawDecaf[0]) {
+                            if (frames.counts) {
                                 return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                             }
                             return out;
                         } finally {
-                            if (!normal && sawDecaf[0]) {
+                            if (!normal && frames.counts) {
                                 count(owner, name, desc, operandTier(owner, name, desc, args));
                             }
                         }
                     } else if (name.equals("forEach") && args.length > 1 && args[1] != null) {
                         @SuppressWarnings("unchecked")
                         var action = (java.util.function.Consumer<StackWalker.StackFrame>) args[1];
-                        boolean[] sawDecaf = new boolean[1];
+                        WalkFrames frames = new WalkFrames(true);
                         boolean normal = false;
                         try {
                             walker.walk(stream -> {
-                                boolean[] pastGlue = new boolean[1];
-                                stream.filter(f -> {
-                                    if (!pastGlue[0]) {
-                                        if (isBoundaryGlueFrame(f.getClassName())) return false;
-                                        pastGlue[0] = true;
-                                    }
-                                    if (f.getClassName().startsWith("decaf.")) {
-                                        sawDecaf[0] = true;
-                                        return false;
-                                    }
-                                    return true;
-                                }).forEach(action);
+                                stream.filter(frames).forEach(action);
                                 return null;
                             });
                             normal = true;
-                            if (sawDecaf[0]) {
+                            if (frames.counts) {
                                 return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                             }
                             return null;
                         } finally {
-                            if (!normal && sawDecaf[0]) {
+                            if (!normal && frames.counts) {
                                 count(owner, name, desc, operandTier(owner, name, desc, args));
                             }
                         }
@@ -1263,7 +1348,7 @@ public final class Boundary {
             } else if (receiver instanceof Throwable t
                     && (name.equals("getStackTrace") || name.equals("printStackTrace"))) {
                 if (name.equals("printStackTrace")) {
-                    if (hasDecafRuntimeFrame(t, true)) {
+                    if (printedTraceCounts(t)) {
                         return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                     }
                 } else {
