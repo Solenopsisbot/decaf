@@ -786,7 +786,7 @@ impl NativeJar {
     ) -> (Option<T>, ItemCall, Vec<LiveMenuEffect>, ItemCallReport) {
         let (level, player_value) = match side {
             BlockUseSide::Server => (
-                game_object::server_value(format!("game/level/{dimension}")),
+                host.view_level(dimension),
                 block_use::server_player_value(player),
             ),
             BlockUseSide::Client => (
@@ -1561,9 +1561,10 @@ fn item_entity_call<H: Host>(
     };
     Ok(Some(match (r.name.as_str(), r.descriptor.as_str()) {
         ("getItem", "()Lnet/minecraft/world/item/ItemStack;") => request.stack,
-        ("level", "()Lnet/minecraft/world/level/Level;") => {
-            game_object::server_value(format!("game/level/{}", request.dimension))
-        }
+        ("level", "()Lnet/minecraft/world/level/Level;") => rt.host.as_std_host().map_or_else(
+            || StdHost::server_level_handle(&request.dimension),
+            |host| host.view_level(&request.dimension),
+        ),
         ("getX", "()D") => Value::Float(request.position[0]),
         ("getY", "()D") => Value::Float(request.position[1]),
         ("getZ", "()D") => Value::Float(request.position[2]),

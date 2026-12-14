@@ -110,6 +110,7 @@ mod fabric_block_api;
 mod fabric_builtin_pack;
 mod fabric_creative_tab;
 mod fabric_exact;
+mod server_views;
 pub use fabric_exact::{
     FabricExactCustomIterEntries, FabricExactJar, FabricExactMod, FabricExactOrigin,
     FabricExactRoot, fabric_exact_provides, fabric_exact_root, fabric_version_display_class,
@@ -412,7 +413,8 @@ pub mod weaver;
 pub use voxel_shape::{BlockShapes, BlockStateShape};
 
 pub use events::{
-    CreativeTabBuildContext, CreativeTabContents, CreativeTabListener, creative_feature_mask,
+    CreativeTabBuildContext, CreativeTabContents, CreativeTabListener, ServerLevels,
+    creative_feature_mask,
 };
 pub use facade_server::{GameRuleValue, ServerFacts};
 pub use game_hooks::{
@@ -4600,6 +4602,9 @@ pub struct FilesSnapshot {
     dirs: cow_io::IoDirs,
 }
 
+// Also bounds per-element callbacks on compressed collections.
+const MAX_MATERIALIZED_ELEMENTS: usize = 1_000_000;
+
 /// Deterministic, game-independent mappings for the small standard-library
 /// surface commonly reached during mod bootstrap.
 #[derive(Debug, Clone)]
@@ -4992,6 +4997,7 @@ pub struct StdHost {
     /// The server levels this invocation has heard about, in the order the
     /// firings named them ([`events::StdHost::note_firing_levels`]).
     levels: Vec<events::FacadeLevel>,
+    server_views: Box<server_views::ServerViews>,
     /// The referent of every `java.lang.ref.Reference` a jar built, keyed by
     /// its object marker ([`references`]).
     references: BTreeMap<String, Value>,
@@ -5422,6 +5428,7 @@ impl StdHost {
             map_entries: host_map_entry::Entries::default(),
             constructed_uuids: BTreeMap::new(),
             levels: Vec::new(),
+            server_views: Default::default(),
             references: BTreeMap::new(),
             iterators: BTreeMap::new(),
             peak_identity_tokens: 0,
@@ -6850,6 +6857,9 @@ impl StdHost {
         {
             return Some(Cow::Owned(values));
         }
+        if matches!(receiver,Value::Host(h) if h.kind()==HostKind::ServerView) {
+            return self.server_collection_contents(receiver);
+        }
         // A `String` is no collection, whatever it spells (`jar_object.rs`).
         if jar_object::spells_key(receiver) {
             return None;
@@ -6859,7 +6869,6 @@ impl StdHost {
             // bound, materialising the collection would not reproduce Java's
             // exact array/allocation behaviour, so the caller counts it;
             // indexed and size operations use the logical count directly.
-            const MAX_MATERIALIZED_ELEMENTS: usize = 1_000_000;
             return (count <= MAX_MATERIALIZED_ELEMENTS)
                 .then(|| Cow::Owned(std::iter::repeat_n(value, count).collect()));
         }
@@ -13996,6 +14005,9 @@ impl Host for StdHost {
         args: &[Value],
     ) -> Result<Value, NativeError> {
         unknown_observation::check_host(self, r, Some(receiver), args)?;
+        if let Some(result) = self.server_view_call(r, receiver, args) {
+            return result;
+        }
         if !self.placement_contexts.is_empty()
             && let Some(value) = self.placement_context_call(r, receiver)
         {
@@ -14345,6 +14357,11 @@ impl Host for StdHost {
             {
                 let sync_class = crate::jar_object::collection_class(marker).to_owned();
                 let made = self.invoke_instance(r, &wrapped, args)?;
+                // Guava can return its own root or shared empty instance.
+                // Never assign the wrapper's class to either backing key.
+                if jar_object::object_class(&made).is_some_and(java_immutable::guava_list) {
+                    return Ok(self.synchronized_list_as(&sync_class, made));
+                }
                 if let Some(key) = crate::jar_object::object_key(&made) {
                     self.sub_list_class_names.insert(key.to_owned(), sync_class);
                 }
@@ -44828,6 +44845,29 @@ impl<H: Host> Runtime<'_, H> {
         Ok(Some(self.new_array_value("[Ljava/lang/Throwable;", values)))
     }
 
+    // AbstractCollection asks source.contains for each destination element.
+    // A jar's equals can mutate state or throw, even for repeated elements.
+    fn immutable_player_removal<'a>(
+        &mut self,
+        r: &MethodRef,
+        source: &Value,
+        values: impl Iterator<Item = &'a Value>,
+    ) -> Result<Value, NativeError> {
+        for value in values {
+            let Some(found) = self.argument_contains(source, value)? else {
+                return self.host.unknown_operand_call(r);
+            };
+            if found == (r.name == "removeAll") {
+                return Err(NativeError::UncaughtException {
+                    class: "java/lang/UnsupportedOperationException".into(),
+                    message: None,
+                    frame: None,
+                });
+            }
+        }
+        Ok(Value::Int(0))
+    }
+
     /// The immutable collection bulk mutators need a temporary snapshot and a
     /// predicate walk. Keep those locals out of `invoke_frame`, whose frame is
     /// repeated for every recursive jar call.
@@ -44848,6 +44888,26 @@ impl<H: Host> Runtime<'_, H> {
             || is_map_owner(&r.owner)
         {
             return None;
+        }
+        if matches!(r.name.as_str(), "removeAll" | "retainAll")
+            && let [source] = args
+            && server_views::player_list(source)
+            && let Some((count, value)) = self.host.repeated_collection(receiver)
+        {
+            // The host can decide strings, null and entities once. For other
+            // values preserve the original callback budget without allocating
+            // the expanded row. Larger dynamic comparisons count at the host.
+            if count > MAX_MATERIALIZED_ELEMENTS
+                || matches!(value, Value::Ref(_))
+                || matches!(&value, Value::Host(h) if h.kind() == HostKind::GameEntity)
+            {
+                return None;
+            }
+            return Some(self.immutable_player_removal(
+                r,
+                source,
+                std::iter::repeat_n(&value, count),
+            ));
         }
         Some((|| -> Result<Value, NativeError> {
             let values = self.collection_elements(receiver)?;
@@ -44878,6 +44938,9 @@ impl<H: Host> Runtime<'_, H> {
                             message: None,
                             frame: None,
                         });
+                    }
+                    if server_views::player_list(&source) {
+                        return self.immutable_player_removal(r, &source, values.iter());
                     }
                     let source = self.collection_elements(&source)?;
                     values.iter().any(|value| {
@@ -45017,6 +45080,11 @@ impl<H: Host> Runtime<'_, H> {
             return (Some(view), 0);
         };
         let tag = if r.name == "subList" && r.descriptor == "(II)Ljava/util/List;" {
+            // Leave Guava ranges to StdHost's wrapper allocation. Tagging
+            // a reused backing object would change its class for every alias.
+            if jar_object::object_class(&wrapped).is_some_and(java_immutable::guava_list) {
+                return (Some(view), 0);
+            }
             match self.host_collection_class(&view).as_deref() {
                 Some("java/util/Collections$SynchronizedRandomAccessList") => 2,
                 Some("java/util/Collections$SynchronizedList") => 1,
@@ -45805,6 +45873,20 @@ impl<H: Host> Runtime<'_, H> {
                     }
                 }
             };
+        }
+        // Never let a JDK shortcut answer a retired view or a closed level.
+        if let Some(value @ Value::Host(handle)) = receiver.as_ref()
+            && (handle.kind() == HostKind::ServerView
+                || (handle.kind() == HostKind::GameLevel
+                    && self
+                        .host
+                        .as_std_host()
+                        .is_some_and(|host| host.closed_level(value))))
+        {
+            dispatched = Some(invoke_or_catch!(
+                at,
+                self.invoke_host_instance(&r, value, &args)
+            ));
         }
         // The file rules (`io_unknown_file_gate`, round 4): a call on a path or a stream the
         // model cannot answer exactly is counted before any model reads the file system.
@@ -71108,3 +71190,6 @@ mandatory = true
         );
     }
 }
+
+#[cfg(test)]
+mod ma3_tests;

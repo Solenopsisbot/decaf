@@ -780,6 +780,9 @@ impl crate::StdHost {
             .filter(|class| !class.is_empty())
             .cloned()
             .unwrap_or_else(|| crate::jar_object::collection_class(marker).to_owned());
+        if crate::java_immutable::guava_list(&parent_class) {
+            return self.guava_sub_list(&target_marker, &values, from, to);
+        }
         let is_cow = matches!(
             parent_class.as_str(),
             "java/util/concurrent/CopyOnWriteArrayList"
@@ -847,9 +850,6 @@ impl crate::StdHost {
                 | "java/util/Collections$SingletonList"
                 | "java/util/Collections$CopiesList"
                 | "java/util/AbstractList$RandomAccessSubList"
-                | "com/google/common/collect/RegularImmutableList"
-                | "com/google/common/collect/SingletonImmutableList"
-                | "com/google/common/collect/ImmutableList$SubList"
         );
         let immutable_parent = immutable_jdk || immutable_owned;
         let view_parent = matches!(

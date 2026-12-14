@@ -461,6 +461,15 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
         Ok(Some(Value::Int(self.compare_with(receiver, a, b)?)))
     }
 
+    // Static Collections utilities see the wrapper as an argument. JDK 25
+    // delegates set and sort through it to the backing list. Guava 33.6.0
+    // throws on either call, before writing or invoking a comparator.
+    fn guava_list_target(&self, list: &Value) -> bool {
+        let wrapped = self.host.synchronized_wrapped(list);
+        crate::runtime::jar_object::object_class(wrapped.as_ref().unwrap_or(list))
+            .is_some_and(crate::runtime::java_immutable::guava_list)
+    }
+
     /// `List.sort(comparator)`, `Collections.sort(list)` and
     /// `Collections.sort(list, comparator)` on a list the host holds.
     ///
@@ -500,17 +509,19 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
         // (`ImmutableCollections`' and `UnmodifiableList`'s own `sort`), and
         // `Collections.sort` calls it: a sub-list of one is just as
         // unmodifiable (#558 review).
-        if key.as_deref().is_some_and(|marker| {
-            self.host.is_unmodifiable_collection(marker)
-                || self.host_collection_class(&list).is_some_and(|class| {
-                    matches!(
-                        class.as_str(),
-                        "java/util/ImmutableCollections$List12"
-                            | "java/util/ImmutableCollections$ListN"
-                            | "java/util/ImmutableCollections$SubList"
-                    )
-                })
-        }) {
+        if self.guava_list_target(&list)
+            || key.as_deref().is_some_and(|marker| {
+                self.host.is_unmodifiable_collection(marker)
+                    || self.host_collection_class(&list).is_some_and(|class| {
+                        matches!(
+                            class.as_str(),
+                            "java/util/ImmutableCollections$List12"
+                                | "java/util/ImmutableCollections$ListN"
+                                | "java/util/ImmutableCollections$SubList"
+                        )
+                    })
+            })
+        {
             return Err(NativeError::UncaughtException {
                 class: "java/lang/UnsupportedOperationException".into(),
                 message: None,
@@ -628,9 +639,10 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
             Value::Ref(Some(marker)) => Some(marker.clone()),
             _ => None,
         };
-        let immutable = self
-            .host_collection_class(list)
-            .is_some_and(|class| class.starts_with("java/util/ImmutableCollections$"))
+        let immutable = self.guava_list_target(list)
+            || self
+                .host_collection_class(list)
+                .is_some_and(|class| class.starts_with("java/util/ImmutableCollections$"))
             || key
                 .as_deref()
                 .is_some_and(|marker| self.host.is_jdk_list_of(marker))

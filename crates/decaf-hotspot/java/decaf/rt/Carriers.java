@@ -527,6 +527,13 @@ public final class Carriers {
             cb.withFlags(ACC_PUBLIC | ACC_FINAL | ACC_SUPER | ACC_SYNTHETIC);
             cb.withSuperclass(ClassDesc.of(spec.superclass.getName()));
             cb.withInterfaceSymbols(ifaceDescs);
+            // Only a verified server map view or its iterator gets this private root.
+            // A weak JNI reference alone cannot keep either the view or the levels alive.
+            if (spec.interfaces.contains(Iterable.class) || spec.interfaces.contains(java.util.Collection.class)
+                    || spec.interfaces.contains(java.util.Iterator.class)) {
+                cb.withField("decaf$serverLevels", CD_Object.arrayType(),
+                        java.lang.classfile.ClassFile.ACC_PRIVATE | ACC_SYNTHETIC);
+            }
 
             Set<String> emitted = new HashSet<>();
             // 1. Always route Object's toString, equals, hashCode to the host model unless final.

@@ -191,8 +191,8 @@ fn view_class(kind: &str, source_class: Option<&str>) -> &'static str {
     }
 }
 
-/// The nested JDK classes the host's collections are made as (above, the
-/// reversed views of `sequenced.rs`): each a static member class, so its
+/// The nested JDK and Guava classes the host's collections are made as
+/// (including the reversed views of `sequenced.rs`). For each member class,
 /// `getSimpleName()` is the part after the `$` and its `getCanonicalName()`
 /// the binary name with `.` for `$` (`java.util.ImmutableCollections.List12`),
 /// as Java 25 answers. `None` for any other class name (dotted, as
@@ -201,6 +201,7 @@ pub(crate) fn member_class_names(name: &str) -> Option<(String, String)> {
     const MEMBERS: &[&str] = &[
         "java.util.ImmutableCollections$ListN",
         "java.util.ImmutableCollections$List12",
+        "com.google.common.collect.ImmutableList$SubList",
         "java.util.ImmutableCollections$SetN",
         "java.util.ImmutableCollections$Set12",
         "java.util.ImmutableCollections$MapN",
@@ -232,6 +233,17 @@ pub(crate) fn member_class_names(name: &str) -> Option<(String, String)> {
     })
 }
 
+pub(crate) const GUAVA_SLICE: &str = "com/google/common/collect/ImmutableList$SubList";
+
+pub(crate) fn guava_list(class: &str) -> bool {
+    matches!(
+        class,
+        "com/google/common/collect/RegularImmutableList"
+            | "com/google/common/collect/SingletonImmutableList"
+            | GUAVA_SLICE
+    )
+}
+
 /// Guava 33.6.0's direct superclass (`javap`) of an immutable class the
 /// host makes, and of its abstract ancestors, up to the JDK class Guava
 /// leaves at; `None` for any other class.
@@ -252,10 +264,7 @@ pub(crate) fn guava_superclass(class: &str) -> Option<&'static str> {
         | "com/google/common/collect/ImmutableSet$CachingAsList" => {
             "com/google/common/collect/ImmutableSet"
         }
-        "com/google/common/collect/RegularImmutableList"
-        | "com/google/common/collect/SingletonImmutableList" => {
-            "com/google/common/collect/ImmutableList"
-        }
+        list if guava_list(list) => "com/google/common/collect/ImmutableList",
         "com/google/common/collect/ImmutableSet" | "com/google/common/collect/ImmutableList" => {
             "com/google/common/collect/ImmutableCollection"
         }
@@ -486,8 +495,7 @@ pub(crate) fn supertypes(class: &str) -> &'static [&'static str] {
         | "java/util/Collections$UnmodifiableMap"
         | "java/util/Collections$EmptyMap"
         | "java/util/Collections$SingletonMap" => MAP,
-        "com/google/common/collect/RegularImmutableList"
-        | "com/google/common/collect/SingletonImmutableList" => GUAVA_LIST,
+        list if guava_list(list) => GUAVA_LIST,
         "com/google/common/collect/SingletonImmutableSet" => GUAVA_SET,
         "com/google/common/collect/RegularImmutableSet" => GUAVA_REGULAR_SET,
         "com/google/common/collect/ImmutableEnumSet" => GUAVA_ENUM_SET,
@@ -642,6 +650,56 @@ impl StdHost {
         self.unmodifiable_from("java/util/stream/Stream", "toList", kind, values)
     }
 
+    /// Guava 33.6.0 ImmutableList.subList and SingletonImmutableList.subList.
+    /// A SubList delegates with its offset to its original root. It is a
+    /// proper slice, so even its entire range is a fresh slice of that root.
+    pub(crate) fn guava_sub_list(
+        &mut self,
+        marker: &str,
+        values: &[Value],
+        from: i32,
+        to: i32,
+    ) -> Result<Value, NativeError> {
+        let size = values.len();
+        // Preconditions.checkPositionIndexes checks each position before
+        // their order. Unlike AbstractList, all failures are IOOBE.
+        for (which, index) in [("start", from), ("end", to)] {
+            if index < 0 || index as usize > size {
+                let reason = if index < 0 {
+                    "must not be negative".to_owned()
+                } else {
+                    format!("must not be greater than size ({size})")
+                };
+                return Err(throw(
+                    "java/lang/IndexOutOfBoundsException",
+                    Some(format!("{which} index ({index}) {reason}")),
+                ));
+            }
+        }
+        if from > to {
+            return Err(throw(
+                "java/lang/IndexOutOfBoundsException",
+                Some(format!(
+                    "end index ({to}) must not be less than start index ({from})"
+                )),
+            ));
+        }
+        let range = &values[from as usize..to as usize];
+        if range.len() == size && crate::runtime::jar_object::collection_class(marker) != GUAVA_SLICE {
+            return Ok(crate::runtime::jar_object::collection(marker.to_owned()));
+        }
+        Ok(if range.len() <= 1 {
+            self.unmodifiable_from(
+                "com/google/common/collect/ImmutableList",
+                "of",
+                "list",
+                range.to_vec(),
+            )
+        } else {
+            self.unmodifiable_as(GUAVA_SLICE, range.to_vec())
+        })
+    }
+
     /// The elements a collection argument holds, parsed.
     fn elements(&self, value: &Value) -> Result<Vec<Value>, NativeError> {
         crate::runtime::host_collection_values(self, value)
@@ -706,6 +764,25 @@ impl StdHost {
         r: &MethodRef,
         args: &[Value],
     ) -> Option<Result<Value, NativeError>> {
+        // A refused copy must leave here before the factory tries to read
+        // the placeholder as the newly made collection.
+        if r.name == "copyOf"
+            && let [source] = args
+            && match r.owner.as_str() {
+                "java/util/List" | "java/util/Set" => {
+                    r.descriptor.starts_with("(Ljava/util/Collection;)")
+                }
+                "com/google/common/collect/ImmutableList"
+                | "com/google/common/collect/ImmutableSet" => {
+                    r.descriptor.starts_with("(Ljava/util/Collection;")
+                        || r.descriptor.starts_with("(Ljava/lang/Iterable;")
+                }
+                _ => false,
+            }
+            && self.unavailable_server_collection(source)
+        {
+            return Some(self.unknown_host_call(r));
+        }
         let varargs = r.descriptor.starts_with("([");
         if let Some(arg) = args.first()
             && args.len() == 1
@@ -799,6 +876,15 @@ impl StdHost {
                     "unmodifiableMap" => "map",
                     _ => return None,
                 };
+                if name == "unmodifiableList"
+                    && r.descriptor == "(Ljava/util/List;)Ljava/util/List;"
+                    && crate::runtime::server_views::player_list(args.first()?)
+                {
+                    return Some(
+                        self.wrap_server_list(&args[0])
+                            .map_or_else(|| self.unknown_host_call(r), Ok),
+                    );
+                }
                 return self.unmodifiable_view(kind, args.first()?).map(Ok);
             }
             _ => return None,
@@ -859,6 +945,133 @@ impl StdHost {
         self.mutable_values(&source)
     }
 
+    // JDK 25 AbstractCollection, AbstractList and AbstractSet inspect their
+    // operands at different points. Only classify the concrete destinations
+    // whose implementations we know. This runs before the generic UOE route.
+    pub(crate) fn immutable_player_bulk(
+        &mut self,
+        r: &MethodRef,
+        marker: &str,
+        args: &[Value],
+    ) -> Option<Result<Value, NativeError>> {
+        let (index, source) = match (r.name.as_str(), r.descriptor.as_str(), args) {
+            ("addAll" | "removeAll" | "retainAll", "(Ljava/util/Collection;)Z", [source]) => {
+                (None, source)
+            }
+            ("addAll", "(ILjava/util/Collection;)Z", [Value::Int(index), source]) => {
+                (Some(*index), source)
+            }
+            _ => return None,
+        };
+        if !crate::runtime::server_views::player_list(source)
+            || !crate::runtime::is_collection_owner(&r.owner)
+            || crate::runtime::is_map_owner(&r.owner)
+        {
+            return None;
+        }
+        let unsupported = || Err(throw("java/lang/UnsupportedOperationException", None));
+        let class = crate::runtime::jar_object::collection_class(marker);
+        // A synchronized list delegates to its backing list. Guava's
+        // final methods throw even before an invalid index or retired
+        // source can be observed.
+        if guava_list(crate::runtime::jar_object::collection_class(
+            self.synchronized_target(marker),
+        )) {
+            return Some(unsupported());
+        }
+        let is_set = match class {
+            "java/util/ImmutableCollections$List12"
+            | "java/util/ImmutableCollections$ListN"
+            | "java/util/ImmutableCollections$SubList"
+            | "java/util/ImmutableCollections$Set12"
+            | "java/util/ImmutableCollections$SetN"
+            | "java/util/Collections$UnmodifiableCollection"
+            | "java/util/Collections$UnmodifiableList"
+            | "java/util/Collections$UnmodifiableRandomAccessList"
+            | "java/util/Collections$UnmodifiableSet"
+            | "com/google/common/collect/RegularImmutableSet"
+            | "com/google/common/collect/SingletonImmutableSet" => return Some(unsupported()),
+            // Empty ranges of emptyList and singletonList still check
+            // insertion indices and source size. Arrays.asList can produce
+            // the same range class, so require an immutable destination.
+            "java/util/AbstractList$RandomAccessSubList"
+                if self.unmodifiable_collections.contains_key(marker)
+                    && self
+                        .mutable_collections
+                        .get(marker)
+                        .is_some_and(Vec::is_empty) =>
+            {
+                false
+            }
+            "java/util/Collections$EmptyList"
+            | "java/util/Collections$SingletonList"
+            | "java/util/Collections$CopiesList" => false,
+            "java/util/Collections$EmptySet" | "java/util/Collections$SingletonSet" => true,
+            _ => return None,
+        };
+        // A CopiesList stores a single repeated value even when its full
+        // expansion exceeds the runtime's materialization budget.
+        let (size, element) = if let Some((count, value)) = self.repeated_collections.get(marker) {
+            (*count, Some(value))
+        } else {
+            let row = self.mutable_collections.get(marker)?;
+            (row.len(), row.first())
+        };
+        let add = r.name == "addAll";
+        let remove = r.name == "removeAll";
+        if let Some(index) = index
+            && (index < 0 || index as usize > size)
+        {
+            return Some(Err(throw(
+                "java/lang/IndexOutOfBoundsException",
+                Some(format!("Index: {index}, Size: {size}")),
+            )));
+        }
+        // AbstractSet.removeAll compares both sizes even for an empty set.
+        if size == 0 && !add && !(is_set && remove) {
+            return Some(Ok(Value::Int(0)));
+        }
+        let Some(rows) = self.server_collection_contents(source) else {
+            return Some(self.unknown_host_call(r));
+        };
+        let mutates = if add {
+            !rows.is_empty()
+        } else if size == 0 {
+            false
+        } else {
+            let found = match element? {
+                _ if rows.is_empty() => false,
+                Value::Ref(_) => false, // null and strings cannot equal players
+                Value::Host(needle) if needle.kind() == crate::runtime::HostKind::GameEntity => {
+                    let mut found = false;
+                    for candidate in rows.iter() {
+                        let Value::Host(player) = candidate else {
+                            return Some(self.unknown_host_call(r));
+                        };
+                        // Respawning replaces the object but preserves the
+                        // entity id used by Entity.equals.
+                        match crate::runtime::game_object::entity_equals(needle.key(), player.key()) {
+                            Some(true) => {
+                                found = true;
+                                break;
+                            }
+                            Some(false) => (),
+                            None => return Some(self.unknown_host_call(r)),
+                        }
+                    }
+                    found
+                }
+                _ => return Some(self.unknown_host_call(r)),
+            };
+            found == remove
+        };
+        Some(if mutates {
+            unsupported()
+        } else {
+            Ok(Value::Int(0))
+        })
+    }
+
     /// A collection member this module answers first: a mutator on an
     /// unmodifiable collection throws, and `equals` compares contents.
     pub(crate) fn unmodifiable_member(
@@ -868,6 +1081,9 @@ impl StdHost {
         args: &[Value],
     ) -> Option<Result<Value, NativeError>> {
         let class = crate::runtime::jar_object::collection_class(marker);
+        if let Some(answer) = self.immutable_player_bulk(r, marker, args) {
+            return Some(answer);
+        }
         let repeated = self.repeated_collections.get(marker).cloned();
         let repeated_size = repeated.as_ref().map(|(size, _)| *size);
         let owned_by_this_model = matches!(

@@ -277,6 +277,11 @@ pub(crate) fn entity_canonical(key: &str) -> bool {
     world_canonical(key) && player_parts(key).is_none_or(|(_, session)| session.is_some())
 }
 
+/// The row itself already identifies this player. Avoid a second UUID search.
+pub(crate) fn listed_player(player: &crate::events::FacadePlayer) -> Value {
+    server_value(player_key(player.uuid, Some(player), player.life))
+}
+
 /// The player `uuid` as the firing's façade knows them (session, life and id;
 /// a non-canonical key for a player the façade does not list).
 pub(crate) fn player_value(facade: &crate::events::EventFacade, uuid: u128) -> Value {
@@ -357,7 +362,7 @@ pub(crate) fn entity_id_of(marker: &str) -> Option<i32> {
 /// match (a respawn keeps the id, a relog takes a new one). A player without
 /// an id against an entity, or a clone's original against a player, is not
 /// known here: `None`, counted by the caller.
-fn entity_equals(a: &str, b: &str) -> Option<bool> {
+pub(crate) fn entity_equals(a: &str, b: &str) -> Option<bool> {
     if a == b {
         return Some(true);
     }
@@ -883,6 +888,7 @@ impl crate::StdHost {
     /// already exchanged, and the jar's heap. Seeded capabilities are the embedder's adapter
     /// state, which it seeds and owns.
     pub fn end_server(&mut self) {
+        self.server_views.end();
         self.saved_data.end_server();
         self.levels.clear();
         self.brigadier.end_server();

@@ -56,6 +56,14 @@ use crate::runtime::{
 };
 
 pub use crate::runtime::facade_server::{GameRuleValue, ServerFacts};
+
+/// A complete ordered pre-unload visit, independent of clocks. Each member is
+/// (dimension ID, open generation). An empty visit carries no epoch evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerLevels {
+    pub epoch: u64,
+    pub ordered: Vec<(String, u32)>,
+}
 pub use crate::runtime::facade_world::{FacadeStack, HeldItems};
 
 /// One game event the game can fire, whatever loader named it.
@@ -1755,10 +1763,14 @@ impl StdHost {
     /// yet unloaded, so a listener at `server_started` (before any level tick)
     /// still sees the levels the server opened.
     pub fn note_firing_levels(&mut self, firing: &EventFiring) {
+        if self.failed_server_attempt() {
+            return;
+        }
         for level in &firing.facade.levels {
             self.note_level(level.clone());
         }
-        if let Some(id) = firing.context.level.as_deref()
+        if !self.manages_level_views()
+            && let Some(id) = firing.context.level.as_deref()
             && !self.levels.iter().any(|level| level.id == id)
         {
             self.note_level(FacadeLevel {
@@ -1812,6 +1824,7 @@ impl StdHost {
             self.note_firing_levels(firing);
         }
         self.game_event = firing.map(Box::new);
+        self.refresh_player_views();
     }
 
     /// Add one level to the ledger, replacing the facts an earlier firing gave
@@ -1921,7 +1934,11 @@ impl StdHost {
         let channel = args.get(1).and_then(|value| {
             facade_server::channel_of(value, |marker| self.packet_types.get(marker).cloned())
         });
-        facade_server::can_send(&firing.facade.server, r, player, channel.as_deref())
+        let answer = facade_server::can_send(&firing.facade.server, r, player, channel.as_deref())?;
+        if self.failed_server_attempt() {
+            return Some(self.unknown_host_call(r));
+        }
+        Some(answer)
     }
 
     /// Answer one instance call whose receiver is a façade marker, or `None`
@@ -1934,6 +1951,9 @@ impl StdHost {
         receiver: &Value,
         args: &[Value],
     ) -> Option<Result<Value, NativeError>> {
+        if self.closed_level(receiver) {
+            return Some(self.unknown_host_call(r));
+        }
         // The event object a NeoForge/Forge listener received answers from the firing.
         if crate::runtime::host_game_event::fired_event(receiver).is_some() {
             let answer = self.facade_answer(&Facade::Event, "", r, args);
@@ -2168,7 +2188,7 @@ impl StdHost {
                             }
                             ("level" | "serverLevel", _) => {
                                 if let Some(level) = facts.level.as_deref() {
-                                    return Some(Ok(level_marker(level)));
+                                    return Some(Ok(self.view_level(level)));
                                 }
                             }
                             _ => {}
@@ -2179,6 +2199,14 @@ impl StdHost {
             }
         }
         let answer = self.facade_answer(&kind, text, r, args);
+        if answer.is_none()
+            && matches!(kind, Facade::Level(_))
+            && self.manages_level_views()
+            && matches!(r.name.as_str(), "getGameTime" | "getDayTime")
+            && r.descriptor == "()J"
+        {
+            return Some(self.unknown_host_call(r));
+        }
         Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())))
     }
 
@@ -2218,35 +2246,18 @@ impl StdHost {
                 // listener counts it instead of hearing a default that looks configured.
                 ("getMaxPlayers", "I") => facade.max_players.map(Value::Int),
                 ("getServerVersion", "Ljava/lang/String;") => Some(marker("26.3".into())),
-                ("getPlayerList", _) => Some(marker(PLAYER_LIST.into())),
-                ("overworld", _) => Some(level_marker("minecraft:overworld")),
-                ("getAllLevels", _) => {
-                    // The firing's own list when the game gave one, else the
-                    // levels the firings announced (the game's hook payloads
-                    // carry no level map).
-                    let levels = if facade.levels.is_empty() {
-                        self.levels.iter().map(|l| level_marker(&l.id)).collect()
-                    } else {
-                        facade.levels.iter().map(|l| level_marker(&l.id)).collect()
-                    };
-                    Some(self.facade_list("levels", levels))
-                }
+                ("getPlayerList", _) => Some(self.scope_server_level(marker(PLAYER_LIST.into()))),
+                ("overworld", _) => Some(self.view_level("minecraft:overworld")),
+                ("getAllLevels", _) => self.levels_view(),
                 _ => None,
             },
             Facade::PlayerList => match (name, returns) {
-                ("getPlayers", _) => {
-                    let players = facade
-                        .players
-                        .iter()
-                        .map(|p| player_marker(&facade, p.uuid))
-                        .collect();
-                    Some(self.facade_list("players", players))
-                }
+                ("getPlayers", _) => Some(self.players_view(None)),
                 ("getPlayerCount", "I") => int(facade.players.len() as i32),
                 // A server whose limit the host does not know refuses this read, so the
                 // listener counts it instead of hearing a default that looks configured.
                 ("getMaxPlayers", "I") => facade.max_players.map(Value::Int),
-                ("getServer", _) => Some(marker(SERVER.into())),
+                ("getServer", _) => Some(self.scope_server_level(marker(SERVER.into()))),
                 ("getPlayer", _) if r.descriptor.starts_with("(Ljava/util/UUID;)") => {
                     let wanted = crate::runtime::host_jdk_value::uuid_text(args.first()?)?;
                     Some(
@@ -2276,7 +2287,7 @@ impl StdHost {
                     .find(|l| l.id == *id)
                     .or_else(|| self.levels.iter().find(|l| l.id == *id));
                 match (name, returns) {
-                    ("getServer", _) => Some(marker(SERVER.into())),
+                    ("getServer", _) => Some(self.scope_server_level(marker(SERVER.into()))),
                     ("getGameTime", "J") => Some(Value::Long(level?.game_time)),
                     ("getDayTime", "J") => Some(Value::Long(level?.day_time)),
                     ("getWorldBorder", "Lnet/minecraft/world/level/border/WorldBorder;") => level?
@@ -2284,15 +2295,7 @@ impl StdHost {
                         .map(|_| crate::runtime::facade_world::border_marker(id)),
                     ("isClientSide", "Z") => flag(false),
                     ("dimension", _) => Some(dimension_key(id)),
-                    ("players", _) => {
-                        let players = facade
-                            .players
-                            .iter()
-                            .filter(|p| p.level.as_deref() == Some(*id))
-                            .map(|p| player_marker(&facade, p.uuid))
-                            .collect();
-                        Some(self.facade_list("level-players", players))
-                    }
+                    ("players", _) => Some(self.players_view(Some(id))),
                     _ => None,
                 }
             }
@@ -2328,11 +2331,13 @@ impl StdHost {
                     ("getName" | "getDisplayName", _) => Some(component_value("literal", &p.name)),
                     ("getId", "I") => Some(Value::Int(p.entity_id?)),
                     ("isAlive", "Z") => flag(true),
-                    ("level" | "serverLevel", _) => p.level.as_deref().map(level_marker),
+                    ("level" | "serverLevel", _) => {
+                        p.level.as_deref().map(|id| self.view_level(id))
+                    }
                     ("getX", "D") => sound_pos.map(|pos| Value::Float(pos[0])),
                     ("getY", "D") => sound_pos.map(|pos| Value::Float(pos[1])),
                     ("getZ", "D") => sound_pos.map(|pos| Value::Float(pos[2])),
-                    ("getServer", _) => Some(marker(SERVER.into())),
+                    ("getServer", _) => Some(self.scope_server_level(marker(SERVER.into()))),
                     _ => None,
                 }
             }
@@ -2351,12 +2356,14 @@ impl StdHost {
                         .name
                         .as_deref()
                         .map(|name| component_value("literal", name)),
-                    ("level" | "serverLevel", _) => original.level.as_deref().map(level_marker),
+                    ("level" | "serverLevel", _) => {
+                        original.level.as_deref().map(|id| self.view_level(id))
+                    }
                     ("getX", "D") => axis(0),
                     ("getY", "D") => axis(1),
                     ("getZ", "D") => axis(2),
                     ("getHealth", "F") => original.health.map(|h| Value::Float(f64::from(h))),
-                    ("getServer", _) => Some(marker(SERVER.into())),
+                    ("getServer", _) => Some(self.scope_server_level(marker(SERVER.into()))),
                     _ => None,
                 }
             }
@@ -2374,7 +2381,7 @@ impl StdHost {
                 match (name, returns) {
                     ("getId", "I") => int(entity.id),
                     ("isAlive", "Z") => flag(true),
-                    ("level", _) => entity.level.as_deref().map(level_marker),
+                    ("level", _) => entity.level.as_deref().map(|id| self.view_level(id)),
                     ("getX", "D") => sound_pos.map(|pos| Value::Float(pos[0])),
                     ("getY", "D") => sound_pos.map(|pos| Value::Float(pos[1])),
                     ("getZ", "D") => sound_pos.map(|pos| Value::Float(pos[2])),
@@ -2382,8 +2389,8 @@ impl StdHost {
                 }
             }
             Facade::Event => match (name, returns) {
-                ("getServer" | "server", _) => Some(marker(SERVER.into())),
-                ("getLevel" | "level", _) => context.level.as_deref().map(level_marker),
+                ("getServer" | "server", _) => Some(self.scope_server_level(marker(SERVER.into()))),
+                ("getLevel" | "level", _) => context.level.as_deref().map(|id| self.view_level(id)),
                 ("getPos" | "getClickedPos", _) => context
                     .pos
                     .as_ref()
@@ -2467,14 +2474,6 @@ impl StdHost {
         }
         let id = text.strip_prefix(ITEM)?;
         Some(crate::runtime::facade_world::item_answer(text, id, r, args))
-    }
-
-    /// A fresh list marker holding `values`, through the host's own
-    /// collection table so `size`/`get`/`iterator` work on it.
-    fn facade_list(&mut self, what: &str, values: Vec<Value>) -> Value {
-        let marker = format!("java/util/ArrayList#game-{what}");
-        self.mutable_collections.insert(marker.clone(), values);
-        Value::Ref(Some(marker))
     }
 
     /// Every listener this host recorded, with its event identity. The static
@@ -3211,12 +3210,16 @@ impl NativeJar {
         }
         firing.notify_client_join(host);
         let event_args = match listener.shape {
-            Some(shape) => fabric_arguments(shape, firing)?,
+            Some(shape) => fabric_arguments(shape, firing)?
+                .into_iter()
+                .map(|arg| host.scope_server_level(arg))
+                .collect(),
             None => vec![firing.event_object(&listener.source)],
         };
         let marks = host.call_log_mark();
         host.note_firing_levels(firing);
         host.game_event = Some(Box::new(firing.clone()));
+        host.refresh_player_views();
         let result = self.invoke_listener_callback(&listener.callback, event_args, host, budget);
         if let Some(after) = host.game_event.take() {
             firing.cancelled = after.cancelled;
