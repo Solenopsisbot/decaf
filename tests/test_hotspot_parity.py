@@ -68,6 +68,20 @@ class SampleIdentityHashTest(unittest.TestCase):
         self.assertIn("sample_variants", summary)
         self.assertEqual(hotspot_parity.diff(sample(), summary)["class"], "UNSTABLE")
 
+    def test_non_failure_values_are_never_masked(self):
+        left, right = sample(), sample()
+        left["phases"][0]["registrations"] = ["p.Foo@1"]
+        right["phases"][0]["registrations"] = ["p.Foo@2"]
+        self.assertIn("sample_variants", hotspot_parity.summarize([left, right]))
+
+    def test_nested_failure_hashes_are_masked_without_editing_the_report(self):
+        left, right = sample(), sample()
+        left["stops"][0]["causes"] = ["loader 'knot' @1"]
+        right["stops"][0]["causes"] = ["loader 'knot' @2"]
+        summary = hotspot_parity.summarize([left, right])
+        self.assertNotIn("sample_variants", summary)
+        self.assertEqual(summary["stops"][0]["causes"], ["loader 'knot' @1"])
+
     def test_only_a_hash_after_a_name_is_masked(self):
         # Not after a name, not hex, or longer than a 32-bit hash: real text that must still compare.
         for left, right in (("(@1)", "(@2)"), ("p.Foo@zz", "p.Foo@zy"), ("p.Foo@123456789", "p.Foo@123456788")):

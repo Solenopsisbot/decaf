@@ -458,24 +458,37 @@ def stages(jar, loader):
 # "p.Foo@1b6d3586"). HotSpot seeds each thread's identity-hash generator from a shared sequence,
 # so the value moves with thread start order from run to run, as it does on a real launch.
 # `summarize` compares a jar's samples with it masked; the reported text keeps it.
-IDENTITY_HASH = re.compile(r"(?<=[\w$])( ?)@[0-9a-f]{1,8}\b")
+IDENTITY_HASH = re.compile(
+    r"(?<![\w.$])((?:loader (?:'[^']+'|[\w.$]+) |(?:[\w$]+\.)+[\w$]+ ?|[A-Z][\w$]* ?))@[0-9a-f]{1,8}\b"
+)
 
 
 def summarize(samples):
     first = samples[0].copy()
     snapshots = [{k: v for k, v in sample.items() if k not in ("peak_rss_kib", "timings_ms")}
                  for sample in samples]
+
+    def sample_stop(stop):
+        # Only failure text varies for this reason. Registrations, events and
+        # counted member names can legitimately contain strings like Foo@1.
+        def mask(text):
+            return IDENTITY_HASH.sub(r"\1@<identity-hash>", text) if text else text
+
+        clean = stop.copy()
+        for key in ("message", "detail"):
+            clean[key] = mask(stop.get(key))
+        if "causes" in stop:
+            clean["causes"] = [mask(cause) for cause in stop["causes"]]
+        return stop_identity(clean)
+
     def identity(snapshot):
         if not snapshot["stops"]:
             return snapshot
         # Raw details repeat in reason and the phase failure strings. Preserve
         # them for triage, but compare the same normalized stops on every axis.
-        return dict(snapshot, reason=None, stops=[stop_identity(s) for s in snapshot["stops"]],
+        return dict(snapshot, reason=None, stops=[sample_stop(s) for s in snapshot["stops"]],
                     phases=[{k: v for k, v in p.items() if k != "failures"} for p in snapshot["phases"]])
-    def comparable(snapshot):
-        text = json.dumps(identity(snapshot), sort_keys=True, default=str)
-        return IDENTITY_HASH.sub(r"\1@<identity-hash>", text)
-    if any(comparable(s) != comparable(snapshots[0]) for s in snapshots[1:]):
+    if any(identity(s) != identity(snapshots[0]) for s in snapshots[1:]):
         first["sample_variants"] = snapshots
     first["peak_rss_kib"] = int(statistics.median(f["peak_rss_kib"] for f in samples))
     first["timings_ms"] = {"wall": statistics.median(f["timings_ms"]["wall"] for f in samples)}
