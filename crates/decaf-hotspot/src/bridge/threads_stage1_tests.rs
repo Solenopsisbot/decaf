@@ -3,7 +3,7 @@
 //! Runs in a dedicated child process (`DECAF_THREADS_STAGE1_CHILD=1`) with
 //! `-Ddecaf.threads.test.hooks=1` so it owns a clean HotSpot JVM and verifies every Stage 1
 //! invariant, including:
-//! - Thread identity, `toString` + 16-path String fingerprint guards, and M19 file-epoch cleanliness
+//! - Thread identity, `toString` + String fingerprint guards, and M19 file-epoch cleanliness
 //! - M8 200-iteration join-before-epilogue probe
 //! - B8(a), B8(b), B8(c), and M15 unified `ExecContext` isolation & inline-dependent Bridge refusal
 //! - B1''' two-thread per-`ExecContext` `observed_by`, `allOf` vs `anyOf`, and M14/M18/M19
@@ -82,7 +82,14 @@ fn compile_jar(
 
 const MOD_IDENTITY_SRC: &str = r#"package testmod;
 
+import java.io.*;
 import java.text.MessageFormat;
+import java.util.Formatter;
+import java.util.Locale;
+import java.util.StringJoiner;
+import java.util.function.BiFunction;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -193,6 +200,78 @@ public final class IdentityMod {
     public static String callUnnamedGetName() { return new Thread(() -> {}).getName(); }
     public static boolean callIsDaemonOn(Thread t) { return t.isDaemon(); }
 
+    static class Parent extends Thread {}
+    static final class LoaderThread extends Parent {
+        int calls;
+        @Override public ClassLoader getContextClassLoader() {
+            if (++calls != 1) throw new AssertionError("virtual re-entry through super");
+            return super.getContextClassLoader();
+        }
+    }
+    static final class Direct extends Thread {
+        @Override public ClassLoader getContextClassLoader() {
+            Supplier<ClassLoader> getter = super::getContextClassLoader;
+            return getter.get();
+        }
+    }
+
+    static final class Sequence implements CharSequence {
+        int conversions;
+        public int length() { throw new AssertionError("speculative length"); }
+        public char charAt(int i) { throw new AssertionError(); }
+        public CharSequence subSequence(int i, int j) { throw new AssertionError(); }
+        public String toString() { return "sequence" + ++conversions; }
+    }
+    static final class Ignoring extends PrintWriter {
+        Object received;
+        Ignoring() { super(new StringWriter()); }
+        @Override public void print(Object value) { received = value; }
+        @Override public PrintWriter format(String fmt, Object... args) { received = args; return this; }
+        void viaSuper(Object value) { super.print(value); }
+    }
+
+    public static boolean controls() {
+        ClassLoader loader = Thread.currentThread().getContextClassLoader();
+        Thread child = new LoaderThread();
+        if (child.getContextClassLoader() != loader || new Direct().getContextClassLoader() != loader) {
+            throw new AssertionError("wrong super context loader");
+        }
+        Sequence seq = new Sequence();
+        StringJoiner joiner = new StringJoiner(",");
+        Consumer<CharSequence> add = joiner::add;
+        add.accept(seq);
+        joiner.add(seq);
+        if (!"sequence1,sequence2".equals(joiner.toString()) || seq.conversions != 2) return false;
+
+        Object unused = new java.util.AbstractCollection<String>() {
+            @Override public int size() { throw new AssertionError("speculative size"); }
+            @Override public java.util.Iterator<String> iterator() { throw new AssertionError("speculative iteration"); }
+        };
+        Ignoring writer = new Ignoring();
+        PrintWriter out = writer;
+        out.print(unused);
+        if (writer.received != unused) return false;
+        Object[] args = { unused, Thread.currentThread() };
+        out.printf("%s", args);
+        if (writer.received != args) return false;
+        Object[] sixtyFour = new Object[64];
+        sixtyFour[63] = seq;
+        if (!"sequence3".equals(String.format("%64$s", sixtyFour)) || sixtyFour[63] != seq) return false;
+        String text = String.format(Locale.ROOT, "%3$s/%3$S/%4$04d/%5$b/%6$s",
+                unused, Thread.currentThread(), seq, 17, false, new CustomThread());
+        if (!text.equals("sequence4/SEQUENCE5/0017/false/my-custom-worker") || seq.conversions != 5) return false;
+        java.text.FieldPosition field = new java.text.FieldPosition(MessageFormat.Field.ARGUMENT);
+        StringBuffer existing = new StringBuffer("old");
+        if (new MessageFormat("={0}").format(new Object[] { seq }, existing, field) != existing
+                || !"old=sequence6".contentEquals(existing) || field.getBeginIndex() != 4
+                || field.getEndIndex() != 13 || seq.conversions != 6) return false;
+        java.util.Formattable custom = (fmt, flags, width, precision) -> fmt.format("custom");
+        return "custom".equals("%s".formatted(custom));
+    }
+
+    public static final StringBuilder destination = new StringBuilder();
+    public static final StringBuffer buffer = new StringBuffer();
+
     public static String toStringCase(int which) {
         Thread t = new Thread(() -> {}, "explicit-but-id-still-leaks");
         return switch (which) {
@@ -212,12 +291,109 @@ public final class IdentityMod {
             case 13 -> ((Function<Object, String>) Objects::toString).apply(t);
             case 14 -> new StringBuilder("a").insert(0, t).toString();
             case 15 -> new Holder(t).toString();
+            case 16 -> String.format(Locale.ROOT, "%S", Thread.currentThread());
+            case 17 -> "%.10S".formatted(List.of(t));
+            case 18 -> {
+                new Formatter(destination).format("%s", t);
+                yield "" + destination.charAt(8);
+            }
+            case 19 -> {
+                BiFunction<String, Object[], Formatter> format = new Formatter(destination)::format;
+                format.apply("%1$S", new Thread[] { t });
+                yield "" + destination.charAt(8);
+            }
+            case 20 -> ((BiFunction<String, Object[], String>) String::format).apply("%S", new Object[] { t });
+            case 21 -> {
+                Consumer<Object> append = destination::append;
+                append.accept(t);
+                yield "" + destination.charAt(8);
+            }
+            case 22 -> {
+                new MessageFormat("{0}").format(new Object[] { t }, buffer, null);
+                yield "" + buffer.charAt(8);
+            }
+            case 23 -> {
+                new Ignoring().viaSuper(List.of(t));
+                yield "unprotected super.print";
+            }
+            case 24 -> {
+                StringWriter text = new StringWriter();
+                new PrintWriter(text).printf(Locale.ROOT, "%S", List.of(t));
+                yield "" + text.getBuffer().charAt(9);
+            }
+            case 25 -> {
+                Consumer<Object> print = new PrintStream(new ByteArrayOutputStream())::println;
+                print.accept(t);
+                yield "unprotected println";
+            }
+            case 26 -> String.format("%s", new Object[65]);
+            case 27 -> ((Function<Object[], String>) Arrays::deepToString).apply(new Object[] { t });
+            case 28 -> {
+                java.text.Format fmt = new MessageFormat("{0}");
+                yield fmt.format(new Object[] { t });
+            }
+            case 29 -> {
+                Object observer = new Object() {
+                    @Override public String toString() {
+                        if (!buffer.isEmpty()) throw new AssertionError("exposed an earlier argument");
+                        return "ok";
+                    }
+                };
+                new MessageFormat("{0}{1}").format(new Object[] { t, observer }, buffer, null);
+                yield "unchecked mutable output";
+            }
+            case 30 -> new Thread() {
+                @Override public String toString() { return super.toString(); }
+            }.toString();
+            case 31 -> {
+                BiFunction<String, Object[], PrintWriter> format = new PrintWriter(new StringWriter())::format;
+                format.apply("%s", new Object[] { new AtomicReference<>(t) });
+                yield "unprotected PrintWriter::format";
+            }
             default -> throw new IllegalArgumentException("bad case " + which);
         };
     }
 
     public static Thread constructThreadViaNew() {
         return new Thread(() -> {});
+    }
+}
+"#;
+
+const MOD_LOGGING_SRC: &str = r#"package testmod;
+
+import java.util.function.Function;
+import java.util.function.Supplier;
+import org.apache.logging.log4j.message.Message;
+import org.apache.logging.log4j.message.ParameterizedMessage;
+import org.apache.logging.log4j.util.StringBuilderFormattable;
+
+public final class LoggingMod {
+    public static final StringBuilder destination = new StringBuilder();
+
+    public static boolean controls() {
+        StringBuilder output = new StringBuilder("old");
+        StringBuilderFormattable custom = builder -> {
+            if (builder != output) throw new AssertionError("substituted a custom output");
+            builder.append("!");
+        };
+        custom.formatTo(output);
+        new ParameterizedMessage("{}", "ok").formatTo(output);
+        return "old!ok".contentEquals(output);
+    }
+
+    public static String toStringCase(int which) {
+        Message m = new ParameterizedMessage("{}", Thread.currentThread());
+        return switch (which) {
+            case 0 -> m.getFormattedMessage();
+            case 1 -> ((Function<Message, String>) Message::getFormattedMessage).apply(m);
+            case 2 -> ((Supplier<String>) m::getFormattedMessage).get();
+            case 3 -> {
+                ((StringBuilderFormattable) m).formatTo(destination);
+                yield "" + destination.charAt(8);
+            }
+            default -> throw new AssertionError();
+        };
     }
 }
 "#;
@@ -349,7 +525,7 @@ public final class Stage1Probe {
         return "OK";
     }
 
-    /** 1. Identity & 16-path toString fingerprint tests via rewritten ModClassLoader classes. */
+    /** 1. Identity & toString fingerprint tests via rewritten ModClassLoader classes. */
     public static String testIdentityAndToString(String identityJar, String factsPath) throws Exception {
         Driver.open(new String[] { identityJar }, factsPath);
         // A Fabric server launch says its side (Entrypoints.open): only then is the dispatch
@@ -436,9 +612,26 @@ public final class Stage1Probe {
         }
         check(unnamedRefused && Counted.total() == cBeforeUnnamed + 1, "unnamed getName must count and refuse");
 
-        // All 16 Thread#toString / String-fingerprint paths must COUNT and throw String placeholder Refused
+        long beforeControls = Counted.total();
+        check((boolean) mod.getMethod("controls").invoke(null) && Counted.total() == beforeControls,
+                "special dispatch, ignored arguments, custom conversions and overrides must stay exact");
+        checkStringCases(mod, 32);
+        check(((StringBuilder) mod.getField("destination").get(null)).isEmpty(), "builder leaked thread text");
+        check(((StringBuffer) mod.getField("buffer").get(null)).isEmpty(), "buffer leaked thread text");
+        if (Boolean.getBoolean("decaf.test.mixin.service")) {
+            Class<?> logging = Class.forName("testmod.LoggingMod", true, Driver.loader);
+            long c0 = Counted.total();
+            check((boolean) logging.getMethod("controls").invoke(null) && Counted.total() == c0,
+                    "ordinary Log4j and custom formatTo must stay exact");
+            checkStringCases(logging, 4);
+            check(((StringBuilder) logging.getField("destination").get(null)).isEmpty(), "Log4j leaked thread text");
+        }
+        return "OK";
+    }
+
+    private static void checkStringCases(Class<?> mod, int cases) throws Exception {
         Method toStringCase = mod.getMethod("toStringCase", int.class);
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < cases; i++) {
             long c0 = Counted.total();
             boolean refused = false;
             try {
@@ -447,10 +640,9 @@ public final class Stage1Probe {
                 refused = ite.getCause() instanceof Refused;
             }
             check(refused && Counted.total() == c0 + 1,
-                    "toStringCase(" + i + ") must count once and refuse (refused=" + refused
+                    mod.getName() + ".toStringCase(" + i + ") must count once and refuse (refused=" + refused
                             + ", delta=" + (Counted.total() - c0) + ")");
         }
-        return "OK";
     }
 
     /** A synchronous dependent sees the outcome before join's epilogue wait can hide a late write. */
@@ -1080,11 +1272,17 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
         STAGE1_PROBE,
     );
 
+    let require_mixin = std::env::var_os("DECAF_REQUIRE_MIXIN").is_some();
+    let mut identity_sources = vec![("testmod/IdentityMod.java", MOD_IDENTITY_SRC)];
+    let libs = require_mixin.then(|| {
+        identity_sources.push(("testmod/LoggingMod.java", MOD_LOGGING_SRC));
+        std::env::var_os("DECAF_FABRIC_CP").expect("source scripts/build.sh first")
+    });
     let identity_jar = compile_jar(
         tmp.path(),
         "identity-mod",
-        &[("testmod/IdentityMod.java", MOD_IDENTITY_SRC)],
-        None,
+        &identity_sources,
+        libs.as_deref().map(Path::new),
     );
     let plugin_jar = compile_jar(
         tmp.path(),
@@ -1120,11 +1318,9 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
 
     use decaf_hotspot::vm::{Vm, VmConfig};
     let mut class_path = vec![classes];
-    let require_mixin = std::env::var_os("DECAF_REQUIRE_MIXIN").is_some();
-    if require_mixin {
+    if let Some(cp) = libs {
         // build.sh supplies the compiled Mixin implementation and its libraries.
         // Keep the fixture's own classes first and the game shims off its class path.
-        let cp = std::env::var_os("DECAF_FABRIC_CP").expect("source scripts/build.sh first");
         class_path.extend(
             std::env::split_paths(&cp)
                 .filter(|p| !p.as_os_str().is_empty() && !p.ends_with("shims-fabric.jar")),

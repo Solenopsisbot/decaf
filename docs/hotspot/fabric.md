@@ -297,6 +297,10 @@ Every channel that could hand a mod a host path for a mod jar:
 | the dispatch thread: `getName`, `threadId`/`getId`, `getStackTrace`, `toString` and concatenation, the context class loader | `getName` exact (`"main"`) on a server-role launch, counted on a client (`"Render thread"` in MC 26.3) and wherever the side is unknown. `threadId`, `getId`, `Thread#getStackTrace` and `toString` (directly or through a concatenation or `String.valueOf`) are counted on every kind: an attached thread's id and Decaf's frames under the entrypoint differ from real Java. The context class loader is exact: the loader that defines mod classes, as Knot's is. `Throwable#getStackTrace` and `StackWalker` stay residue, like the frames above |
 | `getGameDir`, `getConfigDir`, `getModsDir` | the `/horizon` texts above |
 
+The thread string guards inspect at most 64 arguments in a guarded formatter array.
+Larger arrays count and refuse before formatting. This limit also applies when the
+format string would only have used a few arguments.
+
 The built-ins stay counted:
 - `java`: the real loader's root is the `java.home` directory, a host path that would be honest only if Decaf's sandbox JVM
   were the game's JVM. It is not: the host model answers `java.version` `21.0.0` and no `java.home`, so answering the root

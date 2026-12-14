@@ -8,11 +8,9 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.TreeSet;
@@ -979,161 +977,130 @@ public final class ModThreads {
     }
 
     /**
-     * Stringify an argument once and run {@link #checkString(String)} — used for
-     * {@code StringBuilder#append(Object)/insert(int, Object)},
-     * {@code StringBuffer#append(Object)/insert(int, Object)}, and exact
-     * {@code PrintStream/PrintWriter#print/println(Object)}.
+     * Convert only when the JDK would. In particular a Formatter may ignore an argument, use
+     * it more than once, or apply precision and locale-specific case conversion before writing
+     * to a mod's Appendable. Checking that destination afterwards would already be too late.
      */
-    public static String stringifyArg(Object obj) {
-        return checkString(String.valueOf(obj));
+    private record CheckedText(Object value) {
+        @Override public String toString() { return checkString(value.toString()); }
+        @Override public int hashCode() { return value.hashCode(); } // Formatter %h
     }
 
-    /** Check a {@link CharSequence} argument (e.g. {@code StringJoiner#add(CharSequence)}). */
-    public static CharSequence checkCharSequence(CharSequence cs) {
-        if (cs == null) return null;
-        if (cs instanceof String s) {
-            return checkString(s);
-        }
-        if (cs instanceof StringBuilder || cs instanceof StringBuffer) {
-            checkString(cs.toString());
-            return cs;
-        }
-        if (cs.length() >= 8 && cs.toString().indexOf("Thread[#") >= 0) {
+    /** Object overloads of builder append/insert and the JDK print methods use String.valueOf. */
+    public static Object checkedText(Object value) {
+        return value == null ? null : new CheckedText(value);
+    }
+
+    public static StringJoiner join(StringJoiner joiner, CharSequence value) {
+        if (joiner == null) throw new NullPointerException();
+        // StringJoiner.add calls String.valueOf exactly once, even on an arbitrary CharSequence.
+        String text = checkString(String.valueOf(value));
+        if (text == null) throw new NullPointerException();
+        return joiner.add(text);
+    }
+
+    /**
+     * Only the argument vector is inspected. Never visit a container, invoke an iterator or
+     * pre-render an argument. Leave typed conversions (including Formattable) to Formatter.
+     * Copy on the first substitution, widening covariant arrays such as Thread[] to Object[].
+     */
+    public static Object[] formatArguments(Object[] args) {
+        if (args == null) return null;
+        if (args.length > 64) {
             countStringPlaceholder("java/lang/Thread", "toString", "()Ljava/lang/String;");
+            throw new AssertionError("String placeholder returned");
         }
-        return cs;
+        Object[] result = args;
+        for (int i = 0; i < args.length; i++) {
+            Object value = args[i];
+            if (value == null || value instanceof String || value instanceof Boolean
+                    || value instanceof Character || value instanceof Byte || value instanceof Short
+                    || value instanceof Integer || value instanceof Long || value instanceof Float
+                    || value instanceof Double || value instanceof java.math.BigInteger
+                    || value instanceof java.math.BigDecimal || value instanceof java.util.Date
+                    || value instanceof java.util.Calendar || value instanceof java.util.Formattable
+                    || value instanceof java.time.temporal.TemporalAccessor && !(value instanceof Thread)) continue;
+            if (result == args) result = java.util.Arrays.copyOf(args, args.length, Object[].class);
+            result[i] = new CheckedText(value);
+        }
+        return result;
     }
 
-    /** PrintStream#print(Object) wrapper: exact once-stringify on PrintStream, bounded pre-scan on subclasses. */
-    public static void printObject(PrintStream ps, Object obj) {
-        if (ps == null) throw new NullPointerException();
-        if (ps.getClass() == PrintStream.class) {
-            ps.print(stringifyArg(obj));
-            return;
-        }
-        checkObjectGraph(obj);
-        ps.print(obj);
-    }
-
-    /** PrintStream#println(Object) wrapper. */
-    public static void printlnObject(PrintStream ps, Object obj) {
-        if (ps == null) throw new NullPointerException();
-        if (ps.getClass() == PrintStream.class) {
-            ps.println(stringifyArg(obj));
-            return;
-        }
-        checkObjectGraph(obj);
-        ps.println(obj);
-    }
-
-    /** PrintWriter#print(Object) wrapper. */
-    public static void printObject(PrintWriter pw, Object obj) {
-        if (pw == null) throw new NullPointerException();
-        if (pw.getClass() == PrintWriter.class) {
-            pw.print(stringifyArg(obj));
-            return;
-        }
-        checkObjectGraph(obj);
-        pw.print(obj);
-    }
-
-    /** PrintWriter#println(Object) wrapper. */
-    public static void printlnObject(PrintWriter pw, Object obj) {
-        if (pw == null) throw new NullPointerException();
-        if (pw.getClass() == PrintWriter.class) {
-            pw.println(stringifyArg(obj));
-            return;
-        }
-        checkObjectGraph(obj);
-        pw.println(obj);
-    }
-
-    /** Bounded fail-closed graph check (depth <= 4, elements <= 64, identity visited set) for subclass sinks. */
-    private static void checkObjectGraph(Object root) {
-        if (root == null) return;
-        IdentityHashMap<Object, Boolean> visited = new IdentityHashMap<>();
-        int[] budget = new int[] { 64 };
-        checkObjectNode(root, 0, visited, budget);
-    }
-
-    private static void checkObjectNode(
-            Object node, int depth, IdentityHashMap<Object, Boolean> visited, int[] budget) {
-        if (node == null) return;
-        if (node instanceof String s) {
-            checkString(s);
-            return;
-        }
-        if (node instanceof Thread t) {
-            if (usesJdkThreadToString(t)) {
-                countStringPlaceholder("java/lang/Thread", "toString", "()Ljava/lang/String;");
-            }
-            return;
-        }
-        if (node instanceof Number || node instanceof Boolean || node instanceof Character
-                || node instanceof Enum<?> || node instanceof Class<?>) {
-            return;
-        }
-        if (visited.put(node, Boolean.TRUE) != null) return;
-        if (depth > 4 || --budget[0] < 0) {
-            // Fail-closed only for container/wrapper types that could hold a Thread.
-            if (isContainerLike(node)) {
-                countStringPlaceholder("java/lang/Thread", "toString", "()Ljava/lang/String;");
-            }
-            return;
-        }
-        if (node instanceof Object[] arr) {
-            for (Object elem : arr) {
-                checkObjectNode(elem, depth + 1, visited, budget);
-            }
-        } else if (node instanceof Collection<?> c) {
-            for (Object elem : c) {
-                checkObjectNode(elem, depth + 1, visited, budget);
-            }
-        } else if (node instanceof Map<?, ?> m) {
-            for (Map.Entry<?, ?> e : m.entrySet()) {
-                checkObjectNode(e.getKey(), depth + 1, visited, budget);
-                checkObjectNode(e.getValue(), depth + 1, visited, budget);
-            }
-        } else if (node instanceof Map.Entry<?, ?> e) {
-            checkObjectNode(e.getKey(), depth + 1, visited, budget);
-            checkObjectNode(e.getValue(), depth + 1, visited, budget);
-        } else if (node instanceof Optional<?> opt) {
-            if (opt.isPresent()) checkObjectNode(opt.get(), depth + 1, visited, budget);
-        } else if (node instanceof AtomicReference<?> ref) {
-            checkObjectNode(ref.get(), depth + 1, visited, budget);
-        }
-    }
-
-    private static boolean isContainerLike(Object o) {
-        return o instanceof Object[] || o instanceof Collection<?> || o instanceof Map<?, ?>
-                || o instanceof Map.Entry<?, ?> || o instanceof Optional<?>
-                || o instanceof AtomicReference<?>;
-    }
-
-    private static boolean usesJdkThreadToString(Thread t) {
+    // A mod override must see the original arguments, even if it ignores them completely.
+    // For invokespecial use the named superclass. An inherited JDK printf delegates virtually
+    // to format, so in that case also check the actual receiver's format implementation.
+    private static boolean jdkPrinter(Class<?> type, String name, Class<?>... parameters) {
+        if (type == PrintStream.class || type == PrintWriter.class) return true;
         try {
-            return t.getClass().getMethod("toString").getDeclaringClass() == Thread.class;
-        } catch (NoSuchMethodException e) {
-            return true;
+            Class<?> owner = type.getMethod(name, parameters).getDeclaringClass();
+            return owner == PrintStream.class || owner == PrintWriter.class;
+        } catch (NoSuchMethodException missing) {
+            return false;
         }
     }
 
-    /** Forwarder targets for rewritten method references (Object::toString, String::valueOf, Objects::toString). */
-    public static String methodRefToString(Object obj) {
-        if (obj == null) throw new NullPointerException();
-        return checkString(obj.toString());
+    public static Object printArgument(Object receiver, Object value, Class<?> special, String name) {
+        if (!(receiver instanceof PrintStream || receiver instanceof PrintWriter)) return value;
+        Class<?> target = special == null ? receiver.getClass() : special;
+        return jdkPrinter(target, name, Object.class) ? checkedText(value) : value;
     }
 
-    public static String methodRefValueOf(Object obj) {
-        return checkString(String.valueOf(obj));
+    public static Object[] printArguments(Object receiver, Object[] args, Class<?> special,
+            String name, boolean locale) {
+        if (!(receiver instanceof PrintStream || receiver instanceof PrintWriter)) return args;
+        Class<?> target = special == null ? receiver.getClass() : special;
+        Class<?>[] parameters = locale
+                ? new Class<?>[] { java.util.Locale.class, String.class, Object[].class }
+                : new Class<?>[] { String.class, Object[].class };
+        if (!jdkPrinter(target, name, parameters)
+                || name.equals("printf") && !jdkPrinter(receiver.getClass(), "format", parameters)) {
+            return args;
+        }
+        return formatArguments(args);
     }
 
-    public static String methodRefObjectsToString(Object obj) {
-        return checkString(java.util.Objects.toString(obj));
+    /**
+     * Both mutable MessageFormat entry points are final. Stage their output so even a later
+     * argument's toString or a failure half way through cannot expose the earlier thread ID.
+     * Preserve the caller's buffer and the absolute indices written to FieldPosition.
+     */
+    public static StringBuffer formatMessage(java.text.Format format, Object args, StringBuffer out,
+            java.text.FieldPosition position) {
+        if (!(format instanceof java.text.MessageFormat message) || out == null) {
+            return format.format(args, out, position);
+        }
+        int offset = out.length();
+        var shifted = position == null || offset == 0 ? position : new java.text.FieldPosition(0) {
+            @Override public java.text.Format.Field getFieldAttribute() { return position.getFieldAttribute(); }
+            @Override public void setBeginIndex(int index) { position.setBeginIndex(offset + index); }
+            @Override public void setEndIndex(int index) { position.setEndIndex(offset + index); }
+        };
+        StringBuffer pending = new StringBuffer();
+        try {
+            message.format(args, pending, shifted);
+        } finally {
+            out.append(checkString(pending.toString()));
+        }
+        return out;
     }
 
-    public static String methodRefObjectsToStringDefault(Object obj, String nullDefault) {
-        return checkString(java.util.Objects.toString(obj, nullDefault));
+    /** No compile-time dependency on Log4j. A custom formatTo must receive the real builder. */
+    public static StringBuilder logDestination(Object receiver, StringBuilder out, Class<?> special) {
+        if (receiver == null || out == null) return out;
+        Class<?> target = special == null ? receiver.getClass() : special;
+        try {
+            Class<?> owner = target.getMethod("formatTo", StringBuilder.class).getDeclaringClass();
+            if (owner.getName().equals("org.apache.logging.log4j.message.ParameterizedMessage")) {
+                return new StringBuilder();
+            }
+        } catch (NoSuchMethodException missing) {
+            // Let the original invocation report a linkage failure.
+        }
+        return out;
+    }
+
+    public static void finishLog(StringBuilder out, StringBuilder pending) {
+        if (out != pending) out.append(checkString(pending.toString()));
     }
 
     // ---- File-inert count helpers (M19) -----------------------------------------------------
