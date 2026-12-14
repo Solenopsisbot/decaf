@@ -3654,6 +3654,8 @@ mod tests {
             "next_random_source",
             // Counts of entrypoint declarations the runner reached (`lib.rs`).
             "entrypoint_declarations_run",
+            // Number of client joins seen by this host (`game_object.rs`).
+            "client_joins",
             "next_unmodifiable_collection",
             "next_reversed_view",
             "next_ranged_attribute",
