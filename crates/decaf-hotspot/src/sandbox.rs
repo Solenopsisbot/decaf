@@ -29,10 +29,9 @@ const VFS_CLASS: &str = "decaf/rt/sandbox/VfsCalls";
 pub(crate) enum OverlayProperty {
     /// Key is untainted and absent in the launch model. Ambient JVM properties are separate.
     Unset,
-    /// Key has an exact non-null value in this launch's state ((a) intrinsic or (c) mod-owned).
+    /// Key has an intrinsic, fixed launch or mod-owned String value.
     Set(String),
-    /// Key is tainted (counted write/replacement), invalid, or a (b) launch-dependent key set on
-    /// the host JVM.
+    /// Key is tainted, invalid or launch-dependent.
     Unknown,
 }
 

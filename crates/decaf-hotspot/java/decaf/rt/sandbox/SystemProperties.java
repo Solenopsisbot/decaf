@@ -411,11 +411,11 @@ public final class SystemProperties {
 
     /** Status of a side-effect-free host/runtime query against a launch's property overlay. */
     public enum OverlayStatus {
-        /** Key has an exact non-null value in this launch's state ((a) intrinsic or (c) mod-owned). */
+        /** Key has an intrinsic, fixed launch or mod-owned String value. */
         SET,
-        /** Key is untainted and absent in both this launch's overlay and the host JVM. */
+        /** Key is absent in this launch. A host property may still exist. */
         UNSET,
-        /** Key is tainted (counted write/replacement), invalid, or a (b) launch-dependent key set on the host JVM. */
+        /** Key is tainted, invalid or launch-dependent. */
         UNKNOWN
     }
 

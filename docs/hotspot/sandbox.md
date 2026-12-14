@@ -1246,12 +1246,16 @@ Decaf runtime and host gates (for example, realpack r20 gating Fabric API file-i
 - **Java:** `SystemProperties.lookup(ClassLoader loader, String key)` / `SystemProperties.lookupActive(String key)` returning `OverlayLookup(OverlayStatus status, String value)` (`isSet()`, `isUnset()`, `isUnknown()`), plus the JNI-friendly `SystemProperties.lookupEncoded(String key)` (`"U"`, `"?"`, or `"S:<value>"`).
 - **Rust:** `crate::sandbox::overlay_property(&mut env, key)` returning `OverlayProperty::{Unset, Set(String), Unknown}`.
 
-Semantics for a queried `key`:
-- **`Unset`:** untainted in the active launch overlay and absent in both the overlay and host `System.props` (e.g. `fabric.event.dumpInvokers` on a normal launch where no mod wrote it).
-- **`Set(value)`:** untainted `(a)` intrinsic snapshot value or `(c)` mod-owned overlay value.
-- **`Unknown`:** tainted by a counted write or whole-table replacement (`System.setProperty("fabric.event.dumpInvokers", ...)`, `System.setProperties(nonNull)`, `Properties.clear()`, etc.), invalid (`null`/empty), or a `(b)` launch-dependent key set on the host JVM (such as `java.class.path`).
+The query reports the current state of the launch model. It does not track earlier writes or table escapes.
+
+- **`Unset`** means untainted and absent from this launch. A host JVM property can still exist. A gate that also depends on host absence must check that separately.
+- **`Set(value)`** covers intrinsic snapshots, fixed launch values and mod-owned strings.
+- **`Unknown`** covers tainted keys, skipped whole-table mutations, invalid keys and launch-dependent values such as `java.class.path`, independent of their presence on the host.
 
 ### Remaining property gaps
+
+- The supported Fabric and NeoForge launch paths select a launch model and validate the default charset. A plain harness that calls `Driver.open` alone bypasses that check.
+- The stock host has no mod-owned property seeds. A custom host supplying seeds can observe a miss through a guarded parent reader or side-effect-free query before the first overlay initialization.
 
 - `OverlayProperties.load` parses into a temporary `Properties` before merging (so malformed input leaves the overlay unchanged rather than keeping earlier lines), and `putAll` validates non-null entries upfront before mutating.
 - Host-side Rust consumers of `StdHost.properties` are unaffected by mod overlay writes.
