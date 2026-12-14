@@ -295,6 +295,7 @@ public final class Bridge {
             }
         }
         NAMED.clear();
+        decaf.rt.sandbox.SystemProperties.reset();
     }
 
     /** Called by Rust after closing native admission, while the owner is still attached. */
@@ -319,6 +320,7 @@ public final class Bridge {
             }
             resetHandles();
             LOOKUP.remove();
+            decaf.rt.sandbox.SystemProperties.reset();
         } finally {
             if (interrupted) Thread.currentThread().interrupt();
         }

@@ -363,7 +363,7 @@ pub(crate) fn decide(
     }
     if property_set {
         return Err(format!(
-            "{DUMP_PROPERTY} is set or a mutable properties table escaped"
+            "{DUMP_PROPERTY} cannot be proven absent throughout this launch"
         ));
     }
     if let Some(writer) = &session.property_written {

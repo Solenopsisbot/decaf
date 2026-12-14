@@ -66,6 +66,10 @@ public final class Rewrite {
             MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType,
                     CD_String, CD_String, CD_String, CD_int, CD_int));
 
+    private static final DirectMethodHandleDesc LINK_FIELD = MethodHandleDesc.ofMethod(
+            DirectMethodHandleDesc.Kind.STATIC, BOUNDARY, "linkStaticField",
+            MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType, CD_Class));
+
     private static final ClassFile CLASS_FILE = ClassFile.of();
     private static final ConcurrentHashMap<String, Optional<Shape>> JDK_SHAPES = new ConcurrentHashMap<>();
 
@@ -110,9 +114,25 @@ public final class Rewrite {
     }
 
     public void validate(ClassModel model) {
+        validate(model, null);
+    }
+
+    /**
+     * {@code bytes}, when given, are the class file {@code model} parsed: the calls-r4 ruling 1
+     * scan ({@link StandardSystemPropertyScan}) then runs only on a class file that contains the
+     * bytes {@code StandardSystemProperty} at all, which almost none do.
+     */
+    public void validate(ClassModel model, byte[] bytes) {
         for (var m : model.methods()) {
             if ((m.flags().flagsMask() & ClassFile.ACC_NATIVE) != 0) {
                 throw Bridge.refuse(model.thisClass().asInternalName() + "#native member");
+            }
+        }
+        if (bytes == null || StandardSystemPropertyScan.mayMention(bytes)) {
+            String where = StandardSystemPropertyScan.declared(model);
+            if (where != null) {
+                throw Bridge.refuse(model.thisClass().asInternalName() + " names "
+                        + LibraryPolicy.STANDARD_SYSTEM_PROPERTY + " (" + where + ")");
             }
         }
     }
@@ -121,9 +141,10 @@ public final class Rewrite {
     public boolean fastNeeds(CodeElement element) {
         if (placeholderUse(element)) return true;
         return switch (element) {
-            case FieldInstruction f -> consoleField(f) || deniedField(f);
+            case FieldInstruction f -> consoleField(f) || deniedField(f) || guardedLibraryField(f);
             case TypeCheckInstruction t -> executorCast(t);
-            case LoadConstantInstruction c -> unsafeConstant(c.constantValue());
+            case LoadConstantInstruction c -> unsafeConstant(c.constantValue())
+                    || StandardSystemPropertyScan.constant(c.constantValue());
             // H6: a construction of a modelled JDK stream class is swapped for its stand-in
             // (`Pass.rewrite`). A string switch, so it belongs with the O(1) checks, which
             // `ModClassLoader.rewrittenMethods`' single-pass scan reads directly.
@@ -382,6 +403,17 @@ public final class Rewrite {
             case FieldInstruction f when deniedField(f) -> {
                 refuse(code, f.owner().asInternalName() + "#" + f.name().stringValue()
                         + ":" + f.type().stringValue());
+                return true;
+            }
+            case FieldInstruction f when guardedLibraryField(f) -> {
+                code.invokedynamic(DynamicCallSiteDesc.of(LINK_FIELD, f.name().stringValue(),
+                        MethodTypeDesc.of(f.typeSymbol()), f.owner().asSymbol()));
+                return true;
+            }
+            case LoadConstantInstruction c when StandardSystemPropertyScan.constant(c.constantValue()) -> {
+                // calls-r4 ruling 1: `StandardSystemProperty.class`, its array classes, or a
+                // MethodType naming it would hand mod code the Class (getEnumConstants, ...).
+                refuse(code, "class constant " + LibraryPolicy.STANDARD_SYSTEM_PROPERTY);
                 return true;
             }
             case LoadConstantInstruction c when unsafeConstant(c.constantValue()) -> {
@@ -1183,6 +1215,14 @@ public final class Rewrite {
                 owner.startsWith("decaf/rt/") || owner.equals(Policy.MIXIN_SERVICE) ||
                 owner.equals("java/lang/System") && Policy.direct(owner, f.name().stringValue(),
                         f.type().stringValue()) == Action.REFUSE;
+    }
+
+    private static boolean guardedLibraryField(FieldInstruction f) {
+        if (f.opcode() != Opcode.GETSTATIC) return false;
+        String name = f.name().stringValue();
+        String desc = f.type().stringValue();
+        return LibraryPolicy.countedStaticField(f.owner().asInternalName(), name, desc)
+                || LibraryPolicy.possibleInheritedField(name, desc);
     }
 
     private static boolean unsafeConstant(ConstantDesc value) {

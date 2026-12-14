@@ -2413,7 +2413,8 @@ fn plugin_decision_from_a_placeholder_refuses_the_selection() {
             "demo/Plug.java",
             &plugin(
                 "",
-                r#"return Integer.getInteger("java.specification.version") != null;"#,
+                // Launch-/JVM-cached `(b3)` property (`io.netty.allocator.maxOrder`): counted on both runtimes.
+                r#"return Integer.getInteger("io.netty.allocator.maxOrder") != null;"#,
             ),
         ),
         ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
@@ -5936,6 +5937,13 @@ fn logging_state_members_are_gated() {
         "COUNT org/apache/logging/log4j/util/PropertiesUtil#addPropertySource(Lorg/apache/logging/log4j/util/PropertySource;)V",
         "COUNT org/apache/logging/log4j/util/PropertiesUtil#removePropertySource(Lorg/apache/logging/log4j/util/PropertySource;)V",
         "COUNT org/apache/logging/log4j/util/PropertiesUtil#reload()V",
+        // calls-r3 re-review M2: Log4j's environment source reads the host's System.getenv,
+        // which a launch does not fix; every member counts and the constructor refuses.
+        "REFUSE org/apache/logging/log4j/util/EnvironmentPropertySource#<init>()V",
+        "COUNT org/apache/logging/log4j/util/EnvironmentPropertySource#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+        "COUNT org/apache/logging/log4j/util/EnvironmentPropertySource#containsProperty(Ljava/lang/String;)Z",
+        "COUNT org/apache/logging/log4j/util/EnvironmentPropertySource#getPropertyNames()Ljava/util/Collection;",
+        "COUNT org/apache/logging/log4j/util/EnvironmentPropertySource#forEach(Lorg/apache/logging/log4j/util/BiConsumer;)V",
         // What mods use stays the game's answer.
         "PASS org/slf4j/LoggerFactory#getLogger(Ljava/lang/String;)Lorg/slf4j/Logger;",
         "PASS org/slf4j/LoggerFactory#getLogger(Ljava/lang/Class;)Lorg/slf4j/Logger;",
@@ -6567,6 +6575,31 @@ fn real_mixin_set_accessible_allows_exact_members_and_refuses_shims_standins_and
             "package sa.mixin; @org.spongepowered.asm.mixin.Mixin(sa.Dummy.class) public class DummyMixin {}",
         ),
         (
+            "sa/MutateMixinsExt.java",
+            r#"package sa;
+import java.lang.reflect.Field;
+import java.util.TreeSet;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.transformer.ext.IExtension;
+import org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext;
+public class MutateMixinsExt implements IExtension {
+    @Override public boolean checkActive(MixinEnvironment env) { return true; }
+    @Override public void preApply(ITargetClassContext context) {
+        try {
+            Field f = Class.forName("org.spongepowered.asm.mixin.transformer.TargetClassContext")
+                    .getDeclaredField("mixins");
+            f.setAccessible(true);
+            f.set(context, new TreeSet<>());
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+    @Override public void postApply(ITargetClassContext context) {}
+    @Override public void export(MixinEnvironment env, String name, boolean force, ClassNode classNode) {}
+}"#,
+        ),
+        (
             "sa/Main.java",
             r#"package sa;
 import java.io.FileInputStream;
@@ -6622,11 +6655,22 @@ public class Main {
         f.setAccessible(true);
         kept = f;
     }
+    @SuppressWarnings("unchecked")
     public static void setReadOnlyMixinsField() throws Exception {
-        Field f = Class.forName("org.spongepowered.asm.mixin.transformer.TargetClassContext")
-                .getDeclaredField("mixins");
-        f.setAccessible(true);
-        f.set(null, null);
+        Extensions ext = (Extensions) ((IMixinTransformer) MixinEnvironment.getDefaultEnvironment()
+                .getActiveTransformer()).getExtensions();
+        MutateMixinsExt custom = new MutateMixinsExt();
+        Field fExt = Extensions.class.getDeclaredField("extensions");
+        fExt.setAccessible(true);
+        ((List<Object>) fExt.get(ext)).add(custom);
+        Field fAct = Extensions.class.getDeclaredField("activeExtensions");
+        fAct.setAccessible(true);
+        List<Object> active = new java.util.ArrayList<>(ext.getActiveExtensions());
+        active.add(custom);
+        fAct.set(ext, active);
+        // Trigger weaving of sa.Dummy so MutateMixinsExt.preApply runs with a real
+        // TargetClassContext receiver and writes a non-null TreeSet into its mixins field.
+        kept = Dummy.v();
     }
     public static void setReadOnlyExtensionsField() throws Exception {
         Extensions ext = (Extensions) ((IMixinTransformer) MixinEnvironment.getDefaultEnvironment()
@@ -6643,7 +6687,12 @@ public class Main {
             name,
             json!({"schemaVersion":1,"id":"sa","version":"1","mixins":["sa.mixins.json"],
                    "entrypoints":{"main":[entry]}}),
-            &["sa/Main", "sa/Dummy", "sa/mixin/DummyMixin"],
+            &[
+                "sa/Main",
+                "sa/Dummy",
+                "sa/MutateMixinsExt",
+                "sa/mixin/DummyMixin",
+            ],
             vec![(
                 "sa.mixins.json",
                 br#"{"package":"sa.mixin","mixins":["DummyMixin"]}"#.to_vec(),
@@ -7398,6 +7447,13 @@ import org.spongepowered.asm.service.MixinService;
 public class Ident {
     static void out(String s) { throw new AssertionError("OBSERVED " + s); }
     static Class<?> service() { return MixinService.getService().getClass(); }
+    static final String SSP = "com.google.common.base.StandardSystemProperty";
+    public static void propertyEnum() throws Exception {
+        out("found=" + MixinService.getService().getClassProvider().findClass(SSP));
+    }
+    public static void propertyArray() throws Exception {
+        out("found=" + MixinService.getService().getClassProvider().findClass("[L" + SSP + ";", false));
+    }
     // B2: the service class's arrays, by each spelling.
     public static void arrayType() { out("loader=" + (service().arrayType().getClassLoader() != null)); }
     public static void arrayConstant() { out("loader=" + (MixinServiceKnot[].class.getClassLoader() != null)); }
@@ -7471,6 +7527,8 @@ public class Ident {
         ),
     ]);
     let stages = [
+        "propertyEnum",
+        "propertyArray",
         "arrayType",
         "arrayConstant",
         "arrayInstance",
@@ -7522,6 +7580,33 @@ public class Ident {
             br#"{"required":true,"package":"demo.mixin","mixins":["IdMixin"]}"#.to_vec(),
         )],
     );
+    let cwd = rt.work.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let extra: Vec<_> = parent_library_jars(&rt.libs)
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("guava-")
+        })
+        .collect();
+    assert_eq!(extra.len(), 1);
+    for (stage, args) in [
+        ("propertyEnum", "Ljava/lang/String;"),
+        ("propertyArray", "Ljava/lang/String;Z"),
+    ] {
+        let report = rt.launch_with(&cwd, &[&jar], stage, &extra, "");
+        let key = format!(
+            "org/spongepowered/asm/service/IClassProvider#findClass({args})Ljava/lang/Class;"
+        );
+        assert_eq!(
+            report["unknown_host_calls"],
+            json!([[key, 1]]),
+            "{stage}: {report}"
+        );
+        assert_eq!(observed(&report), "", "{stage}: {report}");
+    }
     // B2: the service array's loader is Decaf's: counted, and refused at its use (a
     // `ClassLoader` placeholder), whichever way the array was made.
     let loader = "java/lang/Class#getClassLoader()Ljava/lang/ClassLoader;";
@@ -7708,4 +7793,269 @@ fn mixin_service_shadowed_on_the_class_path_fails_by_name() {
         report.to_string().contains(named),
         "a shadowed service must fail by name: {report}"
     );
+}
+
+/// N1 (calls-r2 re-review, probe A1): when `configs.excluded == 0` because every listed mixin
+/// targets a mod class, a plugin's `getMixins()` companion targeting a game class is still
+/// applied by H5a. Pairing that jar with a non-builtin `IExtension` must record the B1 count
+/// rather than reporting `ran-clean`.
+///
+/// Unlike a listed mixin (which `Configs` leaves to H5a by its target's name alone), a plugin
+/// companion's targets are resolved by real Mixin through `Service#getClassNode`: a target it
+/// cannot find is dropped (`@Mixin target ... was not found`) before `readSelection` sees it,
+/// exactly as Fabric's Mixin drops a client-only class such as `net.minecraft.client.KeyMapping`
+/// on a dedicated server. So the companion targets a server class, and the launch puts a
+/// stand-in for it on the parent class path, where the server shims serve the real one.
+#[test]
+fn non_builtin_mixin_extension_with_plugin_companion_game_mixin_is_counted() {
+    let work = work("mixin-ext-companion");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        (
+            "ra/Ext.java",
+            r#"package ra;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.transformer.ext.IExtension;
+import org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext;
+public class Ext implements IExtension {
+    @Override public boolean checkActive(MixinEnvironment env) { return true; }
+    @Override public void preApply(ITargetClassContext context) {}
+    @Override public void postApply(ITargetClassContext context) {}
+    @Override public void export(MixinEnvironment env, String name, boolean force, ClassNode classNode) {}
+}"#,
+        ),
+        (
+            "ra/Main.java",
+            r#"package ra;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.transformer.IMixinTransformer;
+import org.spongepowered.asm.mixin.transformer.ext.Extensions;
+public class Main {
+    public static void run() {
+        Extensions ext = (Extensions) ((IMixinTransformer) MixinEnvironment.getDefaultEnvironment()
+                .getActiveTransformer()).getExtensions();
+        ext.add(new Ext());
+    }
+}"#,
+        ),
+        (
+            "rb/Dummy.java",
+            "package rb; public class Dummy { public static int v() { return 1; } }",
+        ),
+        (
+            "rb/mixin/DummyMixin.java",
+            "package rb.mixin; @org.spongepowered.asm.mixin.Mixin(rb.Dummy.class) public class DummyMixin {}",
+        ),
+        (
+            "rb/mixin/GameCompanion.java",
+            "package rb.mixin; @org.spongepowered.asm.mixin.Mixin(targets = \"net.minecraft.server.MinecraftServer\") public class GameCompanion {}",
+        ),
+        (
+            // The game class the companion targets: on the parent class path only (below).
+            "net/minecraft/server/MinecraftServer.java",
+            "package net.minecraft.server; public class MinecraftServer {}",
+        ),
+        (
+            "rb/Plugin.java",
+            r#"package rb;
+import java.util.List;
+import java.util.Set;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
+import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
+public class Plugin implements IMixinConfigPlugin {
+    @Override public void onLoad(String mixinPackage) {}
+    @Override public String getRefMapperConfig() { return null; }
+    @Override public boolean shouldApplyMixin(String t, String m) { return true; }
+    @Override public void acceptTargets(Set<String> my, Set<String> other) {}
+    @Override public List<String> getMixins() { return List.of("GameCompanion"); }
+    @Override public void preApply(String t, ClassNode tc, String m, IMixinInfo i) {}
+    @Override public void postApply(String t, ClassNode tc, String m, IMixinInfo i) {}
+}"#,
+        ),
+        (
+            "rb/Main.java",
+            "package rb; public class Main { public static void run() { Dummy.v(); } }",
+        ),
+    ]);
+
+    let ext_jar = rt.jar(
+        "ra.jar",
+        json!({"schemaVersion":1,"id":"ra","version":"1","entrypoints":{"main":["ra.Main::run"]}}),
+        &["ra/Main", "ra/Ext"],
+        vec![],
+    );
+    let comp_jar = rt.jar(
+        "rb.jar",
+        json!({"schemaVersion":1,"id":"rb","version":"1","mixins":["rb.mixins.json"],
+               "entrypoints":{"main":["rb.Main::run"]}}),
+        &[
+            "rb/Main",
+            "rb/Dummy",
+            "rb/Plugin",
+            "rb/mixin/DummyMixin",
+            "rb/mixin/GameCompanion",
+        ],
+        vec![(
+            "rb.mixins.json",
+            br#"{"package":"rb.mixin","plugin":"rb.Plugin","mixins":["DummyMixin"]}"#.to_vec(),
+        )],
+    );
+
+    // The game jar the real launch serves from the parent class path (the server shims):
+    // just the stand-in class, outside every mod jar.
+    let game = work.0.join("game");
+    let standin = "net/minecraft/server/MinecraftServer.class";
+    fs::create_dir_all(game.join("net/minecraft/server")).unwrap();
+    fs::copy(rt.fixture.join(standin), game.join(standin)).unwrap();
+    let extra = [game];
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    let expected_key = "org/spongepowered/asm/mixin/transformer/ext/Extensions#preApply(Mixin extension may cancel or adjust mixins H5a applies)V";
+    let has_b1 = |report: &serde_json::Value| {
+        report["unknown_host_calls"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r[0] == expected_key && r[1] == 1))
+    };
+    // Mixin must have resolved the companion's game target: a dropped target leaves nothing
+    // for the gate to see, and the probe below would pass or fail for the wrong reason.
+    let target_found =
+        |report: &serde_json::Value| !report["mixin"]["log"].to_string().contains("was not found");
+
+    // Control: companion jar alone (no non-builtin extension) has no B1 count.
+    let alone = rt.launch_with(&cwd, &[&comp_jar], "main", &extra, "");
+    assert!(target_found(&alone), "{alone}");
+    assert!(
+        !has_b1(&alone),
+        "unexpected B1 count without non-builtin extension: {alone}"
+    );
+
+    // Probe A1: non-builtin extension + companion game-target mixin (left_to_h5a == 0):
+    // must record the B1 count and never report ran-clean.
+    let paired = rt.launch_with(&cwd, &[&ext_jar, &comp_jar], "main", &extra, "");
+    assert!(target_found(&paired), "{paired}");
+    assert_eq!(paired["mixin"]["left_to_h5a"], 0, "{paired}");
+    assert_ne!(paired["verdict"], "ran-clean", "{paired}");
+    assert_eq!(paired["verdict"], "ran-hollow", "{paired}");
+    assert!(
+        has_b1(&paired),
+        "expected B1 H5a extension count {expected_key} for plugin companion game mixin in {paired}"
+    );
+}
+
+/// Prime the same shape and injection caches that a later caller consults, without
+/// executing the call before its target has been woven. Read and Prime are distinct
+/// classes so a stale in-memory plan is distinguishable from an already defined caller.
+fn tweaker_weave_fixture(rt: &Runtime, parent: bool) -> PathBuf {
+    fs::write(&rt.facts, "C 1 game/Item java/lang/Object\n").unwrap();
+    javac(
+        &[],
+        &[write(
+            &rt.work.join("game/Item.java"),
+            "package game; public class Item {}",
+        )],
+        &rt.classes,
+    );
+    let (target, mixin, check) = if parent {
+        (
+            "demo.Extra",
+            "public interface Change extends demo.Parent {}",
+            "Object x = new game.Item(); boolean seen = x instanceof Parent;",
+        )
+    } else {
+        (
+            "demo.Child",
+            "public class Change extends game.Item { public int extra() { return 42; } }",
+            "if (new Child().extra() != 42) throw new AssertionError(\"lost woven method\");",
+        )
+    };
+    let reader = |name: &str| {
+        format!(
+            "package demo; public class {name} {{ public static void touch() {{}} public static void run() {{ {check} }} }}"
+        )
+    };
+    // Compile the readers against the widened API. Only the bare Child goes into the jar.
+    rt.compile_with(&[
+        ("demo/Extra.java", "package demo; public interface Extra { default int extra() { return 7; } }"),
+        ("demo/Parent.java", "package demo; public interface Parent {}"),
+        ("demo/Child.java", "package demo; public class Child extends game.Item { public int extra() { return 7; } }"),
+        ("demo/Prime.java", &reader("Prime")),
+        ("demo/Read.java", &reader("Read")),
+    ], std::slice::from_ref(&rt.classes));
+    rt.compile_with(&[
+        ("demo/Child.java", if parent {
+            "package demo; public class Child extends game.Item implements Extra { public static void touch() {} }"
+        } else {
+            "package demo; public class Child extends game.Item { public static void touch() {} }"
+        }),
+        ("patch/Change.java", &format!("package patch; @org.spongepowered.asm.mixin.Mixin({target}.class) {mixin}")),
+    ], std::slice::from_ref(&rt.classes));
+    rt.jar("tweaker.jar", json!({
+        "schemaVersion":1, "id":"woven", "version":"1", "mixins":["change.json"],
+        "accessWidener":"mod.classtweaker",
+        "entrypoints":{
+            "first":["demo.Child::touch","demo.Read::run"],
+            "primed":["demo.Prime::touch","demo.Child::touch","demo.Read::run"],
+            "reuse":["demo.Child::touch","demo.Prime::run"]
+        }
+    }), &["demo/Child", "demo/Extra", "demo/Parent", "demo/Prime", "demo/Read", "patch/Change"],
+    vec![
+        ("change.json", br#"{"required":true,"package":"patch","compatibilityLevel":"JAVA_21","mixins":["Change"]}"#.to_vec()),
+        ("mod.classtweaker", b"classTweaker v2 official\ninject-interface game/Item demo/Extra\n".to_vec()),
+    ])
+}
+
+fn check_tweaker_weave(name: &str, parent: bool) {
+    let work = work(name);
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let jar = tweaker_weave_fixture(&rt, parent);
+    let cached = format!("-Ddecaf.rewrite.cache={}", rt.work.join("cache").display());
+    let off = "-Ddecaf.rewrite.cache=off";
+    let mut wrong = vec![];
+    for (stage, opts) in [
+        ("first", off),
+        ("primed", off),
+        ("primed", cached.as_str()),
+        ("reuse", cached.as_str()),
+    ] {
+        let report = rt.launch(&[&jar], stage, true, opts);
+        assert_eq!(report["booted"], true, "{report}");
+        assert_eq!(report["mixin"]["woven_classes"], 1, "{report}");
+        assert_eq!(report["mixin"]["failed_transformations"], 0, "{report}");
+        let failed = &report["failed"];
+        let refusals = &report["bridge_refusals"];
+        let ok = if parent {
+            let reason = "class tweaker inject-interface demo/Parent on game/Item";
+            failed.as_array().unwrap().len() == 1
+                && failed[0].as_str().unwrap().contains(reason)
+                && refusals.as_array().unwrap().len() == 1
+                && refusals[0].as_str().unwrap().contains(reason)
+        } else {
+            failed == &json!([]) && refusals == &json!([]) && report["verdict"] == "ran-clean"
+        };
+        if !ok || report["unknown_host_call_count"] != 0 {
+            wrong.push(format!(
+                "{stage} {opts}: failed {failed}, refused {refusals}, calls {}",
+                report["unknown_host_calls"]
+            ));
+        }
+    }
+    assert!(!cache_files(&rt.work.join("cache")).is_empty());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn tweaker_weave_replaces_inherited_default_with_subclass_method() {
+    check_tweaker_weave("tweak-method", false);
+}
+
+#[test]
+fn tweaker_weave_adds_parent_to_injection_index() {
+    check_tweaker_weave("tweak-parent", true);
 }

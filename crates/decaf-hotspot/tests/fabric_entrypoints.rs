@@ -1113,6 +1113,16 @@ public class Charsets {
         Charset utf8 = StandardCharsets.UTF_8, ascii = StandardCharsets.US_ASCII;
         CharsetEncoder encoder = utf8.newEncoder(), narrow = ascii.newEncoder();
         CharsetDecoder decoder = StandardCharsets.UTF_16.newDecoder();
+        String null1, null2, kelvin1, kelvin2;
+        try { Charset.forName(null); null1 = "no"; }
+        catch (Throwable t) { null1 = t.getClass().getSimpleName() + ":" + t.getMessage(); }
+        try { Charset.forName(null, utf8); null2 = "no"; }
+        catch (Throwable t) { null2 = t.getClass().getSimpleName() + ":" + t.getMessage(); }
+        // calls-r3 review m1: U+212A Kelvin sign must NOT fold to ASCII 'k'.
+        String kelvin = "UnicodeBigUnmar\u212aed";
+        try { Charset.forName(kelvin); kelvin1 = "no"; }
+        catch (Throwable t) { kelvin1 = t.getClass().getSimpleName(); }
+        kelvin2 = String.valueOf(Charset.forName(kelvin, null));
         return Charset.defaultCharset().displayName() + "|" + utf8.displayName()
                 + "|" + StandardCharsets.ISO_8859_1.displayName(java.util.Locale.GERMAN)
                 + "|" + encoder.canEncode("héllo ☃") + "|" + encoder.canEncode('\ud800')
@@ -1123,7 +1133,18 @@ public class Charsets {
                 + "|" + (decoder.unmappableCharacterAction() == CodingErrorAction.REPORT)
                 + "|" + decoder.isAutoDetecting() + "|" + utf8.contains(ascii) + "|" + ascii.contains(utf8)
                 + "|" + utf8.canEncode() + "|" + utf8.name() + "|" + ascii.isRegistered()
-                + "|" + utf8.aliases().contains("UTF8");
+                + "|" + utf8.aliases().contains("UTF8")
+                + "|" + (Charset.forName("UTF-8") == StandardCharsets.UTF_8)
+                + "|" + (Charset.forName("uTf-8") == StandardCharsets.UTF_8)
+                + "|" + (Charset.forName("utf8") == StandardCharsets.UTF_8)
+                + "|" + (Charset.forName("US-ASCII") == StandardCharsets.US_ASCII)
+                + "|" + (Charset.forName("ISO-8859-1") == StandardCharsets.ISO_8859_1)
+                + "|" + (Charset.forName("latin1") == StandardCharsets.ISO_8859_1)
+                + "|" + (Charset.forName("UTF-16") == StandardCharsets.UTF_16)
+                + "|" + (Charset.forName("UTF-16BE") == StandardCharsets.UTF_16BE)
+                + "|" + (Charset.forName("UTF-16LE") == StandardCharsets.UTF_16LE)
+                + "|" + (Charset.forName("UTF-8", ascii) == StandardCharsets.UTF_8)
+                + "|" + null1 + "|" + null2 + "|" + kelvin1 + "|" + kelvin2;
     }
     public static void main(String[] args) {
         int checked = 0;
@@ -1184,7 +1205,9 @@ public class Main {{
         kept = StandardCharsets.UTF_8.compareTo(StandardCharsets.US_ASCII) + "|"
                 + StandardCharsets.UTF_8.newEncoder().maxBytesPerChar();
     }}
-    public static void forName() {{ kept = Charset.forName("UTF-8"); }}
+    public static void forNameCustom() {{ kept = Charset.forName("X-MOD-CUSTOM"); }}
+    public static void forNameExtended() {{ kept = Charset.forName("Shift_JIS"); }}
+    public static void forNameFallback() {{ kept = Charset.forName("X-MOD-CUSTOM", StandardCharsets.UTF_8); }}
     public static void reset() {{ kept = StandardCharsets.UTF_8.newEncoder().reset(); }}
 }}"#
         ),
@@ -1234,9 +1257,19 @@ public class Main {{
     // members never see anything but a real JDK object.
     for (file, entry, call) in [
         (
-            "forname.jar",
-            "n.Main::forName",
+            "forname-custom.jar",
+            "n.Main::forNameCustom",
             "java/nio/charset/Charset#forName(Ljava/lang/String;)Ljava/nio/charset/Charset;",
+        ),
+        (
+            "forname-extended.jar",
+            "n.Main::forNameExtended",
+            "java/nio/charset/Charset#forName(Ljava/lang/String;)Ljava/nio/charset/Charset;",
+        ),
+        (
+            "forname-fallback.jar",
+            "n.Main::forNameFallback",
+            "java/nio/charset/Charset#forName(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/nio/charset/Charset;",
         ),
         (
             "reset.jar",
@@ -1259,6 +1292,74 @@ public class Main {{
             "{census}"
         );
     }
+
+    // A mod jar shipping META-INF/services/java.nio.charset.spi.CharsetProvider must NOT have
+    // its provider consulted: standard names return JDK StandardCharsets singletons cleanly,
+    // and the custom provider's charset stays counted and refuses at return.
+    let provider_src = write(
+        &work.0.join("n/ModCharsetProvider.java"),
+        r#"package n;
+import java.nio.charset.*;
+import java.nio.charset.spi.CharsetProvider;
+import java.util.*;
+public final class ModCharsetProvider extends CharsetProvider {
+    static { if (true) throw new AssertionError("ModCharsetProvider must never be loaded"); }
+    @Override public Iterator<Charset> charsets() { return Collections.emptyIterator(); }
+    @Override public Charset charsetForName(String name) { return null; }
+}"#,
+    );
+    javac(&["--release", "25"], &[provider_src], &rt.fixture);
+    let provider_std = work.0.join("provider-std.jar");
+    fs::write(
+        &provider_std,
+        jar(
+            json!({"schemaVersion":1,"id":"provstd","version":"1","entrypoints":{"main":["n.Main::run"]}}),
+            vec![
+                ("n/Main.class", class(&rt.fixture, "n/Main.class")),
+                ("n/Charsets.class", class(&rt.fixture, "n/Charsets.class")),
+                (
+                    "n/ModCharsetProvider.class",
+                    class(&rt.fixture, "n/ModCharsetProvider.class"),
+                ),
+                (
+                    "META-INF/services/java.nio.charset.spi.CharsetProvider",
+                    b"n.ModCharsetProvider\n".to_vec(),
+                ),
+            ],
+        ),
+    )
+    .unwrap();
+    let census = launch(&rt, &[&provider_std], "main", true);
+    assert_eq!(census["verdict"], "ran-clean", "{census}");
+    assert_eq!(census["counted_calls"], json!({}), "{census}");
+
+    let provider_custom = work.0.join("provider-custom.jar");
+    fs::write(
+        &provider_custom,
+        jar(
+            json!({"schemaVersion":1,"id":"provcustom","version":"1","entrypoints":{"main":["n.Main::forNameCustom"]}}),
+            vec![
+                ("n/Main.class", class(&rt.fixture, "n/Main.class")),
+                ("n/Charsets.class", class(&rt.fixture, "n/Charsets.class")),
+                (
+                    "n/ModCharsetProvider.class",
+                    class(&rt.fixture, "n/ModCharsetProvider.class"),
+                ),
+                (
+                    "META-INF/services/java.nio.charset.spi.CharsetProvider",
+                    b"n.ModCharsetProvider\n".to_vec(),
+                ),
+            ],
+        ),
+    )
+    .unwrap();
+    let census = launch(&rt, &[&provider_custom], "main", true);
+    assert_eq!(census["verdict"], "refused", "{census}");
+    assert_eq!(
+        census["counted_calls"],
+        json!({"java/nio/charset/Charset#forName(Ljava/lang/String;)Ljava/nio/charset/Charset;": 1}),
+        "{census}"
+    );
 }
 
 /// Realpack-r14 (docs/hotspot/parity.md, "Charset transcoding"): nightconfig 3.6's
@@ -3504,4 +3605,1506 @@ public class HoldDispatch {
         failures.is_empty(),
         "dispatch watchdog or missing bounded detach failure: {failures:?}"
     );
+}
+
+/// hotspot-calls-r3: per-launch `System` property overlay (docs/hotspot/sandbox.md, "System
+/// properties"). Mod-owned keys update the per-launch `OverlayProperties` live and are visible
+/// across mods through `System.getProperty`, `Boolean.getBoolean`, `Integer.getInteger`,
+/// `Long.getLong`, `System.getProperties()`, `System.clearProperty`, and untainted
+/// `System.setProperties(null)`, matching a real JDK 25 oracle verbatim. Reserved JDK /
+/// parent-library / Fabric / MC / Decaf keys, non-null `System.setProperties(custom)`, tainted
+/// `System.setProperties(null)`, and whole-table clears stay counted and taint affected reads.
+#[test]
+fn system_property_overlay_models_mod_keys_and_counts_reserved_and_set_properties() {
+    let work = work("sysprops");
+    let rt = runtime(&work);
+    let oracle_src = write(
+        &work.0.join("p/SysPropsOracle.java"),
+        r##"package p;
+import java.io.StringReader;
+import java.util.Map;
+import java.util.Properties;
+import java.util.TreeMap;
+import java.util.function.Function;
+public class SysPropsOracle {
+    public static String transcript() throws Exception {
+        StringBuilder sb = new StringBuilder();
+        // 1. setProperty / getProperty / clearProperty & previous-value semantics
+        sb.append("init=").append(System.getProperty("com.ishland.c2me.opts.natives_math.duringGameInit")).append('\n');
+        sb.append("def=").append(System.getProperty("com.ishland.c2me.opts.natives_math.duringGameInit", "def")).append('\n');
+        sb.append("set1=").append(System.setProperty("com.ishland.c2me.opts.natives_math.duringGameInit", "true")).append('\n');
+        sb.append("get1=").append(System.getProperty("com.ishland.c2me.opts.natives_math.duringGameInit")).append('\n');
+        sb.append("set2=").append(System.setProperty("com.ishland.c2me.opts.natives_math.duringGameInit", "false")).append('\n');
+        sb.append("clr1=").append(System.clearProperty("com.ishland.c2me.opts.natives_math.duringGameInit")).append('\n');
+        sb.append("afterClr=").append(System.getProperty("com.ishland.c2me.opts.natives_math.duringGameInit")).append('\n');
+        sb.append("clr2=").append(System.clearProperty("com.ishland.c2me.opts.natives_math.duringGameInit")).append('\n');
+
+        // 2. Boolean.getBoolean
+        sb.append("bNull=").append(Boolean.getBoolean(null)).append('\n');
+        sb.append("bEmpty=").append(Boolean.getBoolean("")).append('\n');
+        sb.append("bAbs=").append(Boolean.getBoolean("mymod.flag")).append('\n');
+        System.setProperty("mymod.flag", "TrUe");
+        sb.append("bTrue=").append(Boolean.getBoolean("mymod.flag")).append('\n');
+        System.setProperty("mymod.flag", "yes");
+        sb.append("bYes=").append(Boolean.getBoolean("mymod.flag")).append('\n');
+        System.clearProperty("mymod.flag");
+        sb.append("bClr=").append(Boolean.getBoolean("mymod.flag")).append('\n');
+
+        // 3. Integer.getInteger & Long.getLong (all 3 overloads + decode formats)
+        sb.append("iNull=").append(Integer.getInteger(null)).append('\n');
+        sb.append("iEmpty=").append(Integer.getInteger("", 7)).append('\n');
+        sb.append("iDef=").append(Integer.getInteger("jctools.mpmc.max.lookahead.step", 4096)).append('\n');
+        sb.append("iAbs=").append(Integer.getInteger("jctools.mpmc.max.lookahead.step")).append('\n');
+        System.setProperty("jctools.mpmc.max.lookahead.step", "0x20");
+        sb.append("iHex=").append(Integer.getInteger("jctools.mpmc.max.lookahead.step", 4096)).append('\n');
+        System.setProperty("jctools.mpmc.max.lookahead.step", "#10");
+        sb.append("iHash=").append(Integer.getInteger("jctools.mpmc.max.lookahead.step", Integer.valueOf(9))).append('\n');
+        System.setProperty("jctools.mpmc.max.lookahead.step", "notanint");
+        sb.append("iBad=").append(Integer.getInteger("jctools.mpmc.max.lookahead.step", 99)).append('\n');
+
+        sb.append("lNull=").append(Long.getLong(null)).append('\n');
+        sb.append("lEmpty=").append(Long.getLong("", 9L)).append('\n');
+        sb.append("lDef=").append(Long.getLong("rx3.io-keep-alive-time", 60L)).append('\n');
+        System.setProperty("rx3.io-keep-alive-time", "010");
+        sb.append("lOct=").append(Long.getLong("rx3.io-keep-alive-time", 60L)).append('\n');
+        System.setProperty("rx3.io-keep-alive-time", "bad");
+        sb.append("lBad=").append(Long.getLong("rx3.io-keep-alive-time", Long.valueOf(12L))).append('\n');
+
+        // 4. Live System.getProperties() identity, getClass, per-key views, load, intrinsic reads
+        Properties props = System.getProperties();
+        sb.append("same=").append(props == System.getProperties()).append('\n');
+        sb.append("cls=").append(props.getClass().getName()).append('\n');
+        Function<Object, Class<?>> classFn = Object::getClass;
+        sb.append("fnCls=").append(classFn.apply(props).getName()).append('\n');
+
+        // (a) JVM- and machine-intrinsic keys match the embedded JDK 25 verbatim.
+        sb.append("osArch=").append(System.getProperty("os.arch")).append('\n');
+        sb.append("osName=").append(System.getProperty("os.name")).append('\n');
+        sb.append("javaVer=").append(System.getProperty("java.version")).append('\n');
+        sb.append("javaSpec=").append(System.getProperty("java.specification.version")).append('\n');
+        sb.append("javaSpecInt=").append(Integer.getInteger("java.specification.version")).append('\n');
+        sb.append("javaVm=").append(System.getProperty("java.vm.name")).append('\n');
+        sb.append("javaHome=").append(System.getProperty("java.home")).append('\n');
+        sb.append("fileEnc=").append(System.getProperty("file.encoding")).append('\n');
+        sb.append("pathSep=").append(System.getProperty("path.separator")).append('\n');
+        sb.append("lineSepLen=").append(System.lineSeparator().length()).append('\n');
+        sb.append("propsOsArch=").append(props.getProperty("os.arch")).append('\n');
+        sb.append("propsHasOsArch=").append(props.containsKey("os.arch")).append('\n');
+        sb.append("propsKeySetHasOsArch=").append(props.keySet().contains("os.arch")).append('\n');
+
+        props.setProperty("fancymenu.afma.temp_dir", "/horizon/game/config/afma");
+        sb.append("pToSys=").append(System.getProperty("fancymenu.afma.temp_dir")).append('\n');
+        System.setProperty("fancymenu.afma.temp_dir", "/horizon/game/config/afma2");
+        sb.append("sysToP=").append(props.getProperty("fancymenu.afma.temp_dir")).append('\n');
+
+        props.load(new StringReader("mymod.loaded=42\nmymod.iter=hello\n"));
+        sb.append("loaded=").append(Integer.getInteger("mymod.loaded", 0)).append('\n');
+        sb.append("ksRm=").append(props.keySet().remove("mymod.loaded")).append('\n');
+        sb.append("afterKsRm=").append(System.getProperty("mymod.loaded")).append('\n');
+        sb.append("esHas=").append(props.entrySet().contains(Map.entry("mymod.iter", "hello"))).append('\n');
+        sb.append("esRm=").append(props.entrySet().remove(Map.entry("mymod.iter", "hello"))).append('\n');
+        sb.append("afterEsRm=").append(System.getProperty("mymod.iter")).append('\n');
+
+        // 5. Exact checkKey / null-value / non-String ClassCastException behavior
+        try { System.setProperty(null, "a"); sb.append("setNull=no\n"); }
+        catch (Throwable t) { sb.append("setNull=").append(t.getClass().getName()).append(':').append(t.getMessage()).append('\n'); }
+        try { System.setProperty("", "a"); sb.append("setEmpty=no\n"); }
+        catch (Throwable t) { sb.append("setEmpty=").append(t.getClass().getName()).append(':').append(t.getMessage()).append('\n'); }
+        try { System.setProperty("mymod.k", null); sb.append("setValNull=no\n"); }
+        catch (Throwable t) { sb.append("setValNull=").append(t.getClass().getName()).append('\n'); }
+        try { System.clearProperty(null); sb.append("clrNull=no\n"); }
+        catch (Throwable t) { sb.append("clrNull=").append(t.getClass().getName()).append(':').append(t.getMessage()).append('\n'); }
+        try { System.clearProperty(""); sb.append("clrEmpty=no\n"); }
+        catch (Throwable t) { sb.append("clrEmpty=").append(t.getClass().getName()).append(':').append(t.getMessage()).append('\n'); }
+
+        // 6. System.setProperties(null): resets to initial properties, returns new instance, detaches old handle
+        Properties beforeNull = System.getProperties();
+        System.setProperty("mymod.beforeReset", "alive");
+        System.setProperties(null);
+        Properties afterNull = System.getProperties();
+        sb.append("resetNewInst=").append(afterNull != beforeNull).append('\n');
+        sb.append("resetCleared=").append(System.getProperty("mymod.beforeReset")).append('\n');
+        sb.append("resetOldKept=").append(beforeNull.getProperty("mymod.beforeReset")).append('\n');
+        beforeNull.setProperty("mymod.onDetached", "detached");
+        sb.append("detachedNoLeak=").append(System.getProperty("mymod.onDetached")).append('\n');
+        sb.append("detachedLocal=").append(beforeNull.getProperty("mymod.onDetached")).append('\n');
+        afterNull.setProperty("mymod.afterReset", "fresh");
+        sb.append("afterResetLive=").append(System.getProperty("mymod.afterReset")).append('\n');
+        sb.append("hasLineSep=").append(System.getProperty("line.separator") != null).append('\n');
+        return sb.toString();
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.print(transcript());
+    }
+}"##,
+    );
+    let src = write(
+        &work.0.join("p/SysProps.java"),
+        r##"package p;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.io.StringReader;
+import java.util.Properties;
+public class SysProps {
+    public static Object kept;
+
+    public static void oracleMatch() throws Exception {
+        String actual = SysPropsOracle.transcript();
+        String expected = new String(
+            SysProps.class.getResourceAsStream("/oracle.txt").readAllBytes(),
+            java.nio.charset.StandardCharsets.UTF_8);
+        if (!actual.equals(expected)) {
+            throw new AssertionError("mismatch vs real JDK 25:\n--- ACTUAL ---\n" + actual + "\n--- EXPECTED ---\n" + expected);
+        }
+    }
+
+    public static void writerMod() {
+        System.setProperty("mod.shared.alpha", "from-writer");
+        System.setProperty("mod.shared.flag", "true");
+        System.setProperty("mod.shared.num", "0x2a");
+        System.setProperty("mod.shared.long", "9001");
+        System.getProperties().setProperty("mod.shared.live", "via-props");
+    }
+
+    public static void readerMod() {
+        if (!"from-writer".equals(System.getProperty("mod.shared.alpha"))) throw new AssertionError("alpha");
+        if (!Boolean.getBoolean("mod.shared.flag")) throw new AssertionError("flag");
+        if (Integer.getInteger("mod.shared.num", 0).intValue() != 42) throw new AssertionError("num");
+        if (Long.getLong("mod.shared.long", 0L).longValue() != 9001L) throw new AssertionError("long");
+        if (!"via-props".equals(System.getProperty("mod.shared.live"))) throw new AssertionError("live");
+        if (!"from-writer".equals(System.clearProperty("mod.shared.alpha"))) throw new AssertionError("clear");
+        if (System.getProperty("mod.shared.alpha") != null) throw new AssertionError("cleared");
+        System.setProperties(null);
+        if (System.getProperty("mod.shared.live") != null) throw new AssertionError("reset");
+    }
+
+    public static void stockDedicatedServerProps() {
+        // (b1) Stock Fabric 0.20.1 dedicated-server fixed constants
+        if (!"/horizon/game".equals(System.getProperty("user.dir"))) throw new AssertionError("user.dir");
+        if (!"/horizon/game".equals(System.getProperties().getProperty("user.dir"))) throw new AssertionError("props user.dir");
+        if (!System.getProperties().containsKey("user.dir")) throw new AssertionError("containsKey user.dir");
+        if (!"true".equals(System.getProperty("log4j2.formatMsgNoLookups"))) throw new AssertionError("log4j2.formatMsgNoLookups");
+        if (!Boolean.getBoolean("log4j2.formatMsgNoLookups")) throw new AssertionError("bool log4j2.formatMsgNoLookups");
+        if (!"true".equals(System.getProperties().getProperty("log4j2.formatMsgNoLookups"))) throw new AssertionError("props log4j2");
+        if (!System.getProperties().containsKey("log4j2.formatMsgNoLookups")) throw new AssertionError("containsKey log4j2");
+
+        // (b2) Stock dedicated-server unset keys (null / default / false)
+        if (System.getProperty("fabric-api.datagen") != null) throw new AssertionError("fabric-api.datagen");
+        if (!"fallback".equals(System.getProperty("fabric-api.datagen", "fallback"))) throw new AssertionError("fabric-api.datagen def");
+        if (Boolean.getBoolean("fabric-api.datagen")) throw new AssertionError("bool fabric-api.datagen");
+        if (System.getProperty("fabric.development") != null) throw new AssertionError("fabric.development");
+        if (Boolean.parseBoolean(System.getProperty("fabric.development", "false"))) throw new AssertionError("formations fabric.development");
+        if (System.getProperty("fabric.event.dumpInvokers") != null) throw new AssertionError("dumpInvokers");
+        if (System.getProperties().containsKey("fabric.event.dumpInvokers")) throw new AssertionError("containsKey dumpInvokers");
+        if (System.getProperty("fabricloader.log") != null) throw new AssertionError("fabricloader.log");
+        if (System.getProperty("mixin.env.remapRefMap") != null) throw new AssertionError("mixin.env.remapRefMap");
+        if (System.getProperty("org.spongepowered.asm.test") != null) throw new AssertionError("org.spongepowered");
+        if (System.getProperty("max.bg.threads") != null) throw new AssertionError("max.bg.threads");
+        if (Integer.getInteger("max.bg.threads", 4).intValue() != 4) throw new AssertionError("int max.bg.threads");
+        if (System.getProperty("bundlerMainClass") != null) throw new AssertionError("bundlerMainClass");
+    }
+
+    // (b) Launch-dependent / reserved writes
+    public static void reservedNetty() { System.setProperty("io.netty.allocator.maxOrder", "9"); }
+    public static void reservedHeadless() { System.setProperty("java.awt.headless", "false"); }
+    public static void reservedAwt() { System.setProperty("awt.useSystemAAFontSettings", "lcd"); }
+    public static void reservedBgThreads() { System.setProperty("max.bg.threads", "4"); }
+    public static void reservedFabric() { System.setProperty("fabric.development", "true"); }
+    public static void reservedFabricApiClear() { System.clearProperty("fabric-api.datagen"); }
+    public static void reservedLog4jNoLookupsWrite() { System.setProperty("log4j2.formatMsgNoLookups", "false"); }
+    public static void reservedMixinServiceWrite() { System.clearProperty("mixin.service"); }
+    public static void reservedUserDir() { System.setProperty("user.dir", "/tmp"); }
+    public static void reservedDecaf() { System.setProperty("decaf.rewrite.cache", "off"); }
+    public static void reservedJnaSet() { System.setProperty("jna.tmpdir", "/tmp/jna"); }
+    public static void reservedJnaClear() { System.clearProperty("jna.tmpdir"); }
+    public static void reservedIntrinsicWrite() { System.setProperty("os.arch", "fake"); }
+    public static void reservedGetIntegerNetty() { kept = Integer.getInteger("io.netty.allocator.maxOrder", 9); }
+    public static void reservedGetLong() { kept = Long.getLong("sun.misc.reserved", 1L); }
+
+    // (b3) Launch-dependent / JVM-cached / M1 flag-and-console-dependent reads (stay counted)
+    public static void readClassPath() { kept = System.getProperty("java.class.path"); }
+    public static void readJnaTmpdir() { kept = System.getProperty("jna.tmpdir"); }
+    public static void readHeadlessBool() { kept = Boolean.getBoolean("java.awt.headless"); }
+    public static void readFabricGameJarPath() { kept = System.getProperty("fabric.gameJarPath"); }
+    public static void readFabricGameJarPathServer() { kept = System.getProperty("fabric.gameJarPath.server"); }
+    public static void readMixinService() { kept = System.getProperty("mixin.service"); }
+    public static void readMixinBootstrapService() { kept = System.getProperty("mixin.bootstrapService"); }
+    public static void readMinecraftLauncherBrand() { kept = System.getProperty("minecraft.launcher.brand"); }
+    public static void readVmCompressedOops() { kept = System.getProperty("java.vm.compressedOopsMode"); }
+    public static void readVmInfo() { kept = System.getProperty("java.vm.info"); }
+    public static void readSunManagementCompiler() { kept = System.getProperty("sun.management.compiler"); }
+    public static void readStdoutEncoding() { kept = System.getProperty("stdout.encoding"); }
+    public static void readStderrEncoding() { kept = System.getProperty("stderr.encoding"); }
+    public static void readStdinEncoding() { kept = System.getProperty("stdin.encoding"); }
+    public static void readUserTimezone() { kept = System.getProperty("user.timezone"); }
+    public static void readLog4jConfigFile() { kept = System.getProperty("log4j.configurationFile"); }
+    public static void readNettyMaxOrder() { kept = System.getProperty("io.netty.allocator.maxOrder"); }
+    public static void readPropsFabricGameJarPath() { kept = System.getProperties().getProperty("fabric.gameJarPath"); }
+    public static void readPropsContainsClassPath() { kept = System.getProperties().containsKey("java.class.path"); }
+
+    // Whole-table views on attached System.getProperties() (P1)
+    public static void wholeSize() { kept = System.getProperties().size(); }
+    public static void wholeStringPropNames() { kept = System.getProperties().stringPropertyNames().size(); }
+    public static void wholeKeySetIter() { kept = System.getProperties().keySet().iterator().hasNext(); }
+    public static void wholeEntrySetIter() { kept = System.getProperties().entrySet().iterator().hasNext(); }
+    public static void wholeValuesIter() { kept = System.getProperties().values().iterator().hasNext(); }
+    public static void wholeToString() { kept = System.getProperties().toString(); }
+    public static void wholeEquals() { kept = System.getProperties().equals(new Properties()); }
+    public static void wholeHashCode() { kept = System.getProperties().hashCode(); }
+    public static void wholeClone() { kept = System.getProperties().clone().toString(); }
+    public static void wholeList() { System.getProperties().list(new PrintStream(new ByteArrayOutputStream())); }
+    public static void wholeStoreToXml() throws Exception { System.getProperties().storeToXML(new ByteArrayOutputStream(), "c"); }
+
+    // calls-r3 re-review M3: detached System.getProperties() held across setProperties(null)
+    // must keep counting (b3) launch keys and whole-table ops.
+    public static void detachedReadClassPath() {
+        Properties old = System.getProperties();
+        System.setProperties(null);
+        kept = old.getProperty("java.class.path");
+    }
+    public static void detachedSize() {
+        Properties old = System.getProperties();
+        System.setProperties(null);
+        kept = old.size();
+    }
+    public static void detachedClone() {
+        Properties old = System.getProperties();
+        System.setProperties(null);
+        kept = old.clone().toString();
+    }
+    public static void detachedClear() {
+        Properties old = System.getProperties();
+        System.setProperties(null);
+        old.clear();
+    }
+
+    // calls-r3 re-review M4: non-String keys (including colliding and throwing keys) and
+    // non-String values must count, taintAll, and never match or mutate protected host keys.
+    static final class CollidingKey {
+        @Override public int hashCode() { return "java.vendor".hashCode(); }
+        @Override public boolean equals(Object o) { return "java.vendor".equals(o); }
+    }
+    static final class ThrowingKey {
+        @Override public int hashCode() { throw new RuntimeException("boom-hash"); }
+        @Override public boolean equals(Object o) { throw new RuntimeException("boom-eq"); }
+    }
+    public static void nonStringKeyPutColliding() {
+        String before = System.getProperty("java.vendor");
+        try { System.getProperties().put(new CollidingKey(), "evil"); } catch (Throwable ignored) {}
+        kept = System.getProperty("java.vendor");
+        if (!before.equals(kept)) throw new AssertionError("mutated java.vendor");
+    }
+    public static void nonStringKeyGetColliding() {
+        kept = System.getProperties().get(new CollidingKey());
+    }
+    public static void nonStringKeyThrowingPut() {
+        System.getProperties().put(new ThrowingKey(), "evil");
+    }
+    public static void nonStringValuePut() {
+        System.getProperties().put("mymod.obj", Integer.valueOf(123));
+    }
+
+    public static void propsSetReservedThenRead() {
+        System.getProperties().setProperty("io.netty.allocator.maxOrder", "9");
+        kept = System.getProperty("io.netty.allocator.maxOrder");
+    }
+    public static void keySetRemoveReservedThenRead() {
+        System.getProperties().keySet().remove("user.dir");
+        kept = System.getProperty("user.dir");
+    }
+    public static void propsClearThenRead() {
+        System.setProperty("mymod.beforeclear", "v");
+        System.getProperties().clear();
+        kept = System.getProperty("mymod.beforeclear");
+    }
+    public static void setPropertiesCustomThenRead() {
+        System.setProperty("mymod.beforesetprops", "v");
+        System.setProperties(new Properties());
+        kept = System.getProperty("mymod.beforesetprops");
+    }
+    public static void taintedThenSetPropertiesNull() {
+        try { System.setProperty("java.awt.headless", "false"); } catch (Throwable ignored) {}
+        System.setProperties(null);
+        kept = Boolean.getBoolean("mymod.afterTaintNull");
+    }
+    public static void propsLoadReservedThenRead() throws Exception {
+        System.getProperties().load(new StringReader("java.awt.headless=false\n"));
+        kept = System.getProperty("java.awt.headless");
+    }
+    public static void writeStockUnsetThenReadBack() {
+        try { System.setProperty("fabric.development", "true"); } catch (Throwable ignored) {}
+        kept = System.getProperty("fabric.development");
+    }
+}"##,
+    );
+    javac(&["--release", "25"], &[oracle_src, src], &rt.fixture);
+
+    // Run real JDK 25 oracle to capture the ground-truth transcript.
+    let oracle_out = Command::new("java")
+        .arg("-cp")
+        .arg(&rt.fixture)
+        .arg("p.SysPropsOracle")
+        .output()
+        .unwrap();
+    assert!(
+        oracle_out.status.success(),
+        "real JDK 25 oracle failed: {}",
+        String::from_utf8_lossy(&oracle_out.stderr)
+    );
+    let oracle_bytes = oracle_out.stdout;
+    assert!(!oracle_bytes.is_empty());
+
+    let classes = || {
+        vec![
+            (
+                "p/SysPropsOracle.class",
+                class(&rt.fixture, "p/SysPropsOracle.class"),
+            ),
+            ("p/SysProps.class", class(&rt.fixture, "p/SysProps.class")),
+            // calls-r3 M4's non-String keys are nested classes: a class missing from the jar
+            // fails its first use with NoClassDefFoundError instead of reaching the overlay.
+            (
+                "p/SysProps$CollidingKey.class",
+                class(&rt.fixture, "p/SysProps$CollidingKey.class"),
+            ),
+            (
+                "p/SysProps$ThrowingKey.class",
+                class(&rt.fixture, "p/SysProps$ThrowingKey.class"),
+            ),
+            ("oracle.txt", oracle_bytes.clone()),
+        ]
+    };
+    let mod_jar = |file: &str, id: &str, entry: &str| {
+        let path = work.0.join(file);
+        fs::write(
+            &path,
+            jar(
+                json!({"schemaVersion":1,"id":id,"version":"1","entrypoints":{"main":[entry]}}),
+                classes(),
+            ),
+        )
+        .unwrap();
+        path
+    };
+
+    // 1. Positive (real-JVM oracle): every (a) intrinsic read + (c) mod-owned overlay operation +
+    //    setProperties(null) matches real JDK 25 verbatim with 0 counts.
+    let ok = mod_jar("ok.jar", "sysprops", "p.SysProps::oracleMatch");
+    let census = launch(&rt, &[&ok], "main", true);
+    assert_eq!(census["verdict"], "ran-clean", "{census}");
+    assert_eq!(census["counted_calls"], json!({}), "{census}");
+
+    // 2. Positive (cross-mod visibility): Mod A writes properties, Mod B reads and clears/resets them.
+    let writer = mod_jar("writer.jar", "aaa_writer", "p.SysProps::writerMod");
+    let reader = mod_jar("reader.jar", "zzz_reader", "p.SysProps::readerMod");
+    let cross = launch(&rt, &[&writer, &reader], "main", true);
+    assert_eq!(cross["verdict"], "ran-clean", "{cross}");
+    assert_eq!(cross["counted_calls"], json!({}), "{cross}");
+
+    // 2b. Positive (stock Fabric 0.20.1 dedicated-server launch model): (b1) fixed keys answer
+    //     their exact launcher constants and (b2) stock-unset keys answer null/default/false.
+    let stock = mod_jar(
+        "stock.jar",
+        "stockprops",
+        "p.SysProps::stockDedicatedServerProps",
+    );
+    let stock_rep = launch(&rt, &[&stock], "main", true);
+    assert_eq!(stock_rep["verdict"], "ran-clean", "{stock_rep}");
+    assert_eq!(stock_rep["counted_calls"], json!({}), "{stock_rep}");
+
+    // 3. Negative: (b) launch/reserved writes (including B2 jna.tmpdir) & (a) intrinsic writes &
+    //    (b) launch-dependent reads (P1) count cleanly.
+    for (file, entry, expected_count, expect_refused) in [
+        (
+            "netty.jar",
+            "p.SysProps::reservedNetty",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "headless.jar",
+            "p.SysProps::reservedHeadless",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "awt.jar",
+            "p.SysProps::reservedAwt",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "bg.jar",
+            "p.SysProps::reservedBgThreads",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "fabric.jar",
+            "p.SysProps::reservedFabric",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "fabricapi-clear.jar",
+            "p.SysProps::reservedFabricApiClear",
+            "java/lang/System#clearProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "log4j-write.jar",
+            "p.SysProps::reservedLog4jNoLookupsWrite",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "mixin-write.jar",
+            "p.SysProps::reservedMixinServiceWrite",
+            "java/lang/System#clearProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "userdir.jar",
+            "p.SysProps::reservedUserDir",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "decaf.jar",
+            "p.SysProps::reservedDecaf",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "jna-set.jar",
+            "p.SysProps::reservedJnaSet",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "jna-clear.jar",
+            "p.SysProps::reservedJnaClear",
+            "java/lang/System#clearProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "intrinsic-write.jar",
+            "p.SysProps::reservedIntrinsicWrite",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "int-netty.jar",
+            "p.SysProps::reservedGetIntegerNetty",
+            "java/lang/Integer#getInteger(Ljava/lang/String;I)Ljava/lang/Integer;",
+            true,
+        ),
+        (
+            "long-sun.jar",
+            "p.SysProps::reservedGetLong",
+            "java/lang/Long#getLong(Ljava/lang/String;J)Ljava/lang/Long;",
+            true,
+        ),
+        (
+            "read-classpath.jar",
+            "p.SysProps::readClassPath",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-jnatmp.jar",
+            "p.SysProps::readJnaTmpdir",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-headless.jar",
+            "p.SysProps::readHeadlessBool",
+            "java/lang/Boolean#getBoolean(Ljava/lang/String;)Z",
+            false,
+        ),
+        (
+            "read-gamejar.jar",
+            "p.SysProps::readFabricGameJarPath",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-gamejar-server.jar",
+            "p.SysProps::readFabricGameJarPathServer",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-mixin-service.jar",
+            "p.SysProps::readMixinService",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-mixin-bootstrap.jar",
+            "p.SysProps::readMixinBootstrapService",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-mc-launcher-brand.jar",
+            "p.SysProps::readMinecraftLauncherBrand",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        // calls-r3 re-review M1: flag-/console-/lazy-init-dependent keys stay counted
+        (
+            "read-compressed-oops.jar",
+            "p.SysProps::readVmCompressedOops",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-vm-info.jar",
+            "p.SysProps::readVmInfo",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-mgmt-compiler.jar",
+            "p.SysProps::readSunManagementCompiler",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-stdout-enc.jar",
+            "p.SysProps::readStdoutEncoding",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-stderr-enc.jar",
+            "p.SysProps::readStderrEncoding",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-stdin-enc.jar",
+            "p.SysProps::readStdinEncoding",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-user-tz.jar",
+            "p.SysProps::readUserTimezone",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-log4jcfg.jar",
+            "p.SysProps::readLog4jConfigFile",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-nettymax.jar",
+            "p.SysProps::readNettyMaxOrder",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-props-gamejar.jar",
+            "p.SysProps::readPropsFabricGameJarPath",
+            "java/util/Properties#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "read-props-cp.jar",
+            "p.SysProps::readPropsContainsClassPath",
+            "java/util/Properties#containsKey(Ljava/lang/Object;)Z",
+            false,
+        ),
+        // Whole-table views on attached System.getProperties() (P1)
+        (
+            "whole-size.jar",
+            "p.SysProps::wholeSize",
+            "java/util/Properties#size()I",
+            false,
+        ),
+        (
+            "whole-spn.jar",
+            "p.SysProps::wholeStringPropNames",
+            "java/util/Properties#stringPropertyNames()Ljava/util/Set;",
+            true,
+        ),
+        (
+            "whole-ks-iter.jar",
+            "p.SysProps::wholeKeySetIter",
+            "java/util/Set#iterator()Ljava/util/Iterator;",
+            true,
+        ),
+        (
+            "whole-es-iter.jar",
+            "p.SysProps::wholeEntrySetIter",
+            "java/util/Set#iterator()Ljava/util/Iterator;",
+            true,
+        ),
+        (
+            "whole-vs-iter.jar",
+            "p.SysProps::wholeValuesIter",
+            "java/util/Collection#iterator()Ljava/util/Iterator;",
+            true,
+        ),
+        (
+            "whole-tostring.jar",
+            "p.SysProps::wholeToString",
+            "java/util/Properties#toString()Ljava/lang/String;",
+            true,
+        ),
+        (
+            "whole-equals.jar",
+            "p.SysProps::wholeEquals",
+            "java/util/Properties#equals(Ljava/lang/Object;)Z",
+            false,
+        ),
+        (
+            "whole-hashcode.jar",
+            "p.SysProps::wholeHashCode",
+            "java/util/Properties#hashCode()I",
+            false,
+        ),
+        (
+            "whole-clone.jar",
+            "p.SysProps::wholeClone",
+            "java/util/Properties#clone()Ljava/lang/Object;",
+            true,
+        ),
+        (
+            "whole-list.jar",
+            "p.SysProps::wholeList",
+            "java/util/Properties#list(Ljava/io/PrintStream;)V",
+            false,
+        ),
+        (
+            "whole-xml.jar",
+            "p.SysProps::wholeStoreToXml",
+            "java/util/Properties#storeToXML(Ljava/io/OutputStream;Ljava/lang/String;)V",
+            false,
+        ),
+        // calls-r3 re-review M3: detached System.getProperties() alias
+        (
+            "detached-cp.jar",
+            "p.SysProps::detachedReadClassPath",
+            "java/util/Properties#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "detached-size.jar",
+            "p.SysProps::detachedSize",
+            "java/util/Properties#size()I",
+            false,
+        ),
+        (
+            "detached-clone.jar",
+            "p.SysProps::detachedClone",
+            "java/util/Properties#clone()Ljava/lang/Object;",
+            true,
+        ),
+        (
+            "detached-clear.jar",
+            "p.SysProps::detachedClear",
+            "java/util/Properties#clear()V",
+            false,
+        ),
+        // calls-r3 re-review M4: non-String keys and values stay counted and never run mod
+        // equals/hashCode. The counted call hands back a placeholder the probe only stores or
+        // drops, so the run is hollow, not refused; ThrowingKey's "boom-" would fail it.
+        (
+            "nonstring-get.jar",
+            "p.SysProps::nonStringKeyGetColliding",
+            "java/util/Properties#get(Ljava/lang/Object;)Ljava/lang/Object;",
+            false,
+        ),
+        (
+            "nonstring-throw-put.jar",
+            "p.SysProps::nonStringKeyThrowingPut",
+            "java/util/Properties#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            false,
+        ),
+        (
+            "nonstring-val-put.jar",
+            "p.SysProps::nonStringValuePut",
+            "java/util/Properties#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            false,
+        ),
+    ] {
+        let j = mod_jar(file, "sysprops", entry);
+        let census = launch(&rt, &[&j], "main", true);
+        let expected_verdict = if expect_refused { "refused" } else { "hollow" };
+        assert_eq!(census["verdict"], expected_verdict, "{file}: {census}");
+        assert!(
+            !census.to_string().contains("boom-"),
+            "{file}: mod key code ran: {census}"
+        );
+        assert!(
+            census["counted_calls"].get(expected_count).is_some(),
+            "{file}: expected count {expected_count} in {census}"
+        );
+    }
+
+    // 4. Negative: live OverlayProperties reserved mutations, clear(), load(), non-null
+    //    System.setProperties(custom), and tainted System.setProperties(null) count and taint reads.
+    for (file, entry, first_count, second_count, refused) in [
+        (
+            "nonstring-colliding-put.jar",
+            "p.SysProps::nonStringKeyPutColliding",
+            "java/util/Properties#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "props-set.jar",
+            "p.SysProps::propsSetReservedThenRead",
+            "java/util/Properties#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "keyset-rm.jar",
+            "p.SysProps::keySetRemoveReservedThenRead",
+            "java/util/Set#remove(Ljava/lang/Object;)Z",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "props-clear.jar",
+            "p.SysProps::propsClearThenRead",
+            "java/util/Properties#clear()V",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "setprops-custom.jar",
+            "p.SysProps::setPropertiesCustomThenRead",
+            "java/lang/System#setProperties(Ljava/util/Properties;)V",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "setprops-tainted-null.jar",
+            "p.SysProps::taintedThenSetPropertiesNull",
+            "java/lang/System#setProperties(Ljava/util/Properties;)V",
+            "java/lang/Boolean#getBoolean(Ljava/lang/String;)Z",
+            true,
+        ),
+        (
+            "props-load.jar",
+            "p.SysProps::propsLoadReservedThenRead",
+            "java/util/Properties#load(Ljava/io/Reader;)V",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+        (
+            "b2-write-readback.jar",
+            "p.SysProps::writeStockUnsetThenReadBack",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+            true,
+        ),
+    ] {
+        let j = mod_jar(file, "sysprops", entry);
+        let census = launch(&rt, &[&j], "main", true);
+        if refused {
+            assert_eq!(census["verdict"], "refused", "{file}: {census}");
+        } else {
+            assert_eq!(census["verdict"], "ran-hollow", "{file}: {census}");
+        }
+        assert!(
+            census["counted_calls"].get(first_count).is_some(),
+            "{file}: expected {first_count} in {census}"
+        );
+        assert!(
+            census["counted_calls"].get(second_count).is_some(),
+            "{file}: expected {second_count} in {census}"
+        );
+    }
+}
+
+#[test]
+fn proxy_get_invocation_handler_answers_mod_proxies_and_refuses_stand_ins() {
+    let work = work("proxy-handler");
+    let rt = runtime(&work);
+    let src_file = write(
+        &work.0.join("src/p/ProxyProbe.java"),
+        r#"
+package p;
+
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.List;
+import java.util.Objects;
+
+public class ProxyProbe {
+    public interface ConfigIface {
+        String value();
+    }
+
+    @Retention(RetentionPolicy.RUNTIME)
+    public @interface Marker {
+        String value();
+    }
+
+    @Marker("ok")
+    public static final class Annotated {}
+
+    public static final class ManualProxy extends Proxy {
+        ManualProxy(InvocationHandler h) {
+            super(h);
+        }
+    }
+
+    public static void modProxiesExact() throws Throwable {
+        // 1. Mod-loader proxy (dazzleconf ConfigurationInvoker pattern): exact handler identity.
+        InvocationHandler cfgHandler = new InvocationHandler() {
+            @Override
+            public Object invoke(Object proxy, Method method, Object[] args) {
+                return "cfg:" + method.getName();
+            }
+        };
+        ConfigIface cfg = (ConfigIface) Proxy.newProxyInstance(
+                ConfigIface.class.getClassLoader(),
+                new Class<?>[] { ConfigIface.class },
+                cfgHandler);
+        if (!Proxy.isProxyClass(cfg.getClass())) {
+            throw new AssertionError("expected proxy class");
+        }
+        InvocationHandler got = Proxy.getInvocationHandler(cfg);
+        if (got != cfgHandler) {
+            throw new AssertionError("handler identity mismatch");
+        }
+        Object direct = got.invoke(cfg, ConfigIface.class.getMethod("value"), null);
+        if (!Objects.equals(direct, "cfg:value") || !Objects.equals(cfg.value(), "cfg:value")) {
+            throw new AssertionError("unexpected invoke result: " + direct);
+        }
+
+        // 2. Boot-loader (null loader) interface proxy with a mod lambda handler: exact identity.
+        InvocationHandler runHandler = (p, m, a) -> null;
+        Runnable r = (Runnable) Proxy.newProxyInstance(null, new Class<?>[] { Runnable.class }, runHandler);
+        if (Proxy.getInvocationHandler(r) != runHandler) {
+            throw new AssertionError("boot-loader proxy handler identity mismatch");
+        }
+
+        // 3. null -> NullPointerException (matches JDK 25 Proxy.getInvocationHandler(null)).
+        boolean sawNpe = false;
+        try {
+            Proxy.getInvocationHandler(null);
+        } catch (NullPointerException expected) {
+            sawNpe = true;
+        }
+        if (!sawNpe) {
+            throw new AssertionError("expected NPE for null");
+        }
+
+        // 4. Non-proxy object and manual Proxy subclass -> IllegalArgumentException("not a proxy instance").
+        for (Object nonProxy : new Object[] { "not-a-proxy", new ManualProxy(cfgHandler) }) {
+            boolean sawIae = false;
+            try {
+                Proxy.getInvocationHandler(nonProxy);
+            } catch (IllegalArgumentException expected) {
+                sawIae = "not a proxy instance".equals(expected.getMessage());
+            }
+            if (!sawIae) {
+                throw new AssertionError("expected IAE for " + nonProxy.getClass());
+            }
+        }
+    }
+
+    public static void parallelStreamStandInRefused() {
+        // Decaf wraps parallelStream() in a Proxy backed by decaf.rt.sandbox.ParallelStreams.
+        // Proxy.getInvocationHandler MUST refuse rather than exposing decaf.rt.* internals.
+        Object stream = List.of("a", "b").parallelStream();
+        Proxy.getInvocationHandler(stream);
+    }
+
+    public static void annotationJdkProxyCounted() {
+        // JDK-internal AnnotationInvocationHandler (boot loader) must stay counted, not leaked.
+        Marker m = Annotated.class.getAnnotation(Marker.class);
+        InvocationHandler h = Proxy.getInvocationHandler(m);
+        h.toString();
+    }
+
+    public static void countedPlaceholderRefusesNotIae() throws Throwable {
+        // A counted placeholder (from an unknown host call returning an interface) must refuse
+        // as unknown-value-used, never falsely throw IllegalArgumentException("not a proxy instance").
+        Object placeholder = java.time.Clock.systemUTC();
+        try {
+            Proxy.getInvocationHandler(placeholder);
+        } catch (IllegalArgumentException wrong) {
+            throw new AssertionError("placeholder threw IAE instead of Refused", wrong);
+        }
+    }
+
+    public static void reflectiveLookupRefused() throws Throwable {
+        MethodHandles.lookup().findStatic(
+                Proxy.class,
+                "getInvocationHandler",
+                MethodType.methodType(InvocationHandler.class, Object.class));
+    }
+
+    public static void reflectiveInvokeCounted() throws Throwable {
+        InvocationHandler h = (p, m, a) -> null;
+        Runnable r = (Runnable) Proxy.newProxyInstance(
+                ProxyProbe.class.getClassLoader(), new Class<?>[] { Runnable.class }, h);
+        Method m = Proxy.class.getMethod("getInvocationHandler", Object.class);
+        Object got = m.invoke(null, r);
+        got.toString();
+    }
+
+    public static void proxyFieldSetAccessibleRefused() throws Throwable {
+        var f = Proxy.class.getDeclaredField("h");
+        f.setAccessible(true);
+    }
+}
+"#,
+    );
+    let classes = work.0.join("classes");
+    fs::create_dir_all(&classes).unwrap();
+    javac(&[], &[src_file], &classes);
+
+    let mod_jar = |file: &str, id: &str, entry: &str| {
+        let p = work.0.join(file);
+        let meta = json!({
+            "schemaVersion": 1,
+            "id": id,
+            "version": "1.0",
+            "entrypoints": { "main": [entry] }
+        });
+        let mut owned: Vec<(String, Vec<u8>)> = Vec::new();
+        for ent in fs::read_dir(classes.join("p")).unwrap() {
+            let path = ent.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_string();
+            owned.push((format!("p/{name}"), fs::read(&path).unwrap()));
+        }
+        let files: Vec<(&str, Vec<u8>)> =
+            owned.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        fs::write(&p, jar(meta, files)).unwrap();
+        p
+    };
+
+    // Positive: mod/bundled proxies (both ModClassLoader and null loader) + null/non-proxy exceptions.
+    let exact = mod_jar(
+        "proxy-exact.jar",
+        "proxy_exact",
+        "p.ProxyProbe::modProxiesExact",
+    );
+    let report = launch(&rt, &[&exact], "main", true);
+    assert_eq!(
+        report["verdict"], "ran-clean",
+        "exact mod proxies: {report}"
+    );
+    assert_eq!(
+        report["counted_calls"],
+        json!({}),
+        "exact mod proxies: {report}"
+    );
+
+    // Negative 1: Decaf stand-in proxy (ParallelStreams) must be REFUSED.
+    let standin = mod_jar(
+        "proxy-standin.jar",
+        "proxy_standin",
+        "p.ProxyProbe::parallelStreamStandInRefused",
+    );
+    let report = launch(&rt, &[&standin], "main", true);
+    assert_eq!(report["verdict"], "refused", "stand-in proxy: {report}");
+    assert!(
+        report["phases"]
+            .to_string()
+            .contains("java/lang/reflect/Proxy#getInvocationHandler"),
+        "expected Proxy#getInvocationHandler refusal for ParallelStreams: {report}"
+    );
+
+    // Negative 2: JDK-internal AnnotationInvocationHandler proxy must stay COUNTED.
+    let anno = mod_jar(
+        "proxy-anno.jar",
+        "proxy_anno",
+        "p.ProxyProbe::annotationJdkProxyCounted",
+    );
+    let report = launch(&rt, &[&anno], "main", true);
+    assert_eq!(
+        report["verdict"], "refused",
+        "annotation proxy use: {report}"
+    );
+    assert!(
+        report["counted_calls"]
+            .get("java/lang/reflect/Proxy#getInvocationHandler(Ljava/lang/Object;)Ljava/lang/reflect/InvocationHandler;")
+            .is_some(),
+        "expected Proxy#getInvocationHandler counted for AnnotationInvocationHandler: {report}"
+    );
+
+    // Negative 3: Counted placeholder refuses as unknown value used (not IAE).
+    let ph = mod_jar(
+        "proxy-placeholder.jar",
+        "proxy_placeholder",
+        "p.ProxyProbe::countedPlaceholderRefusesNotIae",
+    );
+    let report = launch(&rt, &[&ph], "main", true);
+    assert_eq!(report["verdict"], "refused", "placeholder: {report}");
+    assert!(
+        report["phases"]
+            .to_string()
+            .contains("unknown value from counted host call"),
+        "expected unknown-value refusal for placeholder: {report}"
+    );
+
+    // Negative 4: Reflective lookup / invoke / Proxy.h field access stay gated.
+    for (file, id, entry, expected) in [
+        (
+            "proxy-mh.jar",
+            "proxy_mh",
+            "p.ProxyProbe::reflectiveLookupRefused",
+            "java/lang/reflect/Proxy#getInvocationHandler",
+        ),
+        (
+            "proxy-inv.jar",
+            "proxy_inv",
+            "p.ProxyProbe::reflectiveInvokeCounted",
+            "java/lang/reflect/Method#invoke",
+        ),
+        (
+            "proxy-field.jar",
+            "proxy_field",
+            "p.ProxyProbe::proxyFieldSetAccessibleRefused",
+            "java/lang/reflect/Field#setAccessible(Z)V",
+        ),
+    ] {
+        let j = mod_jar(file, id, entry);
+        let report = launch(&rt, &[&j], "main", true);
+        assert_eq!(report["verdict"], "refused", "{file}: {report}");
+        assert!(
+            report["phases"].to_string().contains(expected)
+                || report["counted_calls"].to_string().contains(expected),
+            "{file}: expected {expected} in {report}"
+        );
+    }
+}
+
+#[test]
+fn runtime_memory_and_management_beans_stay_counted() {
+    let work = work("runtime-max-memory");
+    let rt = runtime(&work);
+    let src_file = write(
+        &work.0.join("src/p/MemProbe.java"),
+        r#"
+package p;
+
+import java.lang.management.ManagementFactory;
+
+public class MemProbe {
+    public static long kept;
+
+    public static void maxMemoryCounted() {
+        kept = Runtime.getRuntime().maxMemory();
+    }
+
+    public static void freeAndTotalCounted() {
+        long free = Runtime.getRuntime().freeMemory();
+        long total = Runtime.getRuntime().totalMemory();
+        if (free < 0L || total < 0L) {
+            throw new AssertionError("negative memory");
+        }
+        kept = free + total;
+    }
+
+    public static void managementBeansCounted() {
+        kept = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getMax();
+    }
+}
+"#,
+    );
+    let classes = work.0.join("classes");
+    fs::create_dir_all(&classes).unwrap();
+    javac(&[], &[src_file], &classes);
+
+    let mod_jar = |file: &str, id: &str, entry: &str| {
+        let p = work.0.join(file);
+        let meta = json!({
+            "schemaVersion": 1,
+            "id": id,
+            "version": "1.0",
+            "entrypoints": { "main": [entry] }
+        });
+        let files = vec![("p/MemProbe.class", class(&classes, "p/MemProbe.class"))];
+        fs::write(&p, jar(meta, files)).unwrap();
+        p
+    };
+
+    let max_jar = mod_jar(
+        "max-memory.jar",
+        "max_memory",
+        "p.MemProbe::maxMemoryCounted",
+    );
+    let report = launch(&rt, &[&max_jar], "main", true);
+    assert_eq!(report["verdict"], "hollow", "maxMemory: {report}");
+    assert!(
+        report["counted_calls"]
+            .get("java/lang/Runtime#maxMemory()J")
+            .is_some(),
+        "expected maxMemory() counted (B1): {report}"
+    );
+
+    let counted_jar = mod_jar(
+        "free-total-memory.jar",
+        "free_total_memory",
+        "p.MemProbe::freeAndTotalCounted",
+    );
+    let report = launch(&rt, &[&counted_jar], "main", true);
+    assert_eq!(report["verdict"], "hollow", "free/totalMemory: {report}");
+    assert!(
+        report["counted_calls"]
+            .get("java/lang/Runtime#freeMemory()J")
+            .is_some(),
+        "expected freeMemory() counted: {report}"
+    );
+    assert!(
+        report["counted_calls"]
+            .get("java/lang/Runtime#totalMemory()J")
+            .is_some(),
+        "expected totalMemory() counted: {report}"
+    );
+
+    let mgmt_jar = mod_jar(
+        "mgmt-memory.jar",
+        "mgmt_memory",
+        "p.MemProbe::managementBeansCounted",
+    );
+    let report = launch(&rt, &[&mgmt_jar], "main", true);
+    assert_eq!(report["verdict"], "refused", "MemoryMXBean: {report}");
+    assert!(
+        report["counted_calls"]
+            .get("java/lang/management/ManagementFactory#getMemoryMXBean()Ljava/lang/management/MemoryMXBean;")
+            .is_some(),
+        "expected ManagementFactory#getMemoryMXBean() counted: {report}"
+    );
+}
+
+#[test]
+fn overlay_properties_views_hide_decaf_classes_and_match_jdk_null_handling() {
+    let work = work("sysprops-m2");
+    let rt = runtime(&work);
+    let src_file = write(
+        &work.0.join("src/p/ViewAudit.java"),
+        r#"
+package p;
+
+import java.util.*;
+
+public class ViewAudit {
+    static String runS(java.util.function.Supplier<Object> s) {
+        try { return "RET=" + s.get(); }
+        catch (Throwable t) { return t.getClass().getSimpleName(); }
+    }
+
+    public static String nullChecks() {
+        Properties p = System.getProperties();
+        p.setProperty("m2.k", "1");
+        return String.join("|",
+                runS(() -> p.get(null)),
+                runS(() -> p.getOrDefault(null, "x")),
+                runS(() -> p.containsKey(null)),
+                runS(() -> p.containsValue(null)),
+                runS(() -> p.contains(null)),
+                runS(() -> p.remove(null)),
+                runS(() -> p.remove(null, "1")),
+                runS(() -> p.remove("m2.k", null)),
+                runS(() -> p.put(null, "1")),
+                runS(() -> p.put("m2.k", null)),
+                runS(() -> p.replace("missing", null)),
+                runS(() -> p.keySet().contains(null)),
+                runS(() -> p.keySet().remove(null)),
+                runS(() -> p.keySet().removeAll(Collections.singleton(null))),
+                runS(() -> p.values().contains(null)),
+                runS(() -> p.values().remove(null)),
+                runS(() -> p.entrySet().contains(null)),
+                runS(() -> p.entrySet().remove(null)),
+                runS(() -> p.entrySet().contains(new AbstractMap.SimpleEntry<>(null, "1"))),
+                runS(() -> p.entrySet().remove(new AbstractMap.SimpleEntry<>("m2.k", null))));
+    }
+
+    public static void checkNullsAgainstOracle() {
+        String expected = String.join("|",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "RET=false",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "NullPointerException",
+                "RET=false",
+                "RET=false",
+                "RET=false",
+                "RET=false",
+                "RET=false");
+        String actual = nullChecks();
+        if (!expected.equals(actual)) {
+            throw new AssertionError("null audit mismatch:\nexpected=" + expected + "\nactual  =" + actual);
+        }
+    }
+
+    public static void keySetGetClassCounted() {
+        Class<?> c = System.getProperties().keySet().getClass();
+        if (c.getName().contains("decaf")) throw new AssertionError("leaked: " + c.getName());
+    }
+
+    public static void valuesGetClassCounted() {
+        Class<?> c = System.getProperties().values().getClass();
+        if (c.getName().contains("decaf")) throw new AssertionError("leaked: " + c.getName());
+    }
+
+    public static void entrySetGetClassCounted() {
+        Class<?> c = System.getProperties().entrySet().getClass();
+        if (c.getName().contains("decaf")) throw new AssertionError("leaked: " + c.getName());
+    }
+
+    public static void main(String[] args) {
+        System.out.println(nullChecks());
+    }
+}
+"#,
+    );
+    let classes = work.0.join("classes");
+    fs::create_dir_all(&classes).unwrap();
+    javac(&["--release", "25"], &[src_file], &classes);
+
+    // Real JDK 25 oracle check for nullChecks().
+    let oracle = Command::new("java")
+        .arg("-cp")
+        .arg(&classes)
+        .arg("p.ViewAudit")
+        .output()
+        .unwrap();
+    assert!(
+        oracle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    let oracle_out = String::from_utf8(oracle.stdout).unwrap();
+    assert_eq!(
+        oracle_out.trim(),
+        "NullPointerException|NullPointerException|NullPointerException|NullPointerException|\
+NullPointerException|NullPointerException|NullPointerException|RET=false|\
+NullPointerException|NullPointerException|NullPointerException|NullPointerException|\
+NullPointerException|NullPointerException|NullPointerException|RET=false|\
+RET=false|RET=false|RET=false|RET=false",
+        "JDK 25 oracle drifted"
+    );
+
+    let mod_jar = |file: &str, id: &str, entry: &str| {
+        let p = work.0.join(file);
+        let meta = json!({
+            "schemaVersion": 1,
+            "id": id,
+            "version": "1.0",
+            "entrypoints": { "main": [entry] }
+        });
+        let files = vec![("p/ViewAudit.class", class(&classes, "p/ViewAudit.class"))];
+        fs::write(&p, jar(meta, files)).unwrap();
+        p
+    };
+
+    let null_jar = mod_jar(
+        "m2-nulls.jar",
+        "m2_nulls",
+        "p.ViewAudit::checkNullsAgainstOracle",
+    );
+    let report = launch(&rt, &[&null_jar], "main", true);
+    assert_eq!(report["verdict"], "ran-clean", "M2 null checks: {report}");
+    assert_eq!(
+        report["counted_calls"],
+        json!({}),
+        "M2 null checks: {report}"
+    );
+
+    for (file, id, entry) in [
+        (
+            "m2-ks-cls.jar",
+            "m2_ks_cls",
+            "p.ViewAudit::keySetGetClassCounted",
+        ),
+        (
+            "m2-vs-cls.jar",
+            "m2_vs_cls",
+            "p.ViewAudit::valuesGetClassCounted",
+        ),
+        (
+            "m2-es-cls.jar",
+            "m2_es_cls",
+            "p.ViewAudit::entrySetGetClassCounted",
+        ),
+    ] {
+        let j = mod_jar(file, id, entry);
+        let report = launch(&rt, &[&j], "main", true);
+        assert_eq!(report["verdict"], "refused", "{file}: {report}");
+        assert!(
+            report["counted_calls"]
+                .get("java/lang/Object#getClass()Ljava/lang/Class;")
+                .is_some(),
+            "{file}: expected Object#getClass counted: {report}"
+        );
+    }
+}
+
+#[test]
+fn property_compatibility() {
+    let work = work("property-compatibility");
+    let rt = runtime(&work);
+    javac(
+        &["--release", "25"],
+        &[PathBuf::from("tests/properties/PropertyCompatibility.java")],
+        &rt.fixture,
+    );
+    let oracle = Command::new("java")
+        .arg("-cp")
+        .arg(&rt.fixture)
+        .arg("probe.PropertyCompatibility")
+        .output()
+        .unwrap();
+    assert!(
+        oracle.status.success(),
+        "JDK control: {}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    let names = fs::read_dir(rt.fixture.join("probe"))
+        .unwrap()
+        .map(|file| format!("probe/{}", file.unwrap().file_name().to_str().unwrap()))
+        .collect::<Vec<_>>();
+    let run = |entries: &[&str]| {
+        let entries = entries
+            .iter()
+            .map(|s| format!("probe.PropertyCompatibility{s}"))
+            .collect::<Vec<_>>();
+        let path = work.0.join("props.jar");
+        let files = names
+            .iter()
+            .map(|s| (s.as_str(), class(&rt.fixture, s)))
+            .collect();
+        let meta = json!({"schemaVersion":1,"id":"propcheck","version":"1","entrypoints":{"main":entries}});
+        fs::write(&path, jar(meta, files)).unwrap();
+        launch(&rt, &[&path], "main", true)
+    };
+    let mut failures = Vec::new();
+    let mut check = |entries: &[&str], expected: Value, verdict: &str| {
+        let report = run(entries);
+        if report["counted_calls"] != expected || report["verdict"] != verdict {
+            failures.push(format!(
+                "{entries:?} expected {verdict} {expected}, got {report}"
+            ));
+        }
+    };
+    for entry in [
+        "::reset",
+        "::absent",
+        "::present",
+        "::nullKey",
+        "::identity",
+        "::types",
+        "::callbacks",
+        "::bulk",
+        "::publication",
+        "::generator",
+        "::nulls",
+        "::unsupported",
+    ] {
+        check(&[entry], json!({}), "ran-clean");
+    }
+    check(
+        &["$Writer::publish", "$Later::verify"],
+        json!({}),
+        "ran-clean",
+    );
+    let xml = "java/util/Properties#loadFromXML(Ljava/io/InputStream;)V";
+    let table = "java/util/Properties#getProperty(Ljava/lang/String;)Ljava/lang/String;";
+    let direct = "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;";
+    for writer in ["::protectedFirst", "::numberFirst"] {
+        check(
+            &[writer, "$Reader::direct"],
+            json!({"java/util/Properties#putAll(Ljava/util/Map;)V":1,(direct):1}),
+            "partial",
+        );
+    }
+    check(
+        &["::load", "$Reader::direct"],
+        json!({(xml):1,(direct):1}),
+        "partial",
+    );
+    check(
+        &["::load", "$Reader::table"],
+        json!({(xml):1,(table):1}),
+        "partial",
+    );
+    let invoke =
+        "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;";
+    check(
+        &["::reflective", "$Reader::direct"],
+        json!({(invoke):1,(direct):1}),
+        "partial",
+    );
+    for writer in ["::reflective", "::reflectiveDetached"] {
+        check(
+            &[writer, "$Reader::table"],
+            json!({(invoke):1,(table):1}),
+            "partial",
+        );
+    }
+    check(&["::reflectivePlain"], json!({(invoke):1}), "hollow");
+    check(&["::unrelated"], json!({(xml):1}), "hollow");
+    check(
+        &["::detached", "$Reader::table"],
+        json!({"java/util/Properties#clear()V":1,(table):1}),
+        "partial",
+    );
+    check(
+        &["::removeAll", "$Reader::direct"],
+        json!({"java/util/Collection#removeAll(Ljava/util/Collection;)Z":1,(direct):1}),
+        "partial",
+    );
+    check(
+        &["::viewIdentity"],
+        json!({"java/util/Objects#toIdentityString(Ljava/lang/Object;)Ljava/lang/String;":1}),
+        "refused",
+    );
+    check(
+        &["::protectedWrite", "$Reader::protectedRead"],
+        json!({"java/util/Properties#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;":1,(table):1}),
+        "partial",
+    );
+    check(
+        &["::protectedSystem", "$Reader::protectedRead"],
+        json!({"java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;":1,(table):1}),
+        "refused",
+    );
+    let thrown = run(&["$Throwing::run", "$Later::verify"]);
+    assert_eq!(thrown["verdict"], "partial", "{thrown}");
+    assert_eq!(thrown["counted_calls"], json!({}), "{thrown}");
+    let failures_at_init = phase(&thrown, "entrypoints")["failures"]
+        .as_array()
+        .unwrap();
+    assert_eq!(failures_at_init.len(), 1, "{thrown}");
+    assert!(
+        failures_at_init[0]
+            .as_str()
+            .unwrap()
+            .contains("after write"),
+        "{thrown}"
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

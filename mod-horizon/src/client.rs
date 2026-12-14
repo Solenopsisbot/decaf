@@ -254,10 +254,11 @@ fn load_jar(
     if entrypoints.is_empty() {
         return Err(Row::refused(&file, id, "no client entrypoint"));
     }
-    let mut host = match jar.try_seed_host(StdHost::with_counted_history().with_environment_type("CLIENT")) {
-        Ok(host) => host,
-        Err(error) => return Err(Row::refused(&file, id, error)),
-    };
+    let mut host =
+        match jar.try_seed_host(StdHost::with_counted_history().with_environment_type("CLIENT")) {
+            Ok(host) => host,
+            Err(error) => return Err(Row::refused(&file, id, error)),
+        };
     imc.join(&file, &jar, &mut host);
     for (link, dependency) in links {
         if let Err(error) = host.link_jar(link.clone(), dependency) {
@@ -432,6 +433,19 @@ mod tests {
         }
         zip.finish().unwrap();
         NativeJar::from_bytes(&bytes.into_inner()).unwrap()
+    }
+
+    #[test]
+    fn fabric_custom_number_matches_loader_double() {
+        // Fabric Loader 0.20.1 reads this number as 3.0E23. The default serde_json
+        // parser instead selects the preceding double, 2.9999999999999997E23.
+        let metadata = crate::runtime::FabricExactMod::from_bytes(
+            "probe",
+            br#"{"schemaVersion":1,"id":"probe","version":"1","custom":{"n":3e23}}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(metadata.document["custom"]["n"].as_f64(), Some(3e23));
     }
 
     #[test]

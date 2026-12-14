@@ -209,12 +209,11 @@ final class Policy {
         }
         return switch (owner) {
             case "java/lang/System" -> switch (name) {
-                case "getenv", "getProperty", "getProperties", "currentTimeMillis", "nanoTime",
-                        "lineSeparator" -> Action.MODEL;
+                case "getenv", "getProperty", "getProperties", "setProperty", "clearProperty",
+                        "setProperties", "currentTimeMillis", "nanoTime", "lineSeparator" -> Action.MODEL;
                 case "load", "loadLibrary", "setIn", "setOut", "setErr", "setSecurityManager",
                         "console", "in", "out", "err" -> Action.REFUSE;
-                case "exit", "setProperty", "clearProperty", "setProperties", "gc",
-                        "runFinalization" -> Action.COUNT;
+                case "exit", "gc", "runFinalization" -> Action.COUNT;
                 case "arraycopy", "identityHashCode" -> Action.PASS;
                 // realpack-r5: the JDK's own answer, run in the mod's frame (the caller's module
                 // picks the logger). No `System.LoggerFinder` provider is on the game's class
@@ -226,12 +225,14 @@ final class Policy {
                 default -> Action.COUNT;
             };
             case "java/lang/Boolean", "java/lang/Integer", "java/lang/Long" -> switch (name) {
-                case "getBoolean" -> Action.MODEL;
-                case "getInteger", "getLong" -> Action.COUNT;
+                case "getBoolean", "getInteger", "getLong" -> Action.MODEL;
                 default -> Action.PASS;
             };
             case "java/lang/Runtime" -> switch (name) {
                 case "exec", "halt", "exit", "load", "loadLibrary" -> Action.REFUSE;
+                // Under the stock-launch model, -Xmx / heap sizing is a launch choice, so
+                // Decaf's own embedded heap (maxMemory, freeMemory, totalMemory) must stay
+                // MODEL -> counted rather than passing Decaf's heap through to mods.
                 case "addShutdownHook", "removeShutdownHook", "availableProcessors", "freeMemory",
                         "totalMemory", "maxMemory", "gc", "runFinalization" -> Action.MODEL;
                 default -> Action.PASS;
@@ -405,8 +406,17 @@ final class Policy {
                         "getSystemResources", "getSystemResourceAsStream", "resources" -> Action.MODEL;
                 case "defineClass", "definePackage", "getParent", "getPlatformClassLoader",
                         "getSystemClassLoader", "setDefaultAssertionStatus" -> Action.REFUSE;
+                // calls-r4 ruling 1: name-to-class routes run and their result is checked
+                // (Boundary.exposesStandardSystemProperty); LibraryGen.harmless keeps library use.
+                case "loadClass", "findClass", "findSystemClass", "findLoadedClass" -> Action.GUARD;
                 default -> Action.PASS;
             };
+            // calls-r4 ruling 1: descriptors and nominal descriptors resolve classes by name.
+            case "java/lang/invoke/MethodType" -> name.equals("fromMethodDescriptorString")
+                    ? Action.GUARD : other(owner, name, type);
+            case "java/lang/constant/ClassDesc", "java/lang/constant/ConstantDesc",
+                    "java/lang/constant/MethodTypeDesc", "java/lang/Enum$EnumDesc" ->
+                    name.equals("resolveConstantDesc") ? Action.GUARD : other(owner, name, type);
             case "java/lang/Class" -> switch (name) {
                 case "getResource", "getResourceAsStream" -> Action.MODEL;
                 // realpack-r8: the domain's code source is the jar Decaf's class loader read
@@ -431,6 +441,14 @@ final class Policy {
             case "java/nio/charset/Charset" -> switch (name) {
                 case "defaultCharset" -> Action.MODEL;
                 case "name", "toString", "aliases", "isRegistered" -> Action.PASS;
+                // hotspot-calls-r3: JDK StandardCharsets singletons (canonical names & aliases)
+                // cannot be overridden by any CharsetProvider in JDK 25 (`Charset.lookup2` checks
+                // `standardProvider` before `ServiceLoader<CharsetProvider>`). Boundary's GUARD
+                // returns the exact `StandardCharsets` singleton on an allow-list and counts every
+                // other name (mod-provided `CharsetProvider`s, extended charsets, unknown names).
+                case "forName" -> (type.equals("(Ljava/lang/String;)Ljava/nio/charset/Charset;")
+                        || type.equals("(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/nio/charset/Charset;"))
+                        ? Action.GUARD : other(owner, name, type);
                 // realpack-r14 (docs/hotspot/parity.md, "Charset transcoding"): nightconfig
                 // 3.6's WriteAsyncFileConfig.save encodes its text with
                 // `charset.encode(CharBuffer.wrap(chars))`. On a JDK charset that is the JDK's
@@ -446,7 +464,7 @@ final class Policy {
                 // declared to return Charset, CharsetEncoder or CharsetDecoder refuses at return,
                 // since a type with instance fields has no placeholder (Placeholders.check,
                 // "instance field"). JDK 25's charsets answer displayName with name() in every
-                // locale (tests/fabric_entrypoints.rs, charset_transcoding_answers_*). forName,
+                // locale (tests/fabric_entrypoints.rs, charset_transcoding_answers_*).
                 // isSupported and availableCharsets read the installed providers and stay
                 // counted, and so does every member or overload not listed.
                 default -> CHARSET_ANSWERS.contains(owner + "#" + name + type) ? Action.PASS
@@ -471,8 +489,14 @@ final class Policy {
                 default -> other(owner, name, type);
             };
             case "java/nio/charset/CodingErrorAction" -> Action.PASS;
+            // hotspot-calls-r3: Proxy#getInvocationHandler is guarded in Boundary so mod/bundled
+            // proxies return their exact InvocationHandler identity (dazzleconf in servercore),
+            // Decaf stand-in/runtime proxies (e.g. ParallelStreams) are refused, and JDK/parent
+            // internal proxies (e.g. AnnotationInvocationHandler) stay counted.
             case "java/lang/reflect/Proxy" ->
-                    name.equals("getInvocationHandler") ? Action.COUNT : Action.PASS;
+                    name.equals("getInvocationHandler")
+                            && type.equals("(Ljava/lang/Object;)Ljava/lang/reflect/InvocationHandler;")
+                            ? Action.GUARD : Action.PASS;
             case "java/lang/reflect/Method", "java/lang/reflect/Constructor", "java/lang/reflect/Field",
                     "java/lang/reflect/AccessibleObject", "java/lang/reflect/Executable" ->
                     reflectiveOperation(name) ? Action.GUARD : Action.PASS;

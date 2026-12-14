@@ -236,7 +236,7 @@ public final class Boundary {
      * unknown. Null when the entry applied, else why not.
      */
     public static String countAuditedTrusted(String owner, String name, String desc, int slot, String[] mixins) {
-        boolean dump = Models.propertyPresent("fabric.event.dumpInvokers");
+        boolean dump = Models.propertyPresent(SystemProperties.DUMP_KEY);
         return countAudited(owner, name, desc, slot, dump, mixins);
     }
 
@@ -428,6 +428,51 @@ public final class Boundary {
                 new java.util.concurrent.LinkedBlockingQueue<>());
         InlineExecutor.linkPool(pool, executor);
         return pool;
+    }
+
+    // Resolve the symbolic field with the caller's access rights and exact descriptor.
+    // A getter does not initialize the class. Keep the symbolic owner in the event.
+    public static CallSite linkStaticField(MethodHandles.Lookup caller, String name, MethodType type,
+            Class<?> owner) throws ReflectiveOperationException {
+        MethodHandle getter;
+        try {
+            getter = caller.findStaticGetter(owner, name, type.returnType());
+        } catch (NoSuchFieldException e) {
+            throw new NoSuchFieldError(e.getMessage());
+        } catch (IllegalAccessException e) {
+            throw new IllegalAccessError(e.getMessage());
+        }
+        String declaring = internal(caller.revealDirect(getter).getDeclaringClass());
+        String desc = type.returnType().descriptorString();
+        if (LibraryPolicy.countedStaticField(declaring, name, desc)) {
+            var count = MethodHandles.lookup().findStatic(Boundary.class, "countedField",
+                    MethodType.methodType(Object.class, String.class, String.class, String.class));
+            getter = MethodHandles.insertArguments(count, 0, internal(owner), name, desc).asType(type);
+        }
+        return new ConstantCallSite(getter);
+    }
+
+    /**
+     * calls-r3 review (P1): counts a rewritten {@code GETSTATIC} of a launch-dependent static
+     * field on a parent-loaded library (e.g. {@code org.apache.commons.lang3.SystemUtils#USER_DIR}).
+     */
+    public static Object countedField(String owner, String name, String desc) {
+        // The declared type, so a type that cannot have a placeholder (a final enum such as
+        // Guava's StandardSystemProperty) refuses at the read instead of failing Rewrite's
+        // checkcast with a ClassCastException the mod could catch.
+        Class<?> result = desc.equals("Ljava/lang/String;") ? String.class : Object.class;
+        if ((desc.startsWith("L") || desc.startsWith("[")) && !desc.equals("Ljava/lang/String;")) {
+            try {
+                // An array type (Guava's private `$VALUES`) resolves to its array class, which
+                // has no placeholder either.
+                String binary = desc.startsWith("[") ? desc.replace('/', '.')
+                        : desc.substring(1, desc.length() - 1).replace('/', '.');
+                result = Class.forName(binary, false, Boundary.class.getClassLoader());
+            } catch (ClassNotFoundException | LinkageError e) {
+                result = Object.class;
+            }
+        }
+        return counted(owner, name, desc, result);
     }
 
     public static void unseeded(java.util.Random random) {
@@ -743,10 +788,15 @@ public final class Boundary {
             }
             if (AsyncFiles.any()) AsyncFiles.drainIfFree();
             return switch (plan) {
-                // Realpack-r18: a store into a stand-in stream runs, and makes only that file unknown.
-                case COUNT -> FileStreams.storeIntoStandIn(owner, name, desc, args)
-                        ? FileStreams.store(args)
-                        : counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                case COUNT -> {
+                    if (!isStatic && args[0] instanceof SystemProperties.OverlayProperties table
+                            && name.equals("loadFromXML") && desc.equals("(Ljava/io/InputStream;)V")) {
+                        table.skippedMutation();
+                    }
+                    // A store into a stand-in stream makes only that file unknown.
+                    if (FileStreams.storeIntoStandIn(owner, name, desc, args)) yield FileStreams.store(args);
+                    yield counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
                 case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
                 case MODEL -> GameMarkers.lookup(owner, name)
                         ? GameMarkers.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args)
@@ -762,8 +812,11 @@ public final class Boundary {
             Object receiver = isStatic ? null : args[0];
             // A simulated pool task has neither the caller's monitor ownership
             // nor access to its thread-local map. Do not even run initialValue.
-            if (Policy.inlineIdentity(owner, name) || LibraryPolicy.library(owner)) {
-                if (InlineExecutor.inTask()) return counted(owner, name, desc, result);
+            if (InlineExecutor.inTask()) {
+                if (Policy.inlineIdentity(owner, name) || LibraryPolicy.inlineSensitive(owner, name, desc)) {
+                    return counted(owner, name, desc, result);
+                }
+            } else if (Policy.inlineIdentity(owner, name) || LibraryPolicy.inlineOnly(owner, name, desc)) {
                 return (Object) originalArray.invokeExact(args);
             }
             if (receiver instanceof AccessibleObject && receiver instanceof Member member) {
@@ -794,6 +847,11 @@ public final class Boundary {
                         return (Object) originalArray.invokeExact(args);
                     }
                     if (!decision.passes(target)) {
+                        if (name.equals("invoke") && member.getDeclaringClass() == java.util.Properties.class
+                                && member.getName().equals("loadFromXML")
+                                && target instanceof SystemProperties.OverlayProperties table) {
+                            table.skippedMutation();
+                        }
                         // A counted reflective call may be any member: it sets the epoch
                         // (review round 5: reflection is on no allow-list).
                         return counted(owner, name, desc, result);
@@ -883,7 +941,42 @@ public final class Boundary {
                         throw Bridge.refuse(internal(target) + "#" + member + type);
                     } else if (name.equals("findVirtual") && selectsInterface(target, member, type)) {
                         return guardedHandle(lk, args, target, member, type, false, Action.SELECT);
+                    } else if ((name.equals("findStaticGetter") || name.equals("findStaticVarHandle")
+                            || name.equals("findStaticSetter")) && args[3] instanceof Class<?> fieldType
+                            && LibraryPolicy.possibleInheritedField(member, fieldType.descriptorString())) {
+                        // Check before VarHandle acquisition, which can initialize the class.
+                        var getter = lk.findStaticGetter(target, member, fieldType);
+                        String declaring = internal(lk.revealDirect(getter).getDeclaringClass());
+                        String desc = fieldType.descriptorString();
+                        if (LibraryPolicy.countedStaticField(declaring, member, desc)) {
+                            throw Bridge.refuse(declaring + "#" + member + desc);
+                        }
                     }
+                }
+            } else if (isStatic && owner.equals("java/lang/reflect/Proxy") && name.equals("getInvocationHandler")) {
+                // hotspot-calls-r3 (docs/hotspot/sandbox.md, "Proxy#getInvocationHandler"):
+                // return the exact InvocationHandler identity for proxies whose handler belongs to
+                // the caller's ModClassLoader (mod and bundled-library proxies such as dazzleconf);
+                // refuse Decaf runtime/stand-in proxies (e.g. ParallelStreams) and shim handlers;
+                // count JDK/parent-library proxies (e.g. AnnotationInvocationHandler). Placeholders
+                // refuse as unknown value used rather than throwing IllegalArgumentException.
+                Object proxy = args[0];
+                if (decaf.rt.Placeholders.isPlaceholder(proxy)) {
+                    decaf.rt.Placeholders.check(proxy, owner + "#" + name + desc);
+                }
+                if (proxy != null && java.lang.reflect.Proxy.isProxyClass(proxy.getClass())) {
+                    java.lang.reflect.InvocationHandler handler =
+                            java.lang.reflect.Proxy.getInvocationHandler(proxy);
+                    if (handler != null) {
+                        Class<?> handlerType = handler.getClass();
+                        if (handlerType.getName().startsWith("decaf.rt.") || shim(handlerType)) {
+                            throw Bridge.refuse(owner + "#" + name + desc);
+                        }
+                        if (handlerType.getClassLoader() != lookup.lookupClass().getClassLoader()) {
+                            return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                        }
+                    }
+                    return handler;
                 }
             } else if (isStatic && owner.equals("java/lang/invoke/MethodHandles")) {
                 Class<?> target = (Class<?>) args[0];
@@ -940,6 +1033,25 @@ public final class Boundary {
                 JulErrors.require(owner.equals("java/util/logging/Logger") ? args[1] : receiver,
                         owner + "#" + name + desc);
             } else if (owner.equals("java/nio/charset/Charset")) {
+                if (isStatic && name.equals("forName")) {
+                    String charsetName = (String) args[0];
+                    if (charsetName == null) {
+                        // JDK 25 Charset.lookup(null) throws IAE for both forName(String) and
+                        // forName(String, Charset) (the 2-arg overload catches only IllegalCharsetNameException).
+                        throw new IllegalArgumentException("Null charset name");
+                    }
+                    if (!isLegalCharsetName(charsetName)) {
+                        // calls-r3 review m1: JDK 25 Charset.checkName rejects empty and non-ASCII
+                        // or illegal names (e.g. "UnicodeBigUnmar\u212aed" with Kelvin sign) before
+                        // any CharsetProvider lookup. 1-arg throws IllegalCharsetNameException;
+                        // 2-arg catches it and returns the fallback.
+                        if (args.length == 2) return args[1];
+                        throw new java.nio.charset.IllegalCharsetNameException(charsetName);
+                    }
+                    java.nio.charset.Charset standard = standardCharset(charsetName);
+                    if (standard != null) return standard;
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
                 // realpack-r14 (Policy's `encode(CharBuffer)`): only a charset the JDK defines
                 // (the boot loader's class) answers. A backstop: a mod subclass's constructor
                 // (`Charset#<init>`) is refused, but were one to get here its encoder would be
@@ -979,6 +1091,114 @@ public final class Boundary {
             } else if (FileStreams.modelledClass(owner) != null) {
                 // H6 ("File streams"): only a modelled stream answers, from its overrides.
                 if (!isStatic && !FileStreams.modelled(receiver)) return counted(owner, name, desc, result);
+            } else if (owner.equals("org/apache/commons/lang3/SystemUtils")) {
+                String key = switch (name) {
+                    case "getJavaHome", "getJavaHomePath" -> "java.home";
+                    case "getJavaIoTmpDir", "getJavaIoTmpDirPath" -> "java.io.tmpdir";
+                    case "getUserHome", "getUserHomePath" -> "user.home";
+                    case "getUserName" -> "user.name";
+                    default -> null;
+                };
+                if (key == null || !SystemProperties.canLibraryRead(lookup.lookupClass().getClassLoader(), key)) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
+            } else if (owner.equals("org/apache/commons/lang3/SystemProperties")) {
+                ClassLoader loader = lookup.lookupClass().getClassLoader();
+                String namedKey = LibraryPolicy.lang3IntrinsicPropertyKey(name);
+                if (namedKey != null) {
+                    if (!SystemProperties.canLibraryRead(loader, namedKey)) {
+                        return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                    }
+                } else if (args.length > 0 && args[0] instanceof String key) {
+                    if (!SystemProperties.canLibraryRead(loader, key)) {
+                        return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                    }
+                } else if (args.length > 1 && args[0] instanceof Class<?> cls && args[1] instanceof String suffix) {
+                    String simple = cls.getSimpleName() + "." + suffix;
+                    String full = cls.getName() + "." + suffix;
+                    if (!SystemProperties.canLibraryRead(loader, suffix)
+                            || !SystemProperties.canLibraryRead(loader, simple)
+                            || !SystemProperties.canLibraryRead(loader, full)) {
+                        return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                    }
+                } else if (args.length > 1 && args[0] == null && args[1] instanceof String suffix) {
+                    if (!SystemProperties.canLibraryRead(loader, suffix)
+                            || !SystemProperties.canLibraryRead(loader, "." + suffix)) {
+                        return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                    }
+                }
+            } else if (owner.equals("org/apache/logging/log4j/util/PropertiesUtil")) {
+                ClassLoader loader = lookup.lookupClass().getClassLoader();
+                if (name.equals("isOsWindows")) {
+                    if (!SystemProperties.canLibraryRead(loader, "os.name")) {
+                        return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                    }
+                } else if (isGlobalLog4jProperties(receiver)) {
+                    if (!log4jPropertyCallAllowed(loader, name, args)) {
+                        return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                    }
+                }
+            } else if (owner.equals("org/apache/logging/log4j/util/SystemPropertiesPropertySource")) {
+                ClassLoader loader = lookup.lookupClass().getClassLoader();
+                int keyIdx = isStatic ? 0 : 1;
+                String key = args.length > keyIdx && args[keyIdx] instanceof String s ? s : null;
+                if (!SystemProperties.canLibraryRead(loader, key)) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
+            } else if (owner.equals("org/slf4j/helpers/Util")) {
+                // calls-r3 re-review (M2): slf4j Util.safeGetSystemProperty /
+                // safeGetBooleanSystemProperty read System.getProperty directly; enforce the
+                // exact (a)/(b)/(c) property rule (null/empty pass through to throw slf4j's IAE).
+                Object rawKey = args.length > 0 ? args[0] : null;
+                if (decaf.rt.Placeholders.isPlaceholder(rawKey)) {
+                    decaf.rt.Placeholders.check(rawKey, owner + "#" + name + desc);
+                }
+                String key = (String) rawKey;
+                if (key != null && !key.isEmpty()
+                        && !SystemProperties.canLibraryRead(lookup.lookupClass().getClassLoader(), key)) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
+            } else if (owner.equals("io/netty/util/internal/SystemPropertyUtil")) {
+                Object rawKey = args.length > 0 ? args[0] : null;
+                if (decaf.rt.Placeholders.isPlaceholder(rawKey)) {
+                    decaf.rt.Placeholders.check(rawKey, owner + "#" + name + desc);
+                }
+                String key = (String) rawKey;
+                if (key != null && !key.isEmpty()
+                        && !SystemProperties.canLibraryRead(lookup.lookupClass().getClassLoader(), key)) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
+            } else if (owner.equals("org/apache/commons/io/IOUtils")) {
+                // calls-r4 (carpet): decode read-only jar-resource streams with exact JDK charsets
+                // file-inertly; keep non-jar streams and non-standard CharsetProvider names counted.
+                Object rawStream = args[0];
+                if (decaf.rt.Placeholders.isPlaceholder(rawStream)) {
+                    decaf.rt.Placeholders.check(rawStream, owner + "#" + name + desc);
+                }
+                if (args.length == 2 && decaf.rt.Placeholders.isPlaceholder(args[1])) {
+                    decaf.rt.Placeholders.check(args[1], owner + "#" + name + desc);
+                }
+                // Match commons-io evaluation order: Charsets.toCharset(...) runs before reading input.
+                if (desc.equals("(Ljava/io/InputStream;Ljava/lang/String;)Ljava/lang/String;")) {
+                    String csName = (String) args[1];
+                    if (csName != null) {
+                        if (!isLegalCharsetName(csName)) {
+                            throw new java.nio.charset.IllegalCharsetNameException(csName);
+                        }
+                        if (standardCharset(csName) == null) {
+                            return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                        }
+                    }
+                } else if (desc.equals("(Ljava/io/InputStream;Ljava/nio/charset/Charset;)Ljava/lang/String;")) {
+                    if (args[1] != null
+                            && (!(args[1] instanceof java.nio.charset.Charset cs)
+                                    || cs.getClass().getClassLoader() != null)) {
+                        return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                    }
+                }
+                if (rawStream != null && !Models.isJarResourceStream(rawStream)) {
+                    return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
             } else if (owner.equals("java/util/concurrent/ScheduledThreadPoolExecutor")) {
                 // Policy flag getters/setters only on the exact JDK class; mod subclasses stay counted.
                 if (receiver.getClass() != java.util.concurrent.ScheduledThreadPoolExecutor.class) {
@@ -994,7 +1214,26 @@ public final class Boundary {
                     return counted(owner, name, desc, result);
                 }
             }
-            return (Object) originalArray.invokeExact(args);
+            Object answer = (Object) originalArray.invokeExact(args);
+            // calls-r4 ruling 1: every name-to-class route (ClassLoader#loadClass and find*,
+            // MethodType.fromMethodDescriptorString, resolveConstantDesc, Lookup#findClass, a
+            // library member returning Class) is GUARD; none may hand mod code Guava's
+            // StandardSystemProperty, an array class of it, a constant or a MethodType naming it.
+            if (exposesStandardSystemProperty(answer)) return counted(owner, name, desc, result);
+            // Commons Lang 3.20.0 builds a fresh list, with null for unresolved names.
+            // Never traverse arbitrary mod-supplied results.
+            if (isStatic && LibraryPolicy.bulkClassLookup(owner, name, desc) && answer instanceof List<?> classes) {
+                for (Object entry : classes) {
+                    if (exposesStandardSystemProperty(entry)) return counted(owner, name, desc, result);
+                }
+            }
+            // A library receiver (e.g. Mixin's ILogger) can put Object.getClass on
+            // the GUARD path. Apply the same stand-in mapping as Rewrite's PASS path
+            // after checking the raw result, including for method references.
+            if (!isStatic && name.equals("getClass") && desc.equals("()Ljava/lang/Class;")) {
+                return FileStreams.jdkClass((Class<?>) answer);
+            }
+            return answer;
         }
 
         // Match Rewrite.resolvedSite for a passing virtual call through a JDK interface.
@@ -1005,7 +1244,7 @@ public final class Boundary {
 
         private boolean conditionalLibraryMethod(Class<?> target, String member, String desc) {
             String owner = internal(target);
-            return !shim(target) && LibraryPolicy.library(owner)
+            return !shim(target) && LibraryPolicy.inlineOnly(owner, member, desc)
                     && LibraryPolicy.action(owner, member, desc) == Action.GUARD;
         }
 
@@ -1125,9 +1364,11 @@ public final class Boundary {
                 if (action == Action.PASS) return !(member.getDeclaringClass() == Object.class
                         && member.getName().equals("getClass") && isMixinLogger(receiver));
                 String owner = internal(member.getDeclaringClass());
-                return (Policy.inlineIdentity(owner, member.getName()) ||
-                        ((action == Action.GUARD || action == Action.INIT) && LibraryPolicy.library(owner)))
-                        && !InlineExecutor.inTask();
+                if (InlineExecutor.inTask()) return false;
+                if (Policy.inlineIdentity(owner, member.getName())) return true;
+                if (action != Action.GUARD && action != Action.INIT) return false;
+                String name = member instanceof Constructor<?> ? "<init>" : member.getName();
+                return LibraryPolicy.inlineOnly(owner, name, descriptor(member));
             }
         }
 
@@ -1331,6 +1572,69 @@ public final class Boundary {
         }
     }
 
+    /**
+     * Exact allow-list of the 6 JLS/Javadoc-mandated {@link StandardCharsets} singletons indexed
+     * by canonical name and every JDK alias (ASCII case-insensitive). In JDK 25,
+     * {@code Charset.lookup2} resolves standard charsets before {@code ServiceLoader<CharsetProvider>},
+     * so no mod-provided {@code CharsetProvider} can override them.
+     */
+    private static final java.util.Map<String, java.nio.charset.Charset> STANDARD_CHARSETS =
+            buildStandardCharsets();
+
+    private static java.util.Map<String, java.nio.charset.Charset> buildStandardCharsets() {
+        var map = new java.util.HashMap<String, java.nio.charset.Charset>();
+        for (java.nio.charset.Charset cs : new java.nio.charset.Charset[] {
+            StandardCharsets.US_ASCII,
+            StandardCharsets.ISO_8859_1,
+            StandardCharsets.UTF_8,
+            StandardCharsets.UTF_16BE,
+            StandardCharsets.UTF_16LE,
+            StandardCharsets.UTF_16,
+        }) {
+            map.put(asciiLower(cs.name()), cs);
+            for (String alias : cs.aliases()) {
+                map.put(asciiLower(alias), cs);
+            }
+        }
+        return java.util.Map.copyOf(map);
+    }
+
+    /** Matches JDK 25 {@code Charset.checkName(String)}: ASCII-only charset name grammar. */
+    private static boolean isLegalCharsetName(String s) {
+        int n = s.length();
+        if (n == 0) return false;
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) continue;
+            if (i != 0 && (c == '-' || c == '+' || c == ':' || c == '_' || c == '.')) continue;
+            return false;
+        }
+        return true;
+    }
+
+    /** ASCII-only lowercasing; never folds non-ASCII characters such as U+212A Kelvin sign. */
+    private static String asciiLower(String s) {
+        StringBuilder out = null;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= 'A' && c <= 'Z') {
+                if (out == null) {
+                    out = new StringBuilder(s.length());
+                    out.append(s, 0, i);
+                }
+                out.append((char) (c + ('a' - 'A')));
+            } else if (out != null) {
+                out.append(c);
+            }
+        }
+        return out == null ? s : out.toString();
+    }
+
+    private static java.nio.charset.Charset standardCharset(String name) {
+        if (!isLegalCharsetName(name)) return null;
+        return STANDARD_CHARSETS.get(asciiLower(name));
+    }
+
     private static volatile ClassLoader mixinCodeSourceLoader;
     private static volatile java.net.URL mixinCodeSourceLocation;
 
@@ -1366,6 +1670,119 @@ public final class Boundary {
         };
     }
 
+    private static volatile Object globalLog4jProperties;
+
+    private static boolean isGlobalLog4jProperties(Object receiver) {
+        if (receiver == null) return false;
+        Object cached = globalLog4jProperties;
+        if (cached != null) return receiver == cached;
+        try {
+            Object global = receiver.getClass().getMethod("getProperties").invoke(null);
+            if (global != null) globalLog4jProperties = global;
+            return receiver == global;
+        } catch (ReflectiveOperationException e) {
+            return true;
+        }
+    }
+
+    private static volatile MethodHandle log4jTokenize;
+
+    private static boolean hasLog4jTokens(ClassLoader loader, String key) {
+        try {
+            MethodHandle mh = log4jTokenize;
+            if (mh == null) {
+                ClassLoader cl = loader != null ? loader : Boundary.class.getClassLoader();
+                Class<?> util = Class.forName("org.apache.logging.log4j.util.PropertySource$Util", false, cl);
+                mh = MethodHandles.publicLookup().findStatic(util, "tokenize",
+                        MethodType.methodType(java.util.List.class, CharSequence.class));
+                log4jTokenize = mh;
+            }
+            java.util.List<?> tokens = (java.util.List<?>) mh.invokeExact((CharSequence) key);
+            return tokens != null && !tokens.isEmpty();
+        } catch (Throwable e) {
+            // Fail closed if Log4j's tokenizer cannot be consulted.
+            return true;
+        }
+    }
+
+    private static boolean canLog4jReadKey(ClassLoader loader, String key) {
+        if (key == null) return true;
+        // calls-r3 re-review (M2): Log4j PropertiesUtil$Environment consults
+        // EnvironmentPropertySource (System.getenv(key)) and PropertySource.Util.tokenize(key)
+        // (matching log4j*, org.apache.logging.log4j.*, AsyncLogger*, and legacy cached names).
+        // Count whenever the host environment defines key or Log4j tokenizes it.
+        if (java.lang.System.getenv().containsKey(key)) return false;
+        if (key.regionMatches(true, 0, "log4j", 0, 5)
+                || key.regionMatches(true, 0, "org.apache.logging.", 0, 19)) {
+            return false;
+        }
+        if (hasLog4jTokens(loader, key)) return false;
+        return SystemProperties.canLibraryRead(loader, key);
+    }
+
+    /**
+     * calls-r3 re-review (M2), calls-r4 ruling 1: Guava {@code StandardSystemProperty#toString()}
+     * returns {@code key() + "=" + value()}, reading Decaf's host {@code System.getProperty}. Mod
+     * code never gets a constant (every way to one is gated), so this is a backstop at the
+     * indirect toString sites ({@code Object#toString}, {@code String.valueOf},
+     * {@code Objects.toString}, {@code StringBuilder}/{@code StringBuffer#append},
+     * {@code StringConcatFactory}): any constant counts, intrinsic or not.
+     */
+    public static void checkStandardSystemPropertyToString(Object operand) {
+        if (!(operand instanceof Enum<?> e)) return;
+        if (!standardSystemPropertyClass(e.getDeclaringClass())) return;
+        counted(LibraryPolicy.STANDARD_SYSTEM_PROPERTY, "toString", "()Ljava/lang/String;", String.class);
+    }
+
+    /**
+     * calls-r4 ruling 1: whether a value would hand mod code Guava's {@code StandardSystemProperty}:
+     * the class or an array class of it, a {@code Class[]} holding one, a constant (or an array
+     * of them), or a {@code MethodType} naming it. Compared by name, so the check never loads
+     * the class.
+     */
+    static boolean exposesStandardSystemProperty(Object value) {
+        if (value == null) return false;
+        if (value instanceof Class<?> type) return standardSystemPropertyClass(type);
+        if (value instanceof Class<?>[] types) {
+            for (Class<?> type : types) if (type != null && standardSystemPropertyClass(type)) return true;
+            return false;
+        }
+        if (value instanceof MethodType type) {
+            if (standardSystemPropertyClass(type.returnType())) return true;
+            for (Class<?> p : type.parameterArray()) if (standardSystemPropertyClass(p)) return true;
+            return false;
+        }
+        if (value instanceof Enum<?> e && standardSystemPropertyClass(e.getDeclaringClass())) return true;
+        return standardSystemPropertyClass(value.getClass());
+    }
+
+    private static boolean standardSystemPropertyClass(Class<?> type) {
+        while (type.isArray()) type = type.getComponentType();
+        return type.getName().equals("com.google.common.base.StandardSystemProperty");
+    }
+
+    private static boolean log4jPropertyCallAllowed(ClassLoader loader, String methodName, Object[] args) {
+        if (args.length < 2) return false;
+        if (args[1] instanceof String key) {
+            if (!canLog4jReadKey(loader, key)) return false;
+            if (methodName.equals("getCharsetProperty")) {
+                String value = java.lang.System.getProperty(key);
+                if (value != null && standardCharset(value) == null) return false;
+            }
+            return true;
+        }
+        if (args[1] instanceof String[] prefixes) {
+            String suffix = args.length > 2 && args[2] instanceof String s ? s : null;
+            if (!canLog4jReadKey(loader, suffix)) return false;
+            for (String prefix : prefixes) {
+                if (!canLog4jReadKey(loader, prefix)) return false;
+                if (prefix != null && suffix != null && !canLog4jReadKey(loader, prefix + suffix)) return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
     private static Action memberAction(Member m) {
         String name = m instanceof Constructor<?> ? "<init>" : m.getName();
         Class<?> owner = m.getDeclaringClass();
@@ -1374,6 +1791,10 @@ public final class Boundary {
             if (ownerName.startsWith("org/spongepowered/asm/mixin/")) {
                 return isAllowListedMixinField(ownerName, name, internal(field.getType()))
                         ? Action.PASS : Action.REFUSE;
+            }
+            if (Modifier.isStatic(field.getModifiers())
+                    && LibraryPolicy.countedStaticField(ownerName, name, field.getType().descriptorString())) {
+                return Action.COUNT;
             }
             if (!Policy.internal(ownerName) && !(owner == System.class && consoleField(name))) {
                 return Action.PASS;

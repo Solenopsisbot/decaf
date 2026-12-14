@@ -1674,3 +1674,1728 @@ public class GatherMod implements ModInitializer {{
     assert_eq!(rep["verdict"], "ran-clean", "{rep}");
     assert_eq!(counted(&rep), BTreeMap::new(), "{rep}");
 }
+
+/// hotspot-calls-r3: `FabricLoader` mod-set, side, dev-flag, and directory queries answer from
+/// real Fabric Loader 0.20.1's selection on BOTH `net.fabricmc.loader.api.FabricLoader` and
+/// legacy `net.fabricmc.loader.FabricLoader.INSTANCE`, including `getModContainer(null)` returning
+/// `Optional.empty()` (never `null`), side-disabled mods absent on server and present on client,
+/// and `getGameDirectory`/`getConfigDirectory`/`getModsDirectory` returning lexical `File`s.
+/// `getLaunchArguments(boolean)` stays counted.
+#[test]
+fn fabric_loader_mod_set_and_side_resolution_on_api_and_legacy_owners() {
+    let Some(inputs) = inputs() else { return };
+    let work = work("loader-modset-side");
+    let loader = inputs.loader.to_str().unwrap();
+    let src = work.0.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("LoaderProbe.java"),
+        r#"package probe;
+import java.io.File;
+import java.util.Collection;
+import java.util.Optional;
+import net.fabricmc.api.EnvType;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
+import net.fabricmc.loader.api.ModContainer;
+
+@SuppressWarnings("deprecation")
+public final class LoaderProbe implements ModInitializer {
+    private static void check(boolean ok, String msg) {
+        if (!ok) throw new AssertionError(msg);
+    }
+
+    private static void verifyBoth(EnvType expectedSide, boolean expectClientMod) {
+        FabricLoader api = FabricLoader.getInstance();
+        net.fabricmc.loader.FabricLoader legacy = net.fabricmc.loader.FabricLoader.INSTANCE;
+        check(api == legacy, "api == legacy INSTANCE");
+
+        for (int pass = 0; pass < 2; pass++) {
+            String tag = pass == 0 ? "api" : "legacy";
+            boolean loadedSelf = pass == 0 ? api.isModLoaded("loader_probe") : legacy.isModLoaded("loader_probe");
+            boolean loadedAlias = pass == 0 ? api.isModLoaded("probe_alias") : legacy.isModLoaded("probe_alias");
+            boolean loadedMc = pass == 0 ? api.isModLoaded("minecraft") : legacy.isModLoaded("minecraft");
+            boolean loadedJava = pass == 0 ? api.isModLoaded("java") : legacy.isModLoaded("java");
+            boolean loadedLoader = pass == 0 ? api.isModLoaded("fabricloader") : legacy.isModLoaded("fabricloader");
+            boolean loadedClient = pass == 0 ? api.isModLoaded("client_only_mod") : legacy.isModLoaded("client_only_mod");
+            boolean loadedMissing = pass == 0 ? api.isModLoaded("no_such_mod") : legacy.isModLoaded("no_such_mod");
+            boolean loadedNull = pass == 0 ? api.isModLoaded(null) : legacy.isModLoaded(null);
+            check(loadedSelf, tag + " self");
+            check(loadedAlias, tag + " alias");
+            check(loadedMc, tag + " minecraft");
+            check(loadedJava, tag + " java");
+            check(loadedLoader, tag + " fabricloader");
+            check(loadedClient == expectClientMod, tag + " client_only_mod=" + loadedClient);
+            check(!loadedMissing, tag + " missing");
+            check(!loadedNull, tag + " null");
+
+            Optional<ModContainer> cSelf = pass == 0 ? api.getModContainer("loader_probe") : legacy.getModContainer("loader_probe");
+            Optional<ModContainer> cAlias = pass == 0 ? api.getModContainer("probe_alias") : legacy.getModContainer("probe_alias");
+            Optional<ModContainer> cClient = pass == 0 ? api.getModContainer("client_only_mod") : legacy.getModContainer("client_only_mod");
+            Optional<ModContainer> cMissing = pass == 0 ? api.getModContainer("no_such_mod") : legacy.getModContainer("no_such_mod");
+            Optional<ModContainer> cNull = pass == 0 ? api.getModContainer(null) : legacy.getModContainer(null);
+            check(cSelf.isPresent() && "loader_probe".equals(cSelf.get().getMetadata().getId()), tag + " cSelf");
+            check(cAlias.isPresent() && "loader_probe".equals(cAlias.get().getMetadata().getId()), tag + " cAlias");
+            check(cClient.isPresent() == expectClientMod, tag + " cClient");
+            check(cMissing != null && cMissing.isEmpty(), tag + " cMissing");
+            check(cNull != null && cNull.isEmpty(), tag + " cNull must be Optional.empty(), not null");
+
+            EnvType env = pass == 0 ? api.getEnvironmentType() : legacy.getEnvironmentType();
+            check(env == expectedSide, tag + " env=" + env);
+            boolean dev = pass == 0 ? api.isDevelopmentEnvironment() : legacy.isDevelopmentEnvironment();
+            check(!dev, tag + " dev");
+
+            Collection<ModContainer> all = pass == 0 ? api.getAllMods() : legacy.getAllMods();
+            boolean sawSelf = false, sawClient = false;
+            for (ModContainer m : all) {
+                String id = m.getMetadata().getId();
+                if ("loader_probe".equals(id)) sawSelf = true;
+                if ("client_only_mod".equals(id)) sawClient = true;
+            }
+            check(sawSelf, tag + " allMods self");
+            check(sawClient == expectClientMod, tag + " allMods client=" + sawClient);
+
+            java.nio.file.Path gamePath1 = pass == 0 ? api.getGameDir() : legacy.getGameDir();
+            java.nio.file.Path gamePath2 = pass == 0 ? api.getGameDir() : legacy.getGameDir();
+            check(gamePath1 == gamePath2, tag + " gameDirSame");
+            check(api.getGameDir() == legacy.getGameDir(), tag + " gameDirCrossOwner");
+            java.nio.file.Path cfgPath1 = pass == 0 ? api.getConfigDir() : legacy.getConfigDir();
+            java.nio.file.Path cfgPath2 = pass == 0 ? api.getConfigDir() : legacy.getConfigDir();
+            check(cfgPath1 == cfgPath2, tag + " configDirSame");
+            check(api.getConfigDir() == legacy.getConfigDir(), tag + " configDirCrossOwner");
+            check("/horizon/game".equals(gamePath1.toString()), tag + " gameDir=" + gamePath1);
+            check("/horizon/game/config".equals(cfgPath1.toString()), tag + " cfgDir=" + cfgPath1);
+
+            File gameFile1 = pass == 0 ? api.getGameDirectory() : legacy.getGameDirectory();
+            File gameFile2 = pass == 0 ? api.getGameDirectory() : legacy.getGameDirectory();
+            check(gameFile1 != gameFile2, tag + " gameFileFresh");
+            check(gameFile1.toPath().equals(gamePath1), tag + " gameFilePath");
+            File cfgFile1 = pass == 0 ? api.getConfigDirectory() : legacy.getConfigDirectory();
+            File cfgFile2 = pass == 0 ? api.getConfigDirectory() : legacy.getConfigDirectory();
+            check(cfgFile1 != cfgFile2, tag + " configFileFresh");
+            check("/horizon/game".equals(gameFile1.getPath()), tag + " gameFile=" + gameFile1);
+            check("/horizon/game/config".equals(cfgFile1.getPath()), tag + " cfgFile=" + cfgFile1);
+            // Reverse order: File first then cached Path still preserves Path identity.
+            check((pass == 0 ? api.getGameDir() : legacy.getGameDir()) == gamePath1, tag + " fileThenGameDir");
+        }
+
+        File modsFile1 = legacy.getModsDirectory();
+        File modsFile2 = legacy.getModsDirectory();
+        check(modsFile1 != modsFile2, "modsFileFresh");
+        check("/horizon/game/mods".equals(modsFile1.getPath()), "modsFile=" + modsFile1);
+    }
+
+    @Override
+    public void onInitialize() {
+        EnvType env = FabricLoader.getInstance().getEnvironmentType();
+        verifyBoth(env, env == EnvType.CLIENT);
+    }
+
+    public static void checkLaunchArgsCounted() {
+        String[] args = FabricLoader.getInstance().getLaunchArguments(true);
+        if (args.length < 0) throw new AssertionError("unreachable");
+    }
+}
+"#,
+    )
+    .unwrap();
+    let classes = work.0.join("classes");
+    javac(&["-cp", loader], &[src.join("LoaderProbe.java")], &classes);
+    let probe_bytes = fs::read(classes.join("probe/LoaderProbe.class")).unwrap();
+
+    let probe_jar = work.0.join("loader-probe.jar");
+    fs::write(
+        &probe_jar,
+        jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"loader_probe","version":"1.0.0","provides":["probe_alias"],"entrypoints":{"main":["probe.LoaderProbe"]}}"#.to_vec(),
+            ),
+            ("probe/LoaderProbe.class", probe_bytes.clone()),
+        ]),
+    )
+    .unwrap();
+    let client_only_jar = work.0.join("client-only.jar");
+    fs::write(
+        &client_only_jar,
+        jar(&[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"client_only_mod","version":"1.0.0","environment":"client"}"#
+                .to_vec(),
+        )]),
+    )
+    .unwrap();
+
+    // 1. Server side: client_only_mod is skipped by RealResolver; both API & legacy owners answer cleanly.
+    let srv = launch(
+        &inputs,
+        "main",
+        &[probe_jar.clone(), client_only_jar.clone()],
+    );
+    assert_eq!(srv["verdict"], "ran-clean", "{srv}");
+    assert_eq!(counted(&srv), BTreeMap::new(), "{srv}");
+
+    // 2. Client side: client_only_mod IS loaded; EnvType.CLIENT on both API & legacy owners.
+    let cli = launch(&inputs, "fabric-client", &[probe_jar, client_only_jar]);
+    assert_eq!(cli["verdict"], "ran-clean", "{cli}");
+    assert_eq!(counted(&cli), BTreeMap::new(), "{cli}");
+
+    // 3. Control: getLaunchArguments(boolean) stays counted and refuses at return.
+    let args_jar = work.0.join("launch-args.jar");
+    fs::write(
+        &args_jar,
+        jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"launch_args","version":"1.0.0","entrypoints":{"main":["probe.LoaderProbe::checkLaunchArgsCounted"]}}"#.to_vec(),
+            ),
+            ("probe/LoaderProbe.class", probe_bytes),
+        ]),
+    )
+    .unwrap();
+    let args_rep = launch(&inputs, "main", &[args_jar]);
+    assert_eq!(args_rep["verdict"], "refused", "{args_rep}");
+    assert!(
+        counted(&args_rep).contains_key(
+            "net/fabricmc/loader/api/FabricLoader#getLaunchArguments(Z)[Ljava/lang/String;"
+        ),
+        "{args_rep}"
+    );
+}
+
+/// ModernFixEarlyConfig reads both flags. A reference checkcast on either boolean
+/// breaks rewriting the whole class, even when the read is on an untaken branch.
+#[test]
+fn lang3_machine_flags_are_exact_for_direct_and_reflective_reads() {
+    let Some(inputs) = inputs() else { return };
+    let work = work("lang3-flags");
+    let source = work.0.join("Flags.java");
+    fs::write(
+        &source,
+        r#"package probe;
+import org.apache.commons.lang3.SystemUtils;
+public class Flags {
+    public static void run() throws Exception {
+        String os = System.getProperty("os.name");
+        boolean mac = os.regionMatches(true, 0, "Mac", 0, 3);
+        boolean windows = os.regionMatches(true, 0, "Windows", 0, 7);
+        if (SystemUtils.IS_OS_MAC != mac || SystemUtils.IS_OS_WINDOWS != windows
+                || !SystemUtils.IS_JAVA_25
+                || !Boolean.valueOf(windows).equals(SystemUtils.class.getField("IS_OS_WINDOWS").get(null))) {
+            throw new AssertionError("SystemUtils disagrees with the JDK");
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let classes = work.0.join("classes");
+    javac(&["-cp", &inputs.cp], &[source], &classes);
+    let path = work.0.join("flags.jar");
+    let meta = br#"{"schemaVersion":1,"id":"flags","version":"1","entrypoints":{"main":["probe.Flags::run"]}}"#;
+    fs::write(
+        &path,
+        jar(&[
+            ("fabric.mod.json", meta.to_vec()),
+            (
+                "probe/Flags.class",
+                fs::read(classes.join("probe/Flags.class")).unwrap(),
+            ),
+        ]),
+    )
+    .unwrap();
+    let report = launch(&inputs, "main", &[path]);
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert!(counted(&report).is_empty(), "{report}");
+}
+
+/// calls-r3 review (B1 + P1): parent-loaded library property readers (Log4j `PropertiesUtil`,
+/// Guava `StandardSystemProperty`, commons-lang3 `SystemUtils`/`SystemProperties`, Netty
+/// `SystemPropertyUtil`) must observe mod-owned (c) writes via write-through, match direct
+/// `System.getProperty` on (a) intrinsic keys, count (b) launch-dependent keys (never leaking
+/// Decaf's classpath, cwd, or `decaf.rewrite.cache`), and never leak (c) writes across launches.
+#[test]
+fn parent_library_property_readers_follow_overlay_and_launch_key_policy() {
+    let Some(inputs) = inputs() else { return };
+    let work = work("lib-sysprops");
+    let cp = format!("{}:{}", inputs.loader.to_str().unwrap(), inputs.cp);
+    let src = work.0.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("LibPropsProbe.java"),
+        r#"package libprops;
+
+import com.google.common.base.StandardSystemProperty;
+import com.google.gson.reflect.TypeToken;
+import io.netty.buffer.AdaptiveByteBufAllocator;
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.PooledByteBufAllocator;
+import io.netty.buffer.Unpooled;
+import io.netty.util.internal.SystemPropertyUtil;
+import java.lang.constant.ClassDesc;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
+import org.apache.commons.lang3.ClassUtils;
+import org.apache.commons.lang3.SystemProperties;
+import org.apache.commons.lang3.SystemUtils;
+import org.apache.commons.lang3.time.DurationUtils;
+import org.apache.logging.log4j.util.PropertiesUtil;
+import org.slf4j.helpers.Util;
+
+public final class LibPropsProbe {
+    public static Object kept;
+
+    /** A mod value whose equals answers true for "v": ConcurrentHashMap runs it on remove(k, v). */
+    static final class ModValue {
+        @Override public boolean equals(Object o) { return "v".equals(o); }
+        @Override public int hashCode() { return "v".hashCode(); }
+    }
+
+    static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+
+    public static void writeThroughAndIntrinsicMatch() {
+        var table = System.getProperties();
+        java.util.Map<Object, Object> alias = table;
+        Object computed = alias.computeIfAbsent("mymod.lock", k -> Thread.holdsLock(table) ? "held" : "free");
+        check("held".equals(computed) && computed == System.getProperty("mymod.lock")
+                && computed == SystemPropertyUtil.get("mymod.lock"), "callback/public monitor");
+
+        // (a) Intrinsic keys agree across direct System.getProperty, Guava, commons-lang3, and Log4j.
+        String osArch = System.getProperty("os.arch");
+        String javaVer = System.getProperty("java.version");
+        check(osArch != null && !osArch.isEmpty(), "os.arch missing");
+        check(javaVer != null && !javaVer.isEmpty(), "java.version missing");
+        check(Objects.equals(osArch, SystemUtils.OS_ARCH), "lang3 SystemUtils.OS_ARCH");
+        check(Objects.equals(javaVer, SystemUtils.JAVA_VERSION), "lang3 SystemUtils.JAVA_VERSION");
+        check(Objects.equals(osArch, SystemProperties.getOsArch()), "lang3 SystemProperties.getOsArch");
+        check(Objects.equals(osArch, PropertiesUtil.getProperties().getStringProperty("os.arch")), "log4j os.arch");
+        check(Objects.equals(osArch, SystemPropertyUtil.get("os.arch")), "netty os.arch");
+        check(Objects.equals(osArch, SystemPropertyUtil.get("os.arch", "")), "netty os.arch default");
+        check(Objects.equals(osArch, Util.safeGetSystemProperty("os.arch")), "slf4j os.arch");
+        // (Guava's StandardSystemProperty is counted whole for mod code, intrinsic keys
+        // included: calls-r4 ruling 1, the guava* probes below.)
+        // Gson TypeToken (fixed-literal (c) key gson.allowCapturingTypeVariables) stays uncounted.
+        check(new TypeToken<List<String>>() {}.getRawType() == List.class, "gson TypeToken");
+
+        // (c) Mod-owned write-through: visible immediately to Log4j PropertiesUtil,
+        // commons-lang3 SystemProperties, Netty SystemPropertyUtil, and SLF4J Util.
+        System.setProperty("mymod.k", "v");
+        System.setProperty("mymod.flag", "yes");
+        System.setProperty("mymod.bool", "true");
+        System.setProperty("mymod.int", "42");
+        System.setProperty("mymod.long", "9876543210");
+        check("v".equals(PropertiesUtil.getProperties().getStringProperty("mymod.k")), "log4j saw mymod.k");
+        check(PropertiesUtil.getProperties().hasProperty("mymod.k"), "log4j hasProperty mymod.k");
+        check("v".equals(SystemProperties.getProperty("mymod.k")), "lang3 saw mymod.k");
+        check("v".equals(Util.safeGetSystemProperty("mymod.k")), "slf4j saw mymod.k");
+        check(Util.safeGetBooleanSystemProperty("mymod.bool"), "slf4j saw mymod.bool");
+        boolean gotSlf4jIae = false;
+        try { Util.safeGetSystemProperty(null); } catch (IllegalArgumentException expected) { gotSlf4jIae = true; }
+        check(gotSlf4jIae, "slf4j null key IAE");
+        check(SystemPropertyUtil.contains("mymod.k"), "netty contains mymod.k");
+        check("v".equals(SystemPropertyUtil.get("mymod.k")), "netty get mymod.k");
+        check("v".equals(SystemPropertyUtil.get("mymod.k", "def")), "netty get default mymod.k");
+        check(SystemPropertyUtil.getBoolean("mymod.flag", false), "netty getBoolean yes");
+        check(SystemPropertyUtil.getInt("mymod.int", 0) == 42, "netty getInt 42");
+        check(SystemPropertyUtil.getLong("mymod.long", 0L) == 9876543210L, "netty getLong");
+        check("def".equals(SystemPropertyUtil.get("mymod.absent", "def")), "netty absent default");
+        // (b2) Stock-unset keys answer null/default through parent libraries too when unset on host.
+        check(SystemPropertyUtil.get("fabric-api.datagen") == null, "netty stock-unset datagen");
+        check("false".equals(SystemPropertyUtil.get("fabric.development", "false")), "netty stock-unset fabric.dev");
+        check(SystemProperties.getProperty("fabric-api.datagen") == null, "lang3 stock-unset datagen");
+        check(Util.safeGetSystemProperty("fabric-api.datagen") == null, "slf4j stock-unset datagen");
+        // An unpooled buffer's sizing is its own: answered, uncounted (the shared allocators count).
+        check(Unpooled.buffer(300000).maxFastWritableBytes() == 300000, "unpooled maxFastWritableBytes");
+        // calls-r4 ruling 2: night-config's static-cached keys read null, uncounted (a write counts).
+        check(System.getProperty("nightconfig.accessDeniedRetryMaxTimes") == null, "nightconfig read");
+
+        // Netty SystemPropertyUtil null/empty key validation passes through unchanged.
+        boolean gotNpe = false;
+        try { SystemPropertyUtil.get(null, "d"); } catch (NullPointerException expected) { gotNpe = true; }
+        check(gotNpe, "netty null key NPE");
+        boolean gotIae = false;
+        try { SystemPropertyUtil.get("", "d"); } catch (IllegalArgumentException expected) { gotIae = true; }
+        check(gotIae, "netty empty key IAE");
+
+        // Clearing removes from both overlay and host System.props; then set a sentinel to verify
+        // cross-launch reset() cleans up host System.props at launch end.
+        check("v".equals(System.clearProperty("mymod.k")), "clear mymod.k");
+        check(PropertiesUtil.getProperties().getStringProperty("mymod.k") == null, "log4j cleared");
+        check(!SystemPropertyUtil.contains("mymod.k"), "netty cleared");
+        check(Util.safeGetSystemProperty("mymod.k") == null, "slf4j cleared");
+        System.clearProperty("mymod.flag");
+        System.clearProperty("mymod.bool");
+        System.clearProperty("mymod.int");
+        System.clearProperty("mymod.long");
+        System.setProperty("mymod.leaked_across_launch", "must-not-survive");
+    }
+
+    public static void verifyCrossLaunchClean() {
+        check(System.getProperty("mymod.leaked_across_launch") == null, "direct saw leaked key");
+        check(
+                PropertiesUtil.getProperties().getStringProperty("mymod.leaked_across_launch") == null,
+                "log4j saw leaked key");
+    }
+
+    public static void guavaClassPathCounted() { kept = StandardSystemProperty.JAVA_CLASS_PATH.value(); }
+    public static void guavaUserDirCounted() { kept = StandardSystemProperty.USER_DIR.value(); }
+    public static void lang3UserDirFieldCounted() { kept = SystemUtils.USER_DIR; }
+    public static void lang3ClassPathFieldCounted() { kept = SystemUtils.JAVA_CLASS_PATH; }
+    public static void lang3VmInfoFieldCounted() { kept = SystemUtils.JAVA_VM_INFO; }
+    public static void lang3UserTimezoneFieldCounted() { kept = SystemUtils.USER_TIMEZONE; }
+    public static void lang3UserDirReflectCounted() throws Exception {
+        kept = SystemUtils.class.getField("USER_DIR").get(null).toString();
+    }
+    public static void lang3GetUserDirCounted() { kept = SystemUtils.getUserDir(); }
+    public static void lang3PropsGetUserDirCounted() { kept = SystemProperties.getUserDir(); }
+    public static void lang3PropsGetVmInfoCounted() { kept = SystemProperties.getJavaVmInfo(); }
+    public static void lang3PropsGetStdOutEncCounted() { kept = SystemProperties.getStdOutEncoding(); }
+    public static void lang3PropsGetUserTzCounted() { kept = SystemProperties.getUserTimezone(); }
+    public static void lang3PropsGetClassPathCounted() { kept = SystemProperties.getProperty("java.class.path"); }
+    public static void log4jDecafCacheCounted() {
+        kept = PropertiesUtil.getProperties().getStringProperty("decaf.rewrite.cache");
+    }
+    public static void log4jFormatMsgCounted() {
+        kept = PropertiesUtil.getProperties().getStringProperty("log4j2.formatMsgNoLookups");
+    }
+    public static void log4jUpperPrefixCounted() {
+        kept = PropertiesUtil.getProperties().getStringProperty("Log4jDefaultStatusLevel");
+    }
+    public static void nettyMaxOrderCounted() {
+        kept = SystemPropertyUtil.get("io.netty.allocator.maxOrder", "9");
+    }
+    public static void nettyClassPathCounted() {
+        kept = SystemPropertyUtil.get("java.class.path");
+    }
+    // calls-r3 re-review M2: SLF4J Util, Log4j env/tokenizer fallback, Guava indirect toString,
+    // and newly-counted LibraryGen wrappers.
+    public static void slf4jClassPathCounted() {
+        kept = Util.safeGetSystemProperty("java.class.path");
+    }
+    public static void slf4jUserDirCounted() {
+        kept = Util.safeGetSystemProperty("user.dir");
+    }
+    public static void slf4jHeadlessBoolCounted() {
+        kept = Util.safeGetBooleanSystemProperty("java.awt.headless");
+    }
+    public static void log4jHostEnvPathCounted() {
+        kept = PropertiesUtil.getProperties().getStringProperty("PATH");
+    }
+    public static void log4jAsyncLoggerTokenCounted() {
+        kept = PropertiesUtil.getProperties().getStringProperty("AsyncLogger.RingBufferSize");
+    }
+    public static void log4jLegacyTokenCounted() {
+        kept = PropertiesUtil.getProperties().getStringProperty("disableThreadContext");
+    }
+    public static void guavaConcatUserDirCounted() {
+        kept = "" + StandardSystemProperty.USER_DIR;
+    }
+    public static void guavaValueOfClassPathCounted() {
+        kept = String.valueOf(StandardSystemProperty.JAVA_CLASS_PATH);
+    }
+    public static void guavaStringBuilderUserDirCounted() {
+        kept = new StringBuilder().append(StandardSystemProperty.USER_DIR).toString();
+    }
+    public static void guavaObjectToStringUserDirCounted() {
+        Object o = StandardSystemProperty.USER_DIR;
+        kept = o.toString();
+    }
+    public static void guavaObjectsToStringClassPathCounted() {
+        kept = Objects.toString(StandardSystemProperty.JAVA_CLASS_PATH);
+    }
+    public static void lang3DurationUtilsPropCounted() {
+        kept = DurationUtils.getMillis("java.class.path", 0L);
+    }
+    // calls-r4 re-read: a (b) StandardSystemProperty constant is counted where mod code takes
+    // it, so no JDK toString path (String.format, Arrays.toString, collections) can leak it.
+    public static void guavaUserDirKeyCounted() { kept = StandardSystemProperty.USER_DIR.key(); }
+    public static void guavaFormatUserDirCounted() {
+        kept = String.format("%s", StandardSystemProperty.USER_DIR);
+    }
+    public static void guavaListOfClassPathCounted() {
+        kept = List.of(StandardSystemProperty.JAVA_CLASS_PATH).toString();
+    }
+    public static void guavaValuesArraysToStringCounted() {
+        kept = Arrays.toString(StandardSystemProperty.values());
+    }
+    public static void guavaValueOfUserDirCounted() {
+        kept = StandardSystemProperty.valueOf("USER_DIR").toString();
+    }
+    public static void guavaTmpdirConstantCounted() { kept = StandardSystemProperty.JAVA_IO_TMPDIR.value(); }
+    // calls-r4 ruling 1: the whole class counts for mod code. A class literal of it (or of its
+    // array type) refuses where it is loaded; every by-name route counts.
+    public static void guavaClassLiteralGetFieldRefused() throws Exception {
+        kept = StandardSystemProperty.class.getField("USER_DIR").get(null).toString();
+    }
+    public static void guavaClassLiteralEnumConstantsRefused() {
+        for (StandardSystemProperty c : StandardSystemProperty.class.getEnumConstants()) {
+            if (((Enum<?>) c).name().equals("USER_DIR")) kept = "" + c;
+        }
+    }
+    public static void guavaArrayClassLiteralRefused() {
+        kept = Arrays.toString(StandardSystemProperty[].class.getComponentType().getEnumConstants());
+    }
+    // An intrinsic constant counts too: its declaring class would hand over every other one.
+    public static void guavaOsArchValueCounted() { kept = StandardSystemProperty.OS_ARCH.value(); }
+    public static void guavaJavaVersionConcatCounted() { kept = "" + StandardSystemProperty.JAVA_VERSION; }
+    public static void guavaOsArchDeclaringClassCounted() {
+        Enum<?> e = StandardSystemProperty.OS_ARCH;
+        kept = "" + Arrays.toString(e.getDeclaringClass().getEnumConstants());
+    }
+    static final String SSP = "com.google.common.base.StandardSystemProperty";
+    public static void guavaForNameCounted() throws Exception {
+        kept = Arrays.toString(Class.forName(SSP).getEnumConstants());
+    }
+    public static void guavaForNameArrayCounted() throws Exception {
+        kept = Arrays.toString(Class.forName("[L" + SSP + ";").getComponentType().getEnumConstants());
+    }
+    public static void guavaLoadClassCounted() throws Exception {
+        kept = Arrays.toString(LibPropsProbe.class.getClassLoader().loadClass(SSP).getEnumConstants());
+    }
+    public static void guavaLookupFindClassCounted() throws Exception {
+        kept = Arrays.toString(MethodHandles.lookup().findClass(SSP).getEnumConstants());
+    }
+    public static void guavaMethodTypeCounted() {
+        kept = Arrays.toString(MethodType.fromMethodDescriptorString(
+                "()Lcom/google/common/base/StandardSystemProperty;", LibPropsProbe.class.getClassLoader())
+                .returnType().getEnumConstants());
+    }
+    public static void guavaClassDescCounted() throws Exception {
+        kept = Arrays.toString(ClassDesc.of(SSP).resolveConstantDesc(MethodHandles.lookup()).getEnumConstants());
+    }
+    public static void guavaEnumDescCounted() throws Exception {
+        kept = "" + Enum.EnumDesc.of(ClassDesc.of(SSP), "USER_DIR").resolveConstantDesc(MethodHandles.lookup());
+    }
+    public static void lang3ClassUtilsGetClassCounted() throws Exception {
+        kept = Arrays.toString(ClassUtils.getClass(SSP).getEnumConstants());
+    }
+    public static void bulkOrdinary() {
+        var classes = ClassUtils.convertClassNamesToClasses(List.of("java.lang.String", "missing.NoSuchClass"));
+        check(classes.size() == 2 && classes.get(0) == String.class && classes.get(1) == null, "lookup slots");
+    }
+    // These calls require a property or class check even on the dispatch thread.
+    // Only generated inline-only guards permit ordinary reflection and lookup.
+    public static void guardedLibraryReflect() throws Exception {
+        kept = SystemPropertyUtil.class.getMethod("get", String.class).invoke(null, "user.dir");
+    }
+    public static void guardedLibraryFind() throws Exception {
+        kept = MethodHandles.lookup().findStatic(SystemPropertyUtil.class, "get",
+                MethodType.methodType(String.class, String.class));
+    }
+    public static void guardedLibraryUnreflect() throws Exception {
+        kept = MethodHandles.lookup().unreflect(
+                ClassUtils.class.getMethod("convertClassNamesToClasses", List.class));
+    }
+    public static void bulkEnum() {
+        var classes = ClassUtils.convertClassNamesToClasses(List.of("java.lang.String", SSP));
+        kept = Arrays.toString(classes.get(1).getEnumConstants());
+    }
+    public static void bulkEnumArray() {
+        var classes = ClassUtils.convertClassNamesToClasses(List.of("[L" + SSP + ";"));
+        kept = Arrays.toString(classes.get(0).getComponentType().getEnumConstants());
+    }
+    public static class Platform extends SystemUtils {}
+    public static class Hidden extends Platform { public static final String USER_DIR = new String("own"); }
+    public static class Own {
+        public static final ByteBufAllocator DEFAULT = io.netty.buffer.UnpooledByteBufAllocator.DEFAULT;
+    }
+    static void exactField(Class<?> owner, String name, Class<?> type, Object expected) throws Throwable {
+        var lookup = MethodHandles.lookup();
+        check(owner.getField(name).get(null) == expected, "reflect " + name);
+        check(lookup.findStaticGetter(owner, name, type).invoke() == expected, "getter " + name);
+        check(lookup.findStaticVarHandle(owner, name, type).get() == expected, "varhandle " + name);
+    }
+    public static void ordinaryFields() throws Throwable {
+        exactField(SystemUtils.class, "OS_ARCH", String.class, SystemUtils.OS_ARCH);
+        check(Hidden.USER_DIR.equals("own"), "hidden");
+        exactField(Hidden.class, "USER_DIR", String.class, Hidden.USER_DIR);
+    }
+    public static void ordinaryAllocator() throws Throwable {
+        check(Own.DEFAULT == io.netty.buffer.UnpooledByteBufAllocator.DEFAULT, "own");
+        exactField(Own.class, "DEFAULT", ByteBufAllocator.class, Own.DEFAULT);
+    }
+    public static void inheritedField() { kept = Platform.USER_DIR; }
+    public static void systemGetter() throws Throwable {
+        kept = MethodHandles.lookup().findStaticGetter(SystemUtils.class, "USER_DIR", String.class).invoke();
+    }
+    public static void systemVarHandle() throws Throwable {
+        kept = MethodHandles.lookup().findStaticVarHandle(Platform.class, "USER_DIR", String.class).get();
+    }
+    public static void allocatorGetter() throws Throwable {
+        kept = MethodHandles.lookup().findStaticGetter(ByteBufAllocator.class, "DEFAULT", ByteBufAllocator.class).invoke();
+    }
+    public static void allocatorVarHandle() throws Throwable {
+        kept = MethodHandles.lookup().findStaticVarHandle(AdaptiveByteBufAllocator.class, "DEFAULT", ByteBufAllocator.class).get();
+    }
+    // calls-r4 phase 1: netty's shared allocators are sized from Runtime#maxMemory once per JVM
+    // (maxFastWritableBytes below read 524288 on Decaf's default heap, 300000 under lowmem).
+    public static void nettyDefaultAllocatorCounted() {
+        kept = ByteBufAllocator.DEFAULT.heapBuffer(300000).maxFastWritableBytes();
+    }
+    public static void nettyAdaptiveOwnerDefaultCounted() {
+        kept = AdaptiveByteBufAllocator.DEFAULT.heapBuffer(300000).maxFastWritableBytes();
+    }
+    public static void nettyDefaultReflectCounted() throws Exception {
+        kept = ByteBufAllocator.class.getField("DEFAULT").get(null).toString();
+    }
+    public static void nettyPooledDefaultCounted() {
+        kept = PooledByteBufAllocator.DEFAULT.metric().numHeapArenas();
+    }
+    public static void nettyPooledArenasCounted() { kept = PooledByteBufAllocator.defaultNumHeapArena(); }
+    // calls-r4 ruling 2: a write to a key night-config caches at class init counts.
+    public static void nightconfigWriteCounted() {
+        System.setProperty("nightconfig.accessDeniedRetryMaxTimes", "5");
+    }
+    // calls-r4 re-read, (a) audit: environment-dependent keys are (b3).
+    public static void userLanguageCounted() { kept = System.getProperty("user.language"); }
+    public static void nativeEncodingCounted() { kept = System.getProperty("native.encoding"); }
+    public static void tmpdirCounted() { kept = System.getProperty("java.io.tmpdir"); }
+    public static void lang3UserLanguageFieldCounted() { kept = SystemUtils.USER_LANGUAGE; }
+    // calls-r4 re-read: CHM's remove(k, v) runs the caller value's equals (mod code).
+    public static void propsRemoveModEqualsCounted() {
+        System.setProperty("mymod.chm", "v");
+        kept = System.getProperties().remove("mymod.chm", new ModValue());
+    }
+    // calls-r4 re-read, stock-launch condition 4: the (b1)/(b2) answers are a dedicated
+    // server's. On the server they are exact; on a client launch each one counts.
+    public static void serverStockModel() {
+        check(System.getProperty("fabric.development") == null, "server fabric.development");
+        check(System.getProperty("FabricMcEmu") == null, "server FabricMcEmu");
+        check("/horizon/game".equals(System.getProperty("user.dir")), "server user.dir");
+        check("true".equals(System.getProperty("log4j2.formatMsgNoLookups")), "server formatMsgNoLookups");
+        check("UTF-8".equals(System.getProperty("file.encoding")), "server file.encoding");
+    }
+    public static void clientFabricDevelopmentCounted() { kept = System.getProperty("fabric.development"); }
+    public static void clientUserDirCounted() { kept = System.getProperty("user.dir"); }
+    public static void clientMcEmuCounted() { kept = System.getProperty("FabricMcEmu"); }
+    // calls-r4 ruling 4: file.encoding is (b1) "UTF-8": the server's answer, counted on a client.
+    public static void clientFileEncodingCounted() { kept = System.getProperty("file.encoding"); }
+}
+"#,
+    )
+    .unwrap();
+    // calls-r4 ruling 1: a mod class whose own shape names StandardSystemProperty (here a field
+    // type) is refused when it is defined, before any of its code runs.
+    fs::write(
+        src.join("SspHolder.java"),
+        r#"package libprops;
+
+import com.google.common.base.StandardSystemProperty;
+
+public final class SspHolder {
+    static StandardSystemProperty held;
+
+    public static void touch() { LibPropsProbe.kept = "loaded"; }
+}
+"#,
+    )
+    .unwrap();
+    let classes = work.0.join("classes");
+    javac(
+        &["-cp", &cp],
+        &[src.join("LibPropsProbe.java"), src.join("SspHolder.java")],
+        &classes,
+    );
+    let holder = fs::read(classes.join("libprops/SspHolder.class")).unwrap();
+    // Every class of LibPropsProbe, nested and anonymous ones included (`$ModValue`, the gson
+    // `TypeToken` subclass `$1`): a class missing from the jar fails its first use.
+    let mut probe_classes: Vec<(String, Vec<u8>)> = fs::read_dir(classes.join("libprops"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|f| f.starts_with("LibPropsProbe"))
+        .map(|f| {
+            let bytes = fs::read(classes.join("libprops").join(&f)).unwrap();
+            (format!("libprops/{f}"), bytes)
+        })
+        .collect();
+    probe_classes.sort();
+    assert!(
+        probe_classes
+            .iter()
+            .any(|(n, _)| n == "libprops/LibPropsProbe$1.class"),
+        "{:?}",
+        probe_classes.iter().map(|(n, _)| n).collect::<Vec<_>>()
+    );
+    let probe_jar = |meta: String, extra: &[(&str, Vec<u8>)]| {
+        let mut entries: Vec<(&str, Vec<u8>)> = vec![("fabric.mod.json", meta.into_bytes())];
+        entries.extend(probe_classes.iter().map(|(n, b)| (n.as_str(), b.clone())));
+        entries.extend(extra.iter().cloned());
+        jar(&entries)
+    };
+
+    let make_jar = |name: &str| {
+        let path = work.0.join(format!("libprops-{name}.jar"));
+        let meta = format!(
+            r#"{{"schemaVersion":1,"id":"libprops","version":"1.0.0","entrypoints":{{"main":["libprops.LibPropsProbe::{name}"]}}}}"#
+        );
+        fs::write(&path, probe_jar(meta, &[])).unwrap();
+        path
+    };
+
+    // Compare direct, reflective and handle acquisition. Collect all failures so a
+    // single revert identifies both clean leaks and over-counted ordinary fields.
+    let mut failures = Vec::new();
+    let bulk = "org/apache/commons/lang3/ClassUtils#convertClassNamesToClasses(Ljava/util/List;)Ljava/util/List;";
+    let directory = "org/apache/commons/lang3/SystemUtils#USER_DIRLjava/lang/String;";
+    let allocator = "io/netty/buffer/ByteBufAllocator#DEFAULTLio/netty/buffer/ByteBufAllocator;";
+    for (entry, count, refusal) in [
+        ("bulkOrdinary", "", ""),
+        ("ordinaryFields", "", ""),
+        ("ordinaryAllocator", "", ""),
+        ("bulkEnum", bulk, ""),
+        ("bulkEnumArray", bulk, ""),
+        (
+            "guardedLibraryReflect",
+            "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+            "",
+        ),
+        (
+            "guardedLibraryFind",
+            "",
+            "io/netty/util/internal/SystemPropertyUtil#get(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        ("guardedLibraryUnreflect", "", bulk),
+        (
+            "inheritedField",
+            "libprops/LibPropsProbe$Platform#USER_DIRLjava/lang/String;",
+            "",
+        ),
+        ("systemGetter", "", directory),
+        ("systemVarHandle", "", directory),
+        ("allocatorGetter", "", allocator),
+        ("allocatorVarHandle", "", allocator),
+    ] {
+        let report = launch(&inputs, "main", &[make_jar(entry)]);
+        let counts = counted(&report);
+        let valid = if !count.is_empty() {
+            report["verdict"] != "ran-clean" && counts == BTreeMap::from([(count.to_string(), 1)])
+        } else if !refusal.is_empty() {
+            report["verdict"] == "refused"
+                && counts.is_empty()
+                && report["bridge_refusals"].to_string().contains(refusal)
+        } else {
+            report["verdict"] == "ran-clean" && counts.is_empty()
+        };
+        if !valid {
+            failures.push(format!(
+                "{entry} {} {counts:?} {} {}",
+                report["verdict"], report["bridge_refusals"], report["reason"]
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // 1. Positive (B1 + P1): intrinsic agreement + write-through visibility across Log4j & lang3.
+    let ok_jar = make_jar("writeThroughAndIntrinsicMatch");
+    let rep = launch(&inputs, "main", &[ok_jar]);
+    assert_eq!(rep["verdict"], "ran-clean", "{rep}");
+    assert_eq!(counted(&rep), BTreeMap::new(), "{rep}");
+
+    // 2. Positive (B1 isolation): a second launch sees none of the first launch's write-through keys.
+    let clean_jar = make_jar("verifyCrossLaunchClean");
+    let rep2 = launch(&inputs, "main", &[clean_jar]);
+    assert_eq!(rep2["verdict"], "ran-clean", "{rep2}");
+    assert_eq!(counted(&rep2), BTreeMap::new(), "{rep2}");
+
+    // 3. Negative (P1 + B1): every launch-dependent library read and Netty SystemPropertyUtil counts.
+    for (entry, expected_key) in [
+        (
+            "guavaClassPathCounted",
+            "com/google/common/base/StandardSystemProperty#JAVA_CLASS_PATHLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "guavaUserDirCounted",
+            "com/google/common/base/StandardSystemProperty#USER_DIRLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "lang3UserDirFieldCounted",
+            "org/apache/commons/lang3/SystemUtils#USER_DIRLjava/lang/String;",
+        ),
+        (
+            "lang3ClassPathFieldCounted",
+            "org/apache/commons/lang3/SystemUtils#JAVA_CLASS_PATHLjava/lang/String;",
+        ),
+        (
+            "lang3VmInfoFieldCounted",
+            "org/apache/commons/lang3/SystemUtils#JAVA_VM_INFOLjava/lang/String;",
+        ),
+        (
+            "lang3UserTimezoneFieldCounted",
+            "org/apache/commons/lang3/SystemUtils#USER_TIMEZONELjava/lang/String;",
+        ),
+        (
+            "lang3UserDirReflectCounted",
+            "java/lang/reflect/Field#get(Ljava/lang/Object;)Ljava/lang/Object;",
+        ),
+        (
+            "lang3GetUserDirCounted",
+            "org/apache/commons/lang3/SystemUtils#getUserDir()Ljava/io/File;",
+        ),
+        (
+            "lang3PropsGetUserDirCounted",
+            "org/apache/commons/lang3/SystemProperties#getUserDir()Ljava/lang/String;",
+        ),
+        (
+            "lang3PropsGetVmInfoCounted",
+            "org/apache/commons/lang3/SystemProperties#getJavaVmInfo()Ljava/lang/String;",
+        ),
+        (
+            "lang3PropsGetStdOutEncCounted",
+            "org/apache/commons/lang3/SystemProperties#getStdOutEncoding()Ljava/lang/String;",
+        ),
+        (
+            "lang3PropsGetUserTzCounted",
+            "org/apache/commons/lang3/SystemProperties#getUserTimezone()Ljava/lang/String;",
+        ),
+        (
+            "lang3PropsGetClassPathCounted",
+            "org/apache/commons/lang3/SystemProperties#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "log4jDecafCacheCounted",
+            "org/apache/logging/log4j/util/PropertiesUtil#getStringProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "log4jFormatMsgCounted",
+            "org/apache/logging/log4j/util/PropertiesUtil#getStringProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "log4jUpperPrefixCounted",
+            "org/apache/logging/log4j/util/PropertiesUtil#getStringProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "nettyMaxOrderCounted",
+            "io/netty/util/internal/SystemPropertyUtil#get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "nettyClassPathCounted",
+            "io/netty/util/internal/SystemPropertyUtil#get(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "slf4jClassPathCounted",
+            "org/slf4j/helpers/Util#safeGetSystemProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "slf4jUserDirCounted",
+            "org/slf4j/helpers/Util#safeGetSystemProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "log4jHostEnvPathCounted",
+            "org/apache/logging/log4j/util/PropertiesUtil#getStringProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "log4jAsyncLoggerTokenCounted",
+            "org/apache/logging/log4j/util/PropertiesUtil#getStringProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "log4jLegacyTokenCounted",
+            "org/apache/logging/log4j/util/PropertiesUtil#getStringProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "guavaConcatUserDirCounted",
+            "com/google/common/base/StandardSystemProperty#USER_DIRLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "guavaValueOfClassPathCounted",
+            "com/google/common/base/StandardSystemProperty#JAVA_CLASS_PATHLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "guavaStringBuilderUserDirCounted",
+            "com/google/common/base/StandardSystemProperty#USER_DIRLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "guavaObjectToStringUserDirCounted",
+            "com/google/common/base/StandardSystemProperty#USER_DIRLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "guavaObjectsToStringClassPathCounted",
+            "com/google/common/base/StandardSystemProperty#JAVA_CLASS_PATHLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "lang3DurationUtilsPropCounted",
+            "org/apache/commons/lang3/time/DurationUtils#getMillis(Ljava/lang/String;J)Ljava/time/Duration;",
+        ),
+        (
+            "guavaUserDirKeyCounted",
+            "com/google/common/base/StandardSystemProperty#USER_DIRLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "guavaFormatUserDirCounted",
+            "com/google/common/base/StandardSystemProperty#USER_DIRLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "guavaListOfClassPathCounted",
+            "com/google/common/base/StandardSystemProperty#JAVA_CLASS_PATHLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "guavaTmpdirConstantCounted",
+            "com/google/common/base/StandardSystemProperty#JAVA_IO_TMPDIRLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "guavaOsArchValueCounted",
+            "com/google/common/base/StandardSystemProperty#OS_ARCHLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "guavaJavaVersionConcatCounted",
+            "com/google/common/base/StandardSystemProperty#JAVA_VERSIONLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "guavaOsArchDeclaringClassCounted",
+            "com/google/common/base/StandardSystemProperty#OS_ARCHLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "userLanguageCounted",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "nativeEncodingCounted",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "tmpdirCounted",
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "lang3UserLanguageFieldCounted",
+            "org/apache/commons/lang3/SystemUtils#USER_LANGUAGELjava/lang/String;",
+        ),
+    ] {
+        let j = make_jar(entry);
+        let rep = launch(&inputs, "main", &[j]);
+        assert_eq!(rep["verdict"], "refused", "{entry}: {rep}");
+        assert!(
+            counted(&rep).contains_key(expected_key),
+            "{entry}: expected {expected_key} in {:?}",
+            counted(&rep)
+        );
+    }
+
+    // Counted calls whose placeholder the probe never uses: not ran-clean, and the count is
+    // the member's. (values()/valueOf hand over (b) constants; remove(k, v) would run the
+    // mod value's equals under ConcurrentHashMap.)
+    for (entry, expected_key) in [
+        (
+            "guavaValuesArraysToStringCounted",
+            "com/google/common/base/StandardSystemProperty#values()[Lcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "guavaValueOfUserDirCounted",
+            "com/google/common/base/StandardSystemProperty#valueOf(Ljava/lang/String;)Lcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "propsRemoveModEqualsCounted",
+            "java/util/Properties#remove(Ljava/lang/Object;Ljava/lang/Object;)Z",
+        ),
+        // calls-r4 ruling 1: every by-name route to the class (or its array class) counts.
+        (
+            "guavaForNameCounted",
+            "java/lang/Class#forName(Ljava/lang/String;)Ljava/lang/Class;",
+        ),
+        (
+            "guavaForNameArrayCounted",
+            "java/lang/Class#forName(Ljava/lang/String;)Ljava/lang/Class;",
+        ),
+        (
+            "guavaLoadClassCounted",
+            "java/lang/ClassLoader#loadClass(Ljava/lang/String;)Ljava/lang/Class;",
+        ),
+        (
+            "guavaLookupFindClassCounted",
+            "java/lang/invoke/MethodHandles$Lookup#findClass(Ljava/lang/String;)Ljava/lang/Class;",
+        ),
+        (
+            "guavaMethodTypeCounted",
+            "java/lang/invoke/MethodType#fromMethodDescriptorString(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/invoke/MethodType;",
+        ),
+        (
+            "guavaClassDescCounted",
+            "java/lang/constant/ClassDesc#resolveConstantDesc(Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/Class;",
+        ),
+        (
+            "guavaEnumDescCounted",
+            "java/lang/Enum$EnumDesc#resolveConstantDesc(Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/Enum;",
+        ),
+        (
+            "lang3ClassUtilsGetClassCounted",
+            "org/apache/commons/lang3/ClassUtils#getClass(Ljava/lang/String;)Ljava/lang/Class;",
+        ),
+        // calls-r4 phase 1: netty's maxMemory-sized shared allocators count where mod code takes them.
+        (
+            "nettyDefaultAllocatorCounted",
+            "io/netty/buffer/ByteBufAllocator#DEFAULTLio/netty/buffer/ByteBufAllocator;",
+        ),
+        (
+            "nettyAdaptiveOwnerDefaultCounted",
+            "io/netty/buffer/AdaptiveByteBufAllocator#DEFAULTLio/netty/buffer/ByteBufAllocator;",
+        ),
+        (
+            "nettyDefaultReflectCounted",
+            "java/lang/reflect/Field#get(Ljava/lang/Object;)Ljava/lang/Object;",
+        ),
+        (
+            "nettyPooledDefaultCounted",
+            "io/netty/buffer/PooledByteBufAllocator#DEFAULTLio/netty/buffer/PooledByteBufAllocator;",
+        ),
+        (
+            "nettyPooledArenasCounted",
+            "io/netty/buffer/PooledByteBufAllocator#defaultNumHeapArena()I",
+        ),
+        // calls-r4 ruling 2: night-config caches this key at class init; a write counts.
+        (
+            "nightconfigWriteCounted",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        ),
+    ] {
+        let j = make_jar(entry);
+        let rep = launch(&inputs, "main", &[j]);
+        assert_ne!(rep["verdict"], "ran-clean", "{entry}: {rep}");
+        assert!(
+            counted(&rep).contains_key(expected_key),
+            "{entry}: expected {expected_key} in {:?}",
+            counted(&rep)
+        );
+    }
+
+    // Stock-launch condition 4: exact on the dedicated server, counted on a client launch.
+    let server = launch(&inputs, "main", &[make_jar("serverStockModel")]);
+    assert_eq!(server["verdict"], "ran-clean", "{server}");
+    assert_eq!(counted(&server), BTreeMap::new(), "{server}");
+    for entry in [
+        "clientFabricDevelopmentCounted",
+        "clientUserDirCounted",
+        "clientMcEmuCounted",
+        "clientFileEncodingCounted",
+    ] {
+        let rep = launch(&inputs, "main-client", &[make_jar(entry)]);
+        assert_eq!(rep["verdict"], "refused", "{entry}: {rep}");
+        assert!(
+            counted(&rep)
+                .contains_key("java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;"),
+            "{entry}: {:?}",
+            counted(&rep)
+        );
+    }
+
+    // calls-r4 ruling 1: a class literal of StandardSystemProperty or its array type refuses
+    // where mod code loads it (no count: the refusal names the constant).
+    for entry in [
+        "guavaClassLiteralGetFieldRefused",
+        "guavaClassLiteralEnumConstantsRefused",
+        "guavaArrayClassLiteralRefused",
+    ] {
+        let rep = launch(&inputs, "main", &[make_jar(entry)]);
+        assert_eq!(rep["verdict"], "refused", "{entry}: {rep}");
+        assert!(
+            rep["bridge_refusals"]
+                .to_string()
+                .contains("class constant com/google/common/base/StandardSystemProperty"),
+            "{entry}: {rep}"
+        );
+    }
+    let holder_jar = work.0.join("libprops-holder.jar");
+    fs::write(
+        &holder_jar,
+        probe_jar(
+            r#"{"schemaVersion":1,"id":"libprops","version":"1.0.0","entrypoints":{"main":["libprops.SspHolder::touch"]}}"#.to_owned(),
+            &[("libprops/SspHolder.class", holder)],
+        ),
+    )
+    .unwrap();
+    let holder_rep = launch(&inputs, "main", &[holder_jar]);
+    assert_eq!(holder_rep["verdict"], "refused", "{holder_rep}");
+    assert!(
+        holder_rep["bridge_refusals"].to_string().contains(
+            "libprops/SspHolder names com/google/common/base/StandardSystemProperty (field held)"
+        ),
+        "{holder_rep}"
+    );
+
+    // Primitive boolean return from SLF4J Util.safeGetBooleanSystemProperty counts (hollow).
+    let slf4j_bool = make_jar("slf4jHeadlessBoolCounted");
+    let slf4j_bool_rep = launch(&inputs, "main", &[slf4j_bool]);
+    assert_eq!(slf4j_bool_rep["verdict"], "ran-hollow", "{slf4j_bool_rep}");
+    assert!(
+        counted(&slf4j_bool_rep).contains_key(
+            "org/slf4j/helpers/Util#safeGetBooleanSystemProperty(Ljava/lang/String;)Z"
+        ),
+        "slf4jHeadlessBoolCounted: {:?}",
+        counted(&slf4j_bool_rep)
+    );
+}
+
+/// calls-r4 ruling 4: `file.encoding` answers `"UTF-8"` (JEP 400), so a host JVM whose
+/// default charset is not UTF-8 (started with `-Dfile.encoding=COMPAT` under a C locale) refuses
+/// the session at open, naming the flag: mod code's `new String(bytes)` would otherwise decode
+/// with a charset that disagrees with the property it was just told.
+#[test]
+fn a_host_jvm_with_a_non_utf8_default_charset_refuses_at_open() {
+    let Some(inputs) = inputs() else { return };
+    let work = work("host-charset");
+    let src = work.0.join("src/enc/EncProbe.java");
+    fs::create_dir_all(src.parent().unwrap()).unwrap();
+    fs::write(
+        &src,
+        r#"package enc;
+
+public final class EncProbe {
+    public static Object kept;
+
+    public static void run() { kept = new String(new byte[] {(byte) 0xC3, (byte) 0xA9}); }
+}
+"#,
+    )
+    .unwrap();
+    let classes = work.0.join("classes");
+    javac(&[], &[src], &classes);
+    let enc_jar = work.0.join("enc.jar");
+    fs::write(
+        &enc_jar,
+        jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"enc_probe","version":"1.0.0","entrypoints":{"main":["enc.EncProbe::run"]}}"#.to_vec(),
+            ),
+            (
+                "enc/EncProbe.class",
+                fs::read(classes.join("enc/EncProbe.class")).unwrap(),
+            ),
+        ]),
+    )
+    .unwrap();
+
+    // Control: the same jar on a UTF-8 host runs clean.
+    let ok = launch(&inputs, "main", std::slice::from_ref(&enc_jar));
+    assert_eq!(ok["verdict"], "ran-clean", "{ok}");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+        .args(["run", "--kind", "main", "--facts"])
+        .arg(&inputs.facts)
+        .arg("--cp")
+        .arg(&inputs.cp)
+        .arg(&enc_jar)
+        .env("JAVA_TOOL_OPTIONS", "-Dfile.encoding=COMPAT")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The embedded JVM did see the flag (else this test proves nothing).
+    assert!(text.contains("Picked up JAVA_TOOL_OPTIONS"), "{text}");
+    assert!(
+        text.contains("not UTF-8 (started with -Dfile.encoding=COMPAT"),
+        "{text}"
+    );
+    let report = out
+        .stdout
+        .split(|&b| b == b'\n')
+        .rev()
+        .find_map(|line| serde_json::from_slice::<Value>(line).ok());
+    if let Some(report) = report {
+        assert_ne!(report["verdict"], "ran-clean", "{report}");
+    } else {
+        assert!(!out.status.success(), "{text}");
+    }
+}
+
+#[test]
+fn registry_object_identity_hash_code_answers_without_advancing_file_epoch_and_block_state_stays_counted()
+ {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = work("registry-hash");
+    let src = work.0.join("src/probe/HashProbe.java");
+    fs::create_dir_all(src.parent().unwrap()).unwrap();
+    fs::write(
+        &src,
+        r#"
+package probe;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Map;
+import net.fabricmc.api.ModInitializer;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+
+public class HashProbe implements ModInitializer {
+    @Override
+    public void onInitialize() {
+        // Collective's GlobalVariables.generateHashMaps() puts Blocks.CAMPFIRE and Blocks.OAK_SIGN
+        // into a HashMap, invoking Block$$Carrier.hashCode().
+        Block campfire = Blocks.CAMPFIRE;
+        Block oakSign = Blocks.OAK_SIGN;
+        Item diamond = Items.DIAMOND;
+        if (campfire.hashCode() != System.identityHashCode(campfire)) {
+            throw new AssertionError("campfire hashCode != identityHashCode");
+        }
+        if (oakSign.hashCode() != System.identityHashCode(oakSign)) {
+            throw new AssertionError("oakSign hashCode != identityHashCode");
+        }
+        if (diamond.hashCode() != System.identityHashCode(diamond)) {
+            throw new AssertionError("diamond hashCode != identityHashCode");
+        }
+        Map<Block, String> map = new HashMap<>();
+        map.put(campfire, "campfire");
+        map.put(oakSign, "oak_sign");
+        if (!"campfire".equals(map.get(Blocks.CAMPFIRE)) || !"oak_sign".equals(map.get(Blocks.OAK_SIGN))) {
+            throw new AssertionError("HashMap lookup mismatch: " + map);
+        }
+        // Must NOT advance the file epoch: a subsequent file-model stat answers cleanly uncounted.
+        if (Files.exists(Path.of("missing-serilum-config.json"))) {
+            throw new AssertionError("unexpected file");
+        }
+    }
+
+    public static void blockStateHashCodeStaysCounted() {
+        // BlockState inherits StateHolder#hashCode() (overrides Object#hashCode), so it MUST stay counted.
+        BlockState state = Blocks.CAMPFIRE.defaultBlockState();
+        int h = state.hashCode();
+        if (h == Integer.MIN_VALUE + 1234567) {
+            throw new AssertionError("impossible");
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let classes = work.0.join("classes");
+    fs::create_dir_all(&classes).unwrap();
+    let cp = format!("{}:{}", inputs.cp, inputs.loader.display());
+    javac(&["-cp", &cp], &[src], &classes);
+    let probe_bytes = fs::read(classes.join("probe/HashProbe.class")).unwrap();
+
+    let block_jar = work.0.join("hash-block.jar");
+    fs::write(
+        &block_jar,
+        jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"hash_block","version":"1.0.0","entrypoints":{"main":["probe.HashProbe"]}}"#.to_vec(),
+            ),
+            ("probe/HashProbe.class", probe_bytes.clone()),
+        ]),
+    )
+    .unwrap();
+    let rep = launch(&inputs, "main", &[block_jar]);
+    assert_eq!(rep["verdict"], "ran-clean", "{rep}");
+    assert_eq!(counted(&rep), BTreeMap::new(), "{rep}");
+
+    let state_jar = work.0.join("hash-state.jar");
+    fs::write(
+        &state_jar,
+        jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"hash_state","version":"1.0.0","entrypoints":{"main":["probe.HashProbe::blockStateHashCodeStaysCounted"]}}"#.to_vec(),
+            ),
+            ("probe/HashProbe.class", probe_bytes),
+        ]),
+    )
+    .unwrap();
+    let state_rep = launch(&inputs, "main", &[state_jar]);
+    assert!(
+        counted(&state_rep).contains_key("java/lang/Object#hashCode()I"),
+        "BlockState#hashCode() must stay counted (StateHolder overrides Object#hashCode): {state_rep}"
+    );
+}
+
+/// Inline tasks must count before entering library code that uses caller thread locals.
+/// Use permitted inputs so a property or stream refusal cannot mask a missing task guard.
+#[test]
+fn inline_library_guards_count_before_reading_properties_or_jar_streams() {
+    let Some(inputs) = inputs() else { return };
+    let work = work("inline-library");
+    let src = work.0.join("InlineProbe.java");
+    fs::write(
+        &src,
+        r#"package probe;
+
+import java.io.InputStream;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Executors;
+import java.util.function.Function;
+import org.apache.commons.io.IOUtils;
+import org.apache.logging.log4j.util.PropertiesUtil;
+
+public final class InlineProbe {
+    static final String KEY = "mymod.charset";
+    static final String TEXT = "caf\u00e9 \u2603\n";
+
+    static PropertiesUtil properties() {
+        System.setProperty(KEY, "UTF-8");
+        return PropertiesUtil.getProperties();
+    }
+
+    static InputStream open() {
+        return InlineProbe.class.getClassLoader().getResourceAsStream("assets/probe/hello.txt");
+    }
+
+    static void task(Callable<?> call) throws Exception {
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            pool.submit(call).get();
+        } finally {
+            pool.shutdown();
+        }
+    }
+
+    public static void dispatch() throws Exception {
+        var p = properties();
+        Function<String, Charset> read = p::getCharsetProperty;
+        if (!"UTF-8".equals(p.getStringProperty(KEY))
+                || p.getCharsetProperty(KEY) != StandardCharsets.UTF_8
+                || p.getCharsetProperty(KEY, StandardCharsets.US_ASCII) != StandardCharsets.UTF_8
+                || read.apply(KEY) != StandardCharsets.UTF_8) throw new AssertionError("property");
+        try (var a = open(); var b = open(); var c = open()) {
+            if (!TEXT.equals(IOUtils.toString(a))
+                    || !TEXT.equals(IOUtils.toString(b, StandardCharsets.UTF_8))
+                    || !TEXT.equals(IOUtils.toString(c, "UTF-8"))) throw new AssertionError("decode");
+        }
+    }
+
+    public static void protectedKey() {
+        properties().getCharsetProperty("user.dir");
+    }
+    public static void charset() throws Exception {
+        var p = properties();
+        task(() -> p.getCharsetProperty(KEY));
+    }
+    public static void fallback() throws Exception {
+        var p = properties();
+        task(() -> p.getCharsetProperty(KEY, StandardCharsets.US_ASCII));
+    }
+    public static void reference() throws Exception {
+        var p = properties();
+        Function<String, Charset> read = p::getCharsetProperty;
+        task(() -> read.apply(KEY));
+    }
+    public static void string() throws Exception {
+        var p = properties();
+        task(() -> p.getStringProperty(KEY));
+    }
+
+    static void decode(int form) throws Exception {
+        try (var in = open()) {
+            if (in == null) throw new AssertionError("missing jar resource");
+            try {
+                task(() -> switch (form) {
+                    case 0 -> IOUtils.toString(in);
+                    case 1 -> IOUtils.toString(in, StandardCharsets.UTF_8);
+                    default -> IOUtils.toString(in, "UTF-8");
+                });
+            } finally {
+                // String cannot carry a placeholder. Check position even on exceptional completion.
+                if (in.read() != 'c') throw new AssertionError("task consumed the stream");
+            }
+        }
+    }
+    public static void defaultDecode() throws Exception { decode(0); }
+    public static void charsetDecode() throws Exception { decode(1); }
+    public static void namedDecode() throws Exception { decode(2); }
+}
+"#,
+    )
+    .unwrap();
+    let classes = work.0.join("classes");
+    javac(&["-cp", &inputs.cp], &[src], &classes);
+    let probe = fs::read(classes.join("probe/InlineProbe.class")).unwrap();
+    let run = |entry: &str| {
+        let path = work.0.join(format!("{entry}.jar"));
+        let meta = format!(
+            r#"{{"schemaVersion":1,"id":"inlineprobe","version":"1.0.0","entrypoints":{{"main":["probe.InlineProbe::{entry}"]}}}}"#
+        );
+        fs::write(
+            &path,
+            jar(&[
+                ("fabric.mod.json", meta.into_bytes()),
+                ("probe/InlineProbe.class", probe.clone()),
+                ("assets/probe/hello.txt", "café ☃\n".as_bytes().to_vec()),
+            ]),
+        )
+        .unwrap();
+        launch(&inputs, "main", &[path])
+    };
+
+    let dispatch = run("dispatch");
+    assert_eq!(dispatch["verdict"], "ran-clean", "{dispatch}");
+    assert!(counted(&dispatch).is_empty(), "{dispatch}");
+
+    // Collect all mismatches so a single run identifies every affected descriptor.
+    let charset = "org/apache/logging/log4j/util/PropertiesUtil#getCharsetProperty(Ljava/lang/String;)Ljava/nio/charset/Charset;";
+    let mut failures = Vec::new();
+    for (entry, member) in [
+        ("protectedKey", charset),
+        ("charset", charset),
+        (
+            "fallback",
+            "org/apache/logging/log4j/util/PropertiesUtil#getCharsetProperty(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/nio/charset/Charset;",
+        ),
+        ("reference", charset),
+        (
+            "string",
+            "org/apache/logging/log4j/util/PropertiesUtil#getStringProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "defaultDecode",
+            "org/apache/commons/io/IOUtils#toString(Ljava/io/InputStream;)Ljava/lang/String;",
+        ),
+        (
+            "charsetDecode",
+            "org/apache/commons/io/IOUtils#toString(Ljava/io/InputStream;Ljava/nio/charset/Charset;)Ljava/lang/String;",
+        ),
+        (
+            "namedDecode",
+            "org/apache/commons/io/IOUtils#toString(Ljava/io/InputStream;Ljava/lang/String;)Ljava/lang/String;",
+        ),
+    ] {
+        let report = run(entry);
+        let counts = counted(&report);
+        eprintln!("{entry}: {} {counts:?}", report["verdict"]);
+        if report["verdict"] != "refused"
+            || report["unknown_host_call_count"] != 1
+            || counts != BTreeMap::from([(member.to_owned(), 1)])
+            || !report["failed"][0]
+                .as_str()
+                .is_some_and(|reason| reason.contains(member))
+        {
+            failures.push(format!(
+                "{entry}: expected {member} once, got {} {counts:?} {}",
+                report["verdict"], report["failed"]
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// calls-r4 (carpet): `org.apache.commons.io.IOUtils#toString(InputStream[, Charset|String])`
+/// decodes immutable jar-resource streams (`ClassLoader#getResourceAsStream` and
+/// `Files.newInputStream` over a `JarRoots` path) with exact JDK charsets without counting or
+/// advancing the file epoch, while keeping non-jar streams, `URL` overloads, and custom
+/// `CharsetProvider` names counted.
+#[test]
+fn commons_io_to_string_decodes_jar_resources_and_counts_other_streams_and_urls() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = work("commons-io-tostring");
+    let cp = format!("{}:{}", inputs.loader.to_str().unwrap(), inputs.cp);
+    let src = work.0.join("src/carpetprobe/IoProbe.java");
+    fs::create_dir_all(src.parent().unwrap()).unwrap();
+    fs::write(
+        &src,
+        r#"package carpetprobe;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URI;
+import java.nio.charset.Charset;
+import java.nio.charset.IllegalCharsetNameException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import net.fabricmc.loader.api.FabricLoader;
+import org.apache.commons.io.IOUtils;
+
+public final class IoProbe {
+    public static Object kept;
+
+    static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+
+    public static void jarResourcesExactAndFileInert() throws Exception {
+        // Carpet's exact call pattern: ClassLoader.getResourceAsStream + IOUtils.toString(InputStream, Charset).
+        try (InputStream in = IoProbe.class.getClassLoader().getResourceAsStream("assets/carpetprobe/hello.txt")) {
+            check(in != null, "missing resource stream");
+            String text = IOUtils.toString(in, StandardCharsets.UTF_8);
+            check("caf\u00e9 \u2603\n".equals(text), "utf8 mismatch: " + text);
+        }
+        // Same bytes decoded with ISO-8859-1 via String charset name.
+        try (InputStream in = IoProbe.class.getClassLoader().getResourceAsStream("assets/carpetprobe/latin1.bin")) {
+            String text = IOUtils.toString(in, "ISO-8859-1");
+            check("A\u00e9Z".equals(text), "latin1 mismatch: " + text);
+        }
+        // 1-arg default-charset overload (UTF-8 on JDK 25) and null Charset fallback.
+        try (InputStream in = IoProbe.class.getClassLoader().getResourceAsStream("assets/carpetprobe/hello.txt")) {
+            check("caf\u00e9 \u2603\n".equals(IOUtils.toString(in)), "1-arg utf8 mismatch");
+        }
+        try (InputStream in = IoProbe.class.getClassLoader().getResourceAsStream("assets/carpetprobe/hello.txt")) {
+            check("caf\u00e9 \u2603\n".equals(IOUtils.toString(in, (Charset) null)), "null charset mismatch");
+        }
+        // JarRoots stream via ModContainer.findPath + Files.newInputStream.
+        Path p = FabricLoader.getInstance()
+                .getModContainer("carpetprobe")
+                .orElseThrow()
+                .findPath("assets/carpetprobe/hello.txt")
+                .orElseThrow();
+        try (InputStream in = Files.newInputStream(p)) {
+            check("caf\u00e9 \u2603\n".equals(IOUtils.toString(in, StandardCharsets.UTF_8)), "jarroot mismatch");
+        }
+        // Null stream throws NullPointerException; illegal Kelvin-sign charset throws IllegalCharsetNameException.
+        boolean gotNpe = false;
+        try {
+            IOUtils.toString((InputStream) null, StandardCharsets.UTF_8);
+        } catch (NullPointerException expected) {
+            gotNpe = true;
+        }
+        check(gotNpe, "null stream must throw NPE");
+        boolean gotIllegal = false;
+        try (InputStream in = IoProbe.class.getClassLoader().getResourceAsStream("assets/carpetprobe/hello.txt")) {
+            IOUtils.toString(in, "UnicodeBigUnmar\u212aed");
+        } catch (IllegalCharsetNameException expected) {
+            gotIllegal = true;
+        }
+        check(gotIllegal, "kelvin sign must throw IllegalCharsetNameException");
+
+        // File-inert check: file epoch must NOT have advanced.
+        check(!Files.exists(Path.of("missing-carpet-config.conf")), "unexpected config");
+    }
+
+    public static void nonJarStreamCounted() throws IOException {
+        InputStream custom = new ByteArrayInputStream("abc".getBytes(StandardCharsets.UTF_8));
+        kept = IOUtils.toString(custom, StandardCharsets.UTF_8);
+    }
+
+    public static void customCharsetProviderCounted() throws IOException {
+        try (InputStream in = IoProbe.class.getClassLoader().getResourceAsStream("assets/carpetprobe/hello.txt")) {
+            kept = IOUtils.toString(in, "X-Mod-Custom-Charset");
+        }
+    }
+
+    public static void urlOverloadCounted() throws Exception {
+        kept = IOUtils.toString(URI.create("https://example.invalid/script.sc").toURL(), StandardCharsets.UTF_8);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let classes = work.0.join("classes");
+    fs::create_dir_all(&classes).unwrap();
+    javac(&["-cp", &cp], &[src], &classes);
+    let probe_bytes = fs::read(classes.join("carpetprobe/IoProbe.class")).unwrap();
+
+    let make_jar = |entry: &str| {
+        let path = work.0.join(format!("carpet-{entry}.jar"));
+        let meta = format!(
+            r#"{{"schemaVersion":1,"id":"carpetprobe","version":"1.0.0","entrypoints":{{"main":["carpetprobe.IoProbe::{entry}"]}}}}"#
+        );
+        fs::write(
+            &path,
+            jar(&[
+                ("fabric.mod.json", meta.into_bytes()),
+                ("carpetprobe/IoProbe.class", probe_bytes.clone()),
+                (
+                    "assets/carpetprobe/hello.txt",
+                    "caf\u{00e9} \u{2603}\n".as_bytes().to_vec(),
+                ),
+                ("assets/carpetprobe/latin1.bin", vec![b'A', 0xE9, b'Z']),
+            ]),
+        )
+        .unwrap();
+        path
+    };
+
+    // 1. Positive: jar resource streams decode exact bytes file-inertly.
+    let ok_jar = make_jar("jarResourcesExactAndFileInert");
+    let rep = launch(&inputs, "main", &[ok_jar]);
+    assert_eq!(rep["verdict"], "ran-clean", "{rep}");
+    assert_eq!(counted(&rep), BTreeMap::new(), "{rep}");
+
+    // 2. Negative: non-jar stream, custom CharsetProvider name, and URL overload stay counted.
+    for (entry, expected_key) in [
+        (
+            "nonJarStreamCounted",
+            "org/apache/commons/io/IOUtils#toString(Ljava/io/InputStream;Ljava/nio/charset/Charset;)Ljava/lang/String;",
+        ),
+        (
+            "customCharsetProviderCounted",
+            "org/apache/commons/io/IOUtils#toString(Ljava/io/InputStream;Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "urlOverloadCounted",
+            "org/apache/commons/io/IOUtils#toString(Ljava/net/URL;Ljava/nio/charset/Charset;)Ljava/lang/String;",
+        ),
+    ] {
+        let j = make_jar(entry);
+        let r = launch(&inputs, "main", &[j]);
+        assert_eq!(r["verdict"], "refused", "{entry}: {r}");
+        assert!(
+            counted(&r).contains_key(expected_key),
+            "{entry}: expected {expected_key} in {:?}",
+            counted(&r)
+        );
+    }
+}
+
+/// calls-r4: `user.dir` is fixed to `"/horizon/game"` on mod-direct reads (matching a stock
+/// Fabric 0.20.1 dedicated-server launch where `user.dir == getGameDir()`), so
+/// `Path.of(System.getProperty("user.dir"), "config", "x")` and
+/// `FabricLoader.getConfigDir().resolve("x")` resolve to the exact same VFS file through both
+/// reads and writes and agree with `File#getAbsolutePath` / `Path#toAbsolutePath`, while
+/// parent-library reads of `user.dir` and mod writes to `user.dir` remain counted.
+#[test]
+fn user_dir_matches_fabric_game_dir_and_resolves_through_vfs_while_library_reads_stay_counted() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = work("userdir-vfs");
+    let cp = format!("{}:{}", inputs.loader.to_str().unwrap(), inputs.cp);
+    let src = work.0.join("src/userdirprobe/UserDirProbe.java");
+    fs::create_dir_all(src.parent().unwrap()).unwrap();
+    fs::write(
+        &src,
+        r#"package userdirprobe;
+
+import com.google.common.base.StandardSystemProperty;
+import io.netty.util.internal.SystemPropertyUtil;
+import java.io.File;
+import java.io.FileReader;
+import java.io.FileWriter;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import net.fabricmc.loader.api.FabricLoader;
+import org.apache.commons.lang3.SystemProperties;
+import org.apache.commons.lang3.SystemUtils;
+import org.apache.logging.log4j.util.PropertiesUtil;
+
+public final class UserDirProbe {
+    public static Object kept;
+
+    static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+
+    public static void vfsAndAbsoluteConsistency() throws Exception {
+        String userDir = System.getProperty("user.dir");
+        Path gameDir = FabricLoader.getInstance().getGameDir();
+        Path configDir = FabricLoader.getInstance().getConfigDir();
+        check("/horizon/game".equals(userDir), "user.dir must be /horizon/game, got " + userDir);
+        check(gameDir.toString().equals(userDir), "user.dir must equal getGameDir(): " + gameDir);
+
+        // Path and File absolute resolution (SANDBOX_CWD) must agree with user.dir and getConfigDir().
+        Path viaUserDir = Path.of(userDir, "config", "x.txt");
+        Path viaConfigDir = configDir.resolve("x.txt");
+        Path viaRelative = Path.of("config/x.txt").toAbsolutePath();
+        String viaFileAbs = new File("config/x.txt").getAbsolutePath();
+        check(viaUserDir.equals(viaConfigDir), "Path via user.dir != getConfigDir().resolve: " + viaUserDir + " vs " + viaConfigDir);
+        check(viaRelative.equals(viaUserDir), "Path.toAbsolutePath != viaUserDir: " + viaRelative);
+        check(viaFileAbs.equals(viaUserDir.toString()), "File.getAbsolutePath != viaUserDir: " + viaFileAbs);
+
+        // Write via Path.of(user.dir, "config", "x.txt") and read back via getConfigDir().resolve("x.txt").
+        Files.writeString(viaUserDir, "from-user-dir");
+        check(Files.exists(viaConfigDir), "configDir must see file written via user.dir");
+        check("from-user-dir".equals(Files.readString(viaConfigDir)), "read via configDir mismatch");
+
+        // Overwrite via getConfigDir().resolve("x.txt") and read back via Path.of(user.dir, "config", "x.txt").
+        Files.writeString(viaConfigDir, "from-config-dir");
+        check("from-config-dir".equals(Files.readString(viaUserDir)), "read via user.dir mismatch");
+
+        // File API (TCDCommons ModConfig pattern: Path.of(System.getProperty("user.dir"), "config", name).toFile()).
+        File modCfgFile = Path.of(userDir, "config", "modcfg.json").toFile();
+        try (FileWriter fw = new FileWriter(modCfgFile)) {
+            fw.write("{\"ok\":true}");
+        }
+        Path modCfgViaLoader = configDir.resolve("modcfg.json");
+        check(modCfgFile.exists(), "modCfgFile must exist");
+        check("{\"ok\":true}".equals(Files.readString(modCfgViaLoader)), "FileWriter via user.dir not visible via configDir");
+        char[] buf = new char[11];
+        try (FileReader fr = new FileReader(modCfgViaLoader.toFile())) {
+            int n = fr.read(buf);
+            check(n == 11 && "{\"ok\":true}".equals(new String(buf)), "FileReader via configDir mismatch");
+        }
+    }
+
+    public static void nettyUserDirCounted() { kept = SystemPropertyUtil.get("user.dir"); }
+    public static void log4jUserDirCounted() { kept = PropertiesUtil.getProperties().getStringProperty("user.dir"); }
+    public static void guavaUserDirCounted() { kept = StandardSystemProperty.USER_DIR.value(); }
+    public static void lang3UserDirCounted() { kept = SystemProperties.getUserDir(); }
+    public static void lang3SystemUtilsUserDirCounted() { kept = SystemUtils.USER_DIR; }
+    public static void writeUserDirCounted() { kept = System.setProperty("user.dir", "/tmp"); }
+}
+"#,
+    )
+    .unwrap();
+
+    let classes = work.0.join("classes");
+    fs::create_dir_all(&classes).unwrap();
+    javac(&["-cp", &cp], &[src], &classes);
+    let probe_bytes = fs::read(classes.join("userdirprobe/UserDirProbe.class")).unwrap();
+
+    let make_jar = |entry: &str| {
+        let path = work.0.join(format!("userdir-{entry}.jar"));
+        let meta = format!(
+            r#"{{"schemaVersion":1,"id":"userdirprobe","version":"1.0.0","entrypoints":{{"main":["userdirprobe.UserDirProbe::{entry}"]}}}}"#
+        );
+        fs::write(
+            &path,
+            jar(&[
+                ("fabric.mod.json", meta.into_bytes()),
+                ("userdirprobe/UserDirProbe.class", probe_bytes.clone()),
+            ]),
+        )
+        .unwrap();
+        path
+    };
+
+    // 1. Positive: user.dir == /horizon/game == getGameDir(), round-trips identically through VFS.
+    let ok_jar = make_jar("vfsAndAbsoluteConsistency");
+    let rep = launch(&inputs, "main", &[ok_jar]);
+    assert_eq!(rep["verdict"], "ran-clean", "{rep}");
+    assert_eq!(counted(&rep), BTreeMap::new(), "{rep}");
+
+    // 2. Negative: every parent-library read of user.dir and every write to user.dir stays counted.
+    for (entry, expected_key) in [
+        (
+            "nettyUserDirCounted",
+            "io/netty/util/internal/SystemPropertyUtil#get(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "log4jUserDirCounted",
+            "org/apache/logging/log4j/util/PropertiesUtil#getStringProperty(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+        (
+            "guavaUserDirCounted",
+            "com/google/common/base/StandardSystemProperty#USER_DIRLcom/google/common/base/StandardSystemProperty;",
+        ),
+        (
+            "lang3UserDirCounted",
+            "org/apache/commons/lang3/SystemProperties#getUserDir()Ljava/lang/String;",
+        ),
+        (
+            "lang3SystemUtilsUserDirCounted",
+            "org/apache/commons/lang3/SystemUtils#USER_DIRLjava/lang/String;",
+        ),
+        (
+            "writeUserDirCounted",
+            "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        ),
+    ] {
+        let j = make_jar(entry);
+        let r = launch(&inputs, "main", &[j]);
+        assert_eq!(r["verdict"], "refused", "{entry}: {r}");
+        assert!(
+            counted(&r).contains_key(expected_key),
+            "{entry}: expected {expected_key} in {:?}",
+            counted(&r)
+        );
+    }
+}

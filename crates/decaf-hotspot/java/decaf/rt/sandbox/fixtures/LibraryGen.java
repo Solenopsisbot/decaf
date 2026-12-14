@@ -472,9 +472,10 @@ public final class LibraryGen {
             "java/util/concurrent/ExecutorService", "java/util/concurrent/AbstractExecutorService",
             "java/util/concurrent/ScheduledExecutorService", "java/util/concurrent/ThreadFactory");
 
-    /** Per instruction: the caller class, and the two facts {@link #harmless} reads. */
+    /** Per instruction: the caller class, and the three facts {@link #harmless} reads. */
     private String caller = "";
     private boolean afterFalse, afterCurrentThread;
+    private String afterStringLiteral;
 
     private void edges(ClassModel model) {
         String self = model.thisClass().asInternalName();
@@ -512,6 +513,8 @@ public final class LibraryGen {
                     afterFalse = previous instanceof ConstantInstruction c && c.opcode() == Opcode.ICONST_0;
                     afterCurrentThread = previous instanceof InvokeInstruction p && p.name().equalsString("currentThread")
                             && p.owner().asInternalName().equals("java/lang/Thread");
+                    afterStringLiteral = previous instanceof ConstantInstruction c && c.constantValue() instanceof String s
+                            ? s : null;
                     previous = element;
                     if (element instanceof FieldInstruction field && field.opcode() == Opcode.GETSTATIC
                             && field.owner().asInternalName().equals("java/lang/System")
@@ -767,13 +770,12 @@ public final class LibraryGen {
     /** Gated JDK members that library code uses without a host effect a count could describe. */
     private boolean harmless(String owner, String name, String desc) {
         switch (owner + "#" + name) {
-            // Environment and clock reads: the host's real answer, not an effect (a residual).
-            case "java/lang/System#getProperty", "java/lang/System#getProperties", "java/lang/System#getenv",
-                    "java/lang/System#lineSeparator", "java/lang/System#currentTimeMillis", "java/lang/System#nanoTime",
-                    "java/lang/System#getSecurityManager", "java/lang/Boolean#getBoolean", "java/lang/Integer#getInteger",
-                    "java/lang/Long#getLong", "java/nio/charset/Charset#defaultCharset",
-                    "java/lang/Runtime#availableProcessors", "java/lang/Runtime#maxMemory",
-                    "java/lang/Runtime#freeMemory", "java/lang/Runtime#totalMemory", "java/lang/Class#forName",
+            // Clock and pure JVM-metadata reads (calls-r3 re-review M2: System property,
+            // environment, and Runtime memory reads are NOT harmless; every wrapper is either
+            // explicitly guarded via LibraryPolicy.libraryPropertyAction or stays counted here).
+            case "java/lang/System#lineSeparator", "java/lang/System#currentTimeMillis", "java/lang/System#nanoTime",
+                    "java/lang/System#getSecurityManager", "java/nio/charset/Charset#defaultCharset",
+                    "java/lang/Runtime#availableProcessors", "java/lang/Class#forName",
                     "java/util/Calendar#getInstance", "java/util/Calendar#<init>", "java/util/GregorianCalendar#<init>",
                     "java/util/Date#<init>", "java/time/Clock#systemUTC", "java/time/Clock#systemDefaultZone",
                     "java/time/ZoneId#systemDefault", "java/time/Instant#now",
@@ -782,10 +784,32 @@ public final class LibraryGen {
                     // The caller's own action, analysed as its own lambda or class.
                     "java/security/PrivilegedAction#run", "java/security/PrivilegedExceptionAction#run",
                     // The current thread's own interrupt flag (a residual).
-                    "java/lang/Thread#interrupted" -> {
+                    "java/lang/Thread#interrupted",
+                    // calls-r4 ruling 1: GUARD for mod code only, so the result can be checked
+                    // for Guava's StandardSystemProperty; a library resolving a class is no sink.
+                    "java/lang/ClassLoader#loadClass", "java/lang/ClassLoader#findClass",
+                    "java/lang/ClassLoader#findSystemClass", "java/lang/ClassLoader#findLoadedClass",
+                    "java/lang/invoke/MethodType#fromMethodDescriptorString",
+                    "java/lang/constant/ClassDesc#resolveConstantDesc", "java/lang/constant/ConstantDesc#resolveConstantDesc",
+                    "java/lang/constant/MethodTypeDesc#resolveConstantDesc",
+                    "java/lang/Enum$EnumDesc#resolveConstantDesc" -> {
                 return true;
             }
             default -> {}
+        }
+        // Exact-literal property reads of (a) intrinsic or (c) mod-owned keys inside trusted
+        // library internals where mods cannot steer the key name (and (c) writes propagate via
+        // SystemProperties write-through): Gson TypeToken, NightConfig Config & NewlineStyle.
+        if (owner.equals("java/lang/System") && name.equals("getProperty")
+                && desc.equals("(Ljava/lang/String;)Ljava/lang/String;")
+                && afterStringLiteral != null
+                && (afterStringLiteral.equals("gson.allowCapturingTypeVariables")
+                        && caller.equals("com/google/gson/reflect/TypeToken")
+                        || afterStringLiteral.equals("nightconfig.preserveInsertionOrder")
+                                && caller.equals("com/electronwill/nightconfig/core/Config")
+                        || afterStringLiteral.equals("line.separator")
+                                && caller.equals("com/electronwill/nightconfig/core/io/NewlineStyle"))) {
+            return true;
         }
         // printStackTrace onto a stream or writer the caller supplied (the no-argument form prints
         // to the host's System.err, a console sink like a read of System.err).

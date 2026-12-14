@@ -31,6 +31,49 @@ static FILE_CALLS: AtomicU64 = AtomicU64::new(0);
 static EMPTY_JAR: OnceLock<NativeJar> = OnceLock::new();
 const VFS_CLASS: &str = "decaf/rt/sandbox/VfsCalls";
 
+/// Result of a side-effect-free host query against the active launch's `SystemProperties`
+/// overlay (docs/hotspot/sandbox.md, "Host/runtime overlay query").
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OverlayProperty {
+    /// Key is untainted and absent in the launch model. Ambient JVM properties are separate.
+    Unset,
+    /// Key has an intrinsic, fixed launch or mod-owned String value.
+    Set(String),
+    /// Key is tainted, invalid or launch-dependent.
+    Unknown,
+}
+
+/// Query the active launch's `SystemProperties` overlay for `key` without mutating state,
+/// recording a count, or advancing the file epoch. Used by host-side gates such as realpack r20's
+/// `fabric.event.dumpInvokers` check.
+#[allow(dead_code)]
+pub(crate) fn overlay_property(
+    env: &mut JNIEnv<'_>,
+    key: &str,
+) -> Result<OverlayProperty, jni::errors::Error> {
+    let jkey = env.new_string(key)?;
+    let encoded = env
+        .call_static_method(
+            "decaf/rt/sandbox/SystemProperties",
+            "lookupEncoded",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            &[JValue::Object(&jkey)],
+        )?
+        .l()?;
+    if encoded.is_null() {
+        return Ok(OverlayProperty::Unknown);
+    }
+    let text: String = env.get_string((&encoded).into())?.into();
+    if text == "U" {
+        Ok(OverlayProperty::Unset)
+    } else if let Some(val) = text.strip_prefix("S:") {
+        Ok(OverlayProperty::Set(val.to_owned()))
+    } else {
+        Ok(OverlayProperty::Unknown)
+    }
+}
+
 pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
     let class = (|| -> jni::errors::Result<Vec<u8>> {
         let bytes = env
@@ -2045,8 +2088,8 @@ mod tests {
         let mutated_policy = scratch.0.join("Policy.java");
         let policy = std::fs::read_to_string(rt.join("sandbox/Policy.java")).unwrap();
         let changed = policy.replace("\"currentTimeMillis\", ", "").replace(
-            "case \"exit\", \"setProperty\"",
-            "case \"currentTimeMillis\", \"exit\", \"setProperty\"",
+            "case \"exit\", \"gc\"",
+            "case \"currentTimeMillis\", \"exit\", \"gc\"",
         );
         assert_ne!(policy, changed);
         std::fs::write(&mutated_policy, changed).unwrap();
@@ -3805,11 +3848,6 @@ mod tests {
                 Some("java/lang/invoke/MethodHandles$Lookup#lookupClass()Ljava/lang/Class;"),
             ),
             (
-                "getInteger",
-                "java/lang/Integer#getInteger(Ljava/lang/String;I)Ljava/lang/Integer;",
-                Some("java/lang/Integer#getInteger(Ljava/lang/String;I)Ljava/lang/Integer;"),
-            ),
-            (
                 "localDate",
                 "java/time/LocalDate#now()Ljava/time/LocalDate;",
                 Some("java/time/LocalDate#now()Ljava/time/LocalDate;"),
@@ -3955,10 +3993,6 @@ mod tests {
                 "define",
                 "java/lang/invoke/MethodHandles$Lookup#defineClass([B)Ljava/lang/Class;",
             ),
-            (
-                "propertySetter",
-                "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-            ),
         ];
         // The message `Boundary.counted` refuses a counted call's placeholder with.
         let refused_at =
@@ -4091,6 +4125,103 @@ mod tests {
                     s.refusals[refused..].to_vec(),
                 )
             });
+            if method == "propertySetter" {
+                // hotspot-calls-r3 (B1): mod-owned keys run against the per-launch
+                // SystemProperties overlay AND write through to host System.props so
+                // parent-loaded libraries see mod writes during the session; reset() restores
+                // host System.props cleanly at session end. The frozen interpreter still counts
+                // `System#setProperty` and answers `"null"`.
+                assert_eq!(actual, Ok(Some("changed".into())));
+                assert!(hotspot_counts.is_empty(), "{hotspot_counts:?}");
+                assert!(refusals.is_empty(), "{refusals:?}");
+                let host_key = env.new_string("decaf.h6.absent").unwrap();
+                let host_val = env
+                    .call_static_method(
+                        "java/lang/System",
+                        "getProperty",
+                        "(Ljava/lang/String;)Ljava/lang/String;",
+                        &[JValue::Object(&host_key)],
+                    )
+                    .unwrap()
+                    .l()
+                    .unwrap();
+                assert!(
+                    !host_val.is_null(),
+                    "mod System.setProperty must write through to host System.props during session"
+                );
+                let host_str: String = env.get_string((&host_val).into()).unwrap().into();
+                assert_eq!(host_str, "changed");
+                // calls-r4: side-effect-free overlay query sees mod writes, intrinsic keys,
+                // unset (b) flags like `fabric.event.dumpInvokers`, and reports host-set (b) keys
+                // like `java.class.path` as Unknown without adding counts.
+                let counts_before_query =
+                    bridge::with(|s| s.backend.host().unknown_host_call_count());
+                assert_eq!(
+                    overlay_property(&mut env, "decaf.h6.absent").unwrap(),
+                    OverlayProperty::Set("changed".into())
+                );
+                assert_eq!(
+                    overlay_property(&mut env, "fabric.event.dumpInvokers").unwrap(),
+                    OverlayProperty::Unset
+                );
+                assert_eq!(
+                    overlay_property(&mut env, "fabric.gameJarPath").unwrap(),
+                    OverlayProperty::Unknown
+                );
+                assert_eq!(
+                    overlay_property(&mut env, "log4j2.formatMsgNoLookups").unwrap(),
+                    OverlayProperty::Set("true".into())
+                );
+                assert_eq!(
+                    overlay_property(&mut env, "user.dir").unwrap(),
+                    OverlayProperty::Set("/horizon/game".into())
+                );
+                assert_eq!(
+                    overlay_property(&mut env, "java.class.path").unwrap(),
+                    OverlayProperty::Unknown
+                );
+                assert!(matches!(
+                    overlay_property(&mut env, "os.arch").unwrap(),
+                    OverlayProperty::Set(ref arch) if !arch.is_empty()
+                ));
+                assert_eq!(
+                    bridge::with(|s| s.backend.host().unknown_host_call_count()),
+                    counts_before_query,
+                    "overlay_property must be side-effect-free and never record counts"
+                );
+                assert!(matches!(reference, Ok(Value::Ref(Some(ref s))) if s == "null"));
+                assert_eq!(
+                    interpreter_counts,
+                    [(
+                        "java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"
+                            .to_owned(),
+                        1
+                    )]
+                );
+                continue;
+            }
+            if method == "getInteger" {
+                // hotspot-calls-r2: `Integer.getInteger` over a mod-owned untainted key answers
+                // from the per-launch overlay (exact JDK 25 default `5`, 0 counts), while the
+                // frozen interpreter still counts `Integer#getInteger` and refuses since #705.
+                assert_eq!(actual, Ok(Some("5".into())));
+                assert!(hotspot_counts.is_empty(), "{hotspot_counts:?}");
+                assert!(refusals.is_empty(), "{refusals:?}");
+                assert!(matches!(
+                    reference,
+                    Err(NativeError::UnknownValueUsed { ref call })
+                        if call.owner == "java/lang/Integer" && call.name == "getInteger"
+                ));
+                assert_eq!(
+                    interpreter_counts,
+                    [(
+                        "java/lang/Integer#getInteger(Ljava/lang/String;I)Ljava/lang/Integer;"
+                            .to_owned(),
+                        1
+                    )]
+                );
+                continue;
+            }
             if method == "date" {
                 assert_eq!(actual, Ok(Some("0".into())));
                 assert_eq!(hotspot_counts, [("java/util/Date#<init>()V".into(), 1)]);
@@ -4468,7 +4599,512 @@ mod tests {
         assert_eq!(shared, "changed");
         assert!(!Path::new("config/decaf-hotspot-sandbox-probe.txt").exists());
         assert!(differences.is_empty(), "{}", differences.join("\n"));
+        // calls-r4: tainting a (b) launch flag (`fabric.event.dumpInvokers`) flips
+        // `overlay_property` from Unset to Unknown until session reset.
+        assert_eq!(
+            overlay_property(&mut env, "fabric.event.dumpInvokers").unwrap(),
+            OverlayProperty::Unset
+        );
+        let active_loader = env
+            .get_static_field("decaf/rt/Driver", "loader", "Ldecaf/rt/ModClassLoader;")
+            .unwrap()
+            .l()
+            .unwrap();
+        let owner_s = env.new_string("java/lang/System").unwrap();
+        let name_s = env.new_string("setProperty").unwrap();
+        let desc_s = env
+            .new_string("(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;")
+            .unwrap();
+        let dump_k = env.new_string("fabric.event.dumpInvokers").unwrap();
+        let dump_v = env.new_string("true").unwrap();
+        let invoke_args = env
+            .new_object_array(2, "java/lang/Object", JObject::null())
+            .unwrap();
+        env.set_object_array_element(&invoke_args, 0, &dump_k)
+            .unwrap();
+        env.set_object_array_element(&invoke_args, 1, &dump_v)
+            .unwrap();
+        let taint_res = env.call_static_method(
+            "decaf/rt/sandbox/SystemProperties",
+            "invoke",
+            "(Ljava/lang/ClassLoader;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;",
+            &[
+                JValue::Object(&active_loader),
+                JValue::Object(&owner_s),
+                JValue::Object(&name_s),
+                JValue::Object(&desc_s),
+                JValue::Object(&invoke_args),
+            ],
+        );
+        assert!(
+            taint_res.is_err(),
+            "writing reserved fabric.event.dumpInvokers must count and refuse"
+        );
+        env.exception_clear().unwrap();
+        assert_eq!(
+            overlay_property(&mut env, "fabric.event.dumpInvokers").unwrap(),
+            OverlayProperty::Unknown
+        );
         drop(installation);
+        // hotspot-calls-r3 (B1): dropping the bridge installation runs Bridge.resetHandles() ->
+        // SystemProperties.reset(), restoring host System.props cleanly at session end.
+        let host_key = env.new_string("decaf.h6.absent").unwrap();
+        let after_drop = env
+            .call_static_method(
+                "java/lang/System",
+                "getProperty",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&host_key)],
+            )
+            .unwrap()
+            .l()
+            .unwrap();
+        assert!(
+            after_drop.is_null(),
+            "Installation::drop must restore host System.props at session end"
+        );
+        assert_eq!(
+            overlay_property(&mut env, "decaf.h6.absent").unwrap(),
+            OverlayProperty::Unset
+        );
+        assert_eq!(
+            overlay_property(&mut env, "fabric.event.dumpInvokers").unwrap(),
+            OverlayProperty::Unset
+        );
+        attachment.detach().unwrap();
+        // SAFETY: the test has released bridge state and its only attachment.
+        unsafe { owner.take().unwrap().destroy() }.unwrap();
+    }
+
+    /// calls-r3 re-review M5 + M4: real in-process multi-session isolation inside a single JVM.
+    /// Verifies that pre-existing host keys modified by a mod, pre-existing host keys cleared by
+    /// a mod, and brand-new keys added by a mod are all restored exactly on both
+    /// `System.setProperties(null)` and session drop (`SystemProperties.reset()`), and that a
+    /// mod passing a colliding or throwing non-String key cannot mutate protected host keys or
+    /// abort `reset()` before Session 3 runs cleanly.
+    #[test]
+    fn multi_session_system_properties_isolation_in_one_jvm() {
+        if std::env::var_os("DECAF_M5_TEST_CHILD").is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sandbox::tests::multi_session_system_properties_isolation_in_one_jvm",
+                    "--nocapture",
+                ])
+                .env("DECAF_M5_TEST_CHILD", "1")
+                .env("DECAF_SPIKE_FACTS", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let rt = root.join("java/decaf/rt");
+        let workspace = root.parent().unwrap().parent().unwrap();
+        let scratch = Scratch(
+            workspace
+                .join("scratch")
+                .join(format!("m5-isolation-{}", std::process::id())),
+        );
+        let classes = scratch.0.join("runtime");
+        let mods = scratch.0.join("mod");
+        std::fs::create_dir_all(&classes).unwrap();
+        std::fs::create_dir_all(&mods).unwrap();
+
+        let files = [rt.clone(), rt.join("sandbox"), rt.join("logging")]
+            .into_iter()
+            .flat_map(|dir| std::fs::read_dir(dir).unwrap())
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "java"))
+            .collect::<Vec<_>>();
+        let mut compile = vec!["--release", "25", "-d", classes.to_str().unwrap()];
+        compile.extend(files.iter().map(|p| p.to_str().unwrap()));
+        tool("javac", &compile);
+
+        let probe_src = rt.join("sandbox/fixtures/MultiSessionProbe.java");
+        tool(
+            "javac",
+            &[
+                "--release",
+                "25",
+                "-d",
+                mods.to_str().unwrap(),
+                probe_src.to_str().unwrap(),
+            ],
+        );
+        let jar_path = scratch.0.join("m5.jar");
+        tool(
+            "jar",
+            &[
+                "--create",
+                "--file",
+                jar_path.to_str().unwrap(),
+                "-C",
+                mods.to_str().unwrap(),
+                ".",
+            ],
+        );
+        let facts_path = scratch.0.join("facts");
+        std::fs::write(&facts_path, "").unwrap();
+        let native_jar = NativeJar::from_path(&jar_path).unwrap();
+
+        let mut owner = None;
+        let (vm, _) = crate::create_vm(&mut owner, classes.to_str().unwrap()).unwrap();
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI locals and global references are released before detaching.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::register(&mut env).unwrap();
+
+        let set_host_prop = |env: &mut JNIEnv<'_>, key: &str, val: &str| {
+            let k = env.new_string(key).unwrap();
+            let v = env.new_string(val).unwrap();
+            env.call_static_method(
+                "java/lang/System",
+                "setProperty",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&k), JValue::Object(&v)],
+            )
+            .unwrap();
+        };
+        fn original<'a>(env: &mut JNIEnv<'a>) -> JObject<'a> {
+            let key = env.new_string("decaf.m5.preexisting.mod").unwrap();
+            env.call_static_method(
+                "java/lang/System",
+                "getProperty",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&key)],
+            )
+            .unwrap()
+            .l()
+            .unwrap()
+        }
+        let get_host_prop = |env: &mut JNIEnv<'_>, key: &str| -> Option<String> {
+            let k = env.new_string(key).unwrap();
+            let v = env
+                .call_static_method(
+                    "java/lang/System",
+                    "getProperty",
+                    "(Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&k)],
+                )
+                .unwrap()
+                .l()
+                .unwrap();
+            if v.is_null() {
+                None
+            } else {
+                Some(env.get_string(&JString::from(v)).unwrap().into())
+            }
+        };
+
+        // Disable rewrite cache and pre-seed two host System properties before Session 1.
+        set_host_prop(&mut env, "decaf.rewrite.cache", "off");
+        set_host_prop(&mut env, "decaf.m5.preexisting.mod", "orig-mod");
+        set_host_prop(&mut env, "decaf.m5.preexisting.clr", "orig-clr");
+        let initial = original(&mut env);
+        let orig_vendor = get_host_prop(&mut env, "java.vendor").unwrap();
+        assert_eq!(get_host_prop(&mut env, "decaf.m5.added"), None);
+
+        // A fn, not a closure: the returned class borrows `env`'s lifetime, which a closure's
+        // signature cannot name.
+        fn open_probe<'l>(env: &mut JNIEnv<'l>, jar_path: &Path, facts_path: &Path) -> JClass<'l> {
+            let jars = crate::jstrings(env, &[jar_path.to_str().unwrap().to_owned()]).unwrap();
+            let facts = env.new_string(facts_path.to_str().unwrap()).unwrap();
+            env.call_static_method(
+                "decaf/rt/Driver",
+                "open",
+                "([Ljava/lang/String;Ljava/lang/String;)V",
+                &[JValue::Object(&jars), JValue::Object(&facts)],
+            )
+            .map_err(|_| crate::java_error(env))
+            .unwrap();
+            let cls_name = env.new_string("m5probe/MultiSessionProbe").unwrap();
+            let cls = env
+                .call_static_method(
+                    "decaf/rt/Driver",
+                    "classFor",
+                    "(Ljava/lang/String;)Ljava/lang/Class;",
+                    &[JValue::Object(&cls_name)],
+                )
+                .map_err(|_| crate::java_error(env))
+                .unwrap()
+                .l()
+                .unwrap();
+            JClass::from(cls)
+        }
+
+        fn veto(env: &mut JNIEnv, key: &str) -> bool {
+            let key = env.new_string(key).unwrap();
+            let before = bridge::with(|s| s.host().unknown_host_call_count());
+            let result = env
+                .call_static_method(
+                    "decaf/rt/sandbox/Models",
+                    "propertyPresent",
+                    "(Ljava/lang/String;)Z",
+                    &[JValue::Object(&key)],
+                )
+                .unwrap()
+                .z()
+                .unwrap();
+            assert_eq!(before, bridge::with(|s| s.host().unknown_host_call_count()));
+            result
+        }
+
+        // Host presence is an independent veto even when the stock overlay says UNSET.
+        const DUMP: &str = "fabric.event.dumpInvokers";
+        {
+            let host = seeded(&native_jar).with_property(DUMP, "present");
+            let _session = bridge::install(bridge::State::new(host, Facts::default()));
+            let _probe = open_probe(&mut env, &jar_path, &facts_path);
+            assert_eq!(
+                overlay_property(&mut env, DUMP).unwrap(),
+                OverlayProperty::Unset
+            );
+            assert!(veto(&mut env, DUMP), "ignored host model");
+        }
+
+        // ---- Session 1: modify pre-existing, clear pre-existing, add new; verify both
+        //      System.setProperties(null) and Installation::drop restore all three exactly.
+        {
+            let _session1 =
+                bridge::install(bridge::State::new(seeded(&native_jar), Facts::default()));
+            let probe = open_probe(&mut env, &jar_path, &facts_path);
+            assert_eq!(
+                hotspot(&mut env, &probe, "mutateAllThree"),
+                Ok(Some("mutated".to_owned()))
+            );
+            assert_eq!(
+                get_host_prop(&mut env, "decaf.m5.preexisting.mod").as_deref(),
+                Some("changed-by-mod")
+            );
+            assert_eq!(get_host_prop(&mut env, "decaf.m5.preexisting.clr"), None);
+            assert_eq!(
+                get_host_prop(&mut env, "decaf.m5.added").as_deref(),
+                Some("added-by-mod")
+            );
+
+            assert_eq!(
+                overlay_property(&mut env, "log4j2.formatMsgNoLookups").unwrap(),
+                OverlayProperty::Set("true".into())
+            );
+            // Per-key operations allocated the overlay without handing it out.
+            assert!(
+                !veto(&mut env, DUMP),
+                "internal allocation counted as escape"
+            );
+            assert!(veto(&mut env, "decaf.m5.added"), "ignored SET overlay");
+            assert!(
+                veto(&mut env, "fabric.gameJarPath"),
+                "ignored UNKNOWN overlay"
+            );
+            // Mid-session System.setProperties(null) must restore host System.props immediately.
+            assert_eq!(
+                hotspot(&mut env, &probe, "resetViaSetPropertiesNull"),
+                Ok(Some("reset-null".to_owned()))
+            );
+            assert_eq!(
+                get_host_prop(&mut env, "decaf.m5.preexisting.mod").as_deref(),
+                Some("orig-mod"),
+                "setProperties(null) must restore modified host key"
+            );
+            assert_eq!(
+                get_host_prop(&mut env, "decaf.m5.preexisting.clr").as_deref(),
+                Some("orig-clr"),
+                "setProperties(null) must restore cleared host key"
+            );
+            assert_eq!(
+                get_host_prop(&mut env, "decaf.m5.added"),
+                None,
+                "setProperties(null) must remove added host key"
+            );
+
+            assert_eq!(
+                overlay_property(&mut env, "log4j2.formatMsgNoLookups").unwrap(),
+                OverlayProperty::Unset
+            );
+            let restored = original(&mut env);
+            assert!(env.is_same_object(&initial, &restored).unwrap());
+            assert!(!veto(&mut env, DUMP), "clean reset created an escape");
+            // Re-apply all three mutations before dropping Session 1.
+            assert_eq!(
+                hotspot(&mut env, &probe, "mutateAgainBeforeDrop"),
+                Ok(Some("mutated-2".to_owned()))
+            );
+            assert_eq!(
+                get_host_prop(&mut env, "decaf.m5.preexisting.mod").as_deref(),
+                Some("changed-before-drop")
+            );
+            assert_eq!(get_host_prop(&mut env, "decaf.m5.preexisting.clr"), None);
+            assert_eq!(
+                get_host_prop(&mut env, "decaf.m5.added").as_deref(),
+                Some("added-before-drop")
+            );
+            assert!(
+                bridge::with(|s| s.host().unknown_host_calls().is_empty()),
+                "session 1 must stay uncounted"
+            );
+        }
+        let restored = original(&mut env);
+        assert!(env.is_same_object(&initial, &restored).unwrap());
+        // Session 1 dropped -> Bridge.resetHandles() -> SystemProperties.reset().
+        assert_eq!(
+            get_host_prop(&mut env, "decaf.m5.preexisting.mod").as_deref(),
+            Some("orig-mod"),
+            "session drop must restore modified pre-existing host key"
+        );
+        assert_eq!(
+            get_host_prop(&mut env, "decaf.m5.preexisting.clr").as_deref(),
+            Some("orig-clr"),
+            "session drop must restore cleared pre-existing host key"
+        );
+        assert_eq!(
+            get_host_prop(&mut env, "decaf.m5.added"),
+            None,
+            "session drop must remove added host key"
+        );
+
+        // ---- Session 2: M4 colliding & throwing non-String keys must not corrupt java.vendor
+        //      or abort reset() for decaf.m5.s2.added.
+        {
+            let _session2 =
+                bridge::install(bridge::State::new(seeded(&native_jar), Facts::default()));
+            let probe = open_probe(&mut env, &jar_path, &facts_path);
+            assert_eq!(
+                hotspot(&mut env, &probe, "session2EvilKeys"),
+                Ok(Some("s2-done".to_owned()))
+            );
+            let put =
+                "java/util/Properties#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+            assert_eq!(
+                bridge::with(|s| s.host().unknown_host_calls()),
+                [(put.into(), 2)]
+            );
+            assert_eq!(
+                get_host_prop(&mut env, "java.vendor").as_deref(),
+                Some(orig_vendor.as_str()),
+                "colliding non-String key must never mutate host java.vendor"
+            );
+            assert_eq!(
+                get_host_prop(&mut env, "decaf.m5.s2.added").as_deref(),
+                Some("s2-val")
+            );
+        }
+        assert_eq!(
+            get_host_prop(&mut env, "decaf.m5.s2.added"),
+            None,
+            "session 2 drop must restore s2 key cleanly after throwing key attempt"
+        );
+        assert_eq!(
+            get_host_prop(&mut env, "java.vendor").as_deref(),
+            Some(orig_vendor.as_str())
+        );
+
+        // ---- Session 3: clean session in the same JVM sees zero leaked state and 0 counts.
+        {
+            let _session3 =
+                bridge::install(bridge::State::new(seeded(&native_jar), Facts::default()));
+            let probe = open_probe(&mut env, &jar_path, &facts_path);
+            assert_eq!(
+                hotspot(&mut env, &probe, "session3Clean"),
+                Ok(Some("s3-clean".to_owned()))
+            );
+            assert!(
+                bridge::with(|s| s.host().unknown_host_calls().is_empty()),
+                "session 3 must run completely clean"
+            );
+        }
+        assert_eq!(get_host_prop(&mut env, "decaf.m5.s3.clean"), None);
+        assert_eq!(
+            get_host_prop(&mut env, "decaf.m5.preexisting.mod").as_deref(),
+            Some("orig-mod")
+        );
+        assert_eq!(
+            get_host_prop(&mut env, "decaf.m5.preexisting.clr").as_deref(),
+            Some("orig-clr")
+        );
+
+        {
+            let _session4 =
+                bridge::install(bridge::State::new(seeded(&native_jar), Facts::default()));
+            let probe = open_probe(&mut env, &jar_path, &facts_path);
+            assert_eq!(
+                hotspot(&mut env, &probe, "skippedXml"),
+                Ok(Some("skipped".into()))
+            );
+            assert_eq!(
+                overlay_property(&mut env, "decaf.xml").unwrap(),
+                OverlayProperty::Unknown
+            );
+            assert_eq!(
+                bridge::with(|s| s.host().unknown_host_calls()),
+                [(
+                    "java/util/Properties#loadFromXML(Ljava/io/InputStream;)V".into(),
+                    1
+                )]
+            );
+        }
+        assert_eq!(get_host_prop(&mut env, "decaf.xml"), None);
+
+        {
+            let _session =
+                bridge::install(bridge::State::new(seeded(&native_jar), Facts::default()));
+            let probe = open_probe(&mut env, &jar_path, &facts_path);
+            assert_eq!(
+                hotspot(&mut env, &probe, "escapeThenReset"),
+                Ok(Some("reset".into()))
+            );
+            assert_eq!(
+                overlay_property(&mut env, DUMP).unwrap(),
+                OverlayProperty::Unset
+            );
+            assert!(veto(&mut env, DUMP), "reset forgot the table escape");
+            assert!(bridge::with(|s| s.host().unknown_host_calls().is_empty()));
+        }
+
+        // Direct attempted writes count and refuse. Check their independent history
+        // even though the protected key's current UNKNOWN would already veto.
+        for method in ["setDump", "clearDump"] {
+            let _session =
+                bridge::install(bridge::State::new(seeded(&native_jar), Facts::default()));
+            let probe = open_probe(&mut env, &jar_path, &facts_path);
+            assert!(!veto(&mut env, DUMP));
+            assert!(hotspot(&mut env, &probe, method).is_err());
+            assert_eq!(
+                overlay_property(&mut env, DUMP).unwrap(),
+                OverlayProperty::Unknown
+            );
+            let history = env
+                .call_static_method(
+                    "decaf/rt/sandbox/SystemProperties",
+                    "dumpHistory",
+                    "()Ldecaf/rt/sandbox/SystemProperties$DumpHistory;",
+                    &[],
+                )
+                .unwrap()
+                .l()
+                .unwrap();
+            let written = env
+                .get_static_field(
+                    "decaf/rt/sandbox/SystemProperties$DumpHistory",
+                    "WRITTEN",
+                    "Ldecaf/rt/sandbox/SystemProperties$DumpHistory;",
+                )
+                .unwrap()
+                .l()
+                .unwrap();
+            assert!(
+                env.is_same_object(&history, &written).unwrap(),
+                "{method} lost writer history"
+            );
+            assert!(veto(&mut env, DUMP));
+            assert_eq!(bridge::with(|s| s.host().unknown_host_call_count()), 1);
+        }
+
         attachment.detach().unwrap();
         // SAFETY: the test has released bridge state and its only attachment.
         unsafe { owner.take().unwrap().destroy() }.unwrap();

@@ -1855,6 +1855,65 @@ fn f4_enumcodec_default_method_is_placeholder_on_hotspot_and_counted_on_interpre
     );
 }
 
+/// A carrier's synthetic JVM interfaces do not determine the host model's type.
+/// Put a row on one of those interfaces and compare the same mod before and after.
+#[test]
+fn tweaker_queries_preserve_unknown_carrier_dispatch() {
+    let s = surface();
+    for (name, query) in [
+        (
+            "carrier_instance",
+            "BOOL = IntSupplier.class.isInstance(mc);",
+        ),
+        ("carrier_direct", "BOOL = mc instanceof IntSupplier;"),
+        ("carrier_cast", "SINK = IntSupplier.class.cast(mc);"),
+    ] {
+        let id = name.replace('_', "-");
+        let body = format!(
+            r#"Object mc = FabricLoader.getInstance().getModContainer("{id}").orElseThrow();
+            check(ModContainer.class.isInstance(mc) && ModContainer.class.cast(mc) == mc, "carrier");
+            {query}"#
+        );
+        let jar = mod_jar(s, name, "1.0.0", &body);
+        let plain = hotspot(s, &jar);
+        let classes = s.dir.join(name).join("classes");
+        let metadata = classes.join("fabric.mod.json");
+        let mut json: Value = serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
+        json["accessWidener"] = "carrier.classtweaker".into();
+        fs::write(metadata, json.to_string()).unwrap();
+        fs::write(classes.join("carrier.classtweaker"),
+            "classTweaker v2 official\ninject-interface net/fabricmc/loader/api/ModContainer java/util/function/IntSupplier\n").unwrap();
+        run(Command::new("jar")
+            .arg("cf")
+            .arg(&jar)
+            .arg("-C")
+            .arg(classes)
+            .arg("."));
+        let tweaked = hotspot(s, &jar);
+        assert_eq!(plain["booted"], true, "{plain}");
+        if name == "carrier_cast" {
+            assert!(
+                hotspot_counts(&plain)
+                    .iter()
+                    .any(|(key, n)| key.contains("IntSupplier#<checkcast>") && *n == 1),
+                "{plain}"
+            );
+        } else {
+            assert_eq!(plain["failed"], serde_json::json!([]), "{plain}");
+        }
+        for key in [
+            "booted",
+            "failed",
+            "unknown_host_calls",
+            "unknown_host_call_count",
+            "bridge_refusals",
+            "verdict",
+        ] {
+            assert_eq!(tweaked[key], plain[key], "{name} {key}: {tweaked}");
+        }
+    }
+}
+
 #[test]
 fn f5_type_switch_enum_labels_string_integer_labels_and_primitive_class_cast() {
     let s = surface();

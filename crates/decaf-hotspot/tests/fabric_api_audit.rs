@@ -1,5 +1,5 @@
-//! Standalone r20 regression tests. Explicit --ignored runs require the pinned inputs.
-//! Keep the calls-overlay first-event expectation separate when integrating that branch.
+//! Combined r20 and calls regression tests. Explicit --ignored runs require the pinned inputs.
+//! A counted Properties writer can advance the file epoch before any audited entry.
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Cursor, Read, Write};
@@ -234,6 +234,55 @@ struct Launch {
 }
 
 fn launch(inputs: &Inputs, work: &Path, label: &str, api: &Path, jar: &Path, kind: &str) -> Launch {
+    let result = launch_report(inputs, work, label, api, jar, kind);
+    // Minimal runs stop inside two initializers. Full launches must complete.
+    let failed = result.report["failed"].as_array().unwrap();
+    if minimal() {
+        assert_eq!(
+            failed.len(),
+            if kind == "main,main" { 4 } else { 2 },
+            "{label}: {failed:?}"
+        );
+        for pair in failed.as_chunks::<2>().0 {
+            assert!(
+                pair[0]
+                    .as_str()
+                    .unwrap()
+                    .contains("Identifier#CODECLcom/mojang/serialization/Codec;"),
+                "{pair:?}"
+            );
+            assert!(
+                pair[1]
+                    .as_str()
+                    .unwrap()
+                    .contains("com/mojang/brigadier/Message"),
+                "{pair:?}"
+            );
+        }
+    } else if kind == "main,main" {
+        // The full class path lets the first biome initializer register its types.
+        // The pinned API rejects the first duplicate on the second invocation.
+        let duplicate = concat!(
+            "main net.fabricmc.fabric.impl.biome.modification.data.BiomeModifiersImpl: ",
+            "java.lang.IllegalArgumentException: Biome modifier type already registered: ",
+            "fabric:add_features (at net.fabricmc.fabric.impl.biome.modification.data.",
+            "BiomeModifiersImpl.registerType(BiomeModifiersImpl.java:49))"
+        );
+        assert_eq!(failed.as_slice(), &[json!(duplicate)], "{label}");
+    } else {
+        assert!(failed.is_empty(), "{label}: {failed:?}");
+    }
+    result
+}
+
+fn launch_report(
+    inputs: &Inputs,
+    work: &Path,
+    label: &str,
+    api: &Path,
+    jar: &Path,
+    kind: &str,
+) -> Launch {
     let trace = work.join(format!("epoch-{label}.txt"));
     let game = work.join(format!("game-{label}"));
     fs::create_dir_all(&game).unwrap();
@@ -271,44 +320,6 @@ fn launch(inputs: &Inputs, work: &Path, label: &str, api: &Path, jar: &Path, kin
     let first_epoch = fs::read_to_string(&trace)
         .ok()
         .and_then(|text| text.lines().next().map(str::to_owned));
-    // A no-game-libraries run exercises exactly the same audit inputs and stops
-    // inside the two executed initializers. Do not confuse it with a full launch.
-    let failed = report["failed"].as_array().unwrap();
-    if minimal() {
-        assert_eq!(
-            failed.len(),
-            if kind == "main,main" { 4 } else { 2 },
-            "{label}: {failed:?}"
-        );
-        for pair in failed.as_chunks::<2>().0 {
-            assert!(
-                pair[0]
-                    .as_str()
-                    .unwrap()
-                    .contains("Identifier#CODECLcom/mojang/serialization/Codec;"),
-                "{pair:?}"
-            );
-            assert!(
-                pair[1]
-                    .as_str()
-                    .unwrap()
-                    .contains("com/mojang/brigadier/Message"),
-                "{pair:?}"
-            );
-        }
-    } else if kind == "main,main" {
-        // The full class path lets the first biome initializer register its types.
-        // The pinned API rejects the first duplicate on the second invocation.
-        let duplicate = concat!(
-            "main net.fabricmc.fabric.impl.biome.modification.data.BiomeModifiersImpl: ",
-            "java.lang.IllegalArgumentException: Biome modifier type already registered: ",
-            "fabric:add_features (at net.fabricmc.fabric.impl.biome.modification.data.",
-            "BiomeModifiersImpl.registerType(BiomeModifiersImpl.java:49))"
-        );
-        assert_eq!(failed.as_slice(), &[json!(duplicate)], "{label}");
-    } else {
-        assert!(failed.is_empty(), "{label}: {failed:?}");
-    }
     assert!(first_epoch.is_some(), "{label}: missing first epoch");
     eprintln!("{label}: {first_epoch:?}, vetoes={epoch_members:?}");
     Launch {
@@ -443,22 +454,47 @@ fn mixin() {
         && r.contains("targets net/fabricmc/fabric/impl/lookup/ApiLookupImpl")));
 }
 
+const SETTER: &str =
+    "java/util/Properties#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;";
+const REMOVE: &str = "java/util/Properties#remove(Ljava/lang/Object;)Ljava/lang/Object;";
 const SET: &str =
     r#"System.getProperties().setProperty("fabric.event.dumpInvokers","dumped-invokers");"#;
 const TRANSIENT: &str = r#"
     var table = System.getProperties();
     table.setProperty("fabric.event.dumpInvokers","dumped-invokers");
-    try { Class.forName("net.fabricmc.fabric.impl.base.event.CombinedInvokerFactory"); }
-    catch (ClassNotFoundException e) { throw new AssertionError(e); }
     java.util.Map<Object,Object> alias = table;
     alias.remove("fabric.event.dumpInvokers");
-    if (table.containsKey("fabric.event.dumpInvokers")) throw new AssertionError();
+    // Both mutations count. A boolean read of the tainted key would refuse in the
+    // plugin and prevent the audited entries themselves from exercising the veto.
 "#;
 
 fn property_case(label: &str, body: &str) {
     let (i, w, jar) = fixture("r20fixture", Some(body));
     let l = launch(&i, w.path(), label, &i.api, &jar, "fabric");
-    veto(label, &l, "fabric.event.dumpInvokers");
+    l.assert_all_counted(label);
+    l.assert_epoch_members(label, &AUDITED, "fabric.event.dumpInvokers");
+    let writes = matches!(body, SET | TRANSIENT);
+    let first = if writes {
+        format!("{SETTER} Other")
+    } else if label == "reset" {
+        // The process trace also includes pre-launch config-plugin analysis.
+        assert_eq!(
+            l.counted("java/lang/System#setProperties(Ljava/util/Properties;)V"),
+            1
+        );
+        "java/lang/System#setProperties(Ljava/util/Properties;)V Pure".to_owned()
+    } else {
+        LOOKUP.to_owned()
+    };
+    assert_eq!(l.first_epoch.as_deref(), Some(first.as_str()), "{label}");
+    assert_eq!(l.counted(SETTER), u64::from(writes), "{label}");
+    assert_eq!(l.counted(REMOVE), u64::from(body == TRANSIENT), "{label}");
+    assert_eq!(l.counted(PROBE), 1, "{label}");
+    eprintln!(
+        "{label}: all 17 vetoed, setter={}, alias remove={}, exists=1",
+        l.counted(SETTER),
+        l.counted(REMOVE)
+    );
 }
 
 #[test]
@@ -473,8 +509,45 @@ fn transient_property() {
 }
 #[test]
 #[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn transient_initializer_refuses_before_alias_removal() {
+    // Reading the tainted String during initialization stops config selection.
+    // Exercise the alias without this read in transient_property.
+    let body = format!(
+        r#"{SET}
+        try {{ Class.forName("net.fabricmc.fabric.impl.base.event.CombinedInvokerFactory"); }}
+        catch (ClassNotFoundException e) {{ throw new AssertionError(e); }}"#
+    );
+    let (i, w, jar) = fixture("r20fixture", Some(&body));
+    let l = launch_report(&i, w.path(), "initializer", &i.api, &jar, "fabric");
+    let failures = l.report["failed"].as_array().unwrap();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    let reader = "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;";
+    let reason = failures[0].as_str().unwrap();
+    assert!(
+        reason.contains("mixin config selection") && reason.contains(reader),
+        "{reason}"
+    );
+    assert_eq!(
+        l.first_epoch.as_deref().unwrap_or_default(),
+        format!("{SETTER} Other")
+    );
+    assert_eq!(l.counted(SETTER), 1);
+    assert_eq!(l.counted(reader), 1);
+    assert_eq!(l.counted(PROBE), 0);
+    assert!(l.epoch_members.is_empty());
+}
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn escape_alone() {
     property_case("escape", "System.getProperties();");
+}
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn escape_survives_null_reset() {
+    property_case(
+        "reset",
+        "System.getProperties(); System.setProperties(null);",
+    );
 }
 #[test]
 #[ignore = "requires pinned Fabric API, runtime and release shims"]
@@ -737,6 +810,12 @@ public final class Dirty implements net.fabricmc.api.ModInitializer {
                 .z()
                 .unwrap();
             assert_eq!(escaped, path == &dirty);
+            assert_eq!(
+                count(SETTER),
+                usize::from(path == &dirty),
+                "{}",
+                path.display()
+            );
             if jars.len() == 2 {
                 if minimal() {
                     assert_eq!(start.failures.len(), 2);

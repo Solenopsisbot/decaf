@@ -84,8 +84,10 @@ public final class MixinWeaver implements Weaving {
     private final Set<String> uncertain = ConcurrentHashMap.newKeySet();
     /** Whether selection ran a counted host call (class docs). */
     private volatile boolean selectionCounted;
-    /** B1: whether a non-builtin IExtension + left_to_h5a > 0 was counted for this launch. */
+    /** B1: whether a non-builtin IExtension + game/parent-target mixin was counted for this launch. */
     private boolean h5aExtensionCounted;
+    /** N1: whether {@link #readSelection} saw any selected mixin with a game or parent target. */
+    private boolean selectedNonModTarget;
     private int woven, generated, failed;
 
     /** Count key recorded once when a non-builtin IExtension is active alongside H5a mixins. */
@@ -290,15 +292,16 @@ public final class MixinWeaver implements Weaving {
     }
 
     /**
-     * B1 (calls-r1 review, docs/hotspot/mixin.md): non-builtin {@code IExtension}s (MixinSquared
-     * cancellers/adjusters, mixinconstraints method-level constraints, or any mod extension) edit
-     * {@code TargetClassContext.mixins} and {@code MixinInfo$State.classNode} inside real Mixin's
-     * {@code preApply}. Mixins left to H5a ({@code configs.excluded > 0}) never enter real Mixin,
-     * so H5a does not observe those edits. Count once per launch so such a run never reports
-     * {@code ran-clean}.
+     * B1 / N1 (calls-r1 review & calls-r2 re-review, docs/hotspot/mixin.md): non-builtin
+     * {@code IExtension}s (MixinSquared cancellers/adjusters, mixinconstraints method-level
+     * constraints, or any mod extension) edit {@code TargetClassContext.mixins} and
+     * {@code MixinInfo$State.classNode} inside real Mixin's {@code preApply}. Mixins left to H5a
+     * ({@code configs.excluded > 0}) and plugin {@code getMixins()} companions targeting game or
+     * parent classes ({@code selectedNonModTarget}) are applied by H5a without observing those
+     * edits. Count once per launch so such a run never reports {@code ran-clean}.
      */
     private synchronized void checkH5aExtension() {
-        if (h5aExtensionCounted || configs.excluded <= 0) return;
+        if (h5aExtensionCounted || (configs.excluded <= 0 && !selectedNonModTarget)) return;
         if (hasNonBuiltinExtension()) {
             h5aExtensionCounted = true;
             counts.add(H5A_EXTENSION_COUNT);
@@ -377,6 +380,7 @@ public final class MixinWeaver implements Weaving {
                     int owner = Service.owners.owner(name);
                     if (owner != Weaving.MOD && (Configs.isGame(name) || owner == Weaving.PARENT)) {
                         partial = true;
+                        selectedNonModTarget = true;
                         if (owner == Weaving.PARENT && !Configs.isGame(name) && Configs.knotTransforms(name)) {
                             configs.unwovenParents.add(name);
                         }

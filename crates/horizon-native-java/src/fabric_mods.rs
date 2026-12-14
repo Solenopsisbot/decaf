@@ -363,7 +363,7 @@ impl StdHost {
     }
 
     /// Every container `getAllMods` lists, in mod-id order.
-    fn fabric_containers(&self) -> Vec<Value> {
+    pub(crate) fn fabric_containers(&self) -> Vec<Value> {
         let mut ids = self
             .fabric_metadata
             .keys()

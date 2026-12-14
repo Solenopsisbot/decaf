@@ -138,6 +138,13 @@ public final class FileStreams {
             return (Class<?>) Boundary.counted(
                     "java/util/concurrent/ForkJoinWorkerThread", "getClass", "()Ljava/lang/Class;", Class.class);
         }
+        if (type == SystemProperties.OverlayProperties.class) return java.util.Properties.class;
+        if (type.getName().startsWith("decaf.rt.sandbox.SystemProperties$")) {
+            // calls-r3 review M2: guarded views, entries, and iterators stand in for JDK private
+            // classes (Collections$SynchronizedSet, ConcurrentHashMap$MapEntry, ...), so count
+            // getClass() rather than leaking decaf.rt.sandbox.* class names.
+            return (Class<?>) Boundary.counted("java/lang/Object", "getClass", "()Ljava/lang/Class;", Class.class);
+        }
         // Realpack-r16 review B1: the asynchronous channel's stand-in. The JDK's class
         // (`sun.nio.ch.SimpleAsynchronousFileChannelImpl`) is not its superclass, so, as for
         // the channel streams below, counted rather than mapped.

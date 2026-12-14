@@ -54,6 +54,7 @@ public final class Entrypoints {
         realLoader = null;
         auditNeedsWeaver = false;
         decaf.rt.sandbox.JarRoots.reset();
+        decaf.rt.sandbox.SystemProperties.reset();
     }
 
     public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,
@@ -74,6 +75,9 @@ public final class Entrypoints {
         resetLaunchState();
         auditNeedsWeaver = mixinRows.length != 0;
         decaf.rt.sandbox.ModThreads.clearPluginMods();
+        // Stock-launch condition 4: the (b1)/(b2) property tables model a dedicated server only.
+        decaf.rt.sandbox.SystemProperties.useLaunchModel(
+                "SERVER".equals(side) ? "fabric-server" : "fabric-client");
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
                 pluginCounted, side, mixinRows);
         decaf.rt.DfuCodecs.resetSession();

@@ -113,6 +113,35 @@ fn neoforge_lifecycle_matches_the_interpreter() {
         "{missing}"
     );
 
+    // Stock-launch condition 4 (docs/hotspot/sandbox.md, "System properties"): the (b1)/(b2)
+    // property tables model a Fabric dedicated server. Under FML's launcher, `user.dir` (b1 on
+    // Fabric, answered "/horizon/game") counts instead.
+    let props = probe("props.jar");
+    assert_ne!(props["verdict"], "ran-clean", "{props}");
+    assert_eq!(
+        counted(
+            &props,
+            "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;"
+        ),
+        1,
+        "{props}"
+    );
+
+    // calls-r4 ruling 3: FML's own args-file keys count on a NeoForge launch. Before, they fell
+    // to the mod-owned (c) class and answered a clean null that a real FML server never gives.
+    for jar in ["fmlprops.jar", "libdir.jar"] {
+        let report = probe(jar);
+        assert_ne!(report["verdict"], "ran-clean", "{jar}: {report}");
+        assert_eq!(
+            counted(
+                &report,
+                "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;"
+            ),
+            1,
+            "{jar}: {report}"
+        );
+    }
+
     // `--link` supplies the missing class as a sibling. HotSpot runs its bytecode; the host
     // models receive the sibling's metadata, resources and service providers, and no classes.
     let jar = horizon_native_java::NativeJar::from_path(&work.join("example.jar")).unwrap();

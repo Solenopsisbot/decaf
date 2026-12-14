@@ -123,6 +123,54 @@ final class LibraryPolicy {
 
     /** The action for a member of a library owner; callers check {@link #library} first. */
     static Action action(String owner, String name, String type) {
+        Action action = familyAction(owner, name, type);
+        // calls-r4 ruling 1: a library member that hands mod code a Class (commons-lang3
+        // ClassUtils#getClass(String), log4j LoaderUtil#loadClass, Guava ClassPath$ClassInfo#load)
+        // may resolve StandardSystemProperty by name: GUARD runs it and checks the result
+        // (Boundary.exposesStandardSystemProperty).
+        if (action == Action.PASS && classLookup(owner, name, type)) return Action.GUARD;
+        return action;
+    }
+
+    private static boolean classLookup(String owner, String name, String type) {
+        return type.endsWith(")Ljava/lang/Class;") || type.endsWith(")[Ljava/lang/Class;")
+                || bulkClassLookup(owner, name, type);
+    }
+
+    // The generated table flags methods that observe the dispatch thread inside
+    // an inline task. A handwritten GUARD can have an independent reason to run.
+    static boolean inlineSensitive(String owner, String name, String type) {
+        if (!library(owner)) return false;
+        // Handwritten guards permit these calls on dispatch. Neither is in
+        // INLINE: Commons IO is outside the analysis and the charset readers
+        // are already in COUNTED. Both use the executing thread's local state.
+        if (commonsIoAction(owner, name, type) == Action.GUARD) return true;
+        if (owner.equals("org/apache/logging/log4j/util/PropertiesUtil")
+                && name.equals("getCharsetProperty")
+                && (type.equals("(Ljava/lang/String;)Ljava/nio/charset/Charset;")
+                    || type.equals("(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/nio/charset/Charset;"))) {
+            return true;
+        }
+        return generatedInline(owner, name, type);
+    }
+
+    private static boolean generatedInline(String owner, String name, String type) {
+        if (family(owner) != Family.TAINT) return false;
+        Action generated = LibraryMembers.action(owner, name, type);
+        return generated == Action.GUARD || generated == Action.INIT;
+    }
+
+    static boolean inlineOnly(String owner, String name, String type) {
+        return library(owner) && generatedInline(owner, name, type) && !classLookup(owner, name, type)
+                && libraryPropertyAction(owner, name, type) == null;
+    }
+
+    static boolean bulkClassLookup(String owner, String name, String type) {
+        return owner.equals("org/apache/commons/lang3/ClassUtils") && name.equals("convertClassNamesToClasses")
+                && type.equals("(Ljava/util/List;)Ljava/util/List;");
+    }
+
+    private static Action familyAction(String owner, String name, String type) {
         return switch (family(owner)) {
             case MIXIN -> {
                 if (owner.startsWith("org/objectweb/asm/")) yield asm(owner, name, type);
@@ -132,13 +180,22 @@ final class LibraryPolicy {
             case REFUSE -> Action.REFUSE;
             case PASS -> Action.PASS;
             // LogUtils.getLogger() answers exactly from the call site (MojangLogging); Guava's
-            // final ThreadFactoryBuilder builds an inert ThreadFactory without creating threads.
+            // final ThreadFactoryBuilder builds an inert ThreadFactory without creating threads;
+            // Netty SystemPropertyUtil enforces the (a)/(b)/(c) property rule; commons-io
+            // IOUtils#toString(InputStream[, Charset|String]) decodes immutable jar resource streams.
             case COUNT -> MojangLogging.modeled(owner, name, type) ? Action.MODEL
-                    : threadFactoryBuilderPass(owner, name, type) ? Action.PASS : counted(name);
+                    : threadFactoryBuilderPass(owner, name, type) ? Action.PASS
+                    : nettySystemPropertyAction(owner, name, type) != null
+                            ? nettySystemPropertyAction(owner, name, type)
+                    : commonsIoAction(owner, name, type) != null
+                            ? commonsIoAction(owner, name, type)
+                    : counted(name);
             case TAINT -> {
                 if (gameLoggingState(owner, name)) yield counted(name);
                 // A marker lookup by name counts for the names the game links (GameMarkers).
                 if (GameMarkers.lookup(owner, name)) yield Action.MODEL;
+                Action propAction = libraryPropertyAction(owner, name, type);
+                if (propAction != null) yield propAction;
                 int slash = owner.lastIndexOf('/');
                 if (!LibraryMembers.analysed(owner.substring(0, Math.max(slash, 0)))) yield counted(name);
                 yield LibraryMembers.action(owner, name, type);
@@ -247,6 +304,236 @@ final class LibraryPolicy {
      */
     static boolean guarded(String owner) {
         return GAME_LOGGING_HANDLES.contains(owner) || owner.startsWith("org/apache/logging/log4j/core/");
+    }
+
+    /**
+     * calls-r4 (carpet): {@code org.apache.commons.io.IOUtils#toString(InputStream[, Charset|String])}
+     * decodes bytes from an {@code InputStream} into a {@code String} without touching files, URLs,
+     * or host state (its {@code <clinit>} only reads {@code File.separatorChar},
+     * {@code System.lineSeparator()}, and allocates {@code ThreadLocal} buffers). Route these three
+     * exact overloads to {@code Action.GUARD} so jar-resource streams decode exact bytes file-inertly,
+     * while all other streams, URLs, URIs, and {@code FileUtils} members stay {@code Action.COUNT}.
+     */
+    static Action commonsIoAction(String owner, String name, String type) {
+        if (!owner.equals("org/apache/commons/io/IOUtils")) return null;
+        return switch (name + type) {
+            case "toString(Ljava/io/InputStream;Ljava/nio/charset/Charset;)Ljava/lang/String;",
+                    "toString(Ljava/io/InputStream;Ljava/lang/String;)Ljava/lang/String;",
+                    "toString(Ljava/io/InputStream;)Ljava/lang/String;" -> Action.GUARD;
+            default -> null;
+        };
+    }
+
+    /**
+     * calls-r4: {@code io.netty.util.internal.SystemPropertyUtil} reads {@code System.getProperty}
+     * without touching {@code PlatformDependent}, {@code Unsafe}, or host files (its {@code <clinit>}
+     * only acquires an {@code InternalLogger} bound to Decaf's SLF4J {@code GameLogging}). Route
+     * its 6 static readers to {@code Action.GUARD} so they enforce the exact same (a)/(b)/(c)
+     * property rule as direct {@code System.getProperty} and Log4j/commons-lang3 readers.
+     */
+    static Action nettySystemPropertyAction(String owner, String name, String type) {
+        if (!owner.equals("io/netty/util/internal/SystemPropertyUtil")) return null;
+        return switch (name + type) {
+            case "contains(Ljava/lang/String;)Z",
+                    "get(Ljava/lang/String;)Ljava/lang/String;",
+                    "get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                    "getBoolean(Ljava/lang/String;Z)Z",
+                    "getInt(Ljava/lang/String;I)I",
+                    "getLong(Ljava/lang/String;J)J" -> Action.GUARD;
+            default -> null;
+        };
+    }
+
+    /**
+     * calls-r3 review (B1 + P1): parent-loaded library property readers must enforce the exact
+     * same (a) intrinsic-exact / (b) launch-counted / (c) mod-owned write-through rule as direct
+     * {@code System.getProperty} calls. Returns {@code null} when {@code owner#name} is not one
+     * of the library property-reading surfaces.
+     */
+    static Action libraryPropertyAction(String owner, String name, String type) {
+        return switch (owner) {
+            // calls-r4 ruling 1: the whole class counts for mod code (see standardSystemProperty).
+            case "com/google/common/base/StandardSystemProperty" -> Action.COUNT;
+            // calls-r4 phase 1 (netty allocator probe): these answer from the JVM's heap and
+            // core count (defaultNumHeapArena divides Runtime#maxMemory) or from io.netty.* keys
+            // read once in <clinit>; see nettySharedAllocatorField.
+            case "io/netty/buffer/PooledByteBufAllocator" -> name.startsWith("default") ? Action.COUNT : null;
+            case "org/apache/commons/lang3/SystemUtils" -> switch (name) {
+                case "getUserDir", "getUserDirPath", "isJavaAwtHeadless",
+                        "getEnvironmentVariable", "getHostName" -> Action.COUNT;
+                case "getJavaHome", "getJavaHomePath", "getJavaIoTmpDir", "getJavaIoTmpDirPath",
+                        "getUserHome", "getUserHomePath", "getUserName" -> Action.GUARD;
+                default -> null;
+            };
+            case "org/apache/commons/lang3/SystemProperties" -> {
+                if (name.equals("<init>")) yield null;
+                if (name.equals("getProperty") || name.equals("getBoolean") || name.equals("getInt")
+                        || name.equals("getLong") || name.equals("getPath") || name.equals("isPropertySet")) {
+                    yield Action.GUARD;
+                }
+                if (lang3IntrinsicPropertyKey(name) != null) yield Action.GUARD;
+                if (name.startsWith("get")) yield Action.COUNT;
+                yield null;
+            }
+            case "org/apache/logging/log4j/util/PropertiesUtil" -> switch (name) {
+                case "getSystemProperties" -> Action.COUNT;
+                case "hasProperty", "getBooleanProperty", "getCharsetProperty", "getDoubleProperty",
+                        "getIntegerProperty", "getLongProperty", "getDurationProperty",
+                        "getStringProperty", "isOsWindows" -> Action.GUARD;
+                default -> null;
+            };
+            case "org/apache/logging/log4j/util/SystemPropertiesPropertySource" -> switch (name) {
+                case "getSystemProperty", "getProperty", "containsProperty" -> Action.GUARD;
+                case "forEach", "getPropertyNames", "provider" -> Action.COUNT;
+                default -> null;
+            };
+            case "org/apache/logging/log4j/util/EnvironmentPropertySource" ->
+                    name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+            case "org/slf4j/helpers/Util" -> switch (name) {
+                case "safeGetSystemProperty", "safeGetBooleanSystemProperty" -> Action.GUARD;
+                default -> null;
+            };
+            default -> null;
+        };
+    }
+
+    /**
+     * Launch-dependent (b) static fields of {@code org.apache.commons.lang3.SystemUtils}.
+     * {@code Rewrite} rewrites {@code GETSTATIC} on these fields to {@code Boundary.countedField},
+     * and {@code Boundary.memberAction} counts reflective {@code Field#get} on them.
+     */
+    static boolean isCountedSystemUtilsField(String fieldName, String descriptor) {
+        // In lang3 3.20.0 all 80 boolean fields are intrinsic. IS_JAVA_* compares
+        // java.specification.version. IS_OS_* compares os.name and sometimes os.version,
+        // except ANDROID (java.vendor) and UNIX (a disjunction of the same OS flags).
+        // A boolean cannot go through countedField's reference checkcast.
+        if (descriptor.equals("Z") && (fieldName.startsWith("IS_OS_") || fieldName.startsWith("IS_JAVA_"))) {
+            return false;
+        }
+        // calls-r4 re-read: derived from the field's key, so a reclassified key (the M1 and
+        // environment moves out of (a)) can never leave a stale hand-written list behind. Every
+        // String constant of SystemUtils 3.20.0 caches System.getProperty(key) at <clinit>, read
+        // from Decaf's host JVM: only an (a) intrinsic key's host value is the launch's.
+        if (fieldName.endsWith("_KEY")) return false; // USER_HOME_KEY = "user.home" etc.: the name
+        return !SystemProperties.isIntrinsic(systemUtilsKey(fieldName));
+    }
+
+    /** The property key a {@code SystemUtils} String constant caches (3.20.0's own spelling). */
+    private static String systemUtilsKey(String fieldName) {
+        return switch (fieldName) {
+            case "AWT_TOOLKIT" -> "awt.toolkit";
+            case "JAVA_UTIL_PREFS_PREFERENCES_FACTORY" -> "java.util.prefs.PreferencesFactory";
+            default -> fieldName.toLowerCase(java.util.Locale.ROOT).replace('_', '.');
+        };
+    }
+
+    /** Guava's {@code StandardSystemProperty}, internal name. */
+    static final String STANDARD_SYSTEM_PROPERTY = "com/google/common/base/StandardSystemProperty";
+
+    /**
+     * calls-r4 phase 1 (netty allocator probe): netty's shared allocators are sized once per
+     * JVM from {@code Runtime#maxMemory} ({@code AdaptivePoolingAllocator.IS_LOW_MEM} picks chunk
+     * and pooled-buffer sizes; {@code PooledByteBufAllocator} its arena count), and mod code can
+     * read that sizing with nothing counted: {@code ByteBufAllocator.DEFAULT.heapBuffer(300000)
+     * .maxFastWritableBytes()} answered 524288 on Decaf's default heap and 300000 under
+     * {@code lowmem}'s 512 MiB. Heap size is a launch choice ({@code Runtime#maxMemory} is
+     * counted), so a read of a shared allocator counts: {@code ByteBufAllocator.DEFAULT}
+     * (also reached as {@code AdaptiveByteBufAllocator.DEFAULT} or through any implementing
+     * class, so resolve the declaration before deciding), {@code PooledByteBufAllocator.DEFAULT}, and {@code ByteBufUtil.DEFAULT_ALLOCATOR}.
+     * Their constructors are REFUSE in {@link LibraryMembers} already.
+     */
+    static boolean countedStaticField(String declaring, String name, String desc) {
+        return switch (declaring) {
+            case "org/apache/commons/lang3/SystemUtils" -> library(declaring) && isCountedSystemUtilsField(name, desc);
+            case STANDARD_SYSTEM_PROPERTY -> library(declaring);
+            case "io/netty/buffer/ByteBufAllocator", "io/netty/buffer/PooledByteBufAllocator",
+                    "io/netty/buffer/ByteBufUtil" -> library(declaring) && nettySharedAllocatorField(name, desc);
+            default -> false;
+        };
+    }
+
+    // A cheap filter for GETSTATIC. The public String fields in SystemUtils 3.20.0
+    // use these prefixes. The JVM resolves hiding and inheritance at linkage.
+    static boolean possibleInheritedField(String name, String desc) {
+        if (!desc.equals("Ljava/lang/String;")) return nettySharedAllocatorField(name, desc);
+        return (name.startsWith("USER_") || name.startsWith("JAVA_") || name.startsWith("OS_")
+                || name.startsWith("FILE_") || name.endsWith("_SEPARATOR") || name.equals("AWT_TOOLKIT"))
+                && isCountedSystemUtilsField(name, desc);
+    }
+
+    private static boolean nettySharedAllocatorField(String name, String desc) {
+        return switch (name) {
+            case "DEFAULT" -> desc.equals("Lio/netty/buffer/ByteBufAllocator;")
+                    || desc.equals("Lio/netty/buffer/PooledByteBufAllocator;");
+            case "DEFAULT_ALLOCATOR" -> desc.equals("Lio/netty/buffer/ByteBufAllocator;");
+            default -> false;
+        };
+    }
+
+    /**
+     * calls-r4 ruling 1: whether a class name, descriptor or signature names Guava's
+     * {@code StandardSystemProperty} (internal or binary form, any array depth). A constant's
+     * {@code toString()} is {@code key + "=" + value()} read from Decaf's host JVM, and JDK code
+     * reaching it ({@code String.format("%s", c)}, {@code Arrays.toString(values())}, a
+     * collection's {@code toString}) leaks the host value with no mod call to guard. An
+     * intrinsic constant is no way out either: {@code c.getDeclaringClass().getEnumConstants()}
+     * hands over the rest. So for mod code the whole class counts, with no intrinsic exception:
+     * every member ({@link #libraryPropertyAction}), every static field read
+     * ({@code Rewrite.countedLibraryField}), the reflective {@code Field#get}
+     * ({@code Boundary.memberAction}), and every way to the {@code Class}: a class constant
+     * ({@code Rewrite}), a mod class declaring the type ({@code Rewrite.validate}), and every
+     * name-to-class route, checked on its result ({@code Boundary.exposesStandardSystemProperty}).
+     * Library-internal use stays under the library tables. No realpack jar references the class.
+     */
+    static boolean standardSystemProperty(String name) {
+        return name != null && (name.contains(STANDARD_SYSTEM_PROPERTY)
+                || name.contains("com.google.common.base.StandardSystemProperty"));
+    }
+
+    /**
+     * Maps {@code org.apache.commons.lang3.SystemProperties} named zero-arg/default getters for
+     * (a) intrinsic keys to their system property name; returns {@code null} for all launch-dependent
+     * or non-intrinsic getters (which stay {@link Action#COUNT}).
+     */
+    static String lang3IntrinsicPropertyKey(String methodName) {
+        return switch (methodName) {
+            case "getFileEncoding" -> "file.encoding";
+            case "getFileSeparator" -> "file.separator";
+            case "getJavaClassVersion" -> "java.class.version";
+            case "getJavaHome" -> "java.home";
+            case "getJavaIoTmpdir" -> "java.io.tmpdir";
+            case "getJavaRuntimeName" -> "java.runtime.name";
+            case "getJavaRuntimeVersion" -> "java.runtime.version";
+            case "getJavaSpecificationMaintenanceVersion" -> "java.specification.maintenance.version";
+            case "getJavaSpecificationName" -> "java.specification.name";
+            case "getJavaSpecificationVendor" -> "java.specification.vendor";
+            case "getJavaSpecificationVersion" -> "java.specification.version";
+            case "getJavaVendor" -> "java.vendor";
+            case "getJavaVendorUrl" -> "java.vendor.url";
+            case "getJavaVendorVersion" -> "java.vendor.version";
+            case "getJavaVersion" -> "java.version";
+            case "getJavaVersionDate" -> "java.version.date";
+            case "getJavaVmName" -> "java.vm.name";
+            case "getJavaVmSpecificationName" -> "java.vm.specification.name";
+            case "getJavaVmSpecificationVendor" -> "java.vm.specification.vendor";
+            case "getJavaVmSpecificationVersion" -> "java.vm.specification.version";
+            case "getJavaVmVendor" -> "java.vm.vendor";
+            case "getJavaVmVersion" -> "java.vm.version";
+            case "getLineSeparator" -> "line.separator";
+            case "getNativeEncoding" -> "native.encoding";
+            case "getOsArch" -> "os.arch";
+            case "getOsName" -> "os.name";
+            case "getOsVersion" -> "os.version";
+            case "getPathSeparator" -> "path.separator";
+            case "getUserCountry" -> "user.country";
+            case "getUserHome" -> "user.home";
+            case "getUserLanguage" -> "user.language";
+            case "getUserName" -> "user.name";
+            case "getUserRegion" -> "user.region";
+            case "getUserScript" -> "user.script";
+            case "getUserVariant" -> "user.variant";
+            default -> null;
+        };
     }
 
     /** A counted member; a constructor has no value to count, so it refuses. */

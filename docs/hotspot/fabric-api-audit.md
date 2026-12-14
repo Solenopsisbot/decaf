@@ -84,13 +84,16 @@ data as `minecraft_server_sha256`).
   This deliberately vetoes many ordinary packaged mods. Mixin rows must be known when a
   config was selected. Any foreign row vetoes, including one outside the old closure sets.
   The historical tier checks still provide specific diagnostics.
-- **Property history.** The launch host must report `fabric.event.dumpInvokers` absent.
-  The one Fabric mod loader, also used for plugins, must never have handed out its modeled
-  `System.getProperties()` table. That loader retains its table for its lifetime. Once it
-  exists, the audit cannot exclude a temporary set through an alias and a cached value in
-  `CombinedInvokerFactory`. No iteration over prior loaders or GC-dependent reset is needed.
-  A counted `System.setProperty`, `clearProperty` or `setProperties` vetoes the remainder of
-  the Rust session. The JVM's own properties do not represent the modeled launch.
+- **Property history.** The launch host must report `fabric.event.dumpInvokers` absent
+  and the active overlay must report `UNSET`. `SET` and `UNKNOWN` both veto. Per-key
+  operations can allocate the table internally without exposing it. Handing it to mod
+  code, or attempting a direct write or clear of the dump key, vetoes the rest of
+  this loader's launch. A cached flag could outlive a later removal through a Map
+  alias or a clean `System.setProperties(null)` reset. History therefore belongs to
+  the loader state and survives replacement of the live table. Closing the bridge
+  clears the overlay. History lives as long as the loader. A counted
+  `System.setProperty`, `clearProperty` or `setProperties`
+  independently vetoes the remaining Rust session. No query consults past loaders.
 
 ## Evidence independent of the pre-init trace
 
@@ -366,20 +369,22 @@ state known throughout.
 
 ### Integration with the calls property model
 
-The separate combined build `547819cae` on 2026-12-14 changed the first transition in the
-real-input fixture's dump-property case. On standalone r20 the plugin changes its properties
-copy and the first transition is `ApiLookupImpl#onInitialize`. With calls r4, the plugin's
-`java/util/Properties#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;`
-already counts once and sets the epoch with reason `Other`. The combined run passed the baseline and mixin
-cases and checked that all 17 property-case entries counted with the epoch. Its
-`Files#exists` probe counted once. The first-event assertion at
-`tests/fabric_api_audit.rs:412` then failed, so that run never exercised the repacked jar.
+On the combined tree a plugin setting the protected dump key records
+`java/util/Properties#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object; Other`
+as the first epoch transition. The setter counts once. Removal through a retained Map
+alias also counts once. The plugin discards those results, since consuming a placeholder
+would stop the launch before the audited entries. The real-input fixture checks each
+of the 17 entries and the later `Files.exists` count. A separate test forces
+`CombinedInvokerFactory` to initialize after the write. Its tainted String read
+refuses before alias removal or entrypoint dispatch.
 
-Keep the earlier property count. When integrating, assert that exact first event on the
-combined tree and rerun through the repacked-jar case. Standalone r20 retains its own
-assertions. The integrated property check must require a known-unset overlay value as
-well as the host-model check and trustworthy history. Preserve the counted writer backstop.
-A current UNSET cannot rule out an earlier set or untracked table escape.
+An escape alone vetoes from `ApiLookupImpl`. With a subsequent null reset, the
+process trace starts earlier with `System#setProperties` at tier `Pure` during
+config-plugin analysis. The loader restores file state after that pass. The JNI
+control verifies that the Java reset itself adds no count, the overlay returns
+`UNSET`, and the escape still vetoes. The repacked
+jar remains a separate provenance failure. The prepared-launch fixture keeps old
+loaders live while testing both orders and a root replaced after preparation.
 
 In the combined scan, 20 of 37 file cases first recorded the same
 `DynamicRegistries#register` call (12 failed contributions and 8 with counts only).

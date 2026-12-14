@@ -17,7 +17,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -75,13 +74,19 @@ final class Models {
     }
 
     private static final class SystemValues {
-        Properties properties;
         Map<String, String> environment;
     }
 
     private Models() {}
 
     static String identityString(Object value) {
+        if (value instanceof SystemProperties.OverlayProperties) {
+            return "java.util.Properties@" + Integer.toHexString(System.identityHashCode(value));
+        }
+        if (value instanceof SystemProperties.OverlayProperties.View<?>) {
+            return (String) Boundary.counted("java/util/Objects", "toIdentityString",
+                    "(Ljava/lang/Object;)Ljava/lang/String;", String.class);
+        }
         // Log is final. Its toString is exactly Fabric's binary name + '@' + identity hash.
         return Boundary.isMixinLogger(value) ? value.toString() : java.util.Objects.toIdentityString(value);
     }
@@ -99,6 +104,9 @@ final class Models {
             if (DecafNames.unsupportedLookup(binaryName)) throw Bridge.refuse(owner + "#" + name + desc + " " + binaryName);
             ClassLoader requested = args.length == 1 ? loader : (ClassLoader) args[2];
             Class<?> type = Class.forName(binaryName, false, requested);
+            // calls-r4 ruling 1: never Guava's StandardSystemProperty (or an array class of it,
+            // "[Lcom.google.common.base.StandardSystemProperty;"), resolved by name.
+            if (Boundary.exposesStandardSystemProperty(type)) return Boundary.counted(owner, name, desc, Class.class);
             if ((args.length == 1 || (boolean) args[1]) && type.getClassLoader() == loader) {
                 return Class.forName(binaryName, true, loader);
             }
@@ -171,7 +179,16 @@ final class Models {
             return ParallelStreams.concat(type, (java.util.stream.BaseStream<?, ?>) args[0],
                     (java.util.stream.BaseStream<?, ?>) args[1]);
         }
-        if (owner.equals("java/lang/System") || owner.equals("java/lang/Boolean")) {
+        if (owner.equals("java/lang/Boolean") || owner.equals("java/lang/Integer")
+                || owner.equals("java/lang/Long")) {
+            return SystemProperties.invoke(loader, owner, name, desc, args);
+        }
+        if (owner.equals("java/lang/System")) {
+            if (name.equals("getProperty") || name.equals("getProperties")
+                    || name.equals("setProperty") || name.equals("clearProperty")
+                    || name.equals("setProperties") || name.equals("lineSeparator")) {
+                return SystemProperties.invoke(loader, owner, name, desc, args);
+            }
             return system(loader, owner, name, desc, args);
         }
         if (owner.equals("java/lang/Runtime")) return Boundary.model(owner, name, desc, new String[0]);
@@ -460,29 +477,17 @@ final class Models {
         return path.toString();
     }
 
-    /**
-     * True unless the dump key is known to have stayed absent. Fabric uses a single
-     * mod loader per launch, including config plugins. Its table is allocated only by
-     * getProperties and never detached. Once exposed, an alias could have set the key
-     * while a static initializer cached it, then removed it before this check.
-     */
+    /** The launch host, current overlay and loader history are independent vetoes. */
     static boolean propertyPresent(String key) {
         Object host = Boundary.model("java/lang/System", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;",
                 new String[] {key});
-        return host != null || propertiesEscaped();
+        return host != null || !SystemProperties.lookupActive(key).isUnset()
+                || SystemProperties.dumpHistory() != SystemProperties.DumpHistory.CLEAN;
     }
 
+    // Prepared-launch JNI probe. Internal allocation for a per-key read is not an escape.
     private static boolean propertiesEscaped() {
-        ClassLoader loader = decaf.rt.Driver.loader;
-        if (loader == null) return true;
-        SystemValues system;
-        synchronized (SYSTEM) {
-            system = SYSTEM.get(loader);
-        }
-        if (system == null) return false;
-        synchronized (system) {
-            return system.properties != null;
-        }
+        return SystemProperties.dumpHistory() == SystemProperties.DumpHistory.ESCAPED;
     }
 
     private static Object system(ClassLoader loader, String owner, String name, String desc, Object[] args) {
@@ -496,7 +501,6 @@ final class Models {
     }
 
     private static Object systemValue(SystemValues system, String owner, String name, String desc, Object[] args) {
-        if (name.equals("getProperties")) return properties(system, owner, name, desc);
         if (name.equals("getenv") && args.length == 0) {
             if (system.environment == null) {
                 Map<String, String> env = new HashMap<>();
@@ -506,24 +510,7 @@ final class Models {
             }
             return system.environment;
         }
-        if (system.properties != null && (name.equals("getProperty") || name.equals("getBoolean"))) {
-            String key = (String) args[0];
-            if (key == null) return name.equals("getBoolean") ? Boolean.FALSE : null;
-            String value = system.properties.getProperty(key);
-            if (name.equals("getBoolean")) return "true".equalsIgnoreCase(value);
-            return value == null && args.length > 1 ? args[1] : value;
-        }
         return Boundary.model(owner, name, desc, java.util.Arrays.copyOf(args, args.length, String[].class));
-    }
-
-    private static Properties properties(SystemValues system, String owner, String name, String desc) {
-        if (system.properties == null) {
-            String[] entries = (String[]) Boundary.model(owner, name, desc, new String[0]);
-            Properties properties = new Properties();
-            for (int i = 0; i < entries.length; i += 2) properties.setProperty(entries[i], entries[i + 1]);
-            system.properties = properties;
-        }
-        return system.properties;
     }
 
     /**
@@ -549,9 +536,10 @@ final class Models {
         if (binaryName != null && DecafNames.unsupportedLookup(binaryName)) {
             throw Bridge.refuse("Mixin service findClass " + binaryName);
         }
-        if (args.length == 2) return loader.loadClass(binaryName);
-        Class<?> type = Class.forName(binaryName, false, loader);
-        return (boolean) args[2] && type.getClassLoader() == loader ? Class.forName(binaryName, true, loader) : type;
+        Class<?> type = args.length == 2 ? loader.loadClass(binaryName) : Class.forName(binaryName, false, loader);
+        if (Boundary.exposesStandardSystemProperty(type)) return Boundary.counted(owner, "findClass", desc, Class.class);
+        return args.length == 3 && (boolean) args[2] && type.getClassLoader() == loader
+                ? Class.forName(binaryName, true, loader) : type;
     }
 
     private static Object resource(String name, Object[] args) {
@@ -618,6 +606,15 @@ final class Models {
     private static final class ResourceStream extends ByteArrayInputStream {
         ResourceStream(byte[] bytes) { super(bytes); }
         @Override public void close() { pos = count; }
+    }
+
+    /**
+     * Whether {@code value} is a read-only jar-resource stream opened by Decaf: either a
+     * {@link ResourceStream} from {@code Class}/{@code ClassLoader#getResourceAsStream} or a
+     * {@code Files.newInputStream} stream opened over a {@link JarRoots} mod archive.
+     */
+    static boolean isJarResourceStream(Object value) {
+        return value instanceof ResourceStream || JarRoots.ownsInputStream(value);
     }
 
     static boolean isLocalModel(Object receiver) {

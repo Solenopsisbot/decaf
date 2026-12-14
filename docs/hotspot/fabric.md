@@ -187,6 +187,12 @@ An oracle over the real loader shows, for a jar mod (`tests/roots/expected.txt`)
 - only `Path#toUri` (`jar:file:///<archive path>!/...`) and the file system's `toString` (the archive path) show where the
   jar lies.
 
+**Loader object lifetime.** Fabric Loader 0.20.1 holds strong references to its game and config paths.
+The bridge pins those Java objects on first return from `getGameDir` and `getConfigDir` for the session.
+API and legacy calls share each object. The cached mapping resolver also stays pinned once materialized.
+A fresh legacy File from `getGameDirectory` or `getConfigDirectory` and an independent Path with equal text
+remain collectible.
+
 **The presented install (realpack-r8).** Decaf tells mods the game is installed at `/horizon/game` (`getGameDir`, `user.dir`,
 the VFS), with mods in `/horizon/game/mods`. In that install the real loader would open a root jar at
 `/horizon/game/mods/<file>.jar` and a Jar-in-Jar mod at `/horizon/game/.fabric/processedMods/<id>-<version>-<hash>.jar`, and
@@ -295,7 +301,7 @@ Every channel that could hand a mod a host path for a mod jar:
 | `URLClassLoader#getURLs`, `#findResource` | counted (the `java/net` default) |
 | class loader `toString`, stack trace frames | no host path (the loader class and an identity hash; frames name classes and source files). The class loader's class name differs from real Fabric's `KnotClassLoader`, which predates this round |
 | the dispatch thread: `getName`, `threadId`/`getId`, `getStackTrace`, `toString` and concatenation, the context class loader | `getName` exact (`"main"`) on a server-role launch, counted on a client (`"Render thread"` in MC 26.3) and wherever the side is unknown. `threadId`, `getId`, `Thread#getStackTrace` and `toString` (directly or through a concatenation or `String.valueOf`) are counted on every kind: an attached thread's id and Decaf's frames under the entrypoint differ from real Java. The context class loader is exact: the loader that defines mod classes, as Knot's is. `Throwable#getStackTrace` and `StackWalker` stay residue, like the frames above |
-| `getGameDir`, `getConfigDir`, `getModsDir` | the `/horizon` texts above |
+| `getGameDir`, `getConfigDir`, legacy `getModsDirectory` | the `/horizon` texts above. The legacy method returns a File. |
 
 The thread string guards inspect at most 64 arguments in a guarded formatter array.
 Larger arrays count and refuse before formatting. This limit also applies when the
@@ -355,6 +361,77 @@ must be counted, alone, since the first counted call makes later file calls coun
 time and attribute calls (the counts must be equal, with three `getLastModifiedTime` among them). They are two launches
 because a counted `FileTime` cannot be a placeholder: it is a refusal, and the report keeps the entrypoint's first one. `a_second_launch_in_the_jvm_reads_its_own_jar` plays two launches' resets in one JVM
 around a jar replaced in between, and expects the new bytes and the old file system closed.
+
+### Class tweakers
+
+Knot applies every selected mod's access widener or class tweaker (`fabric.mod.json` `accessWidener`, either header) to the game classes as it loads them: `FabricLoaderImpl.loadClassTweakers` reads the files, and `ClassTweakerImpl` chains the access-widener, interface-injection and enum-extension visitors. Decaf's game classes are the shim surface. Its builder applies Fabric API's own tweakers ([shims.md](shims.md)), and a pack mod's only when it is passed with `--fabric-pack`. The shared surface therefore keeps vanilla access for every other mod's rows. Jade widens the private `GameRules.registerInteger`. On the shared surface the call raises `IllegalAccessError`. Real Fabric never hits that error, and a mod that catches it would run clean on a wrong answer.
+
+Since realpack-r22, `decaf.rt.sandbox.Tweaks` reads the selected jars' tweakers in the `official` namespace. Fabric Loader 0.20.1 accepts four formats, each adding to the previous one.
+
+| Header | Added syntax |
+|---|---|
+| `accessWidener v1` | Access rows for classes, fields and methods |
+| `accessWidener v2` | Optional `transitive-` prefix, with no change in runtime behavior |
+| `classTweaker v1` | `inject-interface <class> <interface>` |
+| `classTweaker v2` | `extend-enum <class> <constant>` |
+
+Access kinds are case insensitive. Access rows use slash-separated class names. The reader strips `#` comments and rejects leading whitespace. Only `accessWidener v1` trims a line containing a comment and splits on general whitespace. Later formats split on spaces and tabs. A malformed file stops startup with the mod, path and line in the diagnostic. Each Fabric loader owns its table and includes its digest in the rewrite cache context. Plain loaders always have an empty table, even after a Fabric launch in the same JVM.
+
+After Mixin weaves a class, the planner drops its old shape and rebuilds the injection index on demand. The persistent rewrite cache identifies the selected mixins independently of class load order. A tweaker lookup that reads a selected target can see different declarations before and after its weave, so the loader keeps that rewrite out of the persistent cache. Other rewrites remain eligible.
+
+`TweakSites` plans each site of a mod class that the JVM would fail on the surface but that runs on Fabric because some row changes the game class. It works from the shim's real flags, so a row the surface already carries plans nothing:
+- **Widened member.** A call or field access that the mod's class may not make under the member's vanilla access, and that an `accessible` or `extendable` row widens, is counted: `owner#name desc`, answered as any counted call is. A constructor is refused. For a protected field, a subclass can still use `super.field` on itself. A foreign receiver requires widened access (JVMS 4.10.1.8). A null instance receiver throws before counting.
+- **Mutable field.** A write to a final field that a `mutable` row opens is counted.
+- **Opened class.** An `accessible` method or field also opens its owner. An `extendable` method makes its owner extendable. A `mutable` field alone leaves the owner unchanged. Calls and field accesses through an opened class count only when the widened member is usable. A reference to the class itself refuses on `new`, a cast or a class constant.
+- **Opened definition.** A mod class Java cannot define is refused before it is defined: it extends a final or non-public game class, or overrides a final game method, and a row opens that class or method.
+- **Injected interface.** A call that resolves only through an injected interface's method is counted. For a call through a class, Decaf compares the most specific interface declarations before and after injection. An injected default can implement an abstract JDK method or replace an inherited default. An unchanged default or class implementation runs normally. When the original class-owned call resolves and the owner is accessible, the receiver can still provide an override of that exact descriptor. If a tweaker must open the owner, a null receiver still throws before counting. A non-null call counts even with a receiver override. If reflection cannot establish that override because a type is unavailable, the call counts conservatively. Calls, casts and `instanceof` through that interface or its parents, including JDK ancestors, refuse a game object missing the interface. `Class.isInstance`, `Class.cast` and `Class.isAssignableFrom` use the calling loader's index at execution time. Arrays are checked by their actual component type at matching dimensions. Nulls, real implementations and unrelated inputs continue through the ordinary sandbox, placeholder and carrier checks.
+- **Extended enum.** Loader 0.20.1's visitor adds a public static final enum field. On the A/B fixture that field defaults to null, `values()` still returns A and B and `valueOf("C")` throws. The visitor alone does not initialize C. When the surface lacks the declared field, Decaf counts direct access and refuses reflective lookup of that field or enumeration of the affected fields. It conservatively counts generated `values()` and `valueOf(String)` and refuses `Class.getEnumConstants()` and `Enum.valueOf(Class, String)` on that enum. On a constant-specific subclass, public field lookup includes inherited fields. A public declaration on the subclass hides the same name for `getField`, while `getFields` includes both fields. Declared-field queries stay local. Other names, overloads and already extended enums keep their ordinary behavior.
+- **Method handle.** A method-handle constant that would need any of the above is refused, since a handle cannot be counted in place.
+
+A site that no row changes is left alone. Real Fabric fails it the same way.
+
+For a field read, the diagnostic key uses `owner#name:descriptor`. The leading colon in the descriptor passed to the host prevents it from identifying a reference return. `Tweaks` therefore uses the call site's return type to request a placeholder after counting the read. If the type cannot carry a placeholder, as with a string, enum or array, the call refuses at return. The placeholder uses the ordinary call policy, which can also refuse a concrete game type that only the shim policy could carry. A write has a void result even for a reference field.
+
+`tests/class_tweakers.rs` generates the facts and shim jar together with `ShimGen --full`. It keeps the small fixture bodies for `Entity` and `Item` so constructor and method stubs cannot mask a spurious count. The main scenarios run with and without the tweaker. A separate probe uses the pinned Loader reader to accept the v2 fixture, reject its v1 counterpart and check implicit owner changes. It defines the visitor's output for the original Item and Mode classes in a child loader. The separate compiled API fixture initializes all three enum constants for the already-open control. The tests check the counted members, the total number of calls and the specific failure, if any. In particular:
+
+- The plain final-field write fails with `IllegalAccessError`. The tweaked write counts once. A separate readback goes through the generated getter and adds its own count.
+- The invalid protected receiver lives in a different subclass from the legal `this` and `super` calls. Both legal calls must increment the fixture counter on both runs.
+- The plain enum has exactly `A` and `B`, and reading `C` fails with `NoSuchFieldError`. With the extension, `A` and `B` remain usable. Reading `C` or calling `values()` counts and refuses the unsupported result.
+
+Over the settled 198, 84 mods ship a tweaker, 10,459 rows in all, every one in `official`. By kind:
+
+| Kind | Rows |
+|---|---:|
+| `mutable field` | 4,231 |
+| `transitive-accessible method` | 2,861 |
+| `accessible field` | 1,122 |
+| `transitive-accessible field` | 642 |
+| `accessible method` | 510 |
+| `inject-interface`, both forms | 453 |
+| `accessible class` | 390 |
+| `transitive-accessible class` | 87 |
+| `extendable method` | 78 |
+| `transitive-extendable method` | 47 |
+| `extendable class` | 29 |
+| `transitive-mutable field` | 7 |
+| `extend-enum` (farmers-delight-refabricated) | 2 |
+
+The largest files by row count:
+
+| Mod | Rows |
+|---|---:|
+| supermartijn642s-core-lib | 4,136 |
+| distanthorizons | 2,029 |
+| fabric-api, nested modules included | 1,001 |
+| puzzles-lib | 821 |
+| sodium | 466 |
+| architectury-api | 235 |
+| advanced-loot-info | 177 |
+| c2me-fabric | 101 |
+| fusion-connected-textures | 99 |
+| jade | 89 |
+
+Applying the rows to the surface, so that the widened member behaves as on Fabric, is the next step. One route is a pack-specific surface built with every selected mod's `--fabric-pack`.
 
 ## Per-jar comparison
 

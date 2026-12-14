@@ -3,6 +3,8 @@ package decaf.rt;
 import static java.lang.constant.ConstantDescs.*;
 
 import decaf.rt.sandbox.ClassInputs;
+import decaf.rt.sandbox.Tweaks;
+import decaf.rt.sandbox.TweakSites;
 import decaf.rt.sandbox.Boundary;
 import decaf.rt.sandbox.ModThreads;
 import decaf.rt.sandbox.Rewrite;
@@ -74,6 +76,11 @@ import java.util.ServiceLoader;
  * concatenation, records, switch-on-strings.
  */
 public class ModClassLoader extends URLClassLoader {
+    // No reference back to the loader or the overlay. A prepared launch closes its
+    // bridge before returning, while this loader and its initialized classes can live on.
+    public final decaf.rt.sandbox.SystemProperties.PropertyHistory propertyHistory =
+            new decaf.rt.sandbox.SystemProperties.PropertyHistory();
+
     /** Shim classes: internal name to {interface?}. */
     private final Map<String, Boolean> shims;
     /** Shim enum constants: {@code owner.name}; real fields, never rewritten. */
@@ -89,6 +96,11 @@ public class ModClassLoader extends URLClassLoader {
 
     private final ClassInputs inputs = new ClassInputs(this::getResource, this::openResource);
     private final Rewrite sandbox = new Rewrite(inputs);
+    /**
+     * Realpack-r22: sites the pack's class tweakers make run on Fabric but that would throw on
+     * the vanilla-flagged shim surface (docs/hotspot/fabric.md, "Class tweakers").
+     */
+    private final TweakSites tweaks;
     private final RewriteCache rewriteCache;
     private final ClassFile plainClassFile = ClassFile.of();
     private final java.util.concurrent.ConcurrentHashMap<ClassDesc, ClassHierarchyResolver.ClassHierarchyInfo> hierarchyCache =
@@ -158,15 +170,17 @@ public class ModClassLoader extends URLClassLoader {
     }
 
     public ModClassLoader(String[] jars, String facts, ClassLoader parent) throws IOException {
-        this(jars, facts, parent, "");
+        this(jars, facts, parent, "", Tweaks.Table.EMPTY);
     }
 
     /**
      * @param cacheContext H7: the weave context ({@code decaf.rt.mixin.Weaving#context}), which
      *     names the rewrite cache file alongside the jars and facts; empty without a weave
      */
-    protected ModClassLoader(String[] jars, String facts, ClassLoader parent, String cacheContext) throws IOException {
+    protected ModClassLoader(String[] jars, String facts, ClassLoader parent, String cacheContext,
+            Tweaks.Table table) throws IOException {
         super(urls(jars), parent);
+        tweaks = new TweakSites(inputs, this::isShim, table);
         // H9 (docs/hotspot/scale.md): the constructor's own time, rewrite-cache jar scans and the
         // facts parse, is the LOADER phase.
         Scale.begin();
@@ -424,6 +438,7 @@ public class ModClassLoader extends URLClassLoader {
             byte[] rawGen = generateClass(name);
             if (rawGen == null) throw new ClassNotFoundException(name);
             byte[] generated = timedTransform(rawGen);
+            refuseUntweakedDefinition(generated);
             return timedDefine(name, generated, generated != rawGen);
         }
         byte[] bytes;
@@ -463,6 +478,7 @@ public class ModClassLoader extends URLClassLoader {
             key += "\nmixin " + ClassInputs.digest(woven);
             // H7: H6's hierarchy queries read the woven class, mixin-added supertypes included.
             inputs.woven(internal, woven);
+            tweaks.woven(internal);
             sandbox.woven(internal);
             if (fullFields != null) fullFields.woven(internal);
             hierarchyCache.remove(ClassDesc.ofInternalName(internal));
@@ -474,11 +490,22 @@ public class ModClassLoader extends URLClassLoader {
             Scale.end(Scale.REWRITE);
         }
         recordTransformNanos(System.nanoTime() - t0);
+        refuseUntweakedDefinition(bytes);
         Class<?> defined = timedDefine(name, bytes, bytes != woven);
         // Stage 1 (M13'): define-time class -> root mod owner mapping without CodeSource.
         ModThreads.recordClassOwner(defined, url.toString());
         if (merged != null && !merged.isEmpty()) ModThreads.recordMergedOwners(defined, merged);
         return defined;
+    }
+
+    /**
+     * Realpack-r22: a mod class Java would refuse to define here (it extends a final game class,
+     * say) but Fabric defines, because a class tweaker opens the game class. Refused by name
+     * instead of an uncounted IncompatibleClassChangeError.
+     */
+    private void refuseUntweakedDefinition(byte[] bytes) {
+        String why = tweaks.refusedDefinition(bytes);
+        if (why != null) throw Bridge.refuse(why);
     }
 
     /** H9: {@link #transform(byte[])} as the REWRITE phase. */
@@ -491,7 +518,14 @@ public class ModClassLoader extends URLClassLoader {
         }
     }
 
-    /** H9: {@code defineClass} as the DEFINE phase; superclasses it loads are charged to their own phases. */
+    /**
+     * H9: {@code defineClass} as the DEFINE phase; superclasses it loads are charged to their own
+     * phases. HotSpot verifies bytecode at link time rather than at define time, so the real
+     * pre-Java-7 verification guard is {@code cf.verify(out)} in {@link #transform}; catching
+     * {@code ClassFormatError} / {@code VerifyError} here turns define-time format/verification
+     * failures on rewritten bytecode (for example a v51 non-static {@code <clinit>}) into a
+     * recorded refusal.
+     */
     private Class<?> timedDefine(String name, byte[] bytes, boolean rewritten) {
         Scale.begin();
         try {
@@ -580,7 +614,7 @@ public class ModClassLoader extends URLClassLoader {
         }
         // Cache even a pass-through decision. Otherwise warm startup must classify
         // all of the ordinary classes again.
-        cache.store(key, dependencies, bytes, rewritten);
+        if (tweaks.canStore(dependencies)) cache.store(key, dependencies, bytes, rewritten);
         return rewritten;
     }
 
@@ -592,6 +626,7 @@ public class ModClassLoader extends URLClassLoader {
     public void releaseStartupCaches() {
         rewriteCache.releaseMemory();
         sandbox.clearTransientCaches();
+        tweaks.clearTransientCaches();
         inputs.clearTransientCaches();
         if (fullFields != null) fullFields.clearTransientCaches();
         hierarchyCache.clear();
@@ -691,7 +726,7 @@ public class ModClassLoader extends URLClassLoader {
 
     private byte[] rewriteClass(byte[] bytes) {
         ClassModel cm = plainClassFile.parse(bytes);
-        sandbox.validate(cm);
+        sandbox.validate(cm, bytes);
         Set<String> methods = rewrittenMethods(cm);
         if (methods.isEmpty()) return bytes;
         recordTransformed();
@@ -956,6 +991,7 @@ public class ModClassLoader extends URLClassLoader {
 
     protected Set<String> rewrittenMethods(ClassModel cm) {
         Set<String> methods = null;
+        String caller = cm.thisClass().asInternalName();
         for (MethodModel mm : cm.methods()) {
             var opt = mm.code();
             if (opt.isEmpty()) continue;
@@ -967,7 +1003,8 @@ public class ModClassLoader extends URLClassLoader {
                             || e instanceof InvokeDynamicInstruction idi && (isLambda(idi) || sandbox.needsInvokeDynamic(idi))
                             || e instanceof InvokeInstruction call
                                 && (fullFields != null && fullFields.routedOwner(call) != null || sandbox.needsInvoke(call))
-                            || e instanceof FieldInstruction fi && rewritesField(fi)) {
+                            || e instanceof FieldInstruction fi && rewritesField(fi)
+                            || tweakPlan(caller, e) != null) {
                         found = true;
                         break;
                     }
@@ -1008,6 +1045,11 @@ public class ModClassLoader extends URLClassLoader {
         return fullFields != null ? fullFields.isShim(name) : shims.containsKey(name);
     }
 
+    /** A Class query learns its target at execution time. Use the calling mod's own index. */
+    public final String missingInjection(String iface) {
+        return tweaks.missingInjection(iface);
+    }
+
     public <T> ServiceLoader<T> localServices(Class<T> service) {
         return ServiceLoader.load(service, serviceResources);
     }
@@ -1020,6 +1062,15 @@ public class ModClassLoader extends URLClassLoader {
             return false;
         }
         return shims.containsKey(owner) && !enumConstants.contains(owner + "." + fi.name().stringValue());
+    }
+
+    /**
+     * Realpack-r22: {@link decaf.rt.sandbox.TweakSites#plan}. A field access the shim routes
+     * through its generated accessor ({@link ShimFields#resolve}) is planned the same way: the
+     * accessor has the field's own access flags, so it fails where the field would.
+     */
+    private decaf.rt.sandbox.TweakSites.Plan tweakPlan(String caller, CodeElement e) {
+        return tweaks.mayPlan(e) ? tweaks.plan(caller, e) : null;
     }
 
     static boolean isLambda(InvokeDynamicInstruction idi) {
@@ -1053,6 +1104,19 @@ public class ModClassLoader extends URLClassLoader {
         // A refused constructor can make a local slot unreachable. Keep line numbers.
         if (coe instanceof java.lang.classfile.instruction.LocalVariable ||
                 coe instanceof java.lang.classfile.instruction.LocalVariableType) return;
+        // Realpack-r22: a site a class tweaker makes run on Fabric is counted or refused here,
+        // before any other rewrite of it.
+        var tweak = tweakPlan(source.substring(0, source.lastIndexOf('#')), coe);
+        if (tweak != null) {
+            decaf.rt.sandbox.TweakSites.emit(cob, coe, tweak,
+                    () -> rewriteOrdinary(cob, coe, source, siteOffset, sandboxPass));
+            return;
+        }
+        rewriteOrdinary(cob, coe, source, siteOffset, sandboxPass);
+    }
+
+    private void rewriteOrdinary(CodeBuilder cob, CodeElement coe, String source, int siteOffset,
+            Rewrite.Pass sandboxPass) {
         if (sandbox.rewrite(cob, coe)) return;
         if (coe instanceof InvokeInstruction call && fullFields != null) {
             String symbolic = fullFields.routedOwner(call);

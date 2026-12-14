@@ -136,8 +136,13 @@ public final class PolicyProbe {
         counted(enc, "detectedCharset", "()Ljava/nio/charset/Charset;");
         counted(dec, "canEncode", "(C)Z");
         counted(cs, "canEncode", "(C)Z");
-        counted(cs, "forName", "(Ljava/lang/String;)Ljava/nio/charset/Charset;");
-        counted(cs, "forName", "(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/nio/charset/Charset;");
+        if (Policy.direct(cs, "forName", "(Ljava/lang/String;)Ljava/nio/charset/Charset;") != Policy.Action.GUARD) {
+            throw new AssertionError(cs + "#forName(String)");
+        }
+        if (Policy.direct(cs, "forName", "(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/nio/charset/Charset;")
+                != Policy.Action.GUARD) {
+            throw new AssertionError(cs + "#forName(String, Charset)");
+        }
         counted(cs, "isSupported", "(Ljava/lang/String;)Z");
         counted(cs, "availableCharsets", "()Ljava/util/SortedMap;");
         counted(cs, "encode", "(Ljava/lang/String;)Ljava/nio/ByteBuffer;");
@@ -161,6 +166,19 @@ public final class PolicyProbe {
         if (Policy.direct(cs, "defaultCharset", "()Ljava/nio/charset/Charset;") != Policy.Action.MODEL) {
             throw new AssertionError(cs + "#defaultCharset");
         }
+        if (Policy.direct("java/lang/reflect/Proxy", "getInvocationHandler",
+                "(Ljava/lang/Object;)Ljava/lang/reflect/InvocationHandler;") != Policy.Action.GUARD) {
+            throw new AssertionError("Proxy#getInvocationHandler");
+        }
+        if (Policy.direct("java/lang/Runtime", "maxMemory", "()J") != Policy.Action.MODEL
+                || Policy.direct("java/lang/Runtime", "freeMemory", "()J") != Policy.Action.MODEL
+                || Policy.direct("java/lang/Runtime", "totalMemory", "()J") != Policy.Action.MODEL) {
+            throw new AssertionError("Runtime#maxMemory/freeMemory/totalMemory");
+        }
+        counted("java/lang/management/ManagementFactory", "getMemoryMXBean", "()Ljava/lang/management/MemoryMXBean;");
+        counted("java/lang/management/MemoryMXBean", "getHeapMemoryUsage", "()Ljava/lang/management/MemoryUsage;");
+        counted("java/lang/management/OperatingSystemMXBean", "getAvailableProcessors", "()I");
+        counted("com/sun/management/OperatingSystemMXBean", "getTotalMemorySize", "()J");
     }
 
     private static void counted(String owner, String name, String desc) {
