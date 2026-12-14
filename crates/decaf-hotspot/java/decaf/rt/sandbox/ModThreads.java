@@ -94,9 +94,6 @@ public final class ModThreads {
             long sessionId, String[] modIds, String owner, String name, String desc,
             boolean fileInert);
 
-    private static native void recordAttributedRefusalNative(
-            long sessionId, String[] modIds, String stage, String threadName, String reason);
-
     private static native void setTeardownInProgressNative(long sessionId, boolean inProgress);
 
     private static native void markJvmPoisonedNative(String reason);
@@ -115,7 +112,7 @@ public final class ModThreads {
 
     private static final int DEFAULT_MAX_MOD_THREADS = 64;
     private static final int HARD_SAFETY_FUSE_WORKERS = 512;
-    private static final long START_BUDGET_NANOS = TimeUnit.MILLISECONDS.toNanos(1_000);
+    private static final long DEFAULT_DRAIN_NANOS = TimeUnit.MILLISECONDS.toNanos(1_000);
     private static final long DRAIN_POLL_MS = 2L;
     private static final long DEFAULT_NATIVE_DRAIN_MS = 250L;
 
@@ -1255,7 +1252,7 @@ public final class ModThreads {
 
     // ---- File-inert count helpers (M19) -----------------------------------------------------
 
-    private static void countThreadProtocol(String owner, String name, String desc) {
+    static void countThreadProtocol(String owner, String name, String desc) {
         if (!isSessionActiveNative()) {
             TaskFrame frame = JAVA_TASK_WINDOWS.get().peek();
             if (frame != null) {
@@ -1272,6 +1269,14 @@ public final class ModThreads {
                         tag.sessionId, tag.origin.modIdsArray(), owner, name, desc, true);
                 return;
             }
+        }
+        // These same member keys can also mean InlineExecutor skipped callbacks.
+        // Only this supervision path knows the callbacks were not omitted.
+        if (owner.equals("java/util/concurrent/ExecutorService")
+                && (name.equals("invokeAny") || name.equals("invokeAll"))) {
+            recordAttributedCountNative(currentSessionId, resolveOrigin(null).modIdsArray(),
+                    owner, name, desc, true);
+            return;
         }
         Boundary.count(owner, name, desc, Boundary.OTHER);
     }
@@ -1323,7 +1328,7 @@ public final class ModThreads {
 
     // ---- Wrapper UEH & worker binding (m1, B2'b) --------------------------------------------
 
-    private static Thread.UncaughtExceptionHandler makeWorkerUeh(ThreadTag tag) {
+    private static Thread.UncaughtExceptionHandler makeWorkerUeh() {
         return (t, e) -> {
             // Refused logs at construction. Rethrowing it is not another event.
             if (e instanceof Refused) return;
@@ -1427,7 +1432,7 @@ public final class ModThreads {
                         ownerPool.workers.put(t, Boolean.TRUE);
                     }
                 }
-                t.setUncaughtExceptionHandler(makeWorkerUeh(tag));
+                t.setUncaughtExceptionHandler(makeWorkerUeh());
                 if (t.getState() == Thread.State.NEW) {
                     t.setDaemon(true);
                 }
@@ -1484,7 +1489,7 @@ public final class ModThreads {
                         holder[0].workers.put(w, Boolean.TRUE);
                     }
                 }
-                w.setUncaughtExceptionHandler(makeWorkerUeh(tag));
+                w.setUncaughtExceptionHandler(makeWorkerUeh());
                 w.setDaemon(true);
                 return w;
             };
@@ -1574,13 +1579,14 @@ public final class ModThreads {
     }
 
     private static TrackedTask newTrackedTask(
-            Origin origin, List<Upstream> upstreams, boolean observesUpstreams) {
+            Origin origin, List<Upstream> upstreams, boolean observesUpstreams, boolean hasBody) {
         requireOrigin(origin);
         long taskId = NEXT_TASK_ID.getAndIncrement();
         TrackedTask task = new TrackedTask(currentSessionId, taskId, origin, upstreams, observesUpstreams);
         inheritObservations(taskContextId(taskId));
         synchronized (STATE_LOCK) {
             checkAccepting();
+            task.started.set(hasBody);
             SESSION_TASKS.add(task);
         }
         return task;
@@ -1589,7 +1595,7 @@ public final class ModThreads {
     private static void registerFutureTask(Object future, TrackedTask task) {
         if (future == null || task == null) return;
         synchronized (STATE_LOCK) {
-            FUTURE_TASKS.put(future, task);
+            if (task.sessionId == currentSessionId) FUTURE_TASKS.put(future, task);
         }
     }
 
@@ -1692,7 +1698,7 @@ public final class ModThreads {
      *   <li>Set the grace-free JVM poison gate if any thread/pool failed quiescence or was unjoined.</li>
      * </ol>
      */
-    public static String finishWindow() {
+    public static String finishWindow(long remainingNanos) {
         long sid = currentSessionId;
         List<SupervisedThread> threads;
         List<SupervisedPool> pools;
@@ -1700,7 +1706,10 @@ public final class ModThreads {
         List<TrackedScheduledTask> scheduled;
         synchronized (STATE_LOCK) {
             accepting = false;
-            closeDeadline = System.nanoTime() + START_BUDGET_NANOS;
+            // The embedder passes remaining time, never a fresh budget for each
+            // worker or phase. Standalone fixtures and CLI have no outer deadline.
+            closeDeadline = System.nanoTime()
+                    + (remainingNanos < 0 ? DEFAULT_DRAIN_NANOS : remainingNanos);
             threads = List.copyOf(SESSION_THREADS);
             pools = List.copyOf(SESSION_POOLS);
             tasks = List.copyOf(SESSION_TASKS);
@@ -1738,9 +1747,11 @@ public final class ModThreads {
             }
         }
 
+        Set<SupervisedPool> unjoined = new HashSet<>();
         for (TrackedTask task : tasks) {
             if (task.rawThread != null || task.rejected || !task.started.get()
                     || task.completedObserved.get()) continue;
+            if (task.pool != null) unjoined.add(task.pool);
             // The submitter owns this missing join, even if another mod created the pool.
             recordAttributedCountNative(sid, task.origin.modIdsArray(), "hotspot",
                     "mod thread not joined", "()V", true);
@@ -1748,8 +1759,7 @@ public final class ModThreads {
         }
         for (SupervisedPool pool : pools) {
             boolean idle = poolWorkersSettled(pool);
-            pool.quiescent = idle && tasks.stream().noneMatch(t -> t.pool == pool
-                    && !t.rejected && !t.completedObserved.get());
+            pool.quiescent = idle && !unjoined.contains(pool);
             if (!idle) {
                 recordAttributedCountNative(sid, pool.origin.modIdsArray(), "hotspot",
                         "mod thread outlived session", "()V", true);
@@ -1775,7 +1785,7 @@ public final class ModThreads {
         for (SupervisedThread thread : threads) if (thread.thread.isAlive()) return false;
         for (TrackedTask t : tasks) {
             if (t.rawThread == null && t.started.get() && !t.rejected
-                    && !t.completedObserved.get() && t.outcome.get() == null) return false;
+                    && !t.completedObserved.get() && t.epilogueDone.getCount() != 0) return false;
         }
         for (SupervisedPool pool : pools) if (!poolWorkersSettled(pool)) return false;
         return true;
@@ -1888,6 +1898,9 @@ public final class ModThreads {
         FUTURE_TASKS.clear();
         THREAD_RECORDS.clear();
         LATCH_TASKS.clear();
+        COMMON_POOL_WORKERS.clear();
+        registerJarOwners(null, null);
+        clearPluginMods();
         MOD_UEH.clear();
         EXPLICIT_NAME.clear();
         LOGICAL_DAEMON.clear();
@@ -1922,8 +1935,7 @@ public final class ModThreads {
         long sid = currentSessionId;
         long threadKey = NEXT_THREAD_KEY.getAndIncrement();
         ThreadTag tag = new ThreadTag(sid, threadKey, origin);
-        TrackedTask task = newTrackedTask(origin, List.of(), false);
-        task.started.set(true);
+        TrackedTask task = newTrackedTask(origin, List.of(), false, true);
         task.rawThreadKey = threadKey;
         Set<Long> inherited = CONTEXT_OBSERVED_FUTURES.remove(taskContextId(task.taskId));
         if (inherited != null) CONTEXT_OBSERVED_FUTURES.put(threadKey, inherited);
@@ -1951,7 +1963,7 @@ public final class ModThreads {
             SESSION_THREADS.add(st);
             THREAD_RECORDS.put(t, st);
         }
-        t.setUncaughtExceptionHandler(makeWorkerUeh(tag));
+        t.setUncaughtExceptionHandler(makeWorkerUeh());
         t.setDaemon(true);
         t.start();
         return t;
@@ -2000,8 +2012,20 @@ public final class ModThreads {
         return tpe;
     }
 
+    private static void rollbackSubmission(TrackedTask task) {
+        // An unusual executor may run the command and then throw. Only rollback a
+        // registration that has not entered its body. A retained command cannot
+        // run the body after losing this CAS.
+        if (task.body.compareAndSet(Body.REGISTERED, Body.SKIPPED)) {
+            task.rejected = true;
+            task.epilogueDone.countDown();
+            synchronized (STATE_LOCK) { SESSION_TASKS.remove(task); }
+            CONTEXT_OBSERVED_FUTURES.remove(taskContextId(task.taskId));
+        }
+    }
+
     private static TrackedTask beginSubmission(Origin origin, SupervisedPool pool) {
-        TrackedTask task = newTrackedTask(origin, List.of(), false);
+        TrackedTask task = newTrackedTask(origin, List.of(), false, false);
         synchronized (STATE_LOCK) {
             checkAccepting();
             admissions++;
@@ -2029,7 +2053,7 @@ public final class ModThreads {
             registerFutureTask(future, task);
             return future;
         } catch (RuntimeException | Error failure) {
-            task.rejected = true;
+            rollbackSubmission(task);
             throw failure;
         } finally {
             synchronized (STATE_LOCK) { admissions--; }
@@ -2064,7 +2088,7 @@ public final class ModThreads {
             registerFutureTask(cf, task);
             return cf;
         } catch (RuntimeException | Error failure) {
-            task.rejected = true;
+            rollbackSubmission(task);
             throw failure;
         } finally {
             synchronized (STATE_LOCK) { admissions--; }
@@ -2092,8 +2116,7 @@ public final class ModThreads {
                 "(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;");
         Origin origin = resolveOrigin(constructingClass);
         TrackedTask task = newTrackedTask(
-                origin, upTask == null ? List.of() : List.of(new Upstream(upstream, upTask)), true);
-        task.started.set(true);
+                origin, upTask == null ? List.of() : List.of(new Upstream(upstream, upTask)), true, true);
         CompletableFuture<U> dep = upstream.thenApply(
                 value -> supplyInTaskWindow(task, () -> fn.apply(value)));
         registerFutureTask(dep, task);
@@ -2110,8 +2133,7 @@ public final class ModThreads {
                 "(Ljava/util/function/Consumer;)Ljava/util/concurrent/CompletableFuture;");
         Origin origin = resolveOrigin(constructingClass);
         TrackedTask task = newTrackedTask(
-                origin, upTask == null ? List.of() : List.of(new Upstream(upstream, upTask)), true);
-        task.started.set(true);
+                origin, upTask == null ? List.of() : List.of(new Upstream(upstream, upTask)), true, true);
         CompletableFuture<Void> dep = upstream.thenAccept(
                 value -> runInTaskWindow(task, () -> action.accept(value)));
         registerFutureTask(dep, task);
@@ -2126,7 +2148,7 @@ public final class ModThreads {
             TrackedTask t = lookupFutureTask(cf);
             if (t != null) ups.add(new Upstream(cf, t));
         }
-        TrackedTask allTask = newTrackedTask(resolveOrigin(null), ups, true);
+        TrackedTask allTask = newTrackedTask(resolveOrigin(null), ups, true, false);
         CompletableFuture<Void> combined = CompletableFuture.allOf(cfs);
         registerFutureTask(combined, allTask);
         return combined;
@@ -2138,7 +2160,7 @@ public final class ModThreads {
         countThreadProtocol(
                 "java/util/concurrent/CompletableFuture", "anyOf",
                 "([Ljava/util/concurrent/CompletableFuture;)Ljava/util/concurrent/CompletableFuture;");
-        TrackedTask anyTask = newTrackedTask(resolveOrigin(null), List.of(), false);
+        TrackedTask anyTask = newTrackedTask(resolveOrigin(null), List.of(), false, false);
         CompletableFuture<Object> combined = CompletableFuture.anyOf(cfs);
         registerFutureTask(combined, anyTask);
         return combined;

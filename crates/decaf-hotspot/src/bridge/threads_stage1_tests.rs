@@ -543,6 +543,9 @@ public final class Stage1Probe {
         check((boolean) mod.getMethod("independentMetadata").invoke(null),
                 "distinct equal threads shared metadata or called virtual methods");
         check(Counted.total() == beforeIdentity, "identity probe must be exact");
+        ModThreads.countThreadProtocol("java/util/concurrent/ExecutorService", "invokeAny",
+                "(Ljava/util/Collection;)Ljava/lang/Object;");
+        check(Counted.total() == beforeIdentity + 1, "protocol-only observation must count");
         // Exact dispatch identity (M23, m8, m18)
         check(!(boolean) mod.getMethod("dispatchIsDaemon").invoke(null), "dispatch isDaemon must be false");
         check("main".equals(mod.getMethod("dispatchName").invoke(null)), "dispatch getName must be main");
@@ -1750,6 +1753,7 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
         crate::sandbox::register(env)?;
         crate::mixin::register(env)?;
         let first = try_install(State::try_new(StdHost::new(), Facts::default())?)?;
+        let first_sid = active_session_id();
 
         let call_probe = |env: &mut jni::JNIEnv<'_>,
                           method: &str,
@@ -1797,6 +1801,34 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
         // permanently stops the original handle reaper.
         let _inst = try_install(State::try_new(StdHost::new(), Facts::default())?)?;
         let sid = active_session_id();
+        assert!(
+            ledger_for_session(first_sid).is_none(),
+            "clean ledger retained"
+        );
+        let worker = std::thread::spawn(move || {
+            assert!(super::bind_worker(
+                sid,
+                101,
+                vec![],
+                "main".into(),
+                "first".into()
+            ));
+            assert!(!super::bind_worker(
+                sid,
+                102,
+                vec![],
+                "main".into(),
+                "other".into()
+            ));
+            assert!(!super::enter_task_window(
+                first_sid,
+                1,
+                vec![],
+                "main".into(),
+                "stale".into()
+            ));
+        });
+        worker.join().unwrap();
         assert_eq!(check_handler(env, 0)?, "OK");
         let r1 = call_probe(
             env,

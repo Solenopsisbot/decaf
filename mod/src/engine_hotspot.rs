@@ -229,6 +229,7 @@ fn start_within(
         &config.facts,
         &config.resolver,
         game_version,
+        deadline,
     );
     let (mut owner, ready, started) = match launched {
         Ok(launched) => launched,
@@ -524,6 +525,7 @@ impl Owner {
         facts: &Path,
         resolver: &str,
         game_version: Option<&str>,
+        deadline: Instant,
     ) -> Result<(Self, Ready, Started), String> {
         let folder = private_folder()?;
         // A file name from `config/horizon_java/java-mods/` never names a path here.
@@ -533,6 +535,7 @@ impl Owner {
             return Err(format!("{}: {e}", jar.display()));
         }
         let launch = Launch {
+            deadline,
             jar,
             facts: facts.to_owned(),
             resolver: resolver.to_owned(),
@@ -609,6 +612,7 @@ impl Owner {
 
 /// The pack the owner thread starts.
 struct Launch {
+    deadline: Instant,
     jar: PathBuf,
     facts: PathBuf,
     resolver: String,
@@ -647,7 +651,7 @@ fn owner_main(
     // creation. A declined pack's JVM is destroyed here once this thread has detached; after a
     // failed attach or detach it is left running, as `serve` leaves it.
     let prepared = match select_and_prepare(&vm, &fabric) {
-        Ok(prepared) => prepared,
+        Ok(prepared) => prepared.with_start_deadline(launch.deadline),
         Err((reason, detached)) => {
             if detached {
                 // SAFETY: this thread is detached and made no JNI reference that outlives

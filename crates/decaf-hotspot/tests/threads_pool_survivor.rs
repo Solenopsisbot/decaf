@@ -32,6 +32,9 @@ public final class PoolSurvivor {
         try {
             var pool = ModThreads.newSupervisedPoolForTest(
                     1, 1, 1, TimeUnit.SECONDS, queue, null, null, "pool/Main");
+            // Isolate teardown failure from quiescence failure. No worker exists
+            // in this variant, so finish must succeed before drainTo blocks.
+            if (blockShutdown) return;
             worker = ModThreads.getForTest(ModThreads.submitForTest(pool, Thread::currentThread, "pool/Main"));
             if (!entered.await(2, TimeUnit.SECONDS)) throw new AssertionError("no user park");
         } finally {
@@ -41,8 +44,8 @@ public final class PoolSurvivor {
     public static boolean release(boolean blockShutdown) throws Exception {
         boolean invoked = shutdownEntered.await(2, TimeUnit.SECONDS);
         release.release(2);
-        worker.join(2000);
-        return invoked && !worker.isAlive();
+        if (worker != null) worker.join(2000);
+        return invoked && (worker == null || !worker.isAlive());
     }
 }"#;
 
@@ -52,7 +55,7 @@ fn user_queue_and_shutdown_callbacks_cannot_escape_close() {
         exercise(&mode);
         return;
     }
-    for mode in ["park", "shutdown"] {
+    for mode in ["park", "early", "shutdown"] {
         let status = std::process::Command::new("timeout")
             .args(["30s"])
             .arg(std::env::current_exe().unwrap())
@@ -85,11 +88,17 @@ fn exercise(mode: &str) {
         let args = [JValue::Bool(u8::from(shutdown))];
         let before = Instant::now();
         let result = s1::scope(&mut env, |env| {
-            let _installation = s1::try_install_empty()?;
+            let installation = s1::try_install_empty()?;
             sid = s1::active_session_id();
             env.call_static_method(class, "run", "(Z)V", &args)
                 .map_err(|_| s1::java_error(env))?;
+            installation.set_start_deadline(Instant::now() + Duration::from_millis(150));
             if shutdown {
+                assert!(s1::finish_window(env)?.is_none());
+                assert!(s1::jvm_poisoned().is_none());
+                return Ok(());
+            }
+            if mode == "early" {
                 // The wrapper must also supervise exits before explicit finish.
                 return Err("body failed".to_owned());
             }
@@ -97,13 +106,24 @@ fn exercise(mode: &str) {
             assert!(why.contains("pool worker failed"), "{why}");
             Ok(())
         });
-        assert_eq!(result.err().as_deref(), shutdown.then_some("body failed"));
+        if shutdown {
+            assert!(result.unwrap_err().contains("teardown supervision"));
+        } else {
+            assert_eq!(
+                result.err().as_deref(),
+                (mode == "early").then_some("body failed")
+            );
+        }
         assert!(before.elapsed() < Duration::from_secs(5));
         let events = s1::off_thread_counts_for(sid);
-        assert_eq!(events.len(), 1, "{events:?}");
-        assert_eq!(events[0].0, ["pool-owner"]);
-        assert!(events[0].1.contains("outlived session"));
-        assert_eq!(events[0].2, 1);
+        if shutdown {
+            assert!(events.is_empty(), "{events:?}");
+        } else {
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!(events[0].0, ["pool-owner"]);
+            assert!(events[0].1.contains("outlived session"));
+            assert_eq!(events[0].2, 1);
+        }
         assert!(s1::try_install_empty().is_err());
         assert!(
             env.call_static_method(class, "release", "(Z)Z", &args)

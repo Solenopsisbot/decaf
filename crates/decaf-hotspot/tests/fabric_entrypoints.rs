@@ -2449,3 +2449,91 @@ public class CountMixin {
         "{census}"
     );
 }
+
+/// Compile the trusted worker into this fixture's runtime. The mod jar itself has
+/// no access to supervision hooks. Exercise both launchers with identical inputs.
+#[test]
+fn worker_reporting_in_cli_and_fabric_start() {
+    use decaf_hotspot::embed::{FabricLaunch, start_fabric};
+    use decaf_hotspot::vm::{Vm, VmConfig};
+
+    let work = work("worker-report");
+    let rt = runtime(&work);
+    let entrypoints = include_str!("../java/decaf/rt/fabric/Entrypoints.java").replacen(
+        "        resetLaunchState();",
+        "        resetLaunchState();\n        decaf.rt.sandbox.WorkerReport.run();",
+        1,
+    );
+    let helper = r#"package decaf.rt.sandbox;
+import decaf.rt.Refused;
+public class WorkerReport {
+    public static void run() throws Exception {
+        System.setProperty("decaf.threads.test.hooks", "1");
+        ModThreads.pushDispatchOrigin("reportmod", "main");
+        try {
+            Thread worker = ModThreads.startForTest(() -> {
+                try { throw new Refused("worker-caught"); } catch (Refused ignored) {}
+                Boundary.count("java/lang/Thread", "getId", "()J", Boundary.OTHER);
+                throw Refused.alreadyCounted("diagnostic-only");
+            }, "report-worker", "r/Report");
+            ModThreads.joinForTest(worker);
+        } finally {
+            ModThreads.popDispatchOrigin();
+        }
+    }
+}"#;
+    javac(
+        &["--release", "25", "-cp", rt.classes.to_str().unwrap()],
+        &[
+            write(&work.0.join("Entrypoints.java"), &entrypoints),
+            write(&work.0.join("WorkerReport.java"), helper),
+        ],
+        &rt.classes,
+    );
+    let source = write(
+        &work.0.join("Report.java"),
+        "package r; public class Report { public static void run() {} }",
+    );
+    javac(&["--release", "25"], &[source], &rt.fixture);
+    let root = work.0.join("worker.jar");
+    fs::write(
+        &root,
+        jar(
+            json!({"schemaVersion":1,"id":"reportmod","version":"1","entrypoints":{"main":["r.Report::run"]}}),
+            vec![("r/Report.class", class(&rt.fixture, "r/Report.class"))],
+        ),
+    )
+    .unwrap();
+    let cli = launch(&rt, &[&root], "main", false);
+    let failures = ["mod-thread reportmod (main): worker-caught"];
+    assert_eq!(cli["failed"], json!(failures), "{cli}");
+    assert_eq!(cli["unknown_host_call_count"], 1, "{cli}");
+    assert_eq!(cli["bridge_refusals"], json!(["worker-caught"]), "{cli}");
+
+    let resolver = std::env::var("DECAF_FABRIC_RESOLVER_CP").unwrap();
+    let jars = [root.display().to_string()];
+    let launch = FabricLaunch {
+        jars: &jars,
+        kind: "main",
+        facts: rt.facts.to_str().unwrap(),
+        resolver: &resolver,
+        game_version: None,
+    };
+    let mut config = VmConfig::from_env(rt.classes.to_str().unwrap()).unwrap();
+    config.options.push("-Ddecaf.spike.facts=1".into());
+    config
+        .options
+        .push("--enable-native-access=ALL-UNNAMED".into());
+    let vm = Vm::create(&config).unwrap();
+    {
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all local refs are scoped to this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        let (result, _session) = start_fabric(&mut env, &launch).unwrap();
+        assert_eq!(result.failures, failures);
+        assert_eq!(result.bridge_counted, 1);
+        assert_eq!(result.host.unknown_host_call_count(), 2);
+    }
+    // SAFETY: detached, no live workers.
+    unsafe { vm.destroy() }.unwrap();
+}

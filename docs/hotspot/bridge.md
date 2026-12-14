@@ -10,7 +10,10 @@ One bridge session serves one JVM owner thread. The CLI's driver opens it with `
 
 ```rust
 let state = State::try_new(host, facts)?.with_routes(routes)?;
-bridge::scope(&mut env, state, |env| run_mods(env))?;
+bridge::scope(&mut env, |env| {
+    let _installation = bridge::try_install(state)?;
+    run_mods(env)
+})?;
 ```
 
 Three more entry points serve an embedder that drives Java itself, as H6's sandbox fixture does:
@@ -22,6 +25,31 @@ Three more entry points serve an embedder that drives Java itself, as H6's sandb
 `State::new` is for a route table known to be well formed. A table read from a file goes through `State::try_new`.
 
 The state's backend is reached as the state's own, so the loader, the sandbox and the parity report read `s.host`, `s.host_calls` and the rest unchanged.
+
+### Reinstalling on the same attachment
+
+Keep one `bridge::scope` open across sequential installations. Drop each
+`Installation` before calling `try_install` again, even after moving its host
+out with `close_with_host`. The old guard owns the bridge state until drop.
+The next installation resets handle generations and dispatch identity. A
+non-null handle for a retained object gets a new ID. Ending the scope calls
+`Bridge.shutdown`, which permanently stops the Java handle reaper. Opening a
+second scope in that JVM does not restore a usable handle table.
+
+Stage 1 leaves mod starts gated. Its trusted supervision tests run real workers.
+At finish, new submissions close and the supervisor drains registered tasks and
+checks for JDK idle parks or clean worker exit. An unobserved task is charged to
+its submitter. A worker blocked in a queue callback is charged to its pool owner.
+The embedder shares its launch deadline with both drain and teardown. A standalone
+launch with no deadline gives those two steps one second together. A surviving
+worker, an unobserved task or an uncertified shutdown prevents JVM reuse, even
+if the worker exits later. Native admission closes before VM destruction waits
+for the last in-flight callback.
+
+The CLI and `FabricStart` take the worker failure list under the same lock as
+the host report. A refusal logged by its constructor is charged once. A
+placeholder diagnostic remains visible to stage guards and adds no second
+charge. Tagged callbacks after the cutoff report to the originating ledger.
 
 ### Native admission and unwind handling
 

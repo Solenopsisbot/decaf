@@ -604,6 +604,12 @@ fn threads_stage0_concurrency_hardening() {
             .unwrap()
             .into();
         assert_eq!(pending_message, "m1-pending", "the caller's own exception");
+        // Every registered JNI callback, including logging before worker binding,
+        // participates in the destroy drain.
+        let guarded = crate::native::boundary(env, false, |_| {
+            crate::vm::wait_in_flight_worker_natives(std::time::Duration::ZERO, 0).is_err()
+        });
+        assert!(guarded);
 
         // M23: immediately at session open the dispatch thread is named "main". A rewritten
         // mod's read counts until the side is SERVER (B1/M1), then is exact with 0 counts.

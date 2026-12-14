@@ -227,7 +227,9 @@ pub struct SessionLedger {
     pub closed: bool,
     bound: bool,
     finished: bool,
+    start_deadline: Option<std::time::Instant>,
     retired: bool,
+    supervision_error: Option<String>,
     pub teardown_in_progress: bool,
     /// Per-execution-context refusal windows read by `Boundary.refusalCount()` / `refusalAt(int)` (B8).
     pub context_refusals: HashMap<ExecContextId, Vec<String>>,
@@ -256,7 +258,9 @@ impl SessionLedger {
             closed: false,
             bound: false,
             finished: false,
+            start_deadline: None,
             retired: false,
+            supervision_error: None,
             teardown_in_progress: false,
             context_refusals: HashMap::new(),
             context_counted: HashMap::new(),
@@ -1049,33 +1053,6 @@ pub fn record_attributed_count(
     }
 }
 
-/// Record an attributed refusal into `session_id`'s durable ledger (Stage 1, B1''', B3, M13', m6).
-pub fn record_attributed_refusal(
-    session_id: u64,
-    mod_ids: Vec<String>,
-    stage: String,
-    thread_name: String,
-    reason: String,
-) {
-    if let Some(ledger) = ledger_for_session(session_id) {
-        let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
-        let event = AttributedEvent {
-            mod_ids,
-            stage,
-            thread_name,
-            reason,
-            post_close: l.closed,
-        };
-        if l.teardown_in_progress {
-            l.teardown_diagnostics.push(event);
-        } else if l.closed {
-            l.late_events.push(event);
-        } else {
-            l.off_thread_refusals.push(event);
-        }
-    }
-}
-
 /// Mark cooperative teardown in progress on `session_id`'s durable ledger (m6).
 pub fn set_teardown_in_progress(session_id: u64, in_progress: bool) {
     if let Some(ledger) = ledger_for_session(session_id) {
@@ -1192,7 +1169,9 @@ pub fn try_install(state: State) -> Result<Installation, String> {
             "JVM poisoned by unjoined/surviving mod thread(s): {why}"
         ));
     }
-    if is_lifecycle_active() {
+    // close_with_host closes native admission before the installation has retired.
+    // Its guard still owns STATE and must drop before a new session can bind.
+    if is_lifecycle_active() || STATE.lock().as_ref().is_some() {
         return Err("bridge already has an active installation".into());
     }
     reset_java_handles();
@@ -1227,6 +1206,15 @@ pub fn try_install(state: State) -> Result<Installation, String> {
 }
 
 impl Installation {
+    pub fn set_start_deadline(&self, deadline: std::time::Instant) {
+        if let Some(ledger) = ledger_for_session(self.session_id) {
+            ledger
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .start_deadline = Some(deadline);
+        }
+    }
+
     pub fn single_launch(mut self) -> Self {
         self.single_launch = true;
         self
@@ -1265,9 +1253,18 @@ impl Drop for Installation {
                 .closed = true;
             state.backend.finish();
         }
+        let already_poisoned = jvm_poisoned().is_some();
         if let Err(why) =
             with_installed_env(|env| teardown_threads(env, self.session_id, self.single_launch))
         {
+            // A timeout after a known survivor already has a counted reason.
+            // An otherwise clean report must never hide a failed teardown.
+            if !already_poisoned {
+                ledger
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .supervision_error = Some(why.clone());
+            }
             mark_jvm_poisoned(why);
         }
         ledger.lock().unwrap_or_else(|e| e.into_inner()).retired = true;
@@ -1666,20 +1663,27 @@ fn finish_installed_window() -> Result<(), String> {
 
 pub fn finish_window(env: &mut JNIEnv) -> Result<Option<String>, String> {
     let ledger = ledger_for_session(active_session_id()).ok_or("no active supervision window")?;
-    {
+    let deadline = {
         let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
         if l.finished {
             return Ok(jvm_poisoned());
         }
         l.finished = true;
-    }
+        l.start_deadline
+    };
+    let remaining = deadline.map_or(-1, |deadline| {
+        deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_nanos()
+            .min(i64::MAX as u128) as i64
+    });
     let result = env.with_local_frame(8, |env| -> Result<_, jni::errors::Error> {
         let value = env
             .call_static_method(
                 "decaf/rt/sandbox/ModThreads",
                 "finishWindow",
-                "()Ljava/lang/String;",
-                &[],
+                "(J)Ljava/lang/String;",
+                &[JValue::Long(remaining)],
             )?
             .l()?;
         if value.is_null() {
@@ -1690,6 +1694,10 @@ pub fn finish_window(env: &mut JNIEnv) -> Result<Option<String>, String> {
     });
     result.map_err(|e| {
         let why = format!("finish supervision: {e}: {}", crate::java_error(env));
+        ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .supervision_error = Some(why.clone());
         mark_jvm_poisoned(why.clone());
         why
     })
@@ -7756,6 +7764,15 @@ pub fn scope<'l, T>(
         Err(payload) => std::panic::resume_unwind(payload),
     };
     stopped?;
+    if result.is_ok()
+        && let Some(error) = active_or_bootstrap_ledger()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .supervision_error
+            .take()
+    {
+        return Err(error);
+    }
     if let Some(error) = pending
         && result.is_ok()
     {

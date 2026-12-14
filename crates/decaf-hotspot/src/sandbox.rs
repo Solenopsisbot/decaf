@@ -141,13 +141,6 @@ fn register_mod_threads(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: mt_record_attributed_count as *mut c_void,
             },
             NativeMethod {
-                name: "recordAttributedRefusalNative".into(),
-                sig:
-                    "(J[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"
-                        .into(),
-                fn_ptr: mt_record_attributed_refusal as *mut c_void,
-            },
-            NativeMethod {
                 name: "setTeardownInProgressNative".into(),
                 sig: "(JZ)V".into(),
                 fn_ptr: mt_set_teardown_in_progress as *mut c_void,
@@ -371,40 +364,6 @@ extern "system" fn mt_record_attributed_count<'l>(
             call.descriptor,
             file_inert != 0,
         );
-    });
-}
-
-extern "system" fn mt_record_attributed_refusal<'l>(
-    mut env: JNIEnv<'l>,
-    _: JClass<'l>,
-    session_id: i64,
-    mod_ids: JObjectArray<'l>,
-    stage: JString<'l>,
-    thread_name: JString<'l>,
-    reason: JString<'l>,
-) {
-    native::boundary(&mut env, (), |env| {
-        let mods = read_string_array(env, &mod_ids);
-        let stage = if stage.is_null() {
-            String::new()
-        } else {
-            env.get_string(&stage).map(String::from).unwrap_or_default()
-        };
-        let name = if thread_name.is_null() {
-            String::new()
-        } else {
-            env.get_string(&thread_name)
-                .map(String::from)
-                .unwrap_or_default()
-        };
-        let reason = if reason.is_null() {
-            String::new()
-        } else {
-            env.get_string(&reason)
-                .map(String::from)
-                .unwrap_or_default()
-        };
-        bridge::record_attributed_refusal(session_id as u64, mods, stage, name, reason);
     });
 }
 

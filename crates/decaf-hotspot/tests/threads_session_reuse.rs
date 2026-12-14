@@ -139,6 +139,10 @@ fn quiescent_and_cleanly_exited_pools_stay_clean_and_allow_session2_reuse() {
             assert_eq!(refusals, 0, "Session 1 must have 0 refusals");
             assert_eq!(outside, 0, "Session 1 must have 0 outside-context refusals");
 
+            // Closing the host does not retire the installation. A premature
+            // reinstall must leave the current ledger and JVM usable.
+            assert!(s1::try_install_empty().is_err());
+            assert!(s1::jvm_poisoned().is_none());
             s1::teardown_threads(env, sid1, false);
             assert!(
                 s1::late_events_for(sid1).is_empty(),
