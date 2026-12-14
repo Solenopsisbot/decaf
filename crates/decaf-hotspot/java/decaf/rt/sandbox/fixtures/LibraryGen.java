@@ -94,6 +94,10 @@ public final class LibraryGen {
     private final Map<String, ClassModel> classes = new HashMap<>();
     private final Map<M, Set<M>> edges = new HashMap<>();
     private final Map<M, String> sinks = new HashMap<>();
+    // Reachability from a simulated worker is stricter than normal dispatch.
+    // Propagate these only after unconditional sinks have reached a fixed point.
+    private final Map<M, String> inlineSinks = new HashMap<>();
+    private final Set<M> inlineOnly = new HashSet<>();
     private final Set<M> refusedSinks = new HashSet<>();
     /** Why each tainted member is tainted: a chain ending in its sink. */
     private final Map<M, String> why = new HashMap<>();
@@ -124,7 +128,10 @@ public final class LibraryGen {
         gen.analyse();
         switch (mode) {
             case "write" -> Files.writeString(Path.of(out), gen.source());
-            case "--check" -> System.exit(gen.check() ? 0 : 1);
+            case "--check" -> {
+                checkThreadEdges();
+                System.exit(gen.check() ? 0 : 1);
+            }
             case "--list" -> {
                 gen.actions().forEach((key, action) -> {
                     if (action != Policy.Action.PASS) System.out.println(action + " " + key);
@@ -210,18 +217,14 @@ public final class LibraryGen {
         edges.forEach((from, tos) -> tos.forEach(to -> callers.computeIfAbsent(to, k -> new HashSet<>()).add(from)));
         why.putAll(sinks);
         Deque<M> queue = new ArrayDeque<>(sinks.keySet());
-        while (true) {
-            while (!queue.isEmpty()) {
-                M callee = queue.poll();
-                for (M caller : callers.getOrDefault(callee, Set.of())) {
-                    if (!why.containsKey(caller)) {
-                        why.put(caller, callee.key() + " <- " + why.get(callee));
-                        queue.add(caller);
-                    }
-                }
-            }
-            if (taintDangerousClasses(queue) == 0) break;
-        }
+        propagate(callers, queue);
+        Set<M> unconditional = new HashSet<>(why.keySet());
+        inlineSinks.forEach((m, reason) -> {
+            if (why.putIfAbsent(m, reason) == null) queue.add(m);
+        });
+        propagate(callers, queue);
+        inlineOnly.addAll(why.keySet());
+        inlineOnly.removeAll(unconditional);
         // Refusal: the members that reach a refused sink, through dangerous classes too (a
         // buffer over a raw address refuses where it is built, Unpooled.wrappedBuffer(JIZ)).
         queue.addAll(refusedSinks);
@@ -247,6 +250,21 @@ public final class LibraryGen {
                 }
             }
         } while (!queue.isEmpty());
+    }
+
+    private void propagate(Map<M, Set<M>> callers, Deque<M> queue) {
+        while (true) {
+            while (!queue.isEmpty()) {
+                M callee = queue.poll();
+                for (M caller : callers.getOrDefault(callee, Set.of())) {
+                    if (!why.containsKey(caller)) {
+                        why.put(caller, callee.key() + " <- " + why.get(callee));
+                        queue.add(caller);
+                    }
+                }
+            }
+            if (taintDangerousClasses(queue) == 0) break;
+        }
     }
 
     /** Taints the constructors of every newly dangerous class; returns how many. */
@@ -516,6 +534,10 @@ public final class LibraryGen {
         if (Policy.jdk(declared)) {
             if (harmless(declared, name, desc)) return;
             Policy.Action action = Policy.direct(declared, name, desc);
+            if (Policy.inlineIdentity(declared, name)) {
+                inlineSinks.putIfAbsent(from, "INLINE " + declared + "#" + name + desc);
+                return;
+            }
             // H6 ("File streams"): a mod's `new FileOutputStream(...)` is modelled, because the
             // rewrite swaps the class; a library's own runs unrewritten and opens a host file.
             if (action == Policy.Action.MODEL && name.equals("<init>")) action = Policy.Action.REFUSE;
@@ -800,7 +822,7 @@ public final class LibraryGen {
 
     // ---- Output -----------------------------------------------------------------------------
 
-    /** Every member of an analysed TAINT-family class, with its action: PASS, COUNT or REFUSE. */
+    /** Every member of an analysed TAINT-family class, with its dispatch or inline action. */
     private TreeMap<String, Policy.Action> actions() {
         TreeMap<String, Policy.Action> result = new TreeMap<>();
         for (ClassModel model : classes.values()) {
@@ -811,6 +833,7 @@ public final class LibraryGen {
                 if (method.flags().has(AccessFlag.PRIVATE) || name.equals("<clinit>")) continue;
                 M m = new M(self, name, method.methodType().stringValue());
                 Policy.Action action = exposed.containsKey(m) ? Policy.Action.REFUSE
+                        : inlineOnly.contains(m) ? (name.equals("<init>") ? Policy.Action.INIT : Policy.Action.GUARD)
                         : !why.containsKey(m) ? Policy.Action.PASS
                         : refused.contains(m) || name.equals("<init>") ? Policy.Action.REFUSE : Policy.Action.COUNT;
                 result.put(m.key(), action);
@@ -846,6 +869,31 @@ public final class LibraryGen {
         return result;
     }
 
+    // Inspect javac's actual instructions without executing these methods. Only
+    // interrupt itself is exempt in the self-interrupt idiom. Every currentThread
+    // site, including a separate method handle, remains an inline sink.
+    private static class ThreadEdges {
+        static void reset() { Thread.currentThread().interrupt(); }
+        static Thread separate() { reset(); return Thread.currentThread(); }
+        static java.util.function.Supplier<Thread> reference() { reset(); return Thread::currentThread; }
+        static Thread mixed() { Thread.currentThread().interrupt(); return Thread.currentThread(); }
+        static void other(Thread t) { t.interrupt(); }
+    }
+
+    private static void checkThreadEdges() throws IOException {
+        LibraryGen probe = new LibraryGen();
+        try (InputStream stream = ThreadEdges.class.getResourceAsStream("LibraryGen$ThreadEdges.class")) {
+            probe.edges(ClassFile.of().parse(stream.readAllBytes()));
+        }
+        Set<String> guarded = new HashSet<>(), counted = new HashSet<>();
+        probe.inlineSinks.keySet().forEach(m -> guarded.add(m.name));
+        probe.sinks.keySet().forEach(m -> counted.add(m.name));
+        if (!guarded.equals(Set.of("reset", "separate", "reference", "mixed"))
+                || !counted.equals(Set.of("other"))) {
+            throw new AssertionError("inline " + guarded + ", unconditional " + counted);
+        }
+    }
+
     private boolean check() {
         int wrong = 0;
         for (var entry : actions().entrySet()) {
@@ -871,7 +919,7 @@ public final class LibraryGen {
 
     private String source() {
         TreeMap<String, Policy.Action> actions = actions();
-        List<Long> counted = new ArrayList<>(), refusing = new ArrayList<>();
+        List<Long> counted = new ArrayList<>(), refusing = new ArrayList<>(), inline = new ArrayList<>();
         Map<Long, String> seen = new HashMap<>();
         for (var entry : actions.entrySet()) {
             long hash = LibraryMembers.hash(entry.getKey());
@@ -879,9 +927,11 @@ public final class LibraryGen {
             if (other != null) throw new IllegalStateException("hash collision: " + other + " " + entry.getKey());
             if (entry.getValue() == Policy.Action.COUNT) counted.add(hash);
             else if (entry.getValue() == Policy.Action.REFUSE) refusing.add(hash);
+            else if (entry.getValue() != Policy.Action.PASS) inline.add(hash);
         }
         counted.sort(null);
         refusing.sort(null);
+        inline.sort(null);
         Set<String> packages = analysedPackages();
         StringBuilder out = new StringBuilder();
         out.append("package decaf.rt.sandbox;\n\n");
@@ -892,7 +942,7 @@ public final class LibraryGen {
                 .append(": do not edit.\n");
         out.append(" * ").append(actions.size()).append(" members of ").append(packages.size())
                 .append(" packages: ").append(counted.size()).append(" counted, ").append(refusing.size())
-                .append(" refused.\n");
+                .append(" refused, ").append(inline.size()).append(" guarded in inline tasks.\n");
         out.append(" *\n");
         out.append(" * <p>H7 adversarial round 2 (docs/hotspot/sandbox.md, \"Game libraries\"): the members of the\n");
         out.append(" * {@link LibraryPolicy.Family#TAINT} libraries whose code reaches a JDK member {@link Policy}\n");
@@ -920,7 +970,9 @@ public final class LibraryGen {
         out.append("    static Action action(String owner, String name, String type) {\n");
         out.append("        long h = hash(owner + \"#\" + name + type);\n");
         out.append("        if (Arrays.binarySearch(Table.REFUSED, h) >= 0) return Action.REFUSE;\n");
-        out.append("        return Arrays.binarySearch(Table.COUNTED, h) >= 0 ? Action.COUNT : Action.PASS;\n");
+        out.append("        if (Arrays.binarySearch(Table.COUNTED, h) >= 0) return Action.COUNT;\n");
+        out.append("        if (Arrays.binarySearch(Table.INLINE, h) < 0) return Action.PASS;\n");
+        out.append("        return name.equals(\"<init>\") ? Action.INIT : Action.GUARD;\n");
         out.append("    }\n\n");
         out.append("    private static final String[] PACKAGES = {\n");
         for (String p : packages) out.append("        \"").append(p).append("\",\n");
@@ -929,6 +981,7 @@ public final class LibraryGen {
         out.append("    private static final class Table {\n");
         table(out, "COUNTED", counted);
         table(out, "REFUSED", refusing);
+        table(out, "INLINE", inline);
         out.append("\n        private static long[] unpack(int size, String... parts) {\n");
         out.append("            long[] table = new long[size];\n");
         out.append("            int at = 0;\n");

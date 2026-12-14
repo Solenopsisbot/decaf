@@ -4335,6 +4335,34 @@ public class Libs {
         var decorated = com.google.common.util.concurrent.MoreExecutors.listeningDecorator(pool);
         out("thread=" + decorated.submit(() -> Thread.currentThread().getName()).get());
     }
+    public static void inlineLibrary() throws Exception {
+        var builder = com.google.common.cache.CacheBuilder.newBuilder();
+        java.util.function.Supplier<com.google.common.cache.Cache<Object, Object>> build = builder::build;
+        java.util.function.Supplier<com.google.gson.Gson> make = com.google.gson.Gson::new;
+        var gson = make.get();
+        java.util.function.Function<Object, String> serialize = gson::toJson;
+        build.get().put("k", "v");
+        org.slf4j.MDC.put("caller", "intact");
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            for (Runnable callback : java.util.List.<Runnable>of(
+                    () -> builder.build(), build::get, () -> gson.toJson(7), () -> serialize.apply(7),
+                    () -> org.slf4j.MDC.put("caller", "changed"), org.slf4j.MDC::clear)) {
+                try { pool.submit(callback).get(); }
+                catch (ExecutionException counted) { /* a counted result may refuse at return */ }
+            }
+        } finally {
+            pool.shutdown();
+        }
+        out("outside=" + serialize.apply(7) + "/" + build.get().size() + "/" + org.slf4j.MDC.get("caller"));
+    }
+    public static void inlineLibraryConstructor() {
+        java.util.function.Supplier<com.google.gson.Gson> make = com.google.gson.Gson::new;
+        var pool = Executors.newSingleThreadExecutor();
+        try { pool.execute(make::get); }
+        finally { pool.shutdown(); }
+        out("constructor ran");
+    }
     public static void oshi() throws Exception {
         oshi.util.ExecutingCommand.runNative("touch oshi.txt");
         out("oshi=returned");
@@ -4406,6 +4434,8 @@ fn parent_library_calls_are_gated() {
         "reference",
         "constructor",
         "executor",
+        "inlineLibrary",
+        "inlineLibraryConstructor",
         "netty",
         "oshi",
         "logUtils",
@@ -4466,7 +4496,24 @@ fn parent_library_calls_are_gated() {
         assert_eq!(report["unknown_host_call_count"], 0, "{stage}: {report}");
         assert_eq!(files_under(&cwd), Vec::<String>::new(), "{stage}: {report}");
     }
+    let cwd = work.0.join("cwd-inline");
+    fs::create_dir_all(&cwd).unwrap();
+    let report = rt.launch_with(&cwd, &[&jar], "inlineLibrary", &extra, "");
+    assert_eq!(observed(&report), "outside=7/0/intact", "{report}");
+    assert_eq!(report["unknown_host_call_count"], 6, "{report}");
+    for member in [
+        "com/google/common/cache/CacheBuilder#build",
+        "com/google/gson/Gson#toJson",
+        "org/slf4j/MDC#put",
+        "org/slf4j/MDC#clear",
+    ] {
+        assert!(
+            report["unknown_host_calls"].to_string().contains(member),
+            "{report}"
+        );
+    }
     for (stage, member) in [
+        ("inlineLibraryConstructor", "com/google/gson/Gson#<init>()V"),
         (
             "constructor",
             "org/apache/commons/io/output/FileWriterWithEncoding#<init>(Ljava/io/File;Ljava/lang/String;)V",

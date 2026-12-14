@@ -44,6 +44,24 @@ counted, and the interpreter counts `store`, so HotSpot counts it too. Setting
 launch's time), so it would trade one wrong answer for another. `storeToXML` writes no date and
 stays the JDK's own. The gates below take precedence over package defaults.
 
+### Inline executor identity
+
+Modeled pool tasks run on the dispatch thread until real starts are enabled.
+Inside a task, `Thread.currentThread`, `Thread.holdsLock` and thread-local
+`get`, `set` and `remove` count. This includes method references, nested
+tasks and synchronous callbacks invoked by the task. The guard ends when
+the outermost task returns or throws. A task that captured the dispatch
+thread cannot silently rename it or replace its handler. A child constructed
+there has no known inherited daemon status. Accessing that status counts.
+Thread-local reads can skip an initializer, so they can invalidate file answers.
+
+The guard covers rewritten calls and the library paths identified below.
+An inline task still shares the caller's physical stack and Java monitors.
+Implicit JVM behavior such as copying inheritable thread locals when a
+thread is constructed, custom logging providers, and callbacks scheduled
+outside the synchronous task can have additional effects. This is a limit
+of inline execution. The guard does not simulate a separate worker.
+
 | Gate | Reason |
 |---|---|
 | `java.lang.System`, `Runtime`, `ProcessBuilder`, `Process` and `ProcessHandle` | Environment and JVM state, native loading, process creation, and VM termination. |
@@ -863,6 +881,18 @@ analysis over the libraries' bytecode:
 - a class with a tainted override that a caller cannot see (a hidden instance subclass) taints that class's
   constructors, to a fixpoint;
 - a member reaching a REFUSE sink refuses, otherwise it counts; a tainted constructor always refuses.
+
+After those rules reach a fixed point, a second pass propagates access to
+current thread identity, monitor ownership and thread-local state. A method
+that reaches only these additional sinks runs normally outside inline work.
+It counts inside an inline task, where constructors on the same paths refuse
+before invocation. This preserves ordinary Guava cache and Gson operations.
+The existing exception for restoring an interrupt flag covers the
+`interrupt()` instruction alone. Every `currentThread()` and
+`Thread::currentThread` remains a separate input to the second pass.
+SLF4J MDC and Log4j ThreadContext have explicit guards because their storage
+is chosen through a provider. Regenerate `LibraryMembers` before
+`GatedMembers` so the interface dispatch table includes conditional guards.
 
 Some sinks are harmless or out of a mod's reach, and the generator excludes them with a reason in the code:
 environment and clock reads, `Random`, `Charset` identity and the coders, `printStackTrace` to a given stream, the self-interrupt

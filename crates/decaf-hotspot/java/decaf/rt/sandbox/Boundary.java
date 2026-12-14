@@ -382,6 +382,10 @@ public final class Boundary {
         JulErrors.contain(handler);
     }
 
+    public static void checkInlineConstructor(String key) {
+        if (InlineExecutor.inTask()) throw Bridge.refuse(key);
+    }
+
     public static Object castExecutor(Object value) {
         if (!(value instanceof InlineExecutor executor)) return value;
         count("java/util/concurrent/ThreadPoolExecutor", "<checkcast>",
@@ -669,6 +673,12 @@ public final class Boundary {
 
         private Object guarded(Object[] args) throws Throwable {
             Object receiver = isStatic ? null : args[0];
+            // A simulated pool task has neither the caller's monitor ownership
+            // nor access to its thread-local map. Do not even run initialValue.
+            if (Policy.inlineIdentity(owner, name) || LibraryPolicy.library(owner)) {
+                if (InlineExecutor.inTask()) return counted(owner, name, desc, result);
+                return (Object) originalArray.invokeExact(args);
+            }
             if (receiver instanceof AccessibleObject && receiver instanceof Member member) {
                 if (name.equals("setAccessible") || name.equals("trySetAccessible")) {
                     if (name.equals("trySetAccessible") || Boolean.TRUE.equals(args[1])) {
@@ -684,7 +694,7 @@ public final class Boundary {
                 } else {
                     var decision = reflectionRule(member).decision(args.length > 1 ? args[1] : null);
                     if (decision.denied) throw Bridge.refuse(memberKey(decision.member));
-                    if (decision.action != Action.PASS) {
+                    if (!decision.passes()) {
                         // A counted reflective call may be any member: it sets the epoch
                         // (review round 5: reflection is on no allow-list).
                         return counted(owner, name, desc, result);
@@ -831,7 +841,7 @@ public final class Boundary {
         private boolean reflectionPasses(Member member, Object receiver) {
             if (member == null || FileStreams.standIn(receiver)) return false;
             var decision = reflectionRule(member).decision(receiver);
-            return !decision.denied && decision.action == Action.PASS;
+            return !decision.denied && decision.passes();
         }
 
         private MemberRule reflectionRule(Member member) {
@@ -842,7 +852,15 @@ public final class Boundary {
             return rule;
         }
 
-        private record MemberDecision(Member member, Action action, boolean denied) {}
+        private record MemberDecision(Member member, Action action, boolean denied) {
+            boolean passes() {
+                if (action == Action.PASS) return true;
+                String owner = internal(member.getDeclaringClass());
+                return (Policy.inlineIdentity(owner, member.getName()) ||
+                        ((action == Action.GUARD || action == Action.INIT) && LibraryPolicy.library(owner)))
+                        && !InlineExecutor.inTask();
+            }
+        }
 
         private MemberDecision memberDecision(Member member) {
             Class<?> owner = member.getDeclaringClass();

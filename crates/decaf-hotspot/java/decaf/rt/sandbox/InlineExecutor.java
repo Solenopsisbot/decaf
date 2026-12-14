@@ -20,10 +20,14 @@ class InlineExecutor extends AbstractExecutorService {
             ThreadLocal.withInitial(ModThreads.WeakIdentityMap::new);
     private static final ThreadLocal<Boolean> IN_TASK = new ThreadLocal<>();
 
+    static boolean inTask() {
+        return IN_TASK.get() != null;
+    }
+
     // There is no Java worker whose identity we could hand to mod code. In particular
     // returning the caller here would let a job rename it or install its own handler.
     static Thread currentThread() {
-        if (IN_TASK.get() == null) return Thread.currentThread();
+        if (!inTask()) return Thread.currentThread();
         return (Thread) Boundary.counted("java/lang/Thread", "currentThread",
                 "()Ljava/lang/Thread;", Thread.class);
     }
@@ -65,7 +69,7 @@ class InlineExecutor extends AbstractExecutorService {
     @Override public void execute(Runnable task) {
         Objects.requireNonNull(task);
         if (shutdown) throw new RejectedExecutionException();
-        boolean nested = IN_TASK.get() != null;
+        boolean nested = inTask();
         IN_TASK.set(Boolean.TRUE);
         try {
             task.run();

@@ -141,7 +141,14 @@ final class LibraryPolicy {
                 if (GameMarkers.lookup(owner, name)) yield Action.MODEL;
                 int slash = owner.lastIndexOf('/');
                 if (!LibraryMembers.analysed(owner.substring(0, Math.max(slash, 0)))) yield counted(name);
-                yield LibraryMembers.action(owner, name, type);
+                Action action = LibraryMembers.action(owner, name, type);
+                // The logging binding selects the actual thread-local storage via an
+                // adapter interface. LibraryGen cannot follow that virtual edge.
+                if (action == Action.PASS && !name.startsWith("<")
+                        && (owner.equals("org/slf4j/MDC") || owner.equals("org/apache/logging/log4j/ThreadContext"))) {
+                    yield Action.GUARD;
+                }
+                yield action;
             }
         };
     }

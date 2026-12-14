@@ -936,7 +936,8 @@ public final class ModThreads {
                 ? ownerModsOf(caller) : resourceOwners(caller.getClassLoader(), constructingClass));
         long sid = currentSessionId;
         synchronized (STATE_LOCK) {
-            Boolean creatorDaemon = LOGICAL_DAEMON.get(Thread.currentThread());
+            // A modeled executor has no worker from which to inherit daemon status.
+            Boolean creatorDaemon = InlineExecutor.inTask() ? null : LOGICAL_DAEMON.get(Thread.currentThread());
             if (creatorDaemon != null) {
                 LOGICAL_DAEMON.put(created, creatorDaemon);
             }
@@ -1022,7 +1023,8 @@ public final class ModThreads {
         synchronized (STATE_LOCK) {
             ThreadTag tag = THREAD_TAGS.get(t);
             boolean isCommonWorker = Boolean.TRUE.equals(COMMON_POOL_WORKERS.get(t));
-            allowed = active && currentSessionId != 0 && !isCommonWorker && (t == dispatchThread
+            allowed = active && currentSessionId != 0 && !isCommonWorker
+                    && !(t == dispatchThread && InlineExecutor.inTask()) && (t == dispatchThread
                     || (tag != null && tag.sessionId == currentSessionId));
             if (allowed) {
                 t.setName(name);
@@ -1076,7 +1078,7 @@ public final class ModThreads {
         // model only, never on the persistent JVM attachment.
         boolean active = isSessionActiveNative();
         synchronized (STATE_LOCK) {
-            if (active && currentSessionId != 0) {
+            if (active && currentSessionId != 0 && !(t == dispatchThread && InlineExecutor.inTask())) {
                 if (h == null) MOD_UEH.remove(t);
                 else MOD_UEH.put(t, h);
                 return;

@@ -162,6 +162,52 @@ public final class IdentityMod {
         }
     }
 
+    public static boolean inlineCaller(int mode) throws Exception {
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        Thread caller = Thread.currentThread();
+        var priorHandler = caller.getUncaughtExceptionHandler();
+        Supplier<Thread> current = Thread::currentThread;
+        ThreadLocal<Thread> local = new ThreadLocal<>();
+        local.set(caller);
+        Object lock = new Object();
+        try {
+            synchronized (lock) {
+                var task = executor.submit(() -> {
+                    switch (mode) {
+                        case 0 -> { return current.get() == caller; }
+                        case 1 -> { return local.get() == caller; }
+                        case 2 -> local.set(null);
+                        case 3 -> local.remove();
+                        case 4 -> { return Thread.holdsLock(lock); }
+                        case 5 -> {
+                            executor.execute(() -> {});
+                            return java.util.concurrent.CompletableFuture.completedFuture(1)
+                                    .thenApply(v -> current.get() == caller).join();
+                        }
+                        case 6 -> {
+                            Supplier<Thread> read = local::get;
+                            return read.get() == caller;
+                        }
+                        case 7 -> caller.setName("captured-caller");
+                        case 8 -> caller.setUncaughtExceptionHandler((t, e) -> {});
+                        case 9 -> { new Thread().isDaemon(); }
+                        default -> throw new AssertionError(mode);
+                    }
+                    return false;
+                });
+                if (task.get()) return false;
+            }
+            return true;
+        } finally {
+            if (current.get() != caller || local.get() != caller || Thread.holdsLock(lock)
+                    || !caller.getName().equals("main") || caller.getUncaughtExceptionHandler() != priorHandler) {
+                throw new AssertionError("lost caller state in mode " + mode);
+            }
+            local.remove();
+            executor.shutdown();
+        }
+    }
+
     public static void skippedCallback() throws Exception {
         var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
         try { executor.invokeAny(List.of(() -> "callback")); }
@@ -625,6 +671,26 @@ public final class Stage1Probe {
         return "OK";
     }
 
+    public static String testInlineCaller() throws Exception {
+        Class<?> mod = Class.forName("testmod.IdentityMod", true, Driver.loader);
+        for (int mode = 0; mode <= 9; mode++) {
+            long prior = Counted.total();
+            try {
+                check((boolean) mod.getMethod("inlineCaller", int.class).invoke(null, mode),
+                        "inline caller identity or state escaped in mode " + mode);
+            } catch (java.lang.reflect.InvocationTargetException wrapped) {
+                Throwable cause = wrapped.getCause();
+                if (!(cause instanceof java.util.concurrent.ExecutionException)) throw new AssertionError("inline " + mode + ": " + cause);
+                cause = cause.getCause();
+                if (cause instanceof java.util.concurrent.CompletionException) cause = cause.getCause();
+                if (!(cause instanceof Refused)) throw new AssertionError("inline task " + mode + ": " + cause);
+            }
+            check(Counted.total() == prior + 1, "inline observation must count once in mode " + mode);
+        }
+
+        return "OK";
+    }
+
     /** 1. Identity & toString fingerprint tests via rewritten ModClassLoader classes. */
     public static String testIdentityAndToString(String identityJar, String factsPath) throws Exception {
         Driver.open(new String[] { identityJar }, factsPath);
@@ -654,7 +720,6 @@ public final class Stage1Probe {
             if (!(e.getCause() instanceof Refused)) throw e;
         }
         check(Counted.total() == beforeInline + 2, "stack inspection must count exactly once");
-
         // A preLaunch rename cannot survive the client game transition.
         decaf.rt.Bridge.setDispatchSide("CLIENT");
         check("plugin".equals(mod.getMethod("dispatchSetAndGetName", String.class).invoke(null, "plugin")),
@@ -1980,6 +2045,15 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
                 !tainted,
                 "M19: polls, anyOf, and timed waits must NOT taint the file epoch"
             );
+        });
+
+        // A ThreadLocal.get can skip a mod's initialValue callback, including file writes.
+        assert_eq!(
+            call_probe(env, "testInlineCaller", "()Ljava/lang/String;", &[])?,
+            "OK"
+        );
+        with(|s| {
+            assert!(s.with_host_io(|host| host.io_file_unknown("/")).unwrap());
         });
 
         let j_plugin_jar = env

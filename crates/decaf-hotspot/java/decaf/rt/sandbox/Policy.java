@@ -11,6 +11,16 @@ final class Policy {
      */
     enum Action { PASS, COUNT, REFUSE, MODEL, GUARD, INIT, SELECT }
 
+    /** These JDK accesses run normally outside a simulated pool task. */
+    static boolean inlineIdentity(String owner, String name) {
+        return switch (owner) {
+            case "java/lang/Thread" -> name.equals("currentThread") || name.equals("holdsLock");
+            case "java/lang/ThreadLocal", "java/lang/InheritableThreadLocal" ->
+                    name.equals("get") || name.equals("set") || name.equals("remove");
+            default -> false;
+        };
+    }
+
     /** The tables a cold JVM must not build: javac turns each into a hash switch. */
     private static boolean fileModel(String name) {
         return switch (name) {
@@ -167,9 +177,13 @@ final class Policy {
                 // has Knot's and Minecraft's. Throwable#getStackTrace and StackWalker stay the
                 // documented residue (docs/hotspot/fabric.md).
                 case "currentThread" -> Action.MODEL;
-                case "run", "isInterrupted", "isAlive",
-                        "holdsLock" -> Action.PASS;
+                case "holdsLock" -> Action.GUARD;
+                case "run", "isInterrupted", "isAlive" -> Action.PASS;
                 default -> Action.COUNT;
+            };
+            case "java/lang/ThreadLocal", "java/lang/InheritableThreadLocal" -> switch (name) {
+                case "get", "set", "remove" -> Action.GUARD;
+                default -> other(owner, name, type);
             };
             case "java/util/concurrent/ForkJoinWorkerThread" -> switch (name) {
                 case "getPool", "getPoolIndex" -> Action.MODEL;

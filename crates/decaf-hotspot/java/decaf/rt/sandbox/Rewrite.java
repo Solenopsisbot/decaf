@@ -334,11 +334,15 @@ public final class Rewrite {
                     boolean check = checkedStringResult(i);
                     if (sink == null && !check) return false;
                     if (sink == null) code.with(i);
-                    else emitStringSink(code, i, sink);
+                    else emitStringSink(code, i, sink, site);
                     if (check) code.invokestatic(MOD_THREADS, "checkString", CHECK_STRING);
                     return true;
                 }
-                if (site.action == Action.INIT) {
+                // A newly guarded Log4j implementation can turn the interface
+                // into a SELECT site. Keep the output check around that dispatch.
+                if (stringSink(i) == StringSink.LOG) {
+                    emitStringSink(code, i, StringSink.LOG, site);
+                } else if (site.action == Action.INIT) {
                     initialize(code, site, i.owner().asSymbol(), i.typeSymbol(), ORIGIN_CLASS.get());
                 } else if (site.name.equals("<init>") && site.action == Action.MODEL
                         && swapped(site.owner) != null) {
@@ -527,7 +531,7 @@ public final class Rewrite {
         code.swap().invokevirtual(FORMAT_CALL, "arguments", MethodTypeDesc.of(OBJECTS));
     }
 
-    private static void emitStringSink(CodeBuilder code, InvokeInstruction i, StringSink sink) {
+    private static void emitStringSink(CodeBuilder code, InvokeInstruction i, StringSink sink, Site site) {
         switch (sink) {
             case OBJECT -> code.invokestatic(MOD_THREADS, "checkedText", MethodTypeDesc.of(CD_Object, CD_Object));
             case JOIN -> {
@@ -584,7 +588,11 @@ public final class Rewrite {
                 code.invokestatic(MOD_THREADS, "logDestination",
                         MethodTypeDesc.of(builder, CD_Object, builder, CD_Class));
                 code.dup().astore(staging).swap().pop();
-                code.with(i);
+                if (site.action == Action.PASS) code.with(i);
+                else {
+                    if (site.kind == 0) nullGuard(code, i);
+                    link(code, site, i.typeSymbol().insertParameterTypes(0, i.owner().asSymbol()));
+                }
                 code.aload(out).aload(staging).invokestatic(MOD_THREADS, "finishLog",
                         MethodTypeDesc.of(CD_void, builder, builder));
                 return;
@@ -819,6 +827,13 @@ public final class Rewrite {
      */
     private static void initialize(CodeBuilder code, Site site, ClassDesc type, MethodTypeDesc ctor,
             String originCls) {
+        if (LibraryPolicy.library(site.owner)) {
+            // Inline-only library guard. The uninitialized receiver stays on the stack.
+            code.ldc(site.key());
+            code.invokestatic(BOUNDARY, "checkInlineConstructor", MethodTypeDesc.of(CD_void, CD_String));
+            code.invokespecial(type, "<init>", ctor);
+            return;
+        }
         if (site.owner.equals("java/lang/Thread")) {
             // Stage 1 (B2'a, B4, M13', m1, m8): construct as written, then record logical
             // daemon inheritance, explicit-name bit, and ThreadTag via ModThreads.
@@ -915,7 +930,8 @@ public final class Rewrite {
                 default -> throw new AssertionError(h);
             };
             InvokeInstruction call = InvokeInstruction.of(opcode, handle.reference());
-            if (checkedStringResult(call) || site.action == Action.PASS && stringSink(call) != null) {
+            if (checkedStringResult(call) || site.action == Action.PASS && stringSink(call) != null
+                    || stringSink(call) == StringSink.LOG) {
                 return new Site(call.owner().asInternalName(), h.methodName(), h.lookupDescriptor(),
                         site.action, site.kind, call);
             }
