@@ -13880,6 +13880,14 @@ impl Host for StdHost {
                 Ok(host_jdk::main_thread())
             }
             (
+                fabric_version::PREDICATE,
+                "parse",
+                "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/version/VersionPredicate;",
+            ) => match fabric_version::parse_unbounded(args) {
+                Some(predicate) => Ok(predicate),
+                None => self.unknown_host_call(r),
+            },
+            (
                 "net/fabricmc/loader/api/FabricLoader",
                 "getInstance",
                 "()Lnet/fabricmc/loader/api/FabricLoader;",
@@ -34043,9 +34051,9 @@ impl<H: Host> Runtime<'_, H> {
             side,
             args,
         )?;
-        // `and`/`or`/`negate` over a `Pattern.asPredicate()` whose `test` was
+        // `and`/`or`/`negate` over a host predicate whose `test` was
         // counted does not combine the host's neutral `false`.
-        self.stop_at_counted_pattern_test(side, counted)?;
+        self.stop_at_counted_predicate_test(side, counted)?;
         Ok(answer)
     }
 
@@ -34560,10 +34568,9 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(Some(value));
         }
         if r.name == "filter" {
-            // A `Pattern.asPredicate()` is a host handle, not a callback: its
-            // `test` runs as `removeIf`'s does, and one the runtime cannot
-            // answer stops the `filter` rather than empty the `Optional`.
-            if host_jdk_constant::predicate_text(callback).is_some() {
+            // A host predicate uses the same test as `removeIf`. If the host
+            // counts the test, stop before deciding whether to keep the value.
+            if collection_callback::is_host_predicate(callback) {
                 let holds = self.predicate_holds(callback, &value)?;
                 return Ok(Some(if holds {
                     receiver.clone()

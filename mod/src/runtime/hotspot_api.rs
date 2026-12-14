@@ -2119,6 +2119,123 @@ mod tests {
         )
     }
 
+    #[test]
+    fn fabric_unbounded_predicate_host_routes() {
+        let mut session = empty_session();
+        let mut ctx = session.enter();
+        let method = |owner: &str, name: &str, descriptor: &str| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let parse = method(
+            fabric_version::PREDICATE,
+            "parse",
+            "(Ljava/lang/String;)Lnet/fabricmc/loader/api/metadata/version/VersionPredicate;",
+        );
+        let text = |s: &str| Value::Ref(Some(s.into()));
+        let predicate = ctx
+            .call_member(Access::Static, parse.clone(), None, &[text("*")])
+            .unwrap();
+        let Value::Host(ref singleton) = predicate else {
+            panic!("no predicate")
+        };
+        assert_eq!(singleton.class(), Some(fabric_version::ANY_PREDICATE));
+        for input in ["", " * ", "* *", "\t*\n", "*  \r *"] {
+            let other = ctx
+                .call_member(Access::Static, parse.clone(), None, &[text(input)])
+                .unwrap();
+            let Value::Host(ref h) = other else {
+                panic!("{input:?}")
+            };
+            assert_eq!(singleton.same_object(h), Some(true));
+        }
+        for (access, owner, desc) in [
+            (
+                Access::Interface,
+                fabric_version::PREDICATE,
+                "(Ljava/lang/Object;)Z",
+            ),
+            (
+                Access::Interface,
+                "java/util/function/Predicate",
+                "(Ljava/lang/Object;)Z",
+            ),
+            (
+                Access::Virtual,
+                fabric_version::ANY_PREDICATE,
+                "(Ljava/lang/Object;)Z",
+            ),
+            (
+                Access::Virtual,
+                fabric_version::ANY_PREDICATE,
+                "(Lnet/fabricmc/loader/api/Version;)Z",
+            ),
+        ] {
+            let test = method(owner, "test", desc);
+            for v in ["22.1.7", "0", "23.0", "1-alpha+test"] {
+                let arg = fabric_version::mod_version("fixture", v).unwrap();
+                assert_eq!(
+                    ctx.call_member(access, test.clone(), Some(&predicate), &[arg])
+                        .unwrap(),
+                    Value::Int(1)
+                );
+            }
+            assert_eq!(
+                ctx.call_member(access, test, Some(&predicate), &[Value::Ref(None)])
+                    .unwrap(),
+                Value::Int(1)
+            );
+        }
+        assert_eq!(ctx.host().unknown_host_call_count(), 0);
+        for arg in [
+            text(">=22"),
+            text(">"),
+            text("1.x"),
+            text("*\t*"),
+            text("\u{a0}*"),
+            text("* <23"),
+            Value::Ref(None),
+        ] {
+            let n = ctx.host().unknown_host_call_count();
+            let unknown = ctx
+                .call_member(Access::Static, parse.clone(), None, &[arg])
+                .unwrap();
+            assert_eq!(unknown_value_call(&unknown), Some(parse.clone()));
+            assert_eq!(ctx.host().unknown_host_call_count(), n + 1);
+        }
+        let test = method(fabric_version::PREDICATE, "test", "(Ljava/lang/Object;)Z");
+        let before = ctx.host().unknown_host_call_count();
+        let unsupported = ctx
+            .call_member(Access::Static, parse.clone(), None, &[text(">=23")])
+            .unwrap();
+        assert!(matches!(
+            ctx.call_member(Access::Interface, test.clone(), Some(&unsupported), &[Value::Ref(None)]),
+            Err(NativeError::UnknownValueUsed { ref call }) if call == &parse
+        ));
+        assert_eq!(ctx.host().unknown_host_call_count(), before + 1);
+        let collection = method(
+            fabric_version::PREDICATE,
+            "parse",
+            "(Ljava/util/Collection;)Ljava/util/Collection;",
+        );
+        let before = ctx.host().unknown_host_call_count();
+        let result = ctx
+            .call_member(
+                Access::Static,
+                collection.clone(),
+                None,
+                &[Value::Ref(None)],
+            )
+            .unwrap();
+        assert_eq!(unknown_value_call(&result), Some(collection));
+        assert_eq!(ctx.host().unknown_host_call_count(), before + 1);
+        let before = ctx.host().unknown_host_call_count();
+        ctx.call_member(Access::Interface, test, Some(&predicate), &[text("22.1.7")])
+            .unwrap();
+        assert_eq!(ctx.host().unknown_host_call_count(), before + 1);
+    }
+
     fn array_list(name: &str, descriptor: &str) -> MethodRef {
         MethodRef {
             owner: "java/util/ArrayList".into(),

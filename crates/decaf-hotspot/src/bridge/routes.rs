@@ -1299,6 +1299,8 @@ const STORED_STRING_ACCESSORS: &[(&str, &str)] = &[
 ///   `ldc "minecraft"`. A built-in's `getName` is not listed: the `java` one is
 ///   `System.getProperty("java.vm.name")`, which is not interned.
 const INTERNED_STRING_ACCESSORS: &[(&str, &str)] = &[
+    // Fabric Loader 0.20.1 AnyVersionPredicate.toString is ldc "*", areturn.
+    (super::ANY_VERSION_PREDICATE, "toString"),
     ("net/fabricmc/loader/impl/metadata/V1ModMetadata", "getType"),
     (
         "net/fabricmc/loader/impl/discovery/BuiltinMetadataWrapper",

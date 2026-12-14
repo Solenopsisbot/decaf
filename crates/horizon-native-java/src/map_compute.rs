@@ -133,7 +133,7 @@ impl<H: Host> Runtime<'_, H> {
             return Err(result.unwrap_err());
         }
         if self.host.counted_unknown_calls() > before {
-            if crate::host_jdk_constant::predicate_text(callback).is_some() {
+            if crate::collection_callback::is_host_predicate(callback) {
                 return Err(NativeError::Metadata(crate::jdk_call::ABANDONED.into()));
             }
             return Ok(CallbackOutcome::Counted);
@@ -144,7 +144,7 @@ impl<H: Host> Runtime<'_, H> {
         }
     }
 
-    /// Non-lambda path for [`Self::run_checked_callback`]: `Pattern.asPredicate`,
+    /// Non-lambda path for [`Self::run_checked_callback`]: host predicates,
     /// jar classes implementing `Function`/`BiFunction`/`Predicate`, JDK skeleton
     /// defaults, or host-modelled functional constants / unrunnable callbacks.
     #[inline(never)]
@@ -165,7 +165,7 @@ impl<H: Host> Runtime<'_, H> {
         if *callback == Value::Ref(None) {
             return Err(crate::null_checks::invoke_on_null(&r));
         }
-        if crate::host_jdk_constant::predicate_text(callback).is_some() {
+        if crate::collection_callback::is_host_predicate(callback) {
             return match self.invoke_regex(&r, Some(callback), args)? {
                 Some(answer) => Ok(answer),
                 None => self.host.invoke_instance(&r, callback, args),

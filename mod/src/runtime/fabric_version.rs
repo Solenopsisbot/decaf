@@ -31,6 +31,56 @@ use crate::runtime::{MethodRef, NativeError, Value, host_optional};
 const VERSION: &str = "net/fabricmc/loader/api/Version";
 const SEMANTIC_VERSION: &str = "net/fabricmc/loader/api/SemanticVersion";
 
+pub(crate) const PREDICATE: &str = "net/fabricmc/loader/api/metadata/version/VersionPredicate";
+pub(crate) const ANY_PREDICATE: &str =
+    "net/fabricmc/loader/impl/util/version/VersionPredicateParser$AnyVersionPredicate";
+const JDK_PREDICATE: &str = "java/util/function/Predicate";
+
+/// Loader 0.20.1 VersionPredicateParser.parse(String), offsets 0..78 and 550..562.
+/// Only the zero-term case has a single, stateless, canonical runtime object.
+/// Java split(" ") followed by String.trim() is narrower than split_whitespace().
+pub(crate) fn parse_unbounded(args: &[Value]) -> Option<Value> {
+    let [Value::Ref(Some(text))] = args else {
+        return None;
+    };
+    text.split(' ')
+        .all(|part| matches!(part.trim_matches(|c: char| c <= ' '), "" | "*"))
+        .then(|| Value::Host(HostRef::new(HostKind::FabricAnyVersionPredicate, "")))
+}
+
+pub(crate) const PREDICATE_METHODS: crate::runtime::host_ref::Methods = crate::runtime::host_ref::Methods {
+    to_string: |_, _| Ok(Some("*".into())),
+    instance_of: |_, wanted, _| {
+        Some(matches!(
+            wanted,
+            ANY_PREDICATE | PREDICATE | JDK_PREDICATE | "java/lang/Object"
+        ))
+    },
+    crosses_jars: |_, _| true,
+    ..crate::runtime::host_fabric_runtime::OBJECT_METHODS
+};
+
+/// The erased bridge casts to Version before the typed method returns true.
+/// Keep unknowns, raw non-versions, other methods and overloads counted.
+fn predicate_call(r: &MethodRef, args: &[Value]) -> Call {
+    match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
+        (PREDICATE | JDK_PREDICATE | ANY_PREDICATE, "test", "(Ljava/lang/Object;)Z")
+        | (ANY_PREDICATE, "test", "(Lnet/fabricmc/loader/api/Version;)Z") => match args {
+            [Value::Ref(None)] => Call::Answer(Ok(Value::Int(1))),
+            [Value::Host(h)] if h.kind() == HostKind::FabricVersion => {
+                Call::Answer(Ok(Value::Int(1)))
+            }
+            _ => Call::Counted,
+        },
+        (
+            "java/lang/Object" | PREDICATE | JDK_PREDICATE | ANY_PREDICATE,
+            "getClass" | "equals" | "hashCode" | "toString",
+            _,
+        ) => Call::Other,
+        _ => Call::Counted,
+    }
+}
+
 struct Parsed<'a> {
     components: Vec<i32>,
     prerelease: Option<&'a str>,
@@ -181,6 +231,13 @@ pub(crate) fn instance_call(r: &MethodRef, receiver: &Value, args: &[Value]) -> 
     let Value::Host(handle) = receiver else {
         return Call::Other;
     };
+    if handle.kind() == HostKind::FabricAnyVersionPredicate {
+        return if handle.key().is_empty() {
+            predicate_call(r, args)
+        } else {
+            Call::Counted
+        };
+    }
     if handle.kind() != HostKind::FabricVersion {
         return Call::Other;
     }

@@ -20,7 +20,7 @@ use jni::objects::{JString, JValue};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn java_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(super) fn java_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {

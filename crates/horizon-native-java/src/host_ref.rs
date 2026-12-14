@@ -753,6 +753,8 @@ pub enum HostKind {
     MapColor,
     /// One of NeoForge's four public `PermissionType` constants.
     NeoForgePermissionType,
+    /// Fabric Loader's single AnyVersionPredicate.INSTANCE, keyed by the empty string.
+    FabricAnyVersionPredicate,
 }
 
 /// How a kind's Java class follows from its key.
@@ -3353,6 +3355,13 @@ const KINDS: &[KindInfo] = &[
         class: ClassRule::Fixed(crate::bootstrap_constants::PERMISSION_TYPE),
         canonical: always_canonical,
         methods: &crate::game_object::IDENTITY_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricAnyVersionPredicate,
+        tag: "fanyver",
+        class: ClassRule::Fixed(crate::fabric_version::ANY_PREDICATE),
+        canonical: canonical_when_empty,
+        methods: &crate::fabric_version::PREDICATE_METHODS,
     },
 ];
 

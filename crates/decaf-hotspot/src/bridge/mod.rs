@@ -5586,7 +5586,16 @@ impl Backend {
         }
         let r = &route.member;
         let counted_before = self.host().unknown_host_call_count();
-        let before = route.reference_result().then_some(counted_before);
+        // Loader's erased bridge casts to Version. The generated shim forwards directly.
+        // If the host counted an unproven operand, refuse its neutral primitive result
+        // on both transports. A counted raw call must never look like a false test.
+        let predicate_test = matches!(receiver, Some(Value::Host(h)) if h.kind() == HostKind::FabricAnyVersionPredicate)
+            && r.name == "test"
+            && matches!(
+                r.descriptor.as_str(),
+                "(Ljava/lang/Object;)Z" | "(Lnet/fabricmc/loader/api/Version;)Z"
+            );
+        let before = (route.reference_result() || predicate_test).then_some(counted_before);
         let (door, result) = match route.kind {
             RouteKind::StaticField => (Door::Host, self.static_field(r)),
             RouteKind::InstanceField => {
@@ -6947,6 +6956,7 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::Registry
             | HostKind::ResourceKey
             | HostKind::FabricVersion
+            | HostKind::FabricAnyVersionPredicate
             | HostKind::ModelledCodec
             | HostKind::DfuCodec
             | HostKind::DfuEither
@@ -6990,14 +7000,14 @@ pub(crate) struct ExactShimEntry {
 /// [`EXACT_SHIM_DFU_CODEC`]).
 ///
 /// Every entry is verified against vanilla 26.3, NeoForge 26.3.0.101, Fabric Loader 0.20.1,
-/// and the frozen `70d9b323f` shim packs (`javap` + live-JVM scan):
+/// and the frozen shim packs (`70d9b323f` or the indicated revision, bytecode + JVM scan):
 /// - all-shim superclass chain up to `Object` (or `Record` with shim-declared bridge stubs for
 ///   `toString`/`equals`/`hashCode`, never javac `ObjectMethods`);
 /// - ZERO unguarded non-shim interface `default` methods on [`EXACT_SHIM_OBJECT_OVERRIDDEN`] and
 ///   [`EXACT_SHIM_IDENTITY_OBJECT`], except the ones the real class inherits too
 ///   ([`REAL_INHERITED_DEFAULTS`]): `MappedRegistry` and `DefaultedMappedRegistry` inherit
 ///   `Iterable#forEach` and `Iterable#spliterator` from the JDK in 26.3 exactly as their shims do,
-///   so those two run the same JDK bodies on both (gamemodels r21);
+///   as does Loader's AnyVersionPredicate for `Predicate#and`, `#negate`, `#or` (fdcd7c055);
 /// - [`EXACT_SHIM_DFU_CODEC`] admits only audited DFU `Codec` shim classes whose non-shim
 ///   interface defaults come exclusively from parent-loaded DFU `Codec`/`Encoder`/`Decoder`,
 ///   bare-allocated exclusively through [`allocate_exact_dfu_shim`] (`Bridge.allocateExactDfuShim`)
@@ -7152,9 +7162,12 @@ fn is_identity_hashed_registry_object(handle: &HostRef) -> bool {
     .any(|prefix| key.starts_with(prefix))
 }
 
-/// Audited identity-`Object` exact shims whose real 26.3 / NeoForge 26.3.0.101 classes genuinely
+const ANY_VERSION_PREDICATE: &str =
+    "net/fabricmc/loader/impl/util/version/VersionPredicateParser$AnyVersionPredicate";
+
+/// Audited identity-`Object` exact shims whose real classes genuinely
 /// inherit `Object`'s identity `equals`/`hashCode` (and for `FMLLoader`, `AttachmentType`, and
-/// anonymous stream codecs, `Object#toString`) with ZERO unguarded non-shim interface defaults.
+/// anonymous stream codecs, `Object#toString`). See [`REAL_INHERITED_DEFAULTS`] for inherited JDK defaults.
 ///
 /// Every entry carries an explicit [`PinPolicy`] stating where its real-game counterpart is
 /// strongly reachable (or why it is weak/unpinned in the real game).
@@ -7173,6 +7186,13 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
             "pinned: the game holds its server for the server's life; an integrated server's pin goes when it stops (State::end_server)",
         ),
         why: "javap 26.3 server jar: super=MinecraftServer -> ReentrantBlockableEventLoop -> BlockableEventLoop -> Object, all shims, plus ServerInterface (a shim); no toString/equals/hashCode on any; non-shim interfaces Executor and AutoCloseable declare no defaults",
+    },
+    ExactShimEntry {
+        class: ANY_VERSION_PREDICATE,
+        pin: PinPolicy::Always(
+            "Fabric Loader 0.20.1 holds static final AnyVersionPredicate.INSTANCE",
+        ),
+        why: "Loader 0.20.1 and fdcd7c055 shim extend Object, inherit identity equals/hashCode and only Predicate.and/negate/or defaults. Shim toString and both test descriptors route to the host.",
     },
     ExactShimEntry {
         class: "net/fabricmc/loader/impl/ModContainerImpl",
@@ -7788,13 +7808,21 @@ fn is_verified_dfu_codec_shim(class: &str) -> bool {
 /// inherits the very same default: the method resolves to the JDK interface's own body in the
 /// real game too, so running it on the shim (where it calls the shim's routed methods, as it
 /// calls the real class's) is what the game runs. Each row was checked by reflection over the
-/// real 26.3 server jar and NeoForge 26.3.0.101's patched one (`Class#getMethod` resolving to
-/// the interface). `B4B5Scanner.auditAllowlist` refuses every other non-shim default. A row
+/// real 26.3 server jar and NeoForge 26.3.0.101's patched one for registries, or over
+/// Fabric Loader 0.20.1 and the fdcd7c055 shim for AnyVersionPredicate. `B4B5Scanner.auditAllowlist` refuses every other non-shim default. A row
 /// names the method with its descriptor, so an overload of an exempt default is still refused
 /// (r21 review F6.5).
 // Only the audits read it (B4B5Scanner.auditAllowlist and the lock tests); nothing at run time.
 #[cfg(test)]
 pub(crate) const REAL_INHERITED_DEFAULTS: &[(&str, &[&str])] = &[
+    (
+        ANY_VERSION_PREDICATE,
+        &[
+            "java/util/function/Predicate#and(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;",
+            "java/util/function/Predicate#negate()Ljava/util/function/Predicate;",
+            "java/util/function/Predicate#or(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;",
+        ],
+    ),
     (
         "net/minecraft/core/MappedRegistry",
         &[
@@ -9623,6 +9651,7 @@ mod lock_tests {
             HostKind::Registry,
             HostKind::ResourceKey,
             HostKind::FabricVersion,
+            HostKind::FabricAnyVersionPredicate,
             HostKind::NeoForgeModInfo,
             HostKind::RegistryHolder,
             HostKind::ArtifactVersion,
@@ -9631,6 +9660,15 @@ mod lock_tests {
                 super::requires_exact_shim(kind),
                 "{kind:?} must require an exact shim"
             );
+        }
+        assert!(matches!(
+            super::exact_shim_entry(super::ANY_VERSION_PREDICATE).map(|entry| entry.pin),
+            Some(super::PinPolicy::Always(_))
+        ));
+        for other in ["Single", "Multi"] {
+            assert!(!super::is_verified_exact_shim(&format!(
+                "net/fabricmc/loader/impl/util/version/VersionPredicateParser${other}VersionPredicate"
+            )));
         }
         // Explicit verified exact-shim allow-list admits only audited classes.
         for verified in [
@@ -10231,6 +10269,8 @@ mod level_hash_tests;
 mod list_tag_tests;
 #[cfg(test)]
 mod player_tests;
+#[cfg(test)]
+mod predicate_tests;
 #[cfg(test)]
 mod registry_tests;
 #[cfg(test)]

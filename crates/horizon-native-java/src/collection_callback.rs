@@ -32,11 +32,10 @@
 //!   the element. An iterator whose JDK class the host does not record
 //!   (a list a collector built, an unmodifiable view) is counted then.
 //!
-//! The callback is whichever of the two shapes the value is: an indy lambda or
-//! method reference (`Runtime::invoke_callback`), or an object of a jar class
-//! that implements the interface — for the latter the interface call is
-//! dispatched the way the `invokeinterface` opcode would dispatch it. A
-//! callback that is neither (a host marker) keeps the host's old answer.
+//! A callback can be an indy lambda, a method reference, or an object of
+//! a jar class that implements the interface. The last case uses ordinary
+//! interface dispatch. Host predicates use the same erased test as direct
+//! calls. Other host markers keep the host's existing answer.
 
 use crate::{
     Host, MethodRef, NativeError, Runtime, Value, is_collection_owner, is_map_owner,
@@ -61,6 +60,13 @@ const TEST: (&str, &str, &str) = (
     "test",
     "(Ljava/lang/Object;)Z",
 );
+
+/// Predicates with a host implementation of the erased Predicate.test method.
+/// A counted result from either implementation is never a selection decision.
+pub(crate) fn is_host_predicate(value: &Value) -> bool {
+    matches!(value, Value::Host(handle) if handle.kind() == crate::host_ref::HostKind::FabricAnyVersionPredicate)
+        || crate::host_jdk_constant::predicate_text(value).is_some()
+}
 
 impl<H: Host> Runtime<'_, H> {
     /// `Collection.forEach`, `Map.forEach` and `Collection.removeIf` on a
@@ -267,23 +273,14 @@ impl<H: Host> Runtime<'_, H> {
         Ok(false)
     }
 
-    /// A JDK body that runs a `Pattern.asPredicate()` predicate (a collection's
-    /// `removeIf`, a stream's `filter` and `anyMatch`/`allMatch`/`noneMatch`,
-    /// `Optional.filter`, a predicate combinator) stops where `test` was
-    /// counted: `counted_before` is the host's count taken before that call.
-    /// The call is counted already, and the host's neutral `false` is not what
-    /// the JDK computed (the element is not a `String`, or has a supplementary
-    /// character the engine refuses), so the enclosing operation does not go on
-    /// to remove, keep, count or answer from it. Any other callback keeps the
-    /// answer it always had.
-    pub(crate) fn stop_at_counted_pattern_test(
+    /// Stop a JDK body before it can use a counted host predicate's neutral false.
+    /// This covers removal, filters, stream match operations and combinators.
+    pub(crate) fn stop_at_counted_predicate_test(
         &self,
         callback: &Value,
         counted_before: usize,
     ) -> Result<(), NativeError> {
-        if crate::host_jdk_constant::predicate_text(callback).is_some()
-            && self.host.counted_unknown_calls() > counted_before
-        {
+        if is_host_predicate(callback) && self.host.counted_unknown_calls() > counted_before {
             return Err(NativeError::Metadata(crate::jdk_call::ABANDONED.into()));
         }
         Ok(())
@@ -304,11 +301,9 @@ impl<H: Host> Runtime<'_, H> {
             name: TEST.1.to_owned(),
             descriptor: TEST.2.to_owned(),
         };
-        // A `Predicate` from `Pattern.asPredicate()` is a host handle, not a
-        // callback: run its `test` (`regex_calls.rs`). One the engine cannot
-        // answer (an input with a supplementary character) goes to the host as
-        // the `test` call it is, so it is counted rather than read as "false".
-        if crate::host_jdk_constant::predicate_text(callback).is_some() {
+        // Regex tests can run directly. The host handles the Fabric predicate
+        // and counts unsupported operands for either implementation.
+        if is_host_predicate(callback) {
             let counted = self.host.counted_unknown_calls();
             let answer =
                 match self.invoke_regex(&call, Some(callback), std::slice::from_ref(value))? {
@@ -321,7 +316,7 @@ impl<H: Host> Runtime<'_, H> {
             // The count is the enclosing operation's too: its neutral `false`
             // is not an answer (`removeIf` would keep the element, as if the
             // JDK had tested it).
-            self.stop_at_counted_pattern_test(callback, counted)?;
+            self.stop_at_counted_predicate_test(callback, counted)?;
             return Ok(matches!(answer, Value::Int(flag) if flag != 0));
         }
         if let Some((owner, jar_owned)) = self.dispatch_owner(&call, 0xb9, Some(callback))

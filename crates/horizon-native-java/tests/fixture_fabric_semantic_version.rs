@@ -262,3 +262,67 @@ fn compare_to_stays_counted() {
         host.unknown_host_calls()
     );
 }
+
+/// The Loader's zero-term predicate accepts every Version and null. A raw
+/// String fails its bridge cast on Java. The interpreter must stop at that
+/// counted test before a JDK body can use the neutral false.
+#[test]
+fn wildcard_predicate_callbacks() {
+    use horizon_native_java::Value;
+    let mut sources = STUBS.to_vec();
+    sources.push((
+        "net/fabricmc/loader/api/metadata/version/VersionPredicate.java",
+        r#"package net.fabricmc.loader.api.metadata.version;
+        public interface VersionPredicate extends java.util.function.Predicate<net.fabricmc.loader.api.Version> {
+            static VersionPredicate parse(String text) { throw new AssertionError(); }
+        }"#,
+    ));
+    sources.push((
+        "demo/Probe.java",
+        include_str!("fixtures/fabric_semantic_version/predicate/demo/Probe.java"),
+    ));
+    let fixture = Fixture::build_with_mod_json(
+        "fabric-any-predicate-callback",
+        &sources,
+        r#"{"id":"probe-fixture","version":"22.1.7","schemaVersion":1}"#,
+    );
+    let mut mismatches = Vec::new();
+    for name in [
+        "mutable",
+        "metadata",
+        "fixed",
+        "unrelated",
+        "rawList",
+        "rawOptional",
+        "rawStream",
+    ] {
+        let mut host = fixture
+            .jar
+            .seed_host(StdHost::new().with_environment_type("SERVER"));
+        let result = fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            name,
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        );
+        let counts = host.unknown_host_calls();
+        let correct = if name.starts_with("raw") {
+            result.as_ref().is_err_and(|e| {
+                e.to_string()
+                    .contains("JDK body stopped at a counted host answer")
+            }) && counts
+                == [(
+                    "java/util/function/Predicate#test(Ljava/lang/Object;)Z".to_owned(),
+                    1,
+                )]
+        } else {
+            matches!(&result, Ok(Value::Ref(Some(text))) if text == "ok") && counts.is_empty()
+        };
+        if !correct {
+            mismatches.push(format!("{name}: {result:?}, {counts:?}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}

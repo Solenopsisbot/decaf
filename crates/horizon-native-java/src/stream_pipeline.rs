@@ -1104,9 +1104,9 @@ impl<H: crate::Host> crate::Runtime<'_, H> {
                     args,
                 )?;
                 // A `filter`/`anyMatch`/`allMatch`/`noneMatch` whose
-                // `Pattern.asPredicate()` test was counted stops there: the
+                // host predicate test was counted stops there: the
                 // stream does not answer from the host's neutral `false`.
-                self.stop_at_counted_pattern_test(callback, counted)?;
+                self.stop_at_counted_predicate_test(callback, counted)?;
                 Ok(answer)
             }
             None => self.apply_callback(callback, args),
