@@ -1018,6 +1018,250 @@ public final class FileProbe {
     }
 
     /**
+     * Realpack-r19 (servercore's dazzleconf): a config written through a new
+     * {@code (CREATE_NEW, WRITE)} channel and {@code Channels.newWriter}, a second
+     * {@code CREATE_NEW} refused, read back through a {@code READ} channel and
+     * {@code Channels.newReader}, and rewritten through {@code (WRITE, TRUNCATE_EXISTING)}.
+     * JDK 25: "a: 1|exists|b: 2".
+     */
+    public static String r19ChannelRoundTrip() throws Exception {
+        Path p = Path.of("config/h6-fs-r19-chan.yml");
+        try (var ch = java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.CREATE_NEW,
+                java.nio.file.StandardOpenOption.WRITE);
+                var w = java.nio.channels.Channels.newWriter(ch,
+                        java.nio.charset.StandardCharsets.UTF_8.newEncoder(), -1)) {
+            w.write("a: 1\n");
+        }
+        String again;
+        try {
+            java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.CREATE_NEW,
+                    java.nio.file.StandardOpenOption.WRITE);
+            again = "opened";
+        } catch (java.nio.file.FileAlreadyExistsException e) {
+            again = "exists";
+        }
+        StringBuilder read = new StringBuilder();
+        try (var ch = java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.READ);
+                var r = java.nio.channels.Channels.newReader(ch,
+                        java.nio.charset.StandardCharsets.UTF_8.newDecoder(), -1)) {
+            for (int c = r.read(); c != -1; c = r.read()) read.append((char) c);
+        }
+        try (var ch = java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.WRITE,
+                java.nio.file.StandardOpenOption.TRUNCATE_EXISTING);
+                var w = java.nio.channels.Channels.newWriter(ch, java.nio.charset.StandardCharsets.UTF_8)) {
+            w.write("b: 2\n");
+        }
+        return read.toString().trim() + "|" + again + "|" + Files.readString(p).trim();
+    }
+
+    /**
+     * Realpack-r19: a default (read) channel's sequential read and position, a write on it,
+     * the closed channel, and a missing file. JDK 25:
+     * "2,2,NonWritable,Closed,NoSuchFile,false".
+     */
+    public static String r19ChannelEdges() throws Exception {
+        Path p = Path.of("config/h6-fs-r19-edge.txt");
+        Files.writeString(p, "xyz");
+        var ch = java.nio.channels.FileChannel.open(p);
+        int n = ch.read(java.nio.ByteBuffer.allocate(2));
+        long position = ch.position();
+        String write;
+        try {
+            ch.write(java.nio.ByteBuffer.wrap(new byte[] {1}));
+            write = "wrote";
+        } catch (java.nio.channels.NonWritableChannelException e) {
+            write = "NonWritable";
+        }
+        ch.close();
+        String closed;
+        try {
+            ch.read(java.nio.ByteBuffer.allocate(1));
+            closed = "read";
+        } catch (java.nio.channels.ClosedChannelException e) {
+            closed = "Closed";
+        }
+        String missing;
+        try {
+            java.nio.channels.FileChannel.open(Path.of("config/h6-fs-r19-missing.txt"));
+            missing = "opened";
+        } catch (java.nio.file.NoSuchFileException e) {
+            missing = "NoSuchFile";
+        }
+        return n + "," + position + "," + write + "," + closed + "," + missing + "," + ch.isOpen();
+    }
+
+    /**
+     * Realpack-r19: the errors of a channel open the model answers from {@code exists}: a
+     * {@code (WRITE, TRUNCATE_EXISTING)} open of a missing file, and a read and a
+     * {@code CREATE_NEW} open below a regular file (ENOTDIR: a plain
+     * {@code FileSystemException}, reason "Not a directory"; {@code getReason} itself is
+     * counted, so only the exact class is compared). JDK 25:
+     * "NoSuchFileException|FileSystemException|FileSystemException".
+     */
+    public static String r19ChannelMissing() throws Exception {
+        Path file = Path.of("config/h6-fs-r19-plain.txt");
+        Files.writeString(file, "x");
+        StringBuilder out = new StringBuilder();
+        java.nio.file.OpenOption[][] sets = {
+            {java.nio.file.StandardOpenOption.WRITE, java.nio.file.StandardOpenOption.TRUNCATE_EXISTING},
+            {},
+            {java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE},
+        };
+        Path[] paths = {Path.of("config/h6-fs-r19-gone.txt"), file.resolve("x"), file.resolve("y")};
+        for (int i = 0; i < sets.length; i++) {
+            if (i > 0) out.append('|');
+            try {
+                java.nio.channels.FileChannel.open(paths[i], sets[i]).close();
+                out.append("opened");
+            } catch (java.nio.file.FileSystemException e) {
+                out.append(e.getClass().getSimpleName());
+            }
+        }
+        return out.toString();
+    }
+
+    /**
+     * Realpack-r19: an option set the channel does not model ({@code APPEND}) is counted, as
+     * all of {@code FileChannel} was. A {@code FileChannel} has no placeholder, so the counted
+     * answer is refused at its return. JDK 25: "opened".
+     */
+    public static String r19ChannelAppend() throws Exception {
+        Path p = Path.of("config/h6-fs-r19-append.txt");
+        Files.writeString(p, "x");
+        java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.APPEND).close();
+        return "opened";
+    }
+
+    /**
+     * Review r19 B1: a read into a read-only buffer, which JDK 25 refuses
+     * ({@code IOUtil.read}: IllegalArgumentException "Read-only buffer") after the open and
+     * mode checks and before reading anything, so the position does not move: with room in the
+     * buffer, with none, and at the end of the file. JDK 25:
+     * "IllegalArgumentException:Read-only buffer,0|abcd,4|IllegalArgumentException,4|ef,6|IllegalArgumentException,6".
+     */
+    public static String r19ChannelReadOnlyBuffer() throws Exception {
+        Path p = Path.of("config/h6-fs-r19-robuf.txt");
+        Files.writeString(p, "abcdef");
+        StringBuilder out = new StringBuilder();
+        try (var ch = java.nio.channels.FileChannel.open(p)) {
+            java.nio.ByteBuffer[] readOnly = {
+                java.nio.ByteBuffer.allocate(4).asReadOnlyBuffer(),
+                java.nio.ByteBuffer.allocate(0).asReadOnlyBuffer(),
+                java.nio.ByteBuffer.allocate(4).asReadOnlyBuffer(),
+            };
+            for (int i = 0; i < readOnly.length; i++) {
+                if (i > 0) {
+                    var buf = java.nio.ByteBuffer.allocate(4);
+                    int n = ch.read(buf);
+                    out.append('|').append(new String(buf.array(), 0, n, java.nio.charset.StandardCharsets.UTF_8))
+                            .append(',').append(ch.position()).append('|');
+                }
+                try {
+                    int n = ch.read(readOnly[i]);
+                    out.append("read ").append(n);
+                } catch (IllegalArgumentException e) {
+                    out.append(e.getClass().getSimpleName());
+                    if (i == 0) out.append(':').append(e.getMessage());
+                }
+                out.append(',').append(ch.position());
+            }
+        }
+        return out.toString();
+    }
+
+    /**
+     * Review r19 M1: write option sets the channel does not model, which a looser write-only
+     * test would answer as the default create-or-truncate open of a missing file:
+     * {@code DELETE_ON_CLOSE} with {@code (WRITE, CREATE, TRUNCATE_EXISTING)}, and
+     * {@code APPEND} with and without {@code WRITE}. Each is counted (and refused: a
+     * {@code FileChannel} has no placeholder). JDK 25: "opened".
+     */
+    public static String r19ChannelDeleteOnClose() throws Exception {
+        java.nio.channels.FileChannel.open(Path.of("config/h6-fs-r19-doc.txt"), java.nio.file.StandardOpenOption.WRITE,
+                java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+                java.nio.file.StandardOpenOption.DELETE_ON_CLOSE).close();
+        return "opened";
+    }
+
+    /** Review r19 M1: {@code (APPEND, CREATE)} of a missing file. JDK 25: "opened". */
+    public static String r19ChannelAppendCreate() throws Exception {
+        Path p = Path.of("config/h6-fs-r19-appcreate.txt");
+        java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.APPEND,
+                java.nio.file.StandardOpenOption.CREATE).close();
+        Files.deleteIfExists(p);
+        return "opened";
+    }
+
+    /** Review r19 M1: {@code (WRITE, APPEND, CREATE)} of a missing file. JDK 25: "opened". */
+    public static String r19ChannelWriteAppendCreate() throws Exception {
+        Path p = Path.of("config/h6-fs-r19-wappcreate.txt");
+        java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.WRITE,
+                java.nio.file.StandardOpenOption.APPEND, java.nio.file.StandardOpenOption.CREATE).close();
+        Files.deleteIfExists(p);
+        return "opened";
+    }
+
+    /**
+     * Realpack-r18 (packet-fixer's config save): {@code store} on an exact {@code Properties}
+     * into {@code Files.newOutputStream} runs as the JDK's, is counted (the date line), and
+     * makes only its own file unknown, so another file of the game folder is still answered.
+     * JDK 25: "other|true".
+     */
+    public static String r18StoreScoped() throws Exception {
+        Path p = Path.of("config/h6-fs-r18-store.properties");
+        Path q = Path.of("config/h6-fs-r18-other.txt");
+        Files.writeString(q, "other");
+        var props = new java.util.Properties();
+        props.setProperty("k", "v");
+        OutputStream out = Files.newOutputStream(p);
+        props.store(out, "c");
+        return Files.readString(q) + "|" + Files.exists(q);
+    }
+
+    /**
+     * Realpack-r18: the stored file itself holds the host clock, so reading it back is counted
+     * (through {@code new FileOutputStream}, the other stand-in): its {@code exists} is
+     * counted and answers the placeholder {@code false}. JDK 25: "true".
+     */
+    public static String r18StoreFileUnknown() throws Exception {
+        Path p = Path.of("config/h6-fs-r18-own.properties");
+        var props = new java.util.Properties();
+        props.setProperty("k", "v");
+        OutputStream out = new java.io.FileOutputStream(p.toFile());
+        props.store(out, null);
+        return "" + Files.exists(p);
+    }
+
+    /**
+     * Realpack-r18: into a {@code ByteArrayOutputStream} the clock reaches the mod's memory,
+     * so {@code store} is counted as before and sets the epoch: the next file call is counted.
+     * JDK 25: "true|true".
+     */
+    public static String r18StoreToMemory() throws Exception {
+        Path q = Path.of("config/h6-fs-r18-mem.txt");
+        Files.writeString(q, "x");
+        var props = new java.util.Properties();
+        props.setProperty("k", "v");
+        var bytes = new java.io.ByteArrayOutputStream();
+        props.store(bytes, null);
+        return "true|" + Files.exists(q);
+    }
+
+    /**
+     * Realpack-r18: a mod's subclass of {@code Properties} (its {@code entrySet} could be the
+     * mod's) keeps the old rule even into a stand-in stream. JDK 25: "true".
+     */
+    public static String r18StoreSubclass() throws Exception {
+        Path p = Path.of("config/h6-fs-r18-sub.properties");
+        Path q = Path.of("config/h6-fs-r18-sub.txt");
+        Files.writeString(q, "x");
+        var props = new java.util.Properties() {};
+        props.setProperty("k", "v");
+        props.store(Files.newOutputStream(p), null);
+        return "" + Files.exists(q);
+    }
+
+    /**
      * Fileio round 11b (B2): a null array written to a raw file stream is counted on both sides
      * (JDK 25: `NullPointerException: Cannot read the array length because "b" is null`).
      */

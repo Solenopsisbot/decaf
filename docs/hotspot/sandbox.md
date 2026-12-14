@@ -225,6 +225,13 @@ marked unknown in the default model, so calls on them are counted. See
      `InputStream`, `FileInputStream`, `BufferedInputStream`, `Reader`, `FileReader`,
      `InputStreamReader`, `BufferedReader`, `StringReader`, and E. `Scanner`'s reads, at JDK
      data: only the interpreter's model-built streams qualify as receivers.
+   - F. (realpack-r17) Mixin's `MixinService.getService()`, by exact owner, name and
+     descriptor, at Pure. In the sponge-mixin Fabric Loader 0.20.1 ships it is
+     `getInstance().getServiceInstance()`: the static singleton's `service` field, built by
+     `initService` (a `ServiceLoader` lookup) only while the field is null, and Knot runs
+     `MixinBootstrap.init` before any config plugin. A plugin calling it to reach the bytecode
+     provider used to set the epoch in the interpreter's run of that jar's plugins. A jar that
+     ships its own `MixinService` is a jar owner and still sets the epoch.
 
    A jar class under a JDK name is never on the list. `createSymbolicLink` and `createLink` are
    never answered, so they always set the epoch. With `DECAF_EPOCH_TRACE=<file>` set, the first
@@ -451,6 +458,316 @@ classes' interpreted statics may still reach those objects and the JVM never doe
 one of the interpreter's own `File` objects (no stream, it holds nothing) and a `?poisoned:` stream
 (it only ever counts more). The interpreter's bootstrap injectors run before the checks and keep
 their effects (the JVM does not rerun them). The shadow run's counted calls stay counted.
+
+### Properties.store (realpack-r18)
+
+`Properties.store(OutputStream, String)` is counted (fileio round 11b): JDK 25 writes `#` plus
+`new Date().toString()`, the host clock in the host's zone. Before r18 that count set the file epoch.
+packet-fixer's Mixin plugin saves `config/packetfixer.properties` this way in its `onLoad`, so every
+config read in selection after it was counted. That stopped zfastnoise (zconfig) and Do a Barrel Roll.
+
+On HotSpot (`FileStreams.storeIntoStandIn`/`store`, sandbox.rs `IO_SCOPED`), a store qualifies when the
+receiver is exactly `java.util.Properties` and `out` is a stand-in stream of the file model
+(`new FileOutputStream`, `Files.newOutputStream`). Then:
+- the JDK's own `store` runs, and every byte reaches the model through the stand-in's members, which
+  answer or count each write as they would for the mod;
+- the call is counted, and the stream's file, only it, becomes unknown; the epoch is not set;
+- the count is made whether `store` returned or threw, and the JDK's exception is the mod's.
+
+The clock reaches nothing but `out`: `store` wraps it in an `OutputStreamWriter` (ISO-8859-1) and a
+`BufferedWriter`, writes the comment, the date and the entries, and flushes. On an exact `Properties`
+nothing it calls is a mod's. A subclass could override `entrySet`, the iteration it reads.
+
+Every other store keeps the old rule (counted, epoch set):
+- a mod's or JDK wrapper stream;
+- a `ByteArrayOutputStream`, whose bytes the mod can read back;
+- a stream counted earlier;
+- a stream from another session;
+- a subclass receiver;
+- `store(Writer, ..)`.
+
+The interpreter, frozen, still sets the epoch for every store. Its plugin runs are rolled back
+before the JVM's (`restore_files`).
+
+`FileProbe.r18Store*` pins four cases on HotSpot, with JDK 25's answers in its comments:
+- **Scoped**: another file stays answered.
+- **Own file**: the stored file's own `exists` is counted.
+- **To memory**: the store sets the epoch.
+- **Subclass**: the store sets the epoch.
+
+### File channels (realpack-r19)
+
+servercore's config library (dazzleconf, `ConfigManager.reloadConfigData`) runs in Mixin selection. It
+opens its YAML config through `FileChannel.open` three times:
+1. `(CREATE_NEW, WRITE)` writes the defaults through `Channels.newWriter(ch, encoder, -1)`;
+2. `(READ)` loads them through `Channels.newReader(ch, decoder, -1)`;
+3. `(WRITE, TRUNCATE_EXISTING)` writes them back.
+
+All of `FileChannel` was counted, so the first open set the epoch and servercore was dropped.
+
+On JDK 25's default file system, `FileChannel.open`, `Files.newInputStream` and `Files.newOutputStream`
+all open through `newByteChannel` with the same option set. So a channel can be modelled from the
+factories, which answer two opens: reading an existing file, and the default create-or-truncate
+write. `FileChannels.open` (Policy's MODEL row) handles:
+- **read-only** (no options, or `READ`);
+- **write-only** (`WRITE` plus any of `CREATE`, `CREATE_NEW`, `TRUNCATE_EXISTING`).
+
+It asks the model about the path's ancestors first, walking up from the parent. The model counts a
+stat below a regular file, so the file's own `exists` comes only once its parent is a directory:
+- an ancestor that is a regular file: `FileSystemException` "Not a directory" (ENOTDIR), whatever the
+  options;
+- a missing parent: `NoSuchFileException` (ENOENT), whatever the options.
+
+Then it asks the model's `Files.exists` of the file:
+- `CREATE_NEW` of an existing file throws `FileAlreadyExistsException`;
+- a read, or a write with neither `CREATE` nor `CREATE_NEW`, of a missing file throws
+  `NoSuchFileException`;
+- a write-only open of an existing file without `TRUNCATE_EXISTING` overwrites in place. The model has
+  no answer for that, so it is counted;
+- everything else opens through the factory (`FileStreams.openChannel`, with no options) and wraps the
+  stand-in stream in `FileChannels.Channel`.
+
+A check the model counts makes the whole open counted.
+
+The channel answers these members, and counts the rest (positioned I/O, `size`, `truncate`, `force`, `map`,
+locks, transfers):
+- `read(ByteBuffer)` is one bulk read of the stand-in. If the model counted that read, it refuses
+  instead of returning a placeholder: `StreamDecoder` loops until `-1`, and only the answer could
+  end that loop (the r16 counted-return rule);
+- `write(ByteBuffer)` writes every byte;
+- `position()`, `close` and `isOpen`;
+- after `close`, `ClosedChannelException`; reading a write channel throws `NonReadableChannelException`,
+  writing a read channel `NonWritableChannelException`;
+- reading into a read-only buffer throws `IllegalArgumentException("Read-only buffer")` before anything
+  is read, so the position does not move, whatever room the buffer has and wherever the file is
+  (review r19 B1).
+
+The checks run in JDK 25's order (`FileChannelImpl.implRead`/`implWrite`/`position`, then `IOUtil`):
+open, mode, interrupt, buffer. A null buffer is counted: the JDK's `NullPointerException` text names
+its own frame. A call on an interrupted thread is counted as well. JDK 25 would close the channel and
+throw `ClosedByInterruptException`, but a mod cannot reach that in a clean run, because
+`Thread#interrupt` is counted and never sets the status (review r19 L2).
+
+Review r19 audited every channel member against `FileChannelImpl`:
+- `read(ByteBuffer)`: open, readable, interrupt, read-only, empty (0), end (-1). Fixed: the read-only
+  check was missing.
+- `write(ByteBuffer)`: open, writable, interrupt, then the bytes. A read-only source is read like any
+  other, which is JDK 25's behaviour (`IOUtil.write` only `put`s from it).
+- `position()`: open, interrupt.
+- Scattering and gathering `read`/`write(ByteBuffer[], int, int)`, and positioned
+  `read`/`write(ByteBuffer, long)`: counted, including the JDK's index and negative-position checks.
+- `transferTo`/`transferFrom`, `position(long)`, `size`, `truncate`, `force`, `map`, `lock`, `tryLock`:
+  counted.
+- `close` and `isOpen`: `AbstractInterruptibleChannel`'s own.
+
+`Channels.newReader`/`newWriter` (the `CharsetDecoder`/`CharsetEncoder` + `int` forms and the `Charset`
+forms) pass for such a channel with a boot-loader coder, and are otherwise counted.
+
+These are counted, as before: any other option set (`APPEND`, read and write together,
+`DELETE_ON_CLOSE`, `SYNC`, a mod's own `OpenOption`), a `Path` from another file system, and
+`FileChannel`'s constructor (REFUSE). The interpreter, frozen, still counts all of `FileChannel`, so
+the probe rows are HotSpot-only.
+
+`FileProbe.r19Channel*` pins these against JDK 25:
+- **RoundTrip**: dazzleconf's three opens and both coders;
+- **Edges**: partial read, position, write to a read channel, closed, missing;
+- **Missing**: `TRUNCATE_EXISTING` of a missing file, ENOTDIR for a read and for `CREATE_NEW` (by exact
+  class: `getReason` is counted);
+- **Append**: counted; a `FileChannel` has no placeholder, so the answer is refused at its return;
+- **ReadOnlyBuffer**: a read-only buffer with room, with none, and at the end of the file (review r19 B1);
+- **DeleteOnClose**, **AppendCreate**, **WriteAppendCreate**: `(WRITE, CREATE, TRUNCATE_EXISTING,
+  DELETE_ON_CLOSE)`, `(APPEND, CREATE)` and `(WRITE, APPEND, CREATE)` of a missing file, all counted.
+  A looser write-only test would answer each as a create-or-truncate open (review r19 M1).
+
+### Asynchronous file writes (realpack-r16)
+
+nightconfig 3.6's `WriteAsyncFileConfig`, the default `FileConfig` its builders make, saves through
+`java.nio.channels.AsynchronousFileChannel`. zfastnoise's Mixin plugin reaches it through zconfig's
+`loadDefaults`. `AsyncFiles` models exactly the four members it uses. Everything else in
+`java.nio.channels` stays counted. That includes the `Future` form of `write`, the executor form of
+`open`, `read`, `force`, `lock` and `truncate`.
+
+**What the JDK does.** On Linux, `AsynchronousFileChannel.open(path, options)` is
+`SimpleAsynchronousFileChannelImpl`. `write(src, position, attachment, handler)` submits a task to
+the default thread pool and returns. The pool thread writes, then calls
+`handler.completed(Integer n, attachment)` on itself, never on the caller's thread.
+
+**What the model does.**
+- **`open`** (MODEL) accepts only exactly `{WRITE, CREATE}` or `{WRITE, CREATE, TRUNCATE_EXISTING}`,
+  as a set (order and repeats do not matter). Those are nightconfig's APPEND and REPLACE modes. Any
+  other set, a non-`StandardOpenOption`, or a path outside the default file system is counted.
+  - The open itself is the model's `Files.writeString(path, "", same options)`, with `APPEND`
+    added to `{WRITE, CREATE}`: appending nothing is the same no-op on an existing file, and the
+    model counts a non-truncating, non-appending write over one. The file model's
+    byte `write` answers only create-or-truncate, while its `writeString` applies `WRITE`,
+    `CREATE`, `APPEND` and `TRUNCATE_EXISTING` itself. The JDK opens both through
+    `UnixChannelFactory` with the same flags: create if missing, truncate if asked, write nothing.
+  - What open(2) refuses there is checked first in the model: `exists` and `isDirectory` of the
+    parent, then `isDirectory` of the path, in open(2)'s own order. A counted check stays in the
+    launch's counts. It throws
+    what `UnixException.translateToIOException` makes of it: `NoSuchFileException` for a missing
+    parent, and `FileSystemException(path, null, "Is a directory")` or `"Not a directory"`.
+    The model's `writeString` would count those instead.
+- **`size`** is the model file's length. It throws `ClosedChannelException` after `close`. On a
+  file the model no longer knows (a counted write made it unknown), the model's read refuses, as
+  any `readAllBytes` of it does.
+- **`write`** is answered only when all of these hold:
+  - the handler is nightconfig's own (below);
+  - the attachment is null;
+  - the channel is open;
+  - the position equals the model file's size at that moment.
+
+  The remaining bytes must be strict UTF-8 that re-encodes to the same bytes (nightconfig's
+  default charset); otherwise the write is counted. They are appended in the model *now*, with
+  `writeString(path, text, WRITE, APPEND)`, and the buffer's position moves to its limit. The JDK does the same after a full write to a regular file, so this is the pool doing the
+  I/O at once. `completed(Integer.valueOf(n), null)` is queued. Anything else is counted, and
+  nothing is written or queued.
+- **`close`** is idempotent and `isOpen` reports it.
+
+**The open file, not the path (review B2).** The JDK's channel holds a descriptor. After its path
+is deleted and recreated, or replaced, `size` is still the length of the file it opened, and a
+`write` goes to that file. The file model knows files by path only. So the channel answers `size`
+and `write` from the path only while no file call at all has been made since its own last step.
+`Boundary.fileCalls()` counts every whole-file model call and every file-stream call, on any
+thread. Once anything has moved it, the channel is stale for good: `size` is counted, and an
+allow-listed `write` is counted and wedges its config. nightconfig's `save` makes its open, `size`
+and `write` with no file call between them, so it is still answered.
+
+**Counted model steps.** After the file epoch (a counted file call that is not file-inert),
+the model's own `exists`, `isDirectory`, `readAllBytes` and `writeString` are counted too. A
+counted model call answers a placeholder, such as `false` for `exists`, not the file. So
+`AsyncFiles` reads `Boundary.countedCalls()` (the session's counted host calls) before and after
+its steps, and treats any step that moved it as unanswered:
+- `open` is counted and answers a placeholder channel, as before r16, instead of throwing
+  `NoSuchFileException` from a placeholder `false`.
+- `size` is counted.
+- the allow-listed handler's `write` is counted, and its guard is marked wedged (below).
+
+The stand-in is a `FileStreams.standIn`, so reflection on it is counted. Its `toString` names the
+JDK's class. Its `getClass()` (review B1) is counted, as the channel streams' is
+(`FileStreams.jdkClass`): the JDK's `SimpleAsynchronousFileChannelImpl` is not its superclass, so
+mapping it would make `isInstance` and `cast` answer wrongly. Its `hashCode` is identity, as the
+JDK's.
+
+**When the handler runs (`AsyncFiles.drain`).** The handler is deferred, never run inline. It runs
+on the calling thread at the first of these points:
+1. **A mod call site** (`Boundary.Site.invoke`). The thread must hold no monitor and no ownable
+   synchronizer (ThreadMXBean `getLockedMonitors`/`getLockedSynchronizers`), and no `<clinit>` may
+   be on its stack. After 64 failed checks on a queue, it waits for point 3.
+2. **`Object.wait()` on the handler's own guard** (`channelGuard`). A real `wait()` releases the
+   guard, the pool's handler takes it, closes the channel and calls `notify()`, and the wait
+   returns. So the queue runs and the wait returns as if notified. The handler takes no lock but
+   its own guard, so monitors and `ReentrantLock`s the thread holds besides do not delay it on the
+   JDK, and do not stop it here (review B3). Two things do:
+   - A queued handler whose guard the thread holds (another config's, entered around this one)
+     would block on the JDK until the block ends. It stays queued, and only the others run.
+   - A `<clinit>` on the stack of a class the handler could touch (nightconfig's, the JDK's or
+     Decaf's) would be seen half-initialised. That wait is refused. A mod's own class initialiser
+     (a config holder's `static {}`) is none of these, and the handler runs.
+
+   Inside a drain, the handler's own `notify()`/`notifyAll()` on that guard is answered as a no-op.
+   That holds when the thread holds the guard and no other thread waits on it (`dumpAllThreads`,
+   by identity hash and class). Otherwise it stays counted.
+3. **The end of the step.** That is after Mixin's config selection (`Entrypoints.open`), after each
+   Fabric entrypoint (`Entrypoints.invoke`, before its refusals are read), and after each NeoForge
+   stage (`Boundary.stageGuard`). No mod frame is left there, so no mod monitor is held. The drain
+   still skips any handler whose guard the thread holds (review F3), so the argument does not
+   rest on its callers.
+
+**Why that is a schedule real Java can produce.** Each point is an instruction boundary at which
+the pool thread could have run the handler from start to end while the caller was preempted.
+- It never blocks there:
+  - the caller holds no monitor the handler takes (point 2: its guard, which a real `wait`
+    releases; handlers whose guard is held stay queued);
+  - no other thread runs mod code that could hold one;
+  - no class it may initialise is half-initialised by this thread.
+- The handler sees every write the caller made before that point, which is a sequentially
+  consistent execution, and those are always allowed.
+- Running it later than the pool would is also allowed, since the pool may be slow.
+
+Against nightconfig's bytecode (identical in 3.6.5 and 3.6.7), `save(boolean)` is:
+`synchronized (channelGuard) { channel = open(path, options); channel.write(buf, channel.size(), null, handler); }`.
+The handler's second branch is `synchronized (channelGuard) { channel.close(); channel = null; } finally { channelGuard.notify(); }`,
+so on the JDK it cannot pass `monitorenter` until the caller leaves that block. With deferral it
+cannot run inside it either: inside the block the thread holds the guard, so point 1 never fires
+there, and point 2 needs a `wait`. Anything the caller does in the block after `write` (reading or
+swapping `channel`, a second `save` that sets `mustWriteAgain`) happens before the handler, as on
+the JDK. Inline execution would have put the handler inside the block, an order the JDK cannot
+produce.
+
+**The exact handler.** `ModClassLoader` records the SHA-256 of the jar bytes it defined
+`WriteAsyncFileConfig` and `WriteAsyncFileConfig$WriteCompletedHandler` from. A class Mixin wove
+records nothing. `AsyncFiles.allowed` accepts a handler only when all of these hold:
+- its class has that name and was defined by a mod loader;
+- its `this$0` is that loader's `WriteAsyncFileConfig`;
+- the two digests are one of nightconfig 3.6.5's or 3.6.7's pairs. Those are the copies in the
+  pack: Iceberg and C2ME ship 3.6.5; GlitchCore, Biomes O' Plenty, Serene Seasons and TerraBlender
+  ship 3.6.7. Their `javap -c -p` listings are equal once constant-pool indices are dropped.
+
+From that bytecode:
+- The handler reads no thread identity (`Thread.currentThread`), no thread name, no thread local,
+  no interrupt status and no context loader. None of nightconfig 3.6 uses a `ThreadLocal` or a
+  `java.util.concurrent.locks` lock. Its only `currentThread` is `close()`'s re-interrupt, on the
+  caller's side.
+- It sets `currentlyWriting` false, then either calls `save(false)` (when `mustWriteAgain` was set)
+  or closes and clears the channel under the guard and notifies.
+- `save(false)` runs the config's `ConfigWriter`, which is not on the allow-list. On the JDK that
+  runs on the pool thread. So a handler about to take that branch is counted
+  (`WriteCompletedHandler#completed`) and not run. Run after the count, it would meet the epoch
+  the count set, and its own file steps would answer placeholders.
+- A handler that throws would end at the pool thread's uncaught-exception handler, which Decaf
+  does not run, so it is counted.
+
+**Wedged configs.** A config whose handler will never complete stays `currentlyWriting`, and its
+`close()` loops on `while (currentlyWriting.get()) channelGuard.wait()`. A counted `wait` returns
+at once, so that loop would spin for ever. `AsyncFiles` marks the guard wedged when:
+- the allow-listed handler's `write` is counted;
+- its save-again is counted;
+- a drained handler ends (returns, throws or is refused) with the config still
+  `currentlyWriting` and no handler for that guard queued.
+
+A `wait()` on a wedged guard the thread holds is refused ("a channelGuard whose deferred write was
+counted"), so the step fails with a reason instead of hanging. The JDK's handler would have run
+and the wait returned, so this is never an answer.
+
+**No handler coming (review F1).** A save whose open fails (a missing parent: nightconfig's
+`failed` throws `WritingException`) leaves the config `currentlyWriting` with nothing queued. Its
+`close()` then waits for ever, on the JDK too. A `wait` made by the allow-listed
+`WriteAsyncFileConfig#close` (the mod frame below the call, by class, loader and digest) on a
+guard no thread has a handler queued for is refused ("no write of the config is pending"). As a
+rule, no `wait` that only a deferred handler can end is ever counted: a counted `wait` returns at
+once, and nightconfig's `while (currentlyWriting) wait()` would spin.
+
+**Format probes.** nightconfig's `FormatDetector.<clinit>` calls `Class.forName` on HOCON,
+JSON and YAML. Iceberg ships only TOML, so each is a load no path supplies, counted as before
+r16 (`record_missing_loads`). That is not this model's to answer.
+
+**Not modelled.** A mod that spins on `currentlyWriting` with no mod call site in the loop would
+never see the handler run (the JDK's pool would). nightconfig and zconfig do not do this.
+
+Tests (`tests/fabric_entrypoints.rs`, with `DECAF_NIGHTCONFIG_JAR` set to Iceberg 1.4.3.1):
+- `nightconfig_async_save_defers_its_handler_past_the_callers_lock`:
+  - a JDK oracle under `unshare -rn` for `open`'s option sets and its three errors, `size`, `close` twice,
+    `size` after `close`, and REPLACE and APPEND saves read back;
+  - the ordering case: in the block after `save`, the caller still sees the open channel and swaps
+    the field for another, which the handler then closes;
+  - the step's-end drain;
+  - the counted save-again, and the refused `close()` on its wedged guard;
+  - an open after the file epoch, counted rather than answered from placeholder `exists`;
+  - counted `Future` writes, mod handlers, `force` and other option sets.
+  - review B1-B3 and F1-F3: `getClass` counted; a file deleted and recreated under an open
+    channel (the JDK's `size` is 5, the old file's) counted; `save` and `close` under a mod
+    monitor, a `ReentrantLock` and in a mod's `static {}`, as the JDK answers them; another
+    config's `close()` inside a held guard, whose own handler stays queued (the JDK's
+    `outerOpen=true`); `close()` after a failed open refused.
+- `a_handler_named_as_nightconfigs_but_not_its_bytes_is_counted`.
+
+`DECAF_NIGHTCONFIG_JAR` is a path list. `scripts/fetch_nightconfig.sh` (sourced by
+`fetch_inputs.sh`, so by `build.sh`) sets nightconfig 3.6.5's `core` and `toml` from Maven
+Central, pinned by SHA-256; their classes are byte-identical to Iceberg 1.4.3.1's copy. With
+`DECAF_REQUIRE_MIXIN=1` or `DECAF_REQUIRE_NIGHTCONFIG=1`, an unset jar fails the test instead of
+skipping it. CI has no decaf-hotspot test job (its inputs live in agentbox storage), so these run
+in the gates, as `RUNES_JAR` and the modmeta tests do.
 
 ## File streams
 
@@ -920,7 +1237,7 @@ constructor refuses and the factories count (`Unpooled#wrappedBuffer([B)`, `copi
 Reads and writes on an existing buffer (`getByte`, `readInt`, `writeBytes`) still pass. The
 `AdvancedLeakAware*` buffers (363 members) count throughout; their methods record into the global leak detector.
 
-From the harness's pinned jars it gates a little under 2,900 members (2,056 counted, 839 refused). The corpus's mods use three of them, all real
+From the harness's pinned jars it gates a little under 2,900 members (2,059 counted, 839 refused; re-review 2 B3 added `ClassPath$ClassInfo#load` and log4j's `Provider#loadLoggerContextFactory`/`loadThreadContextMap`, which reach the gated `ClassLoader#loadClass(String)`). The corpus's mods use three of them, all real
 effects: night-config's `GenericBuilder#build` (BetterF3, NeoForge's configs), netty's
 `Unpooled#wrappedBuffer(ByteBuffer)` (refused, e4mc) and fastutil's `IntArrays#stabilize` (sodium). `new Gson()`,
 `GsonBuilder#create`, `ImmutableList.of`, `CacheBuilder#build`, `IntArrayList`, `RecordCodecBuilder`,

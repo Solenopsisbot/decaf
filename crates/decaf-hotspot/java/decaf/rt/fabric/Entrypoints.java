@@ -27,6 +27,7 @@ public final class Entrypoints {
     private record Declaration(String kind, String className, String method, String adapter, String provider,
             String definition) {}
     private static Declaration[] declarations;
+    private static boolean auditNeedsWeaver;
     private static Object[] instances;
     /**
      * realpack-r5: the instances a container's {@code getEntrypoint()} built for a type other
@@ -51,6 +52,7 @@ public final class Entrypoints {
         containerFactory = null;
         containerClass = null;
         realLoader = null;
+        auditNeedsWeaver = false;
         decaf.rt.sandbox.JarRoots.reset();
     }
 
@@ -68,6 +70,7 @@ public final class Entrypoints {
         }
         Driver.resetDispatchThread();
         resetLaunchState();
+        auditNeedsWeaver = mixinRows.length != 0;
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
                 pluginCounted, side, mixinRows);
         decaf.rt.DfuCodecs.resetSession();
@@ -81,6 +84,15 @@ public final class Entrypoints {
                 loader.startWeaving();
             } catch (Throwable t) {
                 // Recorded by the weaver; nothing else to do here.
+            }
+            // realpack-r16: the deferred async-write handlers config selection queued
+            // (zfastnoise's plugin saves through nightconfig), before the first entrypoint.
+            if (DRAIN != null) {
+                try {
+                    DRAIN.invokeExact();
+                } catch (Throwable t) {
+                    // A handler's failure is counted inside; nothing escapes but a VM error.
+                }
             }
         }
     }
@@ -537,15 +549,19 @@ public final class Entrypoints {
 
     // Bind the optional H6 hook in the trusted runtime loader. Only its absence
     // disables it. A present but broken hook is an initialization failure.
-    private static final MethodHandle BEFORE, AFTER, COUNT;
+    private static final MethodHandle BEFORE, AFTER, COUNT, COUNT_AUDITED, DRAIN;
     static {
-        MethodHandle before = null, after = null, count = null;
+        MethodHandle before = null, after = null, count = null, countAudited = null, drain = null;
         try {
             var boundary = Class.forName("decaf.rt.sandbox.Boundary", false, Entrypoints.class.getClassLoader());
             before = MethodHandles.publicLookup().findStatic(boundary, "refusalCount", MethodType.methodType(int.class));
             after = MethodHandles.publicLookup().findStatic(boundary, "refusalAt", MethodType.methodType(String.class,int.class));
             count = MethodHandles.publicLookup().findStatic(boundary, "countTrusted",
                     MethodType.methodType(void.class, String.class, String.class, String.class));
+            countAudited = MethodHandles.publicLookup().findStatic(boundary, "countAuditedTrusted",
+                    MethodType.methodType(String.class, String.class, String.class, String.class, int.class, String[].class));
+            var asyncFiles = Class.forName("decaf.rt.sandbox.AsyncFiles", false, Entrypoints.class.getClassLoader());
+            drain = MethodHandles.publicLookup().findStatic(asyncFiles, "drainAtStepEnd", MethodType.methodType(void.class));
         } catch (ClassNotFoundException absent) {
             // Standalone runtime without H6.
         } catch (ReflectiveOperationException e) {
@@ -554,6 +570,8 @@ public final class Entrypoints {
         BEFORE = before;
         AFTER = after;
         COUNT = count;
+        COUNT_AUDITED = countAudited;
+        DRAIN = drain;
     }
 
     /** The package every Fabric API module's classes live in; see {@link #hostShim}. */
@@ -586,9 +604,40 @@ public final class Entrypoints {
         }
     }
 
+    /**
+     * Realpack-r20 measurement hook ({@code DECAF_FABRIC_API_AUDIT_LOG}): say why an audited
+     * entrypoint set the epoch, on stderr when the value is {@code 1}, else appended to the file
+     * it names (the bench keeps only a stderr tail). A failed write is ignored.
+     */
+    private static final String AUDIT_LOG = System.getenv("DECAF_FABRIC_API_AUDIT_LOG");
+
+    private static void auditLog(String line) {
+        if (AUDIT_LOG.equals("1")) {
+            System.err.println(line);
+            return;
+        }
+        try (var out = new java.io.FileWriter(AUDIT_LOG, true)) {
+            out.write(line + "\n");
+        } catch (java.io.IOException ignored) {
+            // measurement only
+        }
+    }
+
+    /**
+     * Realpack-r20: the launch's mixin rows for the audit ({@code Weaving.auditRows}): none when
+     * the launch has no Mixin config, null when they are not known.
+     */
+    private static String[] auditRows() {
+        if (!(Driver.loader instanceof FabricClassLoader fabric)) return null;
+        if (fabric.weaving == null) return auditNeedsWeaver ? null : new String[0];
+        return fabric.weaving.auditRows();
+    }
+
     public static String invoke(String binaryName, String method, int slot) throws Throwable {
         int before = BEFORE == null ? 0 : (int) BEFORE.invokeExact();
         String outcome = run(binaryName, method, slot);
+        // realpack-r16: the entrypoint's deferred async-write handlers, before its refusals are read.
+        if (DRAIN != null) DRAIN.invokeExact();
         String refusal = AFTER == null ? null : (String) AFTER.invokeExact(before);
         return refusal == null ? outcome : refusal;
     }
@@ -746,7 +795,14 @@ public final class Entrypoints {
                                 + (declarations[slot].method.isEmpty() ? "" : "::" + declarations[slot].method)
                                 + " fails in Fabric's DefaultLanguageAdapter: " + problem;
                     }
-                    COUNT.invokeExact(binaryName.replace('.', '/'), method, "()V");
+                    // Rust binds this slot to the same declaration rows passed to open.
+                    // A different provider, stage, definition or repeat still counts normally.
+                    String why = (String) COUNT_AUDITED.invokeExact(binaryName.replace('.', '/'), method, "()V",
+                            slot, auditRows());
+                    if (why != null && AUDIT_LOG != null) {
+                        auditLog("[decaf] Fabric API entrypoint " + binaryName + "#" + method
+                                + " counted with the file epoch: " + why);
+                    }
                     return null;
                 }
                 return "entrypoint class outside the selected mod set: " + binaryName;

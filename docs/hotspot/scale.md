@@ -2009,6 +2009,348 @@ That is one legal schedule of the JDK's. The real JDK runs the handler on its de
 (reentrant) on the same thread; nightconfig reads no thread identity. Whether "the handler runs inline" is acceptable
 is a policy call, the same one any modelled concurrency makes, and it is not taken here.
 
+#### On `213e34230` (realpack-r16)
+
+*Branch `hotspot-realpack-r16`, with `origin/hotspot` `213e34230` merged. Same agentbox host class, pinned jars
+and shims, 2026-12-11. Baselines are from `213e34230` itself, measured in the same run.*
+
+**`AsynchronousFileChannel`, modelled for nightconfig 3.6 only.** sandbox.md, "Asynchronous file writes", has the
+model, the allow-list and the legality argument. In short:
+- `open`, `size`, `write` and `close` are answered over the virtual file system, and only when the handler is
+  nightconfig 3.6.5's or 3.6.7's exact `WriteCompletedHandler` (SHA-256 of the bytes that defined it and its outer
+  class).
+- The bytes reach the model at `write()`. The handler is *deferred*, not run inline. It runs at the first call site
+  that holds no monitor, at a `wait()` on its own `channelGuard`, or at the step's end. The JDK's pool thread can
+  produce each of these schedules; inline execution could not.
+- Every other handler, the `Future` `write`, and every other member stay counted.
+- A config whose write can never complete is wedged: a counted step, a counted save-again, or a handler that
+  leaves it `currentlyWriting`. Its `close()` wait is refused instead of spinning on a counted `wait`.
+
+**Does zfastnoise come back in greedy? No.** The model is not what stops it:
+- **Alone** (Fabric API, Iceberg, zconfig, zfastnoise), the save is answered. The launch counts no
+  `AsynchronousFileChannel` member: its only nightconfig counts are the three `FormatDetector` probes. zfastnoise gets
+  past Mixin selection and stops where r14 said it would, at Fabric API's `BiomeModifiersImpl` (a counted
+  `ExtraCodecs#idResolverCodec`, the codec-carrier cluster).
+- **In greedy** (the 188 kept plus zfastnoise), it never reaches a save. zconfig's config read during Mixin config
+  selection (`Files#newInputStream`) is counted, so the stream's `read` refuses selection. The stop is the same as on
+  the baseline and on r14. *Corrected in r17 (below):* this section blamed `MixinService#getService` for the epoch,
+  from `DECAF_EPOCH_TRACE`. That trace records only the first setter in the process, which came from the interpreter's
+  run of the config plugins, and `restore_files` rolls that run's epoch back. It is the r12 misreading again (r13,
+  "The r12 epoch chain was a misreading"). The epoch the JVM's selection sees is set by `Properties#store`.
+- So zfastnoise in greedy does not wait on the file channel.
+
+**Results against `213e34230`.**
+- Verdicts on the real pack: equal, apart from three line numbers that moved in stack traces
+  (`Entrypoints.java`, `ModClassLoader.java`).
+- Greedy: the files are equal (188 kept). The launch of the kept set is 197 / 112 / 1000 / 41 on both, with equal
+  counted keys.
+- Settled 198: the launch is 229 / 2 / 56 / 2 on both, and the greedy files are equal.
+- Parity board (3 runs): equal, `MATCH` 11, `DIVERGENT` 37, `HOTSPOT_WORSE` 5, `NOT_REACHED` 7, `HOTSPOT_UNVERIFIED` 9,
+  `INTERPRETER_CENSUS_BUG` 1.
+- Gates A, B1 (horizon-native-java 2,496 passed) and B2 are green with fmt unchanged.
+- The revert suite (10 reverts, each failing; baseline and restored both passing) covers:
+  - inline handler;
+  - monitors ignored;
+  - digest ignored;
+  - no step-end drain;
+  - `wait` counted;
+  - `notify` counted;
+  - `TRUNCATE_EXISTING` dropped;
+  - save-again uncounted;
+  - wedge unrefused;
+  - counted steps trusted.
+
+#### On `254634778` (realpack-r17)
+
+*Branch `hotspot-realpack-r17`, cut from the r16 tip `254634778` (which has `origin/hotspot` `213e34230` merged).
+Same agentbox host class, pinned jars and shims, 2026-12-11. The baselines are from `254634778`, measured in the same
+run.*
+
+**`MixinService#getService` is file-inert** (allow-list entry F, [sandbox.md](sandbox.md), the epoch). It stays
+counted, but it no longer sets the file epoch. The entry is by exact owner, name and descriptor, so a jar's own or
+relocated `MixinService` and the other statics still set it. In sponge-mixin 0.17.5+mixin.0.8.7 the call is the
+singleton's `service` field. It is built by a `ServiceLoader` lookup only while that field is null, and Knot runs
+`MixinBootstrap.init` before any config plugin.
+
+**What greedy does with it: nothing changes for the cluster.**
+- To check this, `DECAF_EPOCH_TRACE` was patched (box only) to record every transition into the epoch, and every
+  `restore_files`. The trace covered three launches: zfastnoise alone, the 188 kept, and the 188 kept plus zfastnoise.
+  - `getService` is gone from the setters.
+  - The interpreter's plugin run still sets the epoch through other members of Mixin's API and of mods (for example
+    `Object2BooleanSortedMap$FastSortedEntrySet#iterator`, `Mixins#registerErrorHandlerClass`,
+    `MixinEnvironment#getActiveTransformer`, `Properties#store`). `restore_files` then rolls it back, as designed.
+  - **The JVM's first setter**, in both kept launches, is `java/util/Properties#store(OutputStream, String)`, with an
+    Other receiver. The kept jars that reference it are packet-fixer (`Config`), scalablelux, worldedit,
+    configurable, crawl, rei, spark and Fabric API's Indigo. packet-fixer is the likely caller during selection,
+    since its config is read in Mixin selection (r13). The caller was not confirmed with a stack. From then on, zconfig's and distanthorizons' config reads
+    (`Files#newInputStream`) are counted, and selection refuses them.
+- **zfastnoise** and **distanthorizons** are still dropped, with the same stops as on `254634778`: "mixin config
+  selection: refused while selecting: `InputStream#read`: unknown value from counted host call
+  `Files#newInputStream`". packet-fixer stays kept.
+- **Next stop**: `Properties#store` over a model file stream. Modelling it is file I/O, but its second line is
+  `new Date().toString()`, a clock read, so it needs a clock answer the model does not have yet. Not done in r17.
+
+**Results against `254634778`.**
+- Verdicts on the real pack: the files are byte-identical.
+- Greedy: the files are byte-identical (188 kept). The launch of the kept set:
+
+  | | entrypoints | failed | counted | refusals |
+  |---|---:|---:|---:|---:|
+  | `254634778` | 197 | 112 | 1000 | 41 |
+  | r17 | 197 | 112 | 999 | 41 |
+
+  The one count dropped is a `Files#exists` in the interpreter's plugin run. That run used to come after a
+  `getService` had set the epoch, and the call is now answered.
+- Settled 198: the verdict and greedy files are byte-identical; the report differs only in timing, heap and RSS.
+- Parity board: identical root causes and rows.
+- Revert proofs:
+  - With entry F disabled, the unit test (`mixin_get_service_is_inert_by_exact_member`) fails, and so does the route
+    test (`mixin_get_service_counted_leaves_the_io_epoch_alone`).
+  - With F matching any `MixinService` member, the route test fails on `getInstance`.
+
+#### On `47fb952aa` (realpack-r18)
+
+*Branch `hotspot-realpack-r18`, cut from the r17 tip. Same host class, jars and shims, 2026-12-11. The goal is
+the settled-198 set booting in one launch. This round's targets are the three file-I/O stops at Mixin config
+selection: zfastnoise, distanthorizons and do-a-barrel-roll.*
+
+**The JVM's epoch setters, traced** (every transition, box-only patch, on the settled kept set plus each mod):
+- **packet-fixer's `Properties#store`** sets the epoch for everyone. Its plugin's `onLoad` saves
+  `config/packetfixer.properties` through `Files.newOutputStream`. Fixed ([sandbox.md](sandbox.md),
+  "Properties.store"): a store from an exact `Properties` into a model stand-in stream runs as the JDK's and is
+  counted, and it makes only that file unknown.
+- **do-a-barrel-roll's `IMixinService#getLogger`.** MixinSquared, which it bundles, calls it in its registrars'
+  `<clinit>`. Fixed ([mixin.md](mixin.md)): `getLogger` answers Decaf's console log, and `ILogger`/`Level` pass.
+- **distanthorizons' `ThreadPoolExecutor#execute`**, while its own plugin is set up. The likely caller is
+  `AbstractDhMixinPlugin.<clinit>`, which builds its `DhLogger`. That was not confirmed with a stack. After it, its config read (`Files#newInputStream`)
+  and `File#listFiles(FileFilter)` are counted. This is thread execution, so it was not built this round.
+
+**Greedy over settled-198**:
+
+| | kept | dropped |
+|---|---:|---:|
+| r17 | 186 | 12 |
+| r18 | 187 | 11 |
+
+- **zfastnoise stays in.**
+- **do-a-barrel-roll** now gets past its config read. Its next stop is `Field#setAccessible(Z)V`, refused in
+  selection: a reflection refusal (the calls lane).
+- **distanthorizons** stops as before: its own `ThreadPoolExecutor#execute` sets the epoch, then its config read is
+  counted.
+- **Still dropped:**
+  - c2me-fabric, servercore, axiom, subtle-effects, do-a-barrel-roll: reflection refusals, the calls lane;
+  - vmp-fabric: `CustomValue#getType` on a counted `getCustomValue`, the calls lane;
+  - betterend, betternether, bclib, worldweaver: wover's `CherryFoliagePlacer` codec, the codecs lane;
+  - distanthorizons: thread execution.
+- Per-mod verdicts on settled-198 are unchanged. The one launch of all 198 is still 229 / 2 / 56 / 2.
+
+**Tests and reverts**:
+- `FileProbe.r18Store*` (four rows) are in the probe table, and `mixin_api_for_mods_is_gated` has a `logger` stage.
+- Each of these reverts fails its test:
+  - the scoped store disabled;
+  - `instanceof` in place of the exact-class check;
+  - `getLogger` counted;
+  - `ILogger` counted.
+
+#### On `ea7f6e26e` + `origin/hotspot` 4246c01a6 (realpack-r19)
+
+*Branch `hotspot-realpack-r19`, cut from the r18 tip, with perf-r1 merged. Same host class, jars and shims,
+2026-12-11. Targets: the file-I/O stops that `hotspot-calls-r1` (b26b185e6, in review) exposed for three
+boot blockers: servercore's `FileChannel#open`, vmp-fabric's `Files#newOutputStream` and c2me-fabric's
+`File#listFiles(FileFilter)`.*
+
+**What was found and done**:
+- **servercore, `FileChannel#open`.** Its config library, dazzleconf, opens its YAML three times in Mixin
+  selection: `(CREATE_NEW, WRITE)`, `(READ)` and `(WRITE, TRUNCATE_EXISTING)`. Each goes through
+  `Channels.newReader`/`newWriter`. Fixed ([sandbox.md](sandbox.md), "File channels"): read-only and write-only
+  opens are answered over the file model, and the channel's whole-file reads and writes go through the model's
+  stand-in streams. With calls-r1, servercore now gets past all three opens. Its next stop is
+  `Proxy#getInvocationHandler` in dazzleconf (the calls lane).
+- **vmp-fabric, `Files#newOutputStream`.** This was the open in front of its config's `Properties.store`, which
+  r18 already scopes. Nothing new was needed. Its next stop is log4j `LogManager#getContext(Z)`, then
+  `instanceof core.LoggerContext` (the calls lane; [sandbox.md](sandbox.md), "Game logging").
+- **c2me-fabric, `File#listFiles(FileFilter)`.** The caller is not c2me. It is Kiwi's Mixin plugin:
+  `CustomizationServiceFinder.shouldEnable` lists `kiwipacks/` with a filter and checks only `!= null && length > 0`.
+  The listing model already answers a missing directory (`null`), but not under the file epoch. In c2me's
+  traced launch, c2me's own selection sets the epoch first, through `io/netty/util/internal/PlatformDependent`
+  (library policy), `Thread#start` ×3 and `Runtime#maxMemory`. Kiwi's read is the first file read after that.
+  This is not a file-model gap: it is the calls lane's, or library policy's. In the greedy, c2me stops earlier,
+  at its own `System#setProperty` (the calls lane).
+- **distanthorizons** is unchanged: its `ThreadPoolExecutor#execute` sets the epoch, then its config read is counted.
+  Thread execution was not built.
+
+**Greedy over settled-198** (merged tree, on r19 alone and on r19 + calls-r1 `45591c983`):
+
+| | kept | dropped |
+|---|---:|---:|
+| r18 | 187 | 11 |
+| r19 | 187 | 11 |
+| r19 + calls-r1 | 190 | 8 |
+
+- **r19 alone:** the greedy and every per-mod verdict are identical to r18. servercore still stops at
+  `Module#addReads`, before the channels, without calls-r1.
+- **r19 + calls-r1:** axiom, subtle-effects and do-a-barrel-roll stay in (calls-r1's reflection fixes; for
+  do-a-barrel-roll, r18's logger fix as well). Still dropped:
+  - servercore: `Proxy#getInvocationHandler` (calls);
+  - vmp-fabric: log4j `getContext` (calls);
+  - c2me-fabric: `System#setProperty` (calls);
+  - distanthorizons: thread execution;
+  - betterend, betternether, bclib, worldweaver: wover's `CherryFoliagePlacer` codec (codecs).
+- The one launch of all 198 is 229 / 2 / 56 / 2 on r19, and 229 / 2 / 56 / 1 with calls-r1.
+- No timings are reported for this round.
+
+**Tests and reverts**:
+- `FileProbe.r19Channel*` adds four rows to the probe table (HotSpot-only, since the interpreter counts
+  `FileChannel`). Three answer as JDK 25 does; `r19ChannelAppend`'s expected answer is the refusal of the
+  counted open.
+- The first revert fails the table: the `FileChannel.open` row counted (`Policy` MODEL → COUNT).
+  The second, every option set without `READ` taken as write-only, did not fail it as first claimed.
+  `r19ChannelAppend` opens an existing file, which the in-place overwrite check counts either way
+  (review r19 M1). Since the review fix, the `DeleteOnClose`, `AppendCreate` and `WriteAppendCreate` rows
+  open missing files, and that revert fails them.
+
+#### Realpack r20
+
+Measured 2026-12-14 on arm64 with JDK 25, Fabric Loader 0.20.1 and Fabric API
+0.168.0+26.3. The comparison uses `db5eaf766` (r19 at `2da75a1a5` with HotSpot
+`c63426624`) and standalone r20 at `7e7bd8fe1`. Both used the same Fabric shim release
+`fdcd7c055` and facts digest `c7d02f8d…44cd`. The integration run with other branches
+is a separate measurement.
+
+| Settled set of 198 | Base | r20 |
+|---|---:|---:|
+| Kept by the greedy pass | 192 | 194 |
+| Ran clean / hollow / partial | 27 / 33 / 93 | 27 / 34 / 94 |
+| Refused | 23 | 21 |
+| No entrypoint / no entrypoint with counts | 21 / 1 | 21 / 1 |
+| Per-mod entrypoints / failures / counted calls, summed | 251 / 110 / 1,018 | 254 / 113 / 1,034 |
+| All 198 together, declared entrypoints / counted calls / bridge refusals | 229 / 236 / 2 | 229 / 236 / 2 |
+
+**Two mods get past selection.** The [Mixin service](mixin.md#the-services-class)
+has Fabric's class identity and returns itself as the class and bytecode provider.
+Controlify can load its Fabric platform through `getClassProvider().findClass`.
+It goes from refused to partial, with two entrypoints, one failure at `LocalTime#now`
+and 12 counts. Ksyxis can read the bytecode provider's class name. It goes from
+refused to hollow, with one entrypoint, no failures and four counts, starting with
+`net/minecraft/class_864#<clinit>`. No other verdict or per-mod count changed.
+
+**How to read the failure total.** The harness subtracts dependency failures by exact
+message. BetterEnd contributed three failures in the r20 pass and one on base, with
+the same first stop (`TextColor#BLACK`) and 16 counts. In six paired replays on each
+revision, dependencies failed 12 times and the full group 13 times in every pair.
+One base replay also attributed three failures to BetterEnd. Wover's `LibWoverPortal`
+and `LibWoverStory` failed to access `BuiltInRegistries$RegistryBootstrap` in both
+launches but the messages contained different `FabricClassLoader` identity hashes.
+Ignoring only those hashes leaves the single BetterEnd failure in all 12 pairs.
+The table retains the original measurements. For CT Overhaul Village, Rechiseled and
+SmartBrainLib only Java source line numbers changed in the first stop.
+
+**Greedy and combined launch.** The greedy pass retains Controlify and Ksyxis with no
+new drops. It still drops c2me-fabric (`System#setProperty`), DistantHorizons
+(`Files#newInputStream`), ServerCore (`Proxy#getInvocationHandler`) and VMP
+(`LogManager#getContext`). Greedy accepts partial launches. Both full sets resolve
+and then stop during Mixin selection at Kiwi's `File#listFiles(FileFilter)`.
+The earlier bridge refusal is `System#setProperty`. There are 89 distinct counted
+members on each side. One `IMixinService#getClassProvider` count disappears and
+one `ILogger#log(Level,String,Object[])` count appears under the stricter throwable
+check.
+
+**Parity board.** Three runs per jar on each side used identical jar and shim hashes.
+All 70 classes and verdicts held steady (2 MATCH, 4 HOTSPOT_UNVERIFIED, 15
+HOTSPOT_WORSE, 14 NOT_REACHED, 35 DIVERGENT). There were no unstable rows or
+process failures. Distinct counted members rose from 62 to 63. AdvancementScreenshot
+and EntityCulling each added one `ILogger#log(Level,String,Object[])` count.
+
+**File state.** The [Fabric API audit](fabric-api-audit.md) keeps all 17 shim calls
+counted. In the original list of 20 file cases, zero retained known file state
+throughout. The first recorded transition in 14 moved from `ApiLookupImpl` to
+`DynamicRegistries#register(ResourceKey, Codec)`. Neither overload of
+`ExtraCodecs#idResolverCodec` appeared among the counts in the 29-mod rescan.
+
+- Kiwi and Resourceful Lib declare `getStreamCodec`. Serene Seasons includes
+  GlitchCore's `ItemStack` mixin. These three still record `ApiLookupImpl` first.
+- Simple Voice Chat bundles a different `fabric-api-base` and first records
+  `LifecycleEventsImpl`.
+- Almanac and Better Combat first record `Files#move` and `ParticleType#<init>`
+  respectively. The original list omitted Traveler's Backpack, where an `ItemStack`
+  mixin keeps `ApiLookupImpl` first.
+
+The separate combined scan found the registration first in 20 of 37 file cases.
+The [integration notes](fabric-api-audit.md#integration-with-the-calls-property-model)
+cover the different inputs and the earlier property count in the combined fixture.
+
+##### Standalone r20 after the Mixin and Fabric API corrections
+
+The earlier table records the original r20 run. The follow-up compares the same
+runtime at `eb2362dcc` (measurements from `7e7bd8fe1`, before documentation and
+report formatting) with `167be6295`. It uses the same 198 inputs and release shims,
+the 27-library class path, and no calls, bridge or class-tweaker integration changes.
+
+All 198 per-mod verdicts and counts stayed the same, including Controlify and
+Ksyxis. The greedy output is identical, with 194 kept and the same four drops.
+The 198-mod launch still resolves, then refuses at Kiwi during selection. Its 236
+counted calls match member for member. Two fields changed in the per-mod report.
+
+- Rechiseled's `Entrypoints.run` frame moved from line 835 to 839. The attempt to
+  override final `Item.getDescriptionId` still fails.
+- BetterEnd contributed one failure instead of three, so the raw total fell from
+  113 to 111. Its first stop and all 16 counts stayed the same. Six new dependency
+  and full-group pairs per revision each reported 12 and 13 failures respectively.
+  All 12 pairs attributed one to BetterEnd even before normalizing the loader
+  identity hashes described above. There is no evidence of a new success here.
+
+The full-library [audit fixture](fabric-api-audit.md#regression-tests-and-interpretation)
+counts all 17 entries. Six event registrations may leave known file state intact
+on a verified server main prefix. The remaining eleven follow the ordinary rule.
+The baseline first records `DynamicRegistries#register`. Both the property and
+repacked-jar controls first record `ApiLookupImpl#onInitialize` and count the
+`Files.exists` probe once. The early probe between lookup and biome answers
+absent with zero file counts.
+
+In the 29 standalone traces, 18 now record `ApiLookupImpl` first. This includes
+all 14 that previously recorded the registry call first.
+All 29 retain the same verdicts, counts, counted members and failed entrypoints.
+These are the first reasons the audit recorded for the 14 changes.
+
+| Reason | Mods |
+|---|---|
+| Lookup outside the verified server main prefix | Custom Villager Trades, Emotecraft, Lithostitched, Tectonic, Terralith |
+| Unverified mixin | FallingTree, Not Enough Recipe Book, Repurposed Structures, RightClickHarvest (JamLib), ShulkerBoxTooltip, Sparse Structures, TCDCommons, TerraBlender |
+| Unverified resource (`assets/pingwheel/textures/ping.png`) | Ping Wheel |
+
+The 20 of 37 combined traces above predate this correction. Recheck them when
+integrating the calls and HotSpot branches. A veto records insufficient evidence
+to preserve known file state. It does not establish that a file was written.
+
+**Parity board.** Three repetitions per jar used the same inputs. Across 70 jars the
+only differences were timing and memory measurements. All classifications, verdicts,
+stops, registrations, events, per-member counts and the union of 63 counted members
+matched. There were no unstable rows or process failures.
+
+**Launch cost.** Six pairs per input on one arm64 worker, alternating revision
+order. Each process used the release executable, packaged runtime, JDK 25,
+low-memory profile and no archive. Cold runs started with fresh directories
+set explicitly through `-Ddecaf.rewrite.cache` and `DECAF_CACHE_DIR`. The next
+process reused those directories. Setting `HOME` alone did not isolate Java's
+rewrite cache, so the table excludes that first series.
+
+| Input | Cache | Seconds before | Seconds after | Peak MiB before | Peak MiB after |
+|---|---|---:|---:|---:|---:|
+| Fabric API alone | Cold | 0.907 | 0.931 | 133.2 | 133.0 |
+| Fabric API alone | Warm | 0.641 | 0.675 | 128.1 | 128.3 |
+| Greedy 194 | Cold | 8.021 | 7.922 | 411.6 | 420.0 |
+| Greedy 194 | Warm | 5.788 | 5.924 | 394.3 | 393.6 |
+| Full 198 to refusal | Cold | 5.452 | 5.362 | 444.6 | 452.9 |
+| Full 198 to refusal | Warm | 5.270 | 5.165 | 443.4 | 444.2 |
+
+The table reports median wall time and median child peak RSS. Ranges overlapped
+for both measurements in every comparison. Other jobs shared the host. The
+194-mod group recorded two rewrite hits cold and 4,084–4,085 warm. Its cold
+median RSS rose 8.4 MiB. Every launch in that group was partial, with 223 declared
+entrypoints, 117 failures, 967 counts and 44 bridge refusals. The 198-mod figures
+measure time to the selection refusal. Neither cache condition had rewrite hits
+there. These runs do not establish a speedup.
+
 ### Reproduce
 
 ```

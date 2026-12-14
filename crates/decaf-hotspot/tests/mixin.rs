@@ -2983,6 +2983,21 @@ public class ArgsMixin {
 }"#,
     ),
     (
+        // Realpack-r20: compile-time only (the jar never holds it): a mod compiles against
+        // Fabric Loader's `MixinServiceKnot`; at run time the name links to Decaf's service.
+        "net/fabricmc/loader/impl/launch/knot/MixinServiceKnot.java",
+        r#"package net.fabricmc.loader.impl.launch.knot;
+public class MixinServiceKnot {
+    public String getName() { throw new AssertionError(); }
+    public org.objectweb.asm.tree.ClassNode getClassNode(String name) throws ClassNotFoundException, java.io.IOException {
+        throw new AssertionError();
+    }
+    public byte[] getClassBytes(String name, boolean runTransformers) throws ClassNotFoundException, java.io.IOException {
+        throw new AssertionError();
+    }
+}"#,
+    ),
+    (
         "demo/ModApi.java",
         r#"package demo;
 import org.spongepowered.asm.mixin.MixinEnvironment;
@@ -3003,7 +3018,231 @@ public class ModApi {
                 + new ArgsT().join("a", "b") + ",asm=" + (cw.toByteArray().length > 0) + ",node="
                 + MixinService.getService().getBytecodeProvider().getClassNode("demo.ModApi").name);
     }
-    public static void provider() { out("provider=" + MixinService.getService().getClassProvider()); }
+    public static void logger() {
+        var log = MixinService.getService().getLogger("mixinsquared");
+        log.info("hello {}", "x");
+        log.warn("{} warned", "ModApi");
+        log.debug("dropped");
+        out("logger=" + log.getId() + "," + org.spongepowered.asm.logging.Level.WARN);
+    }
+    // Review r19 B2: what a mod reads of the service's logger and of the service is Fabric
+    // Loader 0.20.1's (`MixinLogger`, `MixinServiceKnot`).
+    public static void loggerview() {
+        var log = MixinService.getService().getLogger("mixinsquared");
+        out("type=" + log.getType() + ",str="
+                + log.toString().startsWith("net.fabricmc.loader.impl.launch.knot.MixinLogger@")
+                + ",service=" + MixinService.getService().getName()
+                + ",side=" + MixinService.getService().getSideName());
+    }
+    public static void loggerclass() { out("class=" + MixinService.getService().getLogger("mixinsquared").getClass().getName()); }
+    private static final String LOGGER = "net.fabricmc.loader.impl.launch.knot.MixinLogger";
+    private static final String SERVICE = "net.fabricmc.loader.impl.launch.knot.MixinServiceKnot";
+    static void loggerLookup(String name, boolean flag) {
+        var s = MixinService.getService();
+        var log = s.getLogger("mixinsquared");
+        var provider = s.getClassProvider();
+        try {
+            Class<?> type = flag ? provider.findClass(name, false) : provider.findClass(name);
+            while (type.isArray()) type = type.getComponentType();
+            out("instance=" + type.isInstance(log));
+        } catch (ClassNotFoundException missing) {
+            out("instance=false");
+        }
+    }
+    public static void loggerlookup() { loggerLookup(LOGGER, false); }
+    public static void loggerflag() { loggerLookup(LOGGER, true); }
+    public static void loggerarray() { loggerLookup("[[L" + LOGGER + ";", true); }
+    public static void loggernode() throws Exception {
+        out("node=" + MixinService.getService().getBytecodeProvider().getClassNode(LOGGER).name);
+    }
+    public static void loggerdesc() throws Exception {
+        Class<?> c = (Class<?>) java.lang.constant.ClassDesc.of(LOGGER).arrayType()
+                .resolveConstantDesc(java.lang.invoke.MethodHandles.lookup());
+        out("class=" + c.getComponentType());
+    }
+    public static void loggermethod() {
+        var descriptor = "(I[L" + LOGGER.replace('.', '/') + ";)V";
+        out("type=" + java.lang.invoke.MethodType.fromMethodDescriptorString(descriptor, ModApi.class.getClassLoader()));
+    }
+    public static void loggerloader() throws Exception { out("class=" + ModApi.class.getClassLoader().loadClass(LOGGER)); }
+    public static void loggerlookupjdk() throws Exception { out("class=" + java.lang.invoke.MethodHandles.lookup().findClass(LOGGER)); }
+    public static void loggerload() throws Exception { out("class=" + Class.forName(LOGGER)); }
+    public static void loggerreflect() throws Exception {
+        var get = Object.class.getMethod("getClass");
+        var log = MixinService.getService().getLogger("mixinsquared");
+        if (call(get, new Platform()) != Platform.class) out("wrong class");
+        out("class=" + ((Class<?>) call(get, log)).getName());
+    }
+    public static void reflectedidentity() throws Exception {
+        var identity = java.util.Objects.class.getMethod("toIdentityString", Object.class);
+        var log = MixinService.getService().getLogger("mixinsquared");
+        var platform = new Platform();
+        try {
+            identity.invoke(null, new Object[] {null});
+            out("null accepted");
+        } catch (java.lang.reflect.InvocationTargetException expected) {
+            if (!(expected.getCause() instanceof NullPointerException)) throw expected;
+        }
+        out("log=" + identity.invoke(null, log).equals(LOGGER + "@" + Integer.toHexString(System.identityHashCode(log)))
+                + ",mod=" + identity.invoke(null, platform).equals(java.util.Objects.toIdentityString(platform)));
+    }
+    public static void loggeridentity() {
+        var log = MixinService.getService().getLogger("mixinsquared");
+        out("exact=" + java.util.Objects.toIdentityString(log).equals(LOGGER + "@"
+                + Integer.toHexString(System.identityHashCode(log))));
+    }
+    static Object call(java.lang.reflect.Method method, Object receiver) throws Exception {
+        return method.invoke(receiver);
+    }
+    static void reflectedLoader(Class<?> type) throws Exception {
+        var get = Class.class.getMethod("getClassLoader");
+        // Same Method and invoke site, always warmed with a supported receiver.
+        if (call(get, ModApi.class) != ModApi.class.getClassLoader()) out("wrong loader");
+        out("own=" + (call(get, type) == ModApi.class.getClassLoader()));
+    }
+    public static void constructreflect() throws Exception {
+        out("made=" + (call(Class.class.getMethod("newInstance"), Platform.class) instanceof Platform));
+    }
+    public static void modloader() throws Exception { reflectedLoader(ModApi.class); }
+    public static void servicereflect() throws Exception { reflectedLoader(MixinService.getService().getClass()); }
+    public static void servicearrayreflect() throws Exception {
+        reflectedLoader(MixinService.getService().getClass().arrayType().arrayType());
+    }
+    public static void modidentity() throws Exception {
+        var value = new Platform();
+        out("class=" + (call(Object.class.getMethod("getClass"), value) == Platform.class)
+                + ",exact=" + java.util.Objects.toIdentityString(value).equals("demo.ModApi$Platform@"
+                        + Integer.toHexString(System.identityHashCode(value)))
+                + ",jdk=" + (call(Class.class.getMethod("getClassLoader"), String.class) == null));
+    }
+    public static void servicenode() throws Exception {
+        var node = MixinService.getService().getBytecodeProvider().getClassNode(SERVICE);
+        for (var method : node.methods) if (method.name.equals("getLogger")) {
+            for (var insn : method.instructions) if (insn instanceof org.objectweb.asm.tree.MethodInsnNode call) {
+                out("logger=" + call.owner + "." + call.name);
+            }
+        }
+        out("missing");
+    }
+    public static void servicenodeflag() throws Exception {
+        out("node=" + MixinService.getService().getBytecodeProvider().getClassNode(SERVICE.replace('.', '/'), false).name);
+    }
+    public static void servicenodeflags() throws Exception {
+        out("node=" + MixinService.getService().getBytecodeProvider().getClassNode(SERVICE, true, 2).name);
+    }
+    public static void servicealias() throws Exception {
+        var knot = (net.fabricmc.loader.impl.launch.knot.MixinServiceKnot) MixinService.getService();
+        out("node=" + knot.getClassNode("./" + SERVICE.replace('.', '/')).name);
+    }
+    public static void modnodes() throws Exception {
+        var p = MixinService.getService().getBytecodeProvider();
+        out("nodes=" + p.getClassNode("demo/ModApi", false).name + "," + p.getClassNode("demo.ModApi", true, 2).name);
+    }
+    // Realpack-r20: the service is Fabric's class, by name and shape (Ksyxis' KPlugin reads
+    // `getBytecodeProvider().getClass().getName()`), and its providers are itself.
+    public static void serviceclass() {
+        out("class=" + MixinService.getService().getBytecodeProvider().getClass().getName());
+    }
+    public static void serviceshape() {
+        var s = MixinService.getService();
+        Class<?> c = s.getClass();
+        var ifaces = new StringBuilder();
+        for (Class<?> i : c.getInterfaces()) ifaces.append(ifaces.length() == 0 ? "" : "/").append(i.getSimpleName());
+        out("same=" + (s.getClassProvider() == s && s.getBytecodeProvider() == s && s.getClassTracker() == s
+                && s.getTransformerProvider() == s)
+                + ",mods=" + java.lang.reflect.Modifier.toString(c.getModifiers())
+                + ",super=" + c.getSuperclass().getName() + ",ifaces=" + ifaces
+                + ",str=" + s.toString().startsWith("net.fabricmc.loader.impl.launch.knot.MixinServiceKnot@")
+                + ",inst=" + (s instanceof net.fabricmc.loader.impl.launch.knot.MixinServiceKnot)
+                + ",agents=" + s.getPlatformAgents() + ",containers=" + s.getMixinContainers()
+                + ",phase=" + s.getInitialPhase() + ",levels=" + s.getMinCompatibilityLevel() + "-"
+                + s.getMaxCompatibilityLevel() + ",trail=" + s.getAuditTrail()
+                + ",transformers=" + s.getTransformerProvider().getTransformers());
+    }
+    // What reflection sees beyond the name and shape is Decaf's: counted.
+    public static void servicemembers() {
+        out("methods=" + MixinService.getService().getClass().getDeclaredMethods().length);
+    }
+    public static void serviceloader() {
+        out("loader=" + (MixinService.getService().getClass().getClassLoader() != null));
+    }
+    // A mod that casts to Fabric's class gets the interface members' answers; Knot's own
+    // `getClassBytes` is counted.
+    public static void servicedirect() throws Exception {
+        var knot = (net.fabricmc.loader.impl.launch.knot.MixinServiceKnot) MixinService.getService();
+        out("name=" + knot.getName() + ",node=" + knot.getClassNode("demo.ModApi").name);
+    }
+    public static void servicebytes() throws Exception {
+        var knot = (net.fabricmc.loader.impl.launch.knot.MixinServiceKnot) MixinService.getService();
+        out("bytes=" + knot.getClassBytes("demo.ModApi", true).length);
+    }
+    // Controlify's CompatMixinPlugin: switch on `getName()`, then load the platform class
+    // through the class provider and construct it.
+    public static final class Platform implements java.util.function.Supplier<String> {
+        public Platform() {}
+        @Override public String get() { return "fabric"; }
+    }
+    @SuppressWarnings("unchecked")
+    public static void controlify() throws Exception {
+        var service = MixinService.getService();
+        String impl = switch (service.getName()) {
+            case "Knot/Fabric" -> "demo.ModApi$Platform";
+            case "FML" -> "demo.Neo";
+            default -> throw new IllegalStateException("unknown " + service.getName());
+        };
+        var platform = (java.util.function.Supplier<String>) service.getClassProvider().findClass(impl)
+                .asSubclass(java.util.function.Supplier.class).getConstructor().newInstance();
+        Class<?> jdk = service.getClassProvider().findClass("java.lang.String", false);
+        out("platform=" + platform.get() + ",jdk=" + (jdk == String.class));
+    }
+    public static void finddecaf() throws Exception {
+        out("found=" + MixinService.getService().getClassProvider().findClass("decaf.rt.Bridge"));
+    }
+    public static void findagent() throws Exception {
+        out("agent=" + MixinService.getService().getClassProvider().findAgentClass("java.lang.String", false));
+    }
+    // Fabric formats a message only at a level it logs (INFO and above on the dedicated server):
+    // an INFO argument's `toString` runs, a DEBUG one's does not.
+    public static final class Seen {
+        static String seen = "";
+        final String name;
+        Seen(String name) { this.name = name; }
+        @Override public String toString() { seen += name; return name; }
+    }
+    public static void loggerformat() {
+        var log = MixinService.getService().getLogger("mixinsquared");
+        log.info("info {} \\{} {}", new Seen("I"), new int[] {1, 2});
+        log.debug("debug {}", new Seen("D"));
+        log.log(null, "null level {}", new Seen("N"));
+        out("seen=" + Seen.seen);
+    }
+    // Review r19 B1': a null message at a logged level is Fabric's `msg.trim()` NPE; below them,
+    // nothing runs.
+    static String outcome(Runnable r) {
+        try {
+            r.run();
+            return "OK";
+        } catch (NullPointerException e) {
+            // Quotes as ': `observed` stops at the report's first escaped quote.
+            return "NPE(" + String.valueOf(e.getMessage()).replace('"', '\'') + ")";
+        }
+    }
+    public static void loggernull() {
+        var log = MixinService.getService().getLogger("mixinsquared");
+        var noMessage = new RuntimeException();
+        out("info=" + outcome(() -> log.info((String) null))
+                + "|infoArg=" + outcome(() -> log.info((String) null, "arg"))
+                + "|warnEx=" + outcome(() -> log.warn(noMessage.getMessage(), noMessage))
+                + "|nullLevel=" + outcome(() -> log.log(null, (String) null))
+                + "|debug=" + outcome(() -> log.debug((String) null))
+                + "|debugEx=" + outcome(() -> log.debug((String) null, noMessage)));
+    }
+    // An exception of the mod's own class, logged: rendering it could run its overrides.
+    public static final class ModException extends RuntimeException {}
+    public static void loggerthrowable() {
+        MixinService.getService().getLogger("mixinsquared").warn("failed", new ModException());
+        out("logged");
+    }
     public static void resource() {
         out("resource=" + MixinService.getService().getResourceAsStream("decaf/rt/Bridge.class"));
     }
@@ -3035,7 +3274,43 @@ fn files_jar(rt: &Runtime, file: &str, config: &str) -> PathBuf {
         "debug",
         "option",
         "reads",
-        "provider",
+        "logger",
+        "loggerview",
+        "loggerlookup",
+        "loggerflag",
+        "loggerarray",
+        "loggerload",
+        "loggernode",
+        "loggerdesc",
+        "loggermethod",
+        "loggerloader",
+        "loggerlookupjdk",
+        "loggerreflect",
+        "loggeridentity",
+        "reflectedidentity",
+        "constructreflect",
+        "modloader",
+        "servicereflect",
+        "servicearrayreflect",
+        "modidentity",
+        "servicenode",
+        "servicenodeflag",
+        "servicenodeflags",
+        "servicealias",
+        "modnodes",
+        "loggerclass",
+        "serviceclass",
+        "serviceshape",
+        "servicemembers",
+        "serviceloader",
+        "servicedirect",
+        "servicebytes",
+        "controlify",
+        "finddecaf",
+        "findagent",
+        "loggerformat",
+        "loggerthrowable",
+        "loggernull",
         "resource",
         "transformer",
         "generator",
@@ -3056,6 +3331,9 @@ fn files_jar(rt: &Runtime, file: &str, config: &str) -> PathBuf {
             "demo/ArgsT",
             "demo/mixin/ArgsMixin",
             "demo/ModApi",
+            "demo/ModApi$Seen",
+            "demo/ModApi$ModException",
+            "demo/ModApi$Platform",
         ],
         vec![("files.mixins.json", config.as_bytes().to_vec())],
     )
@@ -3102,6 +3380,17 @@ fn mixin_never_touches_host_files() {
     assert!(!calls.contains("dumpClass"), "{report}");
 }
 
+fn logger_shim(rt: &Runtime) -> PathBuf {
+    let shim = rt.work.join("logger-shim");
+    let source = write(
+        &rt.work
+            .join("shim-src/net/fabricmc/loader/impl/launch/knot/MixinLogger.java"),
+        "package net.fabricmc.loader.impl.launch.knot; final class MixinLogger {}",
+    );
+    javac(&[], &[source], &shim);
+    shim
+}
+
 /// The mod-facing Mixin and ASM API passes (option reads, `@ModifyArgs`' synthetic `Args`,
 /// in-memory ASM, a plugin-style `getClassNode` of a mod class); the service's providers,
 /// resources and the transformer count; Decaf's own classes are refused through the service
@@ -3126,6 +3415,211 @@ fn mixin_api_for_mods_is_gated() {
     );
     assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
 
+    // Realpack-r18 (Do a Barrel Roll's MixinSquared, whose registrars take
+    // `MixinService.getService().getLogger("mixinsquared")` in their static initialisers): the
+    // service's logger is Decaf's console log, and logging through it passes and counts nothing.
+    let report = rt.launch(&[&jar], "logger", true, "");
+    assert_eq!(observed(&report), "logger=mixinsquared,WARN", "{report}");
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    assert!(
+        report
+            .to_string()
+            .contains("[mixinsquared/WARN] ModApi warned"),
+        "{report}"
+    );
+
+    // Review r19 B2: the logger's and the service's own answers are Fabric Loader 0.20.1's
+    // (`MixinLogger#getType` is `ldc "Fabric Mixin Logger"`, its `toString` Object's;
+    // `MixinServiceKnot#getName` on Knot is "Knot/Fabric"), and nothing is counted.
+    let report = rt.launch(&[&jar], "loggerview", true, "");
+    assert_eq!(
+        observed(&report),
+        "type=Fabric Mixin Logger,str=true,service=Knot/Fabric,side=SERVER",
+        "{report}"
+    );
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    // `getClass` on the logger would name a `decaf.` class: counted, and refused at its
+    // return (a `Class` has no placeholder).
+    let report = rt.launch(&[&jar], "loggerclass", true, "");
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([["java/lang/Object#getClass()Ljava/lang/Class;", 1]]),
+        "{report}"
+    );
+    assert!(!report.to_string().contains("class=decaf."), "{report}");
+
+    // Realpack-r20 (docs/hotspot/mixin.md, "The service's class"): the service is
+    // `net.fabricmc.loader.impl.launch.knot.MixinServiceKnot`, Fabric Loader 0.20.1's name
+    // and shape (public, not final, `Object`'s subclass, the interfaces in Knot's order), its
+    // providers and tracker are itself, and its constant answers are Knot's. Nothing counts.
+    for (stage, expected) in [
+        (
+            "serviceclass",
+            "class=net.fabricmc.loader.impl.launch.knot.MixinServiceKnot",
+        ),
+        (
+            "serviceshape",
+            "same=true,mods=public,super=java.lang.Object,\
+             ifaces=IClassBytecodeProvider/IClassProvider/IClassTracker/IMixinService/ITransformerProvider,\
+             str=true,inst=true,agents=[org.spongepowered.asm.launch.platform.MixinPlatformAgentDefault],\
+             containers=[],phase=PREINIT,levels=JAVA_8-JAVA_25,trail=null,transformers=[]",
+        ),
+        ("loggeridentity", "exact=true"),
+        ("reflectedidentity", "log=true,mod=true"),
+        ("modloader", "own=true"),
+        ("modidentity", "class=true,exact=true,jdk=true"),
+        ("modnodes", "nodes=demo/ModApi,demo/ModApi"),
+        ("servicedirect", "name=Knot/Fabric,node=demo/ModApi"),
+        // Controlify's CompatMixinPlugin: the Fabric branch, its platform class loaded through
+        // the class provider (Knot's `getTargetClassLoader().loadClass`) and constructed; a JDK
+        // class through `findClass(name, false)` is the JDK's.
+        ("controlify", "platform=fabric,jdk=true"),
+    ] {
+        let report = rt.launch(&[&jar], stage, true, "");
+        assert_eq!(observed(&report), expected, "{stage}: {report}");
+        assert_eq!(report["unknown_host_calls"], json!([]), "{stage}: {report}");
+        assert_eq!(report["bridge_refusals"], json!([]), "{stage}: {report}");
+    }
+    // What reflection sees of the class beyond that (its declared members, its loader), Knot's
+    // own `getClassBytes` and `findAgentClass` (Knot's app class path) are Decaf's: counted.
+    for (stage, member) in [
+        (
+            "servicemembers",
+            "java/lang/Class#getDeclaredMethods()[Ljava/lang/reflect/Method;",
+        ),
+        (
+            "serviceloader",
+            "java/lang/Class#getClassLoader()Ljava/lang/ClassLoader;",
+        ),
+        (
+            "servicebytes",
+            "net/fabricmc/loader/impl/launch/knot/MixinServiceKnot#getClassBytes(Ljava/lang/String;Z)[B",
+        ),
+        (
+            "findagent",
+            "org/spongepowered/asm/service/IClassProvider#findAgentClass(Ljava/lang/String;Z)Ljava/lang/Class;",
+        ),
+    ] {
+        let report = rt.launch(&[&jar], stage, true, "");
+        assert_eq!(
+            report["unknown_host_calls"],
+            json!([[member, 1]]),
+            "{stage}: {report}"
+        );
+        assert!(
+            !report.to_string().contains("decaf.rt.mixin"),
+            "{stage}: {report}"
+        );
+    }
+    // No synthetic class, caught miss or replacement ASM tree may drive a plugin decision.
+    for (stage, reason) in [
+        ("servicenode", "Mixin service class bytes net.fabricmc"),
+        ("servicenodeflag", "Mixin service class bytes net/fabricmc"),
+        ("servicenodeflags", "Mixin service class bytes net.fabricmc"),
+        ("servicealias", "Mixin service class bytes ./net/fabricmc"),
+        ("loggerlookup", "Mixin service findClass net.fabricmc"),
+        ("loggerflag", "Mixin service findClass net.fabricmc"),
+        ("loggerarray", "Mixin service findClass [[Lnet.fabricmc"),
+        ("loggerload", "java/lang/Class#forName"),
+        ("loggernode", "Mixin service class bytes net.fabricmc"),
+    ] {
+        let report = rt.launch(&[&jar], stage, true, "");
+        assert_eq!(report["verdict"], "refused", "{stage}: {report}");
+        assert!(
+            report["failed"].to_string().contains(reason),
+            "{stage}: {report}"
+        );
+        assert_eq!(observed(&report), "", "{stage}: {report}");
+    }
+    // Also test a successful parent lookup. Refuse before a same-name shim can
+    // give the mod an incorrect isInstance answer.
+    let shim = logger_shim(&rt);
+    let cwd = work.0.join("cwd");
+    for (stage, reason) in [
+        ("loggerlookup", "Mixin service findClass"),
+        ("loggerflag", "Mixin service findClass"),
+        ("loggerarray", "Mixin service findClass"),
+        (
+            "loggerdesc",
+            "java/lang/constant/ClassDesc#resolveConstantDesc",
+        ),
+        (
+            "loggermethod",
+            "java/lang/invoke/MethodType#fromMethodDescriptorString",
+        ),
+        ("loggerloader", "java/lang/ClassLoader#loadClass"),
+        (
+            "loggerlookupjdk",
+            "java/lang/invoke/MethodHandles$Lookup#findClass",
+        ),
+    ] {
+        let report = rt.launch_with(&cwd, &[&jar], stage, std::slice::from_ref(&shim), "");
+        assert_eq!(report["verdict"], "refused", "{stage}: {report}");
+        assert!(
+            report["failed"].to_string().contains(reason),
+            "{stage}: {report}"
+        );
+        assert_eq!(report["unknown_host_calls"], json!([]), "{stage}: {report}");
+        assert_eq!(observed(&report), "", "{stage}: {report}");
+    }
+    // Class.newInstance is a separate constructor guard even on an ordinary mod class.
+    for stage in [
+        "loggerreflect",
+        "servicereflect",
+        "servicearrayreflect",
+        "constructreflect",
+    ] {
+        let report = rt.launch(&[&jar], stage, true, "");
+        assert_eq!(report["verdict"], "refused", "{stage}: {report}");
+        assert_eq!(
+            report["unknown_host_calls"],
+            json!([[
+                "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                1
+            ]]),
+            "{stage}: {report}"
+        );
+        assert_eq!(observed(&report), "", "{stage}: {report}");
+    }
+    // A Decaf name through the class provider is refused, as everywhere in the service (H7).
+    let report = rt.launch(&[&jar], "finddecaf", true, "");
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert!(
+        report["failed"]
+            .to_string()
+            .contains("Mixin service findClass decaf.rt.Bridge"),
+        "{report}"
+    );
+    assert_eq!(observed(&report), "", "{report}");
+    // Formatting as Fabric's `MixinLogger` does: an INFO message's arguments (and a null
+    // level's, which is INFO) are formatted, a DEBUG one's never are; `\{}` is a literal.
+    let report = rt.launch(&[&jar], "loggerformat", true, "");
+    assert_eq!(observed(&report), "seen=IN", "{report}");
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    // Review r19 B1': a null message throws Fabric's NullPointerException at INFO and above (and
+    // at a null level, which is INFO), uncounted; DEBUG runs nothing.
+    // The message exactly, its quotes as ' (`outcome`).
+    let npe = "NPE(Cannot invoke 'String.trim()' because 'msg' is null)";
+    let report = rt.launch(&[&jar], "loggernull", true, "");
+    assert_eq!(
+        observed(&report),
+        format!("info={npe}|infoArg={npe}|warnEx={npe}|nullLevel={npe}|debug=OK|debugEx=OK"),
+        "{report}"
+    );
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    // A mod's own exception, logged, is counted rather than rendered.
+    let report = rt.launch(&[&jar], "loggerthrowable", true, "");
+    assert_eq!(observed(&report), "logged", "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([[
+            "org/spongepowered/asm/logging/ILogger#log(Lorg/spongepowered/asm/logging/Level;Ljava/lang/String;Ljava/lang/Throwable;)V",
+            1
+        ]]),
+        "{report}"
+    );
+
     // A counted member that answers a reference: H2 hands back a placeholder of its
     // declared type (`IClassProvider` an interface, `InputStream` an abstract class with no
     // state, `Object`), and the stage refuses at its first use, `String.valueOf` in the
@@ -3133,7 +3627,6 @@ fn mixin_api_for_mods_is_gated() {
     // not logged as a second count: the call was counted when it returned. (Before H2's
     // placeholders each was refused at its return, and that refusal logged.)
     for (stage, member) in [
-        ("provider", "IMixinService#getClassProvider"),
         ("resource", "IMixinService#getResourceAsStream"),
         // The transformer and its registry answer (realpack-r4); the registry's other members
         // still count.
@@ -5694,5 +6187,596 @@ public class GameTargetMixin {}"#,
     assert!(
         !has_b1(&alone_plugin),
         "unexpected B1 H5a extension count when left_to_h5a == 0: {alone_plugin}"
+    );
+}
+
+/// Review r19 B2': the Mixin logger writes a logged exception only when its whole cause and
+/// suppressed graph is the JDK's boot classes or Mixin's own; anything else is counted. A game
+/// library's exception can render a mod's callback, which Fabric's Log4j runs once per appender
+/// (three under Mojang's `log4j2.xml`) and whose exceptions its `AppenderControl` swallows: the
+/// reviewer's Brigadier `CommandSyntaxException` (a mod `Message`) and Commons Lang
+/// `ContextedRuntimeException` (a mod context value). Decaf neither renders nor runs them.
+#[test]
+fn mixin_logger_counts_library_throwables() {
+    let work = work("logger-throwables");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    for prefix in ["brigadier-", "commons-lang3-"] {
+        assert!(
+            extra.iter().any(|p| p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(prefix))),
+            "no {prefix} jar among the game libraries"
+        );
+    }
+    rt.compile_with(
+        &[
+            (
+                "demo/LogT.java",
+                "package demo; public class LogT { public static int v() { return 1; } }",
+            ),
+            (
+                "demo/mixin/LogMixin.java",
+                "package demo.mixin; @org.spongepowered.asm.mixin.Mixin(demo.LogT.class) public abstract class LogMixin {}",
+            ),
+            (
+            "demo/LogLibs.java",
+            r#"package demo;
+import com.mojang.brigadier.Message;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import org.apache.commons.lang3.exception.ContextedRuntimeException;
+import org.spongepowered.asm.logging.ILogger;
+import org.spongepowered.asm.logging.Level;
+import org.spongepowered.asm.service.MixinService;
+public class LogLibs {
+    static void out(String s) { throw new AssertionError("OBSERVED " + s); }
+    static ILogger log() { return MixinService.getService().getLogger("mixinsquared"); }
+    static String c(Runnable r) {
+        try { r.run(); return "OK"; } catch (Throwable t) { return "ERR:" + t.getClass().getSimpleName(); }
+    }
+    public static void brigadier() {
+        int[] n = {0};
+        Message m = () -> { n[0]++; return "brig-msg"; };
+        var cse = new CommandSyntaxException(CommandSyntaxException.BUILT_IN_EXCEPTIONS.dispatcherUnknownCommand(), m);
+        int ctor = n[0];
+        log().info("cmd", cse);
+        out("calls=" + (n[0] - ctor));
+    }
+    public static void brigadierWarn() {
+        int[] n = {0};
+        Message m = () -> { if (++n[0] > 1) throw new IllegalStateException("from-msg"); return "ok"; };
+        var cse = new CommandSyntaxException(CommandSyntaxException.BUILT_IN_EXCEPTIONS.dispatcherUnknownCommand(), m);
+        out("warn=" + c(() -> log().warn("cmd", cse)));
+    }
+    public static void brigadierCause() {
+        int[] n = {0};
+        Message m = () -> { n[0]++; return "brig-msg"; };
+        var cse = new CommandSyntaxException(CommandSyntaxException.BUILT_IN_EXCEPTIONS.dispatcherUnknownCommand(), m);
+        int ctor = n[0];
+        log().warn("wrapped", new RuntimeException("w", cse));
+        out("calls=" + (n[0] - ctor));
+    }
+    public static void brigadierSuppressed() {
+        Message m = () -> "brig-msg";
+        var outer = new RuntimeException("outer");
+        outer.addSuppressed(new CommandSyntaxException(CommandSyntaxException.BUILT_IN_EXCEPTIONS.dispatcherUnknownCommand(), m));
+        log().error("suppressed", outer);
+        out("logged");
+    }
+    public static void lang3() {
+        int[] n = {0};
+        Object val = new Object() { @Override public String toString() { n[0]++; return "v"; } };
+        var cre = new ContextedRuntimeException("ctx").addContextValue("k", val);
+        log().warn("lang3", cre);
+        out("calls=" + n[0]);
+    }
+    // Re-review 2 B1: a boot-loaded throwable that keeps a mod's object. java.management's
+    // renders the mod's ValueExp on every toString; its package is refused, so is its constructor.
+    public static final class JmxExp implements javax.management.ValueExp {
+        static int calls;
+        public javax.management.ValueExp apply(javax.management.ObjectName name) { return null; }
+        @SuppressWarnings("deprecation") public void setMBeanServer(javax.management.MBeanServer s) {}
+        @Override public String toString() { calls++; return "VE"; }
+    }
+    public static void jmx() {
+        var bbe = new javax.management.BadBinaryOpValueExpException(new JmxExp());
+        log().warn("x", bbe);
+        out("calls=" + JmxExp.calls);
+    }
+    // java.base, and constructed freely, but it keeps the mod's Callback: not trusted, counted.
+    public static final class Cb implements javax.security.auth.callback.Callback {
+        static int calls;
+        @Override public String toString() { calls++; return "cb"; }
+    }
+    public static void callback() {
+        log().warn("x", new javax.security.auth.callback.UnsupportedCallbackException(new Cb(), "cb"));
+        out("calls=" + Cb.calls);
+    }
+    // Boot-loaded but outside java.base (java.xml): not trusted, counted.
+    public static void xml() {
+        log().warn("x", new javax.xml.transform.TransformerException("t"));
+        out("logged");
+    }
+    // Trusted: the JDK's own exceptions and Mixin's, causes included.
+    public static void trusted() {
+        log().warn("jdk", new IllegalStateException("x", new java.io.IOException("y")));
+        log().catching(Level.WARN, new org.spongepowered.asm.mixin.throwables.MixinException("mixin"));
+        out("logged");
+    }
+}"#,
+            ),
+        ],
+        &extra,
+    );
+    let stages = [
+        "brigadier",
+        "brigadierWarn",
+        "brigadierCause",
+        "brigadierSuppressed",
+        "lang3",
+        "jmx",
+        "callback",
+        "xml",
+        "trusted",
+    ];
+    let entrypoints: serde_json::Map<String, Value> = stages
+        .iter()
+        .map(|s| (s.to_string(), json!([format!("demo.LogLibs::{s}")])))
+        .collect();
+    // One empty mixin, so Mixin boots with Decaf's service (with no config at all, Mixin's
+    // service is never set, a separate gap).
+    let jar = rt.jar(
+        "loglibs.jar",
+        json!({"schemaVersion":1,"id":"loglibs","version":"1","entrypoints":entrypoints,
+            "mixins":["loglibs.mixins.json"]}),
+        &[
+            "demo/LogLibs",
+            "demo/LogLibs$1",
+            "demo/LogLibs$JmxExp",
+            "demo/LogLibs$Cb",
+            "demo/LogT",
+            "demo/mixin/LogMixin",
+        ],
+        vec![(
+            "loglibs.mixins.json",
+            br#"{"required":true,"package":"demo.mixin","mixins":["LogMixin"]}"#.to_vec(),
+        )],
+    );
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let logged = |desc: &str| {
+        json!([[
+            format!("org/spongepowered/asm/logging/ILogger#log({desc})V"),
+            1
+        ]])
+    };
+    let with_throwable =
+        "Lorg/spongepowered/asm/logging/Level;Ljava/lang/String;Ljava/lang/Throwable;";
+    for (stage, seen) in [
+        ("brigadier", "calls=0"),
+        ("brigadierWarn", "warn=OK"),
+        ("brigadierCause", "calls=0"),
+        ("brigadierSuppressed", "logged"),
+        ("lang3", "calls=0"),
+        ("callback", "calls=0"),
+        ("xml", "logged"),
+    ] {
+        let report = rt.launch_with(&cwd, &[&jar], stage, &extra, "");
+        assert_eq!(observed(&report), seen, "{stage}: {report}");
+        assert_eq!(
+            report["unknown_host_calls"],
+            logged(with_throwable),
+            "{stage}: {report}"
+        );
+    }
+    let report = rt.launch_with(&cwd, &[&jar], "trusted", &extra, "");
+    assert_eq!(observed(&report), "logged", "{report}");
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    // Re-review 2 B1: the constructor is refused (javax.management, Policy) before the JDK
+    // throwable shortcut can pass it; the mod's toString never runs.
+    let report = rt.launch_with(&cwd, &[&jar], "jmx", &extra, "");
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert!(
+        report["failed"].to_string().contains(
+            "javax/management/BadBinaryOpValueExpException#<init>(Ljavax/management/ValueExp;)V"
+        ),
+        "{report}"
+    );
+    assert_eq!(observed(&report), "", "{report}");
+}
+
+/// Review r19 re-review 2 B2/B3: every class identity check reads the element class. An array
+/// of a class shares its loader, module and resources (`Class#getClassLoader` and the rest
+/// delegate), and `Class.forName` or a loader resolves an array name by loading its element.
+/// So `MixinServiceKnot[].class` is the service's class to the boundary, and
+/// `[Ldecaf.rt.Bridge;` is a Decaf name, by every route a mod can name a class:
+/// - the service's class provider;
+/// - `Class.forName`;
+/// - `ClassLoader#loadClass`, its own loader's or the parent's;
+/// - `Lookup#findClass`;
+/// - `MethodType.fromMethodDescriptorString`;
+/// - `ClassDesc#resolveConstantDesc`;
+/// - the mod's own bytecode: a class constant, a cast or `instanceof`, an array type
+///   (`IdentRef`, compiled against a stub `decaf.rt.Bridge` the jar never holds), refused
+///   when the class is defined.
+///
+/// A Decaf name is refused (Knot has no such class) and the service array's loader and
+/// resources are counted. JDK and mod names, arrays included, run as written.
+#[test]
+fn class_identity_checks_read_the_element_class() {
+    let work = work("identity");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let stub = FILES_SOURCES
+        .iter()
+        .find(|(path, _)| path.ends_with("knot/MixinServiceKnot.java"))
+        .unwrap();
+    rt.compile(&[
+        *stub,
+        // Compile-time only, like the service stub: the jar never holds it.
+        ("decaf/rt/Bridge.java", "package decaf.rt; public class Bridge {}"),
+        (
+            "demo/IdentRef.java",
+            "package demo; public class IdentRef { public static void run() { throw new AssertionError(\"OBSERVED found=\" + decaf.rt.Bridge.class); } }",
+        ),
+        (
+            "demo/IdentArr.java",
+            "package demo; public class IdentArr { public static void run() { Object o = new Object(); throw new AssertionError(\"OBSERVED arr=\" + (o instanceof decaf.rt.Bridge[][])); } }",
+        ),
+        (
+            "demo/FieldHolder.java",
+            "package demo; public class FieldHolder { public decaf.rt.Bridge[] value; }",
+        ),
+        (
+            "demo/ParamHolder.java",
+            "package demo; public class ParamHolder { public void accept(int i, decaf.rt.Bridge[][] values) {} }",
+        ),
+        (
+            "demo/ReturnHolder.java",
+            "package demo; public class ReturnHolder { public decaf.rt.Bridge get() { return null; } }",
+        ),
+        (
+            "demo/LocalHolder.java",
+            r#"package demo;
+public class LocalHolder {
+    public IdT[] value;
+    public IdT get(IdT[][] values) { return null; }
+    public String text() { return "[Ldecaf/rt/Bridge;"; }
+}"#,
+        ),
+        (
+            "demo/IdT.java",
+            "package demo; public class IdT { public static int v() { return 1; } }",
+        ),
+        (
+            "demo/mixin/IdMixin.java",
+            "package demo.mixin; @org.spongepowered.asm.mixin.Mixin(demo.IdT.class) public abstract class IdMixin {}",
+        ),
+        (
+            "demo/Ident.java",
+            r#"package demo;
+import java.lang.constant.ClassDesc;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import net.fabricmc.loader.impl.launch.knot.MixinServiceKnot;
+import org.spongepowered.asm.service.MixinService;
+public class Ident {
+    static void out(String s) { throw new AssertionError("OBSERVED " + s); }
+    static Class<?> service() { return MixinService.getService().getClass(); }
+    // B2: the service class's arrays, by each spelling.
+    public static void arrayType() { out("loader=" + (service().arrayType().getClassLoader() != null)); }
+    public static void arrayConstant() { out("loader=" + (MixinServiceKnot[].class.getClassLoader() != null)); }
+    public static void arrayInstance() {
+        out("loader=" + (java.lang.reflect.Array.newInstance(service(), 0).getClass().getClassLoader() != null));
+    }
+    public static void arrayDeep() { out("loader=" + (service().arrayType().arrayType().getClassLoader() != null)); }
+    public static void arrayResource() {
+        java.io.InputStream in = service().arrayType().getResourceAsStream("MixinServiceKnot.class");
+        out("resource");
+    }
+    // What the array's class shows that Fabric's would too still passes.
+    public static void arrayName() {
+        Class<?> a = service().arrayType();
+        out("name=" + a.getName().replace(';', '|') + ",component=" + (a.componentType() == service()));
+    }
+    // B3: a Decaf name, by each route and spelling.
+    public static void provider() throws Exception {
+        out("found=" + MixinService.getService().getClassProvider().findClass("[Ldecaf.rt.Bridge;", false));
+    }
+    public static void providerDeep() throws Exception {
+        out("found=" + MixinService.getService().getClassProvider().findClass("[[Ldecaf.rt.mixin.impl.Log;", false));
+    }
+    public static void forName() throws Exception { out("found=" + Class.forName("[Ldecaf.rt.Bridge;")); }
+    public static void forNamePlain() throws Exception { out("found=" + Class.forName("decaf.rt.Bridge")); }
+    public static void loadOwn() throws Exception { out("found=" + Ident.class.getClassLoader().loadClass("decaf.rt.Bridge")); }
+    public static void loadParent() throws Exception {
+        out("found=" + MixinService.class.getClassLoader().loadClass("decaf.rt.Bridge"));
+    }
+    // A mod's own loader subclass asks the app loader, where Decaf's runtime is.
+    static final class Own extends ClassLoader {
+        Own() { super(Ident.class.getClassLoader()); }
+        Class<?> system(String name) throws ClassNotFoundException { return findSystemClass(name); }
+    }
+    public static void systemClass() throws Exception { out("found=" + new Own().system("decaf.rt.Bridge")); }
+    public static void lookup() throws Exception { out("found=" + MethodHandles.lookup().findClass("decaf.rt.Bridge")); }
+    public static void methodType() {
+        out("type=" + MethodType.fromMethodDescriptorString("([Ldecaf/rt/Bridge;)V", Ident.class.getClassLoader()));
+    }
+    public static void classDesc() throws Exception {
+        out("found=" + ClassDesc.of("decaf.rt.Bridge").arrayType().resolveConstantDesc(MethodHandles.lookup()));
+    }
+    // Only the holder names Bridge. No class literal, cast, field access or method call on it.
+    public static void fieldType() throws Exception {
+        out("field=" + FieldHolder.class.getDeclaredField("value").getType().getName());
+    }
+    public static void parameterType() {
+        out("param=" + ParamHolder.class.getDeclaredMethods()[0].getParameterTypes()[1].getName());
+    }
+    public static void returnType() throws Exception {
+        out("return=" + ReturnHolder.class.getDeclaredMethod("get").getReturnType().getName());
+    }
+    public static void localTypes() throws Exception {
+        var method = LocalHolder.class.getDeclaredMethod("get", IdT[][].class);
+        out("field=" + (LocalHolder.class.getDeclaredField("value").getType() == IdT[].class)
+                + ",method=" + (method.getReturnType() == IdT.class && method.getParameterTypes()[0] == IdT[][].class)
+                + ",literal=" + new LocalHolder().text().replace(';', '|'));
+    }
+    // Controls: JDK and mod names, arrays included, by the same routes.
+    public static void controls() throws Exception {
+        ClassLoader own = Ident.class.getClassLoader();
+        out("forName=" + (Class.forName("[Ljava.lang.String;") == String[].class)
+                + ",own=" + (Class.forName("[Ldemo.Ident;") == Ident[].class)
+                + ",load=" + (own.loadClass("demo.Ident") == Ident.class)
+                + ",lookup=" + (MethodHandles.lookup().findClass("demo.Ident") == Ident.class)
+                + ",type=" + MethodType.fromMethodDescriptorString("([Ldemo/Ident;)V", own).parameterType(0).getSimpleName()
+                + ",desc=" + (ClassDesc.of("demo.Ident").resolveConstantDesc(MethodHandles.lookup()) == Ident.class)
+                + ",jdk=" + (String[].class.getClassLoader() == null));
+    }
+}"#,
+        ),
+    ]);
+    let stages = [
+        "arrayType",
+        "arrayConstant",
+        "arrayInstance",
+        "arrayDeep",
+        "arrayResource",
+        "arrayName",
+        "provider",
+        "fieldType",
+        "parameterType",
+        "returnType",
+        "localTypes",
+        "providerDeep",
+        "forName",
+        "forNamePlain",
+        "loadOwn",
+        "loadParent",
+        "systemClass",
+        "lookup",
+        "methodType",
+        "classDesc",
+        "controls",
+    ];
+    let entrypoints: serde_json::Map<String, Value> = stages
+        .iter()
+        .map(|s| (s.to_string(), json!([format!("demo.Ident::{s}")])))
+        .chain([
+            ("staticRef".to_string(), json!(["demo.IdentRef::run"])),
+            ("staticArray".to_string(), json!(["demo.IdentArr::run"])),
+        ])
+        .collect();
+    let jar = rt.jar(
+        "identity.jar",
+        json!({"schemaVersion":1,"id":"identity","version":"1","entrypoints":entrypoints,
+            "mixins":["identity.mixins.json"]}),
+        &[
+            "demo/Ident",
+            "demo/Ident$Own",
+            "demo/IdentRef",
+            "demo/FieldHolder",
+            "demo/ParamHolder",
+            "demo/ReturnHolder",
+            "demo/LocalHolder",
+            "demo/IdentArr",
+            "demo/IdT",
+            "demo/mixin/IdMixin",
+        ],
+        vec![(
+            "identity.mixins.json",
+            br#"{"required":true,"package":"demo.mixin","mixins":["IdMixin"]}"#.to_vec(),
+        )],
+    );
+    // B2: the service array's loader is Decaf's: counted, and refused at its use (a
+    // `ClassLoader` placeholder), whichever way the array was made.
+    let loader = "java/lang/Class#getClassLoader()Ljava/lang/ClassLoader;";
+    for stage in ["arrayType", "arrayConstant", "arrayInstance", "arrayDeep"] {
+        let report = rt.launch(&[&jar], stage, true, "");
+        assert_eq!(
+            report["unknown_host_calls"],
+            json!([[loader, 1]]),
+            "{stage}: {report}"
+        );
+        assert_eq!(observed(&report), "", "{stage}: {report}");
+    }
+    let report = rt.launch(&[&jar], "arrayResource", true, "");
+    assert_eq!(observed(&report), "resource", "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([[
+            "java/lang/Class#getResourceAsStream(Ljava/lang/String;)Ljava/io/InputStream;",
+            1
+        ]]),
+        "{report}"
+    );
+    let report = rt.launch(&[&jar], "arrayName", true, "");
+    assert_eq!(
+        observed(&report),
+        "name=[Lnet.fabricmc.loader.impl.launch.knot.MixinServiceKnot|,component=true",
+        "{report}"
+    );
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    // B3: refused, by name, before any class is handed back.
+    for (stage, refusal) in [
+        ("provider", "Mixin service findClass [Ldecaf.rt.Bridge;"),
+        (
+            "providerDeep",
+            "Mixin service findClass [[Ldecaf.rt.mixin.impl.Log;",
+        ),
+        (
+            "forName",
+            "java/lang/Class#forName(Ljava/lang/String;)Ljava/lang/Class; [Ldecaf.rt.Bridge;",
+        ),
+        (
+            "forNamePlain",
+            "java/lang/Class#forName(Ljava/lang/String;)Ljava/lang/Class; decaf.rt.Bridge",
+        ),
+        (
+            "loadOwn",
+            "java/lang/ClassLoader#loadClass(Ljava/lang/String;)Ljava/lang/Class; decaf.rt.Bridge",
+        ),
+        (
+            "loadParent",
+            "java/lang/ClassLoader#loadClass(Ljava/lang/String;)Ljava/lang/Class; decaf.rt.Bridge",
+        ),
+        (
+            "systemClass",
+            "java/lang/ClassLoader#findSystemClass(Ljava/lang/String;)Ljava/lang/Class; decaf.rt.Bridge",
+        ),
+        (
+            "lookup",
+            "java/lang/invoke/MethodHandles$Lookup#findClass(Ljava/lang/String;)Ljava/lang/Class; decaf.rt.Bridge",
+        ),
+        (
+            "methodType",
+            "java/lang/invoke/MethodType#fromMethodDescriptorString(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/invoke/MethodType; ([Ldecaf/rt/Bridge;)V",
+        ),
+        (
+            "classDesc",
+            "java/lang/constant/ClassDesc#resolveConstantDesc(Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/Class; [Ldecaf/rt/Bridge;",
+        ),
+    ] {
+        let report = rt.launch(&[&jar], stage, true, "");
+        assert_eq!(report["verdict"], "refused", "{stage}: {report}");
+        assert!(
+            report["failed"].to_string().contains(refusal),
+            "{stage}: want {refusal:?} in {report}"
+        );
+        assert_eq!(observed(&report), "", "{stage}: {report}");
+    }
+    // The mod's own bytecode naming a Decaf class: its class is refused as it is defined.
+    for (stage, refusal) in [
+        (
+            "fieldType",
+            "demo/FieldHolder references Decaf's runtime class [Ldecaf/rt/Bridge;",
+        ),
+        (
+            "parameterType",
+            "demo/ParamHolder references Decaf's runtime class (I[[Ldecaf/rt/Bridge;)V",
+        ),
+        (
+            "returnType",
+            "demo/ReturnHolder references Decaf's runtime class ()Ldecaf/rt/Bridge;",
+        ),
+        (
+            "staticRef",
+            "demo/IdentRef references Decaf's runtime class decaf/rt/Bridge",
+        ),
+        (
+            "staticArray",
+            "demo/IdentArr references Decaf's runtime class [[Ldecaf/rt/Bridge;",
+        ),
+    ] {
+        let report = rt.launch(&[&jar], stage, true, "");
+        assert_eq!(report["verdict"], "refused", "{stage}: {report}");
+        assert!(
+            report["failed"].to_string().contains(refusal),
+            "{stage}: want {refusal:?} in {report}"
+        );
+        assert_eq!(observed(&report), "", "{stage}: {report}");
+    }
+    let report = rt.launch(&[&jar], "localTypes", true, "");
+    assert_eq!(
+        observed(&report),
+        "field=true,method=true,literal=[Ldecaf/rt/Bridge|",
+        "{report}"
+    );
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    assert_eq!(report["bridge_refusals"], json!([]), "{report}");
+    let report = rt.launch(&[&jar], "controls", true, "");
+    assert_eq!(
+        observed(&report),
+        "forName=true,own=true,load=true,lookup=true,type=Ident[],desc=true,jdk=true",
+        "{report}"
+    );
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    assert_eq!(report["bridge_refusals"], json!([]), "{report}");
+}
+
+/// Realpack-r20: Decaf's Mixin service has Fabric's name, so the parent class path's first
+/// `net.fabricmc.loader.impl.launch.knot.MixinServiceKnot` is the one Mixin loads. The parity
+/// shim jar carries a stub of that name; ahead of Decaf's runtime it would be handed to Mixin
+/// (whose counted `isValid` makes the service "invalid"). The launch fails by name instead, and
+/// with the runtime first the same jar weaves clean.
+#[test]
+fn mixin_service_shadowed_on_the_class_path_fails_by_name() {
+    let work = work("service-shadow");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let shadow = work.0.join("shadow");
+    fs::create_dir_all(&shadow).unwrap();
+    let stub = write(
+        &work
+            .0
+            .join("shadow-src/net/fabricmc/loader/impl/launch/knot/MixinServiceKnot.java"),
+        "package net.fabricmc.loader.impl.launch.knot; public class MixinServiceKnot {}",
+    );
+    javac(&[], &[stub], &shadow);
+    rt.compile(&[
+        (
+            "demo/ShadowMain.java",
+            "package demo; public class ShadowMain { public static void run() { ShadowT.v(); } }",
+        ),
+        (
+            "demo/ShadowT.java",
+            "package demo; public class ShadowT { public static int v() { return 1; } }",
+        ),
+        (
+            "demo/mixin/ShadowMixin.java",
+            "package demo.mixin; @org.spongepowered.asm.mixin.Mixin(demo.ShadowT.class) public abstract class ShadowMixin {}",
+        ),
+    ]);
+    let jar = rt.jar(
+        "shadow.jar",
+        json!({"schemaVersion":1,"id":"shadow","version":"1","mixins":["shadow.mixins.json"],
+               "entrypoints":{"main":["demo.ShadowMain::run"]}}),
+        &["demo/ShadowMain", "demo/ShadowT", "demo/mixin/ShadowMixin"],
+        vec![(
+            "shadow.mixins.json",
+            br#"{"required":true,"package":"demo.mixin","mixins":["ShadowMixin"]}"#.to_vec(),
+        )],
+    );
+    let named = "not Decaf's runtime; put Decaf's runtime classes before every shim jar";
+
+    let report = rt.launch(&[&jar], "main", true, "");
+    assert_clean(&report);
+    assert!(!report.to_string().contains(named), "{report}");
+
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let mut parent = vec![shadow.as_path(), rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let report = rt.run(&cwd, &[&jar], "main", &parent, "");
+    assert_ne!(report["verdict"], "ran-clean", "{report}");
+    assert!(
+        report.to_string().contains(named),
+        "a shadowed service must fail by name: {report}"
     );
 }

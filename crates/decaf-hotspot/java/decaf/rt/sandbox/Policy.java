@@ -100,6 +100,64 @@ final class Policy {
             "java/nio/charset/CharsetDecoder#detectedCharset()Ljava/nio/charset/Charset;");
 
     /**
+     * Realpack-r20 (docs/hotspot/mixin.md, "The service's class"): Decaf's Mixin service, under
+     * Fabric Loader 0.20.1's name. It is Decaf's runtime ({@link #internal}), and a mod's call
+     * that names it as the owner gets the policy of the member it implements ({@link #mixinService}).
+     */
+    static final String MIXIN_SERVICE = "net/fabricmc/loader/impl/launch/knot/MixinServiceKnot";
+
+    /**
+     * A call naming the service's class as its owner (a mod that casts to
+     * {@code MixinServiceKnot}, as it could on Fabric): an interface member has that interface's
+     * policy (LibraryPolicy), and {@code Object}'s members their own (the service overrides none
+     * of them, as Knot's does not). Knot's own {@code getClassBytes} reads Knot's transformed
+     * bytes, which Decaf does not have: counted. A new service, and the package-private
+     * {@code getTransformer()}, are refused.
+     */
+    private static Action mixinService(String name, String type) {
+        String api = "org/spongepowered/asm/service/";
+        return switch (name) {
+            case "toString", "hashCode", "equals", "getClass", "wait", "notify", "notifyAll" ->
+                    direct("java/lang/Object", name, type);
+            case "getClassBytes" -> Action.COUNT;
+            case "<init>", "getTransformer" -> Action.REFUSE;
+            case "getClassNode" -> LibraryPolicy.action(api + "IClassBytecodeProvider", name, type);
+            case "getClassPath", "findClass", "findAgentClass" -> LibraryPolicy.action(api + "IClassProvider", name, type);
+            case "registerInvalidClass", "isClassLoaded", "getClassRestrictions" ->
+                    LibraryPolicy.action(api + "IClassTracker", name, type);
+            case "getTransformers", "getDelegatedTransformers", "addTransformerExclusion" ->
+                    LibraryPolicy.action(api + "ITransformerProvider", name, type);
+            default -> LibraryPolicy.action(api + "IMixinService", name, type);
+        };
+    }
+
+    /**
+     * Realpack-r20: the {@code Class} members whose answer for the service's class is the real
+     * {@code MixinServiceKnot}'s, because the class has its name, modifiers ({@code public},
+     * not final), superclass, interfaces in their order, no type parameters, no class
+     * annotations and no enclosing class. Every other {@code Class} member is a GUARD site
+     * ({@link Boundary}): it runs as written on any other class, and is counted on the
+     * service's, whose declared members, loader, protection domain, package, module, nest and
+     * resources are Decaf's.
+     */
+    static boolean serviceClassExact(String name) {
+        return switch (name) {
+            case "getName", "getSimpleName", "getCanonicalName", "getTypeName", "getPackageName",
+                    "getSuperclass", "getGenericSuperclass", "getInterfaces", "getGenericInterfaces",
+                    "getModifiers", "getAccessFlags", "isInterface", "isArray", "isPrimitive", "isEnum",
+                    "isRecord", "isAnnotation", "isSynthetic", "isHidden", "isAnonymousClass", "isLocalClass",
+                    "isMemberClass", "isSealed", "getDeclaringClass", "getEnclosingClass", "getComponentType",
+                    "componentType", "arrayType", "isInstance", "isAssignableFrom", "cast", "asSubclass",
+                    "getTypeParameters", "getEnumConstants", "descriptorString", "toString", "toGenericString",
+                    "hashCode", "equals", "getAnnotations", "getDeclaredAnnotations", "getAnnotation",
+                    "getDeclaredAnnotation", "isAnnotationPresent", "getAnnotationsByType",
+                    "getDeclaredAnnotationsByType", "getClass", "forName", "newInstance", "wait", "notify",
+                    "notifyAll" -> true;
+            default -> false;
+        };
+    }
+
+    /**
      * Exact-descriptor allow-list for {@code CharsetDecoder}'s {@code public final}
      * configuration and transcoding methods. Each is {@link Action#GUARD}: {@link Boundary} runs
      * it only when the receiver's runtime class is defined by the boot loader (a JDK decoder over
@@ -120,9 +178,25 @@ final class Policy {
             "reset()Ljava/nio/charset/CharsetDecoder;");
 
     static Action direct(String owner, String name, String type) {
+        if (owner.equals(MIXIN_SERVICE)) return mixinService(name, type);
+        // Re-review 2 B1: a throwable of a refused package (`javax.management`'s
+        // `BadBinaryOpValueExpException`, say) is refused as every member there is, not passed by
+        // the JDK-throwable shortcut ahead of the refusal.
         if (name.equals("printStackTrace") && type.equals("()V") && jdk(owner) &&
-                !internal(owner) && Audited.throwable(owner)) return Action.MODEL;
-        if (name.equals("<init>") && jdk(owner) && !internal(owner) && Audited.throwable(owner)) return Action.PASS;
+                !internal(owner) && !refusedPackage(owner) && Audited.throwable(owner)) return Action.MODEL;
+        if (name.equals("<init>") && jdk(owner) && !internal(owner) && !refusedPackage(owner)
+                && Audited.throwable(owner)) return Action.PASS;
+        // Objects reads the runtime class directly, bypassing both Log.toString and jdkClass.
+        if (owner.equals("java/util/Objects") && name.equals("toIdentityString")
+                && type.equals("(Ljava/lang/Object;)Ljava/lang/String;")) return Action.MODEL;
+        // Re-review 2 B3: a load by name answers a class Decaf's runtime declares (by any
+        // spelling, arrays included) only through a check (Boundary, `guarded`).
+        if (classLoaderLookup(owner, name)) return Action.GUARD;
+        if (owner.equals("java/lang/invoke/MethodType") && name.equals("fromMethodDescriptorString")) return Action.GUARD;
+        if (name.equals("resolveConstantDesc") && (owner.equals("java/lang/constant/ClassDesc")
+                || owner.equals("java/lang/constant/MethodTypeDesc") || owner.equals("java/lang/constant/ConstantDesc"))) {
+            return Action.GUARD;
+        }
         return switch (owner) {
             case "java/lang/System" -> switch (name) {
                 case "getenv", "getProperty", "getProperties", "currentTimeMillis", "nanoTime",
@@ -201,6 +275,33 @@ final class Policy {
                     "java/util/concurrent/AbstractExecutorService",
                     "java/util/concurrent/ScheduledExecutorService", "java/util/concurrent/ThreadFactory" ->
                     name.equals("<init>") ? Action.PASS : Action.GUARD;
+            // realpack-r19 (FileChannels, docs/hotspot/sandbox.md, "File channels"): a read-only
+            // or write-only `FileChannel.open` over the file model, its sequential `read`/`write`,
+            // `position()`, `close` and `isOpen`, and `Channels.newReader`/`newWriter` over such a
+            // channel. Every other member counts, as all of `java/nio/channels/` did.
+            case "java/nio/channels/FileChannel" -> switch (name + type) {
+                case "open" + FileChannels.OPEN -> Action.MODEL;
+                case "read(Ljava/nio/ByteBuffer;)I", "write(Ljava/nio/ByteBuffer;)I", "close()V", "isOpen()Z",
+                        "position()J" -> Action.GUARD;
+                default -> name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+            };
+            case "java/nio/channels/Channels" -> switch (name + type) {
+                case "newReader(Ljava/nio/channels/ReadableByteChannel;Ljava/nio/charset/CharsetDecoder;I)Ljava/io/Reader;",
+                        "newWriter(Ljava/nio/channels/WritableByteChannel;Ljava/nio/charset/CharsetEncoder;I)Ljava/io/Writer;",
+                        "newReader(Ljava/nio/channels/ReadableByteChannel;Ljava/nio/charset/Charset;)Ljava/io/Reader;",
+                        "newWriter(Ljava/nio/channels/WritableByteChannel;Ljava/nio/charset/Charset;)Ljava/io/Writer;" -> Action.GUARD;
+                default -> Action.COUNT;
+            };
+            // realpack-r16 (AsyncFiles, docs/hotspot/sandbox.md, "Asynchronous file writes"):
+            // nightconfig 3.6's four members. `open` answers a stand-in over the file model; its
+            // `size`, `write` (the handler form only), `close` and `isOpen` run on that stand-in
+            // alone (Boundary's guard counts any other receiver). Every other member, the
+            // `Future` form of `write` and the executor form of `open` stay counted.
+            case "java/nio/channels/AsynchronousFileChannel" -> switch (name + type) {
+                case "open" + AsyncFiles.OPEN -> Action.MODEL;
+                case "size()J", "write" + AsyncFiles.WRITE, "close()V", "isOpen()Z" -> Action.GUARD;
+                default -> name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+            };
             case "java/lang/Object" -> switch (name) {
                 case "wait", "notify", "notifyAll" -> Action.COUNT;
                 default -> Action.PASS;
@@ -296,8 +397,10 @@ final class Policy {
                         "getMethods", "getMethod", "getDeclaredMethods", "getDeclaredMethod", "getFields", "getField",
                         "getDeclaredFields", "getDeclaredField", "getConstructor", "getConstructors",
                         "getDeclaredConstructor", "getDeclaredConstructors", "getEnumConstants",
-                        "desiredAssertionStatus", "descriptorString", "toString" -> Action.PASS;
-                default -> Action.PASS;
+                        "desiredAssertionStatus", "descriptorString", "toString" ->
+                        serviceClassExact(name) ? Action.PASS : Action.GUARD;
+                // Realpack-r20: counted on the Mixin service's class (serviceClassExact).
+                default -> serviceClassExact(name) ? Action.PASS : Action.GUARD;
             };
             case "java/nio/charset/Charset" -> switch (name) {
                 case "defaultCharset" -> Action.MODEL;
@@ -456,14 +559,7 @@ final class Policy {
 
     private static Action other(String owner, String name, String type) {
         if (name.startsWith("defineClass") && owner.endsWith("ClassLoader")) return Action.REFUSE;
-        if (owner.startsWith("decaf/rt/") || owner.startsWith("jdk/internal/") ||
-                owner.startsWith("sun/misc/") || owner.startsWith("java/lang/instrument/") ||
-                owner.startsWith("java/lang/foreign/") || owner.startsWith("com/sun/tools/attach/") ||
-                owner.startsWith("javax/management/") || owner.startsWith("javax/naming/") ||
-                owner.startsWith("java/sql/DriverManager") || owner.startsWith("java/awt/Desktop") ||
-                owner.startsWith("java/awt/Robot")) {
-            return Action.REFUSE;
-        }
+        if (refusedPackage(owner)) return Action.REFUSE;
         if (owner.startsWith("java/lang/management/") || owner.startsWith("java/lang/ref/Cleaner")
                 || owner.startsWith("java/util/logging/") || owner.startsWith("java/util/prefs/")
                 || owner.startsWith("java/util/jar/JarFile") || owner.startsWith("java/util/zip/ZipFile")
@@ -531,6 +627,28 @@ final class Policy {
         return name.equals("<init>") ? Action.REFUSE : Action.COUNT;
     }
 
+    /**
+     * Re-review 2 B3: a JDK loader's lookups by name. {@code loadClass}, and the protected
+     * {@code findSystemClass} (the app loader, where Decaf's runtime is), {@code findLoadedClass}
+     * and {@code findClass} a mod's own loader subclass can call on itself.
+     */
+    static boolean classLoaderLookup(String owner, String name) {
+        return owner.endsWith("ClassLoader") && jdk(owner) && switch (name) {
+            case "loadClass", "findSystemClass", "findLoadedClass", "findClass" -> true;
+            default -> false;
+        };
+    }
+
+    /** The packages and classes every member of which is refused ({@link #other}). */
+    static boolean refusedPackage(String owner) {
+        return owner.startsWith("decaf/rt/") || owner.startsWith("jdk/internal/") ||
+                owner.startsWith("sun/misc/") || owner.startsWith("java/lang/instrument/") ||
+                owner.startsWith("java/lang/foreign/") || owner.startsWith("com/sun/tools/attach/") ||
+                owner.startsWith("javax/management/") || owner.startsWith("javax/naming/") ||
+                owner.startsWith("java/sql/DriverManager") || owner.startsWith("java/awt/Desktop") ||
+                owner.startsWith("java/awt/Robot");
+    }
+
     static boolean canGateMethods(String owner) {
         // H7 adversarial round: a mod class may inherit a counted library method.
         if (LibraryPolicy.library(owner)) return true;
@@ -565,6 +683,7 @@ final class Policy {
     }
 
     static boolean internal(String owner) {
-        return owner.startsWith("decaf/rt/") || owner.startsWith("jdk/internal/") || owner.startsWith("sun/misc/");
+        return owner.startsWith("decaf/rt/") || owner.startsWith("jdk/internal/") || owner.startsWith("sun/misc/")
+                || owner.equals(MIXIN_SERVICE);
     }
 }

@@ -45,6 +45,7 @@ public final class Boundary {
         static final MethodHandle RECEIVER_TARGET;
         static final MethodHandle REFLECTION_PASSES;
         static final MethodHandle RUNS_DIRECT;
+        static final MethodHandle NOT_MIXIN_SERVICE_CLASS;
 
         static {
             try {
@@ -58,6 +59,8 @@ public final class Boundary {
                 REFLECTION_PASSES = lookup.findVirtual(Site.class, "reflectionPasses",
                         MethodType.methodType(boolean.class, Member.class, Object.class));
                 RUNS_DIRECT = lookup.findVirtual(Site.class, "runsDirect",
+                        MethodType.methodType(boolean.class, Object.class));
+                NOT_MIXIN_SERVICE_CLASS = lookup.findStatic(Boundary.class, "notMixinServiceClass",
                         MethodType.methodType(boolean.class, Object.class));
             } catch (ReflectiveOperationException e) {
                 throw new ExceptionInInitializerError(e);
@@ -217,6 +220,19 @@ public final class Boundary {
         count(owner, name, desc);
     }
 
+    /**
+     * Realpack-r20 (docs/hotspot/fabric-api-audit.md): count an audited Fabric API entrypoint
+     * the host serves. Counted either way; the file epoch is left alone only when every audit
+     * condition holds. {@code mixins}: the launch's {@code Weaving.auditRows}, or null when
+     * unknown. Null when the entry applied, else why not.
+     */
+    public static String countAuditedTrusted(String owner, String name, String desc, int slot, String[] mixins) {
+        boolean dump = Models.propertyPresent("fabric.event.dumpInvokers");
+        return countAudited(owner, name, desc, slot, dump, mixins);
+    }
+
+    private static native String countAudited(String owner, String name, String desc, int slot, boolean propertySet, String[] mixins);
+
     private static native void writeConsole(String text);
 
     private static byte[] vfsClass() throws java.io.IOException {
@@ -326,6 +342,13 @@ public final class Boundary {
         return error ? CONSOLE_ERR : CONSOLE_OUT;
     }
     public static native int refusalCount();
+    /** Realpack-r16: the session's counted host calls so far; -1 when there is no session. */
+    static native long countedCalls();
+    /**
+     * Realpack-r16 review B2: whole-file model calls and file-stream calls so far, on any thread
+     * ({@code FILE_CALLS} in {@code sandbox.rs}).
+     */
+    static native long fileCalls();
     public static native String refusalAt(int index);
     public static native void logRefusal(String message);
     /** H2: a refusal of a use the host already counted, seen by {@link #stageGuard} only. */
@@ -335,6 +358,8 @@ public final class Boundary {
     public static void stageGuard(Runnable action) {
         int before = refusalCount();
         action.run();
+        // realpack-r16: the stage's deferred async-write handlers, before its refusals are read.
+        AsyncFiles.drainAtStepEnd();
         String reason = refusalAt(before);
         if (reason != null) throw new IllegalStateException("sandbox refusal: " + reason);
     }
@@ -477,6 +502,38 @@ public final class Boundary {
         throw new NullPointerException();
     }
 
+    /**
+     * Realpack-r20 (Policy.serviceClassExact): whether {@code type} is Decaf's Mixin service
+     * class, {@code net.fabricmc.loader.impl.launch.knot.MixinServiceKnot} as the runtime's own
+     * loader defines it (by name and loader, so the sandbox never loads Mixin to ask).
+     */
+    static boolean isMixinServiceClass(Object type) {
+        // Re-review 2 B2: an array of it (`arrayType()`, `MixinServiceKnot[].class`,
+        // `Array.newInstance(...).getClass()`) shares its loader, module and resources.
+        return type instanceof Class<?> array && DecafNames.element(array) instanceof Class<?> c
+                && c.getClassLoader() == Boundary.class.getClassLoader()
+                && c.getName().equals(MIXIN_SERVICE_NAME);
+    }
+
+    private static final String MIXIN_SERVICE_NAME = Policy.MIXIN_SERVICE.replace('/', '.');
+
+    /** Identify the real stand-in without linking the optional Mixin runtime. */
+    static boolean isMixinLogger(Object value) {
+        return value != null && value.getClass().getClassLoader() == Boundary.class.getClassLoader()
+                && value.getClass().getName().equals("decaf.rt.mixin.impl.Log");
+    }
+
+    private static boolean notMixinServiceClass(Object receiver) {
+        return !isMixinServiceClass(receiver);
+    }
+
+    /** Whether the runtime declares {@code type}: {@code decaf/...}, or the Mixin service under Fabric's name. */
+    private static boolean runtimeDeclared(Class<?> type) {
+        type = DecafNames.element(type);
+        String name = internal(type);
+        return name.startsWith("decaf/") || name.equals(Policy.MIXIN_SERVICE) && isMixinServiceClass(type);
+    }
+
     private static boolean sameReceiverClass(Class<?> expected, Object receiver) {
         return receiver != null && receiver.getClass() == expected;
     }
@@ -555,6 +612,13 @@ public final class Boundary {
                     owner.equals("java/lang/reflect/Method") && name.equals("invoke"))) {
                 MethodHandle test = Handles.REFLECTION_PASSES.bindTo(this)
                         .asType(MethodType.methodType(boolean.class, type.parameterType(0), Object.class));
+                callSite = new ConstantCallSite(MethodHandles.guardWithTest(test, original.asType(type), slow));
+            } else if (plan == Action.GUARD && kind != 1 && owner.equals("java/lang/Class")
+                    && !name.equals("newInstance")) {
+                // Realpack-r20 (Policy.serviceClassExact): a `Class` member that may differ on
+                // the Mixin service's class runs as written on every other receiver.
+                MethodHandle test = Handles.NOT_MIXIN_SERVICE_CLASS
+                        .asType(MethodType.methodType(boolean.class, type.parameterType(0)));
                 callSite = new ConstantCallSite(MethodHandles.guardWithTest(test, original.asType(type), slow));
             } else {
                 callSite = new ConstantCallSite(slow);
@@ -654,8 +718,22 @@ public final class Boundary {
             if (!isStatic && decaf.rt.Placeholders.isPlaceholder(args[0])) {
                 throw decaf.rt.Placeholders.used(args[0], owner + "#" + name + desc);
             }
+            // realpack-r16 (AsyncFiles): a deferred nightconfig write handler runs at the first
+            // mod call site where this thread holds nothing it could need; `Object.wait()` on its
+            // own guard runs it as the real wait would (released, notified), and its own
+            // `notify` on that guard, which no thread waits on, has no effect.
+            if (plan == Action.COUNT && !isStatic && owner.equals("java/lang/Object") && desc.equals("()V")) {
+                if (name.equals("wait") && AsyncFiles.waitOn(args[0])) return null;
+                if ((name.equals("notify") || name.equals("notifyAll")) && AsyncFiles.notifyFromHandler(args[0])) {
+                    return null;
+                }
+            }
+            if (AsyncFiles.any()) AsyncFiles.drainIfFree();
             return switch (plan) {
-                case COUNT -> counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                // Realpack-r18: a store into a stand-in stream runs, and makes only that file unknown.
+                case COUNT -> FileStreams.storeIntoStandIn(owner, name, desc, args)
+                        ? FileStreams.store(args)
+                        : counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
                 case MODEL -> GameMarkers.lookup(owner, name)
                         ? GameMarkers.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args)
@@ -682,9 +760,21 @@ public final class Boundary {
                     FileStreams.poison(args[1]);
                     return counted(owner, name, desc, result);
                 } else {
-                    var decision = reflectionRule(member).decision(args.length > 1 ? args[1] : null);
+                    Object target = args.length > 1 ? args[1] : null;
+                    var decision = reflectionRule(member).decision(target);
                     if (decision.denied) throw Bridge.refuse(memberKey(decision.member));
-                    if (decision.action != Action.PASS) {
+                    if (decision.action == Action.MODEL && member.getDeclaringClass() == java.util.Objects.class
+                            && member.getName().equals("toIdentityString") && name.equals("invoke")) {
+                        // Read the caller's argument once. Leave invalid arity and null handling
+                        // (including InvocationTargetException) to Method.invoke itself.
+                        if (args[2] instanceof Object[] supplied && supplied.length == 1) {
+                            Object value = supplied[0];
+                            if (value != null) return Models.identityString(value);
+                            args[2] = new Object[] {null};
+                        }
+                        return (Object) originalArray.invokeExact(args);
+                    }
+                    if (!decision.passes(target)) {
                         // A counted reflective call may be any member: it sets the epoch
                         // (review round 5: reflection is on no allow-list).
                         return counted(owner, name, desc, result);
@@ -698,7 +788,12 @@ public final class Boundary {
                     }
                 }
             } else if (receiver instanceof MethodHandles.Lookup lk) {
-                boolean mixinLookup = internal(lk.lookupClass()).startsWith("org/spongepowered/asm/mixin/");
+                boolean mixinLookup = internal(DecafNames.element(lk.lookupClass())).startsWith("org/spongepowered/asm/mixin/");
+                // Re-review 2 B3: `findClass` resolves a name in the lookup class's loader, where
+                // Decaf's runtime is parent-first: by any spelling, refused.
+                if (name.equals("findClass") && args[1] instanceof String className && DecafNames.unsupportedLookup(className)) {
+                    throw Bridge.refuse(owner + "#" + name + desc + " " + className);
+                }
                 if (args[1] instanceof Member target) {
                     // Review round 3: `unreflect(Object.class.getMethod("getClass"))` is the
                     // handle `findVirtual` counts below: it would see a stand-in's own class.
@@ -736,7 +831,7 @@ public final class Boundary {
                                     ? owner + "#" + name + desc
                                     : internal(target) + "#" + member + type);
                         }
-                    } else if (internal(target).startsWith("org/spongepowered/asm/mixin/")) {
+                    } else if (internal(DecafNames.element(target)).startsWith("org/spongepowered/asm/mixin/")) {
                         boolean allowed = realMixinLookupAllowed(name, target, member, type, args)
                                 || ((name.equals("findVirtual") || name.equals("findStatic"))
                                         && action(target, member, type) == Action.PASS && !shim(target));
@@ -769,6 +864,36 @@ public final class Boundary {
                 if (args[1] instanceof Module other && other != module && !other.isNamed()) {
                     throw Bridge.refuse(owner + "#" + name + desc);
                 }
+            } else if (owner.equals("java/lang/Class") && !name.equals("newInstance") && isMixinServiceClass(receiver)) {
+                // Realpack-r20: what reflection sees of the Mixin service's class beyond its
+                // name and shape (Policy.serviceClassExact) is Decaf's: counted.
+                return counted(owner, name, desc, result);
+            } else if (Policy.classLoaderLookup(owner, name)) {
+                // Re-review 2 B3: every loader a mod reaches delegates `decaf.` names to Decaf's
+                // runtime (parent-first, FabricClassLoader), arrays through their element. Knot
+                // has no such class. Any name argument counts (`findClass(module, name)`).
+                for (int i = isStatic ? 0 : 1; i < args.length; i++) {
+                    if (args[i] instanceof String className && DecafNames.unsupportedLookup(className)) {
+                        throw Bridge.refuse(owner + "#" + name + desc + " " + className);
+                    }
+                }
+            } else if (owner.equals("java/lang/invoke/MethodType")) {
+                if (args[0] instanceof String descriptor && DecafNames.unsupportedDescriptor(descriptor)) {
+                    throw Bridge.refuse(owner + "#" + name + desc + " " + descriptor);
+                }
+            } else if (name.equals("resolveConstantDesc") && owner.startsWith("java/lang/constant/")) {
+                // A class or method type descriptor resolves every class it names; the other
+                // constant descriptors' owners are refused (Policy), so one reached through
+                // `ConstantDesc` is too.
+                String descriptor = receiver instanceof java.lang.constant.ClassDesc cd ? cd.descriptorString()
+                        : receiver instanceof java.lang.constant.MethodTypeDesc md ? md.descriptorString() : null;
+                if (descriptor == null && receiver instanceof java.lang.constant.ConstantDesc
+                        && !(receiver instanceof String || receiver instanceof Number)) {
+                    throw Bridge.refuse(owner + "#" + name + desc);
+                }
+                if (descriptor != null && DecafNames.unsupportedDescriptor(descriptor)) {
+                    throw Bridge.refuse(owner + "#" + name + desc + " " + descriptor);
+                }
             } else if (receiver instanceof Class<?> target && name.equals("newInstance")) {
                 if (action(target, "<init>", "()V") != Action.PASS || shim(target)) {
                     throw Bridge.refuse(internal(target) + "#<init>()V");
@@ -787,6 +912,14 @@ public final class Boundary {
                         || charset.getClass().getClassLoader() != null) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
+            } else if (owner.equals(FileChannels.OWNER)) {
+                // realpack-r19: only the channel the modelled `open` answered (`FileChannels`).
+                return FileChannels.guarded(receiver, name, desc, args, result);
+            } else if (owner.equals("java/nio/channels/Channels")) {
+                return FileChannels.channels(name, desc, args, result);
+            } else if (owner.equals(AsyncFiles.OWNER)) {
+                // realpack-r16: only the channel the modelled `open` answered (`AsyncFiles`).
+                return AsyncFiles.guarded(receiver, name, desc, args, result);
             } else if (owner.equals("java/nio/charset/CharsetDecoder")) {
                 // Only a JDK-defined CharsetDecoder (boot loader) runs; a mod subclass is refused
                 // at `<init>` and counted here as a backstop.
@@ -831,7 +964,7 @@ public final class Boundary {
         private boolean reflectionPasses(Member member, Object receiver) {
             if (member == null || FileStreams.standIn(receiver)) return false;
             var decision = reflectionRule(member).decision(receiver);
-            return !decision.denied && decision.action == Action.PASS;
+            return !decision.denied && decision.passes(receiver);
         }
 
         private MemberRule reflectionRule(Member member) {
@@ -842,7 +975,21 @@ public final class Boundary {
             return rule;
         }
 
-        private record MemberDecision(Member member, Action action, boolean denied) {}
+        private record MemberDecision(Member member, Action action, boolean denied) {
+            // Both reflection paths must test the value on every invocation. Class objects
+            // all have the same runtime class, so a cached decision cannot distinguish them.
+            boolean passes(Object receiver) {
+                if (action == Action.GUARD && member.getDeclaringClass() == Class.class
+                        && member instanceof Method method && !Modifier.isStatic(method.getModifiers())
+                        && !method.getName().equals("newInstance")) {
+                    return receiver instanceof Class<?> && !isMixinServiceClass(receiver);
+                }
+                // Object.getClass is final, so reflective invocation never selects an override
+                // and never runs the direct call's FileStreams.jdkClass filter.
+                return action == Action.PASS && !(member.getDeclaringClass() == Object.class
+                        && member.getName().equals("getClass") && isMixinLogger(receiver));
+            }
+        }
 
         private MemberDecision memberDecision(Member member) {
             Class<?> owner = member.getDeclaringClass();
@@ -911,6 +1058,7 @@ public final class Boundary {
         }
 
         private void requireLocal(Class<?> target) {
+            target = DecafNames.element(target);
             if (target.getClassLoader() != lookup.lookupClass().getClassLoader() ||
                     Policy.direct(internal(target), "", "") != Action.PASS) {
                 throw Bridge.refuse(owner + "#" + name + desc);
@@ -924,6 +1072,8 @@ public final class Boundary {
          * jar location).
          */
         private boolean isRealParentMixinClass(Class<?> target) {
+            // Re-review 2 B2: an array class is never one (`privateLookupIn` rejects it).
+            if (target.isArray()) return false;
             ClassLoader modLoader = lookup.lookupClass().getClassLoader();
             ClassLoader targetLoader = target.getClassLoader();
             if (modLoader == null || targetLoader == null || targetLoader != modLoader.getParent()
@@ -1134,14 +1284,14 @@ public final class Boundary {
      * its own (refusing) declaration.
      */
     private static Method published(Method method) {
-        if (method == null || !internal(method.getDeclaringClass()).startsWith("decaf/")) return method;
+        if (method == null || !runtimeDeclared(method.getDeclaringClass())) return method;
         String desc = descriptor(method);
         Set<Class<?>> seen = new HashSet<>();
         Deque<Class<?>> queue = new ArrayDeque<>(List.of(method.getDeclaringClass()));
         while (!queue.isEmpty()) {
             Class<?> type = queue.poll();
             if (!seen.add(type)) continue;
-            if (!internal(type).startsWith("decaf/")) {
+            if (!runtimeDeclared(type)) {
                 for (Method candidate : type.getDeclaredMethods()) {
                     int modifiers = candidate.getModifiers();
                     if (!Modifier.isStatic(modifiers) && !Modifier.isPrivate(modifiers)

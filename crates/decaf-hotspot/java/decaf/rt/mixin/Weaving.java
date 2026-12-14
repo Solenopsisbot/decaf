@@ -85,6 +85,15 @@ public interface Weaving {
     Map<String, String> keptTargets();
 
     /**
+     * Realpack-r20 (docs/hotspot/fabric-api-audit.md): one row per mixin that applies on this
+     * side, kept or not ({@code modId \t mixin \t targets \t names}), or null when they are not
+     * known. The audited Fabric API entrypoints apply only when no row touches their closure.
+     */
+    default String[] auditRows() {
+        return null;
+    }
+
+    /**
      * What decides a weave besides the jars: the side, the Mixin and MixinExtras builds on
      * the parent class path, and the selected config rows. It names the rewrite cache file, so
      * a launch without Mixin, or on the other side, never reads a rewrite made against another

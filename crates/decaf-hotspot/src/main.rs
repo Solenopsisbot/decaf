@@ -23,6 +23,8 @@ pub mod native;
 pub mod vm;
 
 mod bridge;
+/// Realpack-r20: the audited Fabric API entrypoints (docs/hotspot/fabric-api-audit.md).
+mod fabric_api_audit;
 mod facts;
 mod loader;
 /// The loader classes HotSpot hands out exactly, for `tests/fabric_modmeta.rs`.

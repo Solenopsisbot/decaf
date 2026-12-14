@@ -30,7 +30,9 @@ import org.spongepowered.asm.service.MixinService;
  * ({@code FabricMixinBootstrap.init}, then {@code FabricLauncherBase.finishMixinBootstrapping}):
  *
  * <ol>
- *   <li>{@code mixin.service} and {@code mixin.bootstrapService} name Decaf's {@link Service};</li>
+ *   <li>{@code mixin.service} and {@code mixin.bootstrapService} name Decaf's service,
+ *       {@code net.fabricmc.loader.impl.launch.knot.MixinServiceKnot} (realpack-r20: Fabric's
+ *       name and shape), whose work {@link Service} does;</li>
  *   <li>{@code MixinBootstrap.init()};</li>
  *   <li>{@code Mixins.addConfiguration} for every selected config in mod-id order, the host's
  *       MixinExtras config at its own mod id's place ({@link Configs});</li>
@@ -120,6 +122,24 @@ public final class MixinWeaver implements Weaving {
         uncertain.addAll(configs.unwovenParents);
     }
 
+    /**
+     * Realpack-r20: the service has Fabric's name, so the parent class path's first
+     * {@code net.fabricmc.loader.impl.launch.knot.MixinServiceKnot} is what Mixin loads. The
+     * parity shim jar has a stub of that name whose members are counted (Mixin then finds the
+     * service "invalid"). Decaf's runtime classes must come before every shim jar; a class path
+     * that puts a shim first fails here, by name, instead of weaving nothing.
+     */
+    static void requireOwnService() {
+        Class<?> knot = net.fabricmc.loader.impl.launch.knot.MixinServiceKnot.class;
+        var ours = MixinWeaver.class.getProtectionDomain().getCodeSource();
+        var found = knot.getProtectionDomain().getCodeSource();
+        if (ours == null || found == null || !ours.getLocation().equals(found.getLocation())) {
+            throw new IllegalStateException(knot.getName() + " resolves to "
+                    + (found == null ? "an unknown source" : found.getLocation())
+                    + ", not Decaf's runtime; put Decaf's runtime classes before every shim jar on the class path");
+        }
+    }
+
     /** See {@link Weaving#open}. */
     public static Weaving open(ClassLoader loader, Owners owners, String side, String[] rows) throws Exception {
         if (!OPENED.compareAndSet(false, true))
@@ -134,7 +154,8 @@ public final class MixinWeaver implements Weaving {
         var configs = new Configs(loader, urls, owners, side);
         configs.read(rows);
 
-        System.setProperty("mixin.service", Service.class.getName());
+        requireOwnService();
+        System.setProperty("mixin.service", net.fabricmc.loader.impl.launch.knot.MixinServiceKnot.class.getName());
         System.setProperty("mixin.bootstrapService", ServiceBootstrap.class.getName());
         installPropertyService();
         // H7 adversarial round: before anything can load Mixin's exporter (docs/hotspot/mixin.md).
@@ -340,6 +361,13 @@ public final class MixinWeaver implements Weaving {
             }
             for (Object info : infos) {
                 var mixin = (org.spongepowered.asm.mixin.extensibility.IMixinInfo) info;
+                // Realpack-r20: a plugin's mixin is one Fabric applies too (Configs.auditMixins).
+                if (!configs.auditMixins.containsKey(mixin.getClassName())) {
+                    Object id = ((org.spongepowered.asm.mixin.extensibility.IMixinConfig) mixinConfig)
+                            .getDecoration(FabricUtil.KEY_MOD_ID);
+                    configs.auditMixins.put(mixin.getClassName(), Map.entry(
+                            id == null ? "?" : id.toString(), List.copyOf(mixin.getTargetClasses())));
+                }
                 List<String> modTargets = new ArrayList<>();
                 boolean partial = false;
                 for (String target : mixin.getTargetClasses()) {
@@ -498,6 +526,24 @@ public final class MixinWeaver implements Weaving {
         // may differ from Fabric's. loaded() counts this load and every later one.
         if (countedHere() != counted || (selectionCounted && out != bytes)) uncertain.add(name);
         return out;
+    }
+
+    private String[] auditRows;
+
+    /**
+     * Realpack-r20: {@link Configs#auditRow} for every mixin that applies on this side, listed
+     * or a plugin's, or null before selection succeeded. Read when an audited Fabric API
+     * entrypoint is counted; computed again only when a late selection added mixins.
+     */
+    @Override
+    public synchronized String[] auditRows() {
+        if (!started || failure != null) return null;
+        if (auditRows == null || auditRows.length != configs.auditMixins.size()) {
+            List<String> rows = new ArrayList<>(configs.auditMixins.size());
+            configs.auditMixins.forEach((mixin, row) -> rows.add(Configs.auditRow(row.getKey(), mixin, row.getValue())));
+            auditRows = rows.toArray(String[]::new);
+        }
+        return auditRows;
     }
 
     @Override

@@ -81,13 +81,22 @@ final class Models {
 
     private Models() {}
 
+    static String identityString(Object value) {
+        // Log is final. Its toString is exactly Fabric's binary name + '@' + identity hash.
+        return Boundary.isMixinLogger(value) ? value.toString() : java.util.Objects.toIdentityString(value);
+    }
+
     static Object invoke(ClassLoader loader, String owner, String name, String desc, Object[] args) throws Throwable {
+        if (owner.equals("java/util/Objects") && name.equals("toIdentityString")) return identityString(args[0]);
         if (name.equals("printStackTrace")) {
             ((Throwable) args[0]).printStackTrace(Boundary.console(true));
             return null;
         }
         if (owner.equals("java/lang/Class") && name.equals("forName")) {
             if (!(args[0] instanceof String binaryName)) return Boundary.counted(owner, name, desc, Class.class);
+            // Re-review 2 B3: Decaf's runtime is parent-first in every loader a mod reaches, so a
+            // `decaf.` name, an array of one included, would answer a class Knot does not have.
+            if (DecafNames.unsupportedLookup(binaryName)) throw Bridge.refuse(owner + "#" + name + desc + " " + binaryName);
             ClassLoader requested = args.length == 1 ? loader : (ClassLoader) args[2];
             Class<?> type = Class.forName(binaryName, false, requested);
             if ((args.length == 1 || (boolean) args[1]) && type.getClassLoader() == loader) {
@@ -150,6 +159,15 @@ final class Models {
             String url = (String) Boundary.model(owner, name, desc, new String[] {args[0].toString()});
             return url == null ? null : url(URI.create(url), url);
         }
+        if (name.equals("findClass") && (owner.equals("org/spongepowered/asm/service/IClassProvider")
+                || owner.equals(Policy.MIXIN_SERVICE))) {
+            return mixinFindClass(loader, owner, desc, args);
+        }
+        // Realpack-r20 (Policy.serviceClassExact): a resource read through the Mixin service's
+        // class would be Decaf's runtime's; Knot's class reads the loader jar's. Counted.
+        if (owner.equals("java/lang/Class") && Boundary.isMixinServiceClass(args[0])) {
+            return Boundary.counted(owner, name, desc, name.equals("getResource") ? URL.class : java.io.InputStream.class);
+        }
         if (owner.endsWith("ClassLoader") || owner.equals("java/lang/Class") || args.length > 0 &&
                 args[0] instanceof ClassLoader) return resource(name, args);
         if (args[0] instanceof File file) {
@@ -195,6 +213,10 @@ final class Models {
         if (owner.equals("java/nio/file/Path") && name.equals("getFileSystem")) {
             return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
         }
+        // realpack-r16: nightconfig's `AsynchronousFileChannel.open` (AsyncFiles).
+        if (owner.equals(AsyncFiles.OWNER)) return AsyncFiles.open(args);
+        // realpack-r19: servercore's `FileChannel.open` (FileChannels).
+        if (owner.equals(FileChannels.OWNER)) return FileChannels.open(args);
         if (owner.equals("java/nio/file/Files") && !Policy.nioModel(name)) {
             // Counted, exactly as the COUNT plan this member had before realpack-r7.
             return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
@@ -405,6 +427,31 @@ final class Models {
         return path.toString();
     }
 
+    /**
+     * True unless the dump key is known to have stayed absent. Fabric uses a single
+     * mod loader per launch, including config plugins. Its table is allocated only by
+     * getProperties and never detached. Once exposed, an alias could have set the key
+     * while a static initializer cached it, then removed it before this check.
+     */
+    static boolean propertyPresent(String key) {
+        Object host = Boundary.model("java/lang/System", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;",
+                new String[] {key});
+        return host != null || propertiesEscaped();
+    }
+
+    private static boolean propertiesEscaped() {
+        ClassLoader loader = decaf.rt.Driver.loader;
+        if (loader == null) return true;
+        SystemValues system;
+        synchronized (SYSTEM) {
+            system = SYSTEM.get(loader);
+        }
+        if (system == null) return false;
+        synchronized (system) {
+            return system.properties != null;
+        }
+    }
+
     private static Object system(ClassLoader loader, String owner, String name, String desc, Object[] args) {
         SystemValues system;
         synchronized (SYSTEM) {
@@ -444,6 +491,34 @@ final class Models {
             system.properties = properties;
         }
         return system.properties;
+    }
+
+    /**
+     * Realpack-r20 (docs/hotspot/mixin.md, "The service's class"): a mod's
+     * {@code IClassProvider#findClass} on Decaf's Mixin service, as Knot's
+     * {@code MixinServiceKnot} answers it: {@code findClass(name)} is
+     * {@code getTargetClassLoader().loadClass(name)} and {@code findClass(name, initialize)} is
+     * {@code Class.forName(name, initialize, getTargetClassLoader())}, where Knot's target loader
+     * is Decaf's mod class loader (the caller's). The two-argument form initializes as a mod's own
+     * {@code Class.forName} does here (only a class that loader defines). Unlike Mixin's own calls
+     * ({@code Service.findClass}, H7), the class is only handed to the mod: whatever the mod then
+     * does with it (a constructor, a method) is its own call, gated as any other. A name in
+     * Decaf's runtime is refused, as everywhere in the service (H7). Any other receiver (a mod's
+     * own {@code IClassProvider}) is counted.
+     */
+    private static Object mixinFindClass(ClassLoader loader, String owner, String desc, Object[] args)
+            throws ClassNotFoundException {
+        if (args[0] == null || !Boundary.isMixinServiceClass(args[0].getClass())) {
+            if (args[0] == null) throw new NullPointerException();
+            return Boundary.counted(owner, "findClass", desc, Class.class);
+        }
+        String binaryName = (String) args[1];
+        if (binaryName != null && DecafNames.unsupportedLookup(binaryName)) {
+            throw Bridge.refuse("Mixin service findClass " + binaryName);
+        }
+        if (args.length == 2) return loader.loadClass(binaryName);
+        Class<?> type = Class.forName(binaryName, false, loader);
+        return (boolean) args[2] && type.getClassLoader() == loader ? Class.forName(binaryName, true, loader) : type;
     }
 
     private static Object resource(String name, Object[] args) {

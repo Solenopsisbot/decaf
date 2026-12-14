@@ -1,0 +1,809 @@
+//! Standalone r20 regression tests. Explicit --ignored runs require the pinned inputs.
+//! Keep the calls-overlay first-event expectation separate when integrating that branch.
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+/// The 17 audited members (`data/fabric-api-audit.json`), as `Entrypoints` names them.
+const AUDITED: [&str; 17] = [
+    "net.fabricmc.fabric.impl.attachment.AttachmentEntrypoint#onInitialize",
+    "net.fabricmc.fabric.impl.attachment.sync.AttachmentSync#onInitialize",
+    "net.fabricmc.fabric.impl.dimension.DimensionModificationImpl#onInitialize",
+    "net.fabricmc.fabric.impl.event.interaction.InteractionEventsRouter#onInitialize",
+    "net.fabricmc.fabric.impl.event.lifecycle.LifecycleEventsImpl#onInitialize",
+    "net.fabricmc.fabric.impl.lookup.ApiLookupImpl#onInitialize",
+    "net.fabricmc.fabric.impl.menu.Networking#onInitialize",
+    "net.fabricmc.fabric.impl.networking.CommonPacketsImpl#init",
+    "net.fabricmc.fabric.impl.networking.NetworkingImpl#init",
+    "net.fabricmc.fabric.impl.particle.ExtendedBlockParticleOptionSync#onInitialize",
+    "net.fabricmc.fabric.impl.recipe.ingredient.CustomIngredientInit#onInitialize",
+    "net.fabricmc.fabric.impl.recipe.ingredient.CustomIngredientSync#onInitialize",
+    "net.fabricmc.fabric.impl.recipe.sync.RecipeSyncImpl#onInitialize",
+    "net.fabricmc.fabric.impl.registry.sync.FabricRegistryInit#onInitialize",
+    "net.fabricmc.fabric.impl.resource.conditions.ResourceConditionsImpl#onInitialize",
+    "net.fabricmc.fabric.impl.tag.TagInit#onInitialize",
+    "net.fabricmc.fabric.impl.tag.convention.v2.TranslationConventionLogWarnings#onInitialize",
+];
+
+/// Answered from the file model before the epoch, counted after it.
+const PROBE: &str = "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z";
+
+const LOOKUP: &str = "net/fabricmc/fabric/impl/lookup/ApiLookupImpl#onInitialize()V Other";
+const REGISTRY: &str = "net/fabricmc/fabric/api/event/registry/DynamicRegistries#register(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Codec;)V Other";
+const EARLY: &str = "fabric-api-probe"; // after fabric-api-lookup-api-v1, before fabric-biome-api-v1
+
+struct Inputs {
+    api: PathBuf,
+    facts: PathBuf,
+    /// Keep the runtime first and replace the build's shim jar with the release jar in place.
+    cp: String,
+}
+
+fn minimal() -> bool {
+    std::env::var("DECAF_AUDIT_MINIMAL_CP").as_deref() == Ok("1")
+}
+
+fn independent_setter() -> &'static str {
+    if minimal() {
+        "net/minecraft/resources/Identifier#CODECLcom/mojang/serialization/Codec; Other"
+    } else {
+        REGISTRY
+    }
+}
+
+fn inputs() -> Inputs {
+    let api = std::env::var_os("DECAF_FABRIC_API_JAR").expect("set DECAF_FABRIC_API_JAR");
+    let cp = std::env::var("DECAF_FABRIC_CP").expect("set DECAF_FABRIC_CP");
+    let shims = PathBuf::from(
+        std::env::var_os("DECAF_MODMETA_SHIMS")
+            .expect("DECAF_FABRIC_API_JAR is set but DECAF_MODMETA_SHIMS is not"),
+    );
+    let facts = shims.join("facts.txt");
+    assert!(
+        fs::read(&facts).unwrap().starts_with(
+            // fdcd7c055's Fabric surface (docs/hotspot/shims.md, "Pinned releases"); 70d9b323f's
+            // is refused by every launch path (facts::STALE_SURFACES).
+            b"# decaf-shims 1 c7d02f8d9c00c8cf17c54e7efd5bc67dc18f331bb140c76a0ae6fe20b8ec44cd\n"
+        ),
+        "{} is not the audited shim release (fabric_api_audit.rs pins its digest)",
+        facts.display()
+    );
+    // The build's own shim jar swapped for the release's in its place (realpack-r20): Decaf's
+    // runtime classes stay ahead of every shim, since the release has a stub of the Mixin
+    // service's name (`MixinServiceKnot`) and Decaf's own must be the one found.
+    let release_jar = shims.join("shims.jar").to_str().unwrap().to_owned();
+    let cp = cp
+        .split(':')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            if entry.ends_with("shims-fabric.jar") {
+                release_jar.clone()
+            } else {
+                entry.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(":");
+    assert!(
+        cp.split(':').any(|entry| entry == release_jar),
+        "the build's class path has no shims-fabric.jar to swap: {cp}"
+    );
+    Inputs {
+        api: api.into(),
+        facts,
+        cp,
+    }
+}
+
+fn write(path: &Path, text: &str) -> PathBuf {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+    path.to_path_buf()
+}
+
+/// `javac` of `sources` into `out` against `cp`, with the compiler's output on failure.
+fn javac(cp: &str, sources: &[PathBuf], out: &Path) {
+    let compiled = Command::new("javac")
+        .args(["--release", "21", "-proc:none", "-cp", cp, "-d"])
+        .arg(out)
+        .args(sources)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+}
+
+fn zip(files: Vec<(String, Vec<u8>)>) -> Vec<u8> {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in files {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(&data).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+fn fixture_mod(
+    work: &Path,
+    inputs: &Inputs,
+    id: &str,
+    plugin: Option<&str>,
+    extra: Option<(&str, &str)>,
+    entries: Value,
+) -> PathBuf {
+    let mut meta = json!({
+        "schemaVersion": 1, "id": id, "version": "1", "depends": {"fabric-api": "*"},
+        "entrypoints": entries,
+    });
+    let src = work.join("src");
+    let mut sources = vec![write(
+        &src.join("fx/Main.java"),
+        r#"package fx;
+public final class Main implements net.fabricmc.api.ModInitializer {
+    public void onInitialize() {
+        if (java.nio.file.Files.exists(java.nio.file.Path.of("config", "r20fixture.json")))
+            throw new AssertionError("absent config exists");
+    }
+}"#,
+    )];
+    let mut files = Vec::new();
+    if let Some((file, text)) = extra {
+        sources.push(write(&src.join(file), text));
+    }
+    if let Some(body) = plugin {
+        meta["mixins"] = json!(["fx.mixins.json"]);
+        let config = if body == "mixin" {
+            sources.push(write(&src.join("fx/mixin/LookupMixin.java"), r#"package fx.mixin;
+@org.spongepowered.asm.mixin.Mixin(targets = "net.fabricmc.fabric.impl.lookup.ApiLookupImpl", remap = false)
+public abstract class LookupMixin {}"#));
+            json!({"mixins":["LookupMixin"]})
+        } else {
+            sources.push(write(
+                &src.join("fx/mixin/DumpPlugin.java"),
+                &r#"package fx.mixin;
+import java.util.List;
+import java.util.Set;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
+import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
+public final class DumpPlugin implements IMixinConfigPlugin {
+    public void onLoad(String mixinPackage) { BODY }
+    public String getRefMapperConfig() { return null; }
+    public boolean shouldApplyMixin(String target, String mixin) { return true; }
+    public void acceptTargets(Set<String> mine, Set<String> others) {}
+    public List<String> getMixins() { return null; }
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
+}"#
+                .replace("BODY", body),
+            ));
+            json!({"plugin":"fx.mixin.DumpPlugin","mixins":[]})
+        };
+        let mut config = config;
+        config["required"] = json!(true);
+        config["package"] = json!("fx.mixin");
+        config["compatibilityLevel"] = json!("JAVA_21");
+        files.push(("fx.mixins.json".into(), config.to_string().into_bytes()));
+    }
+    let classes = work.join("classes");
+    javac(
+        &format!("{}:{}", inputs.cp, inputs.api.display()),
+        &sources,
+        &classes,
+    );
+    for entry in walk(&classes) {
+        let rel = entry
+            .strip_prefix(&classes)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        files.push((rel, fs::read(&entry).unwrap()));
+    }
+    files.push(("fabric.mod.json".into(), meta.to_string().into_bytes()));
+    let path = work.join("fixture.jar");
+    fs::write(&path, zip(files)).unwrap();
+    path
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(walk(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// One launch's evidence: the report, the audit's stderr lines, and the first epoch.
+struct Launch {
+    report: Value,
+    /// `Entrypoints`'s audit lines: member -> reason.
+    epoch_members: Vec<(String, String)>,
+    first_epoch: Option<String>,
+}
+
+fn launch(inputs: &Inputs, work: &Path, label: &str, api: &Path, jar: &Path, kind: &str) -> Launch {
+    let trace = work.join(format!("epoch-{label}.txt"));
+    let game = work.join(format!("game-{label}"));
+    fs::create_dir_all(&game).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+        .current_dir(&game)
+        .env("DECAF_FABRIC_API_AUDIT_LOG", "1")
+        .env("DECAF_EPOCH_TRACE", &trace)
+        .args(["run", "--kind", kind, "--facts"])
+        .arg(&inputs.facts)
+        .arg("--cp")
+        .arg(&inputs.cp)
+        .arg(jar)
+        .arg(api)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let report: Value = output
+        .stdout
+        .split(|&b| b == b'\n')
+        .rev()
+        .find_map(|line| serde_json::from_slice(line).ok())
+        .unwrap_or_else(|| panic!("{label}: missing HotSpot JSON report: {stderr}"));
+    assert!(output.status.success(), "{label}: {report}\n{stderr}");
+    let prefix = "[decaf] Fabric API entrypoint ";
+    let epoch_members = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix(prefix))
+        .map(|rest| {
+            let (member, reason) = rest
+                .split_once(" counted with the file epoch: ")
+                .unwrap_or_else(|| panic!("{label}: malformed audit line {rest}"));
+            (member.to_owned(), reason.to_owned())
+        })
+        .collect();
+    let first_epoch = fs::read_to_string(&trace)
+        .ok()
+        .and_then(|text| text.lines().next().map(str::to_owned));
+    // A no-game-libraries run exercises exactly the same audit inputs and stops
+    // inside the two executed initializers. Do not confuse it with a full launch.
+    let failed = report["failed"].as_array().unwrap();
+    if minimal() {
+        assert_eq!(
+            failed.len(),
+            if kind == "main,main" { 4 } else { 2 },
+            "{label}: {failed:?}"
+        );
+        for pair in failed.as_chunks::<2>().0 {
+            assert!(
+                pair[0]
+                    .as_str()
+                    .unwrap()
+                    .contains("Identifier#CODECLcom/mojang/serialization/Codec;"),
+                "{pair:?}"
+            );
+            assert!(
+                pair[1]
+                    .as_str()
+                    .unwrap()
+                    .contains("com/mojang/brigadier/Message"),
+                "{pair:?}"
+            );
+        }
+    } else if kind == "main,main" {
+        // The full class path lets the first biome initializer register its types.
+        // The pinned API rejects the first duplicate on the second invocation.
+        let duplicate = concat!(
+            "main net.fabricmc.fabric.impl.biome.modification.data.BiomeModifiersImpl: ",
+            "java.lang.IllegalArgumentException: Biome modifier type already registered: ",
+            "fabric:add_features (at net.fabricmc.fabric.impl.biome.modification.data.",
+            "BiomeModifiersImpl.registerType(BiomeModifiersImpl.java:49))"
+        );
+        assert_eq!(failed.as_slice(), &[json!(duplicate)], "{label}");
+    } else {
+        assert!(failed.is_empty(), "{label}: {failed:?}");
+    }
+    assert!(first_epoch.is_some(), "{label}: missing first epoch");
+    eprintln!("{label}: {first_epoch:?}, vetoes={epoch_members:?}");
+    Launch {
+        report,
+        epoch_members,
+        first_epoch,
+    }
+}
+
+impl Launch {
+    fn counted(&self, member: &str) -> u64 {
+        self.report["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row[0] == member)
+            .map_or(0, |row| row[1].as_u64().unwrap())
+    }
+
+    /// Every audited member stays counted, whatever the audit decided: the entry only keeps
+    /// the epoch unset.
+    fn assert_all_counted(&self, label: &str) {
+        self.assert_counts(label, 1);
+    }
+
+    fn assert_counts(&self, label: &str, expected: u64) {
+        for member in AUDITED {
+            let (class, method) = member.split_once('#').unwrap();
+            let key = format!("{}#{method}()V", class.replace('.', "/"));
+            assert_eq!(
+                self.counted(&key),
+                expected,
+                "{label}: {key}: {}",
+                self.report
+            );
+        }
+    }
+
+    /// The audit lines name exactly `members`, each with a reason containing `why`.
+    fn assert_epoch_members(&self, label: &str, members: &[&str], why: &str) {
+        let named: Vec<&str> = self.epoch_members.iter().map(|(m, _)| m.as_str()).collect();
+        let mut want = members.to_vec();
+        want.sort();
+        let mut got = named.clone();
+        got.sort();
+        assert_eq!(got, want, "{label}: {:?}", self.epoch_members);
+        for (member, reason) in &self.epoch_members {
+            assert!(reason.contains(why), "{label}: {member}: {reason}");
+        }
+    }
+}
+
+fn fixture(id: &str, plugin: Option<&str>) -> (Inputs, tempfile::TempDir, PathBuf) {
+    let inputs = inputs();
+    let work = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        work.path(),
+        &inputs,
+        id,
+        plugin,
+        None,
+        json!({"main":["fx.Main"]}),
+    );
+    (inputs, work, jar)
+}
+
+fn veto(label: &str, launch: &Launch, reason: &str) {
+    launch.assert_all_counted(label);
+    launch.assert_epoch_members(label, &AUDITED, reason);
+    assert_eq!(launch.first_epoch.as_deref(), Some(LOOKUP));
+    assert_eq!(launch.counted(PROBE), 1);
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn baseline() {
+    let (i, w, jar) = fixture("r20fixture", None);
+    let l = launch(&i, w.path(), "baseline", &i.api, &jar, "fabric");
+    l.assert_all_counted("baseline");
+    let uncertain: Vec<_> = [1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        .map(|index| AUDITED[index])
+        .to_vec();
+    l.assert_epoch_members("baseline", &uncertain, "bootstrap proof incomplete");
+    assert_eq!(l.first_epoch.as_deref(), Some(independent_setter()));
+    assert_eq!(l.counted(PROBE), 1);
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn between_lookup_and_biome() {
+    let (i, w, jar) = fixture(EARLY, None);
+    let l = launch(&i, w.path(), "early", &i.api, &jar, "main");
+    l.assert_all_counted("early");
+    assert_eq!(
+        l.report["entrypoints"][0],
+        "net.fabricmc.fabric.impl.lookup.ApiLookupImpl"
+    );
+    assert_eq!(l.report["entrypoints"][1], "fx.Main");
+    assert_eq!(
+        l.report["entrypoints"][2],
+        "net.fabricmc.fabric.impl.biome.modification.data.BiomeModifiersImpl"
+    );
+    assert_eq!(l.counted(PROBE), 0);
+    assert_eq!(l.first_epoch.as_deref(), Some(independent_setter()));
+    let rest: Vec<_> = AUDITED.into_iter().filter(|m| *m != AUDITED[5]).collect();
+    l.assert_epoch_members("early", &rest, "before foreign code");
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn prior_unknown_survives() {
+    let (i, w, jar) = fixture(
+        EARLY,
+        Some("System.setProperties(new java.util.Properties());"),
+    );
+    let l = launch(&i, w.path(), "prior", &i.api, &jar, "fabric");
+    l.assert_all_counted("prior");
+    assert_eq!(
+        l.first_epoch.as_deref(),
+        Some("java/lang/System#setProperties(Ljava/util/Properties;)V Other")
+    );
+    assert_eq!(l.counted(PROBE), 1);
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn mixin() {
+    let (i, w, jar) = fixture("r20fixture", Some("mixin"));
+    let l = launch(&i, w.path(), "mixin", &i.api, &jar, "fabric");
+    veto("mixin", &l, "r20fixture");
+    assert!(l.epoch_members.iter().any(|(m, r)| m == AUDITED[5]
+        && r.contains("targets net/fabricmc/fabric/impl/lookup/ApiLookupImpl")));
+}
+
+const SET: &str =
+    r#"System.getProperties().setProperty("fabric.event.dumpInvokers","dumped-invokers");"#;
+const TRANSIENT: &str = r#"
+    var table = System.getProperties();
+    table.setProperty("fabric.event.dumpInvokers","dumped-invokers");
+    try { Class.forName("net.fabricmc.fabric.impl.base.event.CombinedInvokerFactory"); }
+    catch (ClassNotFoundException e) { throw new AssertionError(e); }
+    java.util.Map<Object,Object> alias = table;
+    alias.remove("fabric.event.dumpInvokers");
+    if (table.containsKey("fabric.event.dumpInvokers")) throw new AssertionError();
+"#;
+
+fn property_case(label: &str, body: &str) {
+    let (i, w, jar) = fixture("r20fixture", Some(body));
+    let l = launch(&i, w.path(), label, &i.api, &jar, "fabric");
+    veto(label, &l, "fabric.event.dumpInvokers");
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn property() {
+    property_case("property", SET);
+}
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn transient_property() {
+    property_case("transient", TRANSIENT);
+}
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn escape_alone() {
+    property_case("escape", "System.getProperties();");
+}
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn bootstrap_plugin_without_mixin_rows() {
+    let (i, w, jar) = fixture("r20fixture", Some(""));
+    veto(
+        "plugin",
+        &launch(&i, w.path(), "plugin", &i.api, &jar, "fabric"),
+        "unverified bootstrap",
+    );
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn repack() {
+    let (inputs, w, jar) = fixture("r20fixture", None);
+    let repacked = w.path().join("fabric-api-0.168.0+26.3.jar");
+    {
+        let mut archive = ZipArchive::new(fs::File::open(&inputs.api).unwrap()).unwrap();
+        let mut files = Vec::new();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            if entry.is_dir() {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            files.push((entry.name().unwrap().into_owned(), bytes));
+        }
+        fs::write(&repacked, zip(files)).unwrap();
+    }
+
+    veto(
+        "repack",
+        &launch(&inputs, w.path(), "repack", &repacked, &jar, "fabric"),
+        "not the audited",
+    );
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn duplicate_class() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "r20fixture",
+        None,
+        Some((
+            "net/fabricmc/fabric/impl/lookup/ApiLookupImpl.java",
+            r#"package net.fabricmc.fabric.impl.lookup;
+public final class ApiLookupImpl implements net.fabricmc.api.ModInitializer {
+    public void onInitialize() {
+        try { java.nio.file.Files.createFile(java.nio.file.Path.of("marker")); }
+        catch (java.io.IOException e) { throw new AssertionError(e); }
+    }
+}"#,
+        )),
+        json!({"main":["fx.Main"]}),
+    );
+    veto(
+        "duplicate",
+        &launch(&i, w.path(), "duplicate", &i.api, &jar, "fabric"),
+        "possible duplicate",
+    );
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn duplicate_declaration() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "aaa_probe",
+        None,
+        None,
+        json!({"main":["net.fabricmc.fabric.impl.lookup.ApiLookupImpl","fx.Main"]}),
+    );
+    let l = launch(&i, w.path(), "declaration", &i.api, &jar, "fabric");
+    assert_eq!(l.counted(LOOKUP.strip_suffix(" Other").unwrap()), 2);
+    assert_eq!(
+        l.epoch_members
+            .iter()
+            .filter(|(m, _)| m == AUDITED[5])
+            .count(),
+        2
+    );
+    assert_eq!(l.first_epoch.as_deref(), Some(LOOKUP));
+    assert_eq!(l.counted(PROBE), 1);
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn repeated_stage() {
+    let (i, w, jar) = fixture("r20fixture", None);
+    let l = launch(&i, w.path(), "repeat", &i.api, &jar, "main,main");
+    l.assert_counts("repeat", 2);
+    l.assert_epoch_members("repeat", &AUDITED.repeat(2), "server main phase");
+    assert_eq!(l.first_epoch.as_deref(), Some(LOOKUP));
+    assert_eq!(l.counted(PROBE), 2);
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn server_method_declaration_is_not_a_second_main() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "r20fixture",
+        None,
+        None,
+        json!({"main":["fx.Main"],
+        "server":["net.fabricmc.fabric.impl.networking.NetworkingImpl::init"]}),
+    );
+    let l = launch(&i, w.path(), "server", &i.api, &jar, "fabric");
+    let owner = "net/fabricmc/fabric/impl/networking/NetworkingImpl#init()V";
+    assert_eq!(l.counted(owner), 2);
+    assert_eq!(
+        l.epoch_members
+            .iter()
+            .filter(|(m, r)| m == AUDITED[8] && r.contains("canonical server main slot"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn active_loader_and_prepared_inputs() {
+    use decaf_hotspot::{
+        embed,
+        vm::{Vm, VmConfig},
+    };
+    let (i, clean_dir, clean) = fixture(EARLY, None);
+    let dirty_dir = tempfile::tempdir().unwrap();
+    let source = write(
+        &dirty_dir.path().join("fx/Dirty.java"),
+        r#"package fx;
+public final class Dirty implements net.fabricmc.api.ModInitializer {
+    public void onInitialize() {
+        System.getProperties().setProperty("fabric.event.dumpInvokers","dumped-invokers");
+    }
+}"#,
+    );
+    javac(&i.cp, &[source], dirty_dir.path());
+    let plain = |class: &str, bytes: Vec<u8>| {
+        let path = dirty_dir.path().join(format!("{class}.jar"));
+        fs::write(&path,zip(vec![
+            ("fabric.mod.json".into(),json!({"schemaVersion":1,"id":"plain","version":"1","entrypoints":{"main":[format!("fx.{class}")]}}).to_string().into_bytes()),
+            (format!("fx/{class}.class"),bytes)
+        ])).unwrap();
+        path
+    };
+    let dirty = plain(
+        "Dirty",
+        fs::read(dirty_dir.path().join("fx/Dirty.class")).unwrap(),
+    );
+    let plain_clean = plain(
+        "Main",
+        fs::read(clean_dir.path().join("classes/fx/Main.class")).unwrap(),
+    );
+    let (_, _changed, changed) = fixture(EARLY, None);
+    let resolver = std::env::var("DECAF_FABRIC_RESOLVER_CP").unwrap();
+    // Mixin permits one woven launch per JVM. Exercise both orders and the
+    // changed-root control in separate processes, retaining each plain loader.
+    let mutate = std::env::var_os("DECAF_TEST_CHANGED_AUDIT_ROOT").is_some();
+    let woven_last = std::env::var_os("DECAF_TEST_WOVEN_LAST").is_some();
+    if !mutate && !woven_last {
+        for mode in ["DECAF_TEST_CHANGED_AUDIT_ROOT", "DECAF_TEST_WOVEN_LAST"] {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .env(mode, "1")
+                .args([
+                    "--exact",
+                    "active_loader_and_prepared_inputs",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "{mode} child exited with {status}");
+        }
+    }
+    let vm = Vm::create(&VmConfig::from_env(&i.cp).unwrap()).unwrap();
+    {
+        let mut thread = vm.attach().unwrap();
+        // SAFETY: all JNI references stay on this attachment. Local references
+        // retain previous loaders in both directions, with no reliance on GC.
+        let mut env = unsafe { thread.raw_env() };
+        let mut loaders = Vec::new();
+        let sequence = if mutate {
+            vec![&changed]
+        } else if woven_last {
+            vec![&dirty, &plain_clean, &dirty, &plain_clean, &clean]
+        } else {
+            vec![&clean, &dirty, &plain_clean, &dirty, &plain_clean]
+        };
+        for path in sequence {
+            let mut jars = vec![path.display().to_string()];
+            if path == &clean || path == &changed {
+                jars.push(i.api.display().to_string());
+            }
+            let launch = embed::FabricLaunch {
+                jars: &jars,
+                kind: "main",
+                facts: i.facts.to_str().unwrap(),
+                resolver: &resolver,
+                game_version: None,
+            };
+            let selection = embed::select_fabric(&mut env, &launch).unwrap();
+            let prepared = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| embed::prepare_fabric(&launch, selection))
+                    .join()
+                    .unwrap()
+                    .unwrap()
+            });
+            if path == &changed {
+                // Replace with a valid jar with identical declarations but different bytes.
+                let mut bytes = fs::read(path).unwrap();
+                bytes.extend_from_slice(b"changed");
+                let replacement = path.with_extension("new");
+                fs::write(&replacement, bytes).unwrap();
+                fs::rename(replacement, path).unwrap();
+            }
+            eprintln!(
+                "pid={} retained={} start_prepared={} woven={} changed={mutate}",
+                std::process::id(),
+                loaders.len(),
+                path.display(),
+                jars.len() == 2
+            );
+            let (start, _session) =
+                embed::start_prepared(&mut env, prepared, launch.facts).unwrap();
+            assert!(
+                start.failures.iter().all(|f| minimal()
+                    && (f.contains("Identifier#CODEC")
+                        || f.contains("com/mojang/brigadier/Message"))),
+                "{:?}",
+                start.failures
+            );
+            eprintln!("ran={} failures={:?}", start.ran, start.failures);
+            let counts = start.host.unknown_host_calls();
+            let count = |key: &str| counts.iter().find(|(k, _)| k == key).map_or(0, |(_, n)| *n);
+            let escaped = env
+                .call_static_method("decaf/rt/sandbox/Models", "propertiesEscaped", "()Z", &[])
+                .unwrap()
+                .z()
+                .unwrap();
+            assert_eq!(escaped, path == &dirty);
+            if jars.len() == 2 {
+                if minimal() {
+                    assert_eq!(start.failures.len(), 2);
+                    assert!(
+                        start.failures[0]
+                            .contains("Identifier#CODECLcom/mojang/serialization/Codec;")
+                    );
+                    assert!(start.failures[1].contains("com/mojang/brigadier/Message"));
+                }
+                for member in AUDITED {
+                    let (class, method) = member.split_once('#').unwrap();
+                    let key = format!("{}#{method}()V", class.replace('.', "/"));
+                    assert_eq!(count(&key), 1, "{key}");
+                }
+                eprintln!("all 17 audited members counted once");
+                assert_eq!(count(LOOKUP.strip_suffix(" Other").unwrap()), 1);
+                assert_eq!(
+                    count(PROBE),
+                    usize::from(mutate),
+                    "{}: {counts:?}",
+                    path.display()
+                );
+            } else {
+                assert!(start.failures.is_empty());
+                assert_eq!(start.ran, 1);
+            }
+            eprintln!(
+                "{} escaped={escaped}, exists count={}",
+                path.display(),
+                count(PROBE)
+            );
+            let loader = env
+                .get_static_field("decaf/rt/Driver", "loader", "Ldecaf/rt/ModClassLoader;")
+                .unwrap()
+                .l()
+                .unwrap();
+            assert!(!loader.is_null());
+            for old in &loaders {
+                assert!(!env.is_same_object(old, &loader).unwrap());
+            }
+            loaders.push(loader);
+        }
+        assert_eq!(loaders.len(), if mutate { 1 } else { 5 });
+        eprintln!(
+            "pid={} distinct loaders={}",
+            std::process::id(),
+            loaders.len()
+        );
+    }
+    // SAFETY: the attachment, class paths and all sessions have been dropped.
+    unsafe {
+        vm.destroy().unwrap();
+    }
+}
+
+// Indigo's client plugin stops normal Mixin selection before any entrypoint.
+// Omit the weaver explicitly to exercise both the side gate and unknown rows.
+fn without_weaver(kind: &str, why: &str) {
+    let (mut i, w, jar) = fixture("r20fixture", None);
+    i.cp =
+        i.cp.split(':')
+            .filter(|p| !p.contains("sponge-mixin-"))
+            .collect::<Vec<_>>()
+            .join(":");
+    veto(kind, &launch(&i, w.path(), kind, &i.api, &jar, kind), why);
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn client_without_weaver() {
+    without_weaver("main-client", "server main phase");
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn server_without_weaver() {
+    without_weaver("main", "mixins are unknown");
+}

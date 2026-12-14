@@ -197,6 +197,9 @@ pub struct State {
     /// (its position, its buffer, whether it is open) is unknown, so every later call on it
     /// is counted too. A stream leaves when Java collects it; the set ends with the session.
     pub counted_streams: HashMap<String, Option<String>>,
+    /// Realpack-r20: the audited Fabric API entrypoints' conditions for this session
+    /// (`fabric_api_audit.rs`).
+    pub(crate) fabric_api_audit: crate::fabric_api_audit::Session,
     /// This session's number among the sessions of the process. `FileStreams` keeps a
     /// stream's marker with it (`<session>|<marker>`), so a stand-in that outlives its
     /// session never reaches the next session's stream of the same number (review round 2:
@@ -1158,6 +1161,7 @@ impl State {
             stored_strings: HashMap::new(),
             stored_doubles: HashMap::new(),
             counted_streams: HashMap::new(),
+            fabric_api_audit: Default::default(),
             stream_session: STREAM_SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             session_id,
             ledger: Arc::new(std::sync::Mutex::new(SessionLedger::new(session_id))),
@@ -1184,6 +1188,11 @@ impl State {
             .thread_refusals
             .get(&tid)
             .and_then(|v| v.get(index).cloned())
+    }
+
+    /// Realpack-r20: the session's shim facts digest (`# decaf-shims 1 <digest>`), if any.
+    pub(crate) fn facts_digest(&self) -> Option<&str> {
+        self.facts.full_surface_digest()
     }
 
     /// Replace the table before installing a bridge for a different shim generator.

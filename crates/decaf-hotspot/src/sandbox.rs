@@ -12,8 +12,17 @@ use jni::sys::jobject;
 use jni::{JNIEnv, NativeMethod};
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static VFS: OnceLock<NativeJar> = OnceLock::new();
+
+/// Realpack-r16 review B2: every whole-file model call (`Boundary.model` on `Files`, `File` or
+/// `Path`) and every file-stream call (`Boundary.io`) so far, on any thread. `AsyncFiles`'s
+/// channel answers `size` and `write` from the file at its path only while this has not moved
+/// since its own last step: any file call in between may have unlinked or replaced the file the
+/// channel holds open, which the model's paths cannot tell apart.
+static FILE_CALLS: AtomicU64 = AtomicU64::new(0);
+
 // Shared empty jar used only as an interpreter receiver for `java/nio/file/Path` / `java/io/File`
 // model calls in `file()`. `NativeJar` has interior `OnceLock` caches (`server_config_plugins`,
 // `client_config_plugins`, failed targets), all of which depend strictly on the jar's own (empty)
@@ -40,6 +49,19 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 sig: "()I".into(),
                 fn_ptr: refusal_count as *mut c_void,
             },
+            // Realpack-r16: the session's counted calls so far, so `AsyncFiles` sees which of
+            // its model steps were counted (a counted model call may answer a placeholder value).
+            NativeMethod {
+                name: "countedCalls".into(),
+                sig: "()J".into(),
+                fn_ptr: counted_calls as *mut c_void,
+            },
+            // Realpack-r16 review B2: [`FILE_CALLS`].
+            NativeMethod {
+                name: "fileCalls".into(),
+                sig: "()J".into(),
+                fn_ptr: file_calls as *mut c_void,
+            },
             NativeMethod {
                 name: "logRefusal".into(),
                 sig: "(Ljava/lang/String;)V".into(),
@@ -65,6 +87,11 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 name: "count".into(),
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)I".into(),
                 fn_ptr: count as *mut c_void,
+            },
+            NativeMethod {
+                name: "countAudited".into(),
+                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IZ[Ljava/lang/String;)Ljava/lang/String;".into(),
+                fn_ptr: count_audited as *mut c_void,
             },
             // Review round 6: the shared JDK-data classes and option allow-list
             // (`horizon_native_java::io_epoch`), read by `Boundary.tierOf` and `optionsAllowed`.
@@ -222,6 +249,19 @@ extern "system" fn refusal_count(mut env: JNIEnv<'_>, _: JClass<'_>) -> i32 {
     })
 }
 
+/// `Boundary.countedCalls`: the model session's counted host calls so far, or -1 when there is
+/// no session to ask (Java then treats every step as counted).
+extern "system" fn counted_calls(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
+    native::boundary(&mut env, -1, |_| {
+        bridge::try_with_model(|s| s.host().unknown_host_call_count() as i64).unwrap_or(-1)
+    })
+}
+
+/// `Boundary.fileCalls`: [`FILE_CALLS`].
+extern "system" fn file_calls(_: JNIEnv<'_>, _: JClass<'_>) -> i64 {
+    FILE_CALLS.load(Ordering::SeqCst) as i64
+}
+
 extern "system" fn refusal_at(mut env: JNIEnv<'_>, _: JClass<'_>, index: i32) -> jni::sys::jstring {
     native::boundary(&mut env, std::ptr::null_mut(), |env| {
         if index < 0 {
@@ -280,6 +320,8 @@ extern "system" fn count<'l>(
             // (`Boundary.operandTier`).
             s.model_context()
                 .note_counted_call(&call, OperandTier::from_wire(tier));
+            // Realpack-r20: a counted property writer disables the audited Fabric API entries.
+            s.fabric_api_audit.note_counted(&call.owner, &call.name);
             answer
         }) else {
             return 0;
@@ -314,6 +356,73 @@ extern "system" fn count<'l>(
     out
 }
 
+/// Realpack-r20 (`fabric_api_audit.rs`, docs/hotspot/fabric-api-audit.md): count one audited
+/// Fabric API entrypoint. When every condition holds the call is counted without setting the
+/// file epoch, and the answer is null; otherwise it is counted exactly as [`count`] counts it,
+/// and the answer is the condition that failed. `property_set`: Java cannot prove the dump
+/// property stayed absent. `mixins`: `Weaving.auditRows`, or null when unknown.
+extern "system" fn count_audited<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    owner: JString<'l>,
+    name: JString<'l>,
+    desc: JString<'l>,
+    slot: jni::sys::jint,
+    property_set: jni::sys::jboolean,
+    mixins: JObjectArray<'l>,
+) -> jni::sys::jstring {
+    native::boundary(&mut env, std::ptr::null_mut(), |env| {
+        let Ok(call) = member(env, owner, name, desc) else {
+            return std::ptr::null_mut();
+        };
+        // Conversion failure means unknown mixins. Keep the host count and
+        // ordinary epoch path even if a row cannot be obtained.
+        let rows = (|| -> Option<Vec<String>> {
+            if mixins.is_null() {
+                return None;
+            }
+            let mut rows = Vec::new();
+            for i in 0..env.get_array_length(&mixins).ok()? {
+                let row = JString::from(env.get_object_array_element(&mixins, i).ok()?);
+                let text: String = env.get_string(&row).ok()?.into();
+                env.delete_local_ref(row).ok()?;
+                rows.push(text);
+            }
+            Some(rows)
+        })();
+        let Some((answer, verdict)) = with_model(env, |s| {
+            let digest = s.facts_digest().map(str::to_owned);
+            let verdict = crate::fabric_api_audit::decide(
+                &mut s.fabric_api_audit,
+                digest.as_deref(),
+                (&call.owner, &call.name, &call.descriptor),
+                slot,
+                property_set != 0,
+                rows.as_deref(),
+            );
+            let answer = s.host().unknown_operand_call(&call);
+            if verdict.is_err() {
+                // Exactly `count`'s path: no Java operands (an entrypoint takes none).
+                s.model_context()
+                    .note_counted_call(&call, OperandTier::Other);
+            }
+            (answer, verdict)
+        }) else {
+            return std::ptr::null_mut();
+        };
+        if let Err(e) = answer {
+            raise(env, &call, e);
+        }
+        match verdict {
+            Ok(()) => std::ptr::null_mut(),
+            Err(reason) => env
+                .new_string(reason)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut()),
+        }
+    })
+}
+
 extern "system" fn model<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -343,6 +452,9 @@ extern "system" fn model<'l>(
                 call.owner.as_str(),
                 "java/nio/file/Files" | "java/io/File" | "java/nio/file/Path"
             );
+            if files {
+                FILE_CALLS.fetch_add(1, Ordering::SeqCst);
+            }
             let filtered = matches!(values.get(1), Some(Value::Ref(Some(_))));
             let Some(answer) = with_model(env, |s| {
                 let counted_before = s.host().unknown_host_call_count();
@@ -466,6 +578,12 @@ const IO_VERDICT: i32 = 3;
 /// Review round 3: the stream was reached by reflection (a counted `Method.invoke` on a
 /// stand-in): every later call on it is counted, and its file's contents are unknown.
 const IO_POISON: i32 = 4;
+/// Realpack-r18 (`FileStreams.store`, docs/hotspot/sandbox.md, "Properties.store"): the JDK's
+/// `Properties.store` ran into this stream, its writes answered or counted by the stream's own
+/// members. It is counted (the date line is the host clock), and the clock reached only the
+/// stream's file, so that file becomes unknown and the epoch is not set. The member is the
+/// real `store`; its operands stay in Java (none cross).
+const IO_SCOPED: i32 = 5;
 
 /// One operand of a stream call, read from Java by the member's declared parameter type.
 enum Operand<'l> {
@@ -505,6 +623,7 @@ extern "system" fn io<'l>(
     args: JObjectArray<'l>,
     forget: JObjectArray<'l>,
 ) -> jobject {
+    FILE_CALLS.fetch_add(1, Ordering::SeqCst);
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
     let out = native::boundary(&mut env, std::ptr::null_mut(), |env| {
         let result = (|| -> jni::errors::Result<JObject<'l>> {
@@ -522,7 +641,11 @@ extern "system" fn io<'l>(
                     env.delete_local_ref(marker)?;
                 }
             }
-            let operands = match operands(env, &call, &args)? {
+            let operands = match if access == IO_SCOPED {
+                Ok(Vec::new())
+            } else {
+                operands(env, &call, &args)?
+            } {
                 Ok(operands) => operands,
                 Err(why) => {
                     raise(env, &call, NativeError::Metadata(why));
@@ -768,6 +891,23 @@ fn stream_call(
         Some(Value::Host(handle)) => Some(handle.key().to_owned()),
         _ => None,
     };
+    if access == IO_SCOPED {
+        // A counted stream (`poisoned`) had its writes counted already; its file is whatever
+        // that left. Otherwise the open stream's own file, and only it, is unknown. With no
+        // file to name, the store is counted as before: the epoch.
+        let file = match poisoned {
+            Some(_) => None,
+            None => table_key.as_deref().and_then(|key| ctx.stream_file_of(key)),
+        };
+        match &file {
+            Some(path) => ctx.mark_file_unknown(path),
+            None => ctx.note_counted_call(call, OperandTier::Other),
+        }
+        return s
+            .host()
+            .unknown_operand_call(call)
+            .map(|_| (IoAnswer::Null, Vec::new()));
+    }
     if access == IO_POISON {
         let file = poisoned
             .clone()
@@ -1745,6 +1885,12 @@ mod tests {
             // collected. (`toRealPath` with null options is counted too, but a `Path` has a
             // placeholder.)
             ("r7Collected", 1),
+            // Realpack-r19: a counted `FileChannel` (an `APPEND` open) has no placeholder.
+            ("r19ChannelAppend", 1),
+            // Review r19 M1: write option sets a looser write-only test would answer.
+            ("r19ChannelDeleteOnClose", 1),
+            ("r19ChannelAppendCreate", 1),
+            ("r19ChannelWriteAppendCreate", 1),
         ];
         const PROBES: &[(&str, &str, Counts, Option<Counts>)] = &[
             // Round 4 first, filled in from the table as run.
@@ -2474,6 +2620,123 @@ mod tests {
                     "java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V",
                     1,
                 )]),
+            ),
+            // Realpack-r19: servercore's file channels, read-only and write-only over the model
+            // (the interpreter, frozen, counts `FileChannel`, so its rows are not compared); an
+            // option set they do not model is counted.
+            ("r19ChannelRoundTrip", "a: 1|exists|b: 2", &[], None),
+            (
+                "r19ChannelEdges",
+                "2,2,NonWritable,Closed,NoSuchFile,false",
+                &[],
+                None,
+            ),
+            (
+                "r19ChannelMissing",
+                "NoSuchFileException|FileSystemException|FileSystemException",
+                &[],
+                None,
+            ),
+            (
+                "r19ChannelAppend",
+                "THROWS decaf.rt.Refused: java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;: unknown value from counted host call java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel; was used",
+                &[(
+                    "java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;",
+                    1,
+                )],
+                None,
+            ),
+            // Review r19 B1: a read-only buffer is refused before anything is read, wherever
+            // the channel is; nothing is counted.
+            (
+                "r19ChannelReadOnlyBuffer",
+                "IllegalArgumentException:Read-only buffer,0|abcd,4|IllegalArgumentException,4|ef,6|IllegalArgumentException,6",
+                &[],
+                None,
+            ),
+            (
+                "r19ChannelDeleteOnClose",
+                "THROWS decaf.rt.Refused: java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;: unknown value from counted host call java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel; was used",
+                &[(
+                    "java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;",
+                    1,
+                )],
+                None,
+            ),
+            (
+                "r19ChannelAppendCreate",
+                "THROWS decaf.rt.Refused: java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;: unknown value from counted host call java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel; was used",
+                &[(
+                    "java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;",
+                    1,
+                )],
+                None,
+            ),
+            (
+                "r19ChannelWriteAppendCreate",
+                "THROWS decaf.rt.Refused: java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;: unknown value from counted host call java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel; was used",
+                &[(
+                    "java/nio/channels/FileChannel#open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;",
+                    1,
+                )],
+                None,
+            ),
+            // Realpack-r18: a store into a stand-in stream makes only its file unknown (the
+            // interpreter, frozen, still sets the epoch, so its rows are not compared). Into
+            // memory, or from a mod's subclass, it is counted with the epoch as before.
+            (
+                "r18StoreScoped",
+                "other|true",
+                &[(
+                    "java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V",
+                    1,
+                )],
+                None,
+            ),
+            (
+                "r18StoreFileUnknown",
+                "false",
+                &[
+                    (
+                        "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                        1,
+                    ),
+                    (
+                        "java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V",
+                        1,
+                    ),
+                ],
+                None,
+            ),
+            (
+                "r18StoreToMemory",
+                "true|false",
+                &[
+                    (
+                        "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                        1,
+                    ),
+                    (
+                        "java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V",
+                        1,
+                    ),
+                ],
+                None,
+            ),
+            (
+                "r18StoreSubclass",
+                "false",
+                &[
+                    (
+                        "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                        1,
+                    ),
+                    (
+                        "java/util/Properties#store(Ljava/io/OutputStream;Ljava/lang/String;)V",
+                        1,
+                    ),
+                ],
+                None,
             ),
             ("r11bWriteLines", "a = 1|b|", &[], Some(&[])),
             (
@@ -3543,11 +3806,17 @@ mod tests {
             ("exec", "java/lang/Runtime#exec"),
             ("halt", "java/lang/Runtime#halt"),
             ("timer", "java/util/Timer#<init>"),
+            // r19 re-review 2 (B3): naming Decaf's runtime is refused at `Class.forName` itself,
+            // before the lookup or the reflection it was fetched for (the interpreter throws
+            // `ClassNotFoundException` at the same call).
             (
                 "bridgeLookup",
-                "java/lang/invoke/MethodHandles#privateLookupIn",
+                "java/lang/Class#forName(Ljava/lang/String;)Ljava/lang/Class; decaf.rt.Bridge",
             ),
-            ("bridgeReflection", "java/lang/reflect/Field#setAccessible"),
+            (
+                "bridgeReflection",
+                "java/lang/Class#forName(Ljava/lang/String;)Ljava/lang/Class; decaf.rt.Bridge",
+            ),
             ("shimReflection", "sandboxprobe/TrustedShim#access"),
             ("unsafe", "java/lang/reflect/Field#setAccessible"),
             (

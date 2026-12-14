@@ -106,6 +106,15 @@ public class ModClassLoader extends URLClassLoader {
     };
     /** Scale-2: package to jars, so a lookup asks only the jars that can answer (null: off). */
     private final JarIndex index;
+    /**
+     * realpack-r16 ({@link decaf.rt.sandbox.AsyncFiles}): for each class it watches that this
+     * loader defined from a jar resource, the SHA-256 of the resource's bytes, or
+     * {@link #WOVEN} when Mixin changed them.
+     */
+    private final java.util.concurrent.ConcurrentHashMap<String, String> sourceDigests =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final String WOVEN = "woven";
+
     public volatile int cacheHits;
     public volatile int transformed;
     public volatile long transformNanos;
@@ -353,6 +362,16 @@ public class ModClassLoader extends URLClassLoader {
         }
     }
 
+    /**
+     * realpack-r16: the SHA-256 of the jar bytes this loader defined {@code binaryName} from,
+     * when {@link decaf.rt.sandbox.AsyncFiles} watches it and Mixin left it unchanged; else null
+     * (not watched, not defined here, generated, or woven).
+     */
+    public String sourceDigest(String binaryName) {
+        String digest = sourceDigests.get(binaryName);
+        return digest == null || digest.equals(WOVEN) ? null : digest;
+    }
+
     /** Open a jar resource through this loader's own {@link JarIndex} pool, falling back to {@link ClassInputs#open}. */
     public InputStream openResource(URL url) throws IOException {
         JarIndex idx = this.index;
@@ -409,6 +428,13 @@ public class ModClassLoader extends URLClassLoader {
         } finally {
             Scale.end(Scale.WEAVE);
         }
+        if (decaf.rt.sandbox.AsyncFiles.watched(name)) {
+            sourceDigests.put(name, woven != bytes ? WOVEN : decaf.rt.sandbox.AsyncFiles.digest(bytes));
+        }
+        // Re-review 2 B3: mod bytecode (woven included: a mixin's code lands in its target) that
+        // names a class of Decaf's runtime would resolve it parent-first. Refused by name.
+        String runtime = decaf.rt.sandbox.DecafNames.runtimeReference(woven);
+        if (runtime != null) throw Bridge.refuse(name.replace('.', '/') + " references Decaf's runtime class " + runtime);
         if (woven != bytes) {
             String internal = name.replace('.', '/');
             key += "\nmixin " + ClassInputs.digest(woven);
@@ -775,6 +801,12 @@ public class ModClassLoader extends URLClassLoader {
         });
     }
 
+    /**
+     * Whether internal name {@code name} is a class of the shim surface. Re-review 2 B2: unlike
+     * the runtime identity checks ({@code DecafNames.element}), an array name is never a shim. An
+     * array class has only the JVM's own members ({@code clone}, {@code length}), never answers
+     * the host gives.
+     */
     public boolean isShim(String name) {
         return fullFields != null ? fullFields.isShim(name) : shims.containsKey(name);
     }
