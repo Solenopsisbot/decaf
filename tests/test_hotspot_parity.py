@@ -1,0 +1,79 @@
+"""tools/hotspot_parity.py compares a jar's repeated samples to find UNSTABLE rows. A JVM
+identity hash in failure text (the loader in a linkage error, `Object#toString`) moves from run
+to run with thread start order, on a real launch as on Decaf, so two samples that differ only in
+one are the same row. Any other textual difference still makes the row UNSTABLE, and the
+reported text keeps the hash."""
+
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
+sys.path.insert(0, str(TOOLS))
+SPEC = importlib.util.spec_from_file_location("hotspot_parity", TOOLS / "hotspot_parity.py")
+hotspot_parity = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(hotspot_parity)
+
+# The shape of the board's Jade samples (r5 re-review): the JVM's IllegalAccessError names the
+# mod's class loader with its identity hash.
+MESSAGE = (
+    "class snownee.jade.Jade tried to access private method 'p.GameRule p.GameRules.registerInteger"
+    "(java.lang.String, int)' (snownee.jade.Jade is in unnamed module of loader "
+    "decaf.rt.fabric.FabricClassLoader @{hash}; p.GameRules is in unnamed module of loader 'app')"
+)
+
+
+def sample(hash_="3a7cba67", message=MESSAGE, failure_extra=""):
+    text = message.format(hash=hash_)
+    failure = f"main snownee.jade.util.CommonProxy: java.lang.IllegalAccessError: {text}{failure_extra}"
+    return {
+        "schema_version": 2,
+        "kind": "main",
+        "verdict": "partial",
+        "reason": failure,
+        "stops": [{
+            "stage": "entrypoints",
+            "site": "snownee.jade.util.CommonProxy",
+            "entry": "snownee.jade.util.CommonProxy",
+            "error_class": "java.lang.IllegalAccessError",
+            "message": text,
+            "causes": [],
+            "detail": failure,
+        }],
+        "phases": [{"stage": "entrypoints", "failures": [failure], "registrations": []}],
+        "counted_calls": {},
+        "unpaired_counts": {},
+        "peak_rss_kib": 1000,
+        "timings_ms": {"wall": 10.0},
+    }
+
+
+class SampleIdentityHashTest(unittest.TestCase):
+    def test_samples_differing_only_in_an_identity_hash_are_one_row(self):
+        summary = hotspot_parity.summarize([sample("3a7cba67"), sample("71e8e2b8"), sample("3a7cba67")])
+        self.assertNotIn("sample_variants", summary)
+        # The report keeps the first sample's text as the JVM printed it.
+        self.assertIn("FabricClassLoader @3a7cba67", summary["reason"])
+        self.assertIn("@3a7cba67", summary["stops"][0]["message"])
+
+    def test_an_object_to_string_hash_is_masked_too(self):
+        one = sample(message="unexpected value p.Foo@{hash}")
+        two = sample("1b6d3586", message="unexpected value p.Foo@{hash}")
+        self.assertNotIn("sample_variants", hotspot_parity.summarize([one, two]))
+
+    def test_a_real_textual_difference_is_still_unstable(self):
+        other = MESSAGE.replace("registerInteger", "registerBoolean")
+        summary = hotspot_parity.summarize([sample("3a7cba67"), sample("71e8e2b8", message=other)])
+        self.assertIn("sample_variants", summary)
+        self.assertEqual(hotspot_parity.diff(sample(), summary)["class"], "UNSTABLE")
+
+    def test_only_a_hash_after_a_name_is_masked(self):
+        # Not after a name, not hex, or longer than a 32-bit hash: real text that must still compare.
+        for left, right in (("(@1)", "(@2)"), ("p.Foo@zz", "p.Foo@zy"), ("p.Foo@123456789", "p.Foo@123456788")):
+            summary = hotspot_parity.summarize([sample(message=left), sample(message=right)])
+            self.assertIn("sample_variants", summary, (left, right))
+
+
+if __name__ == "__main__":
+    unittest.main()

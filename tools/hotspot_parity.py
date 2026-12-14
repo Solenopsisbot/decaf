@@ -453,6 +453,14 @@ def stages(jar, loader):
     return ["main", "server", "client"]
 
 
+# A JVM identity hash after a class or loader name, as `Object#toString` and the JVM's own
+# linkage messages print it ("loader decaf.rt.fabric.FabricClassLoader @3a7cba67",
+# "p.Foo@1b6d3586"). HotSpot seeds each thread's identity-hash generator from a shared sequence,
+# so the value moves with thread start order from run to run, as it does on a real launch.
+# `summarize` compares a jar's samples with it masked; the reported text keeps it.
+IDENTITY_HASH = re.compile(r"(?<=[\w$])( ?)@[0-9a-f]{1,8}\b")
+
+
 def summarize(samples):
     first = samples[0].copy()
     snapshots = [{k: v for k, v in sample.items() if k not in ("peak_rss_kib", "timings_ms")}
@@ -464,7 +472,10 @@ def summarize(samples):
         # them for triage, but compare the same normalized stops on every axis.
         return dict(snapshot, reason=None, stops=[stop_identity(s) for s in snapshot["stops"]],
                     phases=[{k: v for k, v in p.items() if k != "failures"} for p in snapshot["phases"]])
-    if any(identity(s) != identity(snapshots[0]) for s in snapshots[1:]):
+    def comparable(snapshot):
+        text = json.dumps(identity(snapshot), sort_keys=True, default=str)
+        return IDENTITY_HASH.sub(r"\1@<identity-hash>", text)
+    if any(comparable(s) != comparable(snapshots[0]) for s in snapshots[1:]):
         first["sample_variants"] = snapshots
     first["peak_rss_kib"] = int(statistics.median(f["peak_rss_kib"] for f in samples))
     first["timings_ms"] = {"wall": statistics.median(f["timings_ms"]["wall"] for f in samples)}
