@@ -458,6 +458,8 @@ pub enum HostKind {
     /// A `Permission`, `PermissionCheck`, `PermissionSet` or `requires`
     /// predicate: key what it is and its operator level.
     CommandPermission,
+    /// A registration-only Commands.hasPermission product, keyed by its input.
+    CommandRequirement,
     /// `Stream.builder()`'s `Streams.StreamBuilderImpl`: key the runtime's
     /// builder number (`stream_pipeline.rs`).
     StreamBuilder,
@@ -2340,6 +2342,13 @@ const KINDS: &[KindInfo] = &[
         // Several constants and objects share a level.
         canonical: never_canonical,
         methods: &crate::runtime::host_brigadier::STATE_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::CommandRequirement,
+        tag: "brreq",
+        class: ClassRule::Fixed(crate::runtime::brigadier::PROVIDER_CHECK),
+        canonical: never_canonical,
+        methods: &crate::runtime::host_brigadier::REQUIREMENT_METHODS,
     },
     KindInfo {
         kind: HostKind::StreamBuilder,

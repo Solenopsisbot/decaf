@@ -831,6 +831,16 @@ mod tests {
         for path in &sources {
             javac.arg(path);
         }
+        if test == "typed_registration" {
+            let cp = std::env::join_paths(std::iter::once(shims.unwrap().join("shims.jar")).chain(
+                std::env::split_paths(&std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap()),
+            ))
+            .unwrap();
+            javac
+                .arg("-cp")
+                .arg(cp)
+                .arg(crate_dir.join("tests/fixtures/registration/TypedRegistration.java"));
+        }
         assert!(javac.status().unwrap().success());
         use decaf_hotspot::vm::{Vm, VmConfig};
         let mut cp = vec![out.clone()];
@@ -846,6 +856,252 @@ mod tests {
             .options
             .push("--enable-native-access=ALL-UNNAMED".into());
         Some((Vm::create(&config).unwrap(), out))
+    }
+
+    // Only the pinned Fabric facts admit the registration record. Other
+    // releases still go through the generic scan and all existing checks.
+    fn audited_object_classes(facts: &Facts) -> Vec<&'static str> {
+        super::super::EXACT_SHIM_OBJECT_OVERRIDDEN
+            .iter()
+            .map(|entry| entry.class)
+            .filter(|&class| {
+                class != super::super::PROVIDER_CHECK || facts.pinned_command_surface()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn typed_registration_needs_real_facts() {
+        let commands = "net/minecraft/commands/Commands";
+        let owner = "net/minecraft/server/permissions/PermissionProviderCheck";
+        let check = "Lnet/minecraft/server/permissions/PermissionCheck;";
+        let field = route(commands, "LEVEL_ADMINS", check, RouteKind::StaticField);
+        let factory = route(
+            commands,
+            "hasPermission",
+            &format!("({check})L{owner};"),
+            RouteKind::Static,
+        );
+        let mut facts = Facts::default();
+        // A class name, non-adapter bit and even a copied header are insufficient.
+        facts.insert_class(owner, Shim::default());
+        facts.set_full_surface_digest(
+            "c7d02f8d9c00c8cf17c54e7efd5bc67dc18f331bb140c76a0ae6fe20b8ec44cd",
+        );
+        assert!(!audited_object_classes(&facts).contains(&owner));
+        let mut s = State::new(StdHost::with_counted_history(), facts);
+        let input = s.backend.host().get_static(&field.member).unwrap();
+        let calls = s.backend.host_calls;
+        let unknown = s.unknown_count();
+        let id = s.routes.link(factory).unwrap();
+        let r = Arc::clone(s.routes.get(id).unwrap());
+        s.ensure_models_bound().unwrap();
+        assert!(matches!(
+            s.backend.dispatch(&r, None, &[input], &[]),
+            Err(Fail::Counted)
+        ));
+        assert_eq!(s.unknown_count(), unknown + 1);
+        assert_eq!(s.backend.host_calls, calls + 1);
+    }
+
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn typed_registration_boxed_shape() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) =
+            bridge_fixture_with_shims("typed_registration_boxed_shape", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all JNI references stay within this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let owner = "net/minecraft/commands/Commands";
+            let field = "Lnet/minecraft/server/permissions/PermissionCheck;";
+            let desc =
+                format!("({field})Lnet/minecraft/server/permissions/PermissionProviderCheck;");
+            let id = with(|s| s.routes.declared(owner, "hasPermission", &desc).unwrap());
+            let gm = env
+                .call_static_method(
+                    owner,
+                    "$decaf$get$LEVEL_GAMEMASTERS",
+                    format!("(){field}"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let null = JObject::null();
+            let recv = env.new_object("java/lang/Object", "()V", &[]).unwrap();
+            let empty = env.new_object_array(0, "java/lang/Object", &null).unwrap();
+            let one = env.new_object_array(1, "java/lang/Object", &gm).unwrap();
+            let two = env.new_object_array(2, "java/lang/Object", &null).unwrap();
+            env.set_object_array_element(&two, 0, &gm).unwrap();
+            let counts = || with(|s| (s.backend.host_calls, s.unknown_count(), s.refusals.len()));
+            let (calls, unknown, refused) = counts();
+            let arity = "command permission factory expects one argument";
+            for (i, (receiver, args, message)) in [
+                (&recv, &*one, "static route has a receiver"),
+                (&null, &*two, arity),
+                (&null, &*empty, arity),
+                (&null, &null, arity),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let answer = env.call_static_method(
+                    "decaf/rt/Bridge",
+                    "call",
+                    "(ILjava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[
+                        JValue::Int(id),
+                        JValue::Object(receiver),
+                        JValue::Object(args),
+                    ],
+                );
+                assert!(answer.is_err(), "malformed call {i} returned a result");
+                let reason = crate::java_error(env);
+                assert!(
+                    reason.contains("decaf.rt.Refused") && reason.contains(message),
+                    "{i}: {reason}"
+                );
+                assert_eq!(counts(), (calls, unknown, refused + i + 1), "{i}: {reason}");
+            }
+            // None of the refusals consumed the first live result for this check.
+            let valid = env
+                .call_static_method(owner, "hasPermission", &desc, &[JValue::Object(&gm)])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(super::super::linked_value(env, &valid)?.is_some());
+            assert_eq!(counts(), (calls + 1, unknown, refused + 4));
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: the only attachment has been detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn typed_registration() {
+        use crate::embed::commands;
+        use horizon_native_java::brigadier::Requirement;
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims("typed_registration", Some(&dir)) else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all JNI references stay within this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        let fixture = "fixture/TypedRegistration";
+        let owner = "net/minecraft/server/permissions/PermissionProviderCheck";
+        let check = "Lnet/minecraft/server/permissions/PermissionCheck;";
+        let mut previous = None;
+        for _ in 0..2 {
+            super::super::scope(&mut env, |env| {
+                let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+                assert!(audited_object_classes(&facts).contains(&owner));
+                let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+                let mut checks = Vec::new();
+                for name in ["GAMEMASTERS", "ADMINS", "OWNERS", "ALL", "MODERATORS"] {
+                    checks.push(env.call_static_method("net/minecraft/commands/Commands",
+                        format!("$decaf$get$LEVEL_{name}"), format!("(){check}"), &[])
+                        .and_then(|v| v.l()).map_err(|_| crate::java_error(env))?);
+                }
+                let dispatcher = commands::dispatcher(env)?;
+                let predicate = env.call_static_method(fixture, "register",
+                    format!("(Lcom/mojang/brigadier/CommandDispatcher;{check}{check}{check})L{owner};"),
+                    &[JValue::Object(dispatcher.as_obj()), JValue::Object(&checks[0]),
+                    JValue::Object(&checks[1]), JValue::Object(&checks[2])])
+                    .and_then(|v| v.l()).map_err(|_| crate::java_error(env))?;
+                let value = super::super::linked_value(env, &predicate)?.unwrap();
+                let Value::Host(handle) = &value else { panic!("unlinked predicate"); };
+                let forged = Value::Host(HostRef::new(handle.kind(), handle.key()));
+                assert!(super::super::java_for_or_why(env, forged, "Ljava/lang/Object;").is_err());
+                let alias = super::super::java_for_or_why(env, value.clone(), "Ljava/util/function/Predicate;")?;
+                assert!(env.is_same_object(&predicate, &alias).unwrap());
+                with(|s| {
+                    assert!(!s.session_pins.contains_key(&s.handles.id(&value).unwrap()));
+                    assert_eq!(s.unknown_count() + s.refusals.len(), 0);
+                });
+                let read = commands::walk(env, true)?.into_read();
+                assert_eq!(read.gaps.values().sum::<usize>(), 4, "{:?}", read.gaps);
+                assert_eq!(read.tree.nodes.len(), 9);
+                for (literal, level) in [("contracttwo",2), ("admin",3), ("contractfour",4), ("gm",2)] {
+                    let node = read.tree.nodes.iter().find(|n| n.kind.name() == literal).unwrap();
+                    assert_eq!(node.requirement, Some(Requirement::Level(level)));
+                    assert!(node.command.is_some());
+                }
+                assert_eq!(read.tree.nodes.iter().filter(|n|
+                    matches!(n.requirement, Some(Requirement::Predicate(_)))).count(), 4);
+                let count = || with(|s| s.unknown_count() + s.refusals.len());
+                for probe in 0..=14 {
+                    let before = count();
+                    let calls = with(|s| s.backend.host_calls);
+                    let input = match probe { 13 => 3, 14 => 4, _ => 0 };
+                    assert!(env.call_static_method(fixture, "unsupported", format!("(L{owner};{check}I)V"),
+                        &[JValue::Object(&predicate), JValue::Object(&checks[input]),
+                          JValue::Int(if probe >= 13 { 0 } else { probe })]).is_err());
+                    let reason = crate::java_error(env);
+                    assert!(reason.contains("decaf.rt.Refused"), "{probe}: {reason}");
+                    if probe == 0 {
+                        assert!(reason.contains("unresolved host identity"), "{reason}");
+                    }
+                    assert_eq!(count(), before + 1, "{probe}: {reason}");
+                    // Null check, record accessor, typed and erased test, hash and unsupported levels.
+                    if matches!(probe, 2..=4 | 9 | 11 | 13 | 14) {
+                        assert_eq!(with(|s| s.backend.host_calls), calls + 1, "{probe}: {reason}");
+                    }
+                }
+                // Exercise the primitive lane directly too. No Java source or
+                // permission lookup is involved, even for the typed overload.
+                with(|s| {
+                    let recv = s.handles.id(&value).unwrap();
+                    for (name, desc) in [("test", "(Ljava/lang/Object;)Z"),
+                        ("test", "(Lnet/minecraft/server/permissions/PermissionSetSupplier;)Z"),
+                        ("equals", "(Ljava/lang/Object;)Z"), ("hashCode", "()I")] {
+                        let id = s.routes.link(RouteSpec {kind: RouteKind::Virtual,
+                            member: MethodRef {owner: owner.into(), name: name.into(), descriptor: desc.into()}}).unwrap();
+                        let before = s.unknown_count();
+                        let calls = s.backend.host_calls;
+                        let result = if name == "hashCode" {
+                            lanes::invoke(s, None, id, recv, [])
+                        } else { lanes::invoke(s, None, id, recv, [0]) };
+                        assert!(matches!(result, Err(Fail::Counted)), "{result:?}");
+                        assert_eq!(s.unknown_count(), before + 1);
+                        assert_eq!(s.backend.host_calls, calls + 1);
+                    }
+                });
+                with(|s| {
+                    let field = route(owner, "test", check, RouteKind::InstanceField);
+                    let id = s.routes.link(field).unwrap();
+                    let r = Arc::clone(s.routes.get(id).unwrap());
+                    s.ensure_models_bound().unwrap();
+                    let before = s.unknown_count();
+                    assert!(matches!(s.backend.dispatch(&r, Some(&value), &[], &[]), Err(Fail::Counted)));
+                    assert_eq!(s.unknown_count(), before + 1);
+                });
+                if let Some((old, old_value)) = previous.take() {
+                    assert!(super::super::java_for_or_why(env, old_value, "Ljava/lang/Object;").is_err());
+                    assert!(env.call_method(&old, "hashCode", "()I", &[]).is_err());
+                    assert!(crate::java_error(env).contains("stale cross-session"));
+                }
+                previous = Some((alias, value));
+                commands::forget(env);
+                Ok(())
+            }).unwrap();
+        }
+        drop(previous);
+        attachment.detach().unwrap();
+        // SAFETY: the last scope joined its reaper and the owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
     }
 
     // Use the generated getters themselves, including the shim's route IDs and checkcasts.
@@ -878,6 +1134,7 @@ mod tests {
                     (permissions, "COMMANDS_OWNER", permission),
                     (commands, "LEVEL_OWNERS", check),
                     (commands, "LEVEL_GAMEMASTERS", check),
+                    (commands, "LEVEL_ADMINS", check),
                 ] {
                     let get = format!("$decaf$get${name}");
                     let sig = format!("(){desc}");
@@ -2098,12 +2355,21 @@ public final class B4B5Scanner {
                     throw new AssertionError("Allowlist non-shim super: " + internal + " -> " + s.getName());
                 }
             }
-            if (Modifier.isFinal(cls.getModifiers()) && !Carriers.isSafeFinalShim(internal)) {
+            boolean registration = internal.equals("net/minecraft/server/permissions/PermissionProviderCheck");
+            if (registration ? !Carriers.isRegistrationShim(cls)
+                    : Modifier.isFinal(cls.getModifiers()) && !Carriers.isSafeFinalShim(internal)) {
                 throw new AssertionError("Allowlist final shim failed isSafeFinalShim: " + internal);
             }
             // NB3: walk transitive non-shim interface defaults for EVERY Object-overridden entry,
             // not only final ones.
-            checkNoUnguardedNonShimDefaults(cls, internal, "Object-overridden");
+            if (registration) {
+                checkNoUnguardedNonShimDefaults(cls, internal, "Object-overridden", Set.of(
+                        "java/util/function/Predicate#and(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;",
+                        "java/util/function/Predicate#or(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;",
+                        "java/util/function/Predicate#negate()Ljava/util/function/Predicate;"));
+            } else {
+                checkNoUnguardedNonShimDefaults(cls, internal, "Object-overridden");
+            }
             for (String[] m : new String[][] {
                 {"toString", "()Ljava/lang/String;"},
                 {"equals", "(Ljava/lang/Object;)Z"},
@@ -2629,6 +2895,7 @@ public final class B4B5Scanner {
                     }
                 };
                 let host3 = StdHost::with_counted_history().with_environment_type("SERVER");
+                let obj_classes = audited_object_classes(&real_facts);
                 let state3 = State::try_new(host3, real_facts)?;
                 let _session3 = super::super::install(state3);
 
@@ -2648,10 +2915,6 @@ public final class B4B5Scanner {
                     }
                     arr
                 }
-                let obj_classes: Vec<&str> = super::super::EXACT_SHIM_OBJECT_OVERRIDDEN
-                    .iter()
-                    .map(|e| e.class)
-                    .collect();
                 let ident_classes: Vec<&str> = super::super::EXACT_SHIM_IDENTITY_OBJECT
                     .iter()
                     .map(|e| e.class)

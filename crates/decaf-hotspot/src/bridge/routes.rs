@@ -647,6 +647,11 @@ impl BrigadierBuilder {
 }
 
 impl Route {
+    pub(super) fn command_permission_factory(&self) -> bool {
+        self.member.name == "hasPermission"
+            && self.member.owner == "net/minecraft/commands/Commands"
+    }
+
     fn new(spec: RouteSpec) -> Result<Self, String> {
         let desc = &spec.member.descriptor;
         let (params, result) = shape(spec.kind, desc)?;
@@ -1008,6 +1013,11 @@ impl Routes {
             extra_rows: Vec::new(),
             extra_by_member: MemberIndex::default(),
         })
+    }
+
+    /// A replacement route table cannot prove the pinned stubs still route by declaration.
+    pub(super) fn uses_facts(&self, facts: &Arc<Facts>) -> bool {
+        Arc::ptr_eq(&self.facts, facts)
     }
 
     pub(super) fn from_table(table: impl IntoIterator<Item = RouteSpec>) -> Result<Self, String> {

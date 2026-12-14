@@ -161,6 +161,62 @@ public final class Carriers {
         return false;
     }
 
+    // Only the parent-loaded Fabric fdcd7c055 registration record. The byte
+    // pins cover routed bodies (including the synthetic bridge), not just
+    // declarations. Never use this as a fallback in isSafeFinalShim or make.
+    static boolean isRegistrationShim(Class<?> cls) {
+        try {
+            String owner = "net/minecraft/server/permissions/PermissionProviderCheck";
+            Class<?> predicate = java.util.function.Predicate.class;
+            if (cls != load(owner) || !isShim(cls) || !cls.isRecord()
+                    || cls.getSuperclass() != Record.class
+                    || cls.getModifiers() != (Modifier.PUBLIC | Modifier.FINAL)
+                    || !Arrays.equals(cls.getInterfaces(), new Class<?>[]{predicate})
+                    || predicate.getInterfaces().length != 0
+                    || !pinnedClass(cls, "afc898f368656104a4fe57ad0880f78051eafdd7844a1081de948feafbe2fedb")
+                    || !pinnedClass(load("net/minecraft/commands/Commands"),
+                            "dcae311e78c3234d049c1e3819f1800ef2ea0ea6c565310219e6c90443ed6dcf")) {
+                return false;
+            }
+            String check = "Lnet/minecraft/server/permissions/PermissionCheck;";
+            var components = cls.getRecordComponents();
+            if (components.length != 1 || !components[0].getName().equals("test")
+                    || !components[0].getType().descriptorString().equals(check)
+                    || cls.getDeclaredFields().length != 1
+                    || cls.getDeclaredField("test").getModifiers() != (Modifier.PRIVATE | Modifier.FINAL)
+                    || !shimDeclaresMethod(owner, "<init>", "(" + check + ")V")) return false;
+            Set<String> routed = new HashSet<>(Set.of(TO_STRING, EQUALS, HASH_CODE,
+                    "test()" + check, "test(Ljava/lang/Object;)Z",
+                    "test(Lnet/minecraft/server/permissions/PermissionSetSupplier;)Z"));
+            for (Method m : cls.getDeclaredMethods()) {
+                if (Modifier.isStatic(m.getModifiers())) continue;
+                String desc = descriptor(m);
+                if (!Modifier.isPublic(m.getModifiers()) || !routed.remove(m.getName() + desc)
+                        || !shimDeclaresMethod(owner, m.getName(), desc)) return false;
+            }
+            Set<String> defaults = new HashSet<>(Set.of(
+                    "and(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;",
+                    "or(Ljava/util/function/Predicate;)Ljava/util/function/Predicate;",
+                    "negate()Ljava/util/function/Predicate;"));
+            for (Method m : cls.getMethods()) {
+                if (m.isDefault() && (m.getDeclaringClass() != predicate
+                        || !defaults.remove(m.getName() + descriptor(m)))) return false;
+            }
+            return defaults.isEmpty() && routed.isEmpty();
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    private static boolean pinnedClass(Class<?> cls, String expected) throws Exception {
+        if (cls == null || cls.getClassLoader() != Carriers.class.getClassLoader()) return false;
+        try (var stream = cls.getResourceAsStream("/" + internal(cls) + ".class")) {
+            if (stream == null) return false;
+            var digest = java.security.MessageDigest.getInstance("SHA-256").digest(stream.readAllBytes());
+            return java.util.HexFormat.of().formatHex(digest).equals(expected);
+        }
+    }
+
     /**
      * Strict structural audit for a {@code final} concrete shim class (used by verification tests
      * and full-surface scans, never as an un-allowlisted runtime fallback):

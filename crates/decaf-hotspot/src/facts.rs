@@ -4,9 +4,10 @@
 //! [`Facts::read`] compiles the text facts file once into a compact binary index
 //! (`<cache>/facts/<sha256>.factsbin`) and mmaps it read-only. Warm launches skip
 //! parsing the ~23 MiB text file and building the ~11 MiB in-memory route hash table;
-//! only the pages actually touched by lookups are paged in by the OS.
+//! command registration also checks the complete mapped index against its release pin.
 
 use jni::signature::TypeSignature;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
@@ -819,7 +820,7 @@ struct OwnedFacts {
 
 /// Compact facts table, either memory-mapped from a cached binary `facts.bin` or owned in RAM.
 #[derive(Debug)]
-pub struct Facts(FactsRepr);
+pub struct Facts(FactsRepr, bool);
 
 #[derive(Debug)]
 enum FactsRepr {
@@ -829,7 +830,7 @@ enum FactsRepr {
 
 impl Default for Facts {
     fn default() -> Self {
-        Self(FactsRepr::Owned(OwnedFacts::default()))
+        Self(FactsRepr::Owned(OwnedFacts::default()), false)
     }
 }
 
@@ -1232,22 +1233,49 @@ pub fn stale_release_at(path: &str) -> Option<&'static str> {
     Facts::read(path).ok()?.stale_release()
 }
 
-impl Facts {
-    pub fn read(path: &str) -> Result<Self, String> {
-        let src = Path::new(path);
-        let cache_entry = cache_dir().and_then(|dir| {
-            fs::create_dir_all(&dir).ok()?;
-            let digest = crate::file_digest::cached(&dir, src).ok()?;
-            let bin_path = dir.join(format!("{}.factsbin", hex_digest(&digest)));
-            Some((dir, bin_path))
-        });
+// The fdcd7c055 text and its deterministic DCFB0002 projection. The surface
+// header alone does not identify the M/F row order used by the generated stubs.
+const COMMAND_SOURCE_SHA256: &str =
+    "7a993f1f2cec769a375b863303b1d4bbc9a2f74b4fbbd9623bdfa9c7437fc7a8";
+const COMMAND_INDEX_SHA256: &str =
+    "35393004f2808995c0ceea925d5a2541ed7739cb5c7af05edd0d33b63af78ce8";
 
-        if let Some((_, ref bin_path)) = cache_entry
-            && let Ok(mapped) = MappedFacts::open(bin_path)
+impl Facts {
+    // A valid cache entry for another input can have the same header and a
+    // valid internal checksum. Check the bytes of the mapping we will use.
+    // On a mismatch, let the caller fall back to parsing the original text.
+    fn cached_index(path: &Path, source: &str) -> Option<Self> {
+        let mapped = MappedFacts::open(path).ok()?;
+        let pinned = source == COMMAND_SOURCE_SHA256;
+        if pinned
+            && hex_digest(&Sha256::digest(mapped.bytes.as_slice()).into()) != COMMAND_INDEX_SHA256
         {
-            return Ok(Self(FactsRepr::Mapped(mapped)));
+            return None;
+        }
+        Some(Self(FactsRepr::Mapped(mapped), pinned))
+    }
+
+    pub fn read(path: &str) -> Result<Self, String> {
+        Self::read_with_cache(path, cache_dir())
+    }
+
+    fn read_with_cache(path: &str, cache: Option<PathBuf>) -> Result<Self, String> {
+        let src = Path::new(path);
+        let cache_entry = cache.and_then(|dir| {
+            fs::create_dir_all(&dir).ok()?;
+            let source = hex_digest(&crate::file_digest::cached(&dir, src).ok()?);
+            let bin_path = dir.join(format!("{source}.factsbin"));
+            Some((dir, bin_path, source))
+        });
+        if let Some((_, bin_path, source)) = &cache_entry
+            && let Some(facts) = Self::cached_index(bin_path, source)
+        {
+            return Ok(facts);
         }
 
+        // Hash the same lines we parse, including their original terminators.
+        // Do not publish the result under a different snapshot's cache key.
+        let mut hasher = Sha256::new();
         let file = File::open(path).map_err(|e| format!("{path}: {e}"))?;
         let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut pool = StringPool::new();
@@ -1266,6 +1294,7 @@ impl Facts {
             if n == 0 {
                 break;
             }
+            hasher.update(line.as_bytes());
             let text = line.trim_end_matches(['\r', '\n']);
             if first_line {
                 first_line = false;
@@ -1331,7 +1360,9 @@ impl Facts {
 
         // Write and immediately mmap the binary cache so even cold launches drop the
         // ~8 MiB owned parse structures and ~11 MiB route hash table.
-        if let Some((dir, bin_path)) = cache_entry
+        let parsed = hex_digest(&hasher.finalize().into());
+        if let Some((dir, bin_path, source)) = cache_entry
+            && source == parsed
             && write_binary_cache(
                 &dir,
                 &bin_path,
@@ -1341,22 +1372,25 @@ impl Facts {
                 full_surface_digest.as_deref(),
             )
             .is_ok()
-            && let Ok(mapped) = MappedFacts::open(&bin_path)
+            && let Some(facts) = Self::cached_index(&bin_path, &source)
         {
-            return Ok(Self(FactsRepr::Mapped(mapped)));
+            return Ok(facts);
         }
 
         members.shrink_to_fit();
         classes.shrink_to_fit();
         let (strings, offsets) = pool.into_compact();
-        Ok(Self(FactsRepr::Owned(OwnedFacts {
-            strings,
-            offsets,
-            members,
-            classes,
-            full_surface_digest,
-            routes_validated: false,
-        })))
+        Ok(Self(
+            FactsRepr::Owned(OwnedFacts {
+                strings,
+                offsets,
+                members,
+                classes,
+                full_surface_digest,
+                routes_validated: false,
+            }),
+            parsed == COMMAND_SOURCE_SHA256,
+        ))
     }
 
     #[inline]
@@ -1412,6 +1446,12 @@ impl Facts {
         }
     }
 
+    pub(crate) fn pinned_command_surface(&self) -> bool {
+        self.1
+            && self.full_surface_digest()
+                == Some("c7d02f8d9c00c8cf17c54e7efd5bc67dc18f331bb140c76a0ae6fe20b8ec44cd")
+    }
+
     pub fn full_surface_digest(&self) -> Option<&str> {
         match &self.0 {
             FactsRepr::Owned(o) => o.full_surface_digest.as_deref(),
@@ -1462,6 +1502,7 @@ impl Facts {
     /// Insert one shim class directly (for in-memory benchmarks and tests).
     #[allow(dead_code, reason = "used by bridge::bench and tests")]
     pub fn insert_class(&mut self, name: impl Into<String>, shim: Shim) {
+        self.1 = false;
         match &mut self.0 {
             FactsRepr::Owned(o) => {
                 o.classes.insert(name.into(), shim);
@@ -1473,6 +1514,7 @@ impl Facts {
     /// Set the full-surface digest directly (for in-memory bridge tests).
     #[allow(dead_code, reason = "used by bridge::bench and tests")]
     pub fn set_full_surface_digest(&mut self, digest: impl Into<String>) {
+        self.1 = false;
         match &mut self.0 {
             FactsRepr::Owned(o) => {
                 o.full_surface_digest = Some(digest.into());
@@ -1484,7 +1526,7 @@ impl Facts {
     /// Open a binary `facts.bin` directly (for adversarial unit tests).
     #[cfg(test)]
     pub(crate) fn open_binary_for_test(path: &Path) -> Result<Self, String> {
-        MappedFacts::open(path).map(|m| Self(FactsRepr::Mapped(m)))
+        MappedFacts::open(path).map(|m| Self(FactsRepr::Mapped(m), false))
     }
 
     /// Re-sign a mutated `facts.bin` buffer's XXH64 checksum (for defence-in-depth tests).
@@ -1598,6 +1640,55 @@ mod tests {
         let (p, r) = split_method("(I[JLjava/lang/String;[[Lx/Y;Z)Lx/Z;");
         assert_eq!(p, ["I", "[J", "Ljava/lang/String;", "[[Lx/Y;", "Z"]);
         assert_eq!(r, "Lx/Z;");
+    }
+
+    #[test]
+    fn unrelated_index_cannot_supply_command_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other.txt");
+        let text = concat!(
+            "# decaf-shims 1 c7d02f8d9c00c8cf17c54e7efd5bc67dc18f331bb140c76a0ae6fe20b8ec44cd\n",
+            "C 0x0001 pkg/Other java/lang/Object\n",
+            "M 0x0001 pkg/Other read ()I\n",
+        );
+        fs::write(&path, text).unwrap();
+        let cache = dir.path().join("cache");
+        let other = Facts::read_with_cache(path.to_str().unwrap(), Some(cache.clone())).unwrap();
+        assert!(matches!(other.0, FactsRepr::Mapped(_)));
+        assert!(!other.pinned_command_surface());
+        let digest = hex_digest(&Sha256::digest(text.as_bytes()).into());
+        let index = cache.join(format!("{digest}.factsbin"));
+        assert!(Facts::cached_index(&index, &digest).is_some());
+        assert!(Facts::cached_index(&index, COMMAND_SOURCE_SHA256).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires the pinned fdcd7c055 Fabric DECAF_MODMETA_SHIMS"]
+    fn command_facts_preserve_field_order_with_and_without_cache() {
+        let path =
+            PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap()).join("facts.txt");
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        for setting in [None, Some(cache.clone()), Some(cache)] {
+            let mapped = setting.is_some();
+            let facts = Facts::read_with_cache(path.to_str().unwrap(), setting).unwrap();
+            assert_eq!(matches!(facts.0, FactsRepr::Mapped(_)), mapped);
+            assert!(facts.pinned_command_surface());
+            for (id, name) in [
+                (63954, "LEVEL_GAMEMASTERS"),
+                (63955, "LEVEL_ADMINS"),
+                (63956, "LEVEL_OWNERS"),
+            ] {
+                let row = facts.try_member(id).unwrap();
+                assert!(row.field && row.is_static);
+                assert_eq!(row.owner, "net/minecraft/commands/Commands");
+                assert_eq!(row.name, name);
+                assert_eq!(
+                    row.desc,
+                    "Lnet/minecraft/server/permissions/PermissionCheck;"
+                );
+            }
+        }
     }
 
     #[test]

@@ -25,7 +25,8 @@
 //! | [`HostKind::ArgumentType`] | arena id, factory class | the factory's class, an `ArgumentType` | one per id: canonical |
 //! | [`HostKind::CommandPermission`] | what it is, its level | `Permission`/`PermissionCheck`/`PermissionSet`, or the `Predicate` a `requires` takes | never canonical (several constants share a level) |
 //!
-//! Every kind is `ClassRule::Unknown` (an exact `getClass()` needs a class
+//! The separate registration-only `CommandRequirement` is an exact shim
+//! with unresolved Object methods. Each kind above is `ClassRule::Unknown` (an exact `getClass()` needs a class
 //! side for these classes, #174's `ClassSide`; not added here): `getClass()`
 //! is counted, `instanceof` is exact for the declared types and their
 //! supertypes; a node, builder, dispatcher or context against brigadier's
@@ -481,6 +482,19 @@ fn node_text(handle: &HostRef, _nested: &mut dyn Nested) -> Result<Option<String
         _ => None,
     })
 }
+
+/// No Record body survives in the shim. Even value equality is unknown.
+pub(crate) const REQUIREMENT_METHODS: Methods = Methods {
+    equals: |_, _, _| Ok(None),
+    instance_of: |handle, wanted, hierarchy| match wanted {
+        crate::runtime::brigadier::PROVIDER_CHECK
+        | "java/lang/Object"
+        | "java/lang/Record"
+        | "java/util/function/Predicate" => Some(true),
+        _ => instance_of_class(handle, wanted, hierarchy),
+    },
+    ..IDENTITY_METHODS
+};
 
 /// Identity `toString`/`hashCode` (counted), identity `equals`.
 pub(crate) const IDENTITY_METHODS: Methods = Methods {

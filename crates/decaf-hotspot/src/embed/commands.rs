@@ -550,7 +550,16 @@ impl Walk {
         }
         let class = call_string(env, &class_object, "getName")?;
         if let Some(value) = bridge::linked_value(env, &predicate)?
-            && let Requirement::Level(level) = requirement_of(&value)
+            && let Some(level) = match &value {
+                Value::Host(h) if h.kind() == horizon_native_java::HostKind::CommandRequirement => {
+                    bridge::try_with_model(|s| s.backend.host().registration_level(h))
+                        .map_err(|fail| format!("{fail:?}"))?
+                }
+                _ => match requirement_of(&value) {
+                    Requirement::Level(level) => Some(level),
+                    Requirement::Predicate(_) => None,
+                },
+            }
         {
             return Ok(Some(Requirement::Level(level)));
         }

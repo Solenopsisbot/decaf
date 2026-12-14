@@ -1414,12 +1414,12 @@ const COMMAND_API: &[(&str, &str)] = &[
            public static final PermissionCheck LEVEL_GAMEMASTERS = null; \
            public static LiteralArgumentBuilder<CommandSourceStack> literal(String name) { return null; } \
            public static <T> RequiredArgumentBuilder<CommandSourceStack, T> argument(String name, ArgumentType<T> type) { return null; } \
-           public static <T> PermissionProviderCheck<T> hasPermission(PermissionCheck check) { return null; } \
+           public static <T extends net.minecraft.server.permissions.PermissionSetSupplier> PermissionProviderCheck<T> hasPermission(PermissionCheck check) { return null; } \
            public enum CommandSelection { ALL, DEDICATED, INTEGRATED } }",
     ),
     (
         "net/minecraft/commands/CommandSourceStack",
-        "package net.minecraft.commands; public class CommandSourceStack { \
+        "package net.minecraft.commands; public class CommandSourceStack implements net.minecraft.server.permissions.PermissionSetSupplier { \
          public net.minecraft.world.entity.Entity getEntity() { return null; } }",
     ),
     (
@@ -1438,9 +1438,13 @@ const COMMAND_API: &[(&str, &str)] = &[
         "package net.minecraft.server.permissions; public interface PermissionCheck {}",
     ),
     (
+        "net/minecraft/server/permissions/PermissionSetSupplier",
+        "package net.minecraft.server.permissions; public interface PermissionSetSupplier {}",
+    ),
+    (
         "net/minecraft/server/permissions/PermissionProviderCheck",
         "package net.minecraft.server.permissions; \
-         public class PermissionProviderCheck<T> implements java.util.function.Predicate<T> { \
+         public record PermissionProviderCheck<T extends PermissionSetSupplier>(PermissionCheck test) implements java.util.function.Predicate<T> { \
            public boolean test(T t) { return false; } }",
     ),
     (
@@ -1696,26 +1700,13 @@ fn command_listeners_build_the_real_brigadier_tree() {
         !console_lines(&report, "cmd-b registered").is_empty(),
         "{report}"
     );
-    // `Commands.hasPermission` answers a `PermissionProviderCheck`, a final record the bridge
-    // has no shim object for yet (routed to game models): that listener fails, counted, and
-    // registers nothing; the other two run.
     assert_eq!(
         report["lifecycle"]["register_commands"],
-        json!({"dispatched": 3, "ok": 2, "failed": 1}),
+        json!({"dispatched": 3, "ok": 3, "failed": 0}),
         "{report}"
     );
-    let failures = report["failures"].as_object().unwrap();
-    assert!(
-        failures.keys().any(
-            |key| key.starts_with("cma.A$$Lambda: ") && key.contains("kind: CommandPermission")
-        ),
-        "{report}"
-    );
-    assert!(
-        console_lines(&report, "cmd-a op registered").is_empty(),
-        "{report}"
-    );
-    assert!(commands["roots"].get("decafop").is_none(), "{report}");
+    assert_eq!(console_lines(&report, "cmd-a op registered").len(), 1);
+    assert_eq!(commands["roots"]["decafop"]["commands"], 1);
     let roots = commands["roots"].as_object().unwrap();
     assert_eq!(
         roots["shared"],
@@ -1741,6 +1732,10 @@ fn command_listeners_build_the_real_brigadier_tree() {
     };
     assert!(
         line(" Root ").contains("modifier=false fork=false"),
+        "{detail:#?}"
+    );
+    assert!(
+        line("Literal(\"decafop\")").contains("requirement=Some(Level(2))"),
         "{detail:#?}"
     );
     // Two jars' `shared`: one node holding both children, with `cmb`'s command at its root.

@@ -24,6 +24,7 @@ pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_se
 
 use crate::facts::Facts;
 use handles::Handles;
+use horizon_native_java::brigadier::PROVIDER_CHECK;
 use horizon_native_java::hotspot_api::{self, Failure, HostSession, Routes as ModelRoutes};
 use horizon_native_java::{
     Boxed, Host, HostKind, HostRef, MethodRef, NativeError, NativeJar, StdHost, Value,
@@ -3658,6 +3659,11 @@ impl State {
                 "stale cross-session host carrier {cls}"
             )));
         }
+        if cls == PROVIDER_CHECK && allow_unlinked_exact_shim {
+            return Err(Fail::Refuse(
+                "direct PermissionProviderCheck construction".into(),
+            ));
+        }
         if !allow_unlinked_exact_shim && is_verified_exact_shim(&cls) {
             return Err(Fail::Refuse(format!(
                 "stale cross-session exact shim {cls}"
@@ -3801,8 +3807,15 @@ impl State {
 
     /// Returns the exact concrete shim class for `handle` if it is known, in the explicit
     /// verified-exact-shim allow-list (B2), and present in `facts` as a non-adapter shim.
-    fn exact_shim_class<'a>(&self, handle: &'a HostRef) -> Option<&'a str> {
+    fn exact_shim_class<'a>(&mut self, handle: &'a HostRef) -> Option<&'a str> {
         let exact = handle.class()?;
+        if exact == PROVIDER_CHECK
+            && (!self.facts.pinned_command_surface()
+                || !self.routes.uses_facts(&self.facts)
+                || self.backend.host().registration_level(handle).is_none())
+        {
+            return None;
+        }
         if !is_verified_exact_shim(exact) {
             return None;
         }
@@ -4174,6 +4187,14 @@ impl State {
                  start_server"
             )));
         }
+        // Check before reuse as well as allocation, including direct host
+        // crossings outside a producing route.
+        if let Value::Host(handle) = &value
+            && handle.kind() == HostKind::CommandRequirement
+            && self.exact_shim_class(handle).is_none()
+        {
+            return Err(Fail::Refuse("unverified command requirement".into()));
+        }
         if let Some(id) = self.handles.id(&value) {
             let obj = self.object_for(env, id)?;
             if !obj.is_null() {
@@ -4401,6 +4422,18 @@ impl State {
                 "bare alloc_object on unverified class {}",
                 class.class
             );
+            if carrier == PROVIDER_CHECK
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isRegistrationShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited command requirement shim".into()));
+            }
             let obj = env.alloc_object(<&JClass>::from(class.jclass.as_obj()))?;
             (obj, class.class == declared)
         };
@@ -5007,6 +5040,20 @@ impl State {
         {
             return Err(Fail::Refuse("route kind does not match the shim".into()));
         }
+        // The scalar entry validates the receiver and arity before dispatch. Check the
+        // boxed factory here, before dropping a static receiver or decoding only a prefix.
+        if route.kind == RouteKind::Static && route.command_permission_factory() {
+            if !recv.is_null() {
+                return Err(Fail::Refuse("static route has a receiver".into()));
+            }
+            let message = "command permission factory expects one argument";
+            let args = args
+                .filter(|a| !a.is_null())
+                .ok_or_else(|| Fail::Refuse(message.into()))?;
+            if env.get_array_length(args)? != 1 {
+                return Err(Fail::Refuse(message.into()));
+            }
+        }
         let receiver = match route.kind {
             RouteKind::Virtual | RouteKind::InstanceField => {
                 if recv.is_null() {
@@ -5585,6 +5632,33 @@ impl Backend {
             return Err(Fail::Refuse("closed server level argument".into()));
         }
         let r = &route.member;
+        // Shared by boxed and scalar transports. Never return a neutral
+        // boolean that a Predicate default could invert, or bind a constructor.
+        if r.owner == PROVIDER_CHECK
+            || matches!(receiver, Some(Value::Host(h)) if h.kind() == HostKind::CommandRequirement)
+        {
+            self.host_calls += 1;
+            self.session()
+                .enter()
+                .record_unknown_host_call(r)
+                .map_err(native_fail)?;
+            return Err(Fail::Counted);
+        }
+        if route.command_permission_factory() {
+            self.host_calls += 1;
+            if route.kind == RouteKind::Static
+                && receiver.is_none()
+                && self.facts.pinned_command_surface()
+                && let Some(value) = self.host().registration_predicate(r, args)
+            {
+                return Ok(value);
+            }
+            self.session()
+                .enter()
+                .record_unknown_host_call(r)
+                .map_err(native_fail)?;
+            return Err(Fail::Counted);
+        }
         let counted_before = self.host().unknown_host_call_count();
         // Loader's erased bridge casts to Version. The generated shim forwards directly.
         // If the host counted an unproven operand, refuse its neutral primitive result
@@ -6957,6 +7031,7 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::ResourceKey
             | HostKind::FabricVersion
             | HostKind::FabricAnyVersionPredicate
+            | HostKind::CommandRequirement
             | HostKind::ModelledCodec
             | HostKind::DfuCodec
             | HostKind::DfuEither
@@ -7007,7 +7082,8 @@ pub(crate) struct ExactShimEntry {
 ///   [`EXACT_SHIM_IDENTITY_OBJECT`], except the ones the real class inherits too
 ///   ([`REAL_INHERITED_DEFAULTS`]): `MappedRegistry` and `DefaultedMappedRegistry` inherit
 ///   `Iterable#forEach` and `Iterable#spliterator` from the JDK in 26.3 exactly as their shims do,
-///   as does Loader's AnyVersionPredicate for `Predicate#and`, `#negate`, `#or` (fdcd7c055);
+///   as does Loader's AnyVersionPredicate for `Predicate#and`, `#negate`, `#or` (fdcd7c055).
+///   PermissionProviderCheck has the same three defaults, separately verified at allocation;
 /// - [`EXACT_SHIM_DFU_CODEC`] admits only audited DFU `Codec` shim classes whose non-shim
 ///   interface defaults come exclusively from parent-loaded DFU `Codec`/`Encoder`/`Decoder`,
 ///   bare-allocated exclusively through [`allocate_exact_dfu_shim`] (`Bridge.allocateExactDfuShim`)
@@ -7020,6 +7096,11 @@ pub(crate) struct ExactShimEntry {
 /// `ClassRule::Unknown` kind) is NEVER bare-allocated. The registries are on
 /// [`EXACT_SHIM_IDENTITY_OBJECT`].
 pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
+    ExactShimEntry {
+        class: PROVIDER_CHECK,
+        pin: PinPolicy::ValueObject("held by Brigadier while registered, no proven static root"),
+        why: "fdcd7c055 Fabric only, routed Record methods and exact Predicate defaults verified by Carriers.isRegistrationShim",
+    },
     ExactShimEntry {
         class: "net/minecraft/resources/Identifier",
         pin: PinPolicy::WhenHostStronglyReachable(

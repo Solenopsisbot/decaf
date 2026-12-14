@@ -64,6 +64,8 @@ use crate::runtime::{
     identifier_value, return_desc, stable_hash, uuid_value,
 };
 
+/// Concrete result of the pinned vanilla registration factory.
+pub const PROVIDER_CHECK: &str = "net/minecraft/server/permissions/PermissionProviderCheck";
 const COMMAND_SELECTION: &str = "net/minecraft/commands/Commands$CommandSelection";
 const SYNTAX_EXCEPTION: &str = "com/mojang/brigadier/exceptions/CommandSyntaxException";
 const PERMISSION_LEVEL: &str = "net/minecraft/server/permissions/PermissionLevel";
@@ -333,9 +335,10 @@ pub struct CommandDispatch(usize);
 /// (fdcd7c055). A shared operator level is no evidence of an alias.
 pub(crate) fn permission_constant_descriptor(r: &MethodRef) -> Option<&'static str> {
     match (r.owner.as_str(), r.name.as_str()) {
-        ("net/minecraft/commands/Commands", "LEVEL_GAMEMASTERS" | "LEVEL_OWNERS") => {
-            Some("Lnet/minecraft/server/permissions/PermissionCheck;")
-        }
+        (
+            "net/minecraft/commands/Commands",
+            "LEVEL_GAMEMASTERS" | "LEVEL_ADMINS" | "LEVEL_OWNERS",
+        ) => Some("Lnet/minecraft/server/permissions/PermissionCheck;"),
         ("net/minecraft/server/permissions/Permissions", "COMMANDS_OWNER") => {
             Some("Lnet/minecraft/server/permissions/Permission;")
         }
@@ -1137,6 +1140,59 @@ impl StdHost {
         Ok(Value::Void)
     }
 
+    /// Registration on a real dispatcher. The interpreter keeps its existing
+    /// permission model, including the separate Lucko fallback predicates.
+    pub fn registration_predicate(&self, r: &MethodRef, args: &[Value]) -> Option<Value> {
+        let [check] = args else { return None };
+        if r.owner != "net/minecraft/commands/Commands"
+            || r.name != "hasPermission"
+            || r.descriptor
+                != "(Lnet/minecraft/server/permissions/PermissionCheck;)Lnet/minecraft/server/permissions/PermissionProviderCheck;"
+        {
+            return None;
+        }
+        self.registration_threshold(check)?;
+        // Equal keys deliberately collide. A second live result has unknown
+        // identity, so the normal bridge identity check must refuse it.
+        Some(Value::Host(crate::runtime::HostRef::of_values(
+            HostKind::CommandRequirement,
+            args,
+        )))
+    }
+
+    fn registration_threshold(&self, check: &Value) -> Option<u8> {
+        let Value::Host(input) = check else {
+            return None;
+        };
+        self.brigadier
+            .permission_constants
+            .iter()
+            .find_map(|(field, held)| {
+                let Value::Host(held) = held else { return None };
+                if field.owner != "net/minecraft/commands/Commands"
+                    || permission_constant_descriptor(field) != Some(field.descriptor.as_str())
+                    || held.same_object(input) != Some(true)
+                {
+                    return None;
+                }
+                match field.name.as_str() {
+                    "LEVEL_GAMEMASTERS" => Some(2),
+                    "LEVEL_ADMINS" => Some(3),
+                    "LEVEL_OWNERS" => Some(4),
+                    _ => None,
+                }
+            })
+    }
+
+    /// Revalidate the retained object against this host. A textual key,
+    /// even one identical to a live handle's, carries no such evidence.
+    pub fn registration_level(&self, handle: &crate::runtime::HostRef) -> Option<u8> {
+        match (handle.kind(), handle.held()) {
+            (HostKind::CommandRequirement, [check]) => self.registration_threshold(check),
+            _ => None,
+        }
+    }
+
     /// Statics of the command surface: permission levels, checks and sets,
     /// `Commands.CommandSelection` and its `includeDedicated` flags (an
     /// instance field of a host object reaches the host as a static read).
@@ -1147,7 +1203,7 @@ impl StdHost {
         if r.descriptor != desc {
             return None;
         }
-        // At most three entries. Keep the exact declaration, even if another
+        // At most four entries. Keep the exact declaration, even if another
         // value shares the semantic key. Only clones carry the same origin.
         for (field, value) in &self.brigadier.permission_constants {
             if field == r {
@@ -2992,6 +3048,7 @@ mod tests {
             (permissions, "COMMANDS_OWNER", permission, 4),
             (commands, "LEVEL_OWNERS", check, 4),
             (commands, "LEVEL_GAMEMASTERS", check, 2),
+            (commands, "LEVEL_ADMINS", check, 3),
         ] {
             let first = read(&mut h, owner, name, desc);
             assert_eq!(level_of(&Value::Host(first.clone())), Some(level));
@@ -3042,6 +3099,77 @@ mod tests {
         assert_eq!(h.unknown_host_call_count(), 1);
         field.owner = "example/Commands".into();
         assert!(h.brigadier_static(&field).is_none());
+    }
+
+    #[test]
+    fn registration_threshold_needs_this_hosts_resolved_constant() {
+        use crate::runtime::{Host, HostRef, host_ref::JdkHierarchy};
+        let mut h = host();
+        let mut other = host();
+        let mut factory = MethodRef {
+            owner: "net/minecraft/commands/Commands".into(),
+            name: "hasPermission".into(),
+            descriptor: "(Lnet/minecraft/server/permissions/PermissionCheck;)Lnet/minecraft/server/permissions/PermissionProviderCheck;".into(),
+        };
+        let field = |name: &str| MethodRef {
+            owner: "net/minecraft/commands/Commands".into(),
+            name: name.into(),
+            descriptor: "Lnet/minecraft/server/permissions/PermissionCheck;".into(),
+        };
+        for (name, level) in [
+            ("LEVEL_GAMEMASTERS", 2),
+            ("LEVEL_ADMINS", 3),
+            ("LEVEL_OWNERS", 4),
+        ] {
+            let args = [h.get_static(&field(name)).unwrap()];
+            let make = || {
+                let Value::Host(result) = h.registration_predicate(&factory, &args).unwrap() else {
+                    panic!("missing registration predicate")
+                };
+                result
+            };
+            let a = make();
+            let b = make();
+            assert_eq!(a.class(), Some(PROVIDER_CHECK));
+            for class in [
+                PROVIDER_CHECK,
+                "java/lang/Object",
+                "java/lang/Record",
+                "java/util/function/Predicate",
+            ] {
+                assert_eq!(a.instance_of(class, &JdkHierarchy), Some(true));
+            }
+            assert_eq!(a.same_object(&a.clone()), Some(true));
+            assert_ne!(a.origin(), b.origin());
+            assert_eq!(a.same_object(&b), None);
+            assert!(!h.is_strongly_reachable_handle(&a));
+            assert_eq!(h.registration_level(&a.clone()), Some(level));
+            assert_eq!(h.registration_level(&HostRef::new(a.kind(), a.key())), None);
+            let _ = other.get_static(&field(name)).unwrap();
+            assert!(other.registration_predicate(&factory, &args).is_none());
+            assert_eq!(other.registration_level(&a), None);
+        }
+        for bad in [
+            Value::Ref(None),
+            permission_level_marker(2),
+            h.get_static(&field("LEVEL_ALL")).unwrap(),
+            h.get_static(&field("LEVEL_MODERATORS")).unwrap(),
+            handles::permission(handles::PERMISSION_CHECK, 2),
+            handles::permission(handles::PERMISSION, 2),
+            handles::permission(PERMISSION_SET, 2),
+            handles::permission(REQUIRES, 2),
+            Value::Host(HostRef::new(HostKind::UnknownValue, "missing")),
+        ] {
+            assert!(h.registration_predicate(&factory, &[bad]).is_none());
+        }
+        let args = [h.get_static(&field("LEVEL_ADMINS")).unwrap()];
+        assert!(h.registration_predicate(&factory, &[]).is_none());
+        assert!(
+            h.registration_predicate(&factory, &[args[0].clone(), args[0].clone()])
+                .is_none()
+        );
+        factory.descriptor = "(Ljava/lang/Object;)Ljava/util/function/Predicate;".into();
+        assert!(h.registration_predicate(&factory, &args).is_none());
     }
 
     #[test]
