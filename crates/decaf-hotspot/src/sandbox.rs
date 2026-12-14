@@ -3802,11 +3802,17 @@ mod tests {
             ("exec", "java/lang/Runtime#exec"),
             ("halt", "java/lang/Runtime#halt"),
             ("timer", "java/util/Timer#<init>"),
+            // r19 re-review 2 (B3): naming Decaf's runtime is refused at `Class.forName` itself,
+            // before the lookup or the reflection it was fetched for (the interpreter throws
+            // `ClassNotFoundException` at the same call).
             (
                 "bridgeLookup",
-                "java/lang/invoke/MethodHandles#privateLookupIn",
+                "java/lang/Class#forName(Ljava/lang/String;)Ljava/lang/Class; decaf.rt.Bridge",
             ),
-            ("bridgeReflection", "java/lang/reflect/Field#setAccessible"),
+            (
+                "bridgeReflection",
+                "java/lang/Class#forName(Ljava/lang/String;)Ljava/lang/Class; decaf.rt.Bridge",
+            ),
             ("shimReflection", "sandboxprobe/TrustedShim#access"),
             ("unsafe", "java/lang/reflect/Field#setAccessible"),
             (

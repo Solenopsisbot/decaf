@@ -6193,6 +6193,7 @@ public class LogLibs {
 /// - the mod's own bytecode: a class constant, a cast or `instanceof`, an array type
 ///   (`IdentRef`, compiled against a stub `decaf.rt.Bridge` the jar never holds), refused
 ///   when the class is defined.
+///
 /// A Decaf name is refused (Knot has no such class) and the service array's loader and
 /// resources are counted. JDK and mod names, arrays included, run as written.
 #[test]

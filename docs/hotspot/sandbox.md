@@ -1237,7 +1237,7 @@ constructor refuses and the factories count (`Unpooled#wrappedBuffer([B)`, `copi
 Reads and writes on an existing buffer (`getByte`, `readInt`, `writeBytes`) still pass. The
 `AdvancedLeakAware*` buffers (363 members) count throughout; their methods record into the global leak detector.
 
-From the harness's pinned jars it gates a little under 2,900 members (2,056 counted, 839 refused). The corpus's mods use three of them, all real
+From the harness's pinned jars it gates a little under 2,900 members (2,059 counted, 839 refused; re-review 2 B3 added `ClassPath$ClassInfo#load` and log4j's `Provider#loadLoggerContextFactory`/`loadThreadContextMap`, which reach the gated `ClassLoader#loadClass(String)`). The corpus's mods use three of them, all real
 effects: night-config's `GenericBuilder#build` (BetterF3, NeoForge's configs), netty's
 `Unpooled#wrappedBuffer(ByteBuffer)` (refused, e4mc) and fastutil's `IntArrays#stabilize` (sodium). `new Gson()`,
 `GsonBuilder#create`, `ImmutableList.of`, `CacheBuilder#build`, `IntArrayList`, `RecordCodecBuilder`,
