@@ -55,6 +55,7 @@ public final class Rewrite {
     private static final ClassDesc MOD_THREADS = ClassDesc.of("decaf.rt.sandbox.ModThreads");
     private static final MethodTypeDesc CHECK_STRING = MethodTypeDesc.of(CD_String, CD_String);
     private static final ClassDesc OBJECTS = CD_Object.arrayType();
+    private static final ClassDesc FORMAT_CALL = ClassDesc.of("decaf.rt.sandbox.ModThreads$FormatCall");
     private static final MethodTypeDesc ON_CONSTRUCT = MethodTypeDesc.of(
             CD_void, ClassDesc.of("java.lang.Thread"), CD_String);
     /** The name prefix of a method-reference forwarder ({@code lambda}); {@code MojangLogging} reads it. */
@@ -521,6 +522,11 @@ public final class Rewrite {
         return null;
     }
 
+    private static void unpackFormat(CodeBuilder code) {
+        code.dup().invokevirtual(FORMAT_CALL, "pattern", MethodTypeDesc.of(CD_String));
+        code.swap().invokevirtual(FORMAT_CALL, "arguments", MethodTypeDesc.of(OBJECTS));
+    }
+
     private static void emitStringSink(CodeBuilder code, InvokeInstruction i, StringSink sink) {
         switch (sink) {
             case OBJECT -> code.invokestatic(MOD_THREADS, "checkedText", MethodTypeDesc.of(CD_Object, CD_Object));
@@ -529,7 +535,11 @@ public final class Rewrite {
                 code.invokestatic(MOD_THREADS, "join", MethodTypeDesc.of(owner, owner, ClassDesc.of("java.lang.CharSequence")));
                 return;
             }
-            case FORMAT -> code.invokestatic(MOD_THREADS, "formatArguments", MethodTypeDesc.of(OBJECTS, OBJECTS));
+            case FORMAT -> {
+                // The last two operands are the pattern and Object[], even for String.formatted.
+                code.invokestatic(MOD_THREADS, "formatArguments", MethodTypeDesc.of(FORMAT_CALL, CD_String, OBJECTS));
+                unpackFormat(code);
+            }
             case PRINT, PRINT_FORMAT -> {
                 // Keep the original invocation (including invokespecial). Save its operands
                 // while deciding whether the selected implementation needs a conversion guard.
@@ -540,6 +550,7 @@ public final class Rewrite {
                     code.astore(slots[p]);
                 }
                 code.dup().aload(slots[count - 1]);
+                if (sink == StringSink.PRINT_FORMAT) code.aload(slots[count - 2]);
                 if (i.opcode() == Opcode.INVOKESPECIAL) code.ldc(i.owner().asSymbol());
                 else code.aconst_null();
                 code.ldc(i.name().stringValue());
@@ -550,9 +561,11 @@ public final class Rewrite {
                     if (count == 3) code.iconst_1();
                     else code.iconst_0();
                     code.invokestatic(MOD_THREADS, "printArguments",
-                            MethodTypeDesc.of(OBJECTS, CD_Object, OBJECTS, CD_Class, CD_String, CD_boolean));
+                            MethodTypeDesc.of(FORMAT_CALL, CD_Object, OBJECTS, CD_String, CD_Class, CD_String, CD_boolean));
+                    unpackFormat(code);
+                    code.astore(slots[count - 1]).astore(slots[count - 2]);
                 }
-                code.astore(slots[count - 1]);
+                if (sink == StringSink.PRINT) code.astore(slots[count - 1]);
                 for (int slot : slots) code.aload(slot);
             }
             case MESSAGE -> {

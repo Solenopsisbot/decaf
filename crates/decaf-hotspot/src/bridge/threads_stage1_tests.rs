@@ -230,6 +230,72 @@ public final class IdentityMod {
         void viaSuper(Object value) { super.print(value); }
     }
 
+    public static String formattingParity() {
+        Object[] words = new Object[2];
+        words[0] = new Object() {
+            public String toString() { words[1] = "two"; return "one"; }
+        };
+        words[1] = "old";
+        String joined = String.format("%s-%s", words);
+        StringBuffer text = new StringBuffer("prefix");
+        new MessageFormat("={0}").format(new Object[] { text }, text, null);
+        StringBuffer observed = new StringBuffer("start");
+        Object watcher = new Object() {
+            public String toString() { return observed.toString(); }
+        };
+        new MessageFormat(" {0}:{1}").format(new Object[] { "first", watcher }, observed, null);
+        String type = "ok";
+        try { String.format("%d", new StringBuilder("text")); }
+        catch (java.util.IllegalFormatConversionException e) { type = e.getArgumentClass().getName(); }
+        return joined + "|" + text + "|" + observed + "|" + type;
+    }
+
+    public static boolean liveArguments() {
+        Object[] parts = { null, "old" };
+        parts[0] = new Object() {
+            public String toString() { parts[0] = "again"; parts[1] = 17; return "first"; }
+        };
+        // Explicit, relative, ordinary, numeric and escaped conversions share the same live vector.
+        String got = String.format(Locale.ROOT, "%1$s:%<S:%2$04d:%%:%s:%d", parts);
+        if (!got.equals("first:AGAIN:0017:%:again:17")) throw new AssertionError(got);
+
+        parts[0] = (java.util.Formattable) (fmt, flags, width, precision) -> {
+            parts[1] = "new";
+            fmt.format("changed");
+        };
+        StringWriter output = new StringWriter();
+        new PrintWriter(output).printf("%s/%s", parts);
+        if (!"changed/new".equals(output.toString())) return false;
+
+        Object[] numbers = { new Object() {
+            public String toString() { throw new AssertionError("speculative conversion"); }
+        } };
+        try {
+            String.format("%s %q", numbers);
+            return false;
+        } catch (java.util.UnknownFormatConversionException expected) {}
+        try {
+            "%2$s".formatted(numbers);
+            return false;
+        } catch (java.util.MissingFormatArgumentException expected) {
+            if (!"%2$s".equals(expected.getFormatSpecifier())) return false;
+        }
+        try {
+            new Formatter().format("%1$s%<d", new StringBuilder("x"));
+            return false;
+        } catch (java.util.IllegalFormatConversionException expected) {
+            if (expected.getArgumentClass() != StringBuilder.class) return false;
+        }
+
+        StringBuffer text = new StringBuffer();
+        Object[] live = { null, "old" };
+        live[0] = new Object() {
+            public String toString() { live[1] = text; return "new"; }
+        };
+        java.text.Format message = new MessageFormat("{0}/{1}");
+        return message.format(live, text, null) == text && "new/new/".contentEquals(text);
+    }
+
     public static boolean controls() {
         ClassLoader loader = Thread.currentThread().getContextClassLoader();
         Thread child = new LoaderThread();
@@ -349,6 +415,34 @@ public final class IdentityMod {
                 BiFunction<String, Object[], PrintWriter> format = new PrintWriter(new StringWriter())::format;
                 format.apply("%s", new Object[] { new AtomicReference<>(t) });
                 yield "unprotected PrintWriter::format";
+            }
+            case 32 -> {
+                Object[] args = { null, "old" };
+                args[0] = new Object() {
+                    public String toString() { args[1] = t; return ""; }
+                };
+                new Formatter(destination).format("%s%S", args);
+                yield "late Thread bypassed Formatter";
+            }
+            case 33 -> {
+                Object[] args = { null, "old" };
+                args[0] = new Object() {
+                    public String toString() { args[1] = t; return ""; }
+                };
+                new MessageFormat("{0}{1}").format(args, buffer, null);
+                yield "late Thread bypassed MessageFormat";
+            }
+            case 34 -> {
+                MessageFormat message = new MessageFormat("{0}");
+                message.setFormat(0, new java.text.Format() {
+                    public StringBuffer format(Object arg, StringBuffer out, java.text.FieldPosition pos) {
+                        throw new AssertionError("unsupported subformat executed");
+                    }
+                    public Object parseObject(String source, java.text.ParsePosition pos) { return null; }
+                    public Object clone() { throw new AssertionError("speculative clone"); }
+                });
+                message.format(new Object[] { t }, buffer, null);
+                yield "uncounted subformat";
             }
             default -> throw new IllegalArgumentException("bad case " + which);
         };
@@ -622,9 +716,14 @@ public final class Stage1Probe {
         check(unnamedRefused && Counted.total() == cBeforeUnnamed + 1, "unnamed getName must count and refuse");
 
         long beforeControls = Counted.total();
+        String parity = (String) mod.getMethod("formattingParity").invoke(null);
+        check("one-two|prefix=prefix=|start first:start first:|java.lang.StringBuilder".equals(parity),
+                "formatting diverged from JDK 25: " + parity);
+        check((boolean) mod.getMethod("liveArguments").invoke(null) && Counted.total() == beforeControls,
+                "live formatter arguments, typed exceptions and buffer aliases must stay exact");
         check((boolean) mod.getMethod("controls").invoke(null) && Counted.total() == beforeControls,
                 "special dispatch, ignored arguments, custom conversions and overrides must stay exact");
-        checkStringCases(mod, 32);
+        checkStringCases(mod, 35);
         check(((StringBuilder) mod.getField("destination").get(null)).isEmpty(), "builder leaked thread text");
         check(((StringBuffer) mod.getField("buffer").get(null)).isEmpty(), "buffer leaked thread text");
         if (Boolean.getBoolean("decaf.test.mixin.service")) {

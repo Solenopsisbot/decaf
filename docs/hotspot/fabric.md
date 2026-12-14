@@ -300,6 +300,11 @@ Every channel that could hand a mod a host path for a mod jar:
 The thread string guards inspect at most 64 arguments in a guarded formatter array.
 Larger arrays count and refuse before formatting. This limit also applies when the
 format string would only have used a few arguments.
+For a mutable `MessageFormat` destination and a nonempty argument array,
+the guard also counts and refuses subclasses, explicit subformats and patterns
+with more than 64 format elements. Default conversions read each argument when
+the JDK appends it, so earlier callbacks see the current destination and can
+change a later argument.
 
 The built-ins stay counted:
 - `java`: the real loader's root is the `java.home` directory, a host path that would be honest only if Decaf's sandbox JVM
