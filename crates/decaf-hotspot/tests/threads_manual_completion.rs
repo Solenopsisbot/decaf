@@ -34,7 +34,7 @@ public final class ManualCompletion {
         return 7;
     }
 
-    static <T> void force(CompletableFuture<T> stage, String kind, T value) {
+    static <T> void completeOnce(CompletableFuture<T> stage, String kind, T value) {
         boolean won = switch (kind) {
             case "value" -> stage.complete(value);
             case "failure" -> stage.completeExceptionally(failure);
@@ -42,6 +42,10 @@ public final class ManualCompletion {
             default -> throw new AssertionError(kind);
         };
         check(won && stage.isDone(), "external completion lost");
+    }
+
+    static <T> void force(CompletableFuture<T> stage, String kind, T value) {
+        completeOnce(stage, kind, value);
         check(!stage.complete(value) && !stage.completeExceptionally(failure), "second winner");
         check(stage.cancel(false) == kind.equals("cancel"), "cancel result");
     }
@@ -170,6 +174,137 @@ public final class ManualCompletion {
         }
     }
 
+    // The JDK 25 winner can be inside one synchronous callback while a losing
+    // writer drains a sibling. Sample before releasing the callback to avoid a cycle.
+    static void help(String kind) throws Exception {
+        boolean manual = kind.equals("supplier");
+        var pool = ModThreads.newSupervisedPoolForTest(
+                1, 1, 60, TimeUnit.SECONDS, null, Executors.defaultThreadFactory(), null, owner);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch run = new CountDownLatch(1);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger callbacks = new AtomicInteger();
+        CompletableFuture<Integer> f = ModThreads.supplyAsyncForTest(() -> {
+            started.countDown();
+            await(run);
+            return work();
+        }, pool, owner);
+        await(started);
+        CompletableFuture<Void> all = ModThreads.allOfForTest(f);
+        CompletableFuture<Void> action = ModThreads.thenAcceptForTest(f, value -> {
+            callbacks.incrementAndGet();
+            entered.countDown();
+            await(release);
+            Boundary.logRaised("callback");
+        }, owner);
+        long c = Counted.total();
+        int r = Boundary.refusalCount();
+        boolean helped;
+        Thread writer = null;
+        AtomicBoolean won = new AtomicBoolean();
+        try {
+            if (manual) {
+                writer = ModThreads.startForTest(() -> won.set(f.complete(99)), "writer", owner);
+            } else {
+                run.countDown();
+            }
+            await(entered);
+            if (manual) {
+                run.countDown();
+                pool.submit(() -> {}).get(4, TimeUnit.SECONDS);
+            } else {
+                boolean replaced = switch (kind) {
+                    case "value" -> f.complete(99);
+                    case "failure" -> f.completeExceptionally(failure);
+                    case "cancel" -> f.cancel(false);
+                    default -> throw new AssertionError(kind);
+                };
+                check(!replaced, "loser replaced winner");
+            }
+            helped = all.isDone();
+            if (helped) ModThreads.cfJoinForTest(all);
+        } finally {
+            run.countDown();
+            release.countDown();
+        }
+        if (manual) {
+            ModThreads.joinForTest(writer);
+            check(won.get(), "manual writer lost");
+        }
+        ModThreads.cfJoinForTest(all);
+        check(Counted.total() == c + (manual ? 0 : 1)
+                && Boundary.refusalCount() == r + (manual ? 0 : 1), "aggregate imported wrong effects");
+        if (!manual) check("body".equals(Boundary.refusalAt(r)), "body diagnostic");
+        ModThreads.cfJoinForTest(action);
+        observe(f, "value", manual ? 99 : 7);
+        check(callbacks.get() == 1 && Counted.total() == c + (manual ? 0 : 1)
+                && Boundary.refusalCount() == r + (manual ? 1 : 2)
+                && "callback".equals(Boundary.refusalAt(r + (manual ? 0 : 1))), "callback effects");
+        check(helped, "losing " + kind + " left aggregate pending");
+    }
+
+    static void formatting(String shape, String kind) throws Exception {
+        AtomicReference<Runnable> held = new AtomicReference<>();
+        AtomicInteger calls = new AtomicInteger();
+        AtomicInteger formats = new AtomicInteger();
+        AtomicBoolean armed = new AtomicBoolean(true);
+        RuntimeException upstreamFailure = new RuntimeException() {
+            @Override public String toString() {
+                if (armed.get()) {
+                    formats.incrementAndGet();
+                    Boundary.logRaised("unexpected formatting");
+                }
+                return "upstream";
+            }
+        };
+        CompletableFuture<Integer> input = ModThreads.supplyAsyncForTest(
+                calls::incrementAndGet, held::set, owner);
+        CompletableFuture<?> target;
+        if (shape.equals("apply")) {
+            var apply = ModThreads.thenApplyForTest(input, v -> calls.incrementAndGet(), owner);
+            completeOnce(apply, kind, 99);
+            target = apply;
+        } else {
+            CompletableFuture<Void> other = shape.equals("accept")
+                    ? ModThreads.thenAcceptForTest(input, v -> calls.incrementAndGet(), owner)
+                    : ModThreads.allOfForTest(input);
+            completeOnce(other, kind, null);
+            target = other;
+        }
+        long c = Counted.total();
+        int r = Boundary.refusalCount();
+        check(input.completeExceptionally(upstreamFailure), "upstream lost");
+        // get/join themselves can call Throwable.toString. Sample before either.
+        armed.set(false);
+        int formatted = formats.get();
+        held.get().run();
+        observe(target, kind, shape.equals("apply") ? 99 : null);
+        try {
+            ModThreads.getForTest(input);
+            throw new AssertionError("missing input exception");
+        } catch (ExecutionException expected) {
+            check(expected.getCause() == upstreamFailure, "input cause changed");
+        }
+        check(calls.get() == 0, "skipped body executed");
+        check(formatted == 0 && Boundary.refusalCount() == r && Counted.total() == c,
+                shape + "/" + kind + " formatted a late failure " + formatted + " times");
+    }
+
+    static void pendingChain() {
+        AtomicReference<Runnable> held = new AtomicReference<>();
+        CompletableFuture<Integer> first = ModThreads.supplyAsyncForTest(
+                ManualCompletion::work, held::set, owner);
+        CompletableFuture<?> last = first;
+        for (int i = 0; i < 4096; i++) last = ModThreads.allOfForTest(last);
+        held.get().run();
+        check(last.isDone(), "pending chain stopped before the last relay");
+        ModThreads.cfJoinForTest(last);
+        check(ModThreads.resultNowForTest(first) == 7 && Counted.total() == 1
+                && Boundary.refusalCount() == 1 && "body".equals(Boundary.refusalAt(0)),
+                "pending chain lost or duplicated leaf");
+    }
+
     public static String run(String scenario) throws Exception {
         ModThreads.pushDispatchOrigin("manual", "main");
         try {
@@ -178,7 +313,13 @@ public final class ManualCompletion {
                 return "controls";
             }
             String[] parts = scenario.split("-");
-            return external(parts[0], parts[1], parts[2]);
+            switch (parts[0]) {
+                case "help" -> help(parts[1]);
+                case "format" -> formatting(parts[1], parts[2]);
+                case "chain" -> pendingChain();
+                default -> { return external(parts[0], parts[1], parts[2]); }
+            }
+            return scenario;
         } finally {
             ModThreads.popDispatchOrigin();
         }
@@ -203,6 +344,14 @@ fn manual_completion_does_not_join_the_body_or_its_inputs() {
             }
         }
     }
+    for kind in ["value", "failure", "cancel"] {
+        cases.push(format!("help-{kind}"));
+        for shape in ["apply", "accept", "all"] {
+            cases.push(format!("format-{shape}-{kind}"));
+        }
+    }
+    cases.push("help-supplier".into());
+    cases.push("chain".into());
     let mut failures = Vec::new();
     for case in cases {
         let status = Command::new("timeout")
@@ -214,6 +363,7 @@ fn manual_completion_does_not_join_the_body_or_its_inputs() {
             .status()
             .unwrap();
         if !status.success() {
+            eprintln!("{case} child {status}");
             failures.push(case);
         }
     }
@@ -262,21 +412,19 @@ fn exercise(case: &str) {
                 "{case} window={window} host={host} missing={missing} reason={reason:?} reuse={}",
                 reuse.is_ok()
             );
-            let clean = case == "controls";
-            let aggregate = case.starts_with("all-");
-            assert_eq!(
-                window,
-                if clean {
-                    "controls"
-                } else if aggregate {
-                    "0/0/1/false"
-                } else {
-                    "0/0/0/false"
-                }
-            );
-            // Controls have two body counts, two registrations and one unobserved poll.
-            // The missing-join cases charge the body, the missing join and any input poll.
-            let expected = if clean { 5 } else { 2 + usize::from(aggregate) };
+            // Clean cases also prove immediate same-attachment reuse. A losing
+            // running supplier still incurs its body count and missing join.
+            let (clean, expected, expected_window) = match case {
+                "controls" => (true, 5, case),
+                "chain" => (true, 1, case),
+                "help-supplier" => (false, 3, case),
+                _ if case.starts_with("help-") => (true, 2, case),
+                _ if case.starts_with("format-all-") => (true, 0, case),
+                _ if case.starts_with("format-") => (true, 1, case),
+                _ if case.starts_with("all-") => (false, 3, "0/0/1/false"),
+                _ => (false, 2, "0/0/0/false"),
+            };
+            assert_eq!(window, expected_window);
             assert_eq!((host, refusals, outside), (expected, 0, 0));
             assert_eq!(missing, usize::from(!clean), "{entries:?}");
             assert_eq!(reason.is_none(), clean);

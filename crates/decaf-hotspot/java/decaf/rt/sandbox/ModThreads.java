@@ -1802,23 +1802,54 @@ public final class ModThreads {
         private final TrackedTask task;
         private final AtomicReference<Result<T>> winner = new AtomicReference<>();
 
-        SupervisedFuture(TrackedTask task) {
+        // Only a derived stage has a private JDK destination to retire.
+        private volatile CompletableFuture<?> dependent;
+
+        SupervisedFuture(TrackedTask task, CompletableFuture<?> dependent) {
             this.task = task;
+            this.dependent = dependent;
         }
 
         private boolean publish(Result<T> offered) {
-            if (isDone()) return false;
             Result<T> prior = winner.compareAndExchange(null, offered);
-            Result<T> result = prior == null ? offered : prior;
-            // A racing loser can help publish the same result. Never hold a lock
-            // across super.complete, which can synchronously run user callbacks.
+            publishWinner(prior == null ? offered : prior);
+            return prior == null;
+        }
+
+        private void publishWinner(Result<T> result) {
+            // Even a late loser must call through: JDK postComplete can drain
+            // siblings while the winning thread runs a synchronous callback.
+            // Never hold a lock across either completion.
             if (result.external) {
                 task.externallyCompleted = true;
                 task.skipIfPending();
+                CompletableFuture<?> pending = dependent;
+                if (pending != null && task.body.get() == Body.SKIPPED) {
+                    // Retire the private destination before exposing the manual
+                    // result. Otherwise exceptional propagation can still invoke
+                    // Throwable.toString even though the user function is skipped.
+                    pending.complete(null);
+                }
             }
             if (result.failure == null) super.complete(result.value);
             else super.completeExceptionally(result.failure);
-            return prior == null;
+        }
+
+        private T relay(T value, Throwable failure) {
+            dependent = null; // the private destination has already completed
+            Result<T> prior = winner.compareAndExchange(null, new Result<>(value, failure, false));
+            if (prior != null) {
+                // Includes re-entry from retiring a pending destination. Publish
+                // the manual result first so the JDK relay cannot overwrite it.
+                publishWinner(prior);
+                return null;
+            }
+            if (failure == null) return value;
+            if (failure instanceof CompletionException wrapped) throw wrapped;
+            // Preserve a raw exception from an unusual CompletionStage without
+            // asking handle to wrap it (which would call user formatting code).
+            super.completeExceptionally(failure);
+            return null;
         }
 
         @Override public boolean complete(T value) {
@@ -1849,10 +1880,29 @@ public final class ModThreads {
     }
 
     private static <T> CompletableFuture<T> exposeStage(CompletableFuture<T> source, TrackedTask task) {
-        SupervisedFuture<T> visible = new SupervisedFuture<>(task);
+        if (!task.observesUpstreams) {
+            // A supplier is the root of its own drain. Its eventual return must
+            // still help an earlier manual winner, even if the body lost.
+            SupervisedFuture<T> visible = new SupervisedFuture<>(task, null);
+            registerFutureTask(visible, task);
+            source.whenComplete((value, failure) ->
+                    visible.publish(new SupervisedFuture.Result<>(value, failure, false)));
+            return visible;
+        }
+
+        // Use the JDK's iterative thenCompose relay for derived stages. Calling
+        // complete from whenComplete once per link would recurse down a pending
+        // chain. The one-shot factory supplies our visible destination and lets
+        // us register it before attaching the private result, even if already done.
+        var link = new CompletableFuture<SupervisedFuture<T>>() {
+            @Override public <U> CompletableFuture<U> newIncompleteFuture() {
+                return new SupervisedFuture<>(task, source);
+            }
+        };
+        SupervisedFuture<T> visible = (SupervisedFuture<T>) link.<T>thenCompose(
+                target -> source.handle(target::relay));
         registerFutureTask(visible, task);
-        source.whenComplete((value, failure) ->
-                visible.publish(new SupervisedFuture.Result<>(value, failure, false)));
+        link.complete(visible);
         return visible;
     }
 
