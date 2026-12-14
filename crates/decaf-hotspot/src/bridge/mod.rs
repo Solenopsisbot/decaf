@@ -296,30 +296,71 @@ fn reset_java_handles() {
     }
 }
 
-fn sync_dispatch_thread(bind: bool) {
+/// Tell Java the session's dispatch thread (`Bridge.bindDispatchThread`, which also names it,
+/// M23) or that the session closed (`Bridge.clearDispatchThread`, which restores the name).
+///
+/// A Java exception the caller left pending is the caller's: it is taken, the call runs, and
+/// it is thrown again, so neither the bind nor the restore is skipped (m1/m4 of the Stage 0
+/// follow-up review; S0-m3 had skipped both, which opened a session with the thread still
+/// named `"Thread-N"` and `Bridge.dispatchThread` null). `Err` when the Java call itself
+/// failed: [`install`] then poisons the session rather than run it half-bound. No VM bridge
+/// registered (unit tests that never start Java) is `Ok`.
+fn sync_dispatch_thread(bind: bool) -> Result<(), String> {
     let vm = BRIDGE_VM.lock().unwrap_or_else(|e| e.into_inner());
     let Some(vm) = vm.as_ref() else {
-        return;
+        return Ok(());
     };
     let method = if bind {
         "bindDispatchThread"
     } else {
         "clearDispatchThread"
     };
-    if let Ok(mut env) = vm.get_env() {
-        // S0-m3: never make JNI calls or clear a caller's exception while one is pending.
-        if env.exception_check().unwrap_or(true) {
-            return;
-        }
-        if let Ok(bridge_cls) = env.find_class("decaf/rt/Bridge") {
-            let _ = env.call_static_method(&bridge_cls, method, "()V", &[]);
-            let _ = env.delete_local_ref(bridge_cls);
-        }
-        if env.exception_check().unwrap_or(false) {
+    let mut env = vm
+        .get_env()
+        .map_err(|e| format!("Bridge.{method}: thread not attached: {e}"))?;
+    let pending = match env.exception_occurred() {
+        Ok(thrown) if !thrown.is_null() => {
             let _ = env.exception_clear();
+            Some(thrown)
         }
+        _ => None,
+    };
+    let called = match env.find_class("decaf/rt/Bridge") {
+        Ok(bridge_cls) => {
+            let called = env.call_static_method(&bridge_cls, method, "()V", &[]);
+            let _ = env.delete_local_ref(bridge_cls);
+            called.map(|_| ())
+        }
+        Err(e) => Err(e),
+    };
+    let threw = env.exception_check().unwrap_or(true);
+    if threw {
+        let _ = env.exception_clear();
+    }
+    if let Some(thrown) = pending {
+        let _ = env.throw(thrown);
+    }
+    match called {
+        Ok(()) if !threw => Ok(()),
+        Ok(()) => Err(format!("Bridge.{method} threw")),
+        Err(e) => Err(format!("Bridge.{method}: {e}")),
     }
 }
+
+/// [`sync_dispatch_thread`]`(false)` at close. A failure there can only leave the thread's
+/// Java name unrestored (the session is already closing), so it is reported, not raised.
+fn clear_dispatch_thread() {
+    if let Err(why) = sync_dispatch_thread(false) {
+        eprintln!("decaf: {why}");
+    }
+}
+
+/// The poison reason of a session whose dispatch thread could not be bound (m1).
+const DISPATCH_BIND_FAILED: &str =
+    "decaf: the dispatch thread could not be bound at session open; bridge session poisoned";
+/// The poison reason of a session whose model session was lost mid-launch (m5).
+const MODEL_SESSION_LOST: &str =
+    "decaf: model session lost (failed reopen or collection point); bridge session poisoned";
 
 /// The session lock.
 ///
@@ -688,7 +729,15 @@ pub fn install(state: State) -> Installation {
     THREAD_COUNTED_CALLS.set((session_id, 0));
     *STATE.lock().as_mut() = Some(state);
     LIFECYCLE.store(ACTIVE, Ordering::Release);
-    sync_dispatch_thread(true);
+    if let Err(why) = sync_dispatch_thread(true) {
+        // m1: never run a session whose thread name and admission Java does not know. Every
+        // later native refuses and counts, and the poison count keeps the verdict unclean.
+        eprintln!("decaf: {why}");
+        if let Some(state) = STATE.lock().as_mut() {
+            state.mark_poisoned(DISPATCH_BIND_FAILED);
+            state.record_poison_count(DISPATCH_BIND_FAILED);
+        }
+    }
     Installation {
         _owner: std::marker::PhantomData,
     }
@@ -700,7 +749,7 @@ impl Drop for Installation {
         // here as well as on `install` so sessions opened without `scope` never leak
         // stale `Bridge.IDS` entries into the next session; `scope` joins the reaper.
         LIFECYCLE.store(STARTING_OR_CLOSING, Ordering::Release);
-        sync_dispatch_thread(false);
+        clear_dispatch_thread();
         FAST_ROUTES
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -863,7 +912,14 @@ fn with_active_state_uncounted<R>(
         Some(state) => {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *state))) {
                 Ok(answer) => answer,
-                Err(payload) => Err(state.poison(payload)),
+                Err(payload) => {
+                    // m6: the poison count is a counted call, so this thread's window
+                    // (`Counted.total()`) sees it, as with_active_state's panic path does.
+                    let session_id = state.session_id;
+                    let fail = state.poison(payload);
+                    record_thread_counted(&state.ledger, session_id, 1);
+                    Err(fail)
+                }
             }
         }
         None => Err(Fail::Inactive),
@@ -887,6 +943,19 @@ fn with_active_state<R>(f: impl FnOnce(&mut State) -> Result<R, Fail>) -> Result
     match state.as_mut() {
         Some(state) => {
             let session_id = state.session_id;
+            // m5 (Stage 0 follow-up review): with the model session gone (a failed reopen or
+            // collection point), refuse up front under the poisoned-later key instead of
+            // panicking inside the guard on every call (which counted each one as a fresh
+            // panic and printed a panic message per native).
+            if state.backend.session.is_none() {
+                state.mark_poisoned(MODEL_SESSION_LOST);
+                let fail = match state.refuse_if_poisoned() {
+                    Err(fail) => fail,
+                    Ok(()) => Fail::Poisoned(MODEL_SESSION_LOST.to_owned()),
+                };
+                record_thread_counted(&state.ledger, session_id, 1);
+                return Err(fail);
+            }
             let mut before = None;
             let (result, delta) =
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -997,12 +1066,12 @@ pub fn close_with_host<R>(read: impl FnOnce(&mut State) -> R) -> Result<(R, StdH
     if let Some(why) = &state.poisoned {
         let why = why.clone();
         drop(guard);
-        sync_dispatch_thread(false);
+        clear_dispatch_thread();
         return Err(format!("bridge session poisoned: {why}"));
     }
     let session = state.backend.session.take().ok_or("no model session")?;
     drop(guard);
-    sync_dispatch_thread(false);
+    clear_dispatch_thread();
     let host = session
         .finish()
         .map_err(|e| format!("model session did not store its last state: {e}"))?;
@@ -6899,7 +6968,7 @@ pub fn scope<'l, T>(
         .unwrap_or(false)
         .then(|| crate::java_error(env));
     // S0-m3: clear Java's dispatch-thread cache only after capturing any pending exception.
-    sync_dispatch_thread(false);
+    clear_dispatch_thread();
     if let Ok(carriers) = env.find_class("decaf/rt/Carriers") {
         let _ = env.call_static_method(&carriers, "reset", "()V", &[]);
         let _ = env.delete_local_ref(carriers);

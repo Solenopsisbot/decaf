@@ -103,6 +103,10 @@ Dedicated-server role, one root jar per process, three fresh processes per runti
 
 On the client role, Sodium Extra is hollow on both runtimes with 2 / 1 counted. More Culling is partial / refused with 25 / 1 counted. HotSpot needs the external AutoConfig `ConfigSerializer` class at constructor linkage. Both client comparisons have zero registrations. Linked runs and these client runs are additional to the 30-row totals.
 
+## Known gaps
+
+- **Thread names.** Real FML runs construction and the parallel lifecycle events on `modloading-worker-<index>` ForkJoin workers (or `modloading-sync-worker`), and which worker a listener sees depends on timing. Decaf runs them all on its dispatch thread, so a mod's `Thread#getName()` on that thread is counted on every NeoForge kind (`Bridge.dispatchNameCounted`, fail-closed: only a Fabric server launch marks the name exact). No NeoForge row reaches mod code today, since the shims are pinned stale, so this is latent until they are regenerated.
+
 ## Reproduction
 
 Use the debug binaries from the root and standalone workspaces. Generate facts against the 26.3 server jar, NeoForge 26.3.0.101 universal, FML loader 12.0.12, bus 8.0.5 and mergetool 2.0.7 API. The census for this measurement included the table's jars, nested JarJar libraries, and the spike reference/input jars (Collective 8.88, Runes, Carry On, and the two Veinminer jars). It produced 3,620 shim types and 4,274 generated classes. The facts file has SHA-256 `e585e4fc026bf827d7854d32bcffe96f3df1d4dec426b64b07ca67560d50b32f`. The ten oracle versions were available in the shared NeoForge facts oracle cache after the original scratch worktree disappeared. The library class path came from the spike's `libs.tgz`. JarJar dependencies inside the modpack must be included in the census even when they live below `META-INF/jarjar/`.

@@ -158,8 +158,9 @@ final class Policy {
             case "java/lang/Thread" -> switch (name) {
                 case "start", "sleep", "join", "yield", "onSpinWait", "interrupt", "interrupted", "setPriority", "activeCount",
                         "setContextClassLoader", "setDefaultUncaughtExceptionHandler" -> Action.COUNT;
-                case "setName" -> Action.MODEL;
-                case "<init>", "currentThread", "getName", "getId", "threadId", "setDaemon",
+                // getName: B1/M1, see Models (the dispatch thread's name counts unless exact).
+                case "setName", "getName" -> Action.MODEL;
+                case "<init>", "currentThread", "getId", "threadId", "setDaemon",
                         "isDaemon", "getContextClassLoader", "getStackTrace", "run", "isInterrupted", "isAlive",
                         "holdsLock" -> Action.PASS;
                 default -> Action.COUNT;

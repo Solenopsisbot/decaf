@@ -1578,6 +1578,86 @@ public class Main {{
     );
 }
 
+/// B1/M1 of the Stage 0 follow-up review: the dispatch thread is named `"main"` at session
+/// open, which is what Fabric Loader 0.20.1 answers through every phase of a server-role launch.
+/// On a client-role launch MC 26.3's `Main.main` renames the thread `"Render thread"` before
+/// `new Minecraft(...)`, where Fabric runs the `main` and `client` entrypoints, so there a mod's
+/// read counts (a `String` has no placeholder: it refuses at return), directly and through
+/// reflection; a method handle on it is refused. Reverting the count in `Models` makes the
+/// client launch read clean.
+#[test]
+fn the_dispatch_thread_name_is_exact_on_a_server_launch_and_counted_on_a_client_launch() {
+    let work = work("thread-name-fixture");
+    let rt = runtime(&work);
+    let main = write(
+        &work.0.join("n/Name.java"),
+        r#"package n;
+public class Name {
+    public static Object kept;
+    public static void direct() {
+        String name = Thread.currentThread().getName();
+        if (!"main".equals(name)) throw new AssertionError("name " + name);
+    }
+    public static void reflective() {
+        try {
+            kept = Thread.class.getMethod("getName").invoke(Thread.currentThread());
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+    public static void handle() {
+        try {
+            kept = java.lang.invoke.MethodHandles.lookup().findVirtual(Thread.class, "getName",
+                    java.lang.invoke.MethodType.methodType(String.class)).invoke(Thread.currentThread());
+        } catch (Throwable e) {
+            throw new RuntimeException(e);
+        }
+    }
+}"#,
+    );
+    javac(&["--release", "25"], &[main], &rt.fixture);
+    let mod_jar = |file: &str, entry: &str| {
+        let path = work.0.join(file);
+        fs::write(
+            &path,
+            jar(
+                json!({"schemaVersion":1,"id":"namer","version":"1","entrypoints":{"main":[entry]}}),
+                vec![("n/Name.class", class(&rt.fixture, "n/Name.class"))],
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let get_name = "java/lang/Thread#getName()Ljava/lang/String;";
+
+    let direct = mod_jar("direct.jar", "n.Name::direct");
+    let server = launch(&rt, &[&direct], "main", true);
+    assert_eq!(server["verdict"], "ran-clean", "{server}");
+    assert_eq!(server["counted_calls"], json!({}), "{server}");
+
+    let client = launch(&rt, &[&direct], "main-client", true);
+    assert_ne!(client["verdict"], "ran-clean", "{client}");
+    assert_eq!(client["counted_calls"][get_name], 1, "{client}");
+
+    // Reflection reaches the same member: a non-PASS member's reflective call counts.
+    let reflective = mod_jar("reflective.jar", "n.Name::reflective");
+    let client = launch(&rt, &[&reflective], "main-client", true);
+    assert_ne!(client["verdict"], "ran-clean", "{client}");
+    assert!(
+        client["counted_calls"]
+            .as_object()
+            .is_some_and(|calls| calls
+                .keys()
+                .any(|k| k.starts_with("java/lang/reflect/Method#invoke"))),
+        "{client}"
+    );
+
+    // A method handle on a non-PASS member is refused at lookup.
+    let handle = mod_jar("handle.jar", "n.Name::handle");
+    let client = launch(&rt, &[&handle], "main-client", true);
+    assert_ne!(client["verdict"], "ran-clean", "{client}");
+}
+
 /// `ScheduledThreadPoolExecutor` policy flag getters/setters pass on the exact JDK class (0
 /// counts); mod subclasses stay counted, and task scheduling (`schedule`) stays counted.
 #[test]

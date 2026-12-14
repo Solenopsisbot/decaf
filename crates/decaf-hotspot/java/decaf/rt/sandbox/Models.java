@@ -114,6 +114,18 @@ final class Models {
         if (owner.equals("java/util/UUID")) {
             return java.util.UUID.fromString((String) Boundary.model(owner, name, desc, new String[0]));
         }
+        if (owner.equals("java/lang/Thread") && name.equals("getName")) {
+            // B1/M1 (Stage 0 follow-up review): the dispatch thread's "main" is exact only on a
+            // Fabric server-role launch (Bridge.dispatchNameExact); elsewhere real Java answers
+            // a phase-dependent name ("Render thread" on a client, modloading-worker-N on
+            // NeoForge), so the read counts. A String has no placeholder: the counted call
+            // refuses at return. Every other thread's name is answered as before.
+            Thread thread = (Thread) args[0];
+            if (decaf.rt.Bridge.dispatchNameCounted(thread)) {
+                return Boundary.counted(owner, name, desc, String.class);
+            }
+            return thread.getName();
+        }
         if (owner.equals("java/lang/Thread")) {
             Thread thread = (Thread) args[0];
             if (thread.getState() == Thread.State.NEW) thread.setName((String) args[1]);

@@ -67,6 +67,8 @@ public final class Entrypoints {
             declarations[i] = new Declaration(rows[n], rows[n + 1], rows[n + 2], rows[n + 3], rows[n + 4], rows[n + 5]);
         }
         Driver.resetDispatchThread();
+        // B1: say the side before Mixin selection runs any mod code (Bridge.dispatchNameExact).
+        decaf.rt.Bridge.setDispatchSide(side);
         resetLaunchState();
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
                 pluginCounted, side, mixinRows);

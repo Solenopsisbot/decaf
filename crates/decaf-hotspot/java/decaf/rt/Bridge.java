@@ -160,6 +160,26 @@ public final class Bridge {
     private static volatile Thread dispatchThread;
     /** Saved Java name of {@link #dispatchThread} before session open (M23), restored at close. */
     private static volatile String savedDispatchName;
+    /**
+     * Whether {@code "main"}, the name {@link #bindDispatchThread} gives the dispatch thread, is
+     * what real Java answers for every phase of this launch (B1, M1 of the Stage 0 follow-up
+     * review). Only a Fabric server-role launch earns it ({@link #setDispatchSide}): Fabric
+     * Loader 0.20.1 keeps the primordial {@code "main"} thread through Mixin selection,
+     * preLaunch, and the {@code main} and {@code server} entrypoints. Everything else answers a
+     * different, phase-dependent name, so the dispatch thread's {@code getName()} counts there:
+     * <ul>
+     *   <li>a client-role launch: MC 26.3's {@code net.minecraft.client.main.Main.main} calls
+     *       {@code setName("Render thread")} just before {@code new Minecraft(...)}, inside which
+     *       Fabric runs the {@code main} and {@code client} entrypoints (Mixin selection and
+     *       preLaunch still see {@code "main"});</li>
+     *   <li>NeoForge: FML runs mod construction and the parallel lifecycle events on
+     *       {@code modloading-worker-N} threads of a {@code ForkJoinPool}, so which name a mod
+     *       sees depends on timing;</li>
+     *   <li>anything that opens a session without saying its side (fail closed).</li>
+     * </ul>
+     * Reset to false at every bind and clear.
+     */
+    private static volatile boolean dispatchNameExact;
     /** Monotonic table epoch bumped by {@link #resetHandles} and {@link #shutdown}. */
     private static volatile long tableEpoch;
 
@@ -178,6 +198,24 @@ public final class Bridge {
         if (!"main".equals(cur.getName())) {
             cur.setName("main");
         }
+        dispatchNameExact = false;
+    }
+
+    /**
+     * Fabric launches say their side before any mod code runs ({@code Entrypoints.open}, ahead
+     * of Mixin selection): {@code "SERVER"} makes the dispatch thread's {@code "main"} exact,
+     * anything else leaves it counted. See {@link #dispatchNameExact}.
+     */
+    public static void setDispatchSide(String side) {
+        dispatchNameExact = "SERVER".equals(side) && Thread.currentThread() == dispatchThread;
+    }
+
+    /**
+     * Whether {@code thread} is the active session's dispatch thread with a name that is not
+     * exact for this launch, so a mod's {@code getName()} on it must count.
+     */
+    public static boolean dispatchNameCounted(Thread thread) {
+        return thread != null && thread == dispatchThread && !dispatchNameExact;
     }
 
     /** Called by Rust on session close / drop; restores the dispatch thread's actual previous name. */
@@ -186,6 +224,7 @@ public final class Bridge {
         String saved = savedDispatchName;
         dispatchThread = null;
         savedDispatchName = null;
+        dispatchNameExact = false;
         if (prev != null && saved != null && Thread.currentThread() == prev && !saved.equals(prev.getName())) {
             prev.setName(saved);
         }

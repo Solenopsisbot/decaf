@@ -19,9 +19,13 @@
 //!    S0-M1) produces counted `decaf.rt.Refused`s on `Counted.total()`, `Boundary.refusalCount()`,
 //!    and subsequent model/count calls, never an uncounted `java.lang.InternalError`.
 //! 9. Dispatch-thread Java name (M23): `Vm::attach()` reattaches the thread as `"Thread-N"`,
-//!    session open sets it to `"main"` across all pre-server phases (Mixin selection, `preLaunch`,
-//!    `main`, `server`) with 0 counts, and session close restores the thread's actual previous
-//!    Java name (never hard-coding `"decaf-jvm"`).
+//!    session open sets it to `"main"`, and session close restores the thread's actual previous
+//!    Java name (never hard-coding `"decaf-jvm"`). A rewritten mod's `getName()` on the dispatch
+//!    thread counts until the launch says it is a Fabric server-role launch (B1/M1 of the Stage 0
+//!    follow-up review: a session that never says, as NeoForge, and a client-role one both count),
+//!    and is exact `"main"` with 0 counts after `Bridge.setDispatchSide("SERVER")`. The four reads
+//!    are four calls on the dispatch thread through `Driver.fabric`, not real launch phases (m2);
+//!    `tests/fabric_entrypoints.rs` reads the name from real server and client launches.
 //!
 //! One HotSpot VM per process, so the test runs itself in a child process.
 
@@ -246,17 +250,34 @@ public final class Stage0Probe {
     }
 
     /**
-     * 9c (M23). Load a rewritten mod jar and invoke each pre-server phase method (Mixin selection,
-     * preLaunch, main, server) through Driver.fabric, returning their observed Thread#getName().
+     * 9c (M23, B1, M1). Load a rewritten mod jar. Read the dispatch thread's name through it
+     * before any side is set (NeoForge never sets one) and on a client-role session: each read
+     * must refuse as a counted call. Then, on a server-role session, four calls through
+     * Driver.fabric must each see {@code "main"} exactly.
      */
     public static String modPhaseThreadNames(String modJarPath, String factsPath) throws Exception {
         Driver.open(new String[] { modJarPath }, factsPath);
-        String[] methods = { "onMixinSelect", "onPreLaunch", "onInitialize", "onInitializeServer" };
+        StringBuilder sb = new StringBuilder();
+        Class<?> mod = Driver.loader.loadClass("nameprobe.PhaseMod");
+        for (String side : new String[] { null, "CLIENT" }) {
+            if (side != null) Bridge.setDispatchSide(side);
+            String label = side == null ? "unset" : "client";
+            try {
+                Object name = mod.getMethod("readName").invoke(null);
+                sb.append(label).append("=exact:").append(name).append(',');
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                sb.append(label).append('=')
+                        .append(e.getCause() instanceof Refused ? "counted" : String.valueOf(e.getCause()))
+                        .append(',');
+            }
+        }
+        Bridge.setDispatchSide("SERVER");
+        String[] methods = { "call1", "call2", "call3", "call4" };
         for (String m : methods) {
             String err = Driver.fabric("nameprobe.PhaseMod", m);
             if (err != null) return "err:" + m + ":" + err;
         }
-        return (String) Driver.loader.loadClass("nameprobe.PhaseMod").getField("seen").get(null);
+        return sb.append(mod.getField("seen").get(null)).toString();
     }
 
     /**
@@ -394,10 +415,11 @@ fn build_name_probe_jar(work: &Path) -> PathBuf {
                      throw new AssertionError(phase + \" saw thread name: \" + name);\n\
                  }\n\
              }\n\
-             public void onMixinSelect() { record(\"mixin\"); }\n\
-             public void onPreLaunch() { record(\"preLaunch\"); }\n\
-             public void onInitialize() { record(\"main\"); }\n\
-             public void onInitializeServer() { record(\"server\"); }\n\
+             public static String readName() { return Thread.currentThread().getName(); }\n\
+             public void call1() { record(\"call1\"); }\n\
+             public void call2() { record(\"call2\"); }\n\
+             public void call3() { record(\"call3\"); }\n\
+             public void call4() { record(\"call4\"); }\n\
          }\n",
     )
     .unwrap();
@@ -559,11 +581,30 @@ fn threads_stage0_concurrency_hardening() {
         );
 
         let state = State::try_new(StdHost::with_counted_history(), Facts::default())?;
+        // m1/m4 (Stage 0 follow-up review): a Java exception the caller left pending at session
+        // open neither skips the bind (the "main" check below) nor is lost: it is still pending,
+        // the same object, after install.
+        env.throw_new("java/lang/IllegalStateException", "m1-pending")
+            .map_err(|e| e.to_string())?;
         let session = install(state);
+        let pending = env.exception_occurred().map_err(|e| e.to_string())?;
+        env.exception_clear().map_err(|e| e.to_string())?;
+        assert!(
+            !pending.is_null(),
+            "install must rethrow the caller's pending exception"
+        );
+        let pending_message = env
+            .call_method(&pending, "getMessage", "()Ljava/lang/String;", &[])
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        let pending_message: String = env
+            .get_string(&JString::from(pending_message))
+            .unwrap()
+            .into();
+        assert_eq!(pending_message, "m1-pending", "the caller's own exception");
 
-        // M23: immediately at session open and across all pre-server phases (Mixin selection,
-        // preLaunch, main, server), a rewritten mod reading Thread.currentThread().getName()
-        // must see "main" with 0 counts.
+        // M23: immediately at session open the dispatch thread is named "main". A rewritten
+        // mod's read counts until the side is SERVER (B1/M1), then is exact with 0 counts.
         let active_name = env
             .call_static_method(
                 "decaf/rt/Stage0Probe",
@@ -595,13 +636,13 @@ fn threads_stage0_concurrency_hardening() {
             .map_err(|_| crate::java_error(env))?;
         let phases_str: String = env.get_string(&JString::from(phases)).unwrap().into();
         assert_eq!(
-            phases_str, "mixin=main,preLaunch=main,main=main,server=main",
-            "mod reading Thread.currentThread().getName() across pre-server phases must get \"main\": {phases_str}"
+            phases_str, "unset=counted,client=counted,call1=main,call2=main,call3=main,call4=main",
+            "dispatch getName(): counted with no side and on a client, \"main\" on a server: {phases_str}"
         );
         assert_eq!(
             with(|s| s.unknown_count()),
-            counts_before_name_probe,
-            "Thread.currentThread().getName() on dispatch thread must be exact (0 counts)"
+            counts_before_name_probe + 2,
+            "exactly the unset and client getName() reads count; the server-role reads are exact"
         );
 
         // 1. Counted.total() from an un-admitted thread must be a counted Refused, never InternalError.
@@ -924,6 +965,14 @@ fn threads_stage0_concurrency_hardening() {
             assert!(
                 s.poisoned().is_some(),
                 "lost model session must poison the session"
+            );
+            // m5 (Stage 0 follow-up review): refused up front under its own reason, not as a
+            // panic inside the guard (which poisoned with the panic's payload instead).
+            assert!(
+                s.poisoned()
+                    .is_some_and(|why| why.contains("model session lost")),
+                "m5: a lost model session refuses under MODEL_SESSION_LOST, got {:?}",
+                s.poisoned()
             );
             assert!(
                 s.poison_count() >= 3,
