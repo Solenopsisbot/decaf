@@ -408,6 +408,8 @@ public final class ModThreads {
         /** Published in finally BEFORE returning to java.base (M8). */
         final AtomicReference<TaskOutcome> outcome = new AtomicReference<>();
         final AtomicReference<Body> body = new AtomicReference<>(Body.REGISTERED);
+        /** Published before the visible result. An external winner carries no body or parent edge. */
+        volatile boolean externallyCompleted;
         /** Terminal signal for the drain. No Stage 1 hook submits an opaque FutureTask. */
         final CountDownLatch epilogueDone = new CountDownLatch(1);
         /** Direct observers. Transitive and inherited permissions also live in the context set. */
@@ -430,6 +432,10 @@ public final class ModThreads {
             this.origin = origin;
             this.upstreams = upstreams == null ? List.of() : List.copyOf(upstreams);
             this.observesUpstreams = observesUpstreams;
+        }
+
+        void skipIfPending() {
+            if (body.compareAndSet(Body.REGISTERED, Body.SKIPPED)) epilogueDone.countDown();
         }
 
         void publishOutcome(TaskOutcome out) {
@@ -1686,6 +1692,71 @@ public final class ModThreads {
         return task;
     }
 
+    /**
+     * JDK AsyncSupply writes the result internally. Overriding complete on its own
+     * cannot distinguish its win from an external write, and whenComplete on the
+     * visible future can run after a waiter wakes. Race both paths here instead.
+     */
+    private static final class SupervisedFuture<T> extends CompletableFuture<T> {
+        private record Result<T>(T value, Throwable failure, boolean external) {}
+
+        private final TrackedTask task;
+        private final AtomicReference<Result<T>> winner = new AtomicReference<>();
+
+        SupervisedFuture(TrackedTask task) {
+            this.task = task;
+        }
+
+        private boolean publish(Result<T> offered) {
+            if (isDone()) return false;
+            Result<T> prior = winner.compareAndExchange(null, offered);
+            Result<T> result = prior == null ? offered : prior;
+            // A racing loser can help publish the same result. Never hold a lock
+            // across super.complete, which can synchronously run user callbacks.
+            if (result.external) {
+                task.externallyCompleted = true;
+                task.skipIfPending();
+            }
+            if (result.failure == null) super.complete(result.value);
+            else super.completeExceptionally(result.failure);
+            return prior == null;
+        }
+
+        @Override public boolean complete(T value) {
+            return publish(new Result<>(value, null, true));
+        }
+
+        @Override public boolean completeExceptionally(Throwable failure) {
+            return publish(new Result<>(null, java.util.Objects.requireNonNull(failure), true));
+        }
+
+        @Override public boolean cancel(boolean mayInterruptIfRunning) {
+            return completeExceptionally(new CancellationException()) || isCancelled();
+        }
+
+        // These JDK mutators bypass complete/completeExceptionally or replace a
+        // published winner. Neither operation is supported by the Stage 1 hooks.
+        @Override public CompletableFuture<T> completeAsync(Supplier<? extends T> fn, Executor executor) {
+            throw new UnsupportedOperationException("supervised completeAsync");
+        }
+
+        @Override public void obtrudeValue(T value) {
+            throw new UnsupportedOperationException("supervised obtrusion");
+        }
+
+        @Override public void obtrudeException(Throwable failure) {
+            throw new UnsupportedOperationException("supervised obtrusion");
+        }
+    }
+
+    private static <T> CompletableFuture<T> exposeStage(CompletableFuture<T> source, TrackedTask task) {
+        SupervisedFuture<T> visible = new SupervisedFuture<>(task);
+        registerFutureTask(visible, task);
+        source.whenComplete((value, failure) ->
+                visible.publish(new SupervisedFuture.Result<>(value, failure, false)));
+        return visible;
+    }
+
     private static void registerFutureTask(Object future, TrackedTask task) {
         if (future == null || task == null) return;
         synchronized (STATE_LOCK) {
@@ -1726,12 +1797,12 @@ public final class ModThreads {
                 Object[] raw = readThreadOutcomeNative(next.sessionId, next.rawThreadKey);
                 next.publishOutcome(new TaskOutcome(next.taskId, next.rawThreadKey, raw));
             }
-            // A terminal JDK future can have skipped the function entirely. Claim entry
-            // atomically against a racing invocation. Cancellation of a running body proves
-            // neither its completion nor an edge to any upstream, even on a later get.
-            if (next.body.compareAndSet(Body.REGISTERED, Body.SKIPPED)) next.epilogueDone.countDown();
+            // A terminal result always permits polling this future. Only natural
+            // completion joins a running function or observes its upstream stages.
+            next.skipIfPending();
             Body state = next.body.get();
-            if (state == Body.SKIPPED || (!edge.cancelled && state == Body.PUBLISHED)) {
+            boolean external = edge.cancelled || next.externallyCompleted;
+            if (state == Body.SKIPPED || (!external && state == Body.PUBLISHED)) {
                 TaskOutcome out = next.outcome.get();
                 if (out != null) {
                     merged.merge(next.sessionId, out);
@@ -1739,9 +1810,7 @@ public final class ModThreads {
                 }
                 next.completedObserved.set(true);
             }
-            if (edge.cancelled || !next.observesUpstreams) continue;
-            // A manually completed aggregate with pending inputs is not an all-of edge.
-            if (next.upstreams.stream().anyMatch(up -> !up.future.isDone())) continue;
+            if (external || !next.observesUpstreams) continue;
             for (int i = next.upstreams.size() - 1; i >= 0; i--) {
                 Upstream up = next.upstreams.get(i);
                 pending.push(new Edge(up.task, up.future.isCancelled()));
@@ -2226,8 +2295,7 @@ public final class ModThreads {
         try {
             CompletableFuture<T> cf = CompletableFuture.supplyAsync(
                     () -> supplyInTaskWindow(task, supplier), actual);
-            registerFutureTask(cf, task);
-            return cf;
+            return exposeStage(cf, task);
         } catch (RuntimeException | Error failure) {
             rollbackSubmission(task);
             throw failure;
@@ -2260,8 +2328,7 @@ public final class ModThreads {
                 origin, upTask == null ? List.of() : List.of(new Upstream(upstream, upTask)), true, true);
         CompletableFuture<U> dep = upstream.thenApply(
                 value -> supplyInTaskWindow(task, () -> fn.apply(value)));
-        registerFutureTask(dep, task);
-        return dep;
+        return exposeStage(dep, task);
     }
 
     /** {@code cf.thenAccept(action)} (non-async dependent) for Stage 1 tests (B8(c), M15). */
@@ -2277,8 +2344,7 @@ public final class ModThreads {
                 origin, upTask == null ? List.of() : List.of(new Upstream(upstream, upTask)), true, true);
         CompletableFuture<Void> dep = upstream.thenAccept(
                 value -> runInTaskWindow(task, () -> action.accept(value)));
-        registerFutureTask(dep, task);
-        return dep;
+        return exposeStage(dep, task);
     }
 
     /** {@code CompletableFuture.allOf(cfs)} for Stage 1 tests (m15: observes all upstreams). */
@@ -2291,8 +2357,7 @@ public final class ModThreads {
         }
         TrackedTask allTask = newTrackedTask(resolveOrigin(null), ups, true, false);
         CompletableFuture<Void> combined = CompletableFuture.allOf(cfs);
-        registerFutureTask(combined, allTask);
-        return combined;
+        return exposeStage(combined, allTask);
     }
 
     /** {@code CompletableFuture.anyOf(cfs)} for Stage 1 tests (m15/M22: counts, does NOT observe upstreams). */
