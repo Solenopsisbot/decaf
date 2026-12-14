@@ -62,6 +62,8 @@ pub(crate) struct ServerViews {
     // No explicit start in the standalone firing probes. Only those live probes
     // retain the old façade/ledger fallback.
     scope: Option<u64>,
+    // Even a failed open has its own server, but no verified live levels.
+    attempt: Option<u64>,
     managed: bool,
     epoch: Option<u64>,
     prior_epoch: Option<u64>,
@@ -206,12 +208,11 @@ impl StdHost {
         // Only this server's visits can prove clock facts. The current map
         // may contain a dimension for which no clock has ever been reported.
         self.levels.clear();
-        if self.server_views.managed {
-            // An interrupted dispatch can also leave the previous firing installed.
-            self.game_event = None;
-        }
+        // An interrupted or standalone dispatch can leave a firing installed.
+        self.game_event = None;
         *self.server_views = ServerViews {
             managed: true,
+            attempt: Some(scope.unwrap_or_else(serial)),
             scope,
             phase,
             prior_epoch: self.server_views.epoch.or(self.server_views.prior_epoch),
@@ -238,17 +239,71 @@ impl StdHost {
         self.server_views.revision
     }
 
-    /// Stamp a newly supplied game argument once, never rebind an old scope.
+    /// Stamp a new level, server or player-list argument once. The existing
+    /// embedder entry also handles server aliases returned by getServer().
     pub fn scope_server_level(&self, value: Value) -> Value {
-        if let Value::Host(h) = &value
-            && h.kind() == HostKind::GameLevel
-            && h.level_scope().is_none()
-            && let Some(id) = h.key().strip_prefix("game/level/")
-            && self.server_views.scope.is_some()
-        {
-            return self.view_level(id);
+        let Value::Host(h) = value else { return value };
+        if h.server_scope().is_none() {
+            let scope = match h.kind() {
+                HostKind::GameLevel if h.key().starts_with("game/level/") => {
+                    self.server_views.scope
+                }
+                HostKind::GameSingleton
+                    if matches!(h.key(), "game/server" | "game/player-list") =>
+                {
+                    self.server_views.attempt
+                }
+                _ => None,
+            };
+            if let Some(scope) = scope {
+                return Value::Host(h.in_server(scope));
+            }
         }
-        value
+        Value::Host(h)
+    }
+
+    /// Reject old scoped server and player-list values before looking up a
+    /// canonical JVM handle by key. Fresh arguments are stamped on admission.
+    pub fn stale_server(&self, receiver: &Value) -> bool {
+        matches!(receiver,Value::Host(h) if h.kind()==HostKind::GameSingleton
+            && matches!(h.key(),"game/server"|"game/player-list")
+            && h.server_scope()!=self.server_views.attempt)
+    }
+
+    /// A failed attempt has a server and a known side, but never established
+    /// world facts. Reject reads, even if a later firing supplies old data.
+    pub(crate) fn unavailable_server_read(&self, receiver: &Value, r: &MethodRef) -> bool {
+        if self.stale_server(receiver) {
+            return true;
+        }
+        if !self.failed_server_stopped() {
+            return false;
+        }
+        let Some(key) = crate::runtime::game_object::text(receiver) else {
+            return false;
+        };
+        match key.as_str() {
+            "game/server" => !matches!(
+                (r.name.as_str(), r.descriptor.as_str()),
+                (
+                    "isDedicatedServer" | "isSingleplayer" | "isSameThread",
+                    "()Z"
+                ) | ("getServerVersion", "()Ljava/lang/String;")
+            ),
+            "game/player-list" => true,
+            key => {
+                crate::runtime::facade_server::owns(key)
+                    || [
+                        "game/player/",
+                        "game/original-player/",
+                        "game/entity/",
+                        "game/connection/",
+                        "game/world-border/",
+                    ]
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix))
+            }
+        }
     }
 
     /// Install a complete ordered live visit. None is unknown, even with a full ledger.
@@ -280,7 +335,7 @@ impl StdHost {
         matches!(value,Value::Host(level) if level.kind()==HostKind::GameLevel
             && level.key().starts_with("game/level/")
             && (self.server_views.phase != Phase::Live
-                || level.level_scope() != self.server_views.scope))
+                || level.server_scope() != self.server_views.scope))
     }
 
     /// Membership consumed by the JVM bridge. The returned values carry the
@@ -335,6 +390,9 @@ impl StdHost {
         if self.server_views.managed {
             self.server_views.ordered.as_ref()?;
         } else {
+            if self.server_views_stopped() {
+                return None;
+            }
             self.game_event.as_ref()?;
         }
         Some(self.server_views.root(Source::Levels))
@@ -445,6 +503,20 @@ impl StdHost {
     ) -> Option<Result<Value, NativeError>> {
         // Only an operation consuming a Collection reads this operand.
         // add(Object), List.of(Object), etc. can still store a closed view.
+        if r.owner == "java/util/concurrent/ArrayBlockingQueue"
+            && r.name == "<init>"
+            && r.descriptor == "(IZLjava/util/Collection;)V"
+            && let [_, _, source] = args
+            && player_list(source)
+        {
+            // The generic queue constructor does not copy these members or
+            // validate capacity. Refuse construction before an uninitialized
+            // receiver can escape and a later size() can read it.
+            return Some(
+                self.unknown_host_call(r)
+                    .and(Err(NativeError::UnknownValueUsed { call: r.clone() })),
+            );
+        }
         let operand = match (r.name.as_str(), r.descriptor.as_str(), args) {
             ("<init>", "(Ljava/util/Collection;)V", [source])
             | (
@@ -455,6 +527,16 @@ impl StdHost {
             | ("addAll", "(ILjava/util/Collection;)Z", [_, source]) => Some(source),
             _ => None,
         };
+        if let Some(source) = operand
+            && player_list(source)
+            && matches!(r.name.as_str(), "removeAll" | "retainAll" | "addAll")
+            && let Some(marker) = crate::runtime::expect_ref(receiver)
+            && let Some(answer) = self.unmodifiable_member(r, marker, args)
+        {
+            // EmptyList returns false. List.of and unconditional immutable
+            // mutators throw before consulting a non-null collection.
+            return Some(answer);
+        }
         if let Some(source) = operand
             && player_list(source)
             && matches!(r.name.as_str(), "removeAll" | "retainAll")
@@ -491,6 +573,25 @@ impl StdHost {
         if handle.kind() == HostKind::ServerView {
             let result = self.read_view(r, receiver, args);
             return Some(result.map_or_else(|| self.unknown_host_call(r), Ok));
+        }
+        if self.unavailable_server_read(receiver, r) {
+            let answer = self.unknown_host_call(r);
+            if self.failed_server_stopped()
+                && !self.stale_server(receiver)
+                && handle.kind() == HostKind::GameSingleton
+                && handle.key() == "game/server"
+                && r.name == "getPlayerList"
+                && r.descriptor == "()Lnet/minecraft/server/players/PlayerList;"
+                && matches!(answer, Ok(Value::Ref(None)))
+            {
+                // No proof that initialization installed a player list. The
+                // lenient direct host can probe this scoped stand-in. Java
+                // observes the counted reference and refuses its first use.
+                return Some(Ok(self.scope_server_level(
+                    crate::runtime::game_object::server_value("game/player-list".into()),
+                )));
+            }
+            return Some(answer);
         }
         if handle.kind() == HostKind::GameSingleton
             && handle.key() == "game/server"

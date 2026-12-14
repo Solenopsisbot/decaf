@@ -1763,6 +1763,9 @@ impl StdHost {
     /// yet unloaded, so a listener at `server_started` (before any level tick)
     /// still sees the levels the server opened.
     pub fn note_firing_levels(&mut self, firing: &EventFiring) {
+        if self.failed_server_stopped() {
+            return;
+        }
         for level in &firing.facade.levels {
             self.note_level(level.clone());
         }
@@ -1931,7 +1934,11 @@ impl StdHost {
         let channel = args.get(1).and_then(|value| {
             facade_server::channel_of(value, |marker| self.packet_types.get(marker).cloned())
         });
-        facade_server::can_send(&firing.facade.server, r, player, channel.as_deref())
+        let answer = facade_server::can_send(&firing.facade.server, r, player, channel.as_deref())?;
+        if self.failed_server_stopped() {
+            return Some(self.unknown_host_call(r));
+        }
+        Some(answer)
     }
 
     /// Answer one instance call whose receiver is a façade marker, or `None`
@@ -2239,7 +2246,7 @@ impl StdHost {
                 // listener counts it instead of hearing a default that looks configured.
                 ("getMaxPlayers", "I") => facade.max_players.map(Value::Int),
                 ("getServerVersion", "Ljava/lang/String;") => Some(marker("26.3".into())),
-                ("getPlayerList", _) => Some(marker(PLAYER_LIST.into())),
+                ("getPlayerList", _) => Some(self.scope_server_level(marker(PLAYER_LIST.into()))),
                 ("overworld", _) => Some(self.view_level("minecraft:overworld")),
                 ("getAllLevels", _) => self.levels_view(),
                 _ => None,
@@ -2250,7 +2257,7 @@ impl StdHost {
                 // A server whose limit the host does not know refuses this read, so the
                 // listener counts it instead of hearing a default that looks configured.
                 ("getMaxPlayers", "I") => facade.max_players.map(Value::Int),
-                ("getServer", _) => Some(marker(SERVER.into())),
+                ("getServer", _) => Some(self.scope_server_level(marker(SERVER.into()))),
                 ("getPlayer", _) if r.descriptor.starts_with("(Ljava/util/UUID;)") => {
                     let wanted = crate::runtime::host_jdk_value::uuid_text(args.first()?)?;
                     Some(
@@ -2280,7 +2287,7 @@ impl StdHost {
                     .find(|l| l.id == *id)
                     .or_else(|| self.levels.iter().find(|l| l.id == *id));
                 match (name, returns) {
-                    ("getServer", _) => Some(marker(SERVER.into())),
+                    ("getServer", _) => Some(self.scope_server_level(marker(SERVER.into()))),
                     ("getGameTime", "J") => Some(Value::Long(level?.game_time)),
                     ("getDayTime", "J") => Some(Value::Long(level?.day_time)),
                     ("getWorldBorder", "Lnet/minecraft/world/level/border/WorldBorder;") => level?
@@ -2330,7 +2337,7 @@ impl StdHost {
                     ("getX", "D") => sound_pos.map(|pos| Value::Float(pos[0])),
                     ("getY", "D") => sound_pos.map(|pos| Value::Float(pos[1])),
                     ("getZ", "D") => sound_pos.map(|pos| Value::Float(pos[2])),
-                    ("getServer", _) => Some(marker(SERVER.into())),
+                    ("getServer", _) => Some(self.scope_server_level(marker(SERVER.into()))),
                     _ => None,
                 }
             }
@@ -2356,7 +2363,7 @@ impl StdHost {
                     ("getY", "D") => axis(1),
                     ("getZ", "D") => axis(2),
                     ("getHealth", "F") => original.health.map(|h| Value::Float(f64::from(h))),
-                    ("getServer", _) => Some(marker(SERVER.into())),
+                    ("getServer", _) => Some(self.scope_server_level(marker(SERVER.into()))),
                     _ => None,
                 }
             }
@@ -2382,7 +2389,7 @@ impl StdHost {
                 }
             }
             Facade::Event => match (name, returns) {
-                ("getServer" | "server", _) => Some(marker(SERVER.into())),
+                ("getServer" | "server", _) => Some(self.scope_server_level(marker(SERVER.into()))),
                 ("getLevel" | "level", _) => context.level.as_deref().map(|id| self.view_level(id)),
                 ("getPos" | "getClickedPos", _) => context
                     .pos

@@ -44839,6 +44839,23 @@ impl<H: Host> Runtime<'_, H> {
                             frame: None,
                         });
                     }
+                    if server_views::player_list(&source) {
+                        // AbstractCollection tests source.contains for each
+                        // destination element, after the null check above.
+                        for value in &values {
+                            let Some(found) = self.argument_contains(&source, value)? else {
+                                return self.host.unknown_operand_call(r);
+                            };
+                            if found == (r.name == "removeAll") {
+                                return Err(NativeError::UncaughtException {
+                                    class: "java/lang/UnsupportedOperationException".into(),
+                                    message: None,
+                                    frame: None,
+                                });
+                            }
+                        }
+                        return Ok(Value::Int(0));
+                    }
                     let source = self.collection_elements(&source)?;
                     values.iter().any(|value| {
                         let contained = source.iter().any(|candidate| candidate == value);

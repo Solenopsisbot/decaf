@@ -114,7 +114,7 @@ pub struct HostRef {
 // Extra identity evidence travels with a clone. Decoding a text key cannot forge it.
 enum Payload {
     Callback(crate::callback_marker::Row),
-    ServerLevel(u64),
+    ServerScope(u64),
 }
 
 /// A chain a jar builds in a loop (`p = p.negate()` 200,000 times,
@@ -3473,14 +3473,18 @@ impl HostRef {
     }
 
     pub(crate) fn server_level(id: &str, scope: u64) -> Self {
-        let mut level = Self::new(HostKind::GameLevel, format!("game/level/{id}"));
-        level.payload = Some(Arc::new(Payload::ServerLevel(scope)));
-        level
+        Self::new(HostKind::GameLevel, format!("game/level/{id}")).in_server(scope)
     }
 
-    pub(crate) fn level_scope(&self) -> Option<u64> {
+    pub(crate) fn in_server(mut self, scope: u64) -> Self {
+        debug_assert!(self.server_scope().is_none());
+        self.payload = Some(Arc::new(Payload::ServerScope(scope)));
+        self
+    }
+
+    pub(crate) fn server_scope(&self) -> Option<u64> {
         match self.payload.as_deref() {
-            Some(Payload::ServerLevel(scope)) => Some(*scope),
+            Some(Payload::ServerScope(scope)) => Some(*scope),
             _ => None,
         }
     }
@@ -3586,7 +3590,7 @@ impl HostRef {
         if self != other {
             return Some(false);
         }
-        match (self.level_scope(), other.level_scope()) {
+        match (self.server_scope(), other.server_scope()) {
             (Some(a), Some(b)) => return Some(a == b),
             (None, None) => {}
             _ => return None,

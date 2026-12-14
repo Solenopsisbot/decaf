@@ -64,7 +64,7 @@ fn snapshot(epoch: u64, generation: u32) -> ServerLevels {
     }
 }
 fn levels(host: &mut StdHost) -> Value {
-    let server = crate::runtime::game_object::server_value("game/server".into());
+    let server = host.scope_server_level(crate::runtime::game_object::server_value("game/server".into()));
     call(
         host,
         &server,
@@ -229,7 +229,8 @@ fn ma3_player_derivatives_are_live_until_stopped_then_count_even_on_restart() {
     let mut host = StdHost::new();
     host.start_server_views();
     firing(&mut host, GameEvent::ServerStopping);
-    let owner = crate::runtime::game_object::server_value("game/player-list".into());
+    let owner =
+        host.scope_server_level(crate::runtime::game_object::server_value("game/player-list".into()));
     let players = |h: &mut StdHost| {
         call(
             h,
@@ -302,7 +303,7 @@ fn players(host: &mut StdHost, local: bool) -> Value {
     let target = if local {
         host.view_level("demo:moon")
     } else {
-        crate::runtime::game_object::server_value(marker.into())
+        host.scope_server_level(crate::runtime::game_object::server_value(marker.into()))
     };
     call(host, &target, owner, name, "()Ljava/util/List;")
 }
@@ -563,4 +564,252 @@ fn ma3_direct_bulk_operands_are_observed_only_when_used() {
             )
         });
     }
+}
+
+#[test]
+fn ma3_failed_open_rejects_supplied_old_facts_only_when_read() {
+    use crate::runtime::events::FacadePlayer;
+    for dedicated in [false, true] {
+        let mut host = StdHost::new();
+        let mut facts = EventFacade {
+            dedicated,
+            tick_count: 731,
+            players: vec![FacadePlayer {
+                uuid: 57,
+                name: "A".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        std::sync::Arc::make_mut(&mut facts.server).world_dir = Some("/old-a/world".into());
+        let server = || crate::runtime::game_object::server_value("game/server".into());
+        let owner = "net/minecraft/server/MinecraftServer";
+        let list_owner = "net/minecraft/server/players/PlayerList";
+        let mut observations = vec![];
+        for stage in ["A", "failed B", "C"] {
+            let failed = stage == "failed B";
+            if failed {
+                host.begin_failed_server_stopped();
+            } else {
+                host.start_server_views();
+            }
+            if stage == "C" {
+                facts.tick_count = 902;
+                facts.players.clear();
+            }
+            let before = host.unknown_host_call_count();
+            host.set_game_event_firing(Some(EventFiring::new(
+                if failed {
+                    GameEvent::ServerStopped
+                } else {
+                    GameEvent::ServerStopping
+                },
+                facts.clone().into(),
+                EventContext::default(),
+            )));
+            let s = host.scope_server_level(server());
+            assert_eq!(
+                call(&mut host, &s, owner, "isDedicatedServer", "()Z"),
+                Value::Int(dedicated as i32)
+            );
+            assert_eq!(
+                call(&mut host, &s, owner, "isSingleplayer", "()Z"),
+                Value::Int(!dedicated as i32)
+            );
+            assert_eq!(host.unknown_host_call_count(), before);
+            let list = call(
+                &mut host,
+                &s,
+                owner,
+                "getPlayerList",
+                "()Lnet/minecraft/server/players/PlayerList;",
+            );
+            let alias = MethodRef {
+                owner: owner.into(),
+                name: "getPlayerList".into(),
+                descriptor: "()Lnet/minecraft/server/players/PlayerList;".into(),
+            };
+            assert_eq!(
+                host.unknown_host_call_count(),
+                before + usize::from(failed),
+                "unverified player-list presence"
+            );
+            assert_eq!(
+                host.counted_unknown_method_calls(&alias),
+                usize::from(stage != "A")
+            );
+            let direct = host
+                .scope_server_level(crate::runtime::game_object::server_value("game/player-list".into()));
+            let (Value::Host(x), Value::Host(y)) = (&list, &direct) else {
+                panic!("expected lenient scoped stand-in")
+            };
+            assert_eq!(x.same_object(y), Some(true));
+            for (obj, o, n, d) in [
+                (&direct, list_owner, "getPlayerCount", "()I"),
+                (&s, owner, "getTickCount", "()I"),
+                (&s, owner, "getPlayerCount", "()I"),
+                (&list, list_owner, "getPlayerCount", "()I"),
+                (&s, owner, "getServerDirectory", "()Ljava/nio/file/Path;"),
+            ] {
+                let r = MethodRef {
+                    owner: o.into(),
+                    name: n.into(),
+                    descriptor: d.into(),
+                };
+                let old = host.unknown_host_call_count();
+                let key = host.counted_unknown_method_calls(&r);
+                let v = host.invoke_instance(&r, obj, &[]);
+                let delta = host.unknown_host_call_count() - old;
+                let named = host.counted_unknown_method_calls(&r) - key;
+                if failed {
+                    observations.push((delta, named));
+                    assert!(!matches!(v, Err(crate::runtime::NativeError::Metadata(_))));
+                } else {
+                    assert_eq!(delta, 0);
+                    let value = v.unwrap();
+                    match n {
+                        "getTickCount" => assert_eq!(value, Value::Int(facts.tick_count)),
+                        "getPlayerCount" => {
+                            assert_eq!(value, Value::Int(facts.players.len() as i32))
+                        }
+                        _ => assert_eq!(crate::runtime::host_path::path_key(&value), Some("/old-a")),
+                    }
+                }
+            }
+            if failed {
+                counted(&mut host, levels);
+                counted(&mut host, |h| players(h, false));
+            } else {
+                host.begin_server_stopped(None);
+            }
+            host.end_server();
+        }
+        assert_eq!(
+            observations,
+            [(1, 1); 5],
+            "failed B trusted a supplied A fact"
+        );
+    }
+}
+
+#[test]
+fn ma3_direct_mutator_checks_its_destination_first() {
+    use crate::runtime::NativeError;
+    for immutable in [false, true] {
+        let mut host = StdHost::new();
+        host.start_server_views();
+        player_firing(&mut host, 2, "demo:moon");
+        let source = players(&mut host, false);
+        let target = host
+            .invoke(
+                &MethodRef {
+                    owner: if immutable {
+                        "java/util/List"
+                    } else {
+                        "java/util/Collections"
+                    }
+                    .into(),
+                    name: if immutable { "of" } else { "emptyList" }.into(),
+                    descriptor: "()Ljava/util/List;".into(),
+                },
+                &[],
+            )
+            .unwrap();
+        host.begin_server_stopped(None);
+        for name in ["removeAll", "retainAll"] {
+            let r = MethodRef {
+                owner: "java/util/List".into(),
+                name: name.into(),
+                descriptor: "(Ljava/util/Collection;)Z".into(),
+            };
+            let result = host.invoke_instance(&r, &target, std::slice::from_ref(&source));
+            assert_eq!(
+                host.unknown_host_call_count(),
+                0,
+                "destination immutable={immutable} {name} {result:?}"
+            );
+            if immutable {
+                assert!(
+                    matches!(result,Err(NativeError::UncaughtException{class,..}) if class=="java/lang/UnsupportedOperationException")
+                );
+            } else {
+                assert_eq!(result.unwrap(), Value::Int(0));
+            }
+        }
+    }
+}
+
+#[test]
+fn ma3_unmanaged_firing_cannot_survive_end_or_first_start() {
+    let mut h = StdHost::new();
+    firing(&mut h, GameEvent::ServerStarted);
+    let _live = levels(&mut h);
+    h.end_server();
+    counted(&mut h, levels);
+    let mut host = StdHost::new();
+    firing(&mut host, GameEvent::ServerStarted);
+    host.start_server_views();
+    assert!(host.game_event.is_none(), "pre-start firing survived");
+}
+
+#[test]
+fn ma3_server_aliases_carry_their_attempt_even_across_failed_opens() {
+    let mut h = StdHost::new();
+    let server = || crate::runtime::game_object::server_value("game/server".into());
+    let get = |h: &mut StdHost, v: &Value| {
+        call(
+            h,
+            v,
+            "net/minecraft/server/MinecraftServer",
+            "getAllLevels",
+            "()Ljava/lang/Iterable;",
+        )
+    };
+    let same = |a: &Value, b: &Value| {
+        let (Value::Host(a), Value::Host(b)) = (a, b) else {
+            panic!()
+        };
+        a.same_object(b)
+    };
+    h.start_server_views();
+    h.set_server_levels(Some(&snapshot(8, 1)));
+    firing(&mut h, GameEvent::ServerStarted);
+    let a = h.scope_server_level(server());
+    let level = h.view_level("demo:moon");
+    let alias = call(
+        &mut h,
+        &level,
+        "net/minecraft/server/level/ServerLevel",
+        "getServer",
+        "()Lnet/minecraft/server/MinecraftServer;",
+    );
+    assert_eq!(same(&a, &alias), Some(true), "event alias lost its attempt");
+    assert_eq!(get(&mut h, &alias), levels(&mut h));
+    assert_eq!(h.unknown_host_call_count(), 0);
+    h.end_server();
+    let mut prior = a;
+    for _ in 0..2 {
+        h.begin_failed_server_stopped();
+        let failed = h.scope_server_level(server());
+        h.begin_failed_server_stopped();
+        assert_eq!(same(&failed, &h.scope_server_level(server())), Some(true));
+        assert_eq!(
+            same(&prior, &failed),
+            Some(false),
+            "distinct server attempts collapsed"
+        );
+        counted(&mut h, |h| get(h, &failed));
+        prior = failed;
+        h.end_server();
+    }
+    h.start_server_views();
+    h.set_server_levels(Some(&snapshot(9, 1)));
+    for old in [alias, prior] {
+        let supplied = h.scope_server_level(old.clone());
+        assert_eq!(same(&old, &supplied), Some(true));
+        counted(&mut h, |h| get(h, &supplied));
+    }
+    let current = levels(&mut h);
+    assert_eq!(size(&mut h, &current), Value::Int(2));
+    assert_eq!(h.unknown_host_call_count(), 4);
 }

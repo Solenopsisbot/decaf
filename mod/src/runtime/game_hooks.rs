@@ -1103,7 +1103,11 @@ impl<H: Host> GameHookHost<'_, H> {
                     .find(|o| o.kind == GameObjectKind::Server)
                     .map(GameObject::value)
                     .ok_or_else(|| unmodelled(marker, r))?;
-                Ok(server)
+                Ok(if let Some(host) = self.inner.as_std_host() {
+                    host.scope_server_level(server)
+                } else {
+                    server
+                })
             }
             ("isClientSide", "()Z") if object.kind == GameObjectKind::Level => Ok(Value::Int(0)),
             ("isDedicatedServer", "()Z") if object.kind == GameObjectKind::Server => {
@@ -1879,6 +1883,26 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         receiver: &Value,
         args: &[Value],
     ) -> Result<Value, NativeError> {
+        if let Some(host) = self.inner.as_std_host() {
+            if host.unavailable_server_read(receiver, r) || host.closed_level(receiver) {
+                return self.inner.unknown_operand_call(r);
+            }
+            if host.manages_level_views()
+                && matches!(r.name.as_str(), "getGameTime" | "getDayTime")
+                && r.descriptor == "()J"
+                && matches!(receiver,Value::Host(h) if h.kind()==HostKind::GameLevel && h.key().starts_with("game/level/"))
+            {
+                let time = if r.name == "getGameTime" {
+                    self.context.server.game_time
+                } else {
+                    self.context.server.day_time
+                };
+                return time.map_or_else(
+                    || self.inner.unknown_operand_call(r),
+                    |t| Ok(Value::Long(t)),
+                );
+            }
+        }
         if r.name == "getAllLevels"
             && r.descriptor == "()Ljava/lang/Iterable;"
             && Self::is_game_object(receiver) == Some("game/server")
@@ -1890,13 +1914,6 @@ impl<H: Host> Host for GameHookHost<'_, H> {
                 .inner
                 .as_std_host()
                 .is_some_and(|host| host.manages_level_views())
-        {
-            return self.inner.invoke_instance(r, receiver, args);
-        }
-        if self
-            .inner
-            .as_std_host()
-            .is_some_and(|host| host.closed_level(receiver))
         {
             return self.inner.invoke_instance(r, receiver, args);
         }
@@ -2914,6 +2931,93 @@ mod tests {
         assert_eq!(respawned.same_object(&event_respawned), Some(true));
     }
 
+    #[test]
+    fn ma3_live_hook_clocks_need_facts_and_server_aliases_share_scope() {
+        let mut inner = StdHost::new();
+        inner.start_server_views();
+        inner.set_server_levels(Some(&crate::runtime::ServerLevels {
+            epoch: 9,
+            ordered: vec![("demo:moon".into(), 0)],
+        }));
+        let mut context = GameHookContext::default();
+        let server = inner.scope_server_level(context.insert(GameObject::server(false)));
+        let level = inner.view_level("demo:moon");
+        let model = MixinModel::default();
+        let mut initialized = BTreeSet::new();
+        let mut hook = GameHookHost {
+            inner: &mut inner,
+            context: &mut context,
+            model: &model,
+            initialized: &mut initialized,
+        };
+        for present in [false, true] {
+            if present {
+                hook.context.insert(GameObject::level("demo:moon"));
+            }
+            for name in ["getGameTime", "getDayTime"] {
+                let r = MethodRef {
+                    owner: "net/minecraft/server/level/ServerLevel".into(),
+                    name: name.into(),
+                    descriptor: "()J".into(),
+                };
+                let n = hook.inner.counted_unknown_method_calls(&r);
+                let result = hook.invoke_instance(&r, &level, &[]);
+                assert_eq!(
+                    hook.inner.counted_unknown_method_calls(&r),
+                    n + 1,
+                    "missing clock {present} {name}: {result:?}"
+                );
+                assert!(result.is_ok());
+            }
+        }
+        hook.context.set_server_facts(Arc::new(ServerFacts {
+            game_time: Some(51),
+            day_time: Some(52),
+            ..Default::default()
+        }));
+        for (name, time) in [("getGameTime", 51), ("getDayTime", 52)] {
+            let r = MethodRef {
+                owner: "net/minecraft/server/level/ServerLevel".into(),
+                name: name.into(),
+                descriptor: "()J".into(),
+            };
+            assert_eq!(
+                hook.invoke_instance(&r, &level, &[]).unwrap(),
+                Value::Long(time)
+            );
+        }
+        let alias = hook
+            .invoke_instance(
+                &MethodRef {
+                    owner: "net/minecraft/server/level/ServerLevel".into(),
+                    name: "getServer".into(),
+                    descriptor: "()Lnet/minecraft/server/MinecraftServer;".into(),
+                },
+                &level,
+                &[],
+            )
+            .unwrap();
+        let (Value::Host(a), Value::Host(b)) = (&server, &alias) else {
+            panic!()
+        };
+        assert_eq!(
+            a.same_object(b),
+            Some(true),
+            "hook alias lost server identity"
+        );
+        hook.inner.begin_server_stopped(Some(&crate::runtime::ServerLevels {
+            epoch: 9,
+            ordered: vec![("demo:moon".into(), 0)],
+        }));
+        let getter = MethodRef {
+            owner: "net/minecraft/server/MinecraftServer".into(),
+            name: "getAllLevels".into(),
+            descriptor: "()Ljava/lang/Iterable;".into(),
+        };
+        assert!(hook.invoke_instance(&getter, &alias, &[]).is_ok());
+        assert_eq!(hook.inner.unknown_host_call_count(), 4);
+    }
+
     fn stopped_hook(failed: bool, empty: bool) {
         let mut inner = StdHost::new();
         inner.start_server_views();
@@ -2931,7 +3035,7 @@ mod tests {
         }
         assert!(inner.game_event.is_none());
         let mut context = GameHookContext::default();
-        let server = context.insert(GameObject::server(false));
+        let server = inner.scope_server_level(context.insert(GameObject::server(false)));
         let model = MixinModel::default();
         let mut initialized = BTreeSet::new();
         let mut hook = GameHookHost {
@@ -2940,6 +3044,10 @@ mod tests {
             model: &model,
             initialized: &mut initialized,
         };
+        let expected: Vec<_> = rows
+            .iter()
+            .map(|(id, _)| hook.inner.view_level(id))
+            .collect();
         let mut call = |receiver: &Value, owner: &str, name: &str, desc: &str| {
             hook.invoke_instance(
                 &MethodRef {
@@ -2973,9 +3081,12 @@ mod tests {
             "()Ljava/util/Iterator;",
         )
         .unwrap();
-        for (id, _) in rows {
+        for expected in expected {
             let level = call(&iter, "java/util/Iterator", "next", "()Ljava/lang/Object;").unwrap();
-            assert_eq!(level, StdHost::server_level_handle(&id));
+            let (Value::Host(actual), Value::Host(expected)) = (level, expected) else {
+                panic!()
+            };
+            assert_eq!(actual.same_object(&expected), Some(true));
         }
         assert_eq!(
             call(&iter, "java/util/Iterator", "hasNext", "()Z").unwrap(),

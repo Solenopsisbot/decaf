@@ -798,6 +798,14 @@ impl<H: Host> Runtime<'_, H> {
         collection: &Value,
         element: &Value,
     ) -> Result<Option<bool>, NativeError> {
+        if crate::server_views::player_list(collection) {
+            let Some(rows) = self.host.mutable_collection_values(collection) else {
+                return Ok(None);
+            };
+            return Ok(Some(
+                self.list_index_of(ARRAY_LIST, &rows, element, false)? >= 0,
+            ));
+        }
         if self.hash_table_kind(collection).is_some() {
             return self.hash_aware_contains(collection, element);
         }

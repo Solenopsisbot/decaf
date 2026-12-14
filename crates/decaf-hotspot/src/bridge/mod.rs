@@ -1595,7 +1595,19 @@ impl State {
             self.release_server_models();
             self.server_stopped = false;
         } else if second {
-            self.release_server_levels();
+            self.release_scoped_server_handles();
+        } else {
+            // The first start can follow a bootstrap crossing. A player list
+            // already exposed as an unnamed carrier must stay that same object.
+            for key in ["game/server", PLAYER_LIST_KEY] {
+                let probe = Value::Host(HostRef::new(HostKind::GameSingleton, key));
+                if let Some(id) = self.handles.id(&probe) {
+                    let prior = self.handles.get(id).expect("live reverse entry").clone();
+                    let scoped = self.backend.host().scope_server_level(prior);
+                    self.handles
+                        .insert(id, scoped, self.handles.java_origin(id));
+                }
+            }
         }
         if second {
             self.refusals
@@ -1759,9 +1771,21 @@ impl State {
         ids.len()
     }
 
-    // A real later start changes the level scope even if STOPPED was lost.
-    fn release_server_levels(&mut self) {
-        let ids = self.handles.ids_where(|value|matches!(value,Value::Host(h) if h.kind()==HostKind::GameLevel && h.key().starts_with("game/level/")));
+    // Canonical keys are shared across servers. A missed stop must still
+    // retire the objects that carry the old attempt's scope.
+    fn release_scoped_server_handles(&mut self) {
+        let ids = self.handles.ids_where(|value| {
+            let Value::Host(handle) = value else {
+                return false;
+            };
+            match handle.kind() {
+                HostKind::GameLevel => handle.key().starts_with("game/level/"),
+                HostKind::GameSingleton => {
+                    matches!(handle.key(), "game/server" | "game/player-list")
+                }
+                _ => false,
+            }
+        });
         self.release_server_handles(&ids);
     }
 
@@ -2967,6 +2991,9 @@ impl State {
         ty: &str,
     ) -> Result<JObject<'l>, Fail> {
         let value = self.backend.host().scope_server_level(value);
+        if self.backend.host().stale_server(&value) {
+            return Err(Fail::Refuse("stale server crossing".into()));
+        }
         if !self.server_stopped && self.backend.host().closed_level(&value) {
             return Err(Fail::Refuse("closed server level crossing".into()));
         }

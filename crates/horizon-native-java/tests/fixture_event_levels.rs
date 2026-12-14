@@ -38,6 +38,36 @@ public class Entry implements net.fabricmc.api.ModInitializer {
     public static long clock(net.minecraft.server.level.ServerLevel level) { return level.getGameTime(); }
     static net.minecraft.server.level.ServerLevel previous;
     public static int checks;
+    public static int countPlayers(net.minecraft.server.MinecraftServer server) {
+        return server.getPlayerList().getPlayerCount();
+    } // countPlayers
+    public static int queue(java.util.List<?> players) {
+        return new java.util.concurrent.ArrayBlockingQueue<>(10, false, players).size();
+    } // queue
+    public static int singletonRemove(java.util.List<?> p) { return java.util.Collections.singletonList("x").removeAll(p) ? 1 : 0; }
+    public static int singletonRetain(java.util.List<?> p) {
+        try { java.util.Collections.singletonList("x").retainAll(p); return 0; }
+        catch (UnsupportedOperationException ok) { return 1; }
+    } // singletonRetain
+    public static int copiesRemove(java.util.List<?> p) { return java.util.Collections.nCopies(2, "x").removeAll(p) ? 1 : 0; }
+    public static int copiesRetain(java.util.List<?> p) {
+        try { java.util.Collections.nCopies(2, "x").retainAll(p); return 0; }
+        catch (UnsupportedOperationException ok) { return 1; }
+    } // copiesRetain
+    public static int emptyCopies(java.util.List<?> p) {
+        var empty = java.util.Collections.nCopies(0,"x");
+        return !empty.removeAll(p) && !empty.retainAll(p) ? 1 : 0;
+    } // emptyCopies
+    public static int matching(java.util.List<?> p) {
+        var target = new java.util.ArrayList<Object>();
+        Object player = p.get(0);
+        target.add("x");
+        target.add(player);
+        target.add(player);
+        if (!target.containsAll(p) || !target.removeAll(p) || target.size()!=1 || !"x".equals(target.get(0))) return 0;
+        target.add(player);
+        return target.retainAll(p) && target.size()==1 && target.get(0)==player ? 1 : 0;
+    } // matching
     public static int ordinary(java.util.List<?> players) { return new java.util.ArrayList<>().equals(players) ? 1 : 0; }
     public static int reverse(java.util.List<?> players) { return players.equals(new java.util.ArrayList<>()) ? 1 : 0; }
     public static int copyOf(java.util.List<?> players) { return java.util.List.copyOf(players).size(); }
@@ -149,10 +179,15 @@ public final class ServerLifecycleEvents {
 "#,
     ),
     (
+        "net/minecraft/server/players/PlayerList.java",
+        "package net.minecraft.server.players; public abstract class PlayerList { public abstract int getPlayerCount(); }\n",
+    ),
+    (
         "net/minecraft/server/MinecraftServer.java",
         r#"package net.minecraft.server;
 
 public abstract class MinecraftServer {
+    public abstract net.minecraft.server.players.PlayerList getPlayerList();
     public abstract Iterable<net.minecraft.server.level.ServerLevel> getAllLevels();
 }
 "#,
@@ -353,6 +388,7 @@ fn ma3_interpreter_executes_the_held_cursor_across_stop() {
         EventContext::default(),
     )));
     let invoke = |host: &mut StdHost, name: &str, desc: &str, value: Value| {
+        let value = host.scope_server_level(value);
         fixture
             .jar
             .invoke_method_with_args("demo.Entry", name, desc, None, &[value], host)
@@ -426,7 +462,10 @@ fn ma3_an_indirect_player_list_read_cannot_bypass_retirement() {
             (
                 "net/minecraft/server/players/PlayerList",
                 "getPlayers",
-                Value::Host(HostRef::new(HostKind::GameSingleton, "game/player-list")),
+                host.scope_server_level(Value::Host(HostRef::new(
+                    HostKind::GameSingleton,
+                    "game/player-list",
+                ))),
             )
         };
         let view = host
@@ -585,7 +624,10 @@ fn operand_cases(ops: &[&str]) {
                 (
                     "net/minecraft/server/players/PlayerList",
                     "getPlayers",
-                    Value::Host(HostRef::new(HostKind::GameSingleton, "game/player-list")),
+                    host.scope_server_level(Value::Host(HostRef::new(
+                        HostKind::GameSingleton,
+                        "game/player-list",
+                    ))),
                 )
             };
             let r = |o: &str, n: &str, d: &str| MethodRef {
@@ -604,6 +646,17 @@ fn operand_cases(ops: &[&str]) {
                 )
                 .unwrap();
             assert_eq!(host.unknown_host_call_count(), 0);
+            let wrapper = fixture
+                .jar
+                .invoke_method_with_args(
+                    "demo.Entry",
+                    "wrap",
+                    "(Ljava/util/List;)Ljava/util/List;",
+                    None,
+                    std::slice::from_ref(&root),
+                    &mut host,
+                )
+                .unwrap();
             for phase in 0..3 {
                 if phase == 1 {
                     host.begin_server_stopped(None);
@@ -611,8 +664,43 @@ fn operand_cases(ops: &[&str]) {
                 if phase == 2 {
                     host.end_server();
                 }
-                for list in [&root, &sub] {
+                for list in [&root, &sub, &wrapper] {
                     for &op in ops {
+                        if op == "matching" && (len == 0 || phase != 0) {
+                            continue;
+                        }
+                        if op == "wrapperIdentity" && list == &wrapper {
+                            continue;
+                        }
+                        let key = match op {
+                            "queue" => {
+                                "java/util/concurrent/ArrayBlockingQueue#<init>(IZLjava/util/Collection;)V"
+                            }
+                            "singletonRemove" | "copiesRemove" => {
+                                "java/util/List#removeAll(Ljava/util/Collection;)Z"
+                            }
+                            "singletonRetain" | "copiesRetain" => {
+                                "java/util/List#retainAll(Ljava/util/Collection;)Z"
+                            }
+                            "copyOf" => {
+                                "java/util/List#copyOf(Ljava/util/Collection;)Ljava/util/List;"
+                            }
+                            "contains" => {
+                                "java/util/ArrayList#containsAll(Ljava/util/Collection;)Z"
+                            }
+                            "remove" => "java/util/ArrayList#removeAll(Ljava/util/Collection;)Z",
+                            "retain" => "java/util/ArrayList#retainAll(Ljava/util/Collection;)Z",
+                            "ordinary" => "java/util/ArrayList#equals(Ljava/lang/Object;)Z",
+                            "reverse" => "java/util/List#equals(Ljava/lang/Object;)Z",
+                            _ => "",
+                        };
+                        let named = |host: &StdHost| {
+                            host.unknown_host_calls()
+                                .into_iter()
+                                .find(|(k, _)| k == key)
+                                .map_or(0, |(_, n)| n)
+                        };
+                        let prior = named(&host);
                         let before = host.unknown_host_call_count();
                         let result = fixture.jar.invoke_method_with_args(
                             "demo.Entry",
@@ -625,17 +713,33 @@ fn operand_cases(ops: &[&str]) {
                         let delta = host.unknown_host_call_count() - before;
                         let observed =
                             format!("{op} local={local} len={len} phase={phase} result={result:?}");
-                        if matches!(op, "store" | "wrapperIdentity" | "unused") {
+                        if matches!(
+                            op,
+                            "store" | "wrapperIdentity" | "unused" | "emptyCopies" | "matching"
+                        ) {
                             assert_eq!(delta, 0, "{observed}");
                             assert_eq!(result.unwrap(), Value::Int(1), "{observed}");
-                        } else if phase != 0 || matches!(op, "ordinary" | "reverse") {
+                        } else if phase != 0 || matches!(op, "ordinary" | "reverse" | "queue") {
                             assert_eq!(delta, 1, "{observed}");
+                            assert!(
+                                !matches!(
+                                    result,
+                                    Err(horizon_native_java::NativeError::Metadata(_))
+                                ),
+                                "{observed}"
+                            );
+                            assert_eq!(
+                                named(&host),
+                                prior + 1,
+                                "{observed} expected {key}, got {:?}",
+                                host.unknown_host_calls()
+                            );
                         } else {
                             assert_eq!(delta, 0, "{observed}");
                             let expected = match op {
                                 "copyOf" => len,
                                 "contains" => 1 - len,
-                                "retain" => 1,
+                                "retain" | "singletonRetain" | "copiesRetain" => 1,
                                 _ => 0,
                             };
                             assert_eq!(result.unwrap(), Value::Int(expected), "{observed}");
@@ -666,4 +770,75 @@ fn ma3_storing_a_view_preserves_identity() {
 #[test]
 fn ma3_unmodifiable_list_has_its_own_identity() {
     operand_cases(&["wrapperIdentity"]);
+}
+
+#[test]
+fn ma3_queue_constructor_cannot_drop_a_player_source() {
+    operand_cases(&["queue"]);
+}
+#[test]
+fn ma3_singleton_batch_checks_nonempty_sources() {
+    operand_cases(&["singletonRemove", "singletonRetain"]);
+}
+#[test]
+fn ma3_copies_batch_checks_only_nonempty_destinations() {
+    operand_cases(&["emptyCopies", "copiesRemove", "copiesRetain"]);
+}
+#[test]
+fn ma3_live_matching_bulk_calls_leave_the_right_contents() {
+    operand_cases(&["matching"]);
+}
+
+#[test]
+fn ma3_failed_open_list_presence_is_unknown_at_the_producer() {
+    use horizon_native_java::{Host, MethodRef, NativeError};
+    let fixture = Fixture::build("failed-alias");
+    let mut host = StdHost::new();
+    let getter = MethodRef {
+        owner: "net/minecraft/server/MinecraftServer".into(),
+        name: "getPlayerList".into(),
+        descriptor: "()Lnet/minecraft/server/players/PlayerList;".into(),
+    };
+    for failed in [false, true] {
+        if failed {
+            host.begin_failed_server_stopped();
+        } else {
+            host.start_server_views();
+        }
+        host.set_game_event_firing(Some(EventFiring::new(
+            if failed {
+                GameEvent::ServerStopped
+            } else {
+                GameEvent::ServerStopping
+            },
+            EventFacade::default().into(),
+            EventContext::default(),
+        )));
+        let server = host.scope_server_level(Value::Host(HostRef::new(
+            HostKind::GameSingleton,
+            "game/server",
+        )));
+        let result = fixture.jar.invoke_method_with_args(
+            "demo.Entry",
+            "countPlayers",
+            "(Lnet/minecraft/server/MinecraftServer;)I",
+            None,
+            &[server],
+            &mut host,
+        );
+        if failed {
+            assert!(
+                matches!(&result,Err(NativeError::UnknownValueUsed{call}) if call==&getter),
+                "unknown player-list use: {result:?}"
+            );
+        } else {
+            assert_eq!(result.unwrap(), Value::Int(0));
+        }
+        assert_eq!(host.unknown_host_call_count(), usize::from(failed));
+        assert_eq!(
+            host.counted_unknown_method_calls(&getter),
+            usize::from(failed)
+        );
+        host.end_server();
+    }
 }

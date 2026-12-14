@@ -275,6 +275,8 @@ fn with_vm(tag: &str, body: impl FnOnce(&mut JNIEnv) -> Result<(), String>) {
             r#"package net.minecraft.server;
         public class MinecraftServer {
             public Iterable<?> getAllLevels() { return (Iterable<?>) decaf.rt.Bridge.call(4, this, new Object[0]); }
+            public int getTickCount() { return decaf.rt.Bridge.unI(decaf.rt.Bridge.call(6, this, new Object[0])); }
+            public int getPlayerCount() { return decaf.rt.Bridge.unI(decaf.rt.Bridge.call(7, this, new Object[0])); }
         } // MinecraftServer
         "#,
         ),
@@ -393,6 +395,15 @@ fn facts() -> Facts {
         "getGameTime",
         "()J",
     );
+    for name in ["getTickCount", "getPlayerCount"] {
+        facts.push_member(
+            false,
+            false,
+            "net/minecraft/server/MinecraftServer",
+            name,
+            "()I",
+        );
+    }
     facts
 }
 
@@ -1778,6 +1789,11 @@ fn ma3_missed_stop_retires_levels_in_either_crossing_order() {
         for epoch in [1, 3] {
             ma3_fire();
             super::set_server_levels(env, Some(&ma3_world(epoch)))?;
+            let server = Value::Host(HostRef::new(HostKind::GameSingleton, "game/server"));
+            let ty = "Lnet/minecraft/server/MinecraftServer;";
+            let old_server = cross(env, &server, ty);
+            let stamped = hand_back(env, &old_server.object).unwrap();
+            let old_list = cross(env, &player_list(), PLAYER_LIST);
             let early = (epoch == 1).then(|| cross(env, &overworld(), SERVER_LEVEL));
             let view = ma3_view(env);
             let old = cross(env, &overworld(), SERVER_LEVEL);
@@ -1792,6 +1808,22 @@ fn ma3_missed_stop_retires_levels_in_either_crossing_order() {
             assert!(hand_back(env, &old.object).is_err());
             ma3_fire();
             super::set_server_levels(env, Some(&ma3_world(epoch + 1)))?;
+            assert!(
+                hand_back(env, &old_server.object).is_err(),
+                "old server survived a missed stop"
+            );
+            assert!(
+                try_cross(env, &stamped, ty).is_err(),
+                "a stale Rust alias encoded as the new server"
+            );
+            let new_server = cross(env, &server, ty);
+            assert!(
+                !same(env, &old_server.object, &new_server.object),
+                "a missed stop reused the server"
+            );
+            assert!(hand_back(env, &old_list.object).is_err());
+            let new_list = cross(env, &player_list(), PLAYER_LIST);
+            assert!(!same(env, &old_list.object, &new_list.object));
             let next = ma3_view(env);
             let iter = object_method(env, &next.object, "iterator", "()Ljava/util/Iterator;");
             let fresh = object_method(env, &iter, "next", "()Ljava/lang/Object;");
@@ -1990,6 +2022,91 @@ fn ma3_fresh_map_member_does_not_inherit_the_previous_clock() {
         assert_eq!((count(), refusals()), (1, 1));
         assert_eq!(time(env, &old.object), None);
         assert_eq!((count(), refusals()), (1, 2));
+        drop(session);
+        Ok(())
+    });
+}
+
+#[test]
+fn ma3_failed_b_server_cannot_reinstall_a_facts() {
+    if in_child("bridge::player_tests::ma3_failed_b_server_cannot_reinstall_a_facts") {
+        return;
+    }
+    with_vm("ma3-replay", |env| {
+        use horizon_native_java::events::{
+            EventContext, EventFacade, EventFiring, FacadePlayer, GameEvent,
+        };
+        let session = install(State::try_new(StdHost::with_counted_history(), facts())?);
+        let server = Value::Host(HostRef::new(HostKind::GameSingleton, "game/server"));
+        let ty = "Lnet/minecraft/server/MinecraftServer;";
+        let mut prior: Vec<Crossed> = vec![];
+        let mut deltas = vec![];
+        for stage in ["A", "failed B", "C"] {
+            let failed = stage == "failed B";
+            if failed {
+                super::begin_failed_server_stopped(env)?;
+            } else {
+                with(|s| s.start_server(false))?;
+            }
+            let mut f = EventFacade {
+                tick_count: if stage == "C" { 902 } else { 731 },
+                ..Default::default()
+            };
+            if stage != "C" {
+                f.players.push(FacadePlayer {
+                    uuid: 57,
+                    ..Default::default()
+                });
+            }
+            with(|s| {
+                s.backend
+                    .host()
+                    .set_game_event_firing(Some(EventFiring::new(
+                        if failed {
+                            GameEvent::ServerStopped
+                        } else {
+                            GameEvent::ServerStopping
+                        },
+                        f.clone().into(),
+                        EventContext::default(),
+                    )))
+            });
+            let current = cross(env, &server, ty);
+            for old in &prior {
+                assert!(!same(env, &old.object, &current.object));
+                assert!(hand_back(env, &old.object).is_err());
+            }
+            assert!(hand_back(env, &current.object).is_ok());
+            let count = || with(|s| s.backend.host().unknown_host_call_count());
+            for (name, expected) in [
+                ("getTickCount", f.tick_count),
+                ("getPlayerCount", f.players.len() as i32),
+            ] {
+                let before = count();
+                let answer = env
+                    .call_method(&current.object, name, "()I", &[])
+                    .unwrap()
+                    .i()
+                    .unwrap();
+                let delta = count() - before;
+                if failed {
+                    deltas.push(delta);
+                } else {
+                    assert_eq!((answer, delta), (expected, 0));
+                }
+            }
+            assert_eq!(refusals(), usize::from(stage == "C"));
+            prior.push(current);
+            if !failed {
+                super::begin_server_stopped(env, None)?;
+            }
+            with(|s| s.end_server());
+        }
+        assert_eq!(
+            deltas,
+            [1, 1],
+            "fresh failed JVM server trusted the previous facts"
+        );
         drop(session);
         Ok(())
     });

@@ -1620,3 +1620,78 @@ fn a_random_made_in_a_game_hook_is_the_modelled_random() {
         .collect::<Vec<_>>();
     assert!(counted.is_empty(), "{counted:?}");
 }
+
+#[test]
+fn ma3_retained_server_static_cannot_read_the_next_hooks_map() {
+    use horizon_native_java::{MethodRef, ServerLevels};
+    let sources=BTreeMap::from([
+        ("net/minecraft/server/MinecraftServer.java","package net.minecraft.server; public class MinecraftServer { public Iterable<?> getAllLevels(){return null;} }\n".into()),
+        ("demoprobe/Held.java","package demoprobe; public class Held { public static net.minecraft.server.MinecraftServer previous; }\n".into()),
+        ("demo/StopMixin.java",r#"package demo;
+import net.minecraft.server.MinecraftServer;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(MinecraftServer.class)
+public class StopMixin {
+    @Inject(method="stopServer()V", at=@At("TAIL"))
+    private void stop(CallbackInfo info) {
+        MinecraftServer current = (MinecraftServer)(Object)this;
+        current.getAllLevels();
+        if (demoprobe.Held.previous != null) demoprobe.Held.previous.getAllLevels();
+        demoprobe.Held.previous = current;
+    } // stop
+} // StopMixin
+"#.into())]);
+    let compile: Vec<_> = COMPILE_ONLY
+        .iter()
+        .copied()
+        .chain(["net/minecraft/server/MinecraftServer.class"])
+        .collect();
+    let fixture = Fixture::build_with("ma3-static", sources, &["StopMixin"], &compile);
+    let jar = fixture.load();
+    let weave = jar.plan_load_time_weave_with_game_hooks(MixinSide::Server);
+    let registrations = jar.register_game_hooks(&weave).unwrap();
+    let get = MethodRef {
+        owner: "net/minecraft/server/MinecraftServer".into(),
+        name: "getAllLevels".into(),
+        descriptor: "()Ljava/lang/Iterable;".into(),
+    };
+    for empty in [false, true] {
+        let mut host = StdHost::new();
+        let mut state = GameHookState::default();
+        for epoch in [9, 10] {
+            host.start_server_views();
+            let mut ordered = vec![("demo:moon".into(), 0)];
+            if epoch == 10 {
+                ordered = if empty {
+                    vec![]
+                } else {
+                    vec![("demo:earth".into(), 0)]
+                };
+            }
+            host.begin_server_stopped(Some(&ServerLevels { epoch, ordered }));
+            let mut context = GameHookContext::new();
+            let server = context.insert(GameObject::server(false));
+            jar.run_game_hook_in(
+                &registrations,
+                &mut state,
+                &mut context,
+                "java_server_stopped",
+                Some(server),
+                &[],
+                &mut host,
+                &ExecutionBudget::UNBOUNDED,
+            )
+            .unwrap();
+            let expected = usize::from(epoch == 10);
+            assert_eq!(
+                host.counted_unknown_method_calls(&get),
+                expected,
+                "retained A server read B empty={empty} epoch={epoch}"
+            );
+            assert_eq!(host.unknown_host_call_count(), expected);
+            host.end_server();
+        }
+    }
+}
