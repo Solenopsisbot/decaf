@@ -8875,6 +8875,12 @@ import net.minecraft.resources.Identifier;
 import org.apache.commons.lang3.reflect.FieldUtils;
 public class B1SafetyClean {
     static final class BlockedTarget { final int x = 1; }
+    static int iterations;
+    /** An Iterable that is not a Collection: Gson serialises its fields, and nothing else may call iterator(). */
+    static final class Once implements Iterable<String> {
+        final java.util.List<String> items = new java.util.ArrayList<>(java.util.List.of("x"));
+        public java.util.Iterator<String> iterator() { iterations++; return items.iterator(); }
+    }
     public void onInitialize() {
         // Normal class and verified-shape hidden lambda pass direct and library reflection with 0 counts.
         if (String.class.getDeclaredFields().length == 0) throw new IllegalStateException("String fields");
@@ -8907,6 +8913,11 @@ public class B1SafetyClean {
             blocked = expected.getMessage() != null && expected.getMessage().contains("ReflectionAccessFilter");
         }
         if (!blocked) throw new IllegalStateException("ReflectionAccessFilter must still block BlockedTarget");
+        // The guard's argument walk reads fields and never runs mod code: a mod Iterable's
+        // iterator() (which may consume or mutate) is not called before Gson runs.
+        String once = new Gson().toJson(new Once());
+        if (iterations != 0) throw new IllegalStateException("guard walk ran Once.iterator(): " + iterations);
+        if (!"{\"items\":[\"x\"]}".equals(once)) throw new IllegalStateException("Once json: " + once);
     }
 } // end"#,
     );
@@ -8974,6 +8985,12 @@ public class B1SafetyClean {
             "b1_safety_gson_to_json_nested",
             "com/google/gson/Gson#toJson",
             "new com.google.gson.Gson().toJson(java.util.List.of(sup));",
+        ),
+        (
+            // Past the walk's depth budget the call counts instead of guessing "no hidden class".
+            "b1_safety_gson_deep_nested",
+            "com/google/gson/Gson#toJson",
+            "Object o = sup; for (int i = 0; i < 40; i++) o = new Object[] {o}; new com.google.gson.Gson().toJson(o);",
         ),
         (
             "b1_safety_gson_filtered_composed",

@@ -491,19 +491,75 @@ public final class Boundary {
     /**
      * B1″(b): whether any argument (starting at {@code fromIndex}) directly or transitively
      * references an unverified Decaf hidden class (either as a {@link Class} or an instance).
-     * Only invoked when {@link decaf.rt.DfuCodecs#hasUnverifiedHiddenClasses()} is {@code true}.
+     * Only does any work when {@link decaf.rt.DfuCodecs#hasUnverifiedHiddenClasses()} is
+     * {@code true}, so a session that never built an unverified hidden class pays nothing.
+     *
+     * <p>A receiver ({@code receiverIndex}, or -1 for a static call) is not walked the way an
+     * argument is: it only counts when its own class is an unverified hidden class or it is a
+     * type carrier ({@link java.lang.reflect.Type}, or Gson's/Guava's {@code TypeToken}). Walking
+     * a {@code Gson} receiver's internals would find its unmodifiable factory list and count
+     * every call, and a receiver can only have absorbed a hidden class through an earlier guarded
+     * call, which was already counted (and returned a placeholder instead of running).
+     *
+     * <p>The walk itself fails closed and never runs foreign code. It reads fields reflectively
+     * and iterates only JDK containers whose iteration is pure ({@link #PURE_JDK_CONTAINERS});
+     * any other JDK container, a field it cannot open, or a graph past the depth or size budget
+     * counts the call, because "no hidden class found" would then be a guess.
      */
-    private static boolean argsContainUnverifiedHidden(Object[] args, int fromIndex) {
+    private static boolean argsContainUnverifiedHidden(Object[] args, int fromIndex, int receiverIndex) {
         if (!decaf.rt.DfuCodecs.hasUnverifiedHiddenClasses() || args == null) return false;
         IdentityHashMap<Object, Boolean> seen = new IdentityHashMap<>();
         for (int i = fromIndex; i < args.length; i++) {
-            if (containsUnverifiedHidden(args[i], seen, 0)) return true;
+            Object arg = args[i];
+            if (i == receiverIndex && arg != null && !typeCarrier(arg)) {
+                Class<?> cls = arg.getClass();
+                if (cls.isHidden() && decaf.rt.DfuCodecs.isUnverifiedHiddenClass(cls)) return true;
+                continue;
+            }
+            if (containsUnverifiedHidden(arg, seen, 0)) return true;
         }
         return false;
     }
 
+    /** A receiver whose state is a type: walking it is how a hidden class would be read. */
+    private static boolean typeCarrier(Object obj) {
+        if (obj instanceof java.lang.reflect.Type) return true;
+        for (Class<?> cur = obj.getClass(); cur != null; cur = cur.getSuperclass()) {
+            String n = cur.getName();
+            if (n.equals("com.google.gson.reflect.TypeToken") || n.equals("com.google.common.reflect.TypeToken")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The walk's budget: past either, the walk counts instead of guessing. */
+    private static final int WALK_MAX_DEPTH = 16, WALK_MAX_OBJECTS = 4096;
+
+    /**
+     * JDK containers whose iteration runs no code but the JDK's own: their iterators read the
+     * backing array or nodes directly. A wrapper or view ({@code Collections.unmodifiableList},
+     * {@code keySet()}, a {@code TreeMap} sub-map, ...) may delegate to a mod's collection, so
+     * it is not here and counts.
+     */
+    private static final Set<String> PURE_JDK_CONTAINERS = Set.of(
+            "java.util.ArrayList", "java.util.LinkedList", "java.util.ArrayDeque",
+            "java.util.HashMap", "java.util.LinkedHashMap", "java.util.TreeMap",
+            "java.util.HashSet", "java.util.LinkedHashSet", "java.util.TreeSet",
+            "java.util.IdentityHashMap", "java.util.Arrays$ArrayList",
+            "java.util.ImmutableCollections$List12", "java.util.ImmutableCollections$ListN",
+            "java.util.ImmutableCollections$Set12", "java.util.ImmutableCollections$SetN",
+            "java.util.ImmutableCollections$Map1", "java.util.ImmutableCollections$MapN",
+            "java.util.Collections$EmptyList", "java.util.Collections$EmptySet",
+            "java.util.Collections$EmptyMap", "java.util.Collections$SingletonList",
+            "java.util.Collections$SingletonSet", "java.util.Collections$SingletonMap",
+            "java.util.concurrent.ConcurrentHashMap", "java.util.concurrent.CopyOnWriteArrayList",
+            "java.util.KeyValueHolder", "java.util.AbstractMap$SimpleEntry",
+            "java.util.AbstractMap$SimpleImmutableEntry");
+
     private static boolean containsUnverifiedHidden(Object obj, IdentityHashMap<Object, Boolean> seen, int depth) {
-        if (obj == null || depth > 8 || seen.size() > 256) return false;
+        if (obj == null) return false;
+        if (depth > WALK_MAX_DEPTH || seen.size() > WALK_MAX_OBJECTS) return true;
         if (obj instanceof Class<?> cls) {
             return cls.isHidden() && decaf.rt.DfuCodecs.isUnverifiedHiddenClass(cls);
         }
@@ -516,6 +572,15 @@ public final class Boundary {
             return false;
         }
         if (seen.put(obj, Boolean.TRUE) != null) return false;
+        if (cls.isArray()) {
+            if (cls.getComponentType().isPrimitive()) return false;
+            for (Object elem : (Object[]) obj) {
+                if (containsUnverifiedHidden(elem, seen, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (cls.getClassLoader() != null) return fieldsContainUnverifiedHidden(obj, cls, seen, depth);
+        // A JDK object: its fields are closed to reflection, so only what the JDK exposes purely.
         if (obj instanceof java.lang.reflect.ParameterizedType pt) {
             if (containsUnverifiedHidden(pt.getRawType(), seen, depth + 1)
                     || containsUnverifiedHidden(pt.getOwnerType(), seen, depth + 1)) {
@@ -538,17 +603,17 @@ public final class Boundary {
             }
             return false;
         }
-        if (obj instanceof Object[] arr) {
-            for (Object elem : arr) {
-                if (containsUnverifiedHidden(elem, seen, depth + 1)) return true;
+        if (obj instanceof java.lang.reflect.TypeVariable<?>) return false;
+        boolean container = obj instanceof Iterable<?> || obj instanceof Map<?, ?> || obj instanceof Map.Entry<?, ?>
+                || obj instanceof java.util.Optional<?> || obj instanceof java.util.concurrent.atomic.AtomicReference<?>
+                || obj instanceof java.lang.ref.Reference<?>;
+        if (!container) return false; // a JDK leaf (a Writer, a Path, a UUID, ...) holds no mod object
+        if (!PURE_JDK_CONTAINERS.contains(cls.getName())) {
+            if (obj instanceof java.util.Optional<?> opt) return containsUnverifiedHidden(opt.orElse(null), seen, depth + 1);
+            if (obj instanceof java.util.concurrent.atomic.AtomicReference<?> ref) {
+                return containsUnverifiedHidden(ref.get(), seen, depth + 1);
             }
-            return false;
-        }
-        if (obj instanceof Iterable<?> it) {
-            for (Object elem : it) {
-                if (containsUnverifiedHidden(elem, seen, depth + 1)) return true;
-            }
-            return false;
+            return true; // a wrapper, view or unknown JDK container: count rather than run its iterator
         }
         if (obj instanceof Map<?, ?> map) {
             for (Map.Entry<?, ?> entry : map.entrySet()) {
@@ -559,15 +624,40 @@ public final class Boundary {
             }
             return false;
         }
-        if (cls.isArray()) return false;
+        if (obj instanceof Map.Entry<?, ?> entry) {
+            return containsUnverifiedHidden(entry.getKey(), seen, depth + 1)
+                    || containsUnverifiedHidden(entry.getValue(), seen, depth + 1);
+        }
+        for (Object elem : (Iterable<?>) obj) {
+            if (containsUnverifiedHidden(elem, seen, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * A mod or library object: every instance field, read reflectively (no getter, iterator or
+     * {@code toString} of the object runs). A field that will not open counts the call.
+     */
+    private static boolean fieldsContainUnverifiedHidden(Object obj, Class<?> cls,
+            IdentityHashMap<Object, Boolean> seen, int depth) {
         for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
-            if (cur.getClassLoader() == null) break;
+            if (cur.getClassLoader() == null) {
+                // A JDK superclass (AbstractList, Thread, ...): its own fields are closed. Only
+                // the abstract collection bases hold no instance state a subclass could hide in.
+                String n = cur.getName();
+                if (n.startsWith("java.util.Abstract") || n.equals("java.lang.Number")
+                        || n.equals("java.lang.Record") || n.equals("java.lang.Enum")) {
+                    break;
+                }
+                return true;
+            }
             for (Field f : cur.getDeclaredFields()) {
                 if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) continue;
-                if (!f.trySetAccessible()) continue;
+                if (!f.trySetAccessible()) return true;
                 try {
                     if (containsUnverifiedHidden(f.get(obj), seen, depth + 1)) return true;
-                } catch (IllegalAccessException ignored) {
+                } catch (IllegalAccessException closed) {
+                    return true;
                 }
             }
         }
@@ -798,7 +888,7 @@ public final class Boundary {
                         } else if (decision.action == Action.GUARD
                                 && LibraryPolicy.unverifiedHiddenClassReader(
                                         internal(member.getDeclaringClass()), member.getName())) {
-                            if (argsContainUnverifiedHidden(args, 1)) {
+                            if (argsContainUnverifiedHidden(args, 1, 1)) {
                                 return counted(owner, name, desc, result);
                             }
                         } else if (decision.action == Action.GUARD
@@ -1098,7 +1188,7 @@ public final class Boundary {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
             } else if (LibraryPolicy.unverifiedHiddenClassReader(owner, name)) {
-                if (argsContainUnverifiedHidden(args, 0)) {
+                if (argsContainUnverifiedHidden(args, 0, isStatic ? -1 : 0)) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
             }
