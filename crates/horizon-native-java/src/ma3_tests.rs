@@ -284,3 +284,159 @@ fn ma3_missing_start_or_missing_stopping_never_seals_the_ledger() {
     host.set_server_levels(Some(&snapshot(11, 3)));
     counted(&mut host, levels);
 }
+
+fn players(host: &mut StdHost, local: bool) -> Value {
+    let (marker, owner, name) = if local {
+        (
+            "game/level/demo:moon",
+            "net/minecraft/server/level/ServerLevel",
+            "players",
+        )
+    } else {
+        (
+            "game/player-list",
+            "net/minecraft/server/players/PlayerList",
+            "getPlayers",
+        )
+    };
+    let target = if local {
+        host.view_level("demo:moon")
+    } else {
+        crate::game_object::server_value(marker.into())
+    };
+    call(host, &target, owner, name, "()Ljava/util/List;")
+}
+fn player_firing(host: &mut StdHost, uuid: u128, id: &str) {
+    let mut f = EventFacade::default();
+    f.players.push(crate::events::FacadePlayer {
+        uuid,
+        level: Some(id.into()),
+        ..Default::default()
+    });
+    host.set_game_event_firing(Some(EventFiring::new(
+        GameEvent::ServerStopping,
+        f.into(),
+        EventContext::default(),
+    )));
+}
+#[test]
+fn ma3_cursors_track_their_player_source() {
+    for local in [false, true] {
+        let mut h = StdHost::new();
+        h.start_server_views();
+        player_firing(&mut h, 1, "demo:moon");
+        let list = players(&mut h, local);
+        let cursor = iterator(&mut h, &list);
+        let sub = h
+            .invoke_instance(
+                &MethodRef {
+                    owner: "java/util/List".into(),
+                    name: "subList".into(),
+                    descriptor: "(II)Ljava/util/List;".into(),
+                },
+                &list,
+                &[Value::Int(0), Value::Int(1)],
+            )
+            .unwrap();
+        player_firing(&mut h, 2, "demo:moon");
+        counted(&mut h, |h| next(h, &cursor));
+        counted(&mut h, |h| size(h, &sub));
+        let cursor = iterator(&mut h, &list);
+        h.set_server_levels(Some(&snapshot(10, 0)));
+        let has = |h: &mut StdHost| call(h, &cursor, "java/util/Iterator", "hasNext", "()Z");
+        assert_eq!(has(&mut h), Value::Int(1));
+        assert_eq!(h.unknown_host_call_count(), 2);
+        player_firing(&mut h, 2, "demo:away");
+        if local {
+            counted(&mut h, has)
+        } else {
+            assert_eq!(has(&mut h), Value::Int(1));
+            assert_eq!(h.unknown_host_call_count(), 2);
+        }
+    }
+}
+#[test]
+fn ma3_player_operands_copy_live_and_count_closed() {
+    for local in [false, true] {
+        let mut h = StdHost::new();
+        h.start_server_views();
+        player_firing(&mut h, 2, "demo:moon");
+        let view = players(&mut h, local);
+        for phase in 0..3 {
+            if phase == 1 {
+                h.begin_server_stopped(None);
+            } else if phase == 2 {
+                h.end_server();
+            }
+            let copy = Value::Ref(Some(format!("java/util/ArrayList#copy{phase}")));
+            for (name, desc, len) in [
+                ("<init>", "(Ljava/util/Collection;)V", 1),
+                ("addAll", "(Ljava/util/Collection;)Z", 2),
+            ] {
+                let before = h.unknown_host_call_count();
+                let result = h.invoke_instance(
+                    &MethodRef {
+                        owner: "java/util/ArrayList".into(),
+                        name: name.into(),
+                        descriptor: desc.into(),
+                    },
+                    &copy,
+                    std::slice::from_ref(&view),
+                );
+                assert!(result.is_ok(), "{name} failed at phase {phase}: {result:?}");
+                if phase == 0 {
+                    assert_eq!(size(&mut h, &copy), Value::Int(len));
+                }
+                assert_eq!(
+                    h.unknown_host_call_count(),
+                    before + usize::from(phase != 0)
+                );
+            }
+        }
+    }
+}
+#[test]
+fn ma3_cannot_reuse_an_earlier_epoch() {
+    let mut h = StdHost::new();
+    firing(&mut h, GameEvent::ServerStarting);
+    for epoch in [11, 12] {
+        h.start_server_views();
+        h.set_server_levels(Some(&snapshot(epoch, 1)));
+        assert!(h.server_level_members().is_some());
+    }
+    h.start_server_views();
+    h.set_server_levels(Some(&snapshot(11, 1)));
+    counted(&mut h, levels);
+}
+
+#[test]
+fn ma3_a_new_failed_attempt_cannot_reuse_the_gap() {
+    for empty in [true, false] {
+        let mut host = StdHost::new();
+        host.start_server_views();
+        firing(&mut host, GameEvent::ServerStopping);
+        let mut proof = snapshot(11, 1);
+        if empty {
+            proof.ordered.clear();
+        }
+        host.set_server_levels(Some(&proof));
+        let held = levels(&mut host);
+        host.begin_server_stopped(Some(&proof));
+        host.end_server();
+        assert_eq!(
+            size(&mut host, &held),
+            Value::Int(if empty { 0 } else { 2 })
+        );
+        host.begin_failed_server_stopped();
+        host.begin_failed_server_stopped();
+        firing(&mut host, GameEvent::ServerStopped);
+        counted(&mut host, levels);
+        counted(&mut host, |h| size(h, &held));
+        host.end_server();
+        host.start_server_views();
+        host.set_server_levels(Some(&snapshot(12, 1)));
+        let next = levels(&mut host);
+        assert_eq!(size(&mut host, &next), Value::Int(2));
+        assert_eq!(host.unknown_host_call_count(), 2);
+    }
+}

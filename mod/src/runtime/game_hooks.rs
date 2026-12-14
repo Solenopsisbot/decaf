@@ -1086,7 +1086,12 @@ impl<H: Host> GameHookHost<'_, H> {
                     .dimension
                     .as_deref()
                     .ok_or_else(|| unmodelled(marker, r))?;
-                Ok(self.context.insert(GameObject::level(dimension)))
+                let level = self.context.insert(GameObject::level(dimension));
+                Ok(if let Some(host) = self.inner.as_std_host() {
+                    host.scope_server_level(level)
+                } else {
+                    level
+                })
             }
             ("getServer", "()Lnet/minecraft/server/MinecraftServer;")
                 if entity || object.kind == GameObjectKind::Level =>
@@ -1294,6 +1299,10 @@ fn is_fabric_event_invoker(value: &Value) -> bool {
 }
 
 impl<H: Host> Host for GameHookHost<'_, H> {
+    fn as_std_host(&self) -> Option<&crate::runtime::StdHost> {
+        self.inner.as_std_host()
+    }
+
     // Every member the bootstrap host answers is forwarded to it, so a callback's collections,
     // hash tables, iterators, console and counted operands behave as an entrypoint's do (#246's
     // review: the trait defaults answered silently here, a respawned player's two lives were two
@@ -1870,6 +1879,13 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         receiver: &Value,
         args: &[Value],
     ) -> Result<Value, NativeError> {
+        if self
+            .inner
+            .as_std_host()
+            .is_some_and(|host| host.closed_level(receiver))
+        {
+            return self.inner.invoke_instance(r, receiver, args);
+        }
         // The server's saved data (storage, types, a `SavedData`'s dirty
         // flag) lives on the jar's bootstrap host, across firings.
         if facade_saved_data::owns_call(r, crate::runtime::game_object::text(receiver).map(String::as_str)) {
@@ -2458,6 +2474,17 @@ impl NativeJar {
         host: &mut H,
         budget: &ExecutionBudget,
     ) -> Result<GameHookRun, NativeError> {
+        let scope = |v: Value| {
+            if let Some(host) = host.as_std_host() {
+                host.scope_server_level(v)
+            } else {
+                v
+            }
+        };
+        let receiver = receiver.map(scope);
+        let actual = actual.map(scope);
+        let scoped: Vec<_> = args.iter().cloned().map(scope).collect();
+        let args = scoped.as_slice();
         let entries = registrations.entries(hook);
         let Some(first) = entries.first() else {
             return Err(NativeError::Metadata(format!(
@@ -2871,6 +2898,39 @@ mod tests {
             panic!("not a handle")
         };
         assert_eq!(respawned.same_object(&event_respawned), Some(true));
+    }
+
+    #[test]
+    fn ma3_a_hook_cannot_resolve_an_old_level_by_its_dimension() {
+        let mut inner = StdHost::new();
+        inner.start_server_views();
+        let old = inner.view_level("demo:moon");
+        inner.start_server_views();
+        let fresh = inner.view_level("demo:moon");
+        let mut context = GameHookContext::default();
+        context.insert(GameObject::level("demo:moon"));
+        let server = context.insert(GameObject::server(true));
+        let model = MixinModel::default();
+        let mut initialized = BTreeSet::new();
+        let mut hook = GameHookHost {
+            inner: &mut inner,
+            context: &mut context,
+            model: &model,
+            initialized: &mut initialized,
+        };
+        let r = MethodRef {
+            owner: "net/minecraft/server/level/ServerLevel".into(),
+            name: "getServer".into(),
+            descriptor: "()Lnet/minecraft/server/MinecraftServer;".into(),
+        };
+        assert_eq!(hook.invoke_instance(&r, &fresh, &[]).unwrap(), server);
+        assert_eq!(hook.inner.unknown_host_call_count(), 0);
+        let _ = hook.invoke_instance(&r, &old, &[]);
+        assert_eq!(
+            hook.inner.unknown_host_call_count(),
+            1,
+            "a stale hook reached the new server"
+        );
     }
 
     #[test]

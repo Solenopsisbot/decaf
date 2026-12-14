@@ -58,11 +58,13 @@ pub(crate) struct ServerViews {
     scope: Option<u64>,
     managed: bool,
     epoch: Option<u64>,
-    last_epoch: Option<u64>,
+    prior_epoch: Option<u64>,
     opens: HashMap<String, u32>,
     ambiguous: bool,
     ordered: Option<Vec<(String, u32)>>,
     revision: u64,
+    members: Vec<Value>,
+    players: HashMap<Option<String>, (u64, Vec<Value>)>,
     roots: HashMap<Source, HostRef>,
     views: HashMap<u64, (Weak<String>, View)>,
 }
@@ -85,7 +87,7 @@ impl ServerViews {
                 return Some(vec![]);
             }
             if self.ambiguous
-                || self.last_epoch == Some(levels.epoch)
+                || self.prior_epoch.is_some_and(|prior| levels.epoch <= prior)
                 || self.epoch.is_some_and(|epoch| epoch != levels.epoch)
             {
                 self.ambiguous = true;
@@ -107,6 +109,16 @@ impl ServerViews {
         });
         if self.ordered != ordered {
             self.revision += 1;
+            self.members = ordered
+                .iter()
+                .flatten()
+                .map(|(id, _)| {
+                    Value::Host(HostRef::server_level(
+                        id,
+                        self.scope.expect("verified visit"),
+                    ))
+                })
+                .collect();
             self.ordered = ordered;
         }
     }
@@ -115,7 +127,9 @@ impl ServerViews {
         if self.phase == Phase::Live {
             // No pre-dispatch proof. Never reuse the last live visit.
             self.ordered = None;
+            self.members.clear();
         }
+        self.players.clear();
         self.phase = Phase::Gap;
     }
 
@@ -170,17 +184,54 @@ impl StdHost {
     /// A bridge error must close access even if some elements were already resolved.
     pub fn invalidate_server_levels(&mut self) {
         self.server_views.ordered = None;
+        self.server_views.members.clear();
         self.server_views.revision += 1;
     }
 
     /// Start a new view lifetime even if a previous stop was missed.
     pub fn start_server_views(&mut self) {
+        self.reset_server_views(Some(serial()), Phase::Live);
+    }
+
+    // Sunrise 814d486 fresh_epoch allocates monotonically across the process.
+    // Only a nonempty visit can advance the high-water mark.
+    fn reset_server_views(&mut self, scope: Option<u64>, phase: Phase) {
         *self.server_views = ServerViews {
             managed: true,
-            scope: Some(serial()),
-            last_epoch: self.server_views.epoch.or(self.server_views.last_epoch),
+            scope,
+            phase,
+            prior_epoch: self.server_views.epoch.or(self.server_views.prior_epoch),
             ..Default::default()
         };
+    }
+
+    /// Duplicate notifications in the same failed dispatch are harmless.
+    pub fn failed_server_stopped(&self) -> bool {
+        self.server_views.phase == Phase::Stopped && self.server_views.scope.is_none()
+    }
+
+    /// A distinct SDK attempt reached STOPPED before any real start. No old
+    /// membership or view, including a verified empty one, belongs to it.
+    pub fn begin_failed_server_stopped(&mut self) {
+        self.reset_server_views(None, Phase::Stopped);
+    }
+
+    /// Compare before and after a live visit without rebuilding the level handles.
+    pub fn server_level_revision(&self) -> u64 {
+        self.server_views.revision
+    }
+
+    /// Stamp a newly supplied game argument once, never rebind an old scope.
+    pub fn scope_server_level(&self, value: Value) -> Value {
+        if let Value::Host(h) = &value
+            && h.kind() == HostKind::GameLevel
+            && h.level_scope().is_none()
+            && let Some(id) = h.key().strip_prefix("game/level/")
+            && self.server_views.scope.is_some()
+        {
+            return self.view_level(id);
+        }
+        value
     }
 
     /// Install a complete ordered live visit. None is unknown, even with a full ledger.
@@ -193,6 +244,7 @@ impl StdHost {
         if self.server_views.phase == Phase::Live {
             let proof = self.server_views.scope.and(levels);
             self.server_views.install(proof);
+            self.server_views.players.clear();
             self.server_views.phase = Phase::Stopped;
         }
     }
@@ -211,7 +263,7 @@ impl StdHost {
         matches!(value,Value::Host(level) if level.kind()==HostKind::GameLevel
             && level.key().starts_with("game/level/")
             && (self.server_views.phase != Phase::Live
-                || level.level_scope().is_some_and(|scope| Some(scope) != self.server_views.scope)))
+                || level.level_scope() != self.server_views.scope))
     }
 
     /// Membership consumed by the JVM bridge. The returned values carry the
@@ -232,14 +284,8 @@ impl StdHost {
                     .collect(),
             );
         }
-        Some(
-            state
-                .ordered
-                .as_ref()?
-                .iter()
-                .map(|(id, _)| self.view_level(id))
-                .collect(),
-        )
+        state.ordered.as_ref()?;
+        Some(state.members.clone())
     }
 
     /// Identity test for handles already admitted by this host, including iterators.
@@ -249,14 +295,105 @@ impl StdHost {
             .is_some_and(|v| v.source == Source::Levels)
     }
 
+    /// Only the element just returned by this cursor may bypass an ordinary
+    /// closed-level encode. Check both its position and scoped identity.
+    pub fn returned_level_index(&self, cursor: &Value, answer: &Value) -> Option<usize> {
+        let state = &self.server_views;
+        let view = state.view(cursor)?;
+        if view.source != Source::Levels
+            || view.revision != state.revision
+            || state.ordered.is_none()
+        {
+            return None;
+        }
+        let index = view.next?.checked_sub(1)?;
+        let (Value::Host(expected), Value::Host(actual)) = (state.members.get(index)?, answer)
+        else {
+            return None;
+        };
+        (expected.same_object(actual) == Some(true)).then_some(index)
+    }
+
     pub(crate) fn levels_view(&mut self) -> Option<Value> {
-        self.server_level_members()?;
+        if self.server_views.managed {
+            self.server_views.ordered.as_ref()?;
+        } else {
+            self.game_event.as_ref()?;
+        }
         Some(self.server_views.root(Source::Levels))
     }
 
     pub(crate) fn players_view(&mut self, level: Option<&str>) -> Value {
-        self.server_views
-            .root(Source::Players(level.map(str::to_owned)))
+        let key = level.map(str::to_owned);
+        if !self.server_views.players.contains_key(&key) {
+            self.server_views
+                .players
+                .insert(key.clone(), (serial(), Vec::new()));
+            self.refresh_player_views();
+        }
+        self.server_views.root(Source::Players(key))
+    }
+
+    // Observe every installed firing, even if no cursor is read in between.
+    // Index only the sources in use. size, hasNext and next don't scan players.
+    pub(crate) fn refresh_player_views(&mut self) {
+        let Some(firing) = self.game_event.as_ref() else {
+            return;
+        };
+        for (level, (revision, values)) in &mut self.server_views.players {
+            let players = firing
+                .facade
+                .players
+                .iter()
+                .filter(|p| level.is_none() || p.level == *level)
+                .map(crate::game_object::listed_player)
+                .collect::<Vec<_>>();
+            if *values != players {
+                *revision = serial();
+                *values = players;
+            }
+        }
+    }
+
+    fn view_rows(&self, view: &View) -> Option<(u64, std::borrow::Cow<'_, [Value]>)> {
+        use std::borrow::Cow;
+        let state = &self.server_views;
+        let (revision, values): (u64, Cow<'_, [Value]>) = match &view.source {
+            Source::Levels if !state.managed && state.phase == Phase::Live => {
+                (state.revision, Cow::Owned(self.server_level_members()?))
+            }
+            Source::Levels => {
+                state.ordered.as_ref()?;
+                (state.revision, Cow::Borrowed(&state.members))
+            }
+            Source::Players(level) => {
+                if state.phase != Phase::Live {
+                    return None;
+                }
+                self.game_event.as_ref()?;
+                let (revision, players) = state.players.get(level)?;
+                (*revision, Cow::Borrowed(players))
+            }
+        };
+        if (view.next.is_some() || view.range.is_some()) && view.revision != revision {
+            return None;
+        }
+        Some((revision, values))
+    }
+
+    pub(crate) fn server_collection_contents(
+        &self,
+        value: &Value,
+    ) -> Option<std::borrow::Cow<'_, [Value]>> {
+        let view = self.server_views.view(value)?;
+        if view.next.is_some() {
+            return None;
+        }
+        let (_, values) = self.view_rows(view)?;
+        if let Some((lo, hi)) = view.range {
+            return Some(std::borrow::Cow::Owned(values.get(lo..hi)?.to_vec()));
+        }
+        Some(values)
     }
 
     pub(crate) fn server_view_call(
@@ -265,6 +402,15 @@ impl StdHost {
         receiver: &Value,
         args: &[Value],
     ) -> Option<Result<Value, NativeError>> {
+        if matches!(r.name.as_str(), "<init>" | "addAll")
+            && r.descriptor.contains("Ljava/util/Collection;")
+            && args.iter().any(|arg| {
+                matches!(arg,Value::Host(h) if h.kind()==HostKind::ServerView)
+                    && self.server_collection_contents(arg).is_none()
+            })
+        {
+            return Some(self.unknown_host_call(r));
+        }
         let Value::Host(handle) = receiver else {
             return None;
         };
@@ -305,26 +451,7 @@ impl StdHost {
         ) {
             return None;
         }
-        if (view.next.is_some() || view.range.is_some())
-            && view.revision != self.server_views.revision
-        {
-            return None;
-        }
-        let values = match &view.source {
-            Source::Levels => self.server_level_members()?,
-            Source::Players(level) => {
-                if self.server_views.phase != Phase::Live {
-                    return None;
-                }
-                let facade = &self.game_event.as_ref()?.facade;
-                facade
-                    .players
-                    .iter()
-                    .filter(|p| level.is_none() || p.level == *level)
-                    .map(|p| crate::game_object::player_value(facade, p.uuid))
-                    .collect()
-            }
-        };
+        let (revision, values) = self.view_rows(&view)?;
         let (from, to) = view.range.unwrap_or((0, values.len()));
         let slice = values.get(from..to)?;
         let len = slice.len();
@@ -341,7 +468,7 @@ impl StdHost {
                 _ => None,
             };
         }
-        view.revision = self.server_views.revision;
+        view.revision = revision;
         match (name, desc, args) {
             ("size", "()I", []) => Some(Value::Int(len.try_into().ok()?)),
             ("isEmpty", "()Z", []) => Some(Value::Int(i32::from(len == 0))),

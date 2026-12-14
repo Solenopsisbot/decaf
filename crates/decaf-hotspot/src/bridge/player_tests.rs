@@ -209,6 +209,7 @@ fn with_vm(tag: &str, body: impl FnOnce(&mut JNIEnv) -> Result<(), String>) {
         r#"public class ServerLevel {
         static { Bridge.linkVirtual("java/util/Collection", "size", "()I"); } // reenter"#,
     );
+    let failing = cold.replace("; } // reenter",r#"; if (Boolean.parseBoolean("true")) throw new IllegalStateException("init"); } // reenter"#);
     let mut sources = Vec::new();
     java_sources(&crate_dir.join("java/decaf/rt"), &mut sources);
     for (rel, body) in [
@@ -227,7 +228,9 @@ fn with_vm(tag: &str, body: impl FnOnce(&mut JNIEnv) -> Result<(), String>) {
         ("net/minecraft/world/entity/Entity.java", ENTITY),
         (
             "net/minecraft/server/level/ServerLevel.java",
-            if tag == "ma3-cold" {
+            if tag == "ma3-throw" {
+                &failing
+            } else if tag == "ma3-cold" {
                 &cold
             } else {
                 SERVER_LEVEL_SOURCE
@@ -266,6 +269,15 @@ fn with_vm(tag: &str, body: impl FnOnce(&mut JNIEnv) -> Result<(), String>) {
             "package net.minecraft.world.phys;\npublic abstract class HitResult { }\n",
         ),
         ("decaf/rt/WorldThreadsProbe.java", WORLD_THREADS_PROBE),
+        ("decaf/rt/TypedProbe.java", TYPED_PROBE),
+        (
+            "net/minecraft/server/MinecraftServer.java",
+            r#"package net.minecraft.server;
+        public class MinecraftServer {
+            public Iterable<?> getAllLevels() { return (Iterable<?>) decaf.rt.Bridge.call(4, this, new Object[0]); }
+        } // MinecraftServer
+        "#,
+        ),
     ] {
         sources.push(write_java(&src, rel, body));
     }
@@ -334,6 +346,7 @@ fn facts() -> Facts {
     let mut facts = Facts::default();
     for name in [
         "net/minecraft/server/players/PlayerList",
+        "net/minecraft/server/MinecraftServer",
         "net/minecraft/server/dedicated/DedicatedPlayerList",
         "net/minecraft/client/server/IntegratedPlayerList",
         "net/minecraft/world/entity/Entity",
@@ -364,6 +377,13 @@ fn facts() -> Facts {
         "net/minecraft/server/level/ServerLevel",
         "equals",
         "(Ljava/lang/Object;)Z",
+    );
+    facts.push_member(
+        false,
+        false,
+        "net/minecraft/server/MinecraftServer",
+        "getAllLevels",
+        "()Ljava/lang/Iterable;",
     );
     facts
 }
@@ -758,18 +778,9 @@ fn a_second_world_gets_a_new_player_list_and_new_players() {
         // said again mid-server is a no-op: nothing is swept, and the list, the player and the
         // level cross as the very objects that crossed before, still held. The other kind is
         // refused (and counted), and the kind said first stays (ingame-r5's question for r22).
-        // Starting the running server again is the same no-op.
         let before = refusals();
         with(|s| s.set_player_list_class(false))?;
         assert_eq!(refusals(), before, "naming the same kind again counted");
-        // A second start with no stop between (an embedder that missed a `SERVER_STOPPED`) keeps
-        // world 2's objects, as below, and is counted once as another server (re-review MA1).
-        with(|s| s.start_server(false))?;
-        assert_eq!(
-            refusals() - before,
-            1,
-            "a start without a stop was not counted"
-        );
         let before = refusals();
         let refused = with(|s| s.set_player_list_class(true)).unwrap_err();
         assert!(refused.contains("IntegratedPlayerList"), "{refused}");
@@ -890,6 +901,10 @@ fn a_second_world_gets_a_new_player_list_and_new_players() {
             !list2_weak.is_garbage_collected(env).unwrap(),
             "world 2's list was collected: the bridge did not hold it"
         );
+        let before = refusals();
+        with(|s| s.start_server(false))?;
+        assert_eq!(refusals() - before, 1, "a later real start must count once");
+        assert!(!session_pinned(&overworld()));
         drop(session);
         Ok(())
     });
@@ -1282,6 +1297,10 @@ fn collection_method(key: &str, name: &str) -> Value {
         ),
     };
     with(|s| {
+        let receiver = s
+            .backend
+            .host()
+            .scope_server_level(Value::Host(HostRef::new(kind, key)));
         s.backend
             .host()
             .invoke_instance(
@@ -1290,7 +1309,7 @@ fn collection_method(key: &str, name: &str) -> Value {
                     name: name.into(),
                     descriptor: descriptor.into(),
                 },
-                &Value::Host(HostRef::new(kind, key)),
+                &receiver,
                 &[],
             )
             .unwrap()
@@ -1604,6 +1623,284 @@ fn ma3_cold_first_level_after_a_verified_empty_start() {
         assert!(try_cross(env, &overworld(), SERVER_LEVEL).is_err());
         assert!(hand_back(env, &closed).is_err());
         assert_eq!(refusals(), 0);
+        drop(session);
+        Ok(())
+    });
+}
+
+const TYPED_PROBE: &str = r#"package decaf.rt;
+
+import decaf.rt.sandbox.ClassInputs;
+import decaf.rt.sandbox.Rewrite;
+import java.lang.classfile.*;
+import java.lang.invoke.MethodHandles;
+import java.util.Iterator;
+import net.minecraft.server.level.ServerLevel;
+
+public class TypedProbe {
+    public static void install() throws Exception {
+        var cf = ClassFile.of();
+        var rewrite = new Rewrite(new ClassInputs(n -> null));
+        try (var in = TypedProbe.class.getResourceAsStream("TypedLoop.class")) {
+            var model = cf.parse(in.readAllBytes());
+            rewrite.forClass(model);
+            byte[] guarded = cf.transformClass(model, ClassTransform.transformingMethodBodies(
+                (builder, element) -> {
+                    if (!rewrite.rewrite(builder, element)) builder.with(element);
+                }));
+            if (!new String(guarded, java.nio.charset.StandardCharsets.ISO_8859_1).contains("checkCast"))
+                throw new AssertionError("missing cast guard");
+            MethodHandles.lookup().defineClass(guarded);
+        } finally { Rewrite.clearSuperclass(); }
+    } // install
+} // TypedProbe
+
+class TypedLoop {
+    public static boolean read(Iterable<ServerLevel> levels, Object expected) {
+        ServerLevel element = levels.iterator().next();
+        if (element != expected) return false;
+        int n = 0;
+        for (ServerLevel level : levels) {
+            if (level != expected) return false;
+            n++;
+        } // loop
+        return n == 1;
+    } // read
+} // TypedLoop
+"#;
+
+fn ma3_world(epoch: u64) -> horizon_native_java::ServerLevels {
+    horizon_native_java::ServerLevels {
+        epoch,
+        ordered: vec![("minecraft:overworld".into(), 0)],
+    }
+}
+fn ma3_fire() {
+    use horizon_native_java::events::{EventContext, EventFacade, EventFiring, GameEvent};
+    with(|s| {
+        s.backend
+            .host()
+            .set_game_event_firing(Some(EventFiring::new(
+                GameEvent::ServerStopping,
+                EventFacade::default().into(),
+                EventContext::default(),
+            )))
+    });
+}
+fn ma3_view(env: &mut JNIEnv) -> Crossed {
+    cross(
+        env,
+        &collection_method("game/server", "getAllLevels"),
+        "Ljava/lang/Iterable;",
+    )
+}
+
+#[test]
+fn ma3_rewritten_assignment_and_loop_keep_references_after_stop() {
+    if in_child(
+        "bridge::player_tests::ma3_rewritten_assignment_and_loop_keep_references_after_stop",
+    ) {
+        return;
+    }
+    with_vm("ma3-typed", |env| {
+        let mut state = State::try_new(StdHost::with_counted_history(), facts())?;
+        state.start_server(false)?;
+        let session = install(state);
+        ma3_fire();
+        super::set_server_levels(env, Some(&ma3_world(41)))?;
+        let view = ma3_view(env);
+        let level = cross(env, &overworld(), SERVER_LEVEL);
+        env.call_static_method("decaf/rt/TypedProbe", "install", "()V", &[])
+            .unwrap_or_else(|e| {
+                let _ = env.exception_describe();
+                panic!("rewrite: {e:?}")
+            });
+        for phase in ["live", "stopped", "gap"] {
+            match phase {
+                "stopped" => super::begin_server_stopped(env, Some(&ma3_world(41)))?,
+                "gap" => {
+                    with(|s| s.end_server());
+                }
+                _ => {}
+            }
+            let before = refusals();
+            let read = env
+                .call_static_method(
+                    "decaf/rt/TypedLoop",
+                    "read",
+                    "(Ljava/lang/Iterable;Ljava/lang/Object;)Z",
+                    &[JValue::Object(&view.object), JValue::Object(&level.object)],
+                )
+                .and_then(|v| v.z());
+            if read.is_err() {
+                let _ = env.exception_describe();
+            }
+            assert_eq!(read.ok(), Some(true), "typed loop during {phase}");
+            assert_eq!(refusals(), before);
+            assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 0);
+            if phase != "live" {
+                assert!(hand_back(env, &level.object).is_err());
+                assert!(
+                    env.call_method(
+                        &level.object,
+                        "equals",
+                        "(Ljava/lang/Object;)Z",
+                        &[JValue::Object(&level.object)]
+                    )
+                    .is_err()
+                );
+                env.exception_clear().unwrap();
+                assert_eq!(refusals(), before + 1);
+            }
+        }
+        drop(session);
+        Ok(())
+    });
+}
+
+#[test]
+fn ma3_missed_stop_retires_levels_in_either_crossing_order() {
+    if in_child("bridge::player_tests::ma3_missed_stop_retires_levels_in_either_crossing_order") {
+        return;
+    }
+    with_vm("ma3-missed", |env| {
+        let mut state = State::try_new(StdHost::with_counted_history(), facts())?;
+        state.start_server(false)?;
+        let session = install(state);
+        for epoch in [1, 3] {
+            ma3_fire();
+            super::set_server_levels(env, Some(&ma3_world(epoch)))?;
+            let early = (epoch == 1).then(|| cross(env, &overworld(), SERVER_LEVEL));
+            let view = ma3_view(env);
+            let old = cross(env, &overworld(), SERVER_LEVEL);
+            let cursor = object_method(env, &view.object, "iterator", "()Ljava/util/Iterator;");
+            let before = refusals();
+            with(|s| s.start_server(false))?;
+            assert_eq!(refusals(), before + 1);
+            assert!(
+                with(|s| s.handles.id(&overworld()).is_none()),
+                "old level survived a missed stop"
+            );
+            assert!(hand_back(env, &old.object).is_err());
+            ma3_fire();
+            super::set_server_levels(env, Some(&ma3_world(epoch + 1)))?;
+            let next = ma3_view(env);
+            let iter = object_method(env, &next.object, "iterator", "()Ljava/util/Iterator;");
+            let fresh = object_method(env, &iter, "next", "()Ljava/lang/Object;");
+            let tick = cross(env, &overworld(), SERVER_LEVEL);
+            assert!(same(env, &fresh, &tick.object));
+            assert!(!same(env, &fresh, &old.object));
+            let before = with(|s| s.backend.host().unknown_host_call_count());
+            let _ = env.call_method(&cursor, "hasNext", "()Z", &[]);
+            env.exception_clear().unwrap();
+            assert_eq!(
+                with(|s| s.backend.host().unknown_host_call_count()),
+                before + 1
+            );
+            drop(early);
+            with(|s| s.end_server());
+            with(|s| s.start_server(false))?;
+        }
+        drop(session);
+        Ok(())
+    });
+}
+
+#[test]
+fn ma3_failed_attempt_after_ended_world_has_its_own_server() {
+    if in_child("bridge::player_tests::ma3_failed_attempt_after_ended_world_has_its_own_server") {
+        return;
+    }
+    with_vm("ma3-failed-after", |env| {
+        let session = install(State::try_new(StdHost::with_counted_history(), facts())?);
+        for epoch in [21, 22] {
+            with(|s| s.start_server(false))?;
+            ma3_fire();
+            let mut proof = ma3_world(epoch);
+            if epoch == 22 {
+                proof.ordered.clear();
+            }
+            super::set_server_levels(env, Some(&proof))?;
+            let server = Value::Host(HostRef::new(HostKind::GameSingleton, "game/server"));
+            let ty = "Lnet/minecraft/server/MinecraftServer;";
+            let a = cross(env, &server, ty);
+            let held = ma3_view(env);
+            super::begin_server_stopped(env, Some(&proof))?;
+            with(|s| s.end_server());
+            let starts = with(|s| s.servers_started);
+            let before = refusals();
+            for _ in 0..2 {
+                super::begin_failed_server_stopped(env)?;
+            }
+            ma3_fire();
+            assert_eq!(with(|s| s.servers_started), starts);
+            assert_eq!(refusals(), before);
+            let b = cross(env, &server, ty);
+            assert!(!same(env, &a.object, &b.object));
+            assert!(hand_back(env, &a.object).is_err());
+            assert!(hand_back(env, &b.object).is_ok());
+            let count = || with(|s| s.backend.host().unknown_host_call_count());
+            let old = count();
+            let _ = env.call_method(&b.object, "getAllLevels", "()Ljava/lang/Iterable;", &[]);
+            env.exception_clear().unwrap();
+            assert_eq!(count(), old + 1, "fresh failed-open read");
+            let _ = env.call_method(&held.object, "size", "()I", &[]);
+            env.exception_clear().unwrap();
+            assert_eq!(count(), old + 2, "retained failed-open read");
+            with(|s| s.end_server());
+        }
+        let before = refusals();
+        with(|s| s.start_server(false))?;
+        assert_eq!(refusals(), before + 1);
+        drop(session);
+        Ok(())
+    });
+}
+
+#[test]
+fn ma3_failed_initializer_counts_once_and_discards_evidence() {
+    if in_child("bridge::player_tests::ma3_failed_initializer_counts_once_and_discards_evidence") {
+        return;
+    }
+    with_vm("ma3-throw", |env| {
+        let mut state = State::try_new(StdHost::with_counted_history(), facts())?;
+        state.start_server(false)?;
+        let session = install(state);
+        ma3_fire();
+        let empty = horizon_native_java::ServerLevels {
+            epoch: 0,
+            ordered: vec![],
+        };
+        super::set_server_levels(env, Some(&empty))?;
+        let view = ma3_view(env);
+        assert!(super::set_server_levels(env, Some(&ma3_world(42))).is_err());
+        let thrown = env.exception_occurred().unwrap();
+        env.exception_clear().unwrap();
+        assert!(
+            env.is_instance_of(thrown, "java/lang/ExceptionInInitializerError")
+                .unwrap()
+        );
+        assert_eq!(refusals(), 1);
+        assert_eq!(reentrant_refusals(), 0);
+        assert!(with(|s| s.backend.host().server_level_members().is_none()));
+        let before = with(|s| s.backend.host().unknown_host_call_count());
+        let _ = env.call_method(&view.object, "size", "()I", &[]);
+        env.exception_clear().unwrap();
+        assert_eq!(
+            with(|s| s.backend.host().unknown_host_call_count()),
+            before + 1
+        );
+        super::set_server_levels(env, Some(&empty))?;
+        assert_eq!(
+            env.call_method(&view.object, "size", "()I", &[])
+                .unwrap()
+                .i()
+                .unwrap(),
+            0
+        );
+        super::begin_server_stopped(env, None)?;
+        with(|s| s.end_server());
+        assert_eq!(refusals(), 1);
         drop(session);
         Ok(())
     });

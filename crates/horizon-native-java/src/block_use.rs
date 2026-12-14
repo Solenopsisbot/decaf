@@ -2648,7 +2648,7 @@ impl NativeJar {
         else {
             return Ok(None);
         };
-        let level = game_object::server_value(format!("game/level/{dimension}"));
+        let level = host.view_level(dimension);
         let player_value = server_player_value(player);
         let player_inventory = menu_models::allocate_inventory(
             &mut host.menu_states,
@@ -2714,9 +2714,7 @@ impl NativeJar {
         };
 
         let level = match context.side {
-            BlockUseSide::Server => {
-                game_object::server_value(format!("game/level/{}", context.dimension))
-            }
+            BlockUseSide::Server => host.view_level(&context.dimension),
             BlockUseSide::Client => game_object::client_value("client/level".into()),
         };
         let player = match context.side {

@@ -3586,8 +3586,10 @@ impl HostRef {
         if self != other {
             return Some(false);
         }
-        if let (Some(a), Some(b)) = (self.level_scope(), other.level_scope()) {
-            return Some(a == b);
+        match (self.level_scope(), other.level_scope()) {
+            (Some(a), Some(b)) => return Some(a == b),
+            (None, None) => {}
+            _ => return None,
         }
         (self.canonical() || self.origin == other.origin).then_some(true)
     }

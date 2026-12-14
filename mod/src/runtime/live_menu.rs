@@ -6063,7 +6063,7 @@ impl NativeJar {
         let Some(inventory) = inventory else {
             return Ok(None);
         };
-        let level = game_object::server_value(format!("game/level/{dimension}"));
+        let level = host.view_level(dimension);
         let player_value = block_use::server_player_value(player);
         fill_inventory(host, &inventory, facts);
         // The embedder's cursor, when it moved the stack itself (a close that already put it

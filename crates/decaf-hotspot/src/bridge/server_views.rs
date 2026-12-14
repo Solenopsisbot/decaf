@@ -2,7 +2,7 @@
 //! only a weak link. A closed level has no general-purpose bridge handle in
 //! the gap. Only a successful next() on its original cursor can return it.
 use super::{BRIDGE_VM, Fail, State};
-use horizon_native_java::{HostKind, Value, events::ServerLevels};
+use horizon_native_java::events::ServerLevels;
 use jni::{
     JNIEnv,
     objects::{JObject, JObjectArray, JValue},
@@ -31,6 +31,23 @@ pub fn begin_server_stopped(
     update_levels(env, levels, true)
 }
 
+/// The SDK reported a new failed attempt with no real start. Retire any
+/// previous world and allow only this attempt's STOPPED dispatch window.
+#[allow(dead_code, reason = "in-game owner API")]
+pub fn begin_failed_server_stopped(_env: &mut JNIEnv<'_>) -> Result<(), String> {
+    super::try_with_model(|state| {
+        let host = state.backend.host();
+        if host.failed_server_stopped() {
+            return Ok(());
+        }
+        host.begin_failed_server_stopped();
+        state.release_server_models();
+        state.server_stopped = false;
+        state.detach_level_views()
+    })
+    .map_err(|error| format!("failed server retirement unavailable: {error:?}"))?
+}
+
 fn update_levels(
     env: &mut JNIEnv<'_>,
     levels: Option<&ServerLevels>,
@@ -53,9 +70,9 @@ fn update_levels(
             if stopping {
                 host.begin_server_stopped(levels);
             } else {
-                let before = host.server_level_members();
+                let before = host.server_level_revision();
                 host.set_server_levels(levels);
-                if before == host.server_level_members() {
+                if before == host.server_level_revision() {
                     return Ok(());
                 }
             }
@@ -158,25 +175,43 @@ impl State {
         Ok(())
     }
 
+    // The holder is reachable only through a view or cursor from this scope.
+    // Test JNI identity directly, never by a swept handle or a dimension key.
+    pub(super) fn retained_level_identity(
+        &self,
+        env: &mut JNIEnv<'_>,
+        object: &JObject,
+    ) -> Result<bool, Fail> {
+        let Some(owner) = &self.level_view_owner else {
+            return Ok(false);
+        };
+        env.with_local_frame(4, |env| {
+            let Some(holder) = owner.upgrade_local(env)? else {
+                return Ok(false);
+            };
+            let array = env.get_object_array_element(JObjectArray::from(holder), 0)?;
+            if array.is_null() {
+                return Ok(false);
+            }
+            let array = JObjectArray::from(array);
+            for index in 0..env.get_array_length(&array)? {
+                let member = env.get_object_array_element(&array, index)?;
+                if env.is_same_object(&member, object)? {
+                    return Ok(true);
+                }
+                env.delete_local_ref(member)?;
+            }
+            Ok(false)
+        })
+    }
+
     pub(super) fn retained_level<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
         recv: &JObject,
-        answer: &Value,
+        index: usize,
     ) -> Result<JObject<'l>, Fail> {
         let missing = || Fail::Refuse("unverified closed level view".into());
-        let members = self
-            .backend
-            .host()
-            .server_level_members()
-            .ok_or_else(missing)?;
-        let index = members
-            .iter()
-            .position(|member| {
-                matches!((member,answer),(Value::Host(a),Value::Host(b))
-            if b.kind()==HostKind::GameLevel && a.same_object(b)==Some(true))
-            })
-            .ok_or_else(missing)?;
         let holder = env.get_field(recv, MEMBERS, ARRAY)?.l()?;
         let owner = self.level_view_owner.as_ref().ok_or_else(missing)?;
         if holder.is_null() || !owner.is_same_object(env, &holder)? {

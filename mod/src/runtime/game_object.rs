@@ -277,6 +277,11 @@ pub(crate) fn entity_canonical(key: &str) -> bool {
     world_canonical(key) && player_parts(key).is_none_or(|(_, session)| session.is_some())
 }
 
+/// The row itself already identifies this player. Avoid a second UUID search.
+pub(crate) fn listed_player(player: &crate::runtime::events::FacadePlayer) -> Value {
+    server_value(player_key(player.uuid, Some(player), player.life))
+}
+
 /// The player `uuid` as the firing's façade knows them (session, life and id;
 /// a non-canonical key for a player the façade does not list).
 pub(crate) fn player_value(facade: &crate::runtime::events::EventFacade, uuid: u128) -> Value {

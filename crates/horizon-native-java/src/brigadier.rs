@@ -1383,7 +1383,7 @@ impl StdHost {
                 return Some(uuid_value(&uuid_text(uuid)));
             }
             ("DimensionArgument", "getDimension", CommandArgument::Dimension(id)) => {
-                crate::game_object::server_value(format!("game/level/{id}"))
+                self.view_level(&id)
             }
             _ => return mismatch(),
         }))
@@ -2007,9 +2007,7 @@ impl StdHost {
             // A source whose level is unknown (a player: no mod API dimension read) refuses the
             // same way any unmodelled host call does, and the call is counted.
             ("getLevel", _) => match source.dimension.as_deref() {
-                Some(dimension) => Ok(crate::game_object::server_value(format!(
-                    "game/level/{dimension}"
-                ))),
+                Some(dimension) => Ok(self.view_level(dimension)),
                 None => self.unknown_host_call(r),
             },
             ("isPlayer", "()Z") => Ok(Value::Int(i32::from(source.player.is_some()))),
@@ -2257,6 +2255,7 @@ impl NativeJar {
             facade,
             context,
         )));
+        host.refresh_player_views();
         let outer = host.brigadier.exec.replace(Box::new(Execution {
             run,
             invocation,
@@ -2269,6 +2268,7 @@ impl NativeJar {
             host.brigadier.keep(exec);
         }
         host.game_event = outer_event;
+        host.refresh_player_views();
         host.strict_unknown_host_calls = strict;
         host.rewind_call_log(marks);
         (out, exec.map(|e| e.pending).unwrap_or_default())

@@ -1820,6 +1820,7 @@ impl StdHost {
             self.note_firing_levels(firing);
         }
         self.game_event = firing.map(Box::new);
+        self.refresh_player_views();
     }
 
     /// Add one level to the ledger, replacing the facts an earlier firing gave
@@ -2179,7 +2180,7 @@ impl StdHost {
                             }
                             ("level" | "serverLevel", _) => {
                                 if let Some(level) = facts.level.as_deref() {
-                                    return Some(Ok(level_marker(level)));
+                                    return Some(Ok(self.view_level(level)));
                                 }
                             }
                             _ => {}
@@ -2314,7 +2315,9 @@ impl StdHost {
                     ("getName" | "getDisplayName", _) => Some(component_value("literal", &p.name)),
                     ("getId", "I") => Some(Value::Int(p.entity_id?)),
                     ("isAlive", "Z") => flag(true),
-                    ("level" | "serverLevel", _) => p.level.as_deref().map(level_marker),
+                    ("level" | "serverLevel", _) => {
+                        p.level.as_deref().map(|id| self.view_level(id))
+                    }
                     ("getX", "D") => sound_pos.map(|pos| Value::Float(pos[0])),
                     ("getY", "D") => sound_pos.map(|pos| Value::Float(pos[1])),
                     ("getZ", "D") => sound_pos.map(|pos| Value::Float(pos[2])),
@@ -2337,7 +2340,9 @@ impl StdHost {
                         .name
                         .as_deref()
                         .map(|name| component_value("literal", name)),
-                    ("level" | "serverLevel", _) => original.level.as_deref().map(level_marker),
+                    ("level" | "serverLevel", _) => {
+                        original.level.as_deref().map(|id| self.view_level(id))
+                    }
                     ("getX", "D") => axis(0),
                     ("getY", "D") => axis(1),
                     ("getZ", "D") => axis(2),
@@ -2360,7 +2365,7 @@ impl StdHost {
                 match (name, returns) {
                     ("getId", "I") => int(entity.id),
                     ("isAlive", "Z") => flag(true),
-                    ("level", _) => entity.level.as_deref().map(level_marker),
+                    ("level", _) => entity.level.as_deref().map(|id| self.view_level(id)),
                     ("getX", "D") => sound_pos.map(|pos| Value::Float(pos[0])),
                     ("getY", "D") => sound_pos.map(|pos| Value::Float(pos[1])),
                     ("getZ", "D") => sound_pos.map(|pos| Value::Float(pos[2])),
@@ -2369,7 +2374,7 @@ impl StdHost {
             }
             Facade::Event => match (name, returns) {
                 ("getServer" | "server", _) => Some(marker(SERVER.into())),
-                ("getLevel" | "level", _) => context.level.as_deref().map(level_marker),
+                ("getLevel" | "level", _) => context.level.as_deref().map(|id| self.view_level(id)),
                 ("getPos" | "getClickedPos", _) => context
                     .pos
                     .as_ref()
@@ -3189,12 +3194,16 @@ impl NativeJar {
         }
         firing.notify_client_join(host);
         let event_args = match listener.shape {
-            Some(shape) => fabric_arguments(shape, firing)?,
+            Some(shape) => fabric_arguments(shape, firing)?
+                .into_iter()
+                .map(|arg| host.scope_server_level(arg))
+                .collect(),
             None => vec![firing.event_object(&listener.source)],
         };
         let marks = host.call_log_mark();
         host.note_firing_levels(firing);
         host.game_event = Some(Box::new(firing.clone()));
+        host.refresh_player_views();
         let result = self.invoke_listener_callback(&listener.callback, event_args, host, budget);
         if let Some(after) = host.game_event.take() {
             firing.cancelled = after.cancelled;

@@ -6857,6 +6857,9 @@ impl StdHost {
         {
             return Some(Cow::Owned(values));
         }
+        if matches!(receiver,Value::Host(h) if h.kind()==HostKind::ServerView) {
+            return self.server_collection_contents(receiver);
+        }
         // A `String` is no collection, whatever it spells (`jar_object.rs`).
         if jar_object::spells_key(receiver) {
             return None;

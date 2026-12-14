@@ -20,7 +20,7 @@ mod lanes;
 mod routes;
 mod server_views;
 #[allow(unused_imports, reason = "in-game owner API")]
-pub use server_views::{begin_server_stopped, set_server_levels};
+pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
 
 use crate::facts::Facts;
 use handles::Handles;
@@ -1584,7 +1584,7 @@ impl State {
     ///
     /// The count keys on the starts, not on the stop (re-review MA1): a second `start_server`
     /// with no `end_server` between (an embedder that missed a `SERVER_STOPPED`, a server that
-    /// failed in `initServer`) keeps every handle of the first server, and is counted the same.
+    /// failed in `initServer`) retires the old levels and is counted the same.
     pub fn start_server(&mut self, dedicated: bool) -> Result<(), String> {
         let second = self.servers_started > 0 || self.server_stopped;
         self.servers_started = self.servers_started.saturating_add(1);
@@ -1594,6 +1594,8 @@ impl State {
         if self.server_stopped || sealed {
             self.release_server_models();
             self.server_stopped = false;
+        } else if second {
+            self.release_server_levels();
         }
         if second {
             self.refusals
@@ -1752,17 +1754,31 @@ impl State {
         let ids = self.handles.ids_where(
             |value| matches!(value, Value::Host(handle) if ends_with_the_server(handle)),
         );
-        for &id in &ids {
+        self.release_server_handles(&ids);
+        self.player_pins.clear();
+        ids.len()
+    }
+
+    // A real later start changes the level scope even if STOPPED was lost.
+    fn release_server_levels(&mut self) {
+        let ids = self.handles.ids_where(|value|matches!(value,Value::Host(h) if h.kind()==HostKind::GameLevel && h.key().starts_with("game/level/")));
+        self.release_server_handles(&ids);
+    }
+
+    fn release_server_handles(&mut self, ids: &[i64]) {
+        for &id in ids {
             // Dropping the `GlobalRef` deletes the JVM's strong root; the caller's thread is
             // attached (the owner thread, in `embed::run_listeners`).
             self.session_pins.remove(&id);
+            if matches!(self.handles.get(id),Some(Value::Host(h)) if h.kind()==HostKind::GameLevel)
+            {
+                self.release_for_model(id);
+            }
             if let Some(value) = self.handles.remove(id) {
                 self.backend.host().release(&value);
                 self.handle_released(id);
             }
         }
-        self.player_pins.clear();
-        ids.len()
     }
 
     /// The key of the life whose object the bridge holds for player `uuid`, if it holds one.
@@ -2950,6 +2966,7 @@ impl State {
         value: Value,
         ty: &str,
     ) -> Result<JObject<'l>, Fail> {
+        let value = self.backend.host().scope_server_level(value);
         if !self.server_stopped && self.backend.host().closed_level(&value) {
             return Err(Fail::Refuse("closed server level crossing".into()));
         }
@@ -3918,13 +3935,13 @@ impl State {
             .dispatch(&route, receiver.as_ref(), &args, &arrays)?;
         if route.member.name == "next"
             && route.member.descriptor == "()Ljava/lang/Object;"
-            && receiver
-                .as_ref()
-                .is_some_and(|v| self.backend.host().is_server_level_view(v))
             && self.backend.host().closed_level(&answer)
+            && let Some(index) = receiver
+                .as_ref()
+                .and_then(|cursor| self.backend.host().returned_level_index(cursor, &answer))
         {
             return Ok(Produced::GlobalObject(
-                self.retained_level(env, recv, &answer)?,
+                self.retained_level(env, recv, index)?,
             ));
         }
         let answer = self.count_unshimmed_loader(&route, answer)?;
@@ -6997,6 +7014,16 @@ extern "system" fn carrier_check_cast<'l>(
                 return Ok(());
             }
             let wanted: String = env.get_string(&target)?.into();
+            // A verified iterator result may be assigned to its declared type.
+            // This proves only the cast. No server handle is read or restored.
+            if matches!(
+                wanted.as_str(),
+                "net/minecraft/server/level/ServerLevel" | "net/minecraft/world/level/Level"
+            ) && s.backend.host().server_views_stopped()
+                && s.retained_level_identity(env, &operand)?
+            {
+                return Ok(());
+            }
             let value = s.decode_value(env, &operand, "Ljava/lang/Object;")?;
             if !matches!(&value, Value::Host(h) if h.kind() != HostKind::JarObject) {
                 return Ok(());
