@@ -344,9 +344,7 @@ impl<'a> Parser<'a> {
                 if !self.at_delimiter() {
                     return None;
                 }
-                let Some(int_digits) = rfc8259_number_int_digits(text) else {
-                    return None;
-                };
+                let int_digits = rfc8259_number_int_digits(text)?;
                 if gson_peek_number_accepts(text, int_digits) {
                     json_number(text).map(|_| Tree::Num(text.to_owned()))
                 } else if !self.strict {
