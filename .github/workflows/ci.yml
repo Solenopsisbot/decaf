@@ -16,6 +16,18 @@ jobs:
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
+      - name: Free runner disk
+        # `cargo test` links ~470 test binaries (one per tests/*.rs file) into target/debug, which
+        # filled the hosted runner's disk: runs ended with 78-85 MB free and failed with "No space
+        # left on device" / ld bus errors on whichever binary linked last. The image preinstalls
+        # SDKs this job never uses; deleting them changes nothing about the build or the tests.
+        # The JDK and Python come from /opt/hostedtoolcache, so only CodeQL is removed from there.
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL
+          if command -v docker > /dev/null; then sudo docker image prune --all --force > /dev/null; fi
+          df -h /
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -66,6 +78,13 @@ jobs:
       - name: Python tests
         # The fixture tests look for the debug binaries the step above built.
         run: python3 -m unittest discover -s tests
+      - name: Disk report
+        # Runs after the last build step (and on failure), while target/ holds every test binary,
+        # so the free space here is the job's low point. Keep an eye on it before it hits zero again.
+        if: always()
+        run: |
+          df -h /
+          du -sh target target/debug/deps "$HOME/.cargo" "$HOME/.rustup" 2> /dev/null || true
 
   # `mod/` is excluded from the workspace (the launcher builds it against Sunrise's own lock), so
   # the workspace gates above never compile it. This job does, so a mod PR's green check means the
