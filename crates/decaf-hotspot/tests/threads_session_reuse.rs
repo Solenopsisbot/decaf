@@ -143,7 +143,7 @@ fn quiescent_and_cleanly_exited_pools_stay_clean_and_allow_session2_reuse() {
             // reinstall must leave the current ledger and JVM usable.
             assert!(s1::try_install_empty().is_err());
             assert!(s1::jvm_poisoned().is_none());
-            s1::teardown_threads(env, sid1, false);
+            s1::teardown_threads(env, sid1, false)?;
             assert!(
                 s1::late_events_for(sid1).is_empty(),
                 "Session 1 must have 0 late events"
@@ -177,7 +177,7 @@ fn quiescent_and_cleanly_exited_pools_stay_clean_and_allow_session2_reuse() {
             assert_eq!(unknown, 0);
             assert_eq!(refusals, 0);
             assert_eq!(outside, 0);
-            s1::teardown_threads(env, sid2, false);
+            s1::teardown_threads(env, sid2, false)?;
             Ok(())
         })
         .unwrap();

@@ -229,7 +229,7 @@ public final class Bridge {
         savedDispatchName = null;
         dispatchNameExact = false;
         if (prev != null && saved != null && Thread.currentThread() == prev && !saved.equals(prev.getName())) {
-            prev.setName(saved);
+            decaf.rt.sandbox.ModThreads.restoreDispatchName(prev, saved);
         }
     }
 

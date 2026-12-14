@@ -45,8 +45,12 @@ pub fn close_empty_session() -> Result<(usize, usize, usize, StdHost), String> {
     Ok((unknown, refusals, outside, host))
 }
 
-pub fn teardown_threads(env: &mut JNIEnv<'_>, session_id: u64, single_launch: bool) {
-    let _ = bridge::teardown_threads(env, session_id, single_launch);
+pub fn teardown_threads(
+    env: &mut JNIEnv<'_>,
+    session_id: u64,
+    single_launch: bool,
+) -> Result<(), String> {
+    bridge::teardown_threads(env, session_id, single_launch)
 }
 
 pub fn active_session_id() -> u64 {

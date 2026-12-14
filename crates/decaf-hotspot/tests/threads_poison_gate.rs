@@ -219,7 +219,7 @@ public class Access {
                 .map_err(|_| s1::java_error(env))?;
             assert!(done, "late worker must complete its post-close operations");
 
-            s1::teardown_threads(env, sid, false);
+            s1::teardown_threads(env, sid, false)?;
             Ok((sid, reason.unwrap()))
         })
         .unwrap();

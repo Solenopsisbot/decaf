@@ -302,12 +302,23 @@ public final class ModThreads {
         final Origin origin;
         volatile boolean bound;
         volatile boolean poolWorker;
-        volatile boolean cleanPoolExit;
+        volatile WorkerExit exit;
 
         ThreadTag(long sessionId, long threadKey, Origin origin) {
             this.sessionId = sessionId;
             this.threadKey = threadKey;
             this.origin = origin;
+        }
+    }
+
+    // A custom factory can still run user code after the pool runnable returns.
+    // Only the worker's own ledger is relevant here, not the tasks it executed.
+    private record WorkerExit(long counted, int refusals) {
+        static WorkerExit snapshot(ThreadTag tag) {
+            Object[] raw = readThreadOutcomeNative(tag.sessionId, tag.threadKey);
+            if (raw == null || raw.length != 2 || !(raw[0] instanceof Long count)
+                    || !(raw[1] instanceof String[] messages)) return null;
+            return new WorkerExit(count, messages.length);
         }
     }
 
@@ -1018,21 +1029,31 @@ public final class ModThreads {
     public static void setName(Thread t, String name) {
         if (t == null) throw new NullPointerException("Cannot invoke \"java.lang.Thread.setName(String)\" because \"this\" is null");
         if (name == null) throw new NullPointerException("name cannot be null");
-        boolean active = isSessionActiveNative();
-        boolean allowed;
-        synchronized (STATE_LOCK) {
-            ThreadTag tag = THREAD_TAGS.get(t);
-            boolean isCommonWorker = Boolean.TRUE.equals(COMMON_POOL_WORKERS.get(t));
-            allowed = active && currentSessionId != 0 && !isCommonWorker
-                    && !(t == dispatchThread && InlineExecutor.inTask()) && (t == dispatchThread
-                    || (tag != null && tag.sessionId == currentSessionId));
-            if (allowed) {
-                t.setName(name);
-                EXPLICIT_NAME.put(t, Boolean.TRUE);
+        long sid = currentSessionId;
+        if (sid != 0 && mayRename(t, sid)) {
+            // Thread.setName is final but synchronized. A mod may hold t while
+            // requesting metadata. Never wait for that monitor under STATE_LOCK.
+            synchronized (t) {
+                if (isSessionActiveNative()) {
+                    synchronized (STATE_LOCK) {
+                        if (mayRename(t, sid)) {
+                            t.setName(name);
+                            EXPLICIT_NAME.put(t, Boolean.TRUE);
+                            return;
+                        }
+                    }
+                }
             }
         }
-        if (!allowed) {
-            countThreadProtocol("java/lang/Thread", "setName", "(Ljava/lang/String;)V");
+        countThreadProtocol("java/lang/Thread", "setName", "(Ljava/lang/String;)V");
+    }
+
+    private static boolean mayRename(Thread t, long sid) {
+        synchronized (STATE_LOCK) {
+            if (sid != currentSessionId || COMMON_POOL_WORKERS.containsKey(t)) return false;
+            if (t == dispatchThread) return !InlineExecutor.inTask();
+            ThreadTag tag = THREAD_TAGS.get(t);
+            return tag != null && tag.sessionId == sid;
         }
     }
 
@@ -1458,7 +1479,7 @@ public final class ModThreads {
     /**
      * Wrap a {@link ThreadFactory} so every worker it creates is tagged, gets its logical daemon
      * flag snapshotted without Guava reflection (m8), is forced JVM-daemon, binds to Rust on entry,
-     * and records the {@code finally} clean pool-exit marker (m19).
+     * and records the worker ledger at normal pool exit (m19).
      */
     public static ThreadFactory wrapFactory(
             ThreadFactory delegate, Origin poolOrigin, SupervisedPool ownerPool) {
@@ -1481,13 +1502,8 @@ public final class ModThreads {
 
                 Runnable guarded = () -> {
                     ensureWorkerBound(tag);
-                    try {
-                        r.run();
-                    } finally {
-                        // Clean pool-exit marker for M16/m19 (TPE keepAliveTime == 0 workers that
-                        // exit processWorkerExit without ever parking in getTask()).
-                        tag.cleanPoolExit = true;
-                    }
+                    r.run();
+                    tag.exit = WorkerExit.snapshot(tag);
                 };
                 Thread t = actual.newThread(guarded);
                 if (t == null) {
@@ -1782,12 +1798,11 @@ public final class ModThreads {
         List<SupervisedPool> pools;
         List<TrackedTask> tasks;
         List<TrackedScheduledTask> scheduled;
+        // One budget across fencing, drain, dispatch restoration and teardown.
+        long deadline = System.nanoTime() + (remainingNanos < 0 ? DEFAULT_DRAIN_NANOS : remainingNanos);
         synchronized (STATE_LOCK) {
             accepting = false;
-            // The embedder passes remaining time, never a fresh budget for each
-            // worker or phase. Standalone fixtures and CLI have no outer deadline.
-            closeDeadline = System.nanoTime()
-                    + (remainingNanos < 0 ? DEFAULT_DRAIN_NANOS : remainingNanos);
+            closeDeadline = deadline;
             threads = List.copyOf(SESSION_THREADS);
             pools = List.copyOf(SESSION_POOLS);
             tasks = List.copyOf(SESSION_TASKS);
@@ -1796,7 +1811,9 @@ public final class ModThreads {
 
         // Drain one-shots, including those held by a deferred executor, even if
         // their completion can never count as an observed join.
-        while (!settled(threads, pools, tasks) && closeDeadline - System.nanoTime() > 0) {
+        // Raw threads can live indefinitely. Waiting for one cannot establish a
+        // mod-observed join and would starve an unrelated pool's teardown.
+        while (!settled(pools, tasks) && deadline - System.nanoTime() > 0) {
             try {
                 Thread.sleep(DRAIN_POLL_MS);
             } catch (InterruptedException e) {
@@ -1808,8 +1825,9 @@ public final class ModThreads {
         // 2. Deterministic classification (strictly by untimed-blocking observed completion, B1''').
         StringBuilder poisonReasons = new StringBuilder();
         for (SupervisedThread st : threads) {
-            if (!st.task.completedObserved.get()) {
-                String key = st.thread.isAlive() ? "mod thread outlived session" : "mod thread not joined";
+            boolean alive = st.thread.isAlive();
+            if (alive || !st.task.completedObserved.get()) {
+                String key = alive ? "mod thread outlived session" : "mod thread not joined";
                 recordAttributedCountNative(
                         sid, st.tag.origin.modIdsArray(), "hotspot", key, "()V", true);
                 appendReason(poisonReasons, key + " (" + st.tag.origin.modIds() + ")");
@@ -1836,7 +1854,7 @@ public final class ModThreads {
             appendReason(poisonReasons, "task not joined (" + task.origin.modIds() + ")");
         }
         for (SupervisedPool pool : pools) {
-            boolean idle = poolWorkersSettled(pool);
+            boolean idle = poolWorkersSettled(pool, true);
             pool.quiescent = idle && !unjoined.contains(pool);
             if (!idle) {
                 recordAttributedCountNative(sid, pool.origin.modIdsArray(), "hotspot",
@@ -1855,17 +1873,15 @@ public final class ModThreads {
         return null;
     }
 
-    private static boolean settled(List<SupervisedThread> threads, List<SupervisedPool> pools,
-                                   List<TrackedTask> tasks) {
+    private static boolean settled(List<SupervisedPool> pools, List<TrackedTask> tasks) {
         synchronized (STATE_LOCK) {
             if (admissions != 0) return false;
         }
-        for (SupervisedThread thread : threads) if (thread.thread.isAlive()) return false;
         for (TrackedTask t : tasks) {
             if (t.rawThread == null && t.started.get() && !t.rejected
                     && !t.completedObserved.get() && t.epilogueDone.getCount() != 0) return false;
         }
-        for (SupervisedPool pool : pools) if (!poolWorkersSettled(pool)) return false;
+        for (SupervisedPool pool : pools) if (!poolWorkersSettled(pool, false)) return false;
         return true;
     }
 
@@ -1896,19 +1912,71 @@ public final class ModThreads {
         synchronized (STATE_LOCK) { return pool.workers.keys(); }
     }
 
-    private static boolean poolWorkersSettled(SupervisedPool pool) {
+    private static boolean poolWorkersSettled(SupervisedPool pool, boolean certifyExit) {
         for (Thread w : workers(pool)) {
             if (w.isAlive()) {
                 if (!trustedPark(w, pool)) return false;
             } else {
                 if (w.getThreadGroup() != null) return false; // NEW
-                synchronized (STATE_LOCK) {
-                    ThreadTag tag = THREAD_TAGS.get(w);
-                    if (!pool.isForkJoin && (tag == null || !tag.cleanPoolExit)) return false;
+                if (certifyExit && !pool.isForkJoin) {
+                    ThreadTag tag;
+                    synchronized (STATE_LOCK) { tag = THREAD_TAGS.get(w); }
+                    if (tag == null || tag.exit == null || !tag.exit.equals(WorkerExit.snapshot(tag))) return false;
                 }
             }
         }
         return true;
+    }
+
+    // Even a timed Thread.join can wait indefinitely for the public Thread
+    // monitor. Only signal completion on a private latch, including on failure.
+    private static boolean runUntil(String name, long deadline, Callable<Boolean> action)
+            throws InterruptedException {
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicBoolean success = new AtomicBoolean();
+        Thread.ofPlatform().daemon().inheritInheritableThreadLocals(false).name(name).start(() -> {
+            try {
+                success.set(action.call());
+            } catch (Throwable failure) {
+                // Leave success false. The supervisor cannot certify completion.
+            } finally {
+                done.countDown();
+            }
+        });
+        return done.await(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS) && success.get();
+    }
+
+    /** Called after clearDispatch fenced renames. A survivor can own the dispatch
+     * monitor. On a poisoned VM only, restore best-effort without delaying close
+     * beyond its budget or letting a blocked helper rename a later attachment. */
+    public static void restoreDispatchName(Thread thread, String saved) {
+        boolean supervised;
+        synchronized (STATE_LOCK) {
+            supervised = admissions != 0 || !SESSION_THREADS.isEmpty()
+                    || !SESSION_TASKS.isEmpty() || !SESSION_POOLS.isEmpty();
+        }
+        // Bare bridge fixtures without supervised work need no sandbox JNI.
+        if (!supervised || jvmPoisonedReasonNative() == null) {
+            thread.setName(saved);
+            return;
+        }
+        long now = System.nanoTime();
+        long left = closeDeadline - now;
+        if (left <= 0) return;
+        AtomicBoolean pending = new AtomicBoolean(true);
+        try {
+            // Reserve at least half the remaining time for pool shutdown.
+            runUntil("decaf-restore-name", now + Math.min(left / 2, TimeUnit.MILLISECONDS.toNanos(50)), () -> {
+                synchronized (thread) {
+                    if (pending.compareAndSet(true, false)) thread.setName(saved);
+                }
+                return true;
+            });
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            pending.set(false);
+        }
     }
 
     private static boolean stopPools(List<SupervisedPool> pools, boolean singleLaunch, long deadline)
@@ -1916,29 +1984,24 @@ public final class ModThreads {
         if (pools.isEmpty()) return true;
         // shutdownNow itself can block (custom queue drain/interrupt callbacks).
         // Keep every such operation off the dispatch thread, under one deadline.
-        AtomicBoolean clean = new AtomicBoolean();
-        Thread stop = Thread.ofPlatform().daemon().inheritInheritableThreadLocals(false)
-                .name("decaf-pool-teardown").start(() -> {
-                    try {
-                        for (SupervisedPool pool : pools) {
-                            if (!singleLaunch || pool.quiescent) pool.pool.shutdownNow();
-                        }
-                        for (SupervisedPool pool : pools) {
-                            if (singleLaunch && !pool.quiescent) continue;
-                            if (!pool.pool.awaitTermination(Math.max(0, deadline - System.nanoTime()),
-                                    TimeUnit.NANOSECONDS)) return;
-                            for (Thread worker : workers(pool)) {
-                                if (worker.isAlive() && !worker.join(java.time.Duration.ofNanos(
-                                        Math.max(0, deadline - System.nanoTime())))) return;
-                            }
-                            if (!poolWorkersSettled(pool)) return;
-                        }
-                        clean.set(true);
-                    } catch (Throwable failure) {
-                        // The caller poisons on every failed or incomplete stop.
-                    }
-                });
-        return stop.join(java.time.Duration.ofNanos(Math.max(0, deadline - System.nanoTime()))) && clean.get();
+        return runUntil("decaf-pool-teardown", deadline, () -> {
+            for (SupervisedPool pool : pools) {
+                if (!singleLaunch || pool.quiescent) pool.pool.shutdownNow();
+            }
+            for (SupervisedPool pool : pools) {
+                if (singleLaunch && !pool.quiescent) continue;
+                if (!pool.pool.awaitTermination(Math.max(0, deadline - System.nanoTime()),
+                        TimeUnit.NANOSECONDS)) return false;
+                for (Thread worker : workers(pool)) {
+                    if (worker.isAlive() && !worker.join(java.time.Duration.ofNanos(
+                            Math.max(0, deadline - System.nanoTime())))) return false;
+                }
+                // Already charged dirty exits need only terminate. Recheck newly
+                // exited workers on pools we previously classified as clean.
+                if (!poolWorkersSettled(pool, pool.quiescent)) return false;
+            }
+            return true;
+        });
     }
 
     public static void teardown(long sessionId, boolean singleLaunch) throws InterruptedException {

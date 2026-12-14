@@ -14,6 +14,7 @@ public final class PoolSurvivor {
     static final CountDownLatch entered = new CountDownLatch(1);
     static final CountDownLatch shutdownEntered = new CountDownLatch(1);
     static volatile Thread worker;
+    static volatile boolean watchdog;
 
     public static void run(boolean blockShutdown) throws Exception {
         var queue = new LinkedBlockingQueue<Runnable>() {
@@ -23,8 +24,13 @@ public final class PoolSurvivor {
                 return super.take();
             }
             @Override public int drainTo(Collection<? super Runnable> target) {
-                shutdownEntered.countDown();
-                if (blockShutdown) release.acquireUninterruptibly();
+                synchronized (Thread.currentThread()) {
+                    shutdownEntered.countDown();
+                    if (blockShutdown) {
+                        try { watchdog = !release.tryAcquire(3, TimeUnit.SECONDS); }
+                        catch (InterruptedException e) { throw new AssertionError(e); }
+                    }
+                }
                 return super.drainTo(target);
             }
         };
@@ -45,7 +51,7 @@ public final class PoolSurvivor {
         boolean invoked = shutdownEntered.await(2, TimeUnit.SECONDS);
         release.release(2);
         if (worker != null) worker.join(2000);
-        return invoked && (worker == null || !worker.isAlive());
+        return invoked && !watchdog && (worker == null || !worker.isAlive());
     }
 }"#;
 
@@ -107,6 +113,30 @@ fn exercise(mode: &str) {
             Ok(())
         });
         if shutdown {
+            let entered = env
+                .get_static_field(
+                    class,
+                    "shutdownEntered",
+                    "Ljava/util/concurrent/CountDownLatch;",
+                )
+                .unwrap()
+                .l()
+                .unwrap();
+            assert_eq!(
+                env.call_method(&entered, "getCount", "()J", &[])
+                    .unwrap()
+                    .j()
+                    .unwrap(),
+                0,
+                "setup: shutdown callback never acquired its monitor"
+            );
+            assert!(
+                !env.get_static_field(class, "watchdog", "Z")
+                    .unwrap()
+                    .z()
+                    .unwrap(),
+                "shutdown returned only after helper monitor watchdog fired"
+            );
             assert!(result.unwrap_err().contains("teardown supervision"));
         } else {
             assert_eq!(
@@ -124,6 +154,7 @@ fn exercise(mode: &str) {
             assert!(events[0].1.contains("outlived session"));
             assert_eq!(events[0].2, 1);
         }
+        assert!(s1::jvm_poisoned().is_some());
         assert!(s1::try_install_empty().is_err());
         assert!(
             env.call_static_method(class, "release", "(Z)Z", &args)
