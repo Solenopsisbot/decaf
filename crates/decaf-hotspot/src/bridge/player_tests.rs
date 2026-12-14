@@ -19,7 +19,9 @@
 //!
 //! A real JVM, one per process, so each test runs itself in a child process.
 
-use super::{Facts, Fail, State, install, retrying, with};
+use super::{
+    Facts, Fail, State, install, outside_context_refusals, reentrant_refusals, retrying, with,
+};
 use crate::facts::Shim;
 use horizon_native_java::{HostKind, HostRef, StdHost, Value};
 use jni::JNIEnv;
@@ -237,6 +239,7 @@ fn with_vm(tag: &str, body: impl FnOnce(&mut JNIEnv) -> Result<(), String>) {
             "com/mojang/brigadier/CommandDispatcher.java",
             "package com.mojang.brigadier;\npublic class CommandDispatcher<S> { }\n",
         ),
+        ("decaf/rt/WorldThreadsProbe.java", WORLD_THREADS_PROBE),
     ] {
         sources.push(write_java(&src, rel, body));
     }
@@ -821,6 +824,235 @@ fn a_second_world_gets_a_new_player_list_and_new_players() {
             "world 2's list was collected: the bridge did not hold it"
         );
         drop(session);
+        Ok(())
+    });
+}
+
+/// What the dispatch thread sees from Java (threads Stage 0): its name, and a Java thread the
+/// bridge never admitted asking for its counted total.
+const WORLD_THREADS_PROBE: &str = r#"package decaf.rt;
+
+import decaf.rt.mixin.Counted;
+import java.util.concurrent.atomic.AtomicReference;
+
+public final class WorldThreadsProbe {
+    public static String name() { return Thread.currentThread().getName(); }
+
+    public static String offThreadTotal() throws InterruptedException {
+        AtomicReference<String> out = new AtomicReference<>();
+        Thread t = new Thread(() -> {
+            try {
+                out.set("returned:" + Counted.total());
+            } catch (Throwable e) {
+                out.set(e.getClass().getName());
+            }
+        }, "world-threads-off");
+        t.start();
+        t.join();
+        return out.get();
+    }
+} // WorldThreadsProbe
+"#;
+
+fn thread_name(env: &mut JNIEnv) -> String {
+    let name = env
+        .call_static_method(
+            "decaf/rt/WorldThreadsProbe",
+            "name",
+            "()Ljava/lang/String;",
+            &[],
+        )
+        .and_then(|v| v.l())
+        .unwrap();
+    env.get_string(&JString::from(name)).unwrap().into()
+}
+
+/// `Counted.total()` as the weaver reads it: the dispatch thread's counted calls this session.
+fn counted_total(env: &mut JNIEnv) -> i64 {
+    env.call_static_method("decaf/rt/mixin/Counted", "total", "()J", &[])
+        .and_then(|v| v.j())
+        .unwrap()
+}
+
+/// `Boundary.refusalCount()`: the refusals raised to Java on this thread this session.
+fn refusal_window(env: &mut JNIEnv) -> i32 {
+    env.call_static_method("decaf/rt/sandbox/Boundary", "refusalCount", "()I", &[])
+        .and_then(|v| v.i())
+        .unwrap()
+}
+
+/// The session ledger's view of the threads: the threads with a refusal window, the threads
+/// with a counted total, this thread's total, and whether the ledger is closed.
+fn ledger_threads() -> (usize, usize, u64, bool) {
+    with(|s| {
+        let ledger = s.ledger.lock().unwrap();
+        let mine = std::thread::current().id();
+        (
+            ledger.thread_refusals.len(),
+            ledger.thread_counted.len(),
+            ledger.thread_counted.get(&mine).copied().unwrap_or(0),
+            ledger.closed,
+        )
+    })
+}
+
+/// Two worlds in one session (r22's `end_server`/`start_server` inside threads Stage 0's session
+/// open and close). A world is not a session: stopping world 1 and starting world 2 leaves the
+/// dispatch thread named `"main"` (M23), keeps the session's id and ledger, and keeps this
+/// thread's windows, so world 2 starts with world 1's counted total (`Counted.total()`) and
+/// world 1's raised refusal (`Boundary.refusalCount()`/`refusalAt`) still in them. The refusals
+/// the bridge makes for the embedder between and in the worlds (a stopped server or the other
+/// kind named) are the verdict's (`State::refusals`): raised to no Java code and no host call,
+/// they move neither window. A server's start admits no other thread, and closing the session
+/// still restores the thread's own name.
+#[test]
+fn two_worlds_in_one_session_keep_the_dispatch_threads_stage0_state() {
+    if in_child(
+        "bridge::player_tests::two_worlds_in_one_session_keep_the_dispatch_threads_stage0_state",
+    ) {
+        return;
+    }
+    with_vm("two-worlds-threads", |env| {
+        crate::mixin::register(env)?;
+        let before_session = thread_name(env);
+        assert!(before_session.starts_with("Thread-"), "{before_session}");
+        let mut state = State::try_new(StdHost::with_counted_history(), facts())?;
+        state.start_server(false)?;
+        let session = install(state);
+        let (session_id, ledger) = with(|s| (s.session_id, std::sync::Arc::clone(&s.ledger)));
+
+        // World 1: its list and player cross, one call is counted on this thread (as a mod's
+        // skipped trusted call is), and one refusal is raised to Java on it.
+        assert_eq!(thread_name(env), "main", "world 1");
+        let list1 = cross(env, &player_list(), PLAYER_LIST);
+        let player1 = cross(env, &player(1, 0, 42), SERVER_PLAYER);
+        let total_before = counted_total(env);
+        let (owner, name, desc) = (
+            env.new_string("java/lang/Thread").unwrap(),
+            env.new_string("world1Call").unwrap(),
+            env.new_string("()V").unwrap(),
+        );
+        env.call_static_method(
+            "decaf/rt/sandbox/Boundary",
+            "countTrusted",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+            &[
+                JValue::Object(&owner),
+                JValue::Object(&name),
+                JValue::Object(&desc),
+            ],
+        )
+        .unwrap();
+        let world1_total = counted_total(env);
+        assert_eq!(world1_total, total_before + 1, "world 1's counted call");
+        let message = env.new_string("world 1's refusal").unwrap();
+        env.call_static_method(
+            "decaf/rt/sandbox/Boundary",
+            "logRefusal",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&message)],
+        )
+        .unwrap();
+        let world1_window = refusal_window(env);
+        assert_eq!(world1_window, 1, "world 1's window");
+        assert_eq!(
+            ledger_threads(),
+            (1, 1, world1_total as u64, false),
+            "world 1's ledger: one thread, this one"
+        );
+
+        // World 1 stops. Between the worlds the thread is still the session's "main"; a stopped
+        // server named again is the verdict's refusal, and neither window moves.
+        assert_eq!(with(|s| s.end_server()), 2, "world 1's handles");
+        assert_eq!(thread_name(env), "main", "between the worlds");
+        let before = refusals();
+        assert!(with(|s| s.set_player_list_class(false)).is_err());
+        assert_eq!(refusals() - before, 1, "the refusal between the worlds");
+        assert_eq!(
+            (counted_total(env), refusal_window(env)),
+            (world1_total, world1_window),
+            "between the worlds"
+        );
+
+        // World 2 starts in the same session: new objects, the same id and ledger, and this
+        // thread's windows carried on, world 1's raised refusal still its first.
+        with(|s| s.start_server(false))?;
+        let list2 = cross(env, &player_list(), PLAYER_LIST);
+        let player2 = cross(env, &player(1, 0, 42), SERVER_PLAYER);
+        assert!(!same(env, &list2.object, &list1.object), "world 2's list");
+        assert!(
+            !same(env, &player2.object, &player1.object),
+            "world 2's player"
+        );
+        assert_eq!(thread_name(env), "main", "world 2");
+        assert_eq!(with(|s| s.session_id), session_id, "world 2's session");
+        assert!(
+            with(|s| std::sync::Arc::ptr_eq(&s.ledger, &ledger)),
+            "world 2 got a new ledger"
+        );
+        let before = refusals();
+        assert!(with(|s| s.set_player_list_class(true)).is_err());
+        assert_eq!(refusals() - before, 1, "world 2's other kind");
+        let world2_total = counted_total(env);
+        assert_eq!(world2_total, world1_total, "world 2's counted total");
+        assert_eq!(refusal_window(env), world1_window, "world 2's window");
+        let first = env
+            .call_static_method(
+                "decaf/rt/sandbox/Boundary",
+                "refusalAt",
+                "(I)Ljava/lang/String;",
+                &[JValue::Int(0)],
+            )
+            .and_then(|v| v.l())
+            .unwrap();
+        let first: String = env.get_string(&JString::from(first)).unwrap().into();
+        assert!(first.contains("world 1's refusal"), "{first}");
+        assert_eq!(
+            ledger_threads(),
+            (1, 1, world2_total as u64, false),
+            "world 2's ledger: one thread, this one"
+        );
+        assert_eq!(
+            (outside_context_refusals(), reentrant_refusals()),
+            (0, 0),
+            "world 2's outside and reentrant counts"
+        );
+
+        // Starting world 2 admitted no other thread: one asking for its total is refused and
+        // counted outside the context, and this thread's total does not move.
+        let off = env
+            .call_static_method(
+                "decaf/rt/WorldThreadsProbe",
+                "offThreadTotal",
+                "()Ljava/lang/String;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .unwrap();
+        let off: String = env.get_string(&JString::from(off)).unwrap().into();
+        assert_eq!(off, "decaf.rt.Refused", "an un-admitted thread in world 2");
+        assert_eq!(
+            outside_context_refusals(),
+            1,
+            "the un-admitted thread's call"
+        );
+        assert_eq!(
+            counted_total(env),
+            world2_total,
+            "another thread moved this one's total"
+        );
+
+        drop((list1, player1, list2, player2));
+        drop(session);
+        assert!(
+            ledger.lock().unwrap().closed,
+            "closing the session closes its ledger"
+        );
+        assert_eq!(
+            thread_name(env),
+            before_session,
+            "closing restores the thread's name"
+        );
         Ok(())
     });
 }
