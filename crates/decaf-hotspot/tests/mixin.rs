@@ -4415,6 +4415,97 @@ public class Libs {
                 java.lang.invoke.MethodType.methodType(void.class, Object.class, Appendable.class));
         out("unchecked bound handle");
     }
+    public static void indirectClose() throws Throwable {
+        var pool = Executors.newSingleThreadExecutor();
+        var close = java.lang.invoke.MethodHandles.lookup().findVirtual(java.io.Closeable.class, "close",
+                java.lang.invoke.MethodType.methodType(void.class));
+        try (var entry = org.slf4j.MDC.putCloseable("caller", "intact")) {
+            pool.submit(() -> {
+                try {
+                    close.invokeExact((java.io.Closeable) entry);
+                } catch (Throwable e) {
+                    throw new AssertionError(e);
+                }
+            }).get();
+            out("indirect=" + org.slf4j.MDC.get("caller"));
+        } finally {
+            pool.shutdown();
+        }
+    }
+    public static void indirectHandles() throws Throwable {
+        var lookup = java.lang.invoke.MethodHandles.lookup();
+        var noAccess = lookup.dropLookupMode(java.lang.invoke.MethodHandles.Lookup.PUBLIC);
+        var type = java.lang.invoke.MethodType.methodType(void.class);
+        var method = java.io.Closeable.class.getMethod("close");
+        try {
+            noAccess.findVirtual(java.io.Closeable.class, "close", type);
+            throw new AssertionError("findVirtual bypassed access checks");
+        } catch (IllegalAccessException expected) {}
+        try {
+            noAccess.unreflect(method);
+            throw new AssertionError("unreflect bypassed access checks");
+        } catch (IllegalAccessException expected) {}
+
+        var pool = Executors.newSingleThreadExecutor();
+        int[] calls = {0};
+        java.io.Closeable local = () -> calls[0]++;
+        StringBuilder values = new StringBuilder();
+        try {
+            for (var close : java.util.List.of(lookup.findVirtual(java.io.Closeable.class, "close", type),
+                    lookup.unreflect(method))) {
+                var reader = new java.io.StringReader("open");
+                java.io.Closeable entry = org.slf4j.MDC.putCloseable("caller", "intact");
+                var bound = close.bindTo(entry);
+                // Use one handle on mod, library and JDK receivers. A cached selection
+                // must still check the task marker when the very same receiver returns.
+                close.invokeExact(local);
+                pool.submit(() -> {
+                    try {
+                        close.invokeExact(entry);
+                        close.invokeExact(local);
+                        close.invokeExact((java.io.Closeable) reader);
+                        try {
+                            close.invokeExact((java.io.Closeable) null);
+                            throw new AssertionError("missing null receiver check");
+                        } catch (NullPointerException expected) {}
+                    } catch (Throwable e) {
+                        throw new AssertionError(e);
+                    }
+                }).get();
+                try {
+                    reader.read();
+                    throw new AssertionError("reader still open");
+                } catch (java.io.IOException expected) {}
+                values.append(org.slf4j.MDC.get("caller")).append('/');
+                close.invokeExact(entry);
+                values.append(org.slf4j.MDC.get("caller")).append('/');
+                org.slf4j.MDC.put("caller", "bound");
+                pool.submit(() -> {
+                    try { bound.invokeExact(); }
+                    catch (Throwable e) { throw new AssertionError(e); }
+                }).get();
+                values.append(org.slf4j.MDC.get("caller")).append('/');
+                bound.invokeExact();
+                values.append(org.slf4j.MDC.get("caller")).append('/');
+            }
+        } finally {
+            pool.shutdown();
+        }
+        out("mixed=" + values + calls[0]);
+    }
+    public static void reflectiveClose() throws Exception {
+        var method = java.io.Closeable.class.getMethod("close");
+        var entry = org.slf4j.MDC.putCloseable("caller", "intact");
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            pool.submit(() -> { method.invoke(entry); return null; }).get();
+        } finally {
+            pool.shutdown();
+        }
+        String retained = org.slf4j.MDC.get("caller");
+        method.invoke(entry);
+        out("reflect=" + retained + "/" + org.slf4j.MDC.get("caller"));
+    }
     public static void inlineLibraryConstructor() {
         java.util.function.Supplier<com.google.gson.Gson> make = com.google.gson.Gson::new;
         var pool = Executors.newSingleThreadExecutor();
@@ -4495,6 +4586,9 @@ fn parent_library_calls_are_gated() {
         "executor",
         "inlineLibrary",
         "inlineLibraryConstructor",
+        "indirectClose",
+        "indirectHandles",
+        "reflectiveClose",
         "inlineMdc",
         "libraryHandles",
         "libraryHandleBind",
@@ -4558,6 +4652,44 @@ fn parent_library_calls_are_gated() {
         assert_eq!(report["unknown_host_call_count"], 0, "{stage}: {report}");
         assert_eq!(files_under(&cwd), Vec::<String>::new(), "{stage}: {report}");
     }
+    let cwd = work.0.join("cwd-indirect");
+    fs::create_dir_all(&cwd).unwrap();
+    let report = rt.launch_with(&cwd, &[&jar], "indirectClose", &extra, "");
+    assert_eq!(observed(&report), "indirect=intact", "{report}");
+    assert_eq!(report["unknown_host_call_count"], 1, "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([["org/slf4j/MDC$MDCCloseable#close()V", 1]]),
+        "{report}"
+    );
+    let cwd = work.0.join("cwd-mixed");
+    fs::create_dir_all(&cwd).unwrap();
+    let report = rt.launch_with(&cwd, &[&jar], "indirectHandles", &extra, "");
+    assert_eq!(
+        observed(&report),
+        "mixed=intact/null/bound/null/intact/null/bound/null/4",
+        "{report}"
+    );
+    assert_eq!(report["unknown_host_call_count"], 4, "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([["org/slf4j/MDC$MDCCloseable#close()V", 4]]),
+        "{report}"
+    );
+    // Ordinary reflection already selects the override and counts at Method.invoke.
+    let cwd = work.0.join("cwd-reflect");
+    fs::create_dir_all(&cwd).unwrap();
+    let report = rt.launch_with(&cwd, &[&jar], "reflectiveClose", &extra, "");
+    assert_eq!(observed(&report), "reflect=intact/null", "{report}");
+    assert_eq!(report["unknown_host_call_count"], 1, "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([[
+            "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+            1
+        ]]),
+        "{report}"
+    );
     let cwd = work.0.join("cwd-mdc");
     fs::create_dir_all(&cwd).unwrap();
     let report = rt.launch_with(&cwd, &[&jar], "inlineMdc", &extra, "");

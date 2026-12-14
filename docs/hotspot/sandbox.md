@@ -921,8 +921,16 @@ and return a handle that applies the direct call's guard at invocation.
 A mod can bind that handle with `MethodHandle.bindTo` outside a task and
 invoke it inside one. The handle is an adapter, so it cannot be cracked as
 a direct handle with `revealDirect`. Conditional constructors, special
-invocation and `Lookup.bind` still refuse at lookup. A lookup through a
-passing supertype does not perform this check on a guarded override.
+invocation and `Lookup.bind` still refuse at lookup.
+
+For a passing JDK interface member listed in `GatedMembers.interfaceSelects`,
+`findVirtual` and `unreflect` also select the implementation at invocation,
+as the direct rewrite does. For example, the same `Closeable.close` handle
+can run a mod's own close method and count a captured `MDCCloseable.close`
+in an inline task. Outside the task both run normally. Ordinary
+`Method.invoke` already checks the selected override and counts a skipped
+call at `Method.invoke`. Other passing supertypes remain outside this
+handle selection rule.
 
 Some sinks are harmless or out of a mod's reach, and the generator excludes them with a reason in the code:
 environment and clock reads, `Random`, `Charset` identity and the coders, `printStackTrace` to a given stream, the self-interrupt

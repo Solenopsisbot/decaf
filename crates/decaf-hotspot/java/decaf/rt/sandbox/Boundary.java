@@ -540,8 +540,9 @@ public final class Boundary {
             isVirtual = kind == 0 && (plan == Action.SELECT || !Modifier.isFinal(type.parameterType(0).getModifiers()));
             result = type.returnType();
             slow = Handles.DISPATCH.bindTo(this).asCollector(Object[].class, type.parameterCount()).asType(type);
-            selectDirect = plan == Action.SELECT
-                    ? lookup.findVirtual(type.parameterType(0), name, memberType).asFixedArity().asType(type) : null;
+            // A lookup or unreflect site already has the caller's access-checked handle.
+            selectDirect = plan != Action.SELECT ? null : original != null ? original
+                    : lookup.findVirtual(type.parameterType(0), name, memberType).asFixedArity().asType(type);
             if (isVirtual) {
                 MethodHandle selector = Handles.RECEIVER_TARGET.bindTo(this)
                         .asType(MethodType.methodType(MethodHandle.class, type.parameterType(0)));
@@ -627,8 +628,7 @@ public final class Boundary {
                 if (Policy.trusted(declaring)) {
                     Action action = memberAction(method);
                     if (action != Action.PASS) {
-                        MethodHandle original = action == Action.GUARD
-                                ? lookup.findVirtual(type.parameterType(0), name, memberType).asFixedArity() : null;
+                        MethodHandle original = action == Action.GUARD ? selectDirect : null;
                         target = new Site(lookup, declaring, name, desc, action, 3, original, type, memberType)
                                 .callSite.getTarget();
                     }
@@ -725,9 +725,14 @@ public final class Boundary {
                         if (name.equals("unreflect") && target instanceof Method method
                                 && conditionalLibraryMethod(method.getDeclaringClass(), method.getName(), descriptor(method))) {
                             return guardedHandle(lk, args, method.getDeclaringClass(), method.getName(),
-                                    descriptor(method), Modifier.isStatic(method.getModifiers()));
+                                    descriptor(method), Modifier.isStatic(method.getModifiers()), Action.GUARD);
                         }
                         throw Bridge.refuse(memberKey(target));
+                    } else if (name.equals("unreflect") && target instanceof Method method
+                            && !Modifier.isStatic(method.getModifiers())
+                            && selectsInterface(method.getDeclaringClass(), method.getName(), descriptor(method))) {
+                        return guardedHandle(lk, args, method.getDeclaringClass(), method.getName(),
+                                descriptor(method), false, Action.SELECT);
                     }
                 } else {
                     Class<?> target = args[1] instanceof Class<?> cls ? cls : args[1].getClass();
@@ -764,7 +769,7 @@ public final class Boundary {
                     } else if (action(target, member, type) != Action.PASS || shim(target)) {
                         if ((name.equals("findVirtual") || name.equals("findStatic"))
                                 && conditionalLibraryMethod(target, member, type)) {
-                            return guardedHandle(lk, args, target, member, type, name.equals("findStatic"));
+                            return guardedHandle(lk, args, target, member, type, name.equals("findStatic"), Action.GUARD);
                         }
                         // realpack-r10 (F1): a handle to a JDK member that does not pass is refused,
                         // like every other lookup here. `findVirtual` and `findStatic` used to throw
@@ -772,6 +777,8 @@ public final class Boundary {
                         // real Java never throws for a member that exists: a mod that caught it ran
                         // on a wrong answer.
                         throw Bridge.refuse(internal(target) + "#" + member + type);
+                    } else if (name.equals("findVirtual") && selectsInterface(target, member, type)) {
+                        return guardedHandle(lk, args, target, member, type, false, Action.SELECT);
                     }
                 }
             } else if (isStatic && owner.equals("java/lang/invoke/MethodHandles")) {
@@ -848,6 +855,12 @@ public final class Boundary {
             return (Object) originalArray.invokeExact(args);
         }
 
+        // Match Rewrite.resolvedSite for a passing virtual call through a JDK interface.
+        private static boolean selectsInterface(Class<?> target, String member, String desc) {
+            String owner = internal(target);
+            return target.isInterface() && Policy.jdk(owner) && GatedMembers.interfaceSelects(owner, member, desc);
+        }
+
         private boolean conditionalLibraryMethod(Class<?> target, String member, String desc) {
             String owner = internal(target);
             return !shim(target) && LibraryPolicy.library(owner)
@@ -858,11 +871,11 @@ public final class Boundary {
         // the task boundary in either direction, so dispatch every invocation through
         // the same site as the corresponding direct call, including virtual overrides.
         private MethodHandle guardedHandle(MethodHandles.Lookup caller, Object[] args,
-                Class<?> target, String member, String desc, boolean isStatic) throws Throwable {
+                Class<?> target, String member, String desc, boolean isStatic, Action plan) throws Throwable {
             MethodHandle handle = (MethodHandle) (Object) originalArray.invokeExact(args);
             MethodType type = handle.type();
             MethodType memberType = isStatic ? type : type.dropParameterTypes(0, 1);
-            Site site = new Site(caller, internal(target), member, desc, Action.GUARD, isStatic ? 1 : 0,
+            Site site = new Site(caller, internal(target), member, desc, plan, isStatic ? 1 : 0,
                     handle.asFixedArity(), type, memberType);
             return site.callSite.dynamicInvoker().withVarargs(handle.isVarargsCollector());
         }
