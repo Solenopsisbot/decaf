@@ -751,8 +751,16 @@ fn a_second_world_gets_a_new_player_list_and_new_players() {
         // Starting the running server again is the same no-op.
         let before = refusals();
         with(|s| s.set_player_list_class(false))?;
+        assert_eq!(refusals(), before, "naming the same kind again counted");
+        // A second start with no stop between (an embedder that missed a `SERVER_STOPPED`) keeps
+        // world 2's objects, as below, and is counted once as another server (re-review MA1).
         with(|s| s.start_server(false))?;
-        assert_eq!(refusals(), before, "restarting the running server counted");
+        assert_eq!(
+            refusals() - before,
+            1,
+            "a start without a stop was not counted"
+        );
+        let before = refusals();
         let refused = with(|s| s.set_player_list_class(true)).unwrap_err();
         assert!(refused.contains("IntegratedPlayerList"), "{refused}");
         assert_eq!(refusals() - before, 1, "the other kind was not counted");
@@ -939,8 +947,24 @@ fn what_is_no_servers_is_the_same_object_after_a_restart() {
             "the server's connection crossed between the worlds"
         );
 
+        // A stopped server's handle that got in by a route the crossing check does not see
+        // (none does today; `install_constructor` refuses one too) is let go of when the next
+        // server starts (re-review §5, END_START).
+        let stray = player(9, 0, 9);
+        with(|s| {
+            s.backend.host().retain(&stray);
+            // A slot no crossing in this test reaches, under a generation of its own.
+            s.handles
+                .insert((1_i64 << 40) | 60_000, stray.clone(), false);
+        });
+        assert!(with(|s| s.handles.id(&stray).is_some()));
+
         // World 2: the very same objects, nothing counted.
         with(|s| s.start_server(false))?;
+        assert!(
+            with(|s| s.handles.id(&stray).is_none()),
+            "the next start kept a stopped server's handle"
+        );
         let before = counted();
         for ((value, descriptor, what), first) in families.iter().zip(&first) {
             let again = cross(env, value, descriptor);

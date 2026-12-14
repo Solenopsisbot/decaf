@@ -129,6 +129,10 @@ pub struct State {
     /// nothing of a server's crosses (`encode_value` refuses it, counted), no player is held,
     /// the list has no class, and naming one is refused. A new `State` counts as running.
     server_stopped: bool,
+    /// How many times [`State::start_server`] started a server in this session. Every start
+    /// after the first, and a start after a stop, is a second server (re-review MA1: an
+    /// embedder that misses a `SERVER_STOPPED` still reaches the count).
+    servers_started: u32,
     /// Strong JVM roots for `HostKind::DeferredWork` `CompletableFuture`s and their JDK
     /// `AsyncRun`/`AsyncSupply` runners queued by `ParallelDispatchEvent#enqueueWork`, keyed by
     /// monotonic task serial, held until `loader::neoforge::run_work` drains them (matching
@@ -1097,6 +1101,7 @@ impl State {
             player_list_class: None,
             player_pins: BTreeMap::new(),
             server_stopped: false,
+            servers_started: 0,
             deferred_pins: BTreeMap::new(),
             dfu_static_codecs: HashMap::new(),
             initialized: HashSet::new(),
@@ -1221,6 +1226,18 @@ impl State {
             || matches!(answer, Value::Void | Value::Ref(None))
         {
             return Ok(());
+        }
+        // A modelled constructor that answered a stopped server's object (none does today) is
+        // refused like a crossing between two servers (`encode_value`), so nothing of a server's
+        // is installed while none runs (re-review mi3).
+        if self.server_stopped
+            && let Value::Host(handle) = answer
+            && ends_with_the_server(handle)
+        {
+            return Err(Fail::Refuse(format!(
+                "{handle:?} was constructed after its server stopped; no server runs until the \
+                 next start_server"
+            )));
         }
         self.backend.host().retain(answer);
         self.live_lambdas.remove(&receiver);
@@ -1522,10 +1539,18 @@ impl State {
     /// host object, a collection under fixed text, the host's caches), so the second server's
     /// run is never clean until each is closed with a test. The count stops nothing: the server
     /// starts, and every call answers as it would.
+    ///
+    /// The count keys on the starts, not on the stop (re-review MA1): a second `start_server`
+    /// with no `end_server` between (an embedder that missed a `SERVER_STOPPED`, a server that
+    /// failed in `initServer`) keeps every handle of the first server, and is counted the same.
     pub fn start_server(&mut self, dedicated: bool) -> Result<(), String> {
+        let second = self.servers_started > 0 || self.server_stopped;
+        self.servers_started = self.servers_started.saturating_add(1);
         if self.server_stopped {
             self.release_server_models();
             self.server_stopped = false;
+        }
+        if second {
             self.refusals
                 .push(horizon_native_java::SECOND_SERVER.to_owned());
         }

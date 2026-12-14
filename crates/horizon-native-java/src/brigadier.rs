@@ -332,6 +332,14 @@ impl BrigadierState {
         self.exec = None;
         self.kept.clear();
     }
+
+    /// A new client connection: Fabric's `ClientPacketListenerMixin` builds a new
+    /// `CommandDispatcher` on each login before `ClientCommandRegistrationCallback` fires, so the
+    /// next client registration starts a new tree. The old connection's nodes stay in the arena
+    /// for whoever still holds them (re-review MA4).
+    pub(crate) fn new_client_connection(&mut self) {
+        self.client_root = None;
+    }
 }
 
 impl StdHost {
@@ -2634,6 +2642,7 @@ mod tests {
         const GET_CHILDREN: &str = "()Ljava/util/Collection;";
         const NODE: &str = "com/mojang/brigadier/tree/CommandNode";
         let mut h = host();
+        h.note_client_join();
         let server = handles::dispatcher();
         let client = handles::client_dispatcher();
         let home = literal(&mut h, "home");
@@ -2678,7 +2687,8 @@ mod tests {
         let tree = h.client_command_tree();
         let reported: Vec<_> = tree.roots().map(|(_, node)| node.kind.clone()).collect();
         assert_eq!(reported, [NodeKind::Literal("ping".into())]);
-        // The server stops; the client's tree is the connection's, and stays.
+        // The server stops: the client's tree is its connection's, so it is untouched by the
+        // server's reset, and the old root still holds `ping` for whoever kept it.
         h.end_server();
         let client_again = call(&mut h, DISPATCHER, "getRoot", GET_ROOT, &client, &[]);
         assert_eq!(client_again, client_root);
@@ -2686,6 +2696,19 @@ mod tests {
             names(&mut h, &client_again),
             [NodeKind::Literal("ping".into())]
         );
+        // The next join builds a new dispatcher (Fabric's `ClientPacketListenerMixin`, re-review
+        // MA4): its root is new and empty, so `getChild("ping")` finds nothing, and the join is
+        // counted once (second read B8: the dispatcher's handle is still the first join's).
+        let before = h.unknown_host_call_count();
+        h.note_client_join();
+        assert_eq!(h.unknown_host_call_count(), before + 1, "the second join");
+        let next_root = call(&mut h, DISPATCHER, "getRoot", GET_ROOT, &client, &[]);
+        assert_ne!(
+            next_root, client_root,
+            "the second join kept the first's tree"
+        );
+        assert!(names(&mut h, &next_root).is_empty());
+        assert!(h.client_command_tree().roots().next().is_none());
     }
 
     #[test]

@@ -728,8 +728,6 @@ pub(crate) const REGISTRY_METHODS: Methods = Methods {
     ..IDENTITY_METHODS
 };
 
-/// A level: identity `equals`; `ClientLevel.toString()` is `ClientLevel`
-/// (vanilla 26.3), a `ServerLevel`'s needs the world's name (counted).
 /// Whether `handle` names one of the running server's own objects, which vanilla 26.3 builds
 /// anew for each server: in a client each single player world is a new `IntegratedServer`
 /// (`Minecraft.doWorldLoad`), so world 2's objects are never world 1's, though the host keys
@@ -841,12 +839,16 @@ pub const SECOND_CLIENT_JOIN: &str =
 
 impl crate::runtime::StdHost {
     /// A client joined a world (a `ClientCommandRegistrationCallback` firing, or an embedder's
-    /// join): every join after the first is counted once, under [`SECOND_CLIENT_JOIN`]. Its
-    /// listeners still run as usual.
+    /// join): every join after the first is counted once, under [`SECOND_CLIENT_JOIN`], and
+    /// starts the client's command tree anew, as Fabric's new dispatcher does. Its listeners
+    /// still run as usual.
     pub fn note_client_join(&mut self) {
         self.client_joins = self.client_joins.saturating_add(1);
         if self.client_joins > 1 {
             self.note_unknown_game_hook(SECOND_CLIENT_JOIN);
+            // Fabric builds a new client dispatcher on every login: the next client
+            // registration starts a new tree (re-review MA4).
+            self.brigadier.new_client_connection();
         }
     }
 
@@ -902,6 +904,8 @@ impl crate::runtime::StdHost {
     }
 }
 
+/// A level: identity `equals`; `ClientLevel.toString()` is `ClientLevel`
+/// (vanilla 26.3), a `ServerLevel`'s needs the world's name (counted).
 pub(crate) const LEVEL_METHODS: Methods = Methods {
     to_string: |handle, _| Ok((handle.key() == "client/level").then(|| "ClientLevel".to_owned())),
     ..IDENTITY_METHODS
@@ -926,8 +930,9 @@ mod tests {
         assert_eq!(a.compare_to(&path, &mut nested).unwrap(), None);
     }
 
-    /// A server's own objects end with it; built-in registries and their entries, values,
-    /// transients and the client's objects do not (`ends_with_the_server`).
+    /// A server's own objects end with it, its transients among them; built-in registries and
+    /// their entries, values, the four transients that are no server's (second read B4) and
+    /// the client's objects but its integrated server do not (`ends_with_the_server`).
     #[test]
     fn only_the_servers_own_objects_end_with_it() {
         let ends = |marker: &str| match value(marker) {
@@ -1028,6 +1033,19 @@ mod tests {
         host.block_use
             .facts
             .insert(1, crate::runtime::live_menu::MenuPlayerFacts::default());
+        // A player's menu state (its `containerCounter`, re-review MA2) and its NeoForge
+        // attachment map: both live on the stopped server's `ServerPlayer`.
+        host.block_use.players.insert(
+            1,
+            crate::runtime::block_use::PlayerMenus {
+                incarnation: (1, 0),
+                counter: Some(3),
+                open: None,
+                inventory: None,
+                close_sent: false,
+            },
+        );
+        crate::runtime::neoforge_attachments::allocate_for_test(&mut host, 1);
         host.seed_server_level_randoms("minecraft:overworld", 1, 2);
         host.seed_client_level_randoms(3, 4);
         host.mark_sound_stream_unknown(crate::runtime::level_sound::ANY_SERVER_LEVEL_SOUND_STREAM);
@@ -1041,6 +1059,14 @@ mod tests {
         assert!(
             host.block_use.facts.is_empty(),
             "a stopped player's facts stayed"
+        );
+        assert!(
+            host.block_use.players.is_empty(),
+            "a stopped player's menu state stayed (reset_player_menus)"
+        );
+        assert!(
+            !crate::runtime::neoforge_attachments::allocated_for_test(&host, 1),
+            "a stopped player's attachment map stayed (reset_attachment_values)"
         );
         let server_level = "game/level/minecraft:overworld";
         assert!(
@@ -1073,6 +1099,41 @@ mod tests {
                 .contains_key(client_level)
         );
         assert!(host.level_sound.entity_facts.contains_key("client/player"));
+    }
+
+    /// The first client join is no second one; every later join counts once, under its name,
+    /// and counts nothing else (r22 second read B8).
+    #[test]
+    fn every_client_join_after_the_first_is_counted_once() {
+        let mut host = crate::runtime::StdHost::new();
+        host.note_client_join();
+        assert_eq!(host.unknown_host_call_count(), 0, "the first join counted");
+        for joins in 1..=2 {
+            host.note_client_join();
+            assert_eq!(host.unknown_host_call_count(), joins);
+        }
+        assert_eq!(
+            host.unknown_host_calls(),
+            vec![(format!("bridge: {SECOND_CLIENT_JOIN}"), 2)]
+        );
+    }
+
+    /// The host's reset decides by the bridge's rule (second read M3): a key the rule keeps
+    /// (the client's frame pick, the client's level) keeps its rows.
+    #[test]
+    fn the_host_reset_follows_the_release_rule() {
+        for (key, ends) in [
+            ("game/level/minecraft:overworld", true),
+            ("game/player/00000000000000000000000000000001/1.0", true),
+            ("game/entity/7", true),
+            ("game/hit-result/miss/0,0,0", false),
+            ("game/stat-type/minecraft:used", false),
+            ("client/level", false),
+            ("client/player", false),
+            ("not a marker", false),
+        ] {
+            assert_eq!(key_ends_with_the_server(key), ends, "{key}");
+        }
     }
 
     /// Every family names its kind; text of no game family names none.
