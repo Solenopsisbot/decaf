@@ -187,6 +187,12 @@ An oracle over the real loader shows, for a jar mod (`tests/roots/expected.txt`)
 - only `Path#toUri` (`jar:file:///<archive path>!/...`) and the file system's `toString` (the archive path) show where the
   jar lies.
 
+**Loader object lifetime.** Fabric Loader 0.20.1 holds strong references to its game and config paths.
+The bridge pins those Java objects on first return from `getGameDir` and `getConfigDir` for the session.
+API and legacy calls share each object. The cached mapping resolver also stays pinned once materialized.
+A fresh legacy File from `getGameDirectory` or `getConfigDirectory` and an independent Path with equal text
+remain collectible.
+
 **The presented install (realpack-r8).** Decaf tells mods the game is installed at `/horizon/game` (`getGameDir`, `user.dir`,
 the VFS), with mods in `/horizon/game/mods`. In that install the real loader would open a root jar at
 `/horizon/game/mods/<file>.jar` and a Jar-in-Jar mod at `/horizon/game/.fabric/processedMods/<id>-<version>-<hash>.jar`, and
@@ -294,7 +300,7 @@ Every channel that could hand a mod a host path for a mod jar:
 | `Class#getResource`, `ClassLoader#getResource` URLs | out of scope, no host path: the sandbox's `decaf-resource:` URLs, whose text names the resource, not a jar. Not exact either (the real game prints `jar:file:...!/name`); pre-existing |
 | `URLClassLoader#getURLs`, `#findResource` | counted (the `java/net` default) |
 | class loader `toString`, stack trace frames | no host path (the loader class and an identity hash; frames name classes and source files). The class loader's class name differs from real Fabric's `KnotClassLoader`, which predates this round |
-| `getGameDir`, `getConfigDir`, `getModsDir` | the `/horizon` texts above |
+| `getGameDir`, `getConfigDir`, legacy `getModsDirectory` | the `/horizon` texts above. The legacy method returns a File. |
 
 The built-ins stay counted:
 - `java`: the real loader's root is the `java.home` directory, a host path that would be honest only if Decaf's sandbox JVM

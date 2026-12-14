@@ -1746,9 +1746,11 @@ public final class LoaderProbe implements ModInitializer {
             java.nio.file.Path gamePath1 = pass == 0 ? api.getGameDir() : legacy.getGameDir();
             java.nio.file.Path gamePath2 = pass == 0 ? api.getGameDir() : legacy.getGameDir();
             check(gamePath1 == gamePath2, tag + " gameDirSame");
+            check(api.getGameDir() == legacy.getGameDir(), tag + " gameDirCrossOwner");
             java.nio.file.Path cfgPath1 = pass == 0 ? api.getConfigDir() : legacy.getConfigDir();
             java.nio.file.Path cfgPath2 = pass == 0 ? api.getConfigDir() : legacy.getConfigDir();
             check(cfgPath1 == cfgPath2, tag + " configDirSame");
+            check(api.getConfigDir() == legacy.getConfigDir(), tag + " configDirCrossOwner");
             check("/horizon/game".equals(gamePath1.toString()), tag + " gameDir=" + gamePath1);
             check("/horizon/game/config".equals(cfgPath1.toString()), tag + " cfgDir=" + cfgPath1);
 

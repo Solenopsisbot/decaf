@@ -657,6 +657,45 @@ mod tests {
         same(env, &from_java, &back);
         assert!(!env.is_same_object(&obj, &back).unwrap());
 
+        // Real loader fields keep the Java object alive even when a mod holds
+        // only weak references. Check the actual pin on first crossing, without
+        // depending on the VM honoring System.gc().
+        for owner in [
+            "net/fabricmc/loader/api/FabricLoader",
+            "net/fabricmc/loader/FabricLoader",
+            "net/fabricmc/loader/impl/FabricLoaderImpl",
+        ] {
+            for (name, text, pin) in [
+                ("getGameDir", "/horizon/game", true),
+                ("getConfigDir", "/horizon/game/config", true),
+                ("getGameDirectory", "/horizon/game", false),
+                ("getConfigDirectory", "/horizon/game/config", false),
+            ] {
+                let descriptor = if pin {
+                    "()Ljava/nio/file/Path;"
+                } else {
+                    "()Ljava/io/File;"
+                };
+                let routes = super::super::Routes::from_table([route(
+                    owner,
+                    name,
+                    descriptor,
+                    RouteKind::Virtual,
+                )])
+                .unwrap();
+                let field = routes.get(0).unwrap();
+                let answer = Value::Host(HostRef::new(HostKind::Path, text));
+                let object = super::super::native_object(
+                    env,
+                    |_| "directory".into(),
+                    |_, _| Ok(super::super::produced(field, 0, None, answer.clone())),
+                );
+                assert!(!object.is_null(), "{owner}.{name}");
+                let pinned = with(|s| s.session_pins.contains_key(&s.handles.id(&answer).unwrap()));
+                assert_eq!(pinned, pin, "{owner}.{name}");
+            }
+        }
+
         let path = Value::Host(HostRef::new(HostKind::Path, "/horizon/game"));
         let path_obj = encode(env, path.clone(), "Ljava/nio/file/Path;")
             .ok()
@@ -665,6 +704,10 @@ mod tests {
             .ok()
             .unwrap();
         same(env, &path_obj, &alias);
+        assert!(
+            !with(|s| s.session_pins.contains_key(&s.handles.id(&path).unwrap())),
+            "equal text alone must never pin a Path"
+        );
         let decoded = with(|state| {
             state
                 .decode_value(env, &path_obj, "Ljava/nio/file/Path;")

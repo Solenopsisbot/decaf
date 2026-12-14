@@ -4366,6 +4366,8 @@ fn initialize_class(env: &mut JNIEnv, class: &str) -> Result<(), Fail> {
 pub(crate) enum Produced<'l> {
     /// The answer and its declared type, shared with the route.
     Value(Value, Arc<str>),
+    /// FabricLoaderImpl owns these two Path objects strongly for the whole session.
+    LoaderDirectory(Value, Arc<str>),
     /// A stored field's `String` (`Route::stored_string`) read through route `route` on the
     /// handle `receiver` (0 for a static field): encoded by `State::stored_string`.
     Stored {
@@ -4411,6 +4413,21 @@ fn intern_string<'l>(env: &mut JNIEnv<'l>, text: &str) -> Result<JObject<'l>, Fa
 /// field) when the route answers a stored field's `String` and the receiver has a handle; that
 /// answer is then encoded once per receiver, so repeated reads are one Java object.
 fn produced<'l>(route: &Route, id: i32, receiver: Option<i64>, answer: Value) -> Produced<'l> {
+    // The same HostKind also represents arbitrary paths and fresh legacy Files.
+    // Only the two loader getters establish this lifetime, regardless of path text.
+    if matches!(&answer, Value::Host(h) if h.kind() == HostKind::Path)
+        && route.kind == RouteKind::Virtual
+        && route.member.descriptor == "()Ljava/nio/file/Path;"
+        && matches!(route.member.name.as_str(), "getGameDir" | "getConfigDir")
+        && matches!(
+            route.member.owner.as_str(),
+            "net/fabricmc/loader/api/FabricLoader"
+                | "net/fabricmc/loader/FabricLoader"
+                | "net/fabricmc/loader/impl/FabricLoaderImpl"
+        )
+    {
+        return Produced::LoaderDirectory(answer, Arc::clone(&route.result));
+    }
     match (route.stored_string, route.stored_double, receiver, answer) {
         (_, _, _, Value::Ref(Some(text))) if route.interned_string => Produced::Interned(text),
         (true, _, Some(receiver), Value::Ref(Some(text))) => Produced::Stored {
@@ -4799,8 +4816,9 @@ fn native_object<'l>(
 ) -> jobject {
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
     let out = decaf_hotspot::native::boundary(env, std::ptr::null_mut(), |env| {
-        let (answer, ty) = match retrying(env, call) {
-            Ok(Produced::Value(answer, ty)) => (answer, ty),
+        let (answer, ty, pin) = match retrying(env, call) {
+            Ok(Produced::Value(answer, ty)) => (answer, ty, false),
+            Ok(Produced::LoaderDirectory(answer, ty)) => (answer, ty, true),
             Ok(Produced::Stored {
                 text,
                 receiver,
@@ -4911,7 +4929,14 @@ fn native_object<'l>(
             }
         };
         match retrying(env, |state, env| {
-            state.encode_value(env, answer.clone(), &ty)
+            let object = state.encode_value(env, answer.clone(), &ty)?;
+            if pin {
+                let id = state.handles.id(&answer).ok_or_else(|| {
+                    Fail::Refuse("loader directory has no bridge identity".into())
+                })?;
+                state.pin_for_session(env, id, &object)?;
+            }
+            Ok(object)
         }) {
             Ok(object) => object.into_raw(),
             Err(fail) => {
@@ -5169,13 +5194,16 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
 ///   which lives in a final field of the metadata (realpack-r5), and its `getProvides()`
 ///   collection, another final field (realpack-r6).
 /// * Always: `FabricLoader.getInstance()` (`FabricLoaderImpl.INSTANCE`, a static final), which
-///   the legacy `net.fabricmc.loader.FabricLoader.INSTANCE` also answers (realpack-r5b).
+///   the legacy `net.fabricmc.loader.FabricLoader.INSTANCE` also answers (realpack-r5b),
+///   and the mapping resolver cached on that instance.
 fn session_pinned_kind(loader_exact: bool, kind: HostKind) -> bool {
-    kind == HostKind::FabricLoaderInstance
-        || (loader_exact
-            && (crate::loader::exact::is_loader_singleton_kind(kind)
-                || kind == HostKind::FabricExactCustomValues
-                || kind == HostKind::FabricExactProvides))
+    matches!(
+        kind,
+        HostKind::FabricLoaderInstance | HostKind::FabricMappingResolver
+    ) || (loader_exact
+        && (crate::loader::exact::is_loader_singleton_kind(kind)
+            || kind == HostKind::FabricExactCustomValues
+            || kind == HostKind::FabricExactProvides))
 }
 
 /// Verified Minecraft 26.3 `GameRegistryObject` families whose real classes (and every MC 26.3
@@ -7780,6 +7808,7 @@ mod session_pin_tests {
     fn the_loader_instance_is_pinned_for_the_session() {
         for gate in [false, true] {
             assert!(session_pinned_kind(gate, HostKind::FabricLoaderInstance));
+            assert!(session_pinned_kind(gate, HostKind::FabricMappingResolver));
         }
         for kind in [
             HostKind::FabricModContainer,
