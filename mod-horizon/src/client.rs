@@ -436,6 +436,19 @@ mod tests {
     }
 
     #[test]
+    fn fabric_custom_number_matches_loader_double() {
+        // Fabric Loader 0.20.1 reads this number as 3.0E23. The default serde_json
+        // parser instead selects the preceding double, 2.9999999999999997E23.
+        let metadata = crate::runtime::FabricExactMod::from_bytes(
+            "probe",
+            br#"{"schemaVersion":1,"id":"probe","version":"1","custom":{"n":3e23}}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(metadata.document["custom"]["n"].as_f64(), Some(3e23));
+    }
+
+    #[test]
     fn fabric_client_entrypoint_fixture_is_selected_for_client_owner() {
         let jar = jar(&[(
             "fabric.mod.json",
