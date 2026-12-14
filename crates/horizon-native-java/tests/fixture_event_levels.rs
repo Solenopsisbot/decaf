@@ -1916,6 +1916,25 @@ fn key_calls(java: bool) {
     let root = Guava::of(&mut h, &["a", "b"]);
     let view = g.sync(&mut h, &root);
     let part = g.range(&mut h, &view, 0, 2);
+    let check_wrapper = |h: &StdHost, wrapper: &Value, source: &Value, kind: &str| {
+        let Value::Host(obj) = wrapper else {
+            panic!("expected typed {kind} wrapper")
+        };
+        let (Some(Value::Host(actual)), Value::Host(original)) =
+            (h.synchronized_wrapped(wrapper), source)
+        else {
+            panic!("typed {kind} forwarding missing")
+        };
+        assert_eq!(
+            actual.same_object(original),
+            Some(true),
+            "typed {kind} forwarding"
+        );
+        let text = Value::Ref(Some(obj.key().to_owned()));
+        assert_eq!(h.synchronized_wrapped(&text), None, "{kind} key text");
+    };
+    check_wrapper(&h, &view, &root, "List");
+    check_wrapper(&h, &part, &root, "List range");
     let mut checks = vec![(part, "List", 2), (view, "List", 2), (root, "List", 2)];
     for (kind, name, arity) in [("Map", "singletonMap", 2), ("Set", "singleton", 1)] {
         let v = h
@@ -1938,9 +1957,10 @@ fn key_calls(java: bool) {
                     name: format!("synchronized{kind}"),
                     descriptor: format!("(Ljava/util/{kind};)Ljava/util/{kind};"),
                 },
-                &[v],
+                std::slice::from_ref(&v),
             )
             .unwrap();
+        check_wrapper(&h, &sync, &v, kind);
         checks.push((sync, kind, 1));
     }
     let mut failures = vec![];
