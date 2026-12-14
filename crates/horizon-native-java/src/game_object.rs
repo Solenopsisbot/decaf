@@ -883,6 +883,7 @@ impl crate::StdHost {
     /// already exchanged, and the jar's heap. Seeded capabilities are the embedder's adapter
     /// state, which it seeds and owns.
     pub fn end_server(&mut self) {
+        self.server_views.end();
         self.saved_data.end_server();
         self.levels.clear();
         self.brigadier.end_server();

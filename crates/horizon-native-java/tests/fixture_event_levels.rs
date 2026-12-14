@@ -13,8 +13,8 @@
 mod scratch;
 
 use horizon_native_java::{
-    ExecutionBudget, NativeJar, StdHost,
-    events::{EventContext, EventFacade, EventFiring, GameEvent},
+    ExecutionBudget, HostKind, HostRef, NativeJar, StdHost, Value,
+    events::{EventContext, EventFacade, EventFiring, GameEvent, ServerLevels},
 };
 use std::{
     fs,
@@ -30,6 +30,14 @@ const ENTRY: &str = r##"package demo;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 
 public class Entry implements net.fabricmc.api.ModInitializer {
+    public static java.util.Iterator<?> cursor(net.minecraft.server.MinecraftServer server) {
+        return server.getAllLevels().iterator();
+    } // cursor
+    public static Object step(java.util.Iterator<?> it) { return it.next(); }
+    public static boolean has(java.util.Iterator<?> it) { return it.hasNext(); }
+    public static int indirect(java.util.List<?> players) {
+        return java.util.Collections.unmodifiableList(players).size();
+    } // indirect
     @Override
     public void onInitialize() {
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
@@ -258,4 +266,102 @@ fn an_unloaded_level_is_no_longer_listed() {
         GameEvent::ServerStarted,
     );
     assert_eq!(out.trim(), "levels=0");
+}
+
+#[test]
+fn ma3_interpreter_executes_the_held_cursor_across_stop() {
+    let fixture = Fixture::build("ma3");
+    let mut host = fixture
+        .jar
+        .seed_host(StdHost::new().with_environment_type("SERVER"));
+    host.start_server_views();
+    let levels = ServerLevels {
+        epoch: 45,
+        ordered: vec![
+            ("minecraft:the_end".into(), 0),
+            ("minecraft:overworld".into(), 0),
+        ],
+    };
+    host.set_server_levels(Some(&levels));
+    host.set_game_event_firing(Some(EventFiring::new(
+        GameEvent::ServerStopping,
+        EventFacade::default().into(),
+        EventContext::default(),
+    )));
+    let invoke = |host: &mut StdHost, name: &str, desc: &str, value: Value| {
+        fixture
+            .jar
+            .invoke_method_with_args("demo.Entry", name, desc, None, &[value], host)
+    };
+    let cursor = invoke(
+        &mut host,
+        "cursor",
+        "(Lnet/minecraft/server/MinecraftServer;)Ljava/util/Iterator;",
+        Value::Host(HostRef::new(HostKind::GameSingleton, "game/server")),
+    )
+    .unwrap();
+    let step = |h: &mut StdHost| {
+        invoke(
+            h,
+            "step",
+            "(Ljava/util/Iterator;)Ljava/lang/Object;",
+            cursor.clone(),
+        )
+        .unwrap()
+    };
+    let level = |id: &str| {
+        Value::Host(HostRef::new(
+            HostKind::GameLevel,
+            format!("game/level/minecraft:{id}"),
+        ))
+    };
+    assert_eq!(step(&mut host), level("the_end"));
+    host.begin_server_stopped(Some(&levels));
+    host.end_server();
+    host.set_game_event_firing(None);
+    assert_eq!(step(&mut host), level("overworld"));
+    assert_eq!(host.unknown_host_call_count(), 0);
+    host.start_server_views();
+    let _ = invoke(&mut host, "has", "(Ljava/util/Iterator;)Z", cursor);
+    assert_eq!(host.unknown_host_call_count(), 1);
+}
+
+#[test]
+fn ma3_an_indirect_player_list_read_cannot_bypass_retirement() {
+    use horizon_native_java::{Host, MethodRef};
+    let fixture = Fixture::build("ma3-indirect");
+    let mut host = fixture
+        .jar
+        .seed_host(StdHost::new().with_environment_type("SERVER"));
+    host.start_server_views();
+    host.set_game_event_firing(Some(EventFiring::new(
+        GameEvent::ServerStopping,
+        EventFacade::default().into(),
+        EventContext::default(),
+    )));
+    let view = host
+        .invoke_instance(
+            &MethodRef {
+                owner: "net/minecraft/server/players/PlayerList".into(),
+                name: "getPlayers".into(),
+                descriptor: "()Ljava/util/List;".into(),
+            },
+            &Value::Host(HostRef::new(HostKind::GameSingleton, "game/player-list")),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(host.unknown_host_call_count(), 0);
+    host.begin_server_stopped(None);
+    let answer = fixture.jar.invoke_method_with_args(
+        "demo.Entry",
+        "indirect",
+        "(Ljava/util/List;)I",
+        None,
+        &[view],
+        &mut host,
+    );
+    assert!(
+        host.unknown_host_call_count() > 0,
+        "indirect read escaped: {answer:?}"
+    );
 }

@@ -203,6 +203,12 @@ fn with_vm(tag: &str, body: impl FnOnce(&mut JNIEnv) -> Result<(), String>) {
     let src = out.join("src");
     let classes = out.join("classes");
     std::fs::create_dir_all(&classes).unwrap();
+    // The cold-level fixture must initialize with the bridge borrow released.
+    let cold = SERVER_LEVEL_SOURCE.replace(
+        "public class ServerLevel {",
+        r#"public class ServerLevel {
+        static { Bridge.linkVirtual("java/util/Collection", "size", "()I"); } // reenter"#,
+    );
     let mut sources = Vec::new();
     java_sources(&crate_dir.join("java/decaf/rt"), &mut sources);
     for (rel, body) in [
@@ -221,7 +227,11 @@ fn with_vm(tag: &str, body: impl FnOnce(&mut JNIEnv) -> Result<(), String>) {
         ("net/minecraft/world/entity/Entity.java", ENTITY),
         (
             "net/minecraft/server/level/ServerLevel.java",
-            SERVER_LEVEL_SOURCE,
+            if tag == "ma3-cold" {
+                &cold
+            } else {
+                SERVER_LEVEL_SOURCE
+            },
         ),
         (
             "net/minecraft/world/entity/player/Player.java",
@@ -1247,6 +1257,353 @@ fn a_list_that_crossed_unnamed_stays_a_carrier() {
         assert_eq!(next.class, LIST);
         assert!(session_pinned(&player_list()));
         drop(next);
+        drop(session);
+        Ok(())
+    });
+}
+
+fn collection_method(key: &str, name: &str) -> Value {
+    use horizon_native_java::{Host, MethodRef};
+    let (kind, owner, descriptor) = match name {
+        "getAllLevels" => (
+            HostKind::GameSingleton,
+            "net/minecraft/server/MinecraftServer",
+            "()Ljava/lang/Iterable;",
+        ),
+        "getPlayers" => (
+            HostKind::GameSingleton,
+            "net/minecraft/server/players/PlayerList",
+            "()Ljava/util/List;",
+        ),
+        _ => (
+            HostKind::GameLevel,
+            "net/minecraft/server/level/ServerLevel",
+            "()Ljava/util/List;",
+        ),
+    };
+    with(|s| {
+        s.backend
+            .host()
+            .invoke_instance(
+                &MethodRef {
+                    owner: owner.into(),
+                    name: name.into(),
+                    descriptor: descriptor.into(),
+                },
+                &Value::Host(HostRef::new(kind, key)),
+                &[],
+            )
+            .unwrap()
+    })
+}
+
+fn object_method(env: &mut JNIEnv, receiver: &GlobalRef, name: &str, desc: &str) -> GlobalRef {
+    let local = env
+        .call_method(receiver, name, desc, &[])
+        .and_then(|v| v.l())
+        .unwrap_or_else(|e| {
+            let _ = env.exception_describe();
+            panic!("{name}: {e:?}")
+        });
+    let obj = env.new_global_ref(&local).unwrap();
+    env.delete_local_ref(local).unwrap();
+    obj
+}
+
+#[test]
+fn ma3_level_views_own_only_their_closed_members() {
+    if in_child("bridge::player_tests::ma3_level_views_own_only_their_closed_members") {
+        return;
+    }
+    with_vm("ma3-views", |env| {
+        use horizon_native_java::events::{
+            EventContext, EventFacade, EventFiring, GameEvent, ServerLevels,
+        };
+        let mut state = State::try_new(StdHost::with_counted_history(), facts())?;
+        let levels = ServerLevels {
+            epoch: 8,
+            ordered: vec![
+                ("minecraft:the_nether".into(), 0),
+                ("minecraft:overworld".into(), 0),
+            ],
+        };
+        state.start_server(false)?;
+        let session = install(state);
+        with(|s| {
+            s.backend
+                .host()
+                .set_game_event_firing(Some(EventFiring::new(
+                    GameEvent::ServerStopping,
+                    EventFacade::default().into(),
+                    EventContext::default(),
+                )));
+        });
+        super::set_server_levels(env, Some(&levels))?;
+        let nether = cross(
+            env,
+            &Value::Host(HostRef::new(
+                HostKind::GameLevel,
+                "game/level/minecraft:the_nether",
+            )),
+            SERVER_LEVEL,
+        );
+        let overworld1 = cross(env, &overworld(), SERVER_LEVEL);
+        let view = cross(
+            env,
+            &collection_method("game/server", "getAllLevels"),
+            "Ljava/lang/Iterable;",
+        );
+        let players = cross(
+            env,
+            &collection_method("game/player-list", "getPlayers"),
+            "Ljava/util/List;",
+        );
+        let local = cross(
+            env,
+            &collection_method("game/level/minecraft:overworld", "players"),
+            "Ljava/util/List;",
+        );
+        let iter = |env: &mut JNIEnv, v: &GlobalRef| {
+            object_method(env, v, "iterator", "()Ljava/util/Iterator;")
+        };
+        let next =
+            |env: &mut JNIEnv, v: &GlobalRef| object_method(env, v, "next", "()Ljava/lang/Object;");
+        let cursor = iter(env, &view.object);
+        let held = iter(env, &local.object);
+        let live = next(env, &cursor);
+        assert!(same(env, &live, &nether.object));
+        drop(live);
+        assert_eq!(refusals(), 0);
+        let counts = || with(|s| s.backend.host().unknown_host_call_count());
+        assert_eq!(counts(), 0);
+        super::begin_server_stopped(env, Some(&levels))?;
+        super::begin_server_stopped(env, None)?;
+        let fresh = cross(
+            env,
+            &collection_method("game/server", "getAllLevels"),
+            "Ljava/lang/Iterable;",
+        );
+        assert!(same(env, &fresh.object, &view.object));
+        let fresh_cursor = iter(env, &fresh.object);
+        let first = next(env, &fresh_cursor);
+        drop(fresh_cursor);
+        assert!(same(env, &first, &nether.object));
+        drop((first, fresh));
+        let check_players = |env: &mut JNIEnv| {
+            let before = counts();
+            for p in [&players.object, &local.object] {
+                let _ = env.call_method(p, "size", "()I", &[]);
+                env.exception_clear().unwrap();
+            }
+            let _ = env.call_method(&held, "hasNext", "()Z", &[]);
+            env.exception_clear().unwrap();
+            assert_eq!(counts() - before, 3, "retained players and cursor");
+        };
+        check_players(env);
+        assert!(hand_back(env, &overworld1.object).is_err());
+        with(|s| s.end_server());
+        assert!(with(|s| s.handles.id(&overworld()).is_none()));
+        assert!(try_cross(env, &overworld(), SERVER_LEVEL).is_err());
+        check_players(env);
+        let weak = env
+            .new_weak_ref(overworld1.object.as_obj())
+            .unwrap()
+            .unwrap();
+        drop((nether, overworld1, view));
+        gc(env);
+        assert!(
+            !weak.is_garbage_collected(env).unwrap(),
+            "iterator dropped the closed level"
+        );
+        let level = next(env, &cursor);
+        assert!(same(
+            env,
+            &weak.upgrade_global(env).unwrap().unwrap(),
+            &level
+        ));
+        assert!(hand_back(env, &level).is_err());
+        let before = refusals();
+        assert!(
+            env.call_method(
+                &level,
+                "equals",
+                "(Ljava/lang/Object;)Z",
+                &[JValue::Object(&level)]
+            )
+            .is_err()
+        );
+        env.exception_clear().unwrap();
+        assert_eq!(refusals(), before + 1);
+        with(|s| s.start_server(false))?;
+        let new = cross(env, &overworld(), SERVER_LEVEL);
+        assert!(!same(env, &level, &new.object));
+        let before = counts();
+        let _ = env.call_method(&cursor, "hasNext", "()Z", &[]);
+        env.exception_clear().unwrap();
+        assert_eq!(
+            counts(),
+            before + 1,
+            "stale iterator reactivated at restart"
+        );
+        drop(level);
+        gc(env);
+        assert!(
+            weak.is_garbage_collected(env).unwrap(),
+            "restart kept the old array"
+        );
+        drop((session, cursor));
+        Ok(())
+    });
+}
+
+#[test]
+fn ma3_failed_open_seals_unknown_without_synthesizing_a_start() {
+    if in_child("bridge::player_tests::ma3_failed_open_seals_unknown_without_synthesizing_a_start")
+    {
+        return;
+    }
+    with_vm("ma3-failed", |env| {
+        let state = State::try_new(StdHost::with_counted_history(), facts())?;
+        let session = install(state);
+        for _ in 0..2 {
+            super::begin_server_stopped(env, None)?;
+            assert!(with(|s| s.backend.host().server_level_members().is_none()));
+            with(|s| s.end_server());
+        }
+        assert_eq!(with(|s| s.servers_started), 0);
+        assert_eq!(refusals(), 0);
+        with(|s| s.start_server(false))?;
+        assert_eq!(
+            refusals(),
+            1,
+            "a failed open still precedes the next integrated start"
+        );
+        assert_eq!(
+            with(|s| s.refusals.last().cloned()).as_deref(),
+            Some(horizon_native_java::SECOND_SERVER)
+        );
+        drop(session);
+        Ok(())
+    });
+}
+
+#[test]
+fn ma3_gap_drops_members_with_the_last_java_owner() {
+    if in_child("bridge::player_tests::ma3_gap_drops_members_with_the_last_java_owner") {
+        return;
+    }
+    with_vm("ma3-owners", |env| {
+        use horizon_native_java::events::{
+            EventContext, EventFacade, EventFiring, GameEvent, ServerLevels,
+        };
+        let mut state = State::try_new(StdHost::with_counted_history(), facts())?;
+        let levels = ServerLevels {
+            epoch: 19,
+            ordered: vec![("minecraft:overworld".into(), 0)],
+        };
+        state.start_server(false)?;
+        let session = install(state);
+        with(|s| {
+            s.backend
+                .host()
+                .set_game_event_firing(Some(EventFiring::new(
+                    GameEvent::ServerStopping,
+                    EventFacade::default().into(),
+                    EventContext::default(),
+                )));
+        });
+        super::set_server_levels(env, Some(&levels))?;
+        let world = cross(env, &overworld(), SERVER_LEVEL);
+        let weak = env.new_weak_ref(world.object.as_obj()).unwrap().unwrap();
+        let view = cross(
+            env,
+            &collection_method("game/server", "getAllLevels"),
+            "Ljava/lang/Iterable;",
+        );
+        super::begin_server_stopped(env, Some(&levels))?;
+        with(|s| s.end_server());
+        drop(world);
+        gc(env);
+        assert!(
+            !weak.is_garbage_collected(env).unwrap(),
+            "held map lost its member"
+        );
+        let iter = object_method(env, &view.object, "iterator", "()Ljava/util/Iterator;");
+        let member = object_method(env, &iter, "next", "()Ljava/lang/Object;");
+        assert!(same(
+            env,
+            &member,
+            &weak.upgrade_global(env).unwrap().unwrap()
+        ));
+        drop((member, view, iter));
+        gc(env);
+        assert!(
+            weak.is_garbage_collected(env).unwrap(),
+            "a bridge pin outlived every holder"
+        );
+        assert_eq!(refusals(), 0);
+        drop(session);
+        Ok(())
+    });
+}
+
+#[test]
+fn ma3_cold_first_level_after_a_verified_empty_start() {
+    if in_child("bridge::player_tests::ma3_cold_first_level_after_a_verified_empty_start") {
+        return;
+    }
+    with_vm("ma3-cold", |env| {
+        use horizon_native_java::events::{
+            EventContext, EventFacade, EventFiring, GameEvent, ServerLevels,
+        };
+        let mut state = State::try_new(StdHost::with_counted_history(), facts())?;
+        state.start_server(true)?;
+        let session = install(state);
+        let empty = ServerLevels {
+            epoch: 0,
+            ordered: vec![],
+        };
+        let proof = ServerLevels {
+            epoch: 42,
+            ordered: vec![("minecraft:overworld".into(), 0)],
+        };
+        with(|s| {
+            s.backend
+                .host()
+                .set_game_event_firing(Some(EventFiring::new(
+                    GameEvent::ServerStarting,
+                    EventFacade::default().into(),
+                    EventContext::default(),
+                )))
+        });
+        super::set_server_levels(env, Some(&empty))?;
+        let view = cross(
+            env,
+            &collection_method("game/server", "getAllLevels"),
+            "Ljava/lang/Iterable;",
+        );
+        assert_eq!(
+            env.call_method(&view.object, "size", "()I", &[])
+                .unwrap()
+                .i()
+                .unwrap(),
+            0
+        );
+        let class = "net/minecraft/server/level/ServerLevel";
+        assert!(!with(|s| s.initialized.contains(class)));
+        let visit = super::set_server_levels(env, Some(&proof));
+        assert!(visit.is_ok(), "cold level visit failed: {visit:?}");
+        assert!(with(|s| s.initialized.contains(class)));
+        assert_eq!(reentrant_refusals(), 0);
+        let world = cross(env, &overworld(), SERVER_LEVEL);
+        super::begin_server_stopped(env, Some(&proof))?;
+        super::set_server_levels(env, Some(&empty))?;
+        let cursor = object_method(env, &view.object, "iterator", "()Ljava/util/Iterator;");
+        let closed = object_method(env, &cursor, "next", "()Ljava/lang/Object;");
+        assert!(same(env, &closed, &world.object));
+        assert!(try_cross(env, &overworld(), SERVER_LEVEL).is_err());
+        assert!(hand_back(env, &closed).is_err());
+        assert_eq!(refusals(), 0);
         drop(session);
         Ok(())
     });

@@ -113,6 +113,7 @@ mod fabric_block_api;
 mod fabric_builtin_pack;
 mod fabric_creative_tab;
 mod fabric_exact;
+mod server_views;
 pub use fabric_exact::{
     FabricExactCustomIterEntries, FabricExactJar, FabricExactMod, FabricExactOrigin,
     FabricExactRoot, fabric_exact_provides, fabric_exact_root, fabric_version_display_class,
@@ -415,7 +416,8 @@ pub mod weaver;
 pub use voxel_shape::{BlockShapes, BlockStateShape};
 
 pub use events::{
-    CreativeTabBuildContext, CreativeTabContents, CreativeTabListener, creative_feature_mask,
+    CreativeTabBuildContext, CreativeTabContents, CreativeTabListener, ServerLevels,
+    creative_feature_mask,
 };
 pub use facade_server::{GameRuleValue, ServerFacts};
 pub use game_hooks::{
@@ -4995,6 +4997,7 @@ pub struct StdHost {
     /// The server levels this invocation has heard about, in the order the
     /// firings named them ([`events::StdHost::note_firing_levels`]).
     levels: Vec<events::FacadeLevel>,
+    server_views: Box<server_views::ServerViews>,
     /// The referent of every `java.lang.ref.Reference` a jar built, keyed by
     /// its object marker ([`references`]).
     references: BTreeMap<String, Value>,
@@ -5425,6 +5428,7 @@ impl StdHost {
             map_entries: host_map_entry::Entries::default(),
             constructed_uuids: BTreeMap::new(),
             levels: Vec::new(),
+            server_views: Default::default(),
             references: BTreeMap::new(),
             iterators: BTreeMap::new(),
             peak_identity_tokens: 0,
@@ -13999,6 +14003,9 @@ impl Host for StdHost {
         args: &[Value],
     ) -> Result<Value, NativeError> {
         unknown_observation::check_host(self, r, Some(receiver), args)?;
+        if let Some(result) = self.server_view_call(r, receiver, args) {
+            return result;
+        }
         if !self.placement_contexts.is_empty()
             && let Some(value) = self.placement_context_call(r, receiver)
         {
@@ -45756,6 +45763,20 @@ impl<H: Host> Runtime<'_, H> {
                 }
             };
         }
+        // Never let a JDK shortcut answer a retired view or a closed level.
+        if let Some(value @ Value::Host(handle)) = receiver.as_ref()
+            && (handle.kind() == HostKind::ServerView
+                || (handle.kind() == HostKind::GameLevel
+                    && self
+                        .host
+                        .as_std_host()
+                        .is_some_and(|host| host.closed_level(value))))
+        {
+            dispatched = Some(invoke_or_catch!(
+                at,
+                self.invoke_host_instance(&r, value, &args)
+            ));
+        }
         // The file rules (`io_unknown_file_gate`, round 4): a call on a path or a stream the
         // model cannot answer exactly is counted before any model reads the file system.
         if dispatched.is_none() && !jar_body {
@@ -71058,6 +71079,9 @@ mandatory = true
         );
     }
 }
+
+#[cfg(test)]
+mod ma3_tests;
 
 // Data files the runtime embeds, as the Rust source a Sunrise package carries (tools/vendor.py).
 #[path = "bootstrap_clinit_order_26_3.txt.rs"]

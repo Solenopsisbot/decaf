@@ -18,6 +18,9 @@ pub(crate) mod bench;
 mod handles;
 mod lanes;
 mod routes;
+mod server_views;
+#[allow(unused_imports, reason = "in-game owner API")]
+pub use server_views::{begin_server_stopped, set_server_levels};
 
 use crate::facts::Facts;
 use handles::Handles;
@@ -129,6 +132,7 @@ pub struct State {
     /// nothing of a server's crosses (`encode_value` refuses it, counted), no player is held,
     /// the list has no class, and naming one is refused. A new `State` counts as running.
     server_stopped: bool,
+    level_view_owner: Option<jni::objects::WeakRef>,
     /// How many times [`State::start_server`] started a server in this session. Every start
     /// after the first, and a start after a stop, is a second server (re-review MA1: an
     /// embedder that misses a `SERVER_STOPPED` still reaches the count).
@@ -1138,6 +1142,7 @@ impl State {
             player_list_class: None,
             player_pins: BTreeMap::new(),
             server_stopped: false,
+            level_view_owner: None,
             servers_started: 0,
             deferred_pins: BTreeMap::new(),
             dfu_static_codecs: HashMap::new(),
@@ -1583,7 +1588,10 @@ impl State {
     pub fn start_server(&mut self, dedicated: bool) -> Result<(), String> {
         let second = self.servers_started > 0 || self.server_stopped;
         self.servers_started = self.servers_started.saturating_add(1);
-        if self.server_stopped {
+        let sealed = self.backend.host().server_views_stopped();
+        self.backend.host().start_server_views();
+        let detached = self.detach_level_views();
+        if self.server_stopped || sealed {
             self.release_server_models();
             self.server_stopped = false;
         }
@@ -1591,6 +1599,7 @@ impl State {
             self.refusals
                 .push(horizon_native_java::SECOND_SERVER.to_owned());
         }
+        detached?;
         self.set_player_list_class(dedicated)
     }
 
@@ -2309,6 +2318,9 @@ impl State {
         };
         if code >= 0 {
             return match self.handles.get(code) {
+                Some(value) if self.backend.host().closed_level(value) => {
+                    Err(Fail::Refuse("closed server level".into()))
+                }
                 Some(value) => Ok(value.clone()),
                 None => Err(Fail::Refuse(format!("stale or unlinked handle {code}"))),
             };
@@ -2461,6 +2473,9 @@ impl State {
         };
         if code >= 0 {
             return match self.handles.get(code) {
+                Some(value) if self.backend.host().closed_level(value) => {
+                    Err(Fail::Refuse("closed server level".into()))
+                }
                 Some(value) => Ok(value.clone()),
                 None => Err(Fail::Refuse(format!("stale or unlinked handle {code}"))),
             };
@@ -2935,6 +2950,18 @@ impl State {
         value: Value,
         ty: &str,
     ) -> Result<JObject<'l>, Fail> {
+        if !self.server_stopped && self.backend.host().closed_level(&value) {
+            return Err(Fail::Refuse("closed server level crossing".into()));
+        }
+        self.encode_admitted_value(env, value, ty)
+    }
+
+    fn encode_admitted_value<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        value: Value,
+        ty: &str,
+    ) -> Result<JObject<'l>, Fail> {
         // #705: a counted call's placeholder crosses as a Java object that refuses
         // every use (docs/hotspot/bridge.md, "Placeholders"), or is refused here, at
         // its return, when its declared type cannot have one. This is the one choke
@@ -3194,6 +3221,9 @@ impl State {
                 return Err(Fail::Refuse(format!(
                     "carrier for {value:?} does not implement {ty}"
                 )));
+            }
+            if self.backend.host().is_server_level_view(&value) {
+                self.attach_level_view(env, &obj)?;
             }
             let pin = self.should_session_pin(&value);
             let id = self.adopt(env, &obj, value)?;
@@ -3886,6 +3916,17 @@ impl State {
         let answer = self
             .backend
             .dispatch(&route, receiver.as_ref(), &args, &arrays)?;
+        if route.member.name == "next"
+            && route.member.descriptor == "()Ljava/lang/Object;"
+            && receiver
+                .as_ref()
+                .is_some_and(|v| self.backend.host().is_server_level_view(v))
+            && self.backend.host().closed_level(&answer)
+        {
+            return Ok(Produced::GlobalObject(
+                self.retained_level(env, recv, &answer)?,
+            ));
+        }
         let answer = self.count_unshimmed_loader(&route, answer)?;
         let answer = self.downgrade_unshimmed_answer(env, &route, answer)?;
         // Only a constructor and a route whose model keeps an argument need the
@@ -4355,6 +4396,13 @@ impl Backend {
         // nothing runs and nothing more is counted. The refusal names the producing call.
         if let Some(call) = receiver.and_then(placeholder_call) {
             return Err(Fail::Placeholder(call));
+        }
+        if receiver
+            .into_iter()
+            .chain(args)
+            .any(|v| self.host().closed_level(v))
+        {
+            return Err(Fail::Refuse("closed server level argument".into()));
         }
         let r = &route.member;
         let counted_before = self.host().unknown_host_call_count();

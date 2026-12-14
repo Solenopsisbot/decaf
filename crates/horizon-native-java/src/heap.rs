@@ -3737,6 +3737,8 @@ mod tests {
             "entrypoint_declarations_run",
             // A Rust login token with no Java references (`game_object.rs`).
             "last_client_join",
+            // Membership IDs and cursor offsets. No jar objects or strong iterator roots.
+            "server_views",
             "next_unmodifiable_collection",
             "next_reversed_view",
             "next_ranged_attribute",

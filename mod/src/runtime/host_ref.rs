@@ -98,17 +98,23 @@ pub struct HostRef {
     /// `&String` the text readers take (`expect_ref`, [`Self::key_text`]).
     key: Arc<String>,
     origin: u64,
-    /// A callback's row (`callback_marker::Row`): its target and the values
+    /// Optional level lifetime or a callback row with its target and the values
     /// it holds, exactly. Not part of the value either: the key names the
     /// object. Only the runtime makes rows; a handle decoded from text has
     /// none.
-    row: Option<Arc<crate::runtime::callback_marker::Row>>,
+    payload: Option<Arc<Payload>>,
     /// The values [`Self::of_values`] was given, exactly: a callback among
     /// them keeps its row (#261 round-3 S1). Not part of the value: the key
     /// names them. A handle decoded from text has none, and its key is read
     /// back as untrusted text, so no callback comes out of it at any depth
     /// (#261 round-3 B1).
     held: Option<Arc<Vec<Value>>>,
+}
+
+// Extra identity evidence travels with a clone. Decoding a text key cannot forge it.
+enum Payload {
+    Callback(crate::runtime::callback_marker::Row),
+    ServerLevel(u64),
 }
 
 /// A chain a jar builds in a loop (`p = p.negate()` 200,000 times,
@@ -118,8 +124,8 @@ pub struct HostRef {
 impl Drop for HostRef {
     fn drop(&mut self) {
         fn take(handle: &mut HostRef, pending: &mut Vec<Value>) {
-            if let Some(row) = handle.row.take()
-                && let Ok(mut row) = Arc::try_unwrap(row)
+            if let Some(row) = handle.payload.take()
+                && let Ok(Payload::Callback(mut row)) = Arc::try_unwrap(row)
             {
                 pending.extend(row.take_values());
             }
@@ -586,6 +592,8 @@ pub enum HostKind {
     GameEntity,
     /// A level (`ServerLevel`, `ClientLevel`): key its marker, one per dimension.
     GameLevel,
+    /// A server collection or derived cursor, resolved by the issuing host only.
+    ServerView,
     /// A game service with one object per name (the server, its player list,
     /// game rules and registries, a level's world border, the client's
     /// `Minecraft`, `Gui`...): key its marker.
@@ -2780,6 +2788,15 @@ const KINDS: &[KindInfo] = &[
         methods: &crate::runtime::game_object::LEVEL_METHODS,
     },
     KindInfo {
+        kind: HostKind::ServerView,
+        tag: "svw",
+        class: ClassRule::Unknown {
+            declared: crate::runtime::server_views::declared_types,
+        },
+        canonical: never_canonical,
+        methods: &crate::runtime::server_views::METHODS,
+    },
+    KindInfo {
         kind: HostKind::GameSingleton,
         tag: "gone",
         // The exact class comes with the family's producer (#156 P16b–e).
@@ -3430,7 +3447,7 @@ impl HostRef {
             kind,
             key: Arc::new(key.into()),
             origin: NEXT_ORIGIN.fetch_add(1, AtomicOrdering::Relaxed),
-            row: None,
+            payload: None,
             held: None,
         }
     }
@@ -3438,14 +3455,34 @@ impl HostRef {
     /// A callback handle keyed `key` that carries `row` (`callback_marker.rs`).
     pub(crate) fn with_row(kind: HostKind, key: String, row: crate::runtime::callback_marker::Row) -> Self {
         let mut handle = Self::new(kind, key);
-        handle.row = Some(Arc::new(row));
+        handle.payload = Some(Arc::new(Payload::Callback(row)));
         handle
     }
 
     /// The row a callback handle carries: every callback the runtime made
     /// has one; a handle decoded from text never does.
     pub(crate) fn row(&self) -> Option<&crate::runtime::callback_marker::Row> {
-        self.row.as_deref()
+        match self.payload.as_deref() {
+            Some(Payload::Callback(row)) => Some(row),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn weak_key(&self) -> std::sync::Weak<String> {
+        Arc::downgrade(&self.key)
+    }
+
+    pub(crate) fn server_level(id: &str, scope: u64) -> Self {
+        let mut level = Self::new(HostKind::GameLevel, format!("game/level/{id}"));
+        level.payload = Some(Arc::new(Payload::ServerLevel(scope)));
+        level
+    }
+
+    pub(crate) fn level_scope(&self) -> Option<u64> {
+        match self.payload.as_deref() {
+            Some(Payload::ServerLevel(scope)) => Some(*scope),
+            _ => None,
+        }
     }
 
     /// A handle whose key holds `values`: each value's marker, separators
@@ -3548,6 +3585,9 @@ impl HostRef {
         }
         if self != other {
             return Some(false);
+        }
+        if let (Some(a), Some(b)) = (self.level_scope(), other.level_scope()) {
+            return Some(a == b);
         }
         (self.canonical() || self.origin == other.origin).then_some(true)
     }

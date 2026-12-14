@@ -56,6 +56,14 @@ use crate::runtime::{
 };
 
 pub use crate::runtime::facade_server::{GameRuleValue, ServerFacts};
+
+/// A complete ordered pre-unload visit, independent of clocks. Each member is
+/// (dimension ID, open generation). An empty visit carries no epoch evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerLevels {
+    pub epoch: u64,
+    pub ordered: Vec<(String, u32)>,
+}
 pub use crate::runtime::facade_world::{FacadeStack, HeldItems};
 
 /// One game event the game can fire, whatever loader named it.
@@ -1934,6 +1942,9 @@ impl StdHost {
         receiver: &Value,
         args: &[Value],
     ) -> Option<Result<Value, NativeError>> {
+        if self.closed_level(receiver) {
+            return Some(self.unknown_host_call(r));
+        }
         // The event object a NeoForge/Forge listener received answers from the firing.
         if crate::runtime::host_game_event::fired_event(receiver).is_some() {
             let answer = self.facade_answer(&Facade::Event, "", r, args);
@@ -2219,29 +2230,12 @@ impl StdHost {
                 ("getMaxPlayers", "I") => facade.max_players.map(Value::Int),
                 ("getServerVersion", "Ljava/lang/String;") => Some(marker("26.3".into())),
                 ("getPlayerList", _) => Some(marker(PLAYER_LIST.into())),
-                ("overworld", _) => Some(level_marker("minecraft:overworld")),
-                ("getAllLevels", _) => {
-                    // The firing's own list when the game gave one, else the
-                    // levels the firings announced (the game's hook payloads
-                    // carry no level map).
-                    let levels = if facade.levels.is_empty() {
-                        self.levels.iter().map(|l| level_marker(&l.id)).collect()
-                    } else {
-                        facade.levels.iter().map(|l| level_marker(&l.id)).collect()
-                    };
-                    Some(self.facade_list("levels", levels))
-                }
+                ("overworld", _) => Some(self.view_level("minecraft:overworld")),
+                ("getAllLevels", _) => self.levels_view(),
                 _ => None,
             },
             Facade::PlayerList => match (name, returns) {
-                ("getPlayers", _) => {
-                    let players = facade
-                        .players
-                        .iter()
-                        .map(|p| player_marker(&facade, p.uuid))
-                        .collect();
-                    Some(self.facade_list("players", players))
-                }
+                ("getPlayers", _) => Some(self.players_view(None)),
                 ("getPlayerCount", "I") => int(facade.players.len() as i32),
                 // A server whose limit the host does not know refuses this read, so the
                 // listener counts it instead of hearing a default that looks configured.
@@ -2284,15 +2278,7 @@ impl StdHost {
                         .map(|_| crate::runtime::facade_world::border_marker(id)),
                     ("isClientSide", "Z") => flag(false),
                     ("dimension", _) => Some(dimension_key(id)),
-                    ("players", _) => {
-                        let players = facade
-                            .players
-                            .iter()
-                            .filter(|p| p.level.as_deref() == Some(*id))
-                            .map(|p| player_marker(&facade, p.uuid))
-                            .collect();
-                        Some(self.facade_list("level-players", players))
-                    }
+                    ("players", _) => Some(self.players_view(Some(id))),
                     _ => None,
                 }
             }
@@ -2467,14 +2453,6 @@ impl StdHost {
         }
         let id = text.strip_prefix(ITEM)?;
         Some(crate::runtime::facade_world::item_answer(text, id, r, args))
-    }
-
-    /// A fresh list marker holding `values`, through the host's own
-    /// collection table so `size`/`get`/`iterator` work on it.
-    fn facade_list(&mut self, what: &str, values: Vec<Value>) -> Value {
-        let marker = format!("java/util/ArrayList#game-{what}");
-        self.mutable_collections.insert(marker.clone(), values);
-        Value::Ref(Some(marker))
     }
 
     /// Every listener this host recorded, with its event identity. The static
