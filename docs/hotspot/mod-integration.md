@@ -1179,7 +1179,13 @@ unshare -rn python3 tools/generate_vanilla_commands.py \
     `com.mojang.brigadier.` name prefix (r5, review m5).
   - `requires(null)` is counted as `a node that requires(null), which no source can use` and held as a
     predicate (r5, review B3). Brigadier takes the null, and `canUse` then throws for every source.
-  - A host permission check (`Commands.hasPermission`) linked to a host value is its level.
+  - For the Fabric `fdcd7c055` shims, the registration bridge recognises
+    `Commands.hasPermission(PermissionCheck)` with a check obtained from this host's
+    `Commands.LEVEL_GAMEMASTERS`, `LEVEL_ADMINS` or `LEVEL_OWNERS` field. These map to levels
+    2, 3 and 4. The typed `PermissionProviderCheck` retains the original check. The walk
+    verifies its identity again before recording a level. A matching name or number alone
+    gives no level. The bridge counts and refuses an ambiguous second live result for the same
+    check. It also refuses attempts to evaluate the record on a command source.
   - Any other predicate is never assumed true. It's counted as `a requires predicate Decaf can't
     evaluate (<owner>)` and held as a predicate.
 - **Suggestions.** A custom `SuggestionProvider` is counted as `a custom SuggestionProvider (<owner>)`.
@@ -1246,6 +1252,39 @@ A player can see every usage. Running one ends in a counted refusal:
 - the player sees the usage refused with "the HotSpot engine has no CommandSourceStack to hand it yet".
 
 The command needs a `CommandSourceStack` carrier, and that's routed to game models.
+
+### Fabric registration with 195 inputs
+
+The registration route depends on the order of the field and method rows in the generated
+Fabric facts. When updating the release, check the text digest and its deterministic binary
+index digest in [`facts.rs`](../../crates/decaf-hotspot/src/facts.rs) together. The reader
+falls back to the source text if the mapped index fails the release check. The pinned test
+`command_facts_preserve_field_order_with_and_without_cache` checks the three declarations
+with the cache disabled, cold and warm. The `typed_registration` bridge test exercises the
+factory and the `typed_registration_boxed_shape` test checks argument handling.
+
+In the ARM64 headless replay, 25 of 28 registration callbacks returned, up from 22 with
+constant identity alone. The tree gained 28 nodes and 14 bindings. Replaying both trees
+through the signed Sunrise SDK at `814d486` preserved the three existing usages and added 11.
+The SDK test host dispatched registration twice and dropped the executors both times.
+
+| Added root | Required level | Bound paths | Added Sunrise usages |
+|---|---:|---:|---:|
+| `vibratecontroller` | 2 | 3 | 0 |
+| `configure_update` | 3 | 3 | 3 |
+| `uuidfixer` | 4 | 8 | 8 |
+
+All three `vibratecontroller` paths pass through `low_freq_vibration`, a float bounded from
+0 to 1. The exporter omits that branch because Sunrise has no matching usage kind.
+The walk counts four custom suggestion providers under `uuidfixer`. Jade and Shogi
+still encounter ambiguous repeated level-2 results. Collective still needs registry keys.
+
+The 195-input tick run used the greedy order. It completed 110 of 224 startup entrypoints.
+In each of three 200-tick runs, 3,799 of 3,800 callback invocations returned. The one failure
+occurred on the first tick. Median p50 and p99 across the runs were 0.249 and 0.543 ms for
+synthetic listener dispatch. These figures exclude the server game loop. The ordered CLI
+control used the same 195 inputs in a different order and completed 109 entrypoints. With
+all 198 inputs, Mixin selection stopped before entrypoints at Kiwi's filtered directory listing.
 
 ### Headless: greedy-188
 
