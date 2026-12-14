@@ -721,6 +721,11 @@ public final class Boundary {
                             throw Bridge.refuse(memberKey(target));
                         }
                     } else if (memberAction(target) != Action.PASS || shim(target.getDeclaringClass())) {
+                        if (name.equals("unreflect") && target instanceof Method method
+                                && conditionalLibraryMethod(method.getDeclaringClass(), method.getName(), descriptor(method))) {
+                            return guardedHandle(lk, args, method.getDeclaringClass(), method.getName(),
+                                    descriptor(method), Modifier.isStatic(method.getModifiers()));
+                        }
                         throw Bridge.refuse(memberKey(target));
                     }
                 } else {
@@ -756,6 +761,10 @@ public final class Boundary {
                                     : internal(target) + "#" + member + type);
                         }
                     } else if (action(target, member, type) != Action.PASS || shim(target)) {
+                        if ((name.equals("findVirtual") || name.equals("findStatic"))
+                                && conditionalLibraryMethod(target, member, type)) {
+                            return guardedHandle(lk, args, target, member, type, name.equals("findStatic"));
+                        }
                         // realpack-r10 (F1): a handle to a JDK member that does not pass is refused,
                         // like every other lookup here. `findVirtual` and `findStatic` used to throw
                         // `NoSuchMethodException` (the interpreter's answer for `Runtime#exec`), which
@@ -836,6 +845,25 @@ public final class Boundary {
                 }
             }
             return (Object) originalArray.invokeExact(args);
+        }
+
+        private boolean conditionalLibraryMethod(Class<?> target, String member, String desc) {
+            String owner = internal(target);
+            return !shim(target) && LibraryPolicy.library(owner)
+                    && LibraryPolicy.action(owner, member, desc) == Action.GUARD;
+        }
+
+        // Let the original lookup perform its access checks. A captured handle may cross
+        // the task boundary in either direction, so dispatch every invocation through
+        // the same site as the corresponding direct call, including virtual overrides.
+        private MethodHandle guardedHandle(MethodHandles.Lookup caller, Object[] args,
+                Class<?> target, String member, String desc, boolean isStatic) throws Throwable {
+            MethodHandle handle = (MethodHandle) (Object) originalArray.invokeExact(args);
+            MethodType type = handle.type();
+            MethodType memberType = isStatic ? type : type.dropParameterTypes(0, 1);
+            Site site = new Site(caller, internal(target), member, desc, Action.GUARD, isStatic ? 1 : 0,
+                    handle.asFixedArity(), type, memberType);
+            return site.callSite.dynamicInvoker().withVarargs(handle.isVarargsCollector());
         }
 
         private boolean reflectionPasses(Member member, Object receiver) {

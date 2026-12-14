@@ -481,6 +481,14 @@ public final class LibraryGen {
         caller = self;
         for (MethodModel method : model.methods()) {
             M from = new M(self, method.methodName().stringValue(), method.methodType().stringValue());
+            // Provider dispatch hides the storage behind these facades and the adapter
+            // interface. Seed the declarations so callers such as MDCCloseable.close
+            // and the binding's Log4jMDCAdapter.put inherit the same inline guard.
+            if (!from.name.startsWith("<") && (self.equals("org/slf4j/MDC")
+                    || self.equals("org/slf4j/spi/MDCAdapter")
+                    || self.equals("org/apache/logging/log4j/ThreadContext"))) {
+                inlineSinks.put(from, "INLINE " + from.key());
+            }
             Set<M> out = edges.computeIfAbsent(from, k -> new HashSet<>());
             // A member handed an executor may run work on it. Guava's futures are exempt: mods
             // reach that package only through counted calls, and every other member that hands

@@ -890,9 +890,22 @@ before invocation. This preserves ordinary Guava cache and Gson operations.
 The existing exception for restoring an interrupt flag covers the
 `interrupt()` instruction alone. Every `currentThread()` and
 `Thread::currentThread` remains a separate input to the second pass.
-SLF4J MDC and Log4j ThreadContext have explicit guards because their storage
-is chosen through a provider. Regenerate `LibraryMembers` before
+The provider chooses the thread-local storage behind SLF4J and Log4j.
+The second pass starts at the methods declared by `MDC`, `MDCAdapter` and
+`ThreadContext` too. This includes a captured `MDCCloseable.close()` through
+its call to `MDC.remove` and the game binding's `Log4jMDCAdapter.put` through
+`ThreadContext.put`. Only the mod's call counts, once. Outside the task the
+same closeable removes the key normally. Regenerate `LibraryMembers` before
 `GatedMembers` so the interface dispatch table includes conditional guards.
+
+For a parent library method declared with a conditional guard,
+`Lookup.findVirtual`, `findStatic` and `unreflect` run the JDK access checks
+and return a handle that applies the direct call's guard at invocation.
+A mod can bind that handle with `MethodHandle.bindTo` outside a task and
+invoke it inside one. The handle is an adapter, so it cannot be cracked as
+a direct handle with `revealDirect`. Conditional constructors, special
+invocation and `Lookup.bind` still refuse at lookup. A lookup through a
+passing supertype does not perform this check on a guarded override.
 
 Some sinks are harmless or out of a mod's reach, and the generator excludes them with a reason in the code:
 environment and clock reads, `Random`, `Charset` identity and the coders, `printStackTrace` to a given stream, the self-interrupt

@@ -4357,6 +4357,64 @@ public class Libs {
         serialize.accept(7, output);
         out("outside=" + output + "/" + build.get().size() + "/" + org.slf4j.MDC.get("caller"));
     }
+    public static void inlineMdc() throws Exception {
+        var pool = Executors.newSingleThreadExecutor();
+        var adapter = org.slf4j.MDC.getMDCAdapter();
+        var binding = (org.apache.logging.slf4j.Log4jMDCAdapter) adapter;
+        StringBuilder values = new StringBuilder();
+        try (var entry = org.slf4j.MDC.putCloseable("caller", "intact")) {
+            java.util.function.BiConsumer<String, String> put = adapter::put;
+            java.util.function.BiConsumer<String, String> bound = binding::put;
+            for (Runnable callback : java.util.List.<Runnable>of(
+                    () -> entry.close(), entry::close,
+                    () -> adapter.put("caller", "interface"), () -> put.accept("caller", "bound"),
+                    () -> binding.put("caller", "binding"), () -> bound.accept("caller", "concrete"))) {
+                adapter.put("caller", "intact");
+                pool.submit(callback).get();
+                values.append(org.slf4j.MDC.get("caller")).append('/');
+            }
+            bound.accept("caller", "outside");
+            values.append(adapter.get("caller"));
+        } finally {
+            pool.shutdown();
+        }
+        out("mdc=" + values + "/" + org.slf4j.MDC.get("caller"));
+    }
+    public static void libraryHandles() throws Throwable {
+        var lookup = java.lang.invoke.MethodHandles.lookup();
+        var gson = new com.google.gson.Gson();
+        var output = new StringBuilder();
+        var builder = com.google.common.cache.CacheBuilder.newBuilder();
+        var serialize = lookup.findVirtual(com.google.gson.Gson.class, "toJson",
+                java.lang.invoke.MethodType.methodType(void.class, Object.class, Appendable.class)).bindTo(gson);
+        var build = lookup.unreflect(com.google.common.cache.CacheBuilder.class.getMethod("build"));
+        var put = lookup.findStatic(org.slf4j.MDC.class, "put",
+                java.lang.invoke.MethodType.methodType(void.class, String.class, String.class));
+        put.invokeExact("caller", "intact");
+        serialize.invokeExact((Object) 1, (Appendable) output);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            pool.submit(() -> {
+                try {
+                    serialize.invokeExact((Object) 2, (Appendable) output);
+                    build.invoke(builder);
+                    put.invokeExact("caller", "changed");
+                } catch (Throwable t) {
+                    throw new AssertionError(t);
+                }
+            }).get();
+        } finally {
+            pool.shutdown();
+        }
+        serialize.invokeExact((Object) 3, (Appendable) output);
+        var cache = (com.google.common.cache.Cache<?, ?>) build.invokeExact(builder);
+        out("handles=" + output + "/" + cache.size() + "/" + org.slf4j.MDC.get("caller"));
+    }
+    public static void libraryHandleBind() throws Exception {
+        java.lang.invoke.MethodHandles.lookup().bind(new com.google.gson.Gson(), "toJson",
+                java.lang.invoke.MethodType.methodType(void.class, Object.class, Appendable.class));
+        out("unchecked bound handle");
+    }
     public static void inlineLibraryConstructor() {
         java.util.function.Supplier<com.google.gson.Gson> make = com.google.gson.Gson::new;
         var pool = Executors.newSingleThreadExecutor();
@@ -4437,6 +4495,9 @@ fn parent_library_calls_are_gated() {
         "executor",
         "inlineLibrary",
         "inlineLibraryConstructor",
+        "inlineMdc",
+        "libraryHandles",
+        "libraryHandleBind",
         "netty",
         "oshi",
         "logUtils",
@@ -4497,6 +4558,53 @@ fn parent_library_calls_are_gated() {
         assert_eq!(report["unknown_host_call_count"], 0, "{stage}: {report}");
         assert_eq!(files_under(&cwd), Vec::<String>::new(), "{stage}: {report}");
     }
+    let cwd = work.0.join("cwd-mdc");
+    fs::create_dir_all(&cwd).unwrap();
+    let report = rt.launch_with(&cwd, &[&jar], "inlineMdc", &extra, "");
+    assert_eq!(
+        observed(&report),
+        "mdc=intact/intact/intact/intact/intact/intact/outside/null",
+        "{report}"
+    );
+    assert_eq!(report["unknown_host_call_count"], 6, "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([
+            [
+                "org/apache/logging/slf4j/Log4jMDCAdapter#put(Ljava/lang/String;Ljava/lang/String;)V",
+                2
+            ],
+            ["org/slf4j/MDC$MDCCloseable#close()V", 2],
+            [
+                "org/slf4j/spi/MDCAdapter#put(Ljava/lang/String;Ljava/lang/String;)V",
+                2
+            ]
+        ]),
+        "{report}"
+    );
+    let cwd = work.0.join("cwd-handles");
+    fs::create_dir_all(&cwd).unwrap();
+    let report = rt.launch_with(&cwd, &[&jar], "libraryHandles", &extra, "");
+    assert_eq!(observed(&report), "handles=13/0/intact", "{report}");
+    assert_eq!(report["unknown_host_call_count"], 3, "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([
+            [
+                "com/google/common/cache/CacheBuilder#build()Lcom/google/common/cache/Cache;",
+                1
+            ],
+            [
+                "com/google/gson/Gson#toJson(Ljava/lang/Object;Ljava/lang/Appendable;)V",
+                1
+            ],
+            [
+                "org/slf4j/MDC#put(Ljava/lang/String;Ljava/lang/String;)V",
+                1
+            ]
+        ]),
+        "{report}"
+    );
     let cwd = work.0.join("cwd-inline");
     fs::create_dir_all(&cwd).unwrap();
     let report = rt.launch_with(&cwd, &[&jar], "inlineLibrary", &extra, "");
@@ -4522,6 +4630,10 @@ fn parent_library_calls_are_gated() {
         "{report}"
     );
     for (stage, member) in [
+        (
+            "libraryHandleBind",
+            "com/google/gson/Gson#toJson(Ljava/lang/Object;Ljava/lang/Appendable;)V",
+        ),
         ("inlineLibraryConstructor", "com/google/gson/Gson#<init>()V"),
         (
             "constructor",
