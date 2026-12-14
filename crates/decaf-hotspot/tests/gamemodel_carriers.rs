@@ -10734,6 +10734,15 @@ fn stack_probe_surface(tag: &str) -> Option<(PathBuf, Vec<PathBuf>, Vec<PathBuf>
     Some((facts, run_cp, dfu_cp))
 }
 
+fn trace_reader_refusal(failed: &[Value], member: &str) -> bool {
+    let [Value::String(message)] = failed else {
+        return false;
+    };
+    message.contains(&format!(
+        "unknown value from counted host call {member} was used"
+    ))
+}
+
 #[test]
 fn codecs_r5_walk_references_and_throwable_overrides() {
     let s = surface();
@@ -10989,14 +10998,14 @@ public class ForEachRefProbe {
             "pst_writer calls=0 fixed=false",
             0,
             Some("#printStackTrace(Ljava/io/PrintWriter;)V"),
-            "StringWriter sw = new StringWriter(); new FakeEx().printStackTrace(new PrintWriter(sw, true)); return sw.toString();",
+            "new FakeEx().printStackTrace(new PrintWriter(sw, true)); return sw.toString();",
         ),
         (
             "pst_stream",
             "pst_stream calls=0 fixed=false",
             0,
             Some("#printStackTrace(Ljava/io/PrintStream;)V"),
-            "ByteArrayOutputStream b = new ByteArrayOutputStream(); new FakeEx().printStackTrace(new PrintStream(b, true)); return b.toString();",
+            "new FakeEx().printStackTrace(new PrintStream(b, true)); return b.toString();",
         ),
         (
             "eu_get_stack_trace",
@@ -11031,7 +11040,7 @@ public class ForEachRefProbe {
             "eu_print_root_cause calls=0 fixed=false",
             0,
             Some("org/apache/commons/lang3/exception/ExceptionUtils#printRootCauseStackTrace("),
-            "ByteArrayOutputStream b = new ByteArrayOutputStream(); ExceptionUtils.printRootCauseStackTrace(new FakeEx(), new PrintStream(b, true)); return b.toString();",
+            "ExceptionUtils.printRootCauseStackTrace(new FakeEx(), new PrintStream(b, true)); return b.toString();",
         ),
         (
             "guava",
@@ -11045,7 +11054,7 @@ public class ForEachRefProbe {
             "linked_cause calls=0 fixed=true",
             0,
             Some("#printStackTrace(Ljava/io/PrintWriter;)V"),
-            "RuntimeException root = new RuntimeException(new FakeEx()); root.setStackTrace(FIXED); StringWriter sw = new StringWriter(); root.printStackTrace(new PrintWriter(sw, true)); return sw.toString();",
+            "RuntimeException root = new RuntimeException(new FakeEx()); root.setStackTrace(FIXED); root.printStackTrace(new PrintWriter(sw, true)); return sw.toString();",
         ),
         (
             "linked_suppressed",
@@ -11059,7 +11068,7 @@ public class ForEachRefProbe {
             "cause_pst calls=1 fixed=true",
             0,
             Some("#printStackTrace(Ljava/io/PrintWriter;)V"),
-            "StringWriter sw = new StringWriter(); new CauseEx().printStackTrace(new PrintWriter(sw, true)); return sw.toString();",
+            "new CauseEx().printStackTrace(new PrintWriter(sw, true)); return sw.toString();",
         ),
         (
             "cause_eu",
@@ -11080,7 +11089,7 @@ public class ForEachRefProbe {
             "refl_pst calls=0 fixed=false",
             0,
             Some("java/lang/reflect/Method#invoke"),
-            "StringWriter sw = new StringWriter(); Throwable.class.getMethod(\"printStackTrace\", PrintWriter.class).invoke(new FakeEx(), new PrintWriter(sw, true)); return sw.toString();",
+            "Throwable.class.getMethod(\"printStackTrace\", PrintWriter.class).invoke(new FakeEx(), new PrintWriter(sw, true)); return sw.toString();",
         ),
         (
             "refl_reader",
@@ -11097,6 +11106,15 @@ public class ForEachRefProbe {
             "return java.util.Arrays.toString((StackTraceElement[]) Throwable.class.getMethod(\"getStackTrace\").invoke(new FakeEx()));",
         ),
     ] {
+        let void = matches!(
+            case,
+            "pst_writer"
+                | "pst_stream"
+                | "linked_cause"
+                | "cause_pst"
+                | "eu_print_root_cause"
+                | "refl_pst"
+        );
         let jar = build_mod_jar_with_cp(
             &s.dir.join(tag),
             &format!("r5_override_{case}"),
@@ -11116,6 +11134,8 @@ public class OverrideProbe {
     static final int DECAF_CALLS = @CALLS@;
     static final boolean EXACT = @EXACT@;
     static int calls;
+    static final StringWriter sw = new StringWriter();
+    static final ByteArrayOutputStream b = new ByteArrayOutputStream();
     static final StackTraceElement[] FIXED = { new StackTraceElement("x.Fixed", "frame", "Fixed.java", 1) };
 
     /** A mod throwable whose getStackTrace() answers one fixed frame and counts its calls. */
@@ -11150,16 +11170,16 @@ public class OverrideProbe {
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException("reflective call threw: " + e, e);
         } finally {
+            if (@VOID@ && (!sw.toString().isEmpty() || b.size() != 0)) throw new IllegalStateException("counted print wrote output");
             if (calls != DECAF_CALLS) throw new IllegalStateException("override-ran calls=" + calls);
         }
-        if (@VOID@ && !out.isEmpty()) throw new IllegalStateException("counted print wrote output: " + out);
         if (EXACT && !JDK.equals(summary(out))) throw new IllegalStateException("differs from JDK 25: " + summary(out));
     }
 } // end"#
                 .replace("@CASE@", case)
                 .replace("@JDK@", jdk_line)
                 .replace("@CALLS@", &decaf_calls.to_string())
-                .replace("@VOID@", &matches!(case, "pst_writer" | "pst_stream" | "linked_cause" | "cause_pst" | "eu_print_root_cause" | "refl_pst").to_string())
+                .replace("@VOID@", &void.to_string())
                 .replace("@EXACT@", if member.is_none() { "true" } else { "false" })
                 .replace("@BODY@", body),
         );
@@ -11199,12 +11219,13 @@ public class OverrideProbe {
         match member {
             Some(member) => {
                 assert!(
-                    counts.len() == 1 && counts[0].0.contains(member),
+                    counts.len() == 1 && counts[0].1 == 1 && counts[0].0.contains(member),
                     "{case}: expected only {member}: {counts:?}\nhs={hs}"
                 );
-                let void = member.contains("#printStackTrace(") || case == "eu_print_root_cause";
-                assert!(failed.is_empty() || (!void && failed.len() == 1 && failed[0].as_str().is_some_and(|f| f.contains(member) && f.contains("unknown value"))),
-                    "{case}: unexpected failure: {failed:?}");
+                assert!(
+                    failed.is_empty() || (!void && trace_reader_refusal(&failed, &counts[0].0)),
+                    "{case}: unexpected failure: {failed:?}"
+                );
             }
             None => {
                 assert_eq!(
@@ -11230,6 +11251,82 @@ fn codecs_r5_overridden_method_reference_observations() {
     };
     let mut mismatches = Vec::new();
     for (case, expected, count, both) in [
+        (
+            "nestedCaller",
+            "java.lang.StackStreamFactory$StackFrameTraverser",
+            "",
+            true,
+        ),
+        ("nestedWalk", "forEachRemaining", "", true),
+        (
+            "nestedClasses",
+            "java.lang.StackStreamFactory$StackFrameTraverser",
+            "",
+            true,
+        ),
+        ("nestedFirst", "probe.StackObservation", "", true),
+        (
+            "nestedFiltered",
+            "java.util.stream.ForEachOps$ForEachOp$OfRef",
+            "",
+            false,
+        ),
+        (
+            "ordinaryStream",
+            "java.util.stream.ForEachOps$ForEachOp$OfRef",
+            "",
+            false,
+        ),
+        (
+            "nestedDeep",
+            "java.util.stream.ReferencePipeline$Head",
+            "java/lang/StackWalker#walk",
+            true,
+        ),
+        (
+            "reasonUri",
+            "added",
+            "#printStackTrace(Ljava/io/PrintWriter;)V",
+            false,
+        ),
+        (
+            "reasonPath",
+            "added",
+            "#printStackTrace(Ljava/io/PrintWriter;)V",
+            false,
+        ),
+        ("reflectCaller", "probe.StackObservation$Reader", "", false),
+        (
+            "reflectClassIndex",
+            "java.lang.UnsupportedOperationException",
+            "",
+            false,
+        ),
+        (
+            "reflectIndex",
+            "2",
+            "java/lang/reflect/Method#invoke",
+            false,
+        ),
+        (
+            "reason",
+            "added",
+            "#printStackTrace(Ljava/io/PrintWriter;)V",
+            false,
+        ),
+        (
+            "reasonLibrary",
+            "added",
+            "ExceptionUtils#getStackTrace(",
+            false,
+        ),
+        (
+            "reasonReflect",
+            "added",
+            "java/lang/reflect/Method#invoke",
+            false,
+        ),
+        ("plainFile", "fixed", "", false),
         ("caller", "probe.StackObservation$Reader", "", true),
         ("walk", "read", "", true),
         ("classes", "probe.StackObservation$Reader", "", true),
@@ -11268,8 +11365,27 @@ fn codecs_r5_overridden_method_reference_observations() {
         ("fixed", "fixed", "", false),
         ("fixedStream", "fixed", "", false),
         ("fixedReader", "fixed", "", false),
+        // These destinations are safe on the JDK, but we have no constructor
+        // record for a method reference or an explicit charset overload.
+        (
+            "factoryWriter",
+            "fixed",
+            "#printStackTrace(Ljava/io/PrintWriter;)V",
+            false,
+        ),
+        (
+            "utfStream",
+            "fixed",
+            "#printStackTrace(Ljava/io/PrintStream;)V",
+            false,
+        ),
     ] {
         for bound in [true, false].into_iter().take(if both { 2 } else { 1 }) {
+            let visits = if case.starts_with("reason") || case == "reflectIndex" {
+                1
+            } else {
+                2
+            };
             let id = format!("observation_{}_{bound}", case.to_lowercase());
             let jar = build_mod_jar_with_cp(
                 &s.dir.join(tag),
@@ -11281,6 +11397,7 @@ fn codecs_r5_overridden_method_reference_observations() {
                     .replace("@CASE@", case)
                     .replace("@EXPECTED@", expected)
                     .replace("@BOUND@", &bound.to_string())
+                    .replace("@VISITS@", &visits.to_string())
                     .replace("@COUNT@", &(!count.is_empty()).to_string()),
             );
             let cp = std::env::join_paths(std::iter::once(&jar).chain(&libs)).unwrap();
@@ -11315,13 +11432,12 @@ fn codecs_r5_overridden_method_reference_observations() {
             } else {
                 counts.len() == 1
                     && counts[0].0.contains(count)
-                    && ((failed.is_empty() && counts[0].1 == 2)
-                        || (matches!(case, "hidden" | "library" | "print")
-                            && counts[0].1 == 1
-                            && failed.len() == 1
-                            && failed[0]
-                                .as_str()
-                                .is_some_and(|f| f.contains(count) && f.contains("unknown value"))))
+                    && ((failed.is_empty() && counts[0].1 == visits)
+                        || (matches!(
+                            case,
+                            "hidden" | "library" | "print" | "reasonLibrary" | "nestedDeep"
+                        ) && counts[0].1 == 1
+                            && trace_reader_refusal(failed, &counts[0].0)))
             };
             if !ok {
                 mismatches.push(format!(

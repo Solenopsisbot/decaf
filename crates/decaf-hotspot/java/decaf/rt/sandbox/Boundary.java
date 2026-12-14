@@ -525,7 +525,8 @@ public final class Boundary {
      * A {@code decaf.} answer (an entrypoint called by the launcher) counts at the call site.
      */
     private static Class<?> callerOfGuardedSite(java.util.stream.Stream<StackWalker.StackFrame> frames) {
-        var it = frames.iterator();
+        WalkPath path = new WalkPath(frames);
+        var it = path.frames.iterator();
         StackWalker.StackFrame site = null;
         while (it.hasNext()) {
             StackWalker.StackFrame f = it.next();
@@ -542,7 +543,8 @@ public final class Boundary {
             // Reflection can also leave Boundary dispatch between the target
             // and the mod method that invoked it.
             if (isBoundaryGlueFrame(caller.getClassName())) continue;
-            if (isForwarder(caller)) continue;
+            if (path.uncertain.contains(caller)) return null;
+            if (path.injected.contains(caller) || isForwarder(caller)) continue;
             return caller.getDeclaringClass();
         }
         return null;
@@ -588,15 +590,61 @@ public final class Boundary {
     private static final class UnknownFrame extends RuntimeException {}
 
     /**
+     * JDK 25 invokes a sequential stream head's forEach action straight from
+     * StackFrameTraverser.forEachRemaining. Our extra filter introduces two
+     * accept calls there. Recognise them only on a guarded traversal, never
+     * on an ordinary stream or on a filter the mod added. The physical JDK
+     * traverser frame is still present, with the mod walker's own options.
+     */
+    private static final class WalkPath {
+        private static final String TRAVERSER = "java.lang.StackStreamFactory$StackFrameTraverser";
+        final List<StackWalker.StackFrame> frames;
+        final Set<StackWalker.StackFrame> injected = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        final Set<StackWalker.StackFrame> uncertain = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+
+        WalkPath(java.util.stream.Stream<StackWalker.StackFrame> stream) {
+            frames = stream.toList();
+            for (int i = 2; i < frames.size(); i++) {
+                if (!at(i, TRAVERSER, "forEachRemaining") && !at(i, TRAVERSER, "tryAdvance")) continue;
+                int end = i + 1;
+                while (end < frames.size() && !at(end, TRAVERSER, "consumeFrames")) end++;
+                if (end == frames.size() || frames.get(end - 1).getDeclaringClass() != WalkFrames.class) continue;
+                if (!at(i - 1, "java.util.stream.ReferencePipeline$2$1", "accept")) {
+                    // A different pipeline shape cannot be attributed safely.
+                    for (int j = i - 1; j >= 0 && isStream(j); j--) uncertain.add(frames.get(j));
+                    continue;
+                }
+                injected.add(frames.get(i - 1));
+                if (at(i, TRAVERSER, "forEachRemaining")
+                        && at(i - 2, "java.util.stream.ForEachOps$ForEachOp$OfRef", "accept")) {
+                    injected.add(frames.get(i - 2));
+                    // Below the traverser a filtered terminal has additional
+                    // pipeline machinery, unlike the original stream head.
+                    for (int j = i + 1; j < end && isStream(j); j++) uncertain.add(frames.get(j));
+                }
+            }
+        }
+
+        private boolean at(int i, String cls, String method) {
+            var f = frames.get(i);
+            return f.getClassName().equals(cls) && f.getMethodName().equals(method);
+        }
+
+        private boolean isStream(int i) {
+            return frames.get(i).getClassName().startsWith("java.util.stream.");
+        }
+    }
+
+    /**
      * Virtual dispatch can run a mod override directly under a forwarder, without
-     * a Boundary frame in between. Align application frames with a private walk
-     * that retains method information even for DROP_METHOD_INFO. Reflection and
-     * hidden-frame options change which JDK and proxy frames are visible, so
-     * those frames never advance the application cursor. Return the mod's own
-     * frames, preserving its access restrictions and the lifetime of its stream.
+     * a Boundary frame in between. Align application and stream frames with a
+     * private walk retaining method information even for DROP_METHOD_INFO.
+     * Hidden proxies and reflection frames do not advance the cursor. Return the
+     * mod's own frames, preserving its access restrictions and stream lifetime.
      */
     private static final class WalkFrames implements java.util.function.Predicate<StackWalker.StackFrame> {
         private final boolean hideDecaf;
+        private final WalkPath path;
         private final java.util.Iterator<StackWalker.StackFrame> application;
         private boolean leading = true;
         private boolean afterForwarder;
@@ -604,13 +652,19 @@ public final class Boundary {
 
         WalkFrames(boolean hideDecaf) {
             this.hideDecaf = hideDecaf;
-            application = CALLER_WALKER.walk(stream -> stream
-                    .filter(f -> applicationFrame(f.getClassName()))
-                    .toList()).iterator();
+            path = CALLER_WALKER.walk(WalkPath::new);
+            application = path.frames.stream().filter(f -> aligned(f.getClassName())).iterator();
         }
 
-        private static boolean applicationFrame(String cls) {
-            return cls.indexOf('/') < 0 && !cls.startsWith("decaf.") && !Policy.jdk(cls.replace('.', '/'));
+        // The lambda immediately above consumeFrames marks *our* traversal.
+        Object walk(StackWalker walker, java.util.function.Function<
+                java.util.stream.Stream<StackWalker.StackFrame>, Object> fn) {
+            return walker.walk(stream -> fn.apply(stream.filter(this)));
+        }
+
+        private static boolean aligned(String cls) {
+            return cls.indexOf('/') < 0 && !cls.startsWith("decaf.")
+                    && (cls.startsWith("java.util.stream.") || !Policy.jdk(cls.replace('.', '/')));
         }
 
         @Override
@@ -627,12 +681,14 @@ public final class Boundary {
             // the target was selected virtually.
             if ((afterForwarder && cls.indexOf('/') >= 0) || cls.startsWith("java.lang.invoke.")) counts = true;
             afterForwarder = false;
-            if (!applicationFrame(cls)) return true;
+            if (!aligned(cls)) return true;
             StackWalker.StackFrame original = application.hasNext() ? application.next() : null;
             if (original == null || !cls.equals(original.getClassName())) {
                 counts = true;
                 return !hideDecaf;
             }
+            if (path.injected.contains(original)) return false;
+            if (path.uncertain.contains(original)) counts = true;
             try {
                 if (isForwarder(original)) {
                     afterForwarder = true;
@@ -646,22 +702,37 @@ public final class Boundary {
         }
     }
 
+    private static boolean reasonOwner(Class<?> type) {
+        return type == java.nio.file.FileSystemException.class || type == java.net.URISyntaxException.class
+                || type == java.nio.file.InvalidPathException.class;
+    }
+
+    private static boolean reasonFormatter(Class<?> type) {
+        return java.nio.file.FileSystemException.class.isAssignableFrom(type)
+                || java.net.URISyntaxException.class.isAssignableFrom(type)
+                || java.nio.file.InvalidPathException.class.isAssignableFrom(type);
+    }
+
     /**
      * The guard must never call mod accessors to predict the JDK's private
      * trace. Even with plain accessors, a mod's formatting callback can change
      * the chain between printing the header and enumerating suppressed errors.
-     * Check all declarations in non-JDK subclasses before reading the chain.
+     * Check declarations through the full hierarchy before reading the chain.
+     * An inherited JDK formatter can also call a mod override indirectly.
      */
     private static final ClassValue<Boolean> TRACE_OVERRIDDEN = new ClassValue<>() {
         @Override
         protected Boolean computeValue(Class<?> type) {
             try {
                 for (Class<?> c = type; c != null && c != Throwable.class; c = c.getSuperclass()) {
-                    ClassLoader loader = c.getClassLoader();
-                    if (loader == null || loader == ClassLoader.getPlatformClassLoader()) continue;
                     for (Method m : c.getDeclaredMethods()) {
                         if (m.getParameterCount() == 0 && switch (m.getName()) {
-                            case "getStackTrace", "getCause", "toString", "getMessage", "getLocalizedMessage" -> true;
+                            case "getStackTrace", "toString", "getLocalizedMessage" -> true;
+                            case "getCause" -> c != java.lang.reflect.InvocationTargetException.class;
+                            // These JDK message implementations call getReason
+                            // virtually. Allow the original declaration only.
+                            case "getReason" -> reasonFormatter(type) && !reasonOwner(c);
+                            case "getMessage" -> !reasonOwner(c) && c != NullPointerException.class;
                             default -> false;
                         }) return Boolean.TRUE;
                         if (m.getName().equals("printStackTrace") && m.getParameterCount() == 1
@@ -1144,6 +1215,14 @@ public final class Boundary {
                                 return counted(owner, name, desc, result);
                             }
                         } else if (decision.action == Action.GUARD
+                                && member.getDeclaringClass() == StackWalker.StackFrame.class
+                                && member.getName().equals("getByteCodeIndex")) {
+                            // Let Method.invoke validate its arguments and wrap the JDK's
+                            // class-only UnsupportedOperationException. Discard any successful
+                            // index, which can describe the rewritten method.
+                            Object ignored = (Object) originalArray.invokeExact(args);
+                            return counted(owner, name, desc, result);
+                        } else if (decision.action == Action.GUARD
                                 && Throwable.class.isAssignableFrom(member.getDeclaringClass())
                                 && (member.getName().equals("getStackTrace")
                                         || member.getName().equals("printStackTrace"))) {
@@ -1338,7 +1417,7 @@ public final class Boundary {
                         WalkFrames frames = new WalkFrames(false);
                         boolean normal = false;
                         try {
-                            Object out = walker.walk(stream -> fn.apply(stream.filter(frames)));
+                            Object out = frames.walk(walker, fn);
                             normal = true;
                             if (frames.counts) {
                                 return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
@@ -1355,8 +1434,8 @@ public final class Boundary {
                         WalkFrames frames = new WalkFrames(true);
                         boolean normal = false;
                         try {
-                            walker.walk(stream -> {
-                                stream.filter(frames).forEach(action);
+                            frames.walk(walker, stream -> {
+                                stream.forEach(action);
                                 return null;
                             });
                             normal = true;
