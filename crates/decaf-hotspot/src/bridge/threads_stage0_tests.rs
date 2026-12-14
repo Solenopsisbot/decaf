@@ -682,7 +682,12 @@ fn threads_stage0_concurrency_hardening() {
             .call_static_method("decaf/rt/Stage0Probe", "readCountedTotal", "()J", &[])
             .and_then(|v| v.j())
             .map_err(|_| crate::java_error(env))?;
-        assert_eq!(a_before, 0);
+        // Thread A already holds the name probe's two counted getName() reads (above); B must
+        // add nothing to that, and A's own counted call exactly one.
+        assert_eq!(
+            a_before, 2,
+            "thread A starts with the name probe's two counted reads"
+        );
 
         let b_total = std::thread::scope(|threads| {
             threads
@@ -722,7 +727,7 @@ fn threads_stage0_concurrency_hardening() {
             .and_then(|v| v.j())
             .map_err(|_| crate::java_error(env))?;
         assert_eq!(
-            a_after_b, 0,
+            a_after_b, a_before,
             "thread B's counted call must not mutate thread A's Counted.total()"
         );
 
@@ -739,7 +744,8 @@ fn threads_stage0_concurrency_hardening() {
             .and_then(|v| v.j())
             .map_err(|_| crate::java_error(env))?;
         assert_eq!(
-            a_after_own, 1,
+            a_after_own,
+            a_before + 1,
             "thread A should see only its own 1 counted call (not thread B's)"
         );
 
@@ -754,9 +760,11 @@ fn threads_stage0_concurrency_hardening() {
             .and_then(|v| v.l())
             .map_err(|_| crate::java_error(env))?;
         let win_str: String = env.get_string(&JString::from(win)).unwrap().into();
+        // before=2: the name probe's two counted getName() reads refused on this thread (a
+        // counted String has no placeholder); B's refusal adds none, A's own exactly one.
         assert_eq!(
             win_str,
-            "ok:before=0,afterOwn=1,atOwn=thread-a-own,guard=sandbox refusal: thread-a-own",
+            "ok:before=2,afterOwn=3,atOwn=thread-a-own,guard=sandbox refusal: thread-a-own",
             "per-thread refusal windows failed: {win_str}"
         );
 

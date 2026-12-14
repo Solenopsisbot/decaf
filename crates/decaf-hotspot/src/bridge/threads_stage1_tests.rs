@@ -732,7 +732,10 @@ public final class Stage1Probe {
         // Load the plugin exactly as Service.findClass does (it delegates to loadPluginClass):
         // the plugin origin is pushed BEFORE Class.forName initializes AbstractSharedPlugin.<clinit>.
         // Reverting the push inside loadPluginClass leaves the <clinit> thread unattributed.
-        check(ModThreads.resolveOrigin(null).modIds().isEmpty(), "M12' precondition: no dispatch origin");
+        // resolveOrigin never answers empty (an unset context is <unknown-origin>, m10): the
+        // precondition is that nothing on this thread already attributes to pluginmod1.
+        check(!ModThreads.resolveOrigin(null).modIds().contains("pluginmod1"),
+                "M12' precondition: pluginmod1 already attributed: " + ModThreads.resolveOrigin(null));
         Class<?> p1Cls = ModThreads.loadPluginClass("pluginmod1.Mod1Plugin", true, Driver.loader);
         Class<?> baseCls = Class.forName("pluginlib.AbstractSharedPlugin", false, Driver.loader);
         Thread clinitThread = (Thread) baseCls.getField("clinitThread").get(null);

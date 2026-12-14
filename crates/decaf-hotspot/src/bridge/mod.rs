@@ -359,14 +359,35 @@ fn reset_java_handles() {
         return;
     };
     if let Ok(mut env) = vm.get_env() {
-        if let Ok(bridge_cls) = env.find_class("decaf/rt/Bridge") {
-            let _ = env.call_static_method(&bridge_cls, "resetHandles", "()V", &[]);
-            let _ = env.delete_local_ref(bridge_cls);
-        }
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-        }
+        // m1: the caller's pending exception survives (a JNI call with one pending is illegal,
+        // and the clear below used to swallow it before `sync_dispatch_thread` could see it).
+        set_aside_pending(&mut env, |env| {
+            if let Ok(bridge_cls) = env.find_class("decaf/rt/Bridge") {
+                let _ = env.call_static_method(&bridge_cls, "resetHandles", "()V", &[]);
+                let _ = env.delete_local_ref(bridge_cls);
+            }
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+        });
     }
+}
+
+/// Run `f` with no Java exception pending, then throw again the one the caller had left
+/// pending, if any (the same object). `f` must leave none of its own pending.
+fn set_aside_pending<T>(env: &mut JNIEnv, f: impl FnOnce(&mut JNIEnv) -> T) -> T {
+    let pending = match env.exception_occurred() {
+        Ok(thrown) if !thrown.is_null() => {
+            let _ = env.exception_clear();
+            Some(thrown)
+        }
+        _ => None,
+    };
+    let result = f(env);
+    if let Some(thrown) = pending {
+        let _ = env.throw(thrown);
+    }
+    result
 }
 
 /// Tell Java the session's dispatch thread (`Bridge.bindDispatchThread`, which also names it,
@@ -392,18 +413,7 @@ fn sync_dispatch_thread(session_id: Option<u64>) -> Result<(), String> {
     let mut env = vm
         .get_env()
         .map_err(|e| format!("{method}: thread not attached: {e}"))?;
-    let pending = match env.exception_occurred() {
-        Ok(thrown) if !thrown.is_null() => {
-            let _ = env.exception_clear();
-            Some(thrown)
-        }
-        _ => None,
-    };
-    let result = dispatch_thread_calls(&mut env, session_id);
-    if let Some(thrown) = pending {
-        let _ = env.throw(thrown);
-    }
-    result
+    set_aside_pending(&mut env, |env| dispatch_thread_calls(env, session_id))
 }
 
 /// The Java half of [`sync_dispatch_thread`], run with no exception pending. Any exception a

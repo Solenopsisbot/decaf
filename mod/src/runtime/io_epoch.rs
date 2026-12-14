@@ -352,8 +352,10 @@ pub(crate) fn file_inert_tier(r: &MethodRef) -> Option<OperandTier> {
 
 /// Thread-protocol and thread-identity count keys that are strictly file-inert (M19).
 ///
-/// Explicitly excludes `Thread#start`, untimed blocking primitives, and Rule E2's
-/// `hotspot: concurrent file access` conflict key (which is a VFS conflict and sets the epoch).
+/// Explicitly excludes `Thread#start`, untimed blocking primitives that observe one task's
+/// completion (`invokeAny`, like `anyOf` and the `*Either` registrations, observes none, so it is
+/// listed), and Rule E2's `hotspot: concurrent file access` conflict key (which is a VFS
+/// conflict and sets the epoch).
 fn thread_protocol_file_inert(r: &MethodRef) -> bool {
     match (r.owner.as_str(), r.name.as_str()) {
         (
@@ -1004,8 +1006,8 @@ mod tests {
             ),
             (
                 "java/util/concurrent/ExecutorService",
-                "invokeAny",
-                "(Ljava/util/Collection;)Ljava/lang/Object;",
+                "submit",
+                "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;",
             ),
             (
                 "java/lang/reflect/Method",
