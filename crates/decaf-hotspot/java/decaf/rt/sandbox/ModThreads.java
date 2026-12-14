@@ -1215,8 +1215,12 @@ public final class ModThreads {
      * Explicit indices don't advance the ordinary index. For a relative conversion the
      * preceding argument is now our loader itself: replace that slot with the live value.
      */
-    private record ArgumentLoad(int source, boolean relative, boolean text, String missing) {
-        void load(Object[] original, Object[] privateArgs, int slot) {
+    private interface FormatStep {
+        void apply(java.util.Formatter formatter, Object[] original, Object[] privateArgs, int slot);
+    }
+
+    private record ArgumentLoad(int source, boolean relative, boolean text, String missing) implements FormatStep {
+        @Override public void apply(java.util.Formatter formatter, Object[] original, Object[] privateArgs, int slot) {
             if (missing != null) {
                 // The extra slots must not satisfy a missing argument. Let the JDK produce
                 // its canonical MissingFormatArgumentException without any user operands.
@@ -1229,6 +1233,25 @@ public final class ModThreads {
         }
     }
 
+    // Formatter.FixedString passes the entire original pattern and its exact slice to
+    // Appendable.append. Never expose our synthetic specifiers, even to a PrintWriter override.
+    private record Literal(String pattern, int start, int end) implements FormatStep {
+        @Override public void apply(java.util.Formatter formatter, Object[] original, Object[] privateArgs, int slot) {
+            try {
+                formatter.out().append(pattern, start, end);
+            } catch (java.io.IOException failure) {
+                // Formattable has no throws clause. Let the enclosing Formatter catch and
+                // record this exact IOException, then continue with the next conversion.
+                Literal.<RuntimeException>propagate(failure);
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        private static <E extends Throwable> void propagate(Throwable failure) throws E {
+            throw (E) failure;
+        }
+    }
+
     public static FormatCall formatArguments(String pattern, Object[] args) {
         if (pattern == null || args == null) return new FormatCall(pattern, args);
         if (args.length > 64) unsupportedFormat();
@@ -1236,12 +1259,23 @@ public final class ModThreads {
 
         var matcher = SPECIFIER.matcher(pattern);
         var rewritten = new StringBuilder();
-        var loads = new ArrayList<ArgumentLoad>();
+        var steps = new ArrayList<FormatStep>();
         int ordinary = 0, last = -1, copied = 0;
         boolean checksText = false;
         while (matcher.find()) {
+            // An unmatched % is malformed. Leave it to the JDK parser, which validates
+            // the entire pattern before calling any user conversion.
+            if (pattern.indexOf('%', copied) != matcher.start()) return new FormatCall(pattern, args);
+            if (matcher.start() != copied) {
+                steps.add(new Literal(pattern, copied, matcher.start()));
+                rewritten.append('%').append(args.length + steps.size()).append("$s");
+            }
+            copied = matcher.end();
             String conversion = matcher.group(3);
-            if (conversion.equals("%") || conversion.equals("n")) continue;
+            if (conversion.equals("%") || conversion.equals("n")) {
+                rewritten.append(matcher.group());
+                continue;
+            }
             boolean relative = matcher.group(2).indexOf('<') >= 0;
             if (!relative) {
                 if (matcher.start(1) < 0) last = ordinary++;
@@ -1257,20 +1291,22 @@ public final class ModThreads {
             boolean text = conversion.equals("s") || conversion.equals("S");
             checksText |= text;
             String missing = last < 0 || last >= args.length ? matcher.group() : null;
-            loads.add(new ArgumentLoad(last, relative, text, missing));
-            rewritten.append(pattern, copied, matcher.start()).append('%').append(args.length + loads.size())
-                    .append("$s").append(matcher.group());
-            copied = matcher.end();
+            steps.add(new ArgumentLoad(last, relative, text, missing));
+            rewritten.append('%').append(args.length + steps.size()).append("$s").append(matcher.group());
         }
-        if (!checksText) return new FormatCall(pattern, args);
-        Object[] privateArgs = new Object[args.length + loads.size()];
-        for (int i = 0; i < loads.size(); i++) {
-            ArgumentLoad load = loads.get(i);
+        if (!checksText || pattern.indexOf('%', copied) >= 0) return new FormatCall(pattern, args);
+        if (copied < pattern.length()) {
+            steps.add(new Literal(pattern, copied, pattern.length()));
+            rewritten.append('%').append(args.length + steps.size()).append("$s");
+        }
+        Object[] privateArgs = new Object[args.length + steps.size()];
+        for (int i = 0; i < steps.size(); i++) {
+            FormatStep step = steps.get(i);
             int slot = args.length + i;
             privateArgs[slot] = (java.util.Formattable) (formatter, flags, width, precision) ->
-                    load.load(args, privateArgs, slot);
+                    step.apply(formatter, args, privateArgs, slot);
         }
-        return new FormatCall(rewritten.append(pattern, copied, pattern.length()).toString(), privateArgs);
+        return new FormatCall(rewritten.toString(), privateArgs);
     }
 
     // A mod override must see the original arguments, even if it ignores them completely.
@@ -1311,48 +1347,105 @@ public final class ModThreads {
     private record MessageArgument(java.text.MessageFormat message, Object[] args, int index) {
         @Override public String toString() {
             Object value = args[index];
+            String text;
             if (value instanceof Number || value instanceof java.util.Date) {
                 var single = new java.text.MessageFormat("{0}", message.getLocale());
-                return checkString(single.format(new Object[] { value }));
+                text = single.format(new Object[] { value });
+            } else {
+                text = String.valueOf(value);
             }
-            return checkString(String.valueOf(value));
+            // An earlier conversion can install a Format for a later argument. Stop before
+            // DecimalFormat or a custom formatter gets one of our MessageArgument proxies.
+            requireDefaultFormats(message);
+            return checkString(text);
         }
     }
 
-    public static StringBuffer formatMessage(java.text.Format format, Object args, StringBuffer out,
-            java.text.FieldPosition position) {
-        if (!(format instanceof java.text.MessageFormat message) || out == null
-                || !(args instanceof Object[] values) || values.length == 0) {
-            return format.format(args, out, position);
-        }
-        // Never call an overridden inspector, clone a user Format or hand it a proxy argument.
-        // Explicit subformats may inspect argument identity or recursively expand ChoiceFormat.
-        if (message.getClass() != java.text.MessageFormat.class || values.length > 64) unsupportedFormat();
+    private static void requireDefaultFormats(java.text.MessageFormat message) {
         java.text.Format[] formats = message.getFormats();
         if (formats.length > 64) unsupportedFormat();
         for (var subformat : formats) if (subformat != null) unsupportedFormat();
+    }
+
+    public static Object messageArguments(Object receiver, Object args, StringBuffer out,
+            java.text.FieldPosition position) {
+        if (!(receiver instanceof java.text.MessageFormat message) || out == null
+                || !(args instanceof Object[] values) || values.length == 0) return args;
+        // Never call an overridden inspector. A FieldPosition override can also change
+        // the formats between conversions, after the check in MessageArgument.toString.
+        if (message.getClass() != java.text.MessageFormat.class || values.length > 64
+                || position != null && position.getClass() != java.text.FieldPosition.class) unsupportedFormat();
+        requireDefaultFormats(message);
         Object[] guarded = new Object[values.length];
         for (int i = 0; i < values.length; i++) guarded[i] = new MessageArgument(message, values, i);
-        return message.format(guarded, out, position);
+        return guarded;
     }
 
-    /** No compile-time dependency on Log4j. A custom formatTo must receive the real builder. */
-    public static StringBuilder logDestination(Object receiver, StringBuilder out, Class<?> special) {
-        if (receiver == null || out == null) return out;
-        Class<?> target = special == null ? receiver.getClass() : special;
-        try {
-            Class<?> owner = target.getMethod("formatTo", StringBuilder.class).getDeclaringClass();
-            if (owner.getName().equals("org.apache.logging.log4j.message.ParameterizedMessage")) {
-                return new StringBuilder();
+    private static final String PARAMETERIZED = "org.apache.logging.log4j.message.ParameterizedMessage";
+
+    /**
+     * Log4j shares its builder with StringBuilderFormattable arguments. A post-check alone
+     * cannot protect a later observer, which can read and erase earlier text. Permit only
+     * inert prefixes and never traverse a recursive container or invoke an argument here.
+     */
+    public static void checkLogArguments(Object[] values) {
+        if (values == null) return;
+        if (values.length > 64) unsupportedFormat();
+        for (int i = 0; i < values.length; i++) {
+            Object value = values[i];
+            if (value instanceof String text) {
+                checkString(text);
+                continue;
             }
-        } catch (NoSuchMethodException missing) {
-            // Let the original invocation report a linkage failure.
+            if (value == null || value instanceof Character || value instanceof Boolean
+                    || value instanceof Byte || value instanceof Short || value instanceof Integer
+                    || value instanceof Long || value instanceof Float || value instanceof Double) continue;
+            if (i != values.length - 1 || value instanceof Object[] || value instanceof Map<?, ?>
+                    || value instanceof Collection<?>) unsupportedFormat();
+            if (value instanceof Thread thread) {
+                try {
+                    if (thread.getClass().getMethod("toString").getDeclaringClass().getClassLoader() == null) {
+                        unsupportedFormat();
+                    }
+                } catch (NoSuchMethodException missing) {
+                    unsupportedFormat();
+                }
+            }
         }
-        return out;
     }
 
-    public static void finishLog(StringBuilder out, StringBuilder pending) {
-        if (out != pending) out.append(checkString(pending.toString()));
+    /** Inspect only the trusted, exact Log4j implementation's plain argument-array getter.
+     * Custom formatters must keep both their original dispatch and destination identity. */
+    public static void checkLogMessage(Object receiver, Class<?> special, String name) {
+        if (receiver == null) return;
+        Class<?> type = receiver.getClass();
+        Class<?> base = type;
+        while (base != null && !base.getName().equals(PARAMETERIZED)) base = base.getSuperclass();
+        if (base == null || base.getClassLoader() != ModThreads.class.getClassLoader()) return;
+        try {
+            if (type != base) {
+                Class<?> target = special == null ? type : special;
+                Class<?>[] parameters = name.equals("formatTo") ? new Class<?>[] { StringBuilder.class } : new Class<?>[0];
+                if (target.getMethod(name, parameters).getDeclaringClass() != base) return;
+                unsupportedFormat();
+            }
+            checkLogArguments((Object[]) base.getMethod("getParameters").invoke(receiver));
+        } catch (ReflectiveOperationException inaccessible) {
+            unsupportedFormat();
+        }
+    }
+
+    public static int startLog(Object receiver, StringBuilder out, Class<?> special) {
+        if (out == null) return -1;
+        checkLogMessage(receiver, special, "formatTo");
+        return out.length();
+    }
+
+    public static void finishLog(StringBuilder out, int start) {
+        if (start >= 0 && out.indexOf("Thread[#", start) >= 0) {
+            out.setLength(start);
+            unsupportedFormat();
+        }
     }
 
     // ---- File-inert count helpers (M19) -----------------------------------------------------

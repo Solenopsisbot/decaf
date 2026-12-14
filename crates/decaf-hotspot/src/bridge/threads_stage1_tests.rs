@@ -276,6 +276,38 @@ public final class IdentityMod {
         void viaSuper(Object value) { super.print(value); }
     }
 
+    static final class LocalFormat extends MessageFormat {
+        LocalFormat() { super("{0}"); }
+    }
+
+    static final class RecordingOutput implements Appendable {
+        final StringBuilder events = new StringBuilder();
+        final String source;
+        RecordingOutput(String source) { this.source = source; }
+        public Appendable append(char c) { events.append(c); return this; }
+        public Appendable append(CharSequence cs) { events.append(cs); return this; }
+        public Appendable append(CharSequence cs, int start, int end) {
+            if (cs != source) throw new AssertionError("literal source identity changed");
+            events.append("[").append(cs).append(",").append(start).append(",").append(end).append("]");
+            return this;
+        }
+    }
+
+    public static boolean formatControls() throws Exception {
+        String pattern = new String("a%sb");
+        RecordingOutput out = new RecordingOutput(pattern);
+        new Formatter(out).format(pattern, "x");
+        if (!"[a%sb,0,1]x[a%sb,3,4]".contentEquals(out.events)) throw new AssertionError(out.events);
+        var method = String.class.getMethod("format", String.class, Object[].class);
+        Object[] values = { "word" };
+        Object[] args = { "%S", values };
+        if (!"WORD".equals(method.invoke(null, args)) || args[1] != values || !"%S".equals(args[0])) return false;
+        StringBuilder builder = new StringBuilder();
+        Formatter fmt = new Formatter(builder);
+        return Formatter.class.getMethod("format", String.class, Object[].class).invoke(fmt, args) == fmt
+                && "WORD".contentEquals(builder);
+    }
+
     public static String formattingParity() {
         Object[] words = new Object[2];
         words[0] = new Object() {
@@ -384,7 +416,8 @@ public final class IdentityMod {
     public static final StringBuilder destination = new StringBuilder();
     public static final StringBuffer buffer = new StringBuffer();
 
-    public static String toStringCase(int which) {
+    public static boolean observedProxy;
+    public static String toStringCase(int which) throws Exception {
         Thread t = new Thread(() -> {}, "explicit-but-id-still-leaks");
         return switch (which) {
             case 0 -> t.toString();
@@ -490,6 +523,48 @@ public final class IdentityMod {
                 message.format(new Object[] { t }, buffer, null);
                 yield "uncounted subformat";
             }
+            case 35 -> {
+                new LocalFormat().format(new Object[] { t }, buffer, null);
+                yield "" + buffer.charAt(8);
+            }
+            case 36 -> {
+                MessageFormat widened = new LocalFormat();
+                widened.format(new Object[] { t }, buffer, null);
+                yield "" + buffer.charAt(8);
+            }
+            case 37 -> new LocalFormat().format(new Object[] { t });
+            case 38 -> ((Function<Object, String>) new LocalFormat()::format).apply(new Object[] { t });
+            case 39, 40 -> {
+                try {
+                    if (which == 39) {
+                        yield (String) String.class.getMethod("format", String.class, Object[].class)
+                                .invoke(null, "%S", new Object[] { t });
+                    }
+                    Formatter.class.getMethod("format", String.class, Object[].class)
+                            .invoke(new Formatter(destination), "%s", new Object[] { t });
+                    yield "" + destination.charAt(8);
+                } catch (java.lang.reflect.InvocationTargetException failure) {
+                    if (failure.getCause() instanceof Error error) throw error;
+                    throw failure;
+                }
+            }
+            case 41, 42 -> {
+                var fmt = new MessageFormat("{0}{1}");
+                Object first = new Object() {
+                    public String toString() {
+                        fmt.setFormat(1, which == 41 ? new java.text.DecimalFormat("000",
+                                java.text.DecimalFormatSymbols.getInstance(Locale.ROOT)) : new java.text.Format() {
+                            public StringBuffer format(Object x, StringBuffer out, java.text.FieldPosition fp) {
+                                observedProxy = true;
+                                return out.append(x.getClass().getName());
+                            }
+                            public Object parseObject(String source, java.text.ParsePosition position) { return null; }
+                        });
+                        return "x";
+                    }
+                };
+                yield fmt.format(new Object[] { first, 7 }, buffer, null).toString();
+            }
             default -> throw new IllegalArgumentException("bad case " + which);
         };
     }
@@ -519,9 +594,16 @@ public final class LoggingMod {
         };
         custom.formatTo(output);
         new ParameterizedMessage("{}", "ok").formatTo(output);
-        return "old!ok".contentEquals(output);
+        if (!"old!ok".contentEquals(output)) return false;
+        StringBuilder live = new StringBuilder("old");
+        Object watcher = new Object() {
+            public String toString() { return live.toString(); }
+        };
+        new ParameterizedMessage("={}", watcher).formatTo(live);
+        return "old=old=".contentEquals(live);
     }
 
+    public static char seen = '?';
     public static String toStringCase(int which) {
         Message m = new ParameterizedMessage("{}", Thread.currentThread());
         return switch (which) {
@@ -531,6 +613,17 @@ public final class LoggingMod {
             case 3 -> {
                 ((StringBuilderFormattable) m).formatTo(destination);
                 yield "" + destination.charAt(8);
+            }
+            case 4, 5, 6, 7, 8 -> {
+                StringBuilderFormattable observer = builder -> {
+                    seen = builder.charAt(8);
+                    if (which < 6) builder.setLength(0);
+                };
+                ParameterizedMessage message = new ParameterizedMessage("{}{}", Thread.currentThread(), observer);
+                if (which == 8) yield ((Supplier<String>) message::getFormattedMessage).get();
+                if ((which & 1) == 0) yield ((Message) message).getFormattedMessage();
+                message.formatTo(destination);
+                yield "" + seen;
             }
             default -> throw new AssertionError();
         };
@@ -788,7 +881,10 @@ public final class Stage1Probe {
                 "live formatter arguments, typed exceptions and buffer aliases must stay exact");
         check((boolean) mod.getMethod("controls").invoke(null) && Counted.total() == beforeControls,
                 "special dispatch, ignored arguments, custom conversions and overrides must stay exact");
-        checkStringCases(mod, 35);
+        check((boolean) mod.getMethod("formatControls").invoke(null) && Counted.total() == beforeControls,
+                "literal slices and ordinary reflective formatting must stay exact");
+        checkStringCases(mod, 43);
+        check(!mod.getField("observedProxy").getBoolean(null), "late subformat received a proxy");
         check(((StringBuilder) mod.getField("destination").get(null)).isEmpty(), "builder leaked thread text");
         check(((StringBuffer) mod.getField("buffer").get(null)).isEmpty(), "buffer leaked thread text");
         if (Boolean.getBoolean("decaf.test.mixin.service")) {
@@ -796,7 +892,8 @@ public final class Stage1Probe {
             long c0 = Counted.total();
             check((boolean) logging.getMethod("controls").invoke(null) && Counted.total() == c0,
                     "ordinary Log4j and custom formatTo must stay exact");
-            checkStringCases(logging, 4);
+            checkStringCases(logging, 9);
+            check(logging.getField("seen").getChar(null) == '?', "Log4j callback received unchecked thread text");
             check(((StringBuilder) logging.getField("destination").get(null)).isEmpty(), "Log4j leaked thread text");
         }
         return "OK";

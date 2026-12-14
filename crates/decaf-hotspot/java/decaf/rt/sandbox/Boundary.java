@@ -699,6 +699,7 @@ public final class Boundary {
                         // (review round 5: reflection is on no allow-list).
                         return counted(owner, name, desc, result);
                     }
+                    if (formatMember(decision.member)) return invokeFormatter((Method) decision.member, args);
                 }
             } else if (isStatic && owner.startsWith("java/lang/reflect/") && name.equals("setAccessible")) {
                 if (Boolean.TRUE.equals(args[1])) {
@@ -869,7 +870,64 @@ public final class Boundary {
         private boolean reflectionPasses(Member member, Object receiver) {
             if (member == null || FileStreams.standIn(receiver)) return false;
             var decision = reflectionRule(member).decision(receiver);
-            return !decision.denied && decision.passes();
+            return !decision.denied && decision.passes() && !formatMember(decision.member);
+        }
+
+        // Keep lookup policy independent. Method.invoke must also run the conversion guard
+        // for a PASS target, after access policy and virtual target selection.
+        private static boolean formatMember(Member member) {
+            if (!(member instanceof Method method)) return false;
+            Class<?> type = method.getDeclaringClass();
+            return switch (method.getName()) {
+                case "format", "formatted", "printf" -> type == String.class || type == java.util.Formatter.class
+                        || type == java.text.Format.class || type == java.text.MessageFormat.class
+                        || type == PrintStream.class || type == java.io.PrintWriter.class
+                        || type.getName().equals("org.apache.logging.log4j.message.ParameterizedMessage");
+                case "getFormattedMessage", "formatTo" ->
+                        type.getName().equals("org.apache.logging.log4j.message.ParameterizedMessage");
+                default -> false;
+            };
+        }
+
+        private Object invokeFormatter(Method method, Object[] args) throws Throwable {
+            Object target = args[1];
+            Object[] parameters = (Object[]) args[2];
+            int n = parameters == null ? 0 : parameters.length;
+            if (n != method.getParameterCount()) return (Object) originalArray.invokeExact(args);
+            Class<?> type = method.getDeclaringClass();
+            String operation = method.getName();
+            int start = -1;
+            if (type == String.class || type == java.util.Formatter.class
+                    || type == PrintStream.class || type == java.io.PrintWriter.class) {
+                Object pattern = n == 1 ? target : parameters[n - 2];
+                if (pattern instanceof String text && parameters[n - 1] instanceof Object[] values) {
+                    var call = type == PrintStream.class || type == java.io.PrintWriter.class
+                            ? ModThreads.printArguments(target, values, text, null, operation, n == 3)
+                            : ModThreads.formatArguments(text, values);
+                    // The mod may retain both argument arrays. Replace only our own operands.
+                    Object[] copy = java.util.Arrays.copyOf(parameters, n, Object[].class);
+                    if (n == 1) args[1] = call.pattern();
+                    else copy[n - 2] = call.pattern();
+                    copy[n - 1] = call.arguments();
+                    args[2] = copy;
+                }
+            } else if (type == java.text.Format.class || type == java.text.MessageFormat.class) {
+                if (n == 3 && parameters[1] instanceof StringBuffer out &&
+                        (parameters[2] == null || parameters[2] instanceof java.text.FieldPosition)) {
+                    Object[] copy = java.util.Arrays.copyOf(parameters, n, Object[].class);
+                    copy[0] = ModThreads.messageArguments(target, copy[0], out, (java.text.FieldPosition) copy[2]);
+                    args[2] = copy;
+                }
+            } else if (operation.equals("formatTo") && parameters[0] instanceof StringBuilder out) {
+                start = ModThreads.startLog(target, out, null);
+            } else if (operation.equals("getFormattedMessage")) {
+                ModThreads.checkLogMessage(target, null, operation);
+            } else if (operation.equals("format") && parameters[1] instanceof Object[] values) {
+                ModThreads.checkLogArguments(values);
+            }
+            Object value = (Object) originalArray.invokeExact(args);
+            if (start >= 0) ModThreads.finishLog((StringBuilder) parameters[0], start);
+            return value instanceof String text ? ModThreads.checkString(text) : value;
         }
 
         private MemberRule reflectionRule(Member member) {

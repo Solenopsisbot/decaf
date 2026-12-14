@@ -322,6 +322,11 @@ public final class Rewrite {
         switch (element) {
             case InvokeInstruction i -> {
                 Site site = site(i);
+                // Both PASS and the selected/conditional library paths must guard the real
+                // message before any argument can see a partially formatted builder.
+                if (site.action == Action.PASS || site.action == Action.SELECT || site.action == Action.GUARD) {
+                    guardLogCall(code, i);
+                }
                 if (site.action == Action.PASS) {
                     if (getClassCall(i)) {
                         // H6 ("File streams"): a stand-in stream reports the JDK class it stands for.
@@ -467,6 +472,9 @@ public final class Rewrite {
         }
         String desc = type.stringValue();
         if (!desc.endsWith(")Ljava/lang/String;")) return false;
+        // javac may name a local subclass even for Format's final one-argument method.
+        if (name.equalsString("format") && (desc.equals("(Ljava/lang/Object;)Ljava/lang/String;")
+                || desc.equals("(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;"))) return true;
         String owner = i.owner().asInternalName();
         return switch (owner) {
             case "java/lang/String" ->
@@ -516,14 +524,27 @@ public final class Rewrite {
                 && (desc.endsWith(")Ljava/io/PrintWriter;") || desc.endsWith(")Ljava/io/PrintStream;"))) {
             return StringSink.PRINT_FORMAT;
         }
-        if (name.equals("format") && (owner.equals("java/text/MessageFormat") || owner.equals("java/text/Format"))
-                && (desc.equals("([Ljava/lang/Object;Ljava/lang/StringBuffer;Ljava/text/FieldPosition;)Ljava/lang/StringBuffer;")
+        if (name.equals("format") && (desc.equals("([Ljava/lang/Object;Ljava/lang/StringBuffer;Ljava/text/FieldPosition;)Ljava/lang/StringBuffer;")
                     || desc.equals("(Ljava/lang/Object;Ljava/lang/StringBuffer;Ljava/text/FieldPosition;)Ljava/lang/StringBuffer;"))) {
             return StringSink.MESSAGE;
         }
-        if (name.equals("formatTo") && desc.equals("(Ljava/lang/StringBuilder;)V")
-                && owner.startsWith("org/apache/logging/log4j/")) return StringSink.LOG;
+        if (name.equals("formatTo") && desc.equals("(Ljava/lang/StringBuilder;)V")) return StringSink.LOG;
         return null;
+    }
+
+    private static void guardLogCall(CodeBuilder code, InvokeInstruction i) {
+        if (i.opcode() != Opcode.INVOKESTATIC && i.name().equalsString("getFormattedMessage")
+                && i.type().equalsString("()Ljava/lang/String;")) {
+            code.dup();
+            if (i.opcode() == Opcode.INVOKESPECIAL) code.ldc(i.owner().asSymbol());
+            else code.aconst_null();
+            code.ldc("getFormattedMessage").invokestatic(MOD_THREADS, "checkLogMessage",
+                    MethodTypeDesc.of(CD_void, CD_Object, CD_Class, CD_String));
+        } else if (i.opcode() == Opcode.INVOKESTATIC && i.name().equalsString("format")
+                && i.owner().asInternalName().equals("org/apache/logging/log4j/message/ParameterizedMessage")
+                && i.type().equalsString("(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;")) {
+            code.dup().invokestatic(MOD_THREADS, "checkLogArguments", MethodTypeDesc.of(CD_void, OBJECTS));
+        }
     }
 
     private static void unpackFormat(CodeBuilder code) {
@@ -573,28 +594,34 @@ public final class Rewrite {
                 for (int slot : slots) code.aload(slot);
             }
             case MESSAGE -> {
-                ClassDesc buffer = ClassDesc.of("java.lang.StringBuffer");
-                code.invokestatic(MOD_THREADS, "formatMessage", MethodTypeDesc.of(buffer,
-                        ClassDesc.of("java.text.Format"), CD_Object, buffer, ClassDesc.of("java.text.FieldPosition")));
-                return;
+                // Keep the symbolic owner and original dispatch. The runtime handles a
+                // MessageFormat reached through its subclass or a mod interface, leaving
+                // unrelated formatters with the same descriptor completely untouched.
+                int pos = code.allocateLocal(TypeKind.REFERENCE);
+                int out = code.allocateLocal(TypeKind.REFERENCE);
+                code.astore(pos).astore(out).dup2().aload(out).aload(pos);
+                code.invokestatic(MOD_THREADS, "messageArguments", MethodTypeDesc.of(CD_Object,
+                        CD_Object, CD_Object, ClassDesc.of("java.lang.StringBuffer"), ClassDesc.of("java.text.FieldPosition")));
+                code.swap().pop();
+                if (i.typeSymbol().parameterType(0).equals(OBJECTS)) code.checkcast(OBJECTS);
+                code.aload(out).aload(pos);
             }
             case LOG -> {
                 ClassDesc builder = ClassDesc.of("java.lang.StringBuilder");
                 int out = code.allocateLocal(TypeKind.REFERENCE);
-                int staging = code.allocateLocal(TypeKind.REFERENCE);
+                int start = code.allocateLocal(TypeKind.INT);
                 code.dup().astore(out).dup2();
                 if (i.opcode() == Opcode.INVOKESPECIAL) code.ldc(i.owner().asSymbol());
                 else code.aconst_null();
-                code.invokestatic(MOD_THREADS, "logDestination",
-                        MethodTypeDesc.of(builder, CD_Object, builder, CD_Class));
-                code.dup().astore(staging).swap().pop();
+                code.invokestatic(MOD_THREADS, "startLog", MethodTypeDesc.of(CD_int, CD_Object, builder, CD_Class));
+                code.istore(start);
                 if (site.action == Action.PASS) code.with(i);
                 else {
                     if (site.kind == 0) nullGuard(code, i);
                     link(code, site, i.typeSymbol().insertParameterTypes(0, i.owner().asSymbol()));
                 }
-                code.aload(out).aload(staging).invokestatic(MOD_THREADS, "finishLog",
-                        MethodTypeDesc.of(CD_void, builder, builder));
+                code.aload(out).iload(start).invokestatic(MOD_THREADS, "finishLog",
+                        MethodTypeDesc.of(CD_void, builder, CD_int));
                 return;
             }
         }
