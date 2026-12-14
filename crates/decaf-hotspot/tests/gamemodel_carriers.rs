@@ -10304,11 +10304,13 @@ public class Stage0NameCount {
     public void onInitialize() {
         Codec<String> c = ExtraCodecs.idResolverCodec(Codec.STRING, x -> x, x -> {
             inCallback = Thread.currentThread().getName();
+            // Checked before the stack observation: the counted StackTraceElement[] refuses on
+            // its return here, so nothing after getStackTrace() runs.
+            if (!"main".equals(inCallback)) throw new IllegalStateException("stage0-name-beside-counted-trace: " + inCallback);
             Thread.currentThread().getStackTrace();
             return x;
         });
         c.encodeStart(JsonOps.INSTANCE, "a");
-        if (!"main".equals(inCallback)) throw new IllegalStateException("name beside counted trace: " + inCallback);
     }
 } // end"#,
     );
@@ -10320,10 +10322,19 @@ public class Stage0NameCount {
         "-Ddecaf.rewrite.cache=off",
         &stage0_count,
     );
-    assert_eq!(
-        hs_stage0_count["failed"],
-        serde_json::json!([]),
-        "Stage 0 name must stay \"main\" beside a counted Thread#getStackTrace: {hs_stage0_count}"
+    // The counted StackTraceElement[] refuses where it returns, so the entrypoint fails on that
+    // and on nothing else: the name check ahead of it passed.
+    let stage0_failed = hs_stage0_count["failed"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        stage0_failed.len() == 1
+            && stage0_failed[0]
+                .as_str()
+                .is_some_and(|f| f.contains("java/lang/Thread#getStackTrace")
+                    && !f.contains("stage0-name-beside-counted-trace")),
+        "Stage 0 name must stay \"main\" beside a counted Thread#getStackTrace, which alone fails: {hs_stage0_count}"
     );
     let stage0_counts = hotspot_counts(&hs_stage0_count);
     assert!(
