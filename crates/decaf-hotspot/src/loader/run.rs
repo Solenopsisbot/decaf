@@ -7,7 +7,11 @@ use decaf_hotspot::vm::Vm;
 use jni::objects::JValue;
 use serde_json::json;
 use std::{path::PathBuf, time::Instant};
-pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String> {
+pub(crate) fn run<'vm>(
+    args: &Args,
+    owner: &'vm mut Option<Vm>,
+    command_attachment: &mut Option<crate::vm::ThreadAttachment<'vm>>,
+) -> Result<serde_json::Value, String> {
     let t_all = Instant::now();
     let rss_start = rss();
     // lazyjars: the refusal counter is process-wide; this launch reports its own.
@@ -171,7 +175,9 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
 
     // 3. The natives, the mod class loader, on the JVM step 1 created.
     let (vm, rss_before_vm, create_ms, rss_after_vm) = vm.ok_or("no JVM")?;
-    let mut attachment = vm.attach().map_err(|e| e.to_string())?;
+    // Keep this guard in the dispatcher across every return, including
+    // errors, so the CLI can publish before a potentially blocked detach.
+    let attachment = command_attachment.insert(vm.attach().map_err(|e| e.to_string())?);
     // SAFETY: JNI references stay inside this command and the dispatcher owns the VM.
     let mut env = unsafe { attachment.raw_env() };
     // H6's natives. The bridge registers its own when the session opens.
@@ -395,7 +401,6 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
     // Stage 1 (B1', m5, m6): cooperative teardown and post-teardown durable ledger re-read so
     // any late post-close refusal or count lands in Session 1's report and never yields ran-clean.
     fold_late_events(&mut report, &bridge::session_late_events(session_id))?;
-    attachment.detach().map_err(|e| e.to_string())?;
     Ok(report)
 }
 
@@ -543,14 +548,14 @@ mod stale_surface_tests {
             ),
         ] {
             let mut owner = None;
-            let refused = run(&args(dir.path(), stale, false), &mut owner);
+            let refused = run(&args(dir.path(), stale, false), &mut owner, &mut None);
             let expected = format!("refused: stale {release} shim release 70d9b323f:");
             assert!(
                 refused.as_ref().is_err_and(|e| e.starts_with(&expected)),
                 "{refused:?}"
             );
             assert!(owner.is_none(), "a VM was created");
-            let census = run(&args(dir.path(), stale, true), &mut owner).unwrap();
+            let census = run(&args(dir.path(), stale, true), &mut owner, &mut None).unwrap();
             assert_eq!(census["verdict"], "refused", "{census}");
             assert_eq!(census["stage"], "shims", "{census}");
             assert!(

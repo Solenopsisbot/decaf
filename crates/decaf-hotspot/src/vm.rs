@@ -456,8 +456,9 @@ impl Drop for ThreadAttachment<'_> {
     }
 }
 
-// The high bit closes admission permanently. The rest count *all* registered
-// JNI callbacks, including refusal logging, shim queries and worker binding.
+// The high bit closes admission permanently. The rest count registered
+// JNI callbacks through native::boundary. Carriers.factsEpoch only reads
+// an atomic and holds no session state or JNI references.
 const NATIVES_CLOSED: usize = 1 << (usize::BITS - 1);
 static IN_FLIGHT_WORKER_NATIVES: AtomicUsize = AtomicUsize::new(0);
 

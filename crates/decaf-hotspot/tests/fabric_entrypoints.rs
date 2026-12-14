@@ -2614,3 +2614,116 @@ public class WorkerReport {
     // SAFETY: detached, no live workers.
     unsafe { vm.destroy() }.unwrap();
 }
+
+#[test]
+fn dispatch_monitor_cannot_hold_the_cli_report_hostage() {
+    let work = work("held-dispatch");
+    let rt = runtime(&work);
+    let entrypoints = include_str!("../java/decaf/rt/fabric/Entrypoints.java").replacen(
+        "        resetLaunchState();",
+        "        resetLaunchState();\n        decaf.rt.sandbox.HoldDispatch.run();",
+        1,
+    );
+    let helper = r#"package decaf.rt.sandbox;
+import java.nio.file.*;
+import java.util.concurrent.*;
+
+public class HoldDispatch {
+    public static void run() throws Exception {
+        System.setProperty("decaf.threads.test.hooks", "1");
+        Thread dispatch = Thread.currentThread();
+        if ("rename".equals(System.getenv("HOLD_MODE"))) ModThreads.setName(dispatch, "renamed");
+        var held = new CountDownLatch(1);
+        Path marker = Path.of(System.getenv("HOLD_MARKER"));
+        ModThreads.pushDispatchOrigin("holder", "main");
+        try {
+            ModThreads.startForTest(() -> {
+                synchronized (dispatch) {
+                    try {
+                        Files.writeString(marker, "held");
+                        held.countDown();
+                        Thread.sleep(7500);
+                        Files.writeString(marker, "watchdog");
+                    } catch (Exception e) { throw new AssertionError(e); }
+                }
+            }, "monitor-owner", "r/Report");
+            if (!held.await(2, TimeUnit.SECONDS)) throw new AssertionError("setup: dispatch not held");
+        } finally { ModThreads.popDispatchOrigin(); }
+    }
+}"#;
+    javac(
+        &["--release", "25", "-cp", rt.classes.to_str().unwrap()],
+        &[
+            write(&work.0.join("Entrypoints.java"), &entrypoints),
+            write(&work.0.join("HoldDispatch.java"), helper),
+        ],
+        &rt.classes,
+    );
+    let source = write(
+        &work.0.join("Report.java"),
+        "package r; public class Report { public static void run() {} }",
+    );
+    javac(&["--release", "25"], &[source], &rt.fixture);
+    let root = work.0.join("holder.jar");
+    fs::write(&root,jar(json!({"schemaVersion":1,"id":"holder","version":"1","entrypoints":{"main":["r.Report::run"]}}),
+        vec![("r/Report.class",class(&rt.fixture,"r/Report.class"))])).unwrap();
+    let mut failures = Vec::new();
+    for mode in ["unchanged", "rename"] {
+        let marker = work.0.join(mode);
+        let report_file = work.0.join("report.json");
+        let mut command = Command::new("timeout");
+        command
+            .args([
+                "-k",
+                "2s",
+                "17s",
+                env!("CARGO_BIN_EXE_decaf-hotspot"),
+                "run",
+                "--kind",
+                "main",
+                "--cp",
+            ])
+            .arg(&rt.classes)
+            .arg("--facts")
+            .arg(&rt.facts)
+            .arg(&root)
+            .env("TMPDIR", &rt.tmp)
+            .env("DECAF_SPIKE_FACTS", "1")
+            .env("HOLD_MODE", mode)
+            .env("HOLD_MARKER", &marker);
+        if mode == "rename" {
+            command.arg("--report-file").arg(&report_file);
+        }
+        let out = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let state =
+            fs::read_to_string(&marker).unwrap_or_else(|e| panic!("setup {mode}: {e}, {stderr}"));
+        let result = if mode == "rename" {
+            fs::read(&report_file).unwrap()
+        } else {
+            out.stdout
+        };
+        let report: Value = serde_json::from_slice(&result)
+            .unwrap_or_else(|e| panic!("report {mode}: {e}, {stderr}"));
+        assert_eq!(
+            report["unknown_host_calls"],
+            json!([["hotspot#mod thread outlived session()V", 1]]),
+            "{report}"
+        );
+        assert_eq!(report["verdict"], "ran-hollow");
+        eprintln!(
+            "dispatch {mode}: marker={state} exit={} stderr={stderr}",
+            out.status
+        );
+        if state != "held"
+            || out.status.code() != Some(124)
+            || !stderr.contains("JNI detach timed out")
+        {
+            failures.push(mode);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "dispatch watchdog or missing bounded detach failure: {failures:?}"
+    );
+}
