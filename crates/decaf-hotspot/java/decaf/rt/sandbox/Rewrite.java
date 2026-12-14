@@ -59,6 +59,10 @@ public final class Rewrite {
             MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType,
                     CD_String, CD_String, CD_String, CD_int, CD_int));
 
+    private static final DirectMethodHandleDesc LINK_FIELD = MethodHandleDesc.ofMethod(
+            DirectMethodHandleDesc.Kind.STATIC, BOUNDARY, "linkStaticField",
+            MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType, CD_Class));
+
     private static final ClassFile CLASS_FILE = ClassFile.of();
     private static final ConcurrentHashMap<String, Optional<Shape>> JDK_SHAPES = new ConcurrentHashMap<>();
 
@@ -130,7 +134,7 @@ public final class Rewrite {
     public boolean fastNeeds(CodeElement element) {
         if (placeholderUse(element)) return true;
         return switch (element) {
-            case FieldInstruction f -> consoleField(f) || deniedField(f) || countedLibraryField(f);
+            case FieldInstruction f -> consoleField(f) || deniedField(f) || guardedLibraryField(f);
             case TypeCheckInstruction t -> executorCast(t);
             case LoadConstantInstruction c -> unsafeConstant(c.constantValue())
                     || StandardSystemPropertyScan.constant(c.constantValue());
@@ -341,13 +345,9 @@ public final class Rewrite {
                         + ":" + f.type().stringValue());
                 return true;
             }
-            case FieldInstruction f when countedLibraryField(f) -> {
-                code.ldc(f.owner().asInternalName());
-                code.ldc(f.name().stringValue());
-                code.ldc(f.type().stringValue());
-                code.invokestatic(BOUNDARY, "countedField",
-                        MethodTypeDesc.of(CD_Object, CD_String, CD_String, CD_String));
-                code.checkcast(f.typeSymbol());
+            case FieldInstruction f when guardedLibraryField(f) -> {
+                code.invokedynamic(DynamicCallSiteDesc.of(LINK_FIELD, f.name().stringValue(),
+                        MethodTypeDesc.of(f.typeSymbol()), f.owner().asSymbol()));
                 return true;
             }
             case LoadConstantInstruction c when StandardSystemPropertyScan.constant(c.constantValue()) -> {
@@ -925,18 +925,12 @@ public final class Rewrite {
                         f.type().stringValue()) == Action.REFUSE;
     }
 
-    private static boolean countedLibraryField(FieldInstruction f) {
+    private static boolean guardedLibraryField(FieldInstruction f) {
         if (f.opcode() != Opcode.GETSTATIC) return false;
-        if (LibraryPolicy.nettySharedAllocatorField(f.name().stringValue(), f.type().stringValue())) return true;
-        String owner = f.owner().asInternalName();
-        return switch (owner) {
-            case "org/apache/commons/lang3/SystemUtils" -> LibraryPolicy.library(owner)
-                    && LibraryPolicy.isCountedSystemUtilsField(f.name().stringValue(), f.type().stringValue());
-            // calls-r4 ruling 1: every static field, intrinsic constants included (an intrinsic
-            // constant's getDeclaringClass().getEnumConstants() hands over the rest).
-            case LibraryPolicy.STANDARD_SYSTEM_PROPERTY -> LibraryPolicy.library(owner);
-            default -> false;
-        };
+        String name = f.name().stringValue();
+        String desc = f.type().stringValue();
+        return LibraryPolicy.countedStaticField(f.owner().asInternalName(), name, desc)
+                || LibraryPolicy.possibleInheritedField(name, desc);
     }
 
     private static boolean unsafeConstant(ConstantDesc value) {

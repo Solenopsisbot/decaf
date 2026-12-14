@@ -128,10 +128,16 @@ final class LibraryPolicy {
         // ClassUtils#getClass(String), log4j LoaderUtil#loadClass, Guava ClassPath$ClassInfo#load)
         // may resolve StandardSystemProperty by name: GUARD runs it and checks the result
         // (Boundary.exposesStandardSystemProperty).
-        if (action == Action.PASS && (type.endsWith(")Ljava/lang/Class;") || type.endsWith(")[Ljava/lang/Class;"))) {
+        if (action == Action.PASS && (type.endsWith(")Ljava/lang/Class;") || type.endsWith(")[Ljava/lang/Class;")
+                || bulkClassLookup(owner, name, type))) {
             return Action.GUARD;
         }
         return action;
+    }
+
+    static boolean bulkClassLookup(String owner, String name, String type) {
+        return owner.equals("org/apache/commons/lang3/ClassUtils") && name.equals("convertClassNamesToClasses")
+                && type.equals("(Ljava/util/List;)Ljava/util/List;");
     }
 
     private static Action familyAction(String owner, String name, String type) {
@@ -403,11 +409,29 @@ final class LibraryPolicy {
      * {@code lowmem}'s 512 MiB. Heap size is a launch choice ({@code Runtime#maxMemory} is
      * counted), so a read of a shared allocator counts: {@code ByteBufAllocator.DEFAULT}
      * (also reached as {@code AdaptiveByteBufAllocator.DEFAULT} or through any implementing
-     * class, so the match is by name and type, not owner; a mod's own field of that name and type
-     * over-counts), {@code PooledByteBufAllocator.DEFAULT}, and {@code ByteBufUtil.DEFAULT_ALLOCATOR}.
+     * class, so resolve the declaration before deciding), {@code PooledByteBufAllocator.DEFAULT}, and {@code ByteBufUtil.DEFAULT_ALLOCATOR}.
      * Their constructors are REFUSE in {@link LibraryMembers} already.
      */
-    static boolean nettySharedAllocatorField(String name, String desc) {
+    static boolean countedStaticField(String declaring, String name, String desc) {
+        return switch (declaring) {
+            case "org/apache/commons/lang3/SystemUtils" -> library(declaring) && isCountedSystemUtilsField(name, desc);
+            case STANDARD_SYSTEM_PROPERTY -> library(declaring);
+            case "io/netty/buffer/ByteBufAllocator", "io/netty/buffer/PooledByteBufAllocator",
+                    "io/netty/buffer/ByteBufUtil" -> library(declaring) && nettySharedAllocatorField(name, desc);
+            default -> false;
+        };
+    }
+
+    // A cheap filter for GETSTATIC. The public String fields in SystemUtils 3.20.0
+    // use these prefixes. The JVM resolves hiding and inheritance at linkage.
+    static boolean possibleInheritedField(String name, String desc) {
+        if (!desc.equals("Ljava/lang/String;")) return nettySharedAllocatorField(name, desc);
+        return (name.startsWith("USER_") || name.startsWith("JAVA_") || name.startsWith("OS_")
+                || name.startsWith("FILE_") || name.endsWith("_SEPARATOR") || name.equals("AWT_TOOLKIT"))
+                && isCountedSystemUtilsField(name, desc);
+    }
+
+    private static boolean nettySharedAllocatorField(String name, String desc) {
         return switch (name) {
             case "DEFAULT" -> desc.equals("Lio/netty/buffer/ByteBufAllocator;")
                     || desc.equals("Lio/netty/buffer/PooledByteBufAllocator;");

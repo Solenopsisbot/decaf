@@ -392,6 +392,28 @@ public final class Boundary {
         return pool;
     }
 
+    // Resolve the symbolic field with the caller's access rights and exact descriptor.
+    // A getter does not initialize the class. Keep the symbolic owner in the event.
+    public static CallSite linkStaticField(MethodHandles.Lookup caller, String name, MethodType type,
+            Class<?> owner) throws ReflectiveOperationException {
+        MethodHandle getter;
+        try {
+            getter = caller.findStaticGetter(owner, name, type.returnType());
+        } catch (NoSuchFieldException e) {
+            throw new NoSuchFieldError(e.getMessage());
+        } catch (IllegalAccessException e) {
+            throw new IllegalAccessError(e.getMessage());
+        }
+        String declaring = internal(caller.revealDirect(getter).getDeclaringClass());
+        String desc = type.returnType().descriptorString();
+        if (LibraryPolicy.countedStaticField(declaring, name, desc)) {
+            var count = MethodHandles.lookup().findStatic(Boundary.class, "countedField",
+                    MethodType.methodType(Object.class, String.class, String.class, String.class));
+            getter = MethodHandles.insertArguments(count, 0, internal(owner), name, desc).asType(type);
+        }
+        return new ConstantCallSite(getter);
+    }
+
     /**
      * calls-r3 review (P1): counts a rewritten {@code GETSTATIC} of a launch-dependent static
      * field on a parent-loaded library (e.g. {@code org.apache.commons.lang3.SystemUtils#USER_DIR}).
@@ -781,6 +803,16 @@ public final class Boundary {
                         // real Java never throws for a member that exists: a mod that caught it ran
                         // on a wrong answer.
                         throw Bridge.refuse(internal(target) + "#" + member + type);
+                    } else if ((name.equals("findStaticGetter") || name.equals("findStaticVarHandle")
+                            || name.equals("findStaticSetter")) && args[3] instanceof Class<?> fieldType
+                            && LibraryPolicy.possibleInheritedField(member, fieldType.descriptorString())) {
+                        // Check before VarHandle acquisition, which can initialize the class.
+                        var getter = lk.findStaticGetter(target, member, fieldType);
+                        String declaring = internal(lk.revealDirect(getter).getDeclaringClass());
+                        String desc = fieldType.descriptorString();
+                        if (LibraryPolicy.countedStaticField(declaring, member, desc)) {
+                            throw Bridge.refuse(declaring + "#" + member + desc);
+                        }
                     }
                 }
             } else if (isStatic && owner.equals("java/lang/reflect/Proxy") && name.equals("getInvocationHandler")) {
@@ -1012,6 +1044,13 @@ public final class Boundary {
             // library member returning Class) is GUARD; none may hand mod code Guava's
             // StandardSystemProperty, an array class of it, a constant or a MethodType naming it.
             if (exposesStandardSystemProperty(answer)) return counted(owner, name, desc, result);
+            // Commons Lang 3.20.0 builds a fresh list, with null for unresolved names.
+            // Never traverse arbitrary mod-supplied results.
+            if (isStatic && LibraryPolicy.bulkClassLookup(owner, name, desc) && answer instanceof List<?> classes) {
+                for (Object entry : classes) {
+                    if (exposesStandardSystemProperty(entry)) return counted(owner, name, desc, result);
+                }
+            }
             // A library receiver (e.g. Mixin's ILogger) can put Object.getClass on
             // the GUARD path. Apply the same stand-in mapping as Rewrite's PASS path
             // after checking the raw result, including for method references.
@@ -1454,18 +1493,8 @@ public final class Boundary {
                 return isAllowListedMixinField(ownerName, name, internal(field.getType()))
                         ? Action.PASS : Action.REFUSE;
             }
-            if (ownerName.equals("org/apache/commons/lang3/SystemUtils")
-                    && LibraryPolicy.library(ownerName)
-                    && LibraryPolicy.isCountedSystemUtilsField(name, field.getType().descriptorString())) {
-                return Action.COUNT;
-            }
-            // calls-r4 ruling 1: every field of Guava's StandardSystemProperty counts.
-            if (ownerName.equals(LibraryPolicy.STANDARD_SYSTEM_PROPERTY) && LibraryPolicy.library(ownerName)) {
-                return Action.COUNT;
-            }
-            // netty's shared allocators (LibraryPolicy.nettySharedAllocatorField).
-            if (LibraryPolicy.library(ownerName) && java.lang.reflect.Modifier.isStatic(field.getModifiers())
-                    && LibraryPolicy.nettySharedAllocatorField(name, field.getType().descriptorString())) {
+            if (Modifier.isStatic(field.getModifiers())
+                    && LibraryPolicy.countedStaticField(ownerName, name, field.getType().descriptorString())) {
                 return Action.COUNT;
             }
             if (!Policy.internal(ownerName) && !(owner == System.class && consoleField(name))) {

@@ -2160,6 +2160,51 @@ public final class LibPropsProbe {
     public static void lang3ClassUtilsGetClassCounted() throws Exception {
         kept = Arrays.toString(ClassUtils.getClass(SSP).getEnumConstants());
     }
+    public static void bulkOrdinary() {
+        var classes = ClassUtils.convertClassNamesToClasses(List.of("java.lang.String", "missing.NoSuchClass"));
+        check(classes.size() == 2 && classes.get(0) == String.class && classes.get(1) == null, "lookup slots");
+    }
+    public static void bulkEnum() {
+        var classes = ClassUtils.convertClassNamesToClasses(List.of("java.lang.String", SSP));
+        kept = Arrays.toString(classes.get(1).getEnumConstants());
+    }
+    public static void bulkEnumArray() {
+        var classes = ClassUtils.convertClassNamesToClasses(List.of("[L" + SSP + ";"));
+        kept = Arrays.toString(classes.get(0).getComponentType().getEnumConstants());
+    }
+    public static class Platform extends SystemUtils {}
+    public static class Hidden extends Platform { public static final String USER_DIR = new String("own"); }
+    public static class Own {
+        public static final ByteBufAllocator DEFAULT = io.netty.buffer.UnpooledByteBufAllocator.DEFAULT;
+    }
+    static void exactField(Class<?> owner, String name, Class<?> type, Object expected) throws Throwable {
+        var lookup = MethodHandles.lookup();
+        check(owner.getField(name).get(null) == expected, "reflect " + name);
+        check(lookup.findStaticGetter(owner, name, type).invoke() == expected, "getter " + name);
+        check(lookup.findStaticVarHandle(owner, name, type).get() == expected, "varhandle " + name);
+    }
+    public static void ordinaryFields() throws Throwable {
+        exactField(SystemUtils.class, "OS_ARCH", String.class, SystemUtils.OS_ARCH);
+        check(Hidden.USER_DIR.equals("own"), "hidden");
+        exactField(Hidden.class, "USER_DIR", String.class, Hidden.USER_DIR);
+    }
+    public static void ordinaryAllocator() throws Throwable {
+        check(Own.DEFAULT == io.netty.buffer.UnpooledByteBufAllocator.DEFAULT, "own");
+        exactField(Own.class, "DEFAULT", ByteBufAllocator.class, Own.DEFAULT);
+    }
+    public static void inheritedField() { kept = Platform.USER_DIR; }
+    public static void systemGetter() throws Throwable {
+        kept = MethodHandles.lookup().findStaticGetter(SystemUtils.class, "USER_DIR", String.class).invoke();
+    }
+    public static void systemVarHandle() throws Throwable {
+        kept = MethodHandles.lookup().findStaticVarHandle(Platform.class, "USER_DIR", String.class).get();
+    }
+    public static void allocatorGetter() throws Throwable {
+        kept = MethodHandles.lookup().findStaticGetter(ByteBufAllocator.class, "DEFAULT", ByteBufAllocator.class).invoke();
+    }
+    public static void allocatorVarHandle() throws Throwable {
+        kept = MethodHandles.lookup().findStaticVarHandle(AdaptiveByteBufAllocator.class, "DEFAULT", ByteBufAllocator.class).get();
+    }
     // calls-r4 phase 1: netty's shared allocators are sized from Runtime#maxMemory once per JVM
     // (maxFastWritableBytes below read 524288 on Decaf's default heap, 300000 under lowmem).
     public static void nettyDefaultAllocatorCounted() {
@@ -2264,6 +2309,48 @@ public final class SspHolder {
         fs::write(&path, probe_jar(meta, &[])).unwrap();
         path
     };
+
+    // Compare direct, reflective and handle acquisition. Collect all failures so a
+    // single revert identifies both clean leaks and over-counted ordinary fields.
+    let mut failures = Vec::new();
+    let bulk = "org/apache/commons/lang3/ClassUtils#convertClassNamesToClasses(Ljava/util/List;)Ljava/util/List;";
+    let directory = "org/apache/commons/lang3/SystemUtils#USER_DIRLjava/lang/String;";
+    let allocator = "io/netty/buffer/ByteBufAllocator#DEFAULTLio/netty/buffer/ByteBufAllocator;";
+    for (entry, count, refusal) in [
+        ("bulkOrdinary", "", ""),
+        ("ordinaryFields", "", ""),
+        ("ordinaryAllocator", "", ""),
+        ("bulkEnum", bulk, ""),
+        ("bulkEnumArray", bulk, ""),
+        (
+            "inheritedField",
+            "libprops/LibPropsProbe$Platform#USER_DIRLjava/lang/String;",
+            "",
+        ),
+        ("systemGetter", "", directory),
+        ("systemVarHandle", "", directory),
+        ("allocatorGetter", "", allocator),
+        ("allocatorVarHandle", "", allocator),
+    ] {
+        let report = launch(&inputs, "main", &[make_jar(entry)]);
+        let counts = counted(&report);
+        let valid = if !count.is_empty() {
+            report["verdict"] != "ran-clean" && counts == BTreeMap::from([(count.to_string(), 1)])
+        } else if !refusal.is_empty() {
+            report["verdict"] == "refused"
+                && counts.is_empty()
+                && report["bridge_refusals"].to_string().contains(refusal)
+        } else {
+            report["verdict"] == "ran-clean" && counts.is_empty()
+        };
+        if !valid {
+            failures.push(format!(
+                "{entry} {} {counts:?} {} {}",
+                report["verdict"], report["bridge_refusals"], report["reason"]
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 
     // 1. Positive (B1 + P1): intrinsic agreement + write-through visibility across Log4j & lang3.
     let ok_jar = make_jar("writeThroughAndIntrinsicMatch");
