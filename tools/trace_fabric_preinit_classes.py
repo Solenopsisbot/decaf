@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Realpack-r20: record which classes a real Fabric 26.3 server with Fabric API 0.168.0 has
-*initialized* (run `<clinit>` for) on its main thread before Fabric invokes the `main`
-entrypoints.
+*initialized* (run `<clinit>` for) on its main thread before the first monitored Fabric API
+entrypoint class initializes. This is a class-init boundary, not an invocation marker.
 
-Writes `crates/decaf-hotspot/data/fabric-api-preinit-26.3.txt`, which
-`tools/fabric_api_audit.py --preinit` reads: a class on the list has already been
-initialized when a Fabric API `onInitialize` runs, so that call never runs its static
-initializer, and the audit leaves the initializer out of the call's closure.
+The historical report reads `crates/decaf-hotspot/data/fabric-api-preinit-26.3.txt`.
+A new measurement requires separate review before changing that pin.
 
 Why it is measured, not derived
 -------------------------------
@@ -15,16 +13,16 @@ Fabric Loader 0.20.1 patches `net.minecraft.server.Main#main` to start mods just
 `Bootstrap.validate()` (`EntrypointPatch`: the static call before the `server.properties`
 constant). Bootstrap initializes the built-in registries and everything in them. A static
 analysis of Bootstrap over-approximates what it initializes; using that to *remove*
-initializers from an audited closure would be unsound. The measured list is exact for this
-boot, and a mod can only add initializations before the entrypoints, which leaves the list
-an under-approximation (the safe direction).
+initializers from an audited closure would be unsound. The list describes this particular
+boot. Another bootstrap can skip initializers or add
+receivers. The runtime event check does not depend on this trace.
 
 How it is measured
 ------------------
 The server runs under `-Xlog:class+init=info` with fabric-loader on the class path
 (`KnotServer`), the vanilla libraries, sponge-mixin and Fabric API as the only mod. The
-boundary is the first initialization of a Fabric API `main` entrypoint class: Fabric's
-`EntrypointStorage` builds every `main` entrypoint instance before calling any. Only the
+boundary is the first initialization of one of the 17 monitored candidates. Two
+executed entrypoint classes are outside this set. Only the
 `main` thread's initializations count; another thread's would be timing-dependent. The
 server then runs to `Done` and is stopped. It runs in a fresh directory, with networking
 unshared by the caller (`unshare -rn`).

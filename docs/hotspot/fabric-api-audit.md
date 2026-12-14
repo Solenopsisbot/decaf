@@ -13,10 +13,10 @@ The earlier estimate of 20 included Almanac and Better Combat, whose traces star
 and missed Traveler's Backpack. The [r20 results](scale.md#realpack-r20) keep the original
 20-mod group separate from this trace count.
 
-r20 audits those 17 members over the real code: Fabric API 0.168.0+26.3 and the Minecraft 26.3
-server. Each one is **file-inert** when the conditions below hold. When they hold, the call is
-still counted (Decaf still has no answer for what it did), but it does not set the epoch. When any
-condition fails, the call counts exactly as before.
+The original server analysis identified 17 candidates. The runtime now exempts at most
+**six** event registrations from setting the epoch. All 17 still count. A missed condition,
+including an incomplete bootstrap proof for the other eleven, takes the ordinary counted-call
+path. No audit outcome clears an existing epoch.
 
 **File-inert** means: no write, create, delete, rename or attribute change on any path a mod can
 see. Reads of jar or class-file bytes are allowed. Logging is not a file write in Decaf: slf4j and
@@ -27,13 +27,20 @@ The pieces:
 | What | Where |
 | --- | --- |
 | The analysis | `tools/fabric_api_audit.py` |
-| The measured pre-init class set | `tools/trace_fabric_preinit_classes.py` → `crates/decaf-hotspot/data/fabric-api-preinit-26.3.txt` (3057 classes) |
-| The data the runtime checks | `crates/decaf-hotspot/data/fabric-api-audit.json` (generated; members, closures, callback tier, pins, mod-scan rules) |
-| Every member's closure, flags and open sites | `docs/hotspot/fabric-api-audit-closures.md` (generated) |
+| Historical pre-init class set | `tools/trace_fabric_preinit_classes.py` → `crates/decaf-hotspot/data/fabric-api-preinit-26.3.txt` (3057 classes) |
+| Historical candidate data and runtime pins | `crates/decaf-hotspot/data/fabric-api-audit.json` (generated; members, closures, callback tier, pins, mod-scan rules) |
+| Historical closures, flags and open sites | `docs/hotspot/fabric-api-audit-closures.md` (generated) |
 | The runtime gate | `crates/decaf-hotspot/src/fabric_api_audit.rs`, `sandbox.rs` (`countAudited`), `Entrypoints.java`, `Models.propertyPresent`, `Configs.auditRow`, `MixinWeaver.auditRows` |
 | Tests | unit tests in `fabric_api_audit.rs`; the real launch `tests/fabric_api_audit.rs` (`#[ignore]`, `fabric_runes`'s inputs) |
 
-Regenerate the data and the closures report with:
+Check the event-only core on the pinned API without a server jar or pre-init trace.
+
+```
+python3 -I tools/fabric_api_audit.py --fabric-api fabric-api-0.168.0+26.3.jar \
+  --check-events crates/decaf-hotspot/data/fabric-api-audit.json
+```
+
+To reproduce the historical candidate data and report, use the original trace and inputs.
 
 ```
 python3 -I tools/fabric_api_audit.py --fabric-api fabric-api-0.168.0+26.3.jar \
@@ -46,47 +53,92 @@ python3 -I tools/fabric_api_audit.py --fabric-api fabric-api-0.168.0+26.3.jar \
 The server jar is the bundled `META-INF/versions/26.3/server-26.3.jar` (SHA-256 recorded in the
 data as `minecraft_server_sha256`).
 
-## The conditions
+## Runtime conditions
 
-Every one must hold, or the entry does not apply (`fabric_api_audit::decide`, checked in this
-order; the first failure is the reason `DECAF_FABRIC_API_AUDIT_LOG=1` prints on stderr).
+- **Canonical execution.** Only server `main`, alone or followed by `server`, can qualify.
+  The loader builds a table from the same six-column rows it gives Java. Each candidate needs
+  its audited provider, default adapter, binary name, class or explicit method form, and exact
+  definition. The declaration slot travels through `Entrypoints` and the trusted native.
+  The session consumes it once, including on a failed property or mixin check. A foreign
+  declaration has a different slot. A foreign main ends eligibility for later declarations.
+  Reordered or repeated stages, client roles and a second install in one session all veto.
+- **Selected bytes.** The outer `fabric-api` and each of the 38 universal modules must be
+  present once and match the SHA-256 pins. The seven client-only modules are excluded on this
+  side. The 45 nested metadata documents are checked against that split in the real-input
+  unit test. Every other selected jar must pass a scan of the same file handle that was hashed.
+  Before opening the loader, recheck the ordered paths and hashes for a potentially eligible
+  plan. This catches replacement between prepare and start. As elsewhere in the loader, the
+  host owns the files and keeps them immutable during resolution and execution. This check
+  does not make concurrent changes safe.
+- **Trusted runtime.** The resolver pins Loader 0.20.1, Minecraft 26.3 and the resolver ASM
+  jars. The launcher must supply the corresponding trusted parent class path. The audit checks
+  the declared shim facts digest `c7d02f8d…44cd` from the `fdcd7c055` Fabric release.
+  A facts header alone cannot authenticate the jar an embedder placed on that class path.
+- **Passive additional inputs.** The scan examines ZIP names and class-file `this_class`,
+  including every multi-release version, and rejects mismatches, unreadable input and any
+  definition under the Fabric, game or protected library prefixes. It retains the codec,
+  addon/listener and registry scan rules described below. Only class files, directories and
+  Fabric metadata are accepted. Even manifests, service providers, resource overrides,
+  custom metadata, mixin configs without applying rows, access changes, language adapters
+  and extra lifecycle keys can change boot assumptions or introduce alternate inputs.
+  This deliberately vetoes many ordinary packaged mods. Mixin rows must be known when a
+  config was selected. Any foreign row vetoes, including one outside the old closure sets.
+  The historical tier checks still provide specific diagnostics.
+- **Property history.** The launch host must report `fabric.event.dumpInvokers` absent.
+  The one Fabric mod loader, also used for plugins, must never have handed out its modeled
+  `System.getProperties()` table. That loader retains its table for its lifetime. Once it
+  exists, the audit cannot exclude a temporary set through an alias and a cached value in
+  `CombinedInvokerFactory`. No iteration over prior loaders or GC-dependent reset is needed.
+  A counted `System.setProperty`, `clearProperty` or `setProperties` vetoes the remainder of
+  the Rust session. The JVM's own properties do not represent the modeled launch.
 
-1. **Exact member.** Owner, name and descriptor match one of the 17 audited members.
-2. **Pinned inputs.** At plan time (`fabric_api_audit::pins`), every launch jar whose mod id is
-   `fabric-api` or one of the 45 audited modules hashes to the audited SHA-256. The outer jar is
-   `74a96ced…f94f`, and each nested module has its own entry. A launch without the outer
-   `fabric-api` jar fails this condition. At decision time, the shim facts' `# decaf-shims 1`
-   digest is the audited `c7d02f8d…44cd` (Fabric shim release `fdcd7c055`). The unit test
-   `pins_are_the_audited_inputs` fails if either pin changes. A new Fabric API version, or a new
-   shim release, needs a new audit. Re-auditing on `fdcd7c055` (it replaced `70d9b323f`, whose
-   digest `a38186c5…a436` the runtime now refuses as a stale surface) changed only this digest:
-   the members, the callback tier and the closures report are identical.
-3. **No dump property.** `fabric.event.dumpInvokers` is unset in the launch's own property
-   state at the moment of the call (`Models.propertyPresent`). That state is the host's launch
-   properties plus every `System.getProperties()` copy a mod loader handed out, because a mod can
-   change its copy without a counted call. The host JVM's own properties are not consulted. Also,
-   no `System#setProperty`, `#clearProperty` or `#setProperties` may have been counted earlier in
-   the session (`Session::note_counted`). The calls lane's `setProperty` overlay (calls-r3) will
-   replace that half with the overlay's state.
-4. **No mixin into the closure.** Java hands over one row per mixin that applies in the launch,
-   listed or plugin-added and kept or dropped (`Weaving.auditRows`). The rows are
-   `mod id, mixin, targets, method names`, where the names are those the injectors select plus
-   the methods the mixin declares. Fabric API's own modules are exempt, because the audit already
-   follows their injectors and the pins fix them. Any other row fails the condition when:
-   - it targets a class in the member's closure;
-   - it touches `hashCode`, `equals`, `toString` or `compareTo` anywhere (see "callback tier");
-   - it touches a method the callback tier reaches in its target;
-   - its targets are unreadable (`?`), or an injector's selector is not a plain name (`*`)
-     on a target the callback tier reaches.
+## Evidence independent of the pre-init trace
 
-   If the launch's mixins are unknown (the weaver did not start, or failed), the condition
-   fails.
-5. **No mod reaches an open site.** Every non-Fabric-API launch jar is scanned (`scan_mods`). A
-   class that declares `getStreamCodec()Lnet/minecraft/network/codec/StreamCodec;`, constructs a
-   network addon or a packet listener class, or calls `GlobalReceiverRegistry#startSession`
-   fails the condition. So does a class file the scan cannot read. See "Open sites" below.
+`--check-events` checks the outer and nested hashes, the 15 class-form constructors
+(only `Object.<init>` in their references) and the two static method forms. It starts each
+of the six class-form roots with its constructor and method. It assumes no Fabric class was
+already initialized and dispatches to all concrete Fabric subtypes, including receivers
+absent from the trace. It reports the external flags and virtual sites for review. The
+following counts include the constructors and additional static initializers.
 
-## Method
+| Eligible owner | Core methods |
+| --- | ---: |
+| ApiLookupImpl | 106 |
+| AttachmentEntrypoint | 112 |
+| DimensionModificationImpl | 106 |
+| InteractionEventsRouter | 102 |
+| LifecycleEventsImpl | 106 |
+| TranslationConventionLogWarnings | 113 |
+
+These roots create or read Fabric-owned events and register listeners. The event receivers
+are the array-backed implementations created by the pinned factories. Phase data comes
+from that implementation. The factories build invokers and the sort operates on phase
+nodes. The registration stores the listener without invoking it. The maps involved use
+phase identifiers and Fabric-owned objects, with no earlier foreign main or bootstrap hook
+to supply a receiver or callback. Loader 0.20.1's `invokeEntrypoints` gets each container's
+entry immediately before its consumer call. The permitted schema-1 declarations use the
+ordinary adapter. The extra cold initializers create the default phase, weak event set and
+single-thread executor. The executor's task and dump guard are discussed below.
+
+The only game calls found by this check are `Identifier.fromNamespaceAndPath` and
+`Identifier.toString`. In the dedicated server entry path the loader inserts main after
+`Bootstrap.bootStrap` and validation. Bootstrap reads `BuiltInRegistries.REGISTRY`.
+Its initialization reads `Registries.ROOT_REGISTRY_NAME`, whose initialization calls
+`Identifier.withDefaultNamespace`. Thus `Identifier` is initialized on the path to main,
+independent of trace completeness. Its phase construction, validation, equality, ordering,
+hashing and string conversion are value operations. This reasoning assumes the pinned
+server and its own pinned transformations. The gate excludes foreign bootstrap changes.
+The external JDK, Guava and logging calls still require manual review. This is a scoped
+effect argument, not a general proof for arbitrary callbacks, class paths or other boots.
+
+## Historical analysis of all 17 candidates
+
+The rest of the method and original member table describe the r20 report. Its 3,057 names
+come from a JDK 27 server boot. The boundary was initialization of the first of 17 monitored
+classes, before the first observed candidate, and omitted two executed mains. It does not
+measure a JDK 25 invocation boundary. A changed bootstrap may skip initializers or introduce
+new live classes. The original receiver set and callback flags cannot establish eligibility
+for the remaining eleven. Reproduction checks the trace, API and server digests.
 
 `tools/fabric_api_audit.py` is a whole-program reachability analysis over class files: Fabric
 API's 45 nested modules and the Minecraft server's `net/minecraft` and `com/mojang` classes. The
@@ -103,7 +155,7 @@ properties, reflection, method handles, executors, functional interfaces).
   `-Xlog:class+init` and records every class initialized on the main thread before the first
   audited entrypoint class: 3057 classes, identical on two runs. Hidden and generated classes are
   left out. Those classes' `<clinit>`s already ran, so the closure does not include them. Their
-  objects are live, so they count as instantiated.
+  classes were treated as potentially instantiated for that report.
 - **Lambdas.** An `invokedynamic` lambda is matched to calls of its interface method name, or to
   the library interface it is handed to.
 - **Fabric API's mixins.** A mixin's members merge into its targets. An injector handler is
@@ -113,13 +165,13 @@ properties, reflection, method handles, executors, functional interfaces).
 - **Two tiers.** The **core** tier is what the member's own code reaches. The **callback** tier
   is everything the JDK may call back on any instantiated object: `hashCode`, `equals`,
   `toString`, `compareTo` (a `HashMap` key, a string concatenation). The callback tier is huge
-  (2716 methods over 962 classes, the union over all members) because it includes every record
-  and enum Minecraft has made by then. Its file calls are reads only: `ModNioPackResources`
+  (962 classes in the union). The runtime JSON stores method names, so it cannot establish
+  a descriptor count. The report classified its file calls as reads only, including `ModNioPackResources`
   namespaces and the `LanguageMixin` resource reads, reached through `Enchantment#toString` →
-  `Language.loadDefault`. That chain is absurd, but it is reads in any case. Condition 4 keeps
+  `Language.loadDefault`. The historical mixin check keeps
   mods out of both tiers. A mod mixin that adds or injects into any of the four callback names
   fails it, whatever it targets.
-- **The closure class set** (what condition 4 checks) has three parts: the classes whose code
+- **The closure class set** in the historical report has three parts: the classes whose code
   the core runs; the receiver classes of its dispatches; and the owners of the static fields the
   core reads (`getstatic`). Field-only access to an instance field does not add a class.
 
@@ -127,7 +179,7 @@ properties, reflection, method handles, executors, functional interfaces).
 
 Across all 17 core closures and the whole callback tier, the only mutating file calls are
 `Files.createDirectories` and `Files.write` in `CombinedInvokerFactory#dump([BLjava/lang/String;)V`
-(fabric-api-base). Every member reaches it, through event registration
+(fabric-api-base). Thirteen historical cores reach it through event registration
 (`ArrayBackedEvent#register` → `update` → `scheduleUpgrade` → executor task
 `lambda$scheduleUpgrade$0` → `CombinedInvokerFactory#generateUnrolled`, and the loop class in
 `generateLoopClass`).
@@ -162,7 +214,7 @@ generateLoopClass()…LoopClass;
   35: putstatic     DUMP_DIR:Ljava/nio/file/Path;
 ```
 
-So with the property unset, `dump` never runs: condition 3. `dump` itself is the only method that
+With the property absent throughout initialization the guards skip `dump`. `dump` itself is the only method that
 reads `DUMP_DIR` without the guard (`dump@0`), and it has no other callers.
 
 **The invoker-rebuild executor.** `ArrayBackedEvent.UPGRADES` is a daemon `ExecutorService` set
@@ -175,9 +227,9 @@ in `ArrayBackedEvent.<clinit>`. Its only task is `lambda$scheduleUpgrade$0([Ljav
 3. installs the result under the event's lock.
 
 Its file behaviour is exactly `generateUnrolled`'s: inert without the property. The audit keeps
-it in the core tier, so the task is covered by condition 4 as well.
+it in the core tier, including the task in the historical mixin checks.
 
-## The two gaps the go-ahead named
+## Historical open-site checks
 
 **`ListenableRegistry#fabric_getAddObjectEvent`** (reached from
 `RegistryEntryAddedCallback.event`, in `menu/Networking`). `ListenableRegistry` is an interface
@@ -185,7 +237,7 @@ that Fabric API's `MappedRegistryMixin` implements on `MappedRegistry`. The audi
 mixin into its target, so the call resolves to the mixin's plain getter of the
 `fabric_addObjectEvent` field, which `MappedRegistryMixin`'s `<init>` merge creates with
 `EventFactory.createArrayBacked`. Resolved: it is inside the closure, and `MappedRegistry` is a
-closure class, so a mod mixin into it fails condition 4.
+closure class, so a mod mixin into it fails the historical mixin check.
 
 **`AbstractNetworkAddon#registerChannel`** (reached from
 `GlobalReceiverRegistry#handleRegistration`, in every member that registers a global receiver).
@@ -195,8 +247,8 @@ constructed only in Fabric API's packet-listener mixins: the constructors of van
 `ServerGamePacketListenerImpl`, `ServerConfigurationPacketListenerImpl`,
 `ServerLoginPacketListenerImpl` and the client listeners. None of those exist before the server
 does, so at entrypoint time the set is empty and the loop body does not run. A mod could break
-that by constructing a listener or an addon, or by calling `startSession`. Condition 5 scans for
-those (`mod_scan.constructs`, `mod_scan.calls`). Resolved under condition 5.
+that by constructing a listener or an addon, or by calling `startSession`. The scan checks
+those (`mod_scan.constructs`, `mod_scan.calls`). Resolved under the mod scan.
 
 ## Open sites
 
@@ -209,7 +261,7 @@ set, so each site where a mod object could be the receiver was checked by hand:
 - `menu/Networking#onInitialize` iterates `BuiltInRegistries.MENU` and calls
   `ExtendedMenuType#getStreamCodec()` on each entry that is an `ExtendedMenuType`. That entry
   can be a mod's, registered by an earlier entrypoint, and `getStreamCodec` is not final.
-  Condition 5 fails the launch if any mod class declares `getStreamCodec()` with that
+  The scan vetoes the exemption if any mod class declares `getStreamCodec()` with that
   descriptor.
 - `MappedRegistry#getKey` uses `byValue`, an `IdentityHashMap`, so it calls no `hashCode` or
   `equals` on a mod's object. `iterator()` maps `Holder$Reference#value`, which is a plain field
@@ -221,30 +273,31 @@ set, so each site where a mod object could be the receiver was checked by hand:
 
 ## The members
 
-All 17 share the event machinery above (`EventFactory`, `ArrayBackedEvent`, `StableInvoker`,
+Thirteen historical cores include the invoker machinery above (`EventFactory`, `ArrayBackedEvent`, `StableInvoker`,
 `CombinedInvokerFactory`, `NodeSorting`). Its flags are the reflection and `MethodHandle` calls
 of invoker generation, `Array.newInstance`, `ExecutorService#execute` (the upgrade task), the
-`DUMP_DIR` read of `System.getProperty`, and the guarded `dump`. The table lists what each member
-adds. "Core" is the number of core methods; "classes" is the size of the class set condition 4
-checks. Every member's full core method list, flags and open sites are in
+`DUMP_DIR` read of `System.getProperty`, and the guarded `dump`. `NetworkingImpl`, `CustomIngredientInit`,
+`ResourceConditionsImpl` and `TagInit` do not include `CombinedInvokerFactory` in their historical core. The table records the
+original decisions under the old bootstrap assumptions. "Core" counts methods and
+"classes" counts the classes used for historical mixin checks. Every member's full core method list, flags and open sites are in
 `fabric-api-audit-closures.md`.
 
-| Member | Module | Core | Classes | Beyond the event machinery | Why inert |
+| Member | Module | Core | Classes | Beyond the event machinery | Historical assessment |
 | --- | --- | --- | --- | --- | --- |
 | `attachment/AttachmentEntrypoint#onInitialize` | data-attachment-api-v1 | 105 | 20 | `ServerPlayerEvents`/`ServerLivingEntityEvents`/`ServerEntityLevelChangeEvents` `<clinit>`s, registers listeners | events only |
-| `attachment/sync/AttachmentSync#onInitialize` | data-attachment-api-v1 | 179 | 109 | `AttachmentChange.<clinit>` reads a property (`System.getProperty`, read only); `PayloadTypeRegistry#register`/`registerLarge`; global receivers (`GlobalReceiverRegistry`, gap 2) | payload and receiver registration is in-memory maps; gap 2 closed by condition 5 |
+| `attachment/sync/AttachmentSync#onInitialize` | data-attachment-api-v1 | 179 | 109 | `AttachmentChange.<clinit>` reads a property (`System.getProperty`, read only); `PayloadTypeRegistry#register`/`registerLarge`; global receivers (`GlobalReceiverRegistry`, gap 2) | payload and receiver registration is in-memory maps; gap 2 closed by the mod scan |
 | `dimension/DimensionModificationImpl#onInitialize` | dimensions-v1 | 99 | 18 | registers one listener | events only |
 | `event/interaction/InteractionEventsRouter#onInitialize` | events-interaction-v0 | 95 | 19 | registers listeners | events only |
 | `event/lifecycle/LifecycleEventsImpl#onInitialize` | lifecycle-events-v1 | 99 | 19 | registers listeners | events only |
 | `lookup/ApiLookupImpl#onInitialize` | api-lookup-api-v1 | 99 | 18 | registers one listener | events only |
-| `menu/Networking#onInitialize` | menu-api-v1 | 98 | 96 | `PayloadTypeRegistry#register`; iterates `BuiltInRegistries.MENU`; `ExtendedMenuType#getStreamCodec`; `RegistryEntryAddedCallback.event` → `ListenableRegistry` (gap 1) | registry reads and in-memory registration; mod `getStreamCodec` closed by condition 5; gap 1 resolved |
-| `networking/CommonPacketsImpl#init` | networking-api-v1 | 149 | 100 | `CommonRegisterPayload`/`CommonVersionPayload` codecs; payload and receiver registration (gap 2) | codec construction and maps; gap 2 closed by condition 5 |
+| `menu/Networking#onInitialize` | menu-api-v1 | 98 | 96 | `PayloadTypeRegistry#register`; iterates `BuiltInRegistries.MENU`; `ExtendedMenuType#getStreamCodec`; `RegistryEntryAddedCallback.event` → `ListenableRegistry` (gap 1) | registry reads and in-memory registration; mod `getStreamCodec` closed by the mod scan; gap 1 resolved |
+| `networking/CommonPacketsImpl#init` | networking-api-v1 | 149 | 100 | `CommonRegisterPayload`/`CommonVersionPayload` codecs; payload and receiver registration (gap 2) | codec construction and maps; gap 2 closed by the mod scan |
 | `networking/NetworkingImpl#init` | networking-api-v1 | 39 | 78 | `PayloadTypeRegistry#register` | maps only |
 | `particle/ExtendedBlockParticleOptionSync#onInitialize` | particles-v1 | 127 | 94 | payload registration, one listener | maps and events |
 | `recipe/ingredient/CustomIngredientInit#onInitialize` | recipe-api-v1 | 57 | 85 | builds the built-in ingredient serializers' `MapCodec`s/`StreamCodec`s; `CustomIngredientImpl#registerSerializer` | codec construction, one map |
-| `recipe/ingredient/CustomIngredientSync#onInitialize` | recipe-api-v1 | 153 | 100 | payload and receiver registration (gap 2), listeners | maps and events; gap 2 closed by condition 5 |
-| `recipe/sync/RecipeSyncImpl#onInitialize` | recipe-api-v1 | 171 | 100 | `ClientboundRecipeSyncPayload` codec, `registerLarge`, phase ordering, receivers (gap 2) | maps and events; gap 2 closed by condition 5 |
-| `registry/sync/FabricRegistryInit#onInitialize` | registry-sync-v0 | 158 | 108 | `RegistryAttributeHolder#addAttribute` on built-in registries; registry-sync payloads; receivers (gap 2) | in-memory attribute sets; gap 2 closed by condition 5 |
+| `recipe/ingredient/CustomIngredientSync#onInitialize` | recipe-api-v1 | 153 | 100 | payload and receiver registration (gap 2), listeners | maps and events; gap 2 closed by the mod scan |
+| `recipe/sync/RecipeSyncImpl#onInitialize` | recipe-api-v1 | 171 | 100 | `ClientboundRecipeSyncPayload` codec, `registerLarge`, phase ordering, receivers (gap 2) | maps and events; gap 2 closed by the mod scan |
+| `registry/sync/FabricRegistryInit#onInitialize` | registry-sync-v0 | 158 | 108 | `RegistryAttributeHolder#addAttribute` on built-in registries; registry-sync payloads; receivers (gap 2) | in-memory attribute sets; gap 2 closed by the mod scan |
 | `resource/conditions/ResourceConditionsImpl#onInitialize` | resource-conditions-api-v1 | 67 | 21 | `ResourceConditions#register` of the built-in condition types (codecs, `Optionull#mapOrElse`) | codec construction, one map |
 | `tag/TagInit#onInitialize` | tag-api-v1 | 31 | 11 | `ResourceLoader#registerReloadListener` | records the listener; it runs at reload, not here |
 | `tag/convention/v2/TranslationConventionLogWarnings#onInitialize` | convention-tags-v2 | 106 | 19 | `System.getProperty("fabric-tag-conventions-v2.missingTagTranslationWarning", …)` (read), one listener | property read and events |
@@ -259,12 +312,33 @@ The core tiers' flagged JDK calls, all members together, are:
 - `Path.of`/`Path#resolve`, which are path arithmetic;
 - the guarded `Files.createDirectories`/`Files.write` in `dump`.
 
-## What it does to the epoch
+## Regression tests and interpretation
 
-The audit can prevent a specific count from setting the epoch. It never clears an earlier
-epoch. A later call can still mark file state unknown. The real-launch test checks that
-all 17 members count and that none of them sets the baseline epoch. It does not require
-a particular later setter.
+Run from `crates/decaf-hotspot` with the runtime compiled, the pinned resolver class path,
+`DECAF_FABRIC_API_JAR`, `DECAF_MODMETA_SHIMS` and `DECAF_FABRIC_CP` set as for the real
+launch. Explicit ignored tests fail on missing inputs.
+
+```
+unshare -rn env -u RUSTC_WRAPPER cargo test --offline --lib fabric_api_audit -- --include-ignored
+unshare -rn env -u RUSTC_WRAPPER cargo test --offline --test fabric_api_audit -- --ignored --test-threads=1
+```
+
+The baseline checks all 17 counts and exactly eleven vetoes. An early probe sorts between
+lookup and biome. It asserts the answer for an absent file and zero file counts, before
+the next independent setter. A counted System writer supplies a prior-unknown control.
+Separate cases cover a duplicate class, a second declaration, a server method declaration,
+repeated stages, a client and server without the weaver, a plugin with no applying mixins,
+a targeting mixin, escape alone, set, set then remove via an alias, and repacking the outer
+jar. The property probe asks for class loading. A parent shim need not initialize the real
+factory. The test establishes conservative history handling and makes no dump-write claim.
+The embedder fixture retains old loaders across alternating plain launches, with one woven
+launch per JVM, and replaces a prepared root in an independent process.
+
+The ordinary test expects `DynamicRegistries.register` first on the full baseline. When
+testing without the Mojang libraries, set `DECAF_AUDIT_MINIMAL_CP=1` explicitly. This
+requires the separate `Identifier.CODEC` first event and the two known failures in biome
+and mod protocol (missing codec answer and Brigadier). It cannot establish a full-library
+launch. In either setting standalone r20 requires lookup first in the property case.
 
 On `7e7bd8fe1` the codec model covers `ExtraCodecs#idResolverCodec`, the previous suspect
 in `BiomeModifiersImpl`. The first recorded transition in 14 of the 29 standalone traces
@@ -285,7 +359,8 @@ cases and checked that all 17 property-case entries counted with the epoch. Its
 Keep the earlier property count. When integrating, assert that exact first event on the
 combined tree and rerun through the repacked-jar case. Standalone r20 retains its own
 assertions. The integrated property check must require a known-unset overlay value as
-well as the host-model check. A set or unknown value prevents the exemption.
+well as the host-model check and trustworthy history. Preserve the counted writer backstop.
+A current UNSET cannot rule out an earlier set or untracked table escape.
 
 In the combined scan, 20 of 37 file cases first recorded the same
 `DynamicRegistries#register` call (12 failed contributions and 8 with counts only).
@@ -295,19 +370,3 @@ uses the registry and codec, which callbacks can run and whether any can change 
 The first transition in a process can occur before the loader restores the file state
 after config-plugin analysis. It does not by itself prove what caused a later file stop.
 The full 198-mod launch stops during Mixin selection, before this audit runs.
-
-## Residual assumptions
-
-- **Fabric API's own mixins are the audited ones.** The exemption in condition 4 rests on the
-  pins in condition 2.
-- **Mods are not in the instantiated set.** Mod objects reach the core only at the open sites
-  above, which were checked by hand. A new open site means a new audit, which a new Fabric API
-  version forces anyway.
-- **The property is checked at the call.** `CombinedInvokerFactory.<clinit>` reads it once. A
-  mod could set it through its `getProperties()` copy, let something initialize
-  `CombinedInvokerFactory`, and remove it again through the same copy (`Properties#remove`, which
-  is not counted) before the entrypoint. Decaf would then see it unset. On a real launch
-  `CombinedInvokerFactory` would then dump invokers, but only when an event with that
-  factory gets its handlers upgraded. The calls-r3 overlay can record "ever set" and close this.
-- **The pre-init set is measured, not derived.** It is pinned to the jars in its header
-  (`fabric-api-preinit-26.3.txt`). A different Minecraft or Loader version needs a new trace.

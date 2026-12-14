@@ -428,25 +428,28 @@ final class Models {
     }
 
     /**
-     * Realpack-r20: whether system property {@code key} is set in the launch's property state:
-     * the host's launch properties, or the copy any mod loader's {@code System.getProperties()}
-     * handed out (a mod can change that copy without a counted call). The host JVM's own
-     * properties are not the launch's.
+     * True unless the dump key is known to have stayed absent. Fabric uses a single
+     * mod loader per launch, including config plugins. Its table is allocated only by
+     * getProperties and never detached. Once exposed, an alias could have set the key
+     * while a static initializer cached it, then removed it before this check.
      */
     static boolean propertyPresent(String key) {
         Object host = Boundary.model("java/lang/System", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;",
                 new String[] {key});
-        if (host != null) return true;
-        List<SystemValues> systems;
+        return host != null || propertiesEscaped();
+    }
+
+    private static boolean propertiesEscaped() {
+        ClassLoader loader = decaf.rt.Driver.loader;
+        if (loader == null) return true;
+        SystemValues system;
         synchronized (SYSTEM) {
-            systems = new java.util.ArrayList<>(SYSTEM.values());
+            system = SYSTEM.get(loader);
         }
-        for (SystemValues system : systems) {
-            synchronized (system) {
-                if (system.properties != null && system.properties.containsKey(key)) return true;
-            }
+        if (system == null) return false;
+        synchronized (system) {
+            return system.properties != null;
         }
-        return false;
     }
 
     private static Object system(ClassLoader loader, String owner, String name, String desc, Object[] args) {

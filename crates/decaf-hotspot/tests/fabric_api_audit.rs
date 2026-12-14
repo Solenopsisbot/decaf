@@ -1,25 +1,5 @@
-//! Realpack-r20 (`src/fabric_api_audit.rs`, docs/hotspot/fabric-api-audit.md): the audited Fabric
-//! API entrypoints in a real launch. Each launch holds the pinned Fabric API 0.168.0+26.3 jar and
-//! one small fixture mod, and asks two things of it: which audited members were counted with the
-//! file epoch (`DECAF_FABRIC_API_AUDIT_LOG`, one stderr line per member and reason), and which
-//! counted call set the epoch first (`DECAF_EPOCH_TRACE`, the first member only).
-//!
-//! The inputs are `fabric_runes`'s: DECAF_FABRIC_API_JAR (`tools/fabric_api.py fetch DIR`),
-//! DECAF_MODMETA_SHIMS (the pinned shim release: `shims.jar` and its `facts.txt`) and
-//! DECAF_FABRIC_CP (runtime classes and real libraries, Mixin among them). Without them the test
-//! says so and passes, as `fabric_runes` does.
-//!
-//! The fixtures:
-//! - `baseline`: a mod with a main entrypoint and nothing else. Every condition holds, so no
-//!   audited member sets the epoch (the first epoch comes from a Fabric API entrypoint Decaf
-//!   runs, `BiomeModifiersImpl`; see the test).
-//! - `mixin`: the same mod with a mixin into `ApiLookupImpl`, a class in `ApiLookupImpl#onInitialize`'s
-//!   closure. That member counts with the epoch; it is the first epoch in the launch.
-//! - `property`: a mixin config plugin puts `fabric.event.dumpInvokers` into
-//!   `System.getProperties()` before any entrypoint, without a counted call. Every member counts
-//!   with the epoch, because the dump path writes files.
-//! - `version`: the baseline mod with a repacked Fabric API jar, the same classes under another
-//!   SHA-256. Every member counts with the epoch.
+//! Standalone r20 regression tests. Explicit --ignored runs require the pinned inputs.
+//! Keep the calls-overlay first-event expectation separate when integrating that branch.
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Cursor, Read, Write};
@@ -48,16 +28,12 @@ const AUDITED: [&str; 17] = [
     "net.fabricmc.fabric.impl.tag.convention.v2.TranslationConventionLogWarnings#onInitialize",
 ];
 
-/// The fixture mod's own file call, after every Fabric API entrypoint (it depends on
-/// `fabric-api`): answered from the file model before the epoch, counted after it.
+/// Answered from the file model before the epoch, counted after it.
 const PROBE: &str = "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z";
 
-struct Work(PathBuf);
-impl Drop for Work {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+const LOOKUP: &str = "net/fabricmc/fabric/impl/lookup/ApiLookupImpl#onInitialize()V Other";
+const REGISTRY: &str = "net/fabricmc/fabric/api/event/registry/DynamicRegistries#register(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Codec;)V Other";
+const EARLY: &str = "fabric-api-probe"; // after fabric-api-lookup-api-v1, before fabric-biome-api-v1
 
 struct Inputs {
     api: PathBuf,
@@ -66,14 +42,21 @@ struct Inputs {
     cp: String,
 }
 
-fn inputs() -> Option<Inputs> {
-    let (Some(api), Some(cp)) = (
-        std::env::var_os("DECAF_FABRIC_API_JAR"),
-        std::env::var("DECAF_FABRIC_CP").ok(),
-    ) else {
-        eprintln!("skipped: DECAF_FABRIC_API_JAR and DECAF_FABRIC_CP are unset");
-        return None;
-    };
+fn minimal() -> bool {
+    std::env::var("DECAF_AUDIT_MINIMAL_CP").as_deref() == Ok("1")
+}
+
+fn independent_setter() -> &'static str {
+    if minimal() {
+        "net/minecraft/resources/Identifier#CODECLcom/mojang/serialization/Codec; Other"
+    } else {
+        REGISTRY
+    }
+}
+
+fn inputs() -> Inputs {
+    let api = std::env::var_os("DECAF_FABRIC_API_JAR").expect("set DECAF_FABRIC_API_JAR");
+    let cp = std::env::var("DECAF_FABRIC_CP").expect("set DECAF_FABRIC_CP");
     let shims = PathBuf::from(
         std::env::var_os("DECAF_MODMETA_SHIMS")
             .expect("DECAF_FABRIC_API_JAR is set but DECAF_MODMETA_SHIMS is not"),
@@ -108,11 +91,11 @@ fn inputs() -> Option<Inputs> {
         cp.split(':').any(|entry| entry == release_jar),
         "the build's class path has no shims-fabric.jar to swap: {cp}"
     );
-    Some(Inputs {
+    Inputs {
         api: api.into(),
         facts,
         cp,
-    })
+    }
 }
 
 fn write(path: &Path, text: &str) -> PathBuf {
@@ -145,30 +128,85 @@ fn zip(files: Vec<(String, Vec<u8>)>) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
-/// The fixture mod `r20fixture`: a main entrypoint that probes a file, plus the mixin config
-/// `mixins` (`None`: no config).
-fn fixture_mod(work: &Path, classes: &Path, name: &str, mixins: Option<&str>) -> PathBuf {
+fn fixture_mod(
+    work: &Path,
+    inputs: &Inputs,
+    id: &str,
+    plugin: Option<&str>,
+    extra: Option<(&str, &str)>,
+    entries: Value,
+) -> PathBuf {
     let mut meta = json!({
-        "schemaVersion": 1, "id": "r20fixture", "version": "1",
-        "depends": {"fabric-api": "*"},
-        "entrypoints": {"main": ["fx.Main"]},
+        "schemaVersion": 1, "id": id, "version": "1", "depends": {"fabric-api": "*"},
+        "entrypoints": entries,
     });
+    let src = work.join("src");
+    let mut sources = vec![write(
+        &src.join("fx/Main.java"),
+        r#"package fx;
+public final class Main implements net.fabricmc.api.ModInitializer {
+    public void onInitialize() {
+        if (java.nio.file.Files.exists(java.nio.file.Path.of("config", "r20fixture.json")))
+            throw new AssertionError("absent config exists");
+    }
+}"#,
+    )];
     let mut files = Vec::new();
-    for entry in walk(classes) {
+    if let Some((file, text)) = extra {
+        sources.push(write(&src.join(file), text));
+    }
+    if let Some(body) = plugin {
+        meta["mixins"] = json!(["fx.mixins.json"]);
+        let config = if body == "mixin" {
+            sources.push(write(&src.join("fx/mixin/LookupMixin.java"), r#"package fx.mixin;
+@org.spongepowered.asm.mixin.Mixin(targets = "net.fabricmc.fabric.impl.lookup.ApiLookupImpl", remap = false)
+public abstract class LookupMixin {}"#));
+            json!({"mixins":["LookupMixin"]})
+        } else {
+            sources.push(write(
+                &src.join("fx/mixin/DumpPlugin.java"),
+                &r#"package fx.mixin;
+import java.util.List;
+import java.util.Set;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
+import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
+public final class DumpPlugin implements IMixinConfigPlugin {
+    public void onLoad(String mixinPackage) { BODY }
+    public String getRefMapperConfig() { return null; }
+    public boolean shouldApplyMixin(String target, String mixin) { return true; }
+    public void acceptTargets(Set<String> mine, Set<String> others) {}
+    public List<String> getMixins() { return null; }
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
+}"#
+                .replace("BODY", body),
+            ));
+            json!({"plugin":"fx.mixin.DumpPlugin","mixins":[]})
+        };
+        let mut config = config;
+        config["required"] = json!(true);
+        config["package"] = json!("fx.mixin");
+        config["compatibilityLevel"] = json!("JAVA_21");
+        files.push(("fx.mixins.json".into(), config.to_string().into_bytes()));
+    }
+    let classes = work.join("classes");
+    javac(
+        &format!("{}:{}", inputs.cp, inputs.api.display()),
+        &sources,
+        &classes,
+    );
+    for entry in walk(&classes) {
         let rel = entry
-            .strip_prefix(classes)
+            .strip_prefix(&classes)
             .unwrap()
             .to_str()
             .unwrap()
             .to_owned();
         files.push((rel, fs::read(&entry).unwrap()));
     }
-    if let Some(config) = mixins {
-        meta["mixins"] = json!(["r20fixture.mixins.json"]);
-        files.push(("r20fixture.mixins.json".into(), config.as_bytes().to_vec()));
-    }
     files.push(("fabric.mod.json".into(), meta.to_string().into_bytes()));
-    let path = work.join(name);
+    let path = work.join("fixture.jar");
     fs::write(&path, zip(files)).unwrap();
     path
 }
@@ -195,7 +233,7 @@ struct Launch {
     first_epoch: Option<String>,
 }
 
-fn launch(inputs: &Inputs, work: &Path, label: &str, api: &Path, jar: &Path) -> Launch {
+fn launch(inputs: &Inputs, work: &Path, label: &str, api: &Path, jar: &Path, kind: &str) -> Launch {
     let trace = work.join(format!("epoch-{label}.txt"));
     let game = work.join(format!("game-{label}"));
     fs::create_dir_all(&game).unwrap();
@@ -203,7 +241,7 @@ fn launch(inputs: &Inputs, work: &Path, label: &str, api: &Path, jar: &Path) -> 
         .current_dir(&game)
         .env("DECAF_FABRIC_API_AUDIT_LOG", "1")
         .env("DECAF_EPOCH_TRACE", &trace)
-        .args(["run", "--kind", "fabric", "--facts"])
+        .args(["run", "--kind", kind, "--facts"])
         .arg(&inputs.facts)
         .arg("--cp")
         .arg(&inputs.cp)
@@ -233,6 +271,36 @@ fn launch(inputs: &Inputs, work: &Path, label: &str, api: &Path, jar: &Path) -> 
     let first_epoch = fs::read_to_string(&trace)
         .ok()
         .and_then(|text| text.lines().next().map(str::to_owned));
+    // A no-game-libraries run exercises exactly the same audit inputs and stops
+    // inside the two executed initializers. Do not confuse it with a full launch.
+    let failed = report["failed"].as_array().unwrap();
+    if minimal() {
+        assert_eq!(
+            failed.len(),
+            if kind == "main,main" { 4 } else { 2 },
+            "{label}: {failed:?}"
+        );
+        for pair in failed.chunks_exact(2) {
+            assert!(
+                pair[0]
+                    .as_str()
+                    .unwrap()
+                    .contains("Identifier#CODECLcom/mojang/serialization/Codec;"),
+                "{pair:?}"
+            );
+            assert!(
+                pair[1]
+                    .as_str()
+                    .unwrap()
+                    .contains("com/mojang/brigadier/Message"),
+                "{pair:?}"
+            );
+        }
+    } else {
+        assert!(failed.is_empty(), "{label}: {failed:?}");
+    }
+    assert!(first_epoch.is_some(), "{label}: missing first epoch");
+    eprintln!("{label}: {first_epoch:?}, vetoes={epoch_members:?}");
     Launch {
         report,
         epoch_members,
@@ -274,85 +342,137 @@ impl Launch {
     }
 }
 
+fn fixture(id: &str, plugin: Option<&str>) -> (Inputs, tempfile::TempDir, PathBuf) {
+    let inputs = inputs();
+    let work = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        work.path(),
+        &inputs,
+        id,
+        plugin,
+        None,
+        json!({"main":["fx.Main"]}),
+    );
+    (inputs, work, jar)
+}
+
+fn veto(label: &str, launch: &Launch, reason: &str) {
+    launch.assert_all_counted(label);
+    launch.assert_epoch_members(label, &AUDITED, reason);
+    assert_eq!(launch.first_epoch.as_deref(), Some(LOOKUP));
+    assert_eq!(launch.counted(PROBE), 1);
+}
+
 #[test]
-#[ignore = "requires the pinned Fabric API jar, runtime libraries and the pinned shim release"]
-fn audited_fabric_api_entrypoints_keep_the_epoch_only_when_every_condition_holds() {
-    let Some(inputs) = inputs() else { return };
-    let dir = std::env::temp_dir().join(format!("decaf-r20-audit-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let work = Work(dir);
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn baseline() {
+    let (i, w, jar) = fixture("r20fixture", None);
+    let l = launch(&i, w.path(), "baseline", &i.api, &jar, "fabric");
+    l.assert_all_counted("baseline");
+    let uncertain: Vec<_> = [1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        .map(|index| AUDITED[index])
+        .to_vec();
+    l.assert_epoch_members("baseline", &uncertain, "bootstrap proof incomplete");
+    assert_eq!(l.first_epoch.as_deref(), Some(independent_setter()));
+    assert_eq!(l.counted(PROBE), 1);
+}
 
-    // The mod's classes. `Main` probes a file after every Fabric API entrypoint has run;
-    // `LookupMixin` targets a class in `ApiLookupImpl#onInitialize`'s closure; `DumpPlugin`
-    // sets the dump property without a counted call (a mod's `System.getProperties()` is the
-    // launch's, `Models.propertyPresent`).
-    let src = work.0.join("src");
-    let main = write(
-        &src.join("fx/Main.java"),
-        r#"package fx;
-public final class Main implements net.fabricmc.api.ModInitializer {
-    @Override
-    public void onInitialize() {
-        java.nio.file.Files.exists(java.nio.file.Path.of("config", "r20fixture.json"));
-    }
-}"#,
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn between_lookup_and_biome() {
+    let (i, w, jar) = fixture(EARLY, None);
+    let l = launch(&i, w.path(), "early", &i.api, &jar, "main");
+    l.assert_all_counted("early");
+    assert_eq!(
+        l.report["entrypoints"][0],
+        "net.fabricmc.fabric.impl.lookup.ApiLookupImpl"
     );
-    let mixin = write(
-        &src.join("fx/mixin/LookupMixin.java"),
-        r#"package fx.mixin;
-@org.spongepowered.asm.mixin.Mixin(targets = "net.fabricmc.fabric.impl.lookup.ApiLookupImpl", remap = false)
-public abstract class LookupMixin {}"#,
+    assert_eq!(l.report["entrypoints"][1], "fx.Main");
+    assert_eq!(
+        l.report["entrypoints"][2],
+        "net.fabricmc.fabric.impl.biome.modification.data.BiomeModifiersImpl"
     );
-    let plugin = write(
-        &src.join("fx/mixin/DumpPlugin.java"),
-        r#"package fx.mixin;
-import java.util.List;
-import java.util.Set;
-import org.objectweb.asm.tree.ClassNode;
-import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
-import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
-public final class DumpPlugin implements IMixinConfigPlugin {
-    public void onLoad(String mixinPackage) {
-        System.getProperties().setProperty("fabric.event.dumpInvokers", "dumped-invokers");
-    }
-    public String getRefMapperConfig() { return null; }
-    public boolean shouldApplyMixin(String target, String mixin) { return true; }
-    public void acceptTargets(Set<String> mine, Set<String> others) {}
-    public List<String> getMixins() { return null; }
-    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}
-    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
-}"#,
-    );
-    let cp = format!("{}:{}", inputs.cp, inputs.api.display());
-    let plain = work.0.join("plain");
-    javac(&cp, std::slice::from_ref(&main), &plain);
-    let with_mixin = work.0.join("with-mixin");
-    javac(&cp, &[main.clone(), mixin], &with_mixin);
-    let with_plugin = work.0.join("with-plugin");
-    javac(&cp, &[main, plugin], &with_plugin);
+    assert_eq!(l.counted(PROBE), 0);
+    assert_eq!(l.first_epoch.as_deref(), Some(independent_setter()));
+    let rest: Vec<_> = AUDITED.into_iter().filter(|m| *m != AUDITED[5]).collect();
+    l.assert_epoch_members("early", &rest, "before foreign code");
+}
 
-    let baseline_jar = fixture_mod(&work.0, &plain, "baseline.jar", None);
-    let mixin_jar = fixture_mod(
-        &work.0,
-        &with_mixin,
-        "mixin.jar",
-        Some(
-            r#"{"required":true,"package":"fx.mixin","compatibilityLevel":"JAVA_21","mixins":["LookupMixin"]}"#,
-        ),
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn prior_unknown_survives() {
+    let (i, w, jar) = fixture(
+        EARLY,
+        Some("System.setProperties(new java.util.Properties());"),
     );
-    let property_jar = fixture_mod(
-        &work.0,
-        &with_plugin,
-        "property.jar",
-        Some(
-            r#"{"required":true,"package":"fx.mixin","compatibilityLevel":"JAVA_21","plugin":"fx.mixin.DumpPlugin","mixins":[]}"#,
-        ),
+    let l = launch(&i, w.path(), "prior", &i.api, &jar, "fabric");
+    l.assert_all_counted("prior");
+    assert_eq!(
+        l.first_epoch.as_deref(),
+        Some("java/lang/System#setProperties(Ljava/util/Properties;)V Other")
     );
+    assert_eq!(l.counted(PROBE), 1);
+}
 
-    // The same Fabric API classes under another SHA-256: every entry copied, in order, into a
-    // fresh archive (the outer jar's digest changes, the nested modules' do not).
-    let repacked = work.0.join("fabric-api-0.168.0+26.3.jar");
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn mixin() {
+    let (i, w, jar) = fixture("r20fixture", Some("mixin"));
+    let l = launch(&i, w.path(), "mixin", &i.api, &jar, "fabric");
+    veto("mixin", &l, "r20fixture");
+    assert!(l.epoch_members.iter().any(|(m, r)| m == AUDITED[5]
+        && r.contains("targets net/fabricmc/fabric/impl/lookup/ApiLookupImpl")));
+}
+
+const SET: &str =
+    r#"System.getProperties().setProperty("fabric.event.dumpInvokers","dumped-invokers");"#;
+const TRANSIENT: &str = r#"
+    var table = System.getProperties();
+    table.setProperty("fabric.event.dumpInvokers","dumped-invokers");
+    try { Class.forName("net.fabricmc.fabric.impl.base.event.CombinedInvokerFactory"); }
+    catch (ClassNotFoundException e) { throw new AssertionError(e); }
+    java.util.Map<Object,Object> alias = table;
+    alias.remove("fabric.event.dumpInvokers");
+    if (table.containsKey("fabric.event.dumpInvokers")) throw new AssertionError();
+"#;
+
+fn property_case(label: &str, body: &str) {
+    let (i, w, jar) = fixture("r20fixture", Some(body));
+    let l = launch(&i, w.path(), label, &i.api, &jar, "fabric");
+    veto(label, &l, "fabric.event.dumpInvokers");
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn property() {
+    property_case("property", SET);
+}
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn transient_property() {
+    property_case("transient", TRANSIENT);
+}
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn escape_alone() {
+    property_case("escape", "System.getProperties();");
+}
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn bootstrap_plugin_without_mixin_rows() {
+    let (i, w, jar) = fixture("r20fixture", Some(""));
+    veto(
+        "plugin",
+        &launch(&i, w.path(), "plugin", &i.api, &jar, "fabric"),
+        "unverified bootstrap",
+    );
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn repack() {
+    let (inputs, w, jar) = fixture("r20fixture", None);
+    let repacked = w.path().join("fabric-api-0.168.0+26.3.jar");
     {
         let mut archive = ZipArchive::new(fs::File::open(&inputs.api).unwrap()).unwrap();
         let mut files = Vec::new();
@@ -368,64 +488,276 @@ public final class DumpPlugin implements IMixinConfigPlugin {
         fs::write(&repacked, zip(files)).unwrap();
     }
 
-    // Baseline: every condition holds, so no audited member sets the epoch. The launch's epoch
-    // still comes during Fabric API's entrypoints, from one Decaf runs rather than counts:
-    // `BiomeModifiersImpl` (second in order, not a host shim) uses the counted
-    // `ExtraCodecs#idResolverCodec` (the game-models lane). So the first epoch is that
-    // entrypoint's, never `ApiLookupImpl#onInitialize`'s (first in order), and the mod's probe
-    // after them still counts.
-    let base = launch(&inputs, &work.0, "baseline", &inputs.api, &baseline_jar);
-    base.assert_all_counted("baseline");
-    base.assert_epoch_members("baseline", &[], "");
-    assert!(
-        base.first_epoch
-            .as_deref()
-            .is_none_or(|first| !AUDITED.iter().any(|m| {
-                let (class, method) = m.split_once('#').unwrap();
-                first.starts_with(&format!("{}#{method}()V", class.replace('.', "/")))
-            })),
-        "baseline: {:?}",
-        base.first_epoch
+    veto(
+        "repack",
+        &launch(&inputs, w.path(), "repack", &repacked, &jar, "fabric"),
+        "not the audited",
     );
+}
 
-    // A mixin into `ApiLookupImpl`: that member's entry does not apply. It is the first
-    // Fabric API entrypoint, so its count is the launch's first epoch, and the probe counts.
-    let mixed = launch(&inputs, &work.0, "mixin", &inputs.api, &mixin_jar);
-    mixed.assert_all_counted("mixin");
-    mixed.assert_epoch_members(
-        "mixin",
-        &["net.fabricmc.fabric.impl.lookup.ApiLookupImpl#onInitialize"],
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn duplicate_class() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
         "r20fixture",
+        None,
+        Some((
+            "net/fabricmc/fabric/impl/lookup/ApiLookupImpl.java",
+            r#"package net.fabricmc.fabric.impl.lookup;
+public final class ApiLookupImpl implements net.fabricmc.api.ModInitializer {
+    public void onInitialize() {
+        try { java.nio.file.Files.createFile(java.nio.file.Path.of("marker")); }
+        catch (java.io.IOException e) { throw new AssertionError(e); }
+    }
+}"#,
+        )),
+        json!({"main":["fx.Main"]}),
     );
-    assert_eq!(
-        mixed.first_epoch.as_deref(),
-        Some("net/fabricmc/fabric/impl/lookup/ApiLookupImpl#onInitialize()V Other"),
-        "mixin: {}",
-        mixed.report
+    veto(
+        "duplicate",
+        &launch(&i, w.path(), "duplicate", &i.api, &jar, "fabric"),
+        "possible duplicate",
     );
-    assert_eq!(mixed.counted(PROBE), 1, "mixin: {}", mixed.report);
+}
 
-    // The dump property set before the entrypoints: no entry applies.
-    let dumped = launch(&inputs, &work.0, "property", &inputs.api, &property_jar);
-    dumped.assert_all_counted("property");
-    dumped.assert_epoch_members("property", &AUDITED, "fabric.event.dumpInvokers");
-    assert_eq!(
-        dumped.first_epoch.as_deref(),
-        Some("net/fabricmc/fabric/impl/lookup/ApiLookupImpl#onInitialize()V Other"),
-        "property: {}",
-        dumped.report
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn duplicate_declaration() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "aaa_probe",
+        None,
+        None,
+        json!({"main":["net.fabricmc.fabric.impl.lookup.ApiLookupImpl","fx.Main"]}),
     );
-    assert_eq!(dumped.counted(PROBE), 1, "property: {}", dumped.report);
+    let l = launch(&i, w.path(), "declaration", &i.api, &jar, "fabric");
+    assert_eq!(l.counted(LOOKUP.strip_suffix(" Other").unwrap()), 2);
+    assert_eq!(
+        l.epoch_members
+            .iter()
+            .filter(|(m, _)| m == AUDITED[5])
+            .count(),
+        2
+    );
+    assert_eq!(l.first_epoch.as_deref(), Some(LOOKUP));
+    assert_eq!(l.counted(PROBE), 1);
+}
 
-    // Another Fabric API jar: no entry applies.
-    let other = launch(&inputs, &work.0, "version", &repacked, &baseline_jar);
-    other.assert_all_counted("version");
-    other.assert_epoch_members("version", &AUDITED, "not the audited");
-    assert_eq!(
-        other.first_epoch.as_deref(),
-        Some("net/fabricmc/fabric/impl/lookup/ApiLookupImpl#onInitialize()V Other"),
-        "version: {}",
-        other.report
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn repeated_stage() {
+    let (i, w, jar) = fixture("r20fixture", None);
+    let l = launch(&i, w.path(), "repeat", &i.api, &jar, "main,main");
+    assert_eq!(l.counted(LOOKUP.strip_suffix(" Other").unwrap()), 2);
+    assert_eq!(l.epoch_members.len(), 34);
+    assert!(
+        l.epoch_members
+            .iter()
+            .all(|(_, r)| r.contains("server main phase"))
     );
-    assert_eq!(other.counted(PROBE), 1, "version: {}", other.report);
+    assert_eq!(l.first_epoch.as_deref(), Some(LOOKUP));
+    assert_eq!(l.counted(PROBE), 2);
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn server_method_declaration_is_not_a_second_main() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "r20fixture",
+        None,
+        None,
+        json!({"main":["fx.Main"],
+        "server":["net.fabricmc.fabric.impl.networking.NetworkingImpl::init"]}),
+    );
+    let l = launch(&i, w.path(), "server", &i.api, &jar, "fabric");
+    let owner = "net/fabricmc/fabric/impl/networking/NetworkingImpl#init()V";
+    assert_eq!(l.counted(owner), 2);
+    assert_eq!(
+        l.epoch_members
+            .iter()
+            .filter(|(m, r)| m == AUDITED[8] && r.contains("canonical server main slot"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn active_loader_and_prepared_inputs() {
+    use decaf_hotspot::{
+        embed,
+        vm::{Vm, VmConfig},
+    };
+    let (i, clean_dir, clean) = fixture(EARLY, None);
+    let dirty_dir = tempfile::tempdir().unwrap();
+    let source = write(
+        &dirty_dir.path().join("fx/Dirty.java"),
+        r#"package fx;
+public final class Dirty implements net.fabricmc.api.ModInitializer {
+    public void onInitialize() {
+        System.getProperties().setProperty("fabric.event.dumpInvokers","dumped-invokers");
+    }
+}"#,
+    );
+    javac(&i.cp, &[source], dirty_dir.path());
+    let plain = |class: &str, bytes: Vec<u8>| {
+        let path = dirty_dir.path().join(format!("{class}.jar"));
+        fs::write(&path,zip(vec![
+            ("fabric.mod.json".into(),json!({"schemaVersion":1,"id":"plain","version":"1","entrypoints":{"main":[format!("fx.{class}")]}}).to_string().into_bytes()),
+            (format!("fx/{class}.class"),bytes)
+        ])).unwrap();
+        path
+    };
+    let dirty = plain(
+        "Dirty",
+        fs::read(dirty_dir.path().join("fx/Dirty.class")).unwrap(),
+    );
+    let plain_clean = plain(
+        "Main",
+        fs::read(clean_dir.path().join("classes/fx/Main.class")).unwrap(),
+    );
+    let (_, _changed, changed) = fixture(EARLY, None);
+    let resolver = std::env::var("DECAF_FABRIC_RESOLVER_CP").unwrap();
+    // Mixin permits one woven launch per JVM. Use a fresh process for the
+    // changed-root control, and plain Fabric launches for the retained loaders.
+    let mutate = std::env::var_os("DECAF_TEST_CHANGED_AUDIT_ROOT").is_some();
+    if !mutate {
+        assert!(
+            Command::new(std::env::current_exe().unwrap())
+                .env("DECAF_TEST_CHANGED_AUDIT_ROOT", "1")
+                .args([
+                    "--exact",
+                    "active_loader_and_prepared_inputs",
+                    "--ignored",
+                    "--nocapture"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let vm = Vm::create(&VmConfig::from_env(&i.cp).unwrap()).unwrap();
+    {
+        let mut thread = vm.attach().unwrap();
+        // SAFETY: all JNI references stay on this attachment. Local references
+        // retain previous loaders in both directions, with no reliance on GC.
+        let mut env = unsafe { thread.raw_env() };
+        let mut loaders = Vec::new();
+        let sequence = if mutate {
+            vec![&changed]
+        } else {
+            vec![&clean, &dirty, &plain_clean, &dirty, &plain_clean]
+        };
+        for path in sequence {
+            let mut jars = vec![path.display().to_string()];
+            if path == &clean || path == &changed {
+                jars.push(i.api.display().to_string());
+            }
+            let launch = embed::FabricLaunch {
+                jars: &jars,
+                kind: "main",
+                facts: i.facts.to_str().unwrap(),
+                resolver: &resolver,
+                game_version: None,
+            };
+            let selection = embed::select_fabric(&mut env, &launch).unwrap();
+            let prepared = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| embed::prepare_fabric(&launch, selection))
+                    .join()
+                    .unwrap()
+                    .unwrap()
+            });
+            if path == &changed {
+                // Replace with a valid jar with identical declarations but different bytes.
+                let mut bytes = fs::read(path).unwrap();
+                bytes.extend_from_slice(b"changed");
+                let replacement = path.with_extension("new");
+                fs::write(&replacement, bytes).unwrap();
+                fs::rename(replacement, path).unwrap();
+            }
+            let (start, _session) =
+                embed::start_prepared(&mut env, prepared, launch.facts).unwrap();
+            assert!(
+                start.failures.iter().all(|f| minimal()
+                    && (f.contains("Identifier#CODEC")
+                        || f.contains("com/mojang/brigadier/Message"))),
+                "{:?}",
+                start.failures
+            );
+            let counts = start.host.unknown_host_calls();
+            let count = |key: &str| counts.iter().find(|(k, _)| k == key).map_or(0, |(_, n)| *n);
+            let escaped = env
+                .call_static_method("decaf/rt/sandbox/Models", "propertiesEscaped", "()Z", &[])
+                .unwrap()
+                .z()
+                .unwrap();
+            assert_eq!(escaped, path == &dirty);
+            if jars.len() == 2 {
+                assert_eq!(count(LOOKUP.strip_suffix(" Other").unwrap()), 1);
+                assert_eq!(
+                    count(PROBE),
+                    usize::from(mutate),
+                    "{}: {counts:?}",
+                    path.display()
+                );
+            } else {
+                assert_eq!(start.ran, 1);
+            }
+            eprintln!(
+                "{} escaped={escaped}, exists count={}",
+                path.display(),
+                count(PROBE)
+            );
+            let loader = env
+                .get_static_field("decaf/rt/Driver", "loader", "Ldecaf/rt/ModClassLoader;")
+                .unwrap()
+                .l()
+                .unwrap();
+            assert!(!loader.is_null());
+            for old in &loaders {
+                assert!(!env.is_same_object(old, &loader).unwrap());
+            }
+            loaders.push(loader);
+        }
+    }
+    // SAFETY: the attachment, class paths and all sessions have been dropped.
+    unsafe {
+        vm.destroy().unwrap();
+    }
+}
+
+// Indigo's client plugin stops normal Mixin selection before any entrypoint.
+// Omit the weaver explicitly to exercise both the side gate and unknown rows.
+fn without_weaver(kind: &str, why: &str) {
+    let (mut i, w, jar) = fixture("r20fixture", None);
+    i.cp =
+        i.cp.split(':')
+            .filter(|p| !p.contains("sponge-mixin-"))
+            .collect::<Vec<_>>()
+            .join(":");
+    veto(kind, &launch(&i, w.path(), kind, &i.api, &jar, kind), why);
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn client_without_weaver() {
+    without_weaver("main-client", "server main phase");
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn server_without_weaver() {
+    without_weaver("main", "mixins are unknown");
 }

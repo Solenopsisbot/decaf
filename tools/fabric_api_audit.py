@@ -1,33 +1,9 @@
 #!/usr/bin/env python3
-"""Realpack-r20 (docs/hotspot/fabric-api-audit.md): the bytecode audit behind the file-inert
-entries for Fabric API's host-shim entrypoints.
-
-Decaf never runs these 17 entrypoints (`Entrypoints.hostShim`: their classes resolve to the
-host's generated Fabric API shims). It counts each one. Before r20 every such count set the file
-epoch, so every later file call in the launch was counted. This tool computes what the *real*
-Fabric API 0.168.0 code of each entrypoint can reach, over Fabric API's own classes and the
-Minecraft 26.3 server classes together. Its JSON output is the closure the runtime gate checks
-mixins against (`crates/decaf-hotspot/data/fabric-api-audit.json`).
-
-The closure is an over-approximation of what one call of the root method can execute:
-
-- every method a reached method invokes (static, special, virtual, interface), resolved up the
-  owner's superclass and interface chain; a virtual or interface call also reaches every
-  override in every loaded subtype of the owner (a Fabric API mixin class counts as a subtype
-  of each class it targets and of each interface it declares);
-- the static initializer of every class a reached method names in `new`, `getstatic`,
-  `putstatic` or `invokestatic`, and of its superclasses;
-- a lambda body only when the closure also calls the functional method it implements (by
-  name and descriptor), since creating a lambda runs nothing;
-- every method of every Fabric API mixin class that targets a reached Minecraft class
-  (handlers injected into game methods run inside them).
-
-Anything outside the two jars (the JDK, DFU, Guava, fastutil, Netty, slf4j) is an *external*
-call: listed, never entered. The `flags` list names the external calls a reviewer must look at:
-file-system members, threads and executors, process creation, system properties, reflection
-and functional-interface calls whose target the closure cannot see.
-
-Usage: tools/fabric_api_audit.py --fabric-api JAR --server JAR [--out JSON]
+"""Realpack-r20. The original server-trace analysis describes 17 candidates.
+The independent --check-events mode examines the six remaining registrations with
+no measured pre-initializations and dispatches to every concrete Fabric subtype.
+Neither report by itself proves the effect of an external call. See
+docs/hotspot/fabric-api-audit.md for the manual boundaries and runtime conditions.
 """
 import argparse
 import hashlib
@@ -373,6 +349,8 @@ def load(fabric_api, server):
                 if k:
                     classes[k["name"]] = k
                     origin[k["name"]] = mid
+    if server is None:
+        return classes, origin, modules, hashlib.sha256(open(fabric_api, "rb").read()).hexdigest()
     sz = zipfile.ZipFile(server)
     for c in sz.namelist():
         if c.endswith(".class") and (c.startswith("net/minecraft/") or c.startswith("com/mojang/")):
@@ -418,7 +396,7 @@ def params(desc):
     return re.findall(r"L([^;]+);", desc[1:desc.index(")")])
 
 
-def closure(classes, origin, root, sub, mixins_on, preinit, callbacks=True):
+def closure(classes, origin, root, sub, mixins_on, preinit, callbacks=True, cold=False):
     """Methods one call of `root` can run, by rapid type analysis.
 
     A virtual or interface call dispatches to the override of every subtype of its owner that the
@@ -500,7 +478,7 @@ def closure(classes, origin, root, sub, mixins_on, preinit, callbacks=True):
 
     def dispatch(o, nd, parent):
         for s in [o] + sorted(sub.get(o, ())):
-            if s in made:
+            if s in made or (cold and s in classes and not classes[s]["access"] & 0x0600):
                 r = resolve(s, nd)
                 if r:
                     # The receiver's class counts even when it inherits the method: a mixin
@@ -555,6 +533,8 @@ def closure(classes, origin, root, sub, mixins_on, preinit, callbacks=True):
     made.update(ASSUMED_LIVE)
     init(root[0], "root")
     instantiate(root[0], "root")  # the entrypoint object Fabric constructs
+    if cold:
+        add(root[0], "<init>()V", "default adapter")
     add(root[0], root[1], "root")
     while q:
         c, nd = q.popleft()
@@ -639,17 +619,105 @@ def closure(classes, origin, root, sub, mixins_on, preinit, callbacks=True):
     return reached, touched, ext, why, open_sites, made
 
 
+# Independently recheck the much smaller event-only boundary. The original
+# trace report remains reproducible, including its historical constructor omission.
+EVENTS = {
+    "AttachmentEntrypoint", "DimensionModificationImpl", "InteractionEventsRouter",
+    "LifecycleEventsImpl", "ApiLookupImpl", "TranslationConventionLogWarnings",
+}
+
+
+def check_events(fabric_api, data_path):
+    data = json.load(open(data_path, encoding="utf-8"))
+    classes, origin, modules, sha = load(fabric_api, None)
+    if sha != data["fabric_api"]["sha256"] or modules != data["modules"]:
+        raise SystemExit("outer or nested pins differ")
+    sub = defaultdict(set)
+    mixins = defaultdict(list)
+    for name, c in classes.items():
+        for target in c["mixin"]:
+            mixins[target].append(name)
+        for base in [c["super"], *c["interfaces"]]:
+            sub[base].add(name)
+    for base in list(sub):
+        todo = list(sub[base])
+        while todo:
+            new = sub.get(todo.pop(), set()) - sub[base]
+            sub[base].update(new)
+            todo.extend(new)
+    found = set()
+    for member in data["members"]:
+        owner, name = member["owner"], member["name"]
+        methods = classes[owner]["methods"]
+        if origin[owner] != member["module"]:
+            raise SystemExit(f"wrong module for {owner}")
+        if name == "onInitialize":
+            ctor = methods["<init>()V"]
+            if ctor["access"] != 1 or ctor["refs"] != {
+                "inv": [("special", "java/lang/Object", "<init>", "()V")],
+                "new": [], "fld": [], "indy": [],
+            }:
+                raise SystemExit(f"unreviewed constructor of {owner}")
+        elif name != "init" or methods["init()V"]["access"] != 9:
+            raise SystemExit(f"unreviewed method entry {owner}")
+        short = owner.rsplit("/", 1)[1]
+        if short not in EVENTS:
+            continue
+        found.add(short)
+        reached, touched, ext, why, sites, _ = closure(
+            classes, origin, (owner, name + "()V"), sub, mixins, set(), callbacks=False, cold=True)
+        if (owner, "<init>()V") not in reached:
+            raise SystemExit(f"missed constructor {owner}")
+        game = ("net/minecraft/", "com/mojang/")
+        calls = {m for m in ext if m.startswith(game)}
+        for c, nd in reached:
+            refs = classes[c]["methods"][nd]["refs"]
+            calls.update(o for o in refs["new"] if o.startswith(game))
+            calls.update(f"{o}#{f}" for _, o, f in refs["fld"] if o.startswith(game))
+        print(short, len(reached), "core methods")
+        for m in sorted(calls):
+            print("  game", m)
+        for m in sorted(ext):
+            if FLAG.match(m):
+                print("  external", m, "from", why["EXT " + m])
+        for site in sorted(sites):
+            print("  virtual", site)
+        allowed = {
+            "net/minecraft/resources/Identifier#fromNamespaceAndPath(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+            "net/minecraft/resources/Identifier#toString()Ljava/lang/String;",
+        }
+        if calls - allowed:
+            raise SystemExit(f"unreviewed game boundary at {owner}: {calls - allowed}")
+    if found != EVENTS:
+        raise SystemExit(f"missing event entries: {EVENTS - found}")
+    print("verified input pins, adapter shapes and event game boundary")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fabric-api", required=True)
-    ap.add_argument("--server", required=True)
-    ap.add_argument("--preinit", required=True, help="tools/trace_fabric_preinit_classes.py output")
-    ap.add_argument("--facts", required=True, help="the shim facts file (its `# decaf-shims 1 <digest>` header is pinned)")
+    ap.add_argument("--check-events", metavar="AUDIT_JSON",
+                    help="check the event-only boundary from the pinned API alone")
+    ap.add_argument("--server")
+    ap.add_argument("--preinit", help="tools/trace_fabric_preinit_classes.py output")
+    ap.add_argument("--facts", help="the shim facts file (its `# decaf-shims 1 <digest>` header is pinned)")
     ap.add_argument("--data", help="write the runtime data (crates/decaf-hotspot/data/fabric-api-audit.json)")
     ap.add_argument("--report", help="write the closures as markdown (docs/hotspot/fabric-api-audit-closures.md)")
     ap.add_argument("--out", help="write the full evidence (every path, external call and open site) as JSON")
     a = ap.parse_args()
+    if a.check_events:
+        if any((a.out, a.data, a.report, a.server, a.preinit, a.facts)):
+            ap.error("--check-events takes only --fabric-api and the audit JSON path")
+        return check_events(a.fabric_api, a.check_events)
+    if not all((a.server, a.preinit, a.facts)):
+        ap.error("the historical report requires --server, --preinit and --facts")
+    # Pin the historical evidence, including JDK, loader, boundary and class set.
+    if hashlib.sha256(open(a.preinit, "rb").read()).hexdigest() != "003a7e33075cdaac97107f8328f415a760eb7704bd218b91f5e0a6c2a9984ac0":
+        raise SystemExit("unreviewed preinit trace")
     classes, origin, modules, outer_sha = load(a.fabric_api, a.server)
+    if outer_sha != "74a96cedd1bf0a16a7e93912dfba4efda6f53e65954fe77b3d3b922a41b7f94f" or (
+            hashlib.sha256(open(a.server, "rb").read()).hexdigest() != "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6"):
+        raise SystemExit("server or Fabric API differs from the historical trace")
     preinit = {l.strip() for l in open(a.preinit) if l.strip() and not l.startswith("#")}
     sub = defaultdict(set)
     mixins_on = defaultdict(list)

@@ -226,12 +226,12 @@ public final class Boundary {
      * condition holds. {@code mixins}: the launch's {@code Weaving.auditRows}, or null when
      * unknown. Null when the entry applied, else why not.
      */
-    public static String countAuditedTrusted(String owner, String name, String desc, String[] mixins) {
+    public static String countAuditedTrusted(String owner, String name, String desc, int slot, String[] mixins) {
         boolean dump = Models.propertyPresent("fabric.event.dumpInvokers");
-        return countAudited(owner, name, desc, dump, mixins);
+        return countAudited(owner, name, desc, slot, dump, mixins);
     }
 
-    private static native String countAudited(String owner, String name, String desc, boolean propertySet, String[] mixins);
+    private static native String countAudited(String owner, String name, String desc, int slot, boolean propertySet, String[] mixins);
 
     private static native void writeConsole(String text);
 

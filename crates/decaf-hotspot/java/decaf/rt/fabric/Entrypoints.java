@@ -27,6 +27,7 @@ public final class Entrypoints {
     private record Declaration(String kind, String className, String method, String adapter, String provider,
             String definition) {}
     private static Declaration[] declarations;
+    private static boolean auditNeedsWeaver;
     private static Object[] instances;
     /**
      * realpack-r5: the instances a container's {@code getEntrypoint()} built for a type other
@@ -51,6 +52,7 @@ public final class Entrypoints {
         containerFactory = null;
         containerClass = null;
         realLoader = null;
+        auditNeedsWeaver = false;
         decaf.rt.sandbox.JarRoots.reset();
     }
 
@@ -67,6 +69,7 @@ public final class Entrypoints {
             declarations[i] = new Declaration(rows[n], rows[n + 1], rows[n + 2], rows[n + 3], rows[n + 4], rows[n + 5]);
         }
         resetLaunchState();
+        auditNeedsWeaver = mixinRows.length != 0;
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
                 pluginCounted, side, mixinRows);
         decaf.rt.DfuCodecs.resetSession();
@@ -555,7 +558,7 @@ public final class Entrypoints {
             count = MethodHandles.publicLookup().findStatic(boundary, "countTrusted",
                     MethodType.methodType(void.class, String.class, String.class, String.class));
             countAudited = MethodHandles.publicLookup().findStatic(boundary, "countAuditedTrusted",
-                    MethodType.methodType(String.class, String.class, String.class, String.class, String[].class));
+                    MethodType.methodType(String.class, String.class, String.class, String.class, int.class, String[].class));
             var asyncFiles = Class.forName("decaf.rt.sandbox.AsyncFiles", false, Entrypoints.class.getClassLoader());
             drain = MethodHandles.publicLookup().findStatic(asyncFiles, "drainAtStepEnd", MethodType.methodType(void.class));
         } catch (ClassNotFoundException absent) {
@@ -625,7 +628,8 @@ public final class Entrypoints {
      */
     private static String[] auditRows() {
         if (!(Driver.loader instanceof FabricClassLoader fabric)) return null;
-        return fabric.weaving == null ? new String[0] : fabric.weaving.auditRows();
+        if (fabric.weaving == null) return auditNeedsWeaver ? null : new String[0];
+        return fabric.weaving.auditRows();
     }
 
     public static String invoke(String binaryName, String method, int slot) throws Throwable {
@@ -790,10 +794,10 @@ public final class Entrypoints {
                                 + (declarations[slot].method.isEmpty() ? "" : "::" + declarations[slot].method)
                                 + " fails in Fabric's DefaultLanguageAdapter: " + problem;
                     }
-                    // Realpack-r20 (docs/hotspot/fabric-api-audit.md): the 17 audited members
-                    // count without setting the file epoch when every audit condition holds.
+                    // Rust binds this slot to the same declaration rows passed to open.
+                    // A different provider, stage, definition or repeat still counts normally.
                     String why = (String) COUNT_AUDITED.invokeExact(binaryName.replace('.', '/'), method, "()V",
-                            auditRows());
+                            slot, auditRows());
                     if (why != null && AUDIT_LOG != null) {
                         auditLog("[decaf] Fabric API entrypoint " + binaryName + "#" + method
                                 + " counted with the file epoch: " + why);
