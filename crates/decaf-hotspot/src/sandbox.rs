@@ -27,7 +27,7 @@ const VFS_CLASS: &str = "decaf/rt/sandbox/VfsCalls";
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OverlayProperty {
-    /// Key is untainted and absent in both the launch overlay and the host JVM.
+    /// Key is untainted and absent in the launch model. Ambient JVM properties are separate.
     Unset,
     /// Key has an exact non-null value in this launch's state ((a) intrinsic or (c) mod-owned).
     Set(String),
@@ -4119,6 +4119,18 @@ mod tests {
             )
             .unwrap();
         };
+        fn original<'a>(env: &mut JNIEnv<'a>) -> JObject<'a> {
+            let key = env.new_string("decaf.m5.preexisting.mod").unwrap();
+            env.call_static_method(
+                "java/lang/System",
+                "getProperty",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&key)],
+            )
+            .unwrap()
+            .l()
+            .unwrap()
+        }
         let get_host_prop = |env: &mut JNIEnv<'_>, key: &str| -> Option<String> {
             let k = env.new_string(key).unwrap();
             let v = env
@@ -4142,6 +4154,7 @@ mod tests {
         set_host_prop(&mut env, "decaf.rewrite.cache", "off");
         set_host_prop(&mut env, "decaf.m5.preexisting.mod", "orig-mod");
         set_host_prop(&mut env, "decaf.m5.preexisting.clr", "orig-clr");
+        let initial = original(&mut env);
         let orig_vendor = get_host_prop(&mut env, "java.vendor").unwrap();
         assert_eq!(get_host_prop(&mut env, "decaf.m5.added"), None);
 
@@ -4193,6 +4206,10 @@ mod tests {
                 Some("added-by-mod")
             );
 
+            assert_eq!(
+                overlay_property(&mut env, "log4j2.formatMsgNoLookups").unwrap(),
+                OverlayProperty::Set("true".into())
+            );
             // Mid-session System.setProperties(null) must restore host System.props immediately.
             assert_eq!(
                 hotspot(&mut env, &probe, "resetViaSetPropertiesNull"),
@@ -4214,6 +4231,12 @@ mod tests {
                 "setProperties(null) must remove added host key"
             );
 
+            assert_eq!(
+                overlay_property(&mut env, "log4j2.formatMsgNoLookups").unwrap(),
+                OverlayProperty::Unset
+            );
+            let restored = original(&mut env);
+            assert!(env.is_same_object(&initial, &restored).unwrap());
             // Re-apply all three mutations before dropping Session 1.
             assert_eq!(
                 hotspot(&mut env, &probe, "mutateAgainBeforeDrop"),
@@ -4233,6 +4256,8 @@ mod tests {
                 "session 1 must stay uncounted"
             );
         }
+        let restored = original(&mut env);
+        assert!(env.is_same_object(&initial, &restored).unwrap());
         // Session 1 dropped -> Bridge.resetHandles() -> SystemProperties.reset().
         assert_eq!(
             get_host_prop(&mut env, "decaf.m5.preexisting.mod").as_deref(),
@@ -4309,6 +4334,28 @@ mod tests {
             get_host_prop(&mut env, "decaf.m5.preexisting.clr").as_deref(),
             Some("orig-clr")
         );
+
+        {
+            let _session4 =
+                bridge::install(bridge::State::new(seeded(&native_jar), Facts::default()));
+            let probe = open_probe(&mut env, &jar_path, &facts_path);
+            assert_eq!(
+                hotspot(&mut env, &probe, "skippedXml"),
+                Ok(Some("skipped".into()))
+            );
+            assert_eq!(
+                overlay_property(&mut env, "decaf.xml").unwrap(),
+                OverlayProperty::Unknown
+            );
+            assert_eq!(
+                bridge::with(|s| s.host().unknown_host_calls()),
+                [(
+                    "java/util/Properties#loadFromXML(Ljava/io/InputStream;)V".into(),
+                    1
+                )]
+            );
+        }
+        assert_eq!(get_host_prop(&mut env, "decaf.xml"), None);
 
         attachment.detach().unwrap();
         // SAFETY: the test has released bridge state and its only attachment.

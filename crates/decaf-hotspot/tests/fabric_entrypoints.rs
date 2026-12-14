@@ -3770,3 +3770,125 @@ RET=false|RET=false|RET=false|RET=false",
         );
     }
 }
+
+#[test]
+fn property_compatibility() {
+    let work = work("property-compatibility");
+    let rt = runtime(&work);
+    javac(
+        &["--release", "25"],
+        &[PathBuf::from("tests/properties/PropertyCompatibility.java")],
+        &rt.fixture,
+    );
+    let oracle = Command::new("java")
+        .arg("-cp")
+        .arg(&rt.fixture)
+        .arg("probe.PropertyCompatibility")
+        .output()
+        .unwrap();
+    assert!(
+        oracle.status.success(),
+        "JDK control: {}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    let names = fs::read_dir(rt.fixture.join("probe"))
+        .unwrap()
+        .map(|file| format!("probe/{}", file.unwrap().file_name().to_str().unwrap()))
+        .collect::<Vec<_>>();
+    let run = |entries: &[&str]| {
+        let entries = entries
+            .iter()
+            .map(|s| format!("probe.PropertyCompatibility{s}"))
+            .collect::<Vec<_>>();
+        let path = work.0.join("props.jar");
+        let files = names
+            .iter()
+            .map(|s| (s.as_str(), class(&rt.fixture, s)))
+            .collect();
+        let meta = json!({"schemaVersion":1,"id":"propcheck","version":"1","entrypoints":{"main":entries}});
+        fs::write(&path, jar(meta, files)).unwrap();
+        launch(&rt, &[&path], "main", true)
+    };
+    let mut failures = Vec::new();
+    let mut check = |entries: &[&str], expected: Value, verdict: &str| {
+        let report = run(entries);
+        if report["counted_calls"] != expected || report["verdict"] != verdict {
+            failures.push(format!(
+                "{entries:?} expected {verdict} {expected}, got {report}"
+            ));
+        }
+    };
+    for entry in [
+        "::reset",
+        "::absent",
+        "::present",
+        "::nullKey",
+        "::identity",
+        "::types",
+        "::callbacks",
+        "::bulk",
+        "::nulls",
+        "::unsupported",
+    ] {
+        check(&[entry], json!({}), "ran-clean");
+    }
+    check(
+        &["$Writer::publish", "$Later::verify"],
+        json!({}),
+        "ran-clean",
+    );
+    let xml = "java/util/Properties#loadFromXML(Ljava/io/InputStream;)V";
+    let table = "java/util/Properties#getProperty(Ljava/lang/String;)Ljava/lang/String;";
+    let direct = "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;";
+    check(
+        &["::load", "$Reader::direct"],
+        json!({(xml):1,(direct):1}),
+        "partial",
+    );
+    check(
+        &["::load", "$Reader::table"],
+        json!({(xml):1,(table):1}),
+        "partial",
+    );
+    check(&["::unrelated"], json!({(xml):1}), "hollow");
+    check(
+        &["::detached", "$Reader::table"],
+        json!({"java/util/Properties#clear()V":1,(table):1}),
+        "partial",
+    );
+    check(
+        &["::removeAll", "$Reader::direct"],
+        json!({"java/util/Collection#removeAll(Ljava/util/Collection;)Z":1,(direct):1}),
+        "partial",
+    );
+    check(
+        &["::viewIdentity"],
+        json!({"java/util/Objects#toIdentityString(Ljava/lang/Object;)Ljava/lang/String;":1}),
+        "refused",
+    );
+    check(
+        &["::protectedWrite", "$Reader::protectedRead"],
+        json!({"java/util/Properties#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;":1,(table):1}),
+        "partial",
+    );
+    check(
+        &["::protectedSystem", "$Reader::protectedRead"],
+        json!({"java/lang/System#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;":1,(table):1}),
+        "refused",
+    );
+    let thrown = run(&["$Throwing::run", "$Later::verify"]);
+    assert_eq!(thrown["verdict"], "partial", "{thrown}");
+    assert_eq!(thrown["counted_calls"], json!({}), "{thrown}");
+    let failures_at_init = phase(&thrown, "entrypoints")["failures"]
+        .as_array()
+        .unwrap();
+    assert_eq!(failures_at_init.len(), 1, "{thrown}");
+    assert!(
+        failures_at_init[0]
+            .as_str()
+            .unwrap()
+            .contains("after write"),
+        "{thrown}"
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

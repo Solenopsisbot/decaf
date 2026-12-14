@@ -1945,6 +1945,12 @@ public final class LibPropsProbe {
     }
 
     public static void writeThroughAndIntrinsicMatch() {
+        var table = System.getProperties();
+        java.util.Map<Object, Object> alias = table;
+        Object computed = alias.computeIfAbsent("mymod.lock", k -> Thread.holdsLock(table) ? "held" : "free");
+        check("held".equals(computed) && computed == System.getProperty("mymod.lock")
+                && computed == SystemPropertyUtil.get("mymod.lock"), "callback/public monitor");
+
         // (a) Intrinsic keys agree across direct System.getProperty, Guava, commons-lang3, and Log4j.
         String osArch = System.getProperty("os.arch");
         String javaVer = System.getProperty("java.version");

@@ -112,6 +112,16 @@ final class Models {
             }
             return java.text.NumberFormat.getIntegerInstance(java.util.Locale.US);
         }
+        if (owner.equals("java/util/Objects") && name.equals("toIdentityString")) {
+            Object value = args[0];
+            if (value instanceof SystemProperties.OverlayProperties) {
+                return "java.util.Properties@" + Integer.toHexString(System.identityHashCode(value));
+            }
+            if (value instanceof SystemProperties.OverlayProperties.View<?>) {
+                return Boundary.counted(owner, name, desc, String.class);
+            }
+            return java.util.Objects.toIdentityString(value);
+        }
         if (owner.equals("java/util/UUID")) {
             return java.util.UUID.fromString((String) Boundary.model(owner, name, desc, new String[0]));
         }

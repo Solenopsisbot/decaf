@@ -52,7 +52,14 @@ public class MultiSessionProbe {
         return "s2-done";
     }
 
+    public static String skippedXml() throws Exception {
+        System.setProperty("decaf.xml", "old");
+        System.getProperties().loadFromXML(new java.io.ByteArrayInputStream(new byte[0]));
+        return "skipped";
+    }
+
     public static String session3Clean() {
+        if (!Boolean.getBoolean("log4j2.formatMsgNoLookups")) throw new AssertionError("launch flag missing");
         if (System.getProperty("decaf.m5.added") != null) {
             throw new AssertionError("s1 added leaked into s3");
         }

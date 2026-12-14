@@ -405,7 +405,7 @@ public final class SystemProperties {
         }
         if (state == null) return true;
         synchronized (state) {
-            return !state.isTainted(key);
+            return !state.taint.isTainted(key);
         }
     }
 
@@ -470,7 +470,7 @@ public final class SystemProperties {
     }
 
     private static OverlayLookup lookupLocked(State state, String key) {
-        if (state.isTainted(key)) {
+        if (state.taint.isTainted(key)) {
             return new OverlayLookup(OverlayStatus.UNKNOWN, null);
         }
         if (isLaunchCounted(key)) {
@@ -482,7 +482,7 @@ public final class SystemProperties {
                     ? new OverlayLookup(OverlayStatus.UNSET, null)
                     : new OverlayLookup(OverlayStatus.SET, val);
         }
-        String fixed = stockFixed(key);
+        String fixed = state.fixedValue(key);
         if (fixed != null) {
             return new OverlayLookup(OverlayStatus.SET, fixed);
         }
@@ -557,7 +557,7 @@ public final class SystemProperties {
         for (State state : active) {
             synchronized (state) {
                 state.properties = null;
-                state.taintAll();
+                state.taint.taintAll();
             }
         }
     }
@@ -614,8 +614,14 @@ public final class SystemProperties {
         /** (c) Mod-owned initial seeds from the host model (e.g. sandbox.rs test seeds). */
         String[] modInitialEntries;
         OverlayProperties properties;
-        boolean allTainted;
-        final Set<String> taintedKeys = new HashSet<>();
+        Taint taint = new Taint();
+        boolean launcherDefaults = true;
+
+        String fixedValue(String key) {
+            // System.setProperties(null) rebuilds the VM defaults, without running Fabric again.
+            if (!launcherDefaults && key.equals("log4j2.formatMsgNoLookups")) return null;
+            return stockFixed(key);
+        }
 
         State() {
             for (String key : INTRINSIC_EXACT) {
@@ -623,6 +629,14 @@ public final class SystemProperties {
                 if (val != null) intrinsicSnapshot.put(key, val);
             }
         }
+
+    }
+
+    // A clean reset swaps both the table and its uncertainty. Retained aliases keep their
+    // own taint, including after a skipped mutation of an already detached table.
+    private static final class Taint {
+        boolean allTainted;
+        final Set<String> taintedKeys = new HashSet<>();
 
         boolean isTainted(Object key) {
             return allTainted || (key instanceof String s && taintedKeys.contains(s));
@@ -661,21 +675,23 @@ public final class SystemProperties {
                     yield state.intrinsicSnapshot.getOrDefault("line.separator", java.lang.System.lineSeparator());
                 }
                 case "getProperties" -> {
-                    if (state.hasAnyTaint()) {
+                    if (state.taint.hasAnyTaint()) {
                         yield Boundary.counted(owner, name, desc, Properties.class);
                     }
                     yield ensureProperties(state);
                 }
                 case "setProperties" -> {
-                    if (args[0] == null && !state.hasAnyTaint()) {
+                    if (args[0] == null && !state.taint.hasAnyTaint()) {
                         ensureModInitialEntries(state);
                         synchronized (STATES) {
                             restoreHostLocked();
                         }
+                        state.launcherDefaults = false;
+                        state.taint = new Taint();
                         state.properties = buildOverlay(state);
                         yield null;
                     }
-                    state.taintAll();
+                    state.taint.taintAll();
                     Boundary.count(owner, name, desc);
                     yield null;
                 }
@@ -684,8 +700,8 @@ public final class SystemProperties {
                     String value = (String) args[1];
                     checkKey(key);
                     if (value == null) throw new NullPointerException();
-                    if (state.isTainted(key) || isWriteProtected(key)) {
-                        state.taintKey(key);
+                    if (state.taint.isTainted(key) || isWriteProtected(key)) {
+                        state.taint.taintKey(key);
                         yield Boundary.counted(owner, name, desc, String.class);
                     }
                     OverlayProperties props = ensureProperties(state);
@@ -696,8 +712,8 @@ public final class SystemProperties {
                 case "clearProperty" -> {
                     String key = (String) args[0];
                     checkKey(key);
-                    if (state.isTainted(key) || isWriteProtected(key)) {
-                        state.taintKey(key);
+                    if (state.taint.isTainted(key) || isWriteProtected(key)) {
+                        state.taint.taintKey(key);
                         yield Boundary.counted(owner, name, desc, String.class);
                     }
                     OverlayProperties props = ensureProperties(state);
@@ -708,7 +724,7 @@ public final class SystemProperties {
                 case "getProperty" -> {
                     String key = (String) args[0];
                     checkKey(key);
-                    if (state.isTainted(key) || isLaunchCounted(key)) {
+                    if (state.taint.isTainted(key) || isLaunchCounted(key)) {
                         yield Boundary.counted(owner, name, desc, String.class);
                     }
                     String value = readUntainted(state, key);
@@ -719,7 +735,7 @@ public final class SystemProperties {
             case "java/lang/Boolean" -> {
                 String key = (String) args[0];
                 if (key == null || key.isEmpty()) yield Boolean.FALSE;
-                if (state.isTainted(key) || isLaunchCounted(key)) {
+                if (state.taint.isTainted(key) || isLaunchCounted(key)) {
                     yield Boundary.counted(owner, name, desc, boolean.class);
                 }
                 yield "true".equalsIgnoreCase(readUntainted(state, key));
@@ -728,7 +744,7 @@ public final class SystemProperties {
                 String nm = (String) args[0];
                 Integer fallback = args.length == 1 ? null : (Integer) args[1];
                 if (nm == null || nm.isEmpty()) yield fallback;
-                if (state.isTainted(nm) || isLaunchCounted(nm)) {
+                if (state.taint.isTainted(nm) || isLaunchCounted(nm)) {
                     yield Boundary.counted(owner, name, desc, Integer.class);
                 }
                 String v = readUntainted(state, nm);
@@ -744,7 +760,7 @@ public final class SystemProperties {
                 String nm = (String) args[0];
                 Long fallback = args.length == 1 ? null : (Long) args[1];
                 if (nm == null || nm.isEmpty()) yield fallback;
-                if (state.isTainted(nm) || isLaunchCounted(nm)) {
+                if (state.taint.isTainted(nm) || isLaunchCounted(nm)) {
                     yield Boundary.counted(owner, name, desc, Long.class);
                 }
                 String v = readUntainted(state, nm);
@@ -764,7 +780,7 @@ public final class SystemProperties {
         if (isIntrinsic(key)) {
             return state.intrinsicSnapshot.get(key);
         }
-        String fixed = stockFixed(key);
+        String fixed = state.fixedValue(key);
         if (fixed != null) {
             return fixed;
         }
@@ -816,15 +832,18 @@ public final class SystemProperties {
     @SuppressWarnings("unchecked")
     static final class OverlayProperties extends Properties {
         private final State state;
+        private final Taint taint;
 
         OverlayProperties(State state, Map<String, String> intrinsic, String[] modEntries) {
             this.state = state;
+            this.taint = state.taint;
             for (Map.Entry<String, String> entry : intrinsic.entrySet()) {
                 super.put(entry.getKey(), entry.getValue());
             }
             if (stockFabricServer) {
                 for (Map.Entry<String, String> entry : STOCK_FIXED.entrySet()) {
-                    super.put(entry.getKey(), entry.getValue());
+                    String value = state.fixedValue(entry.getKey());
+                    if (value != null) super.put(entry.getKey(), value);
                 }
             }
             for (int i = 0; i + 1 < modEntries.length; i += 2) {
@@ -854,15 +873,15 @@ public final class SystemProperties {
 
         private boolean blockedKeyWrite(Object key) {
             if (!(key instanceof String s)) {
-                if (!isDetached()) state.taintAll();
+                taint.taintAll();
                 return true;
             }
             if (isLaunchCounted(s)) {
-                if (!isDetached()) state.taintKey(s);
+                taint.taintKey(s);
                 return true;
             }
-            if (!isDetached() && (state.isTainted(s) || isWriteProtected(s))) {
-                state.taintKey(s);
+            if (taint.isTainted(s) || (!isDetached() && isWriteProtected(s))) {
+                taint.taintKey(s);
                 return true;
             }
             return false;
@@ -870,7 +889,7 @@ public final class SystemProperties {
 
         private boolean blockedWrite(Object key, Object value) {
             if (!(key instanceof String s) || !(value instanceof String)) {
-                if (!isDetached()) state.taintAll();
+                taint.taintAll();
                 return true;
             }
             return blockedKeyWrite(s);
@@ -881,7 +900,7 @@ public final class SystemProperties {
             // omit (b3) launch-dependent keys (such as java.class.path) and must keep counting them.
             if (!(key instanceof String s)) return true;
             if (isLaunchCounted(s)) return true;
-            return !isDetached() && state.isTainted(s);
+            return taint.isTainted(s);
         }
 
         private boolean wholeTableCounted() {
@@ -891,7 +910,7 @@ public final class SystemProperties {
         }
 
         private boolean anyTainted() {
-            return !isDetached() && state.hasAnyTaint();
+            return taint.hasAnyTaint();
         }
 
         @Override public Object setProperty(String key, String value) {
@@ -939,37 +958,26 @@ public final class SystemProperties {
 
         @Override public void putAll(Map<?, ?> t) {
             Objects.requireNonNull(t);
-            List<Map.Entry<?, ?>> snapshot = new ArrayList<>(t.entrySet());
-            for (Map.Entry<?, ?> entry : snapshot) {
-                if (entry.getKey() == null || entry.getValue() == null) throw new NullPointerException();
-            }
             synchronized (state) {
-                boolean detached = isDetached();
-                boolean blocked = !detached && state.allTainted;
-                boolean hasNonString = false;
-                for (Map.Entry<?, ?> entry : snapshot) {
-                    Object k = entry.getKey();
-                    Object v = entry.getValue();
-                    if (!(k instanceof String s) || !(v instanceof String)) {
-                        hasNonString = true;
-                        blocked = true;
-                    } else if (isLaunchCounted(s) || (!detached && (state.isTainted(s) || isWriteProtected(s)))) {
-                        blocked = true;
+                List<Map.Entry<Object, Object>> snapshot = new ArrayList<>();
+                synchronized (this) {
+                    for (Map.Entry<?, ?> e : t.entrySet()) {
+                        // Capture each accessor exactly once under the public table monitor.
+                        snapshot.add(Map.entry(e.getKey(), e.getValue()));
                     }
                 }
-                if (blocked) {
-                    if (!detached) {
-                        if (hasNonString) state.taintAll();
-                        else for (Map.Entry<?, ?> entry : snapshot) state.taintKey(entry.getKey());
+                for (var entry : snapshot) {
+                    if (blockedWrite(entry.getKey(), entry.getValue())) {
+                        for (var skipped : snapshot) taint.taintKey(skipped.getKey());
+                        Boundary.count("java/util/Properties", "putAll", "(Ljava/util/Map;)V");
+                        return;
                     }
-                    Boundary.count("java/util/Properties", "putAll", "(Ljava/util/Map;)V");
-                    return;
                 }
-                for (Map.Entry<?, ?> entry : snapshot) {
-                    String k = (String) entry.getKey();
-                    String v = (String) entry.getValue();
-                    super.put(k, v);
-                    if (!detached) writeThroughPut(k, v);
+                for (var entry : snapshot) {
+                    String key = (String) entry.getKey();
+                    String value = (String) entry.getValue();
+                    super.put(key, value);
+                    if (!isDetached()) writeThroughPut(key, value);
                 }
             }
         }
@@ -1000,7 +1008,7 @@ public final class SystemProperties {
                     // ConcurrentHashMap#replaceNode tests `cv.equals(ev)` with the caller's value
                     // as the receiver, so the real JDK runs the mod's equals here and may answer
                     // true. Decaf never runs mod code under its lock: counted instead.
-                    if (!isDetached()) state.taintKey(key);
+                    taint.taintKey(key);
                     return (boolean) Boundary.counted("java/util/Properties", "remove",
                             "(Ljava/lang/Object;Ljava/lang/Object;)Z", boolean.class);
                 }
@@ -1035,7 +1043,7 @@ public final class SystemProperties {
                 }
                 if (!(oldValue instanceof String ov)) {
                     // As remove(Object, Object): CHM runs `oldValue.equals(current)`, mod code.
-                    if (!isDetached()) state.taintKey(key);
+                    taint.taintKey(key);
                     return (boolean) Boundary.counted("java/util/Properties", "replace",
                             "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z", boolean.class);
                 }
@@ -1058,10 +1066,13 @@ public final class SystemProperties {
                 String k = (String) key;
                 Object existing = super.get(k);
                 if (existing != null) return existing;
-                Object value = mappingFunction.apply(k);
+                Object value;
+                synchronized (this) {
+                    value = mappingFunction.apply(k);
+                }
                 if (value == null) return null;
                 if (!(value instanceof String v)) {
-                    if (!isDetached()) state.taintAll();
+                    taint.taintAll();
                     return Boundary.counted("java/util/Properties", "computeIfAbsent",
                             "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;", Object.class);
                 }
@@ -1082,14 +1093,17 @@ public final class SystemProperties {
                 String k = (String) key;
                 Object existing = super.get(k);
                 if (existing == null) return null;
-                Object value = remappingFunction.apply(k, existing);
+                Object value;
+                synchronized (this) {
+                    value = remappingFunction.apply(k, existing);
+                }
                 if (value == null) {
                     super.remove(k);
                     if (!isDetached()) writeThroughRemove(k);
                     return null;
                 }
                 if (!(value instanceof String v)) {
-                    if (!isDetached()) state.taintAll();
+                    taint.taintAll();
                     return Boundary.counted("java/util/Properties", "computeIfPresent",
                             "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;", Object.class);
                 }
@@ -1109,7 +1123,10 @@ public final class SystemProperties {
                 }
                 String k = (String) key;
                 Object existing = super.get(k);
-                Object value = remappingFunction.apply(k, existing);
+                Object value;
+                synchronized (this) {
+                    value = remappingFunction.apply(k, existing);
+                }
                 if (value == null) {
                     if (existing != null) {
                         super.remove(k);
@@ -1118,7 +1135,7 @@ public final class SystemProperties {
                     return null;
                 }
                 if (!(value instanceof String v)) {
-                    if (!isDetached()) state.taintAll();
+                    taint.taintAll();
                     return Boundary.counted("java/util/Properties", "compute",
                             "(Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;", Object.class);
                 }
@@ -1140,14 +1157,17 @@ public final class SystemProperties {
                 String k = (String) key;
                 String v = (String) value;
                 Object existing = super.get(k);
-                Object merged = existing == null ? v : remappingFunction.apply(existing, v);
+                Object merged;
+                synchronized (this) {
+                    merged = existing == null ? v : remappingFunction.apply(existing, v);
+                }
                 if (merged == null) {
                     super.remove(k);
                     if (!isDetached()) writeThroughRemove(k);
                     return null;
                 }
                 if (!(merged instanceof String mv)) {
-                    if (!isDetached()) state.taintAll();
+                    taint.taintAll();
                     return Boundary.counted("java/util/Properties", "merge",
                             "(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;",
                             Object.class);
@@ -1158,9 +1178,15 @@ public final class SystemProperties {
             }
         }
 
+        void skippedMutation() {
+            synchronized (state) {
+                taint.taintAll();
+            }
+        }
+
         @Override public void clear() {
             synchronized (state) {
-                if (!isDetached()) state.taintAll();
+                taint.taintAll();
                 Boundary.count("java/util/Properties", "clear", "()V");
             }
         }
@@ -1168,7 +1194,7 @@ public final class SystemProperties {
         @Override public void replaceAll(BiFunction<? super Object, ? super Object, ?> function) {
             Objects.requireNonNull(function);
             synchronized (state) {
-                if (!isDetached()) state.taintAll();
+                taint.taintAll();
                 Boundary.count("java/util/Properties", "replaceAll",
                         "(Ljava/util/function/BiFunction;)V");
             }
@@ -1189,19 +1215,17 @@ public final class SystemProperties {
         private void mergeLoaded(Properties tmp, String desc) {
             synchronized (state) {
                 boolean detached = isDetached();
-                boolean blocked = !detached && state.allTainted;
+                boolean blocked = taint.allTainted;
                 if (!blocked) {
                     for (String name : tmp.stringPropertyNames()) {
-                        if (isLaunchCounted(name) || (!detached && (state.isTainted(name) || isWriteProtected(name)))) {
+                        if (isLaunchCounted(name) || taint.isTainted(name) || (!detached && isWriteProtected(name))) {
                             blocked = true;
                             break;
                         }
                     }
                 }
                 if (blocked) {
-                    if (!detached) {
-                        for (String name : tmp.stringPropertyNames()) state.taintKey(name);
-                    }
+                    for (String name : tmp.stringPropertyNames()) taint.taintKey(name);
                     Boundary.count("java/util/Properties", "load", desc);
                     return;
                 }
@@ -1465,7 +1489,7 @@ public final class SystemProperties {
                             "()Ljava/util/Set;", Set.class);
                 }
             }
-            return new GuardedKeySet();
+            return new SetView<>(new GuardedKeySet());
         }
 
         @Override public Set<Map.Entry<Object, Object>> entrySet() {
@@ -1475,7 +1499,7 @@ public final class SystemProperties {
                             "()Ljava/util/Set;", Set.class);
                 }
             }
-            return new GuardedEntrySet();
+            return new SetView<>(new GuardedEntrySet());
         }
 
         @Override public Collection<Object> values() {
@@ -1485,11 +1509,55 @@ public final class SystemProperties {
                             "()Ljava/util/Collection;", Collection.class);
                 }
             }
-            return new GuardedValues();
+            return new View<>(new GuardedValues());
         }
 
         private Set<Object> rawKeySet() { return super.keySet(); }
         private Set<Map.Entry<Object, Object>> rawEntrySet() { return super.entrySet(); }
+
+        // Properties exposes fresh Serializable wrappers, never AbstractCollection.
+        // Keep the guarded implementations private and run view callbacks under the
+        // table monitor (the mutex of the JDK synchronized views).
+        class View<E> implements Collection<E>, java.io.Serializable {
+            final Collection<E> delegate;
+            View(Collection<E> delegate) { this.delegate = delegate; }
+
+            private <T> T locked(java.util.function.Supplier<T> operation) {
+                synchronized (state) {
+                    synchronized (OverlayProperties.this) {
+                        return operation.get();
+                    }
+                }
+            }
+
+            @Override public int size() { return delegate.size(); }
+            @Override public boolean isEmpty() { return delegate.isEmpty(); }
+            @Override public boolean contains(Object o) { return locked(() -> delegate.contains(o)); }
+            @Override public boolean remove(Object o) { return locked(() -> delegate.remove(o)); }
+            @Override public Iterator<E> iterator() { return delegate.iterator(); }
+            @Override public Spliterator<E> spliterator() { return delegate.spliterator(); }
+            @Override public Object[] toArray() { return delegate.toArray(); }
+            @Override public <T> T[] toArray(T[] a) { return delegate.toArray(a); }
+            @Override public String toString() { return delegate.toString(); }
+            @Override public void clear() { delegate.clear(); }
+            @Override public boolean add(E value) { throw new UnsupportedOperationException(); }
+            @Override public boolean addAll(Collection<? extends E> c) { throw new UnsupportedOperationException(); }
+            @Override public boolean removeIf(Predicate<? super E> f) { return locked(() -> delegate.removeIf(f)); }
+            @Override public boolean retainAll(Collection<?> c) { return locked(() -> delegate.retainAll(c)); }
+            @Override public boolean removeAll(Collection<?> c) { return locked(() -> delegate.removeAll(c)); }
+            @Override public boolean containsAll(Collection<?> c) {
+                return locked(() -> {
+                    for (Object o : c) if (o == null || !delegate.contains(o)) return false;
+                    return true;
+                });
+            }
+        }
+
+        private final class SetView<E> extends View<E> implements Set<E> {
+            SetView(Set<E> delegate) { super(delegate); }
+            @Override public boolean equals(Object o) { return this == o || delegate.equals(o); }
+            @Override public int hashCode() { return delegate.hashCode(); }
+        }
 
         private final class GuardedKeySet extends AbstractSet<Object> {
             @Override public int size() { return OverlayProperties.this.size(); }
@@ -1512,7 +1580,7 @@ public final class SystemProperties {
 
             @Override public void clear() {
                 synchronized (state) {
-                    if (!isDetached()) state.taintAll();
+                    taint.taintAll();
                     Boundary.count("java/util/Set", "clear", "()V");
                 }
             }
@@ -1527,7 +1595,7 @@ public final class SystemProperties {
             @Override public boolean retainAll(Collection<?> c) {
                 Objects.requireNonNull(c);
                 synchronized (state) {
-                    if (!isDetached()) state.taintAll();
+                    taint.taintAll();
                     return (boolean) Boundary.counted("java/util/Collection", "retainAll",
                             "(Ljava/util/Collection;)Z", boolean.class);
                 }
@@ -1536,7 +1604,7 @@ public final class SystemProperties {
             @Override public boolean removeIf(Predicate<? super Object> filter) {
                 Objects.requireNonNull(filter);
                 synchronized (state) {
-                    if (!isDetached()) state.taintAll();
+                    taint.taintAll();
                     return (boolean) Boundary.counted("java/util/Collection", "removeIf",
                             "(Ljava/util/function/Predicate;)Z", boolean.class);
                 }
@@ -1570,20 +1638,23 @@ public final class SystemProperties {
             @Override public boolean contains(Object o) {
                 if (!(o instanceof Map.Entry<?, ?> entry)) return false;
                 Object k = entry.getKey();
-                Object v = entry.getValue();
-                if (k == null || v == null) return false;
+                if (k == null) return false;
                 synchronized (state) {
                     if (readBlocked(k)) {
                         return (boolean) Boundary.counted("java/util/Set", "contains",
                                 "(Ljava/lang/Object;)Z", boolean.class);
                     }
+                    // The accessor may initialize a class or replace this mapping.
+                    Object cur = OverlayProperties.super.get(k);
+                    if (cur == null) return false;
+                    Object v = entry.getValue();
+                    if (v == null) return false;
                     // CHM EntrySetView#contains runs `v.equals(current)` (the entry's value,
                     // mod code) once the key is present: counted for a non-String value.
                     if (!(v instanceof String vs)) {
                         return (boolean) Boundary.counted("java/util/Set", "contains",
                                 "(Ljava/lang/Object;)Z", boolean.class);
                     }
-                    Object cur = OverlayProperties.super.get((String) k);
                     return cur instanceof String cs && cs.equals(vs);
                 }
             }
@@ -1591,8 +1662,9 @@ public final class SystemProperties {
             @Override public boolean remove(Object o) {
                 if (!(o instanceof Map.Entry<?, ?> entry)) return false;
                 Object k = entry.getKey();
+                if (k == null) return false;
                 Object v = entry.getValue();
-                if (k == null || v == null) return false;
+                if (v == null) return false;
                 synchronized (state) {
                     if (blockedKeyWrite(k)) {
                         return (boolean) Boundary.counted("java/util/Set", "remove",
@@ -1600,7 +1672,7 @@ public final class SystemProperties {
                     }
                     if (!(v instanceof String vs)) {
                         // CHM EntrySetView#remove is map.remove(k, v): mod equals, as above.
-                        if (!isDetached()) state.taintKey(k);
+                        taint.taintKey(k);
                         return (boolean) Boundary.counted("java/util/Set", "remove",
                                 "(Ljava/lang/Object;)Z", boolean.class);
                     }
@@ -1613,7 +1685,7 @@ public final class SystemProperties {
 
             @Override public void clear() {
                 synchronized (state) {
-                    if (!isDetached()) state.taintAll();
+                    taint.taintAll();
                     Boundary.count("java/util/Set", "clear", "()V");
                 }
             }
@@ -1628,7 +1700,7 @@ public final class SystemProperties {
             @Override public boolean retainAll(Collection<?> c) {
                 Objects.requireNonNull(c);
                 synchronized (state) {
-                    if (!isDetached()) state.taintAll();
+                    taint.taintAll();
                     return (boolean) Boundary.counted("java/util/Collection", "retainAll",
                             "(Ljava/util/Collection;)Z", boolean.class);
                 }
@@ -1637,7 +1709,7 @@ public final class SystemProperties {
             @Override public boolean removeIf(Predicate<? super Map.Entry<Object, Object>> filter) {
                 Objects.requireNonNull(filter);
                 synchronized (state) {
-                    if (!isDetached()) state.taintAll();
+                    taint.taintAll();
                     return (boolean) Boundary.counted("java/util/Collection", "removeIf",
                             "(Ljava/util/function/Predicate;)Z", boolean.class);
                 }
@@ -1671,7 +1743,7 @@ public final class SystemProperties {
 
             @Override public void clear() {
                 synchronized (state) {
-                    if (!isDetached()) state.taintAll();
+                    taint.taintAll();
                     Boundary.count("java/util/Collection", "clear", "()V");
                 }
             }
@@ -1679,7 +1751,7 @@ public final class SystemProperties {
             @Override public boolean remove(Object o) {
                 if (o == null) return false;
                 synchronized (state) {
-                    if (!isDetached()) state.taintAll();
+                    taint.taintAll();
                     return (boolean) Boundary.counted("java/util/Collection", "remove",
                             "(Ljava/lang/Object;)Z", boolean.class);
                 }
@@ -1687,15 +1759,16 @@ public final class SystemProperties {
 
             @Override public boolean removeAll(Collection<?> c) {
                 Objects.requireNonNull(c);
-                boolean modified = false;
-                for (Object e : c) modified |= remove(e);
-                return modified;
+                // CHM scans the backing table, removing every matching mapping.
+                skippedMutation();
+                return (boolean) Boundary.counted("java/util/Collection", "removeAll",
+                        "(Ljava/util/Collection;)Z", boolean.class);
             }
 
             @Override public boolean retainAll(Collection<?> c) {
                 Objects.requireNonNull(c);
                 synchronized (state) {
-                    if (!isDetached()) state.taintAll();
+                    taint.taintAll();
                     return (boolean) Boundary.counted("java/util/Collection", "retainAll",
                             "(Ljava/util/Collection;)Z", boolean.class);
                 }
@@ -1704,7 +1777,7 @@ public final class SystemProperties {
             @Override public boolean removeIf(Predicate<? super Object> filter) {
                 Objects.requireNonNull(filter);
                 synchronized (state) {
-                    if (!isDetached()) state.taintAll();
+                    taint.taintAll();
                     return (boolean) Boundary.counted("java/util/Collection", "removeIf",
                             "(Ljava/util/function/Predicate;)Z", boolean.class);
                 }

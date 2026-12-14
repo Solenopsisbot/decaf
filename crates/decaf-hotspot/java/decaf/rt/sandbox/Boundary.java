@@ -678,7 +678,13 @@ public final class Boundary {
                 throw decaf.rt.Placeholders.used(args[0], owner + "#" + name + desc);
             }
             return switch (plan) {
-                case COUNT -> counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                case COUNT -> {
+                    if (!isStatic && args[0] instanceof SystemProperties.OverlayProperties table
+                            && name.equals("loadFromXML") && desc.equals("(Ljava/io/InputStream;)V")) {
+                        table.skippedMutation();
+                    }
+                    yield counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
                 case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
                 case MODEL -> GameMarkers.lookup(owner, name)
                         ? GameMarkers.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args)

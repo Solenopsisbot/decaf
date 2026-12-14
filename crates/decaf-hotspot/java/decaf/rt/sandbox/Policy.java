@@ -408,6 +408,8 @@ final class Policy {
             case "java/util/concurrent/ConcurrentHashMap" ->
                     type.startsWith("(J") && (name.startsWith("forEach") || name.startsWith("search")
                             || name.startsWith("reduce")) ? Action.COUNT : Action.PASS;
+            case "java/util/Objects" -> name.equals("toIdentityString")
+                    && type.equals("(Ljava/lang/Object;)Ljava/lang/String;") ? Action.MODEL : Action.PASS;
             case "java/util/Collections" ->
                     name.equals("shuffle") && type.equals("(Ljava/util/List;)V") ? Action.COUNT : Action.PASS;
             case "java/util/ServiceLoader" -> switch (name) {
