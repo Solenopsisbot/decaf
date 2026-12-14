@@ -9129,13 +9129,13 @@ public class N2StreamCount {{
         let hs_n2 = run_hotspot_full(
             s,
             "main",
-            &facts,
+            &prod_facts,
             &run_cp_with_idex,
             "-Ddecaf.rewrite.cache=off",
             &jar,
         );
         assert!(
-            !hs_n2["failed"].as_array().unwrap().is_empty(),
+            hs_n2["failed"].as_array().is_some_and(|f| !f.is_empty()),
             "{name} must refuse: {hs_n2}"
         );
         assert!(
@@ -9913,23 +9913,48 @@ public interface Recipe<T> {
         ),
         (
             "net/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool.java".into(),
+            // 26.3: `Projection implements StringRepresentable`, CODEC is a `StringRepresentable.EnumCodec`.
             r#"package net.minecraft.world.level.levelgen.structure.pools;
-import com.mojang.serialization.Codec;
+import net.minecraft.util.StringRepresentable;
 public class StructureTemplatePool {
-    public enum Projection {
-        TERRAIN_MATCHING,
-        RIGID;
-        public static final Codec<Projection> CODEC = null;
+    public enum Projection implements StringRepresentable {
+        TERRAIN_MATCHING, RIGID;
+        public static final StringRepresentable.EnumCodec<Projection> CODEC = null;
+        @Override public String getSerializedName() { throw new AssertionError(); }
     }
 } // end"#
                 .into(),
+        ),
+        (
+            "net/minecraft/util/StringRepresentable.java".into(),
+            r#"package net.minecraft.util;
+import com.mojang.datafixers.util.Pair;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.DynamicOps;
+public interface StringRepresentable {
+    String getSerializedName();
+    class StringRepresentableCodec<S extends StringRepresentable> implements Codec<S> {
+        public <T> DataResult<Pair<S, T>> decode(DynamicOps<T> ops, T input) { throw new AssertionError(); }
+        public <T> DataResult<T> encode(S input, DynamicOps<T> ops, T prefix) { throw new AssertionError(); }
+    }
+    class EnumCodec<E extends Enum<E> & StringRepresentable> extends StringRepresentableCodec<E> {
+        public E byName(String name) { throw new AssertionError(); }
+    }
+} // end"#
+                .into(),
+        ),
+        (
+            // Vec3i.CODEC / BlockPos.CODEC call `Util.fixedSize` in 26.3: the class must exist.
+            "net/minecraft/util/Util.java".into(),
+            "package net.minecraft.util; public class Util {} // end".into(),
         ),
         (
             "net/minecraft/world/level/levelgen/structure/pools/StructurePoolElement.java".into(),
             r#"package net.minecraft.world.level.levelgen.structure.pools;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
 public abstract class StructurePoolElement {
-    public static <E extends StructurePoolElement> RecordCodecBuilder<E, StructureTemplatePool.Projection> projectionCodec() { throw new AssertionError(); }
+    protected static <E extends StructurePoolElement> RecordCodecBuilder<E, StructureTemplatePool.Projection> projectionCodec() { throw new AssertionError(); }
     public StructureTemplatePool.Projection getProjection() { throw new AssertionError(); }
 } // end"#
                 .into(),
@@ -9982,6 +10007,7 @@ import net.minecraft.util.valueproviders.IntProviders;
 import net.minecraft.world.item.crafting.Recipe;
 import net.minecraft.world.level.levelgen.structure.pools.SinglePoolElement;
 import net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement;
+import net.minecraft.world.level.levelgen.structure.pools.StructureTemplatePool;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 
 public class M1StackClean {
@@ -10028,6 +10054,13 @@ public class M1StackClean {
         return StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).getCallerClass();
     }
 
+    /** Never instantiated: only the subclass access to the protected static factory. */
+    abstract static class ProjectionAccess extends StructurePoolElement {
+        static <E extends StructurePoolElement> RecordCodecBuilder<E, StructureTemplatePool.Projection> proj() {
+            return StructurePoolElement.projectionCodec();
+        }
+    }
+
     @SuppressWarnings({"unchecked", "rawtypes"})
     public void onInitialize() {
         Codec vec3i = Vec3i.CODEC;
@@ -10037,7 +10070,9 @@ public class M1StackClean {
         Codec rk = ResourceKey.codec(Registries.ITEM);
         Codec ip = IntProviders.validateCodec(0, 16, Codec.INT.xmap(i -> (IntProvider) null, p -> 0));
         Codec ci = Recipe.CommonInfo.MAP_CODEC.codec();
-        Codec proj = RecordCodecBuilder.create(inst -> inst.group(StructurePoolElement.projectionCodec()).apply(inst, p -> null));
+        // projectionCodec() is protected in 26.3: a mod reaches it from a subclass, as worldweaver does.
+        Codec proj = RecordCodecBuilder.<StructurePoolElement>create(
+            inst -> inst.group(ProjectionAccess.<StructurePoolElement>proj()).apply(inst, p -> null));
 
         // Exact MC 26.3 null-encode NPEs (catching & reading getMessage() without trace inspection -> 0 counts).
         expectNpe("Vec3i.CODEC(null)", "Cannot invoke \"net.minecraft.core.Vec3i.getX()\" because \"pos\" is null",
@@ -10103,22 +10138,23 @@ public class M1StackClean {
     for (name, expected_member, body) in [
         (
             "mstack_throwable_get_stack_trace",
-            "java/lang/Throwable#getStackTrace",
+            // Counted under the member the mod's bytecode names (javac: the static type).
+            "java/lang/NullPointerException#getStackTrace()",
             "try { Vec3i.CODEC.encodeStart(JsonOps.INSTANCE, null); } catch (NullPointerException e) { e.getStackTrace(); }",
         ),
         (
             "mstack_print_stack_trace_writer",
-            "java/lang/Throwable#printStackTrace(Ljava/io/PrintWriter;)V",
+            "java/lang/NullPointerException#printStackTrace(Ljava/io/PrintWriter;)V",
             "try { SinglePoolElement.TEMPLATE_CODEC.encodeStart(JsonOps.INSTANCE, null); } catch (NullPointerException e) { StringWriter sw = new StringWriter(); e.printStackTrace(new PrintWriter(sw)); if (!sw.toString().isEmpty()) throw new IllegalStateException(\"leaked trace into PrintWriter: \" + sw); }",
         ),
         (
             "mstack_print_stack_trace_stream",
-            "java/lang/Throwable#printStackTrace(Ljava/io/PrintStream;)V",
+            "java/lang/NullPointerException#printStackTrace(Ljava/io/PrintStream;)V",
             "try { SinglePoolElement.TEMPLATE_CODEC.encodeStart(JsonOps.INSTANCE, null); } catch (NullPointerException e) { java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(); e.printStackTrace(new java.io.PrintStream(baos)); if (baos.size() != 0) throw new IllegalStateException(\"leaked trace into PrintStream\"); }",
         ),
         (
             "mstack_wrapped_cause_print_stack_trace",
-            "java/lang/Throwable#printStackTrace(Ljava/io/PrintWriter;)V",
+            "java/lang/RuntimeException#printStackTrace(Ljava/io/PrintWriter;)V",
             "try { Vec3i.CODEC.encodeStart(JsonOps.INSTANCE, null); } catch (NullPointerException e) { RuntimeException w = new RuntimeException(\"wrap\", e); StringWriter sw = new StringWriter(); w.printStackTrace(new PrintWriter(sw)); if (!sw.toString().isEmpty()) throw new IllegalStateException(\"leaked wrapped cause trace\"); }",
         ),
         (

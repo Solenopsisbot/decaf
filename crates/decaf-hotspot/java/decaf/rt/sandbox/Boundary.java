@@ -1147,7 +1147,8 @@ public final class Boundary {
                     }
                 }
             } else if (receiver instanceof Thread && name.equals("getStackTrace")) {
-                StackTraceElement[] trace = (StackTraceElement[]) originalArray.invokeExact(args);
+                // invokeExact needs the handle's own (Object[])Object type at the call site.
+                StackTraceElement[] trace = (StackTraceElement[]) (Object) originalArray.invokeExact(args);
                 int start = 0;
                 if (start < trace.length
                         && trace[start].getClassName().equals("java.lang.Thread")
@@ -1177,7 +1178,8 @@ public final class Boundary {
                         return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                     }
                 } else {
-                    StackTraceElement[] trace = (StackTraceElement[]) originalArray.invokeExact(args);
+                    // invokeExact needs the handle's own (Object[])Object type at the call site.
+                    StackTraceElement[] trace = (StackTraceElement[]) (Object) originalArray.invokeExact(args);
                     if (hasDecafRuntimeFrame(trace)) {
                         return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                     }

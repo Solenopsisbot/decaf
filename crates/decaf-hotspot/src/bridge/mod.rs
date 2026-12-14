@@ -3872,20 +3872,6 @@ impl Backend {
         args: &[Value],
     ) -> Result<Option<Result<Value, Fail>>, Fail> {
         self.host_calls += 1;
-        // B1″(a): MC 26.3's `IdentifierException` has only two trivial constructors:
-        // `super(StringEscapeUtils.escapeJava(msg))` and `super(StringEscapeUtils.escapeJava(msg), cause)`.
-        // `ShimGen` (9ac4c4a1a, shipped in fdcd7c055) already replays that exact prologue before
-        // routing here, so the RuntimeException superclass is fully initialized and the body is an
-        // exact void no-op (placeholder arguments are still refused in `dispatch`).
-        if route.member.owner == "net/minecraft/IdentifierException"
-            && route.member.name == "<init>"
-            && matches!(
-                route.member.descriptor.as_str(),
-                "(Ljava/lang/String;)V" | "(Ljava/lang/String;Ljava/lang/Throwable;)V"
-            )
-        {
-            return Ok(Some(Ok(Value::Void)));
-        }
         if let Some(recv) = receiver
             && route.direct.accepts(recv, args)
         {
