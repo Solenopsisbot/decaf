@@ -2578,7 +2578,12 @@ public final class ModThreads {
             observeTaskUntimed(task);
             throw failure;
         } catch (CancellationException cancelled) {
-            observeTaskUntimed(task, true);
+            // CompletableFuture.get also calls CompletionException.getCause().
+            // A user override can throw cancellation from a failed future. Leave
+            // that outcome available to a later join in this same context.
+            if (!(future instanceof SupervisedFuture<?>) || future.isCancelled()) {
+                observeTaskUntimed(task, true);
+            }
             throw cancelled;
         }
         observeTaskUntimed(task);

@@ -123,6 +123,37 @@ public final class ManualCompletion {
         return effects + "/" + refusals + "/" + (Counted.total() - effects) + "/" + task.completedObserved.get();
     }
 
+    static void throwingCause() throws Exception {
+        var signal = new CancellationException("accessor");
+        var failure = new CompletionException("body", null) {
+            @Override public Throwable getCause() { throw signal; }
+        };
+        AtomicReference<Runnable> held = new AtomicReference<>();
+        CompletableFuture<Integer> f = ModThreads.supplyAsyncForTest(() -> {
+            work();
+            throw failure;
+        }, held::set, owner);
+        held.get().run();
+        check(!f.isCancelled(), "the supplier failed normally");
+        try {
+            ModThreads.getForTest(f);
+            throw new AssertionError("get returned");
+        } catch (CancellationException e) {
+            check(e == signal, "accessor exception changed");
+        }
+        check(Counted.total() == 0 && Boundary.refusalCount() == 0, "get imported an unread failure");
+        for (int i = 0; i < 2; ++i) {
+            try {
+                ModThreads.cfJoinForTest(f);
+                throw new AssertionError("join returned");
+            } catch (CompletionException e) {
+                check(e == failure, "join changed exception identity");
+            }
+            check(Counted.total() == 1 && Boundary.refusalCount() == 1
+                    && "body".equals(Boundary.refusalAt(0)), "join lost or duplicated failure effects");
+        }
+    }
+
     static void controls() throws Exception {
         for (boolean exceptional : new boolean[] { false, true }) {
             AtomicReference<Runnable> held = new AtomicReference<>();
@@ -308,6 +339,10 @@ public final class ManualCompletion {
     public static String run(String scenario) throws Exception {
         ModThreads.pushDispatchOrigin("manual", "main");
         try {
+            if (scenario.equals("accessor")) {
+                throwingCause();
+                return scenario;
+            }
             if (scenario.equals("controls")) {
                 controls();
                 return "controls";
@@ -336,7 +371,7 @@ fn manual_completion_does_not_join_the_body_or_its_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let classes =
         s1::compile_runtime_with_probe(dir.path(), "decaf/rt/sandbox/ManualCompletion.java", PROBE);
-    let mut cases = vec!["controls".to_string()];
+    let mut cases = vec!["controls".to_string(), "accessor".to_string()];
     for shape in ["direct", "all"] {
         for kind in ["value", "failure", "cancel"] {
             for order in ["early", "late", "waiting"] {
@@ -416,6 +451,7 @@ fn exercise(case: &str) {
             // running supplier still incurs its body count and missing join.
             let (clean, expected, expected_window) = match case {
                 "controls" => (true, 5, case),
+                "accessor" => (true, 1, case),
                 "chain" => (true, 1, case),
                 "help-supplier" => (false, 3, case),
                 _ if case.starts_with("help-") => (true, 2, case),
