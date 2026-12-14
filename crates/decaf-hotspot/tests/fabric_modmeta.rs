@@ -1867,6 +1867,10 @@ fn parent_library_property_readers_follow_overlay_and_launch_key_policy() {
 
 import com.google.common.base.StandardSystemProperty;
 import com.google.gson.reflect.TypeToken;
+import io.netty.buffer.AdaptiveByteBufAllocator;
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.PooledByteBufAllocator;
+import io.netty.buffer.Unpooled;
 import io.netty.util.internal.SystemPropertyUtil;
 import java.lang.constant.ClassDesc;
 import java.lang.invoke.MethodHandles;
@@ -1939,6 +1943,8 @@ public final class LibPropsProbe {
         check("false".equals(SystemPropertyUtil.get("fabric.development", "false")), "netty stock-unset fabric.dev");
         check(SystemProperties.getProperty("fabric-api.datagen") == null, "lang3 stock-unset datagen");
         check(Util.safeGetSystemProperty("fabric-api.datagen") == null, "slf4j stock-unset datagen");
+        // An unpooled buffer's sizing is its own: answered, uncounted (the shared allocators count).
+        check(Unpooled.buffer(300000).maxFastWritableBytes() == 300000, "unpooled maxFastWritableBytes");
         // calls-r4 ruling 2: night-config's static-cached keys read null, uncounted (a write counts).
         check(System.getProperty("nightconfig.accessDeniedRetryMaxTimes") == null, "nightconfig read");
 
@@ -2102,6 +2108,21 @@ public final class LibPropsProbe {
     public static void lang3ClassUtilsGetClassCounted() throws Exception {
         kept = Arrays.toString(ClassUtils.getClass(SSP).getEnumConstants());
     }
+    // calls-r4 phase 1: netty's shared allocators are sized from Runtime#maxMemory once per JVM
+    // (maxFastWritableBytes below read 524288 on Decaf's default heap, 300000 under lowmem).
+    public static void nettyDefaultAllocatorCounted() {
+        kept = ByteBufAllocator.DEFAULT.heapBuffer(300000).maxFastWritableBytes();
+    }
+    public static void nettyAdaptiveOwnerDefaultCounted() {
+        kept = AdaptiveByteBufAllocator.DEFAULT.heapBuffer(300000).maxFastWritableBytes();
+    }
+    public static void nettyDefaultReflectCounted() throws Exception {
+        kept = ByteBufAllocator.class.getField("DEFAULT").get(null).toString();
+    }
+    public static void nettyPooledDefaultCounted() {
+        kept = PooledByteBufAllocator.DEFAULT.metric().numHeapArenas();
+    }
+    public static void nettyPooledArenasCounted() { kept = PooledByteBufAllocator.defaultNumHeapArena(); }
     // calls-r4 ruling 2: a write to a key night-config caches at class init counts.
     public static void nightconfigWriteCounted() {
         System.setProperty("nightconfig.accessDeniedRetryMaxTimes", "5");
@@ -2426,6 +2447,27 @@ public final class SspHolder {
             "lang3ClassUtilsGetClassCounted",
             "org/apache/commons/lang3/ClassUtils#getClass(Ljava/lang/String;)Ljava/lang/Class;",
         ),
+        // calls-r4 phase 1: netty's maxMemory-sized shared allocators count where mod code takes them.
+        (
+            "nettyDefaultAllocatorCounted",
+            "io/netty/buffer/ByteBufAllocator#DEFAULTLio/netty/buffer/ByteBufAllocator;",
+        ),
+        (
+            "nettyAdaptiveOwnerDefaultCounted",
+            "io/netty/buffer/AdaptiveByteBufAllocator#DEFAULTLio/netty/buffer/ByteBufAllocator;",
+        ),
+        (
+            "nettyDefaultReflectCounted",
+            "java/lang/reflect/Field#get(Ljava/lang/Object;)Ljava/lang/Object;",
+        ),
+        (
+            "nettyPooledDefaultCounted",
+            "io/netty/buffer/PooledByteBufAllocator#DEFAULTLio/netty/buffer/PooledByteBufAllocator;",
+        ),
+        (
+            "nettyPooledArenasCounted",
+            "io/netty/buffer/PooledByteBufAllocator#defaultNumHeapArena()I",
+        ),
         // calls-r4 ruling 2: night-config caches this key at class init; a write counts.
         (
             "nightconfigWriteCounted",
@@ -2499,7 +2541,7 @@ public final class SspHolder {
     // Primitive boolean return from SLF4J Util.safeGetBooleanSystemProperty counts (hollow).
     let slf4j_bool = make_jar("slf4jHeadlessBoolCounted");
     let slf4j_bool_rep = launch(&inputs, "main", &[slf4j_bool]);
-    assert_eq!(slf4j_bool_rep["verdict"], "hollow", "{slf4j_bool_rep}");
+    assert_eq!(slf4j_bool_rep["verdict"], "ran-hollow", "{slf4j_bool_rep}");
     assert!(
         counted(&slf4j_bool_rep).contains_key(
             "org/slf4j/helpers/Util#safeGetBooleanSystemProperty(Ljava/lang/String;)Z"

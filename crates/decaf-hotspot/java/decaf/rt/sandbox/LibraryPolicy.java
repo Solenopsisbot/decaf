@@ -318,6 +318,10 @@ final class LibraryPolicy {
         return switch (owner) {
             // calls-r4 ruling 1: the whole class counts for mod code (see standardSystemProperty).
             case "com/google/common/base/StandardSystemProperty" -> Action.COUNT;
+            // calls-r4 phase 1 (netty allocator probe): these answer from the JVM's heap and
+            // core count (defaultNumHeapArena divides Runtime#maxMemory) or from io.netty.* keys
+            // read once in <clinit>; see nettySharedAllocatorField.
+            case "io/netty/buffer/PooledByteBufAllocator" -> name.startsWith("default") ? Action.COUNT : null;
             case "org/apache/commons/lang3/SystemUtils" -> switch (name) {
                 case "getUserDir", "getUserDirPath", "isJavaAwtHeadless",
                         "getEnvironmentVariable", "getHostName" -> Action.COUNT;
@@ -382,6 +386,28 @@ final class LibraryPolicy {
 
     /** Guava's {@code StandardSystemProperty}, internal name. */
     static final String STANDARD_SYSTEM_PROPERTY = "com/google/common/base/StandardSystemProperty";
+
+    /**
+     * calls-r4 phase 1 (netty allocator probe): netty's shared allocators are sized once per
+     * JVM from {@code Runtime#maxMemory} ({@code AdaptivePoolingAllocator.IS_LOW_MEM} picks chunk
+     * and pooled-buffer sizes; {@code PooledByteBufAllocator} its arena count), and mod code can
+     * read that sizing with nothing counted: {@code ByteBufAllocator.DEFAULT.heapBuffer(300000)
+     * .maxFastWritableBytes()} answered 524288 on Decaf's default heap and 300000 under
+     * {@code lowmem}'s 512 MiB. Heap size is a launch choice ({@code Runtime#maxMemory} is
+     * counted), so a read of a shared allocator counts: {@code ByteBufAllocator.DEFAULT}
+     * (also reached as {@code AdaptiveByteBufAllocator.DEFAULT} or through any implementing
+     * class, so the match is by name and type, not owner; a mod's own field of that name and type
+     * over-counts), {@code PooledByteBufAllocator.DEFAULT}, and {@code ByteBufUtil.DEFAULT_ALLOCATOR}.
+     * Their constructors are REFUSE in {@link LibraryMembers} already.
+     */
+    static boolean nettySharedAllocatorField(String name, String desc) {
+        return switch (name) {
+            case "DEFAULT" -> desc.equals("Lio/netty/buffer/ByteBufAllocator;")
+                    || desc.equals("Lio/netty/buffer/PooledByteBufAllocator;");
+            case "DEFAULT_ALLOCATOR" -> desc.equals("Lio/netty/buffer/ByteBufAllocator;");
+            default -> false;
+        };
+    }
 
     /**
      * calls-r4 ruling 1: whether a class name, descriptor or signature names Guava's

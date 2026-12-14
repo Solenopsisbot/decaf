@@ -922,6 +922,7 @@ public final class Rewrite {
 
     private static boolean countedLibraryField(FieldInstruction f) {
         if (f.opcode() != Opcode.GETSTATIC) return false;
+        if (LibraryPolicy.nettySharedAllocatorField(f.name().stringValue(), f.type().stringValue())) return true;
         String owner = f.owner().asInternalName();
         return switch (owner) {
             case "org/apache/commons/lang3/SystemUtils" -> LibraryPolicy.library(owner)

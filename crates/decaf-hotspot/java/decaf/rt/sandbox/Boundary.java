@@ -1366,6 +1366,11 @@ public final class Boundary {
             if (ownerName.equals(LibraryPolicy.STANDARD_SYSTEM_PROPERTY) && LibraryPolicy.library(ownerName)) {
                 return Action.COUNT;
             }
+            // netty's shared allocators (LibraryPolicy.nettySharedAllocatorField).
+            if (LibraryPolicy.library(ownerName) && java.lang.reflect.Modifier.isStatic(field.getModifiers())
+                    && LibraryPolicy.nettySharedAllocatorField(name, field.getType().descriptorString())) {
+                return Action.COUNT;
+            }
             if (!Policy.internal(ownerName) && !(owner == System.class && consoleField(name))) {
                 return Action.PASS;
             }
