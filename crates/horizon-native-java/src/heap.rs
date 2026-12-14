@@ -3230,6 +3230,87 @@ mod tests {
         assert_eq!(host.take_tooltip_sink(&sink).len(), 1);
     }
 
+    /// The HotSpot bridge uses an extra zero for JVM-origin allocations. Identity
+    /// keeps the exact digits, even in a nested marker rebuilt from text.
+    #[test]
+    fn jar_object_origin_survives_key_and_marker_round_trips() {
+        use crate::{HostKind, HostRef, jar_object};
+        for n in [0, 12, usize::MAX - 1] {
+            let key = format!("demo/A#B#0{n}");
+            let digits = format!("0{n}");
+            let value = jar_object::handle(key.clone());
+            let Value::Host(ref handle) = value else {
+                unreachable!()
+            };
+            let canonical = HostRef::new(HostKind::JarObject, format!("demo/A#B#{n}"));
+            assert_eq!(handle.same_object(&canonical), Some(false));
+            assert_ne!(handle.cmp(&canonical), std::cmp::Ordering::Equal);
+            assert_eq!(
+                jar_object::parse_key(&key),
+                Some(("demo/A#B", digits.as_str()))
+            );
+            assert_eq!(handle.class(), Some("demo/A#B"));
+            assert_eq!(jar_object::stored_value(&key), value);
+            assert_eq!(jar_object::object_key(&value), Some(key.as_str()));
+            assert_eq!(value_text(&value), Some(key.as_str()));
+            assert_eq!(field_receiver(&field(&key, "x")), key);
+            assert!(format!("{handle:?}").contains(&key));
+            assert_eq!(HostRef::decode(&handle.encode()).as_ref(), Some(handle));
+            assert_eq!(
+                crate::parse_value_marker(&crate::collection_item_marker(&value)).unwrap(),
+                value
+            );
+            let nested = HostRef::of_values(HostKind::Optional, std::slice::from_ref(&value));
+            let decoded = HostRef::decode(&nested.encode()).unwrap();
+            assert_eq!(decoded.values().unwrap(), [value]);
+            assert_eq!(nested_owner(&key, (n, 0)), NestedOwner::Nested);
+            assert_eq!(nested_owner(&key, (n + 1, 0)), NestedOwner::Session);
+        }
+    }
+
+    #[test]
+    fn tracing_matches_exact_digits_but_frees_in_numeric_order() {
+        let mut host = StdHost::new();
+        let mut heap = JavaHeap::default();
+        for key in [
+            "demo/Node#00",
+            "demo/Node#09",
+            "demo/Node#10",
+            "demo/Node#012",
+        ] {
+            heap.fields.insert(field(key, "x"), Value::Int(1));
+        }
+        // A stripped spelling must not trace the tagged row or vice versa.
+        let trace = Collectable::new(&heap, &host);
+        let mut reached = vec![false; trace.markers.len()];
+        let mut pending = Vec::new();
+        trace.scan(
+            "demo/Node#0 demo/Node#12 demo/Node#010",
+            &mut reached,
+            &mut pending,
+        );
+        assert!(pending.is_empty());
+        trace.scan("demo/Node#012", &mut reached, &mut pending);
+        assert_eq!(pending, [trace.index["demo/Node#012"]]);
+
+        collect(
+            &mut heap,
+            &mut host,
+            &["demo/Node#012 demo/Node#00 demo/Node#10".into()],
+        );
+        assert_eq!(
+            objects(&heap),
+            ["demo/Node#00", "demo/Node#012", "demo/Node#10"]
+        );
+        assert_eq!(heap.next_object, 13);
+        let freed = &host.freed_objects;
+        assert!(freed.holds_key("demo/Node#09"));
+        assert!(freed.holds_key("demo/Node#11"));
+        for n in 0..=13 {
+            assert_eq!(freed.contains(n), (1..10).contains(&n) || n == 11);
+        }
+    }
+
     /// Every `#<digits>` a text holds, embedded keys included.
     #[test]
     fn numbers_are_read_from_every_key_a_text_names() {

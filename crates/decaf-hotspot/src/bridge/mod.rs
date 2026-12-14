@@ -95,7 +95,7 @@ pub struct State {
     facts: Arc<Facts>,
     routes: Routes,
     handles: Handles,
-    next_java_object: usize,
+    next_java_array: usize,
     enum_values: HashMap<(String, String), Value>,
     /// How many lambdas have crossed into the host.
     lambdas_crossed: usize,
@@ -263,9 +263,6 @@ pub struct Backend {
     /// The shim classes, to tell an object the JVM allocated from one.
     facts: Arc<Facts>,
 }
-
-// Java-only identities do not collide with small interpreter allocation serials.
-const JAVA_OBJECT_START: usize = (usize::MAX / 2) + 1;
 
 static STATE: Locked<State> = Locked::new(None);
 /// Active session facts mirror protected by a short-held `std::sync::Mutex` (separate from
@@ -1060,7 +1057,8 @@ impl State {
             facts,
             routes,
             handles: Handles::default(),
-            next_java_object: JAVA_OBJECT_START,
+            // Array keys do not name jar objects or raise the object allocation floor.
+            next_java_array: (usize::MAX / 2) + 1,
             enum_values: HashMap::new(),
             lambdas_crossed: 0,
             live_lambdas: HashMap::new(),
@@ -2266,17 +2264,14 @@ impl State {
             self.facts.class(&cls).is_some_and(|c| c.is_enum),
         ) {
             self.enum_constant(&cls, &name)?
-        } else {
-            let n = self.next_java_object;
-            self.next_java_object = n
+        } else if cls.starts_with('[') {
+            let n = self.next_java_array;
+            self.next_java_array = n
                 .checked_add(1)
                 .ok_or_else(|| Fail::Refuse("Java handle serial exhausted".into()))?;
-            let kind = if cls.starts_with('[') {
-                HostKind::Array
-            } else {
-                HostKind::JarObject
-            };
-            Value::Host(HostRef::new(kind, format!("{cls}#{n}")))
+            Value::Host(HostRef::new(HostKind::Array, format!("{cls}#{n}")))
+        } else {
+            self.backend.java_object(&cls)?
         };
         if let Some(o) = fetched {
             env.delete_local_ref(o)?;
@@ -3861,10 +3856,14 @@ fn boxed_value(
     }))
 }
 
+/// The model writes canonical decimal numbers, including `#0`. An extra leading
+/// zero tags a Java object even after its handle is gone or a model has stored
+/// only its key. Keep the digits: the heap traces and frees objects by number.
 fn java_allocated(value: &Value) -> bool {
     matches!(value, Value::Host(h) if h.kind() == HostKind::JarObject
-        && h.key().rsplit_once('#').and_then(|(_, n)| n.parse::<usize>().ok())
-            .is_some_and(|n| n >= JAVA_OBJECT_START))
+    && h.key().rsplit_once('#').is_some_and(|(_, n)| {
+        n.len() > 1 && n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+    }))
 }
 
 /// Whether `value` is the enum constant whose host value is `constant`. The
@@ -3879,6 +3878,22 @@ fn same_constant(value: &Value, constant: &Value) -> bool {
 }
 
 impl Backend {
+    /// Reserve a number just as an allocating upcall does. A separate high range
+    /// cannot tell us where an object came from: a collection advances the model's
+    /// floor past every numbered row, including a Java-created Item$Properties.
+    fn java_object(&mut self, class: &str) -> Result<Value, Fail> {
+        let host = self.host();
+        let n = host.allocation_floor().0;
+        let next = n
+            .checked_add(1)
+            .ok_or_else(|| Fail::Refuse("Java handle serial exhausted".into()))?;
+        host.raise_allocation_floor(next, 0);
+        Ok(Value::Host(HostRef::new(
+            HostKind::JarObject,
+            format!("{class}#0{n}"),
+        )))
+    }
+
     /// Open a session over the host and `table`, the model table routes bind into
     /// at their first call. `bound` is the size of H2's table at this point.
     fn open_session(&mut self, host: StdHost, table: Arc<ModelRoutes>, bound: usize) {
@@ -7548,8 +7563,191 @@ mod lock_tests {
 mod upcall_allocation_floor_tests {
     //! r14 review M2: the bridge's own upcall counter (`Backend::next_object`, for host models
     //! that number jar objects on an upcall: `Vec2.ZERO`) numbers from the model session's
-    //! allocation floor and reserves what it hands out. No JVM: a `getstatic` the host answers.
+    //! allocation floor and reserves what it hands out.
     use super::*;
+
+    /// A shim constructor leaves a row in the resident heap. Collecting it must not
+    /// make the next model allocation look like a collected Java object (WorldWeaver).
+    #[test]
+    fn fresh_builder_after_collecting_java_objects() {
+        after_collection("fresh_builder_after_collecting_java_objects", false);
+    }
+
+    #[test]
+    fn same_class_allocations_after_collection_do_not_alias() {
+        after_collection("same_class_allocations_after_collection_do_not_alias", true);
+    }
+
+    fn after_collection(test: &str, check_alias: bool) {
+        use crate::vm::{Vm, VmConfig};
+        use std::process::Command;
+
+        let (Ok(shims), Ok(cp)) = (
+            std::env::var("DECAF_MODMETA_SHIMS"),
+            std::env::var("DECAF_FABRIC_CP"),
+        ) else {
+            assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+            eprintln!("skipped: needs the production Fabric shims and runtime");
+            return;
+        };
+        // One HotSpot VM per process.
+        if std::env::var_os("DECAF_BUILDER_CHILD").is_none() {
+            let name = format!("{}::{test}", module_path!().split_once("::").unwrap().1);
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env("DECAF_BUILDER_CHILD", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let facts = Facts::read(&format!("{shims}/facts.txt")).unwrap();
+        let cp = std::iter::once(format!("{shims}/shims.jar"))
+            .chain(
+                cp.split(':')
+                    .filter(|s| !s.is_empty() && !s.ends_with("shims-fabric.jar"))
+                    .map(str::to_owned),
+            )
+            .collect::<Vec<_>>()
+            .join(":");
+        let vm = Vm::create(&VmConfig::from_env(&cp).unwrap()).unwrap();
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all JNI references are scoped to this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        let result = scope(&mut env, |env| {
+            crate::sandbox::register(env)?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let properties = env
+                .find_class("net/minecraft/world/item/Item$Properties")
+                .unwrap();
+            let held = env.new_object(&properties, "()V", &[]).unwrap();
+            // Cross COLLECT_SLACK. The trigger is the model heap's, independent of JVM GC.
+            for _ in 0..1024 {
+                let item = env.new_object(&properties, "()V", &[]).unwrap();
+                env.delete_local_ref(item).unwrap();
+            }
+            collection_point()?;
+            assert!(with(|s| s.backend.host().collection_count()) > 0);
+            if check_alias {
+                // The collection used to put the heap exactly at the next JVM serial.
+                // The next constructor and model allocation can even share a class.
+                let item = env.new_object(&properties, "()V", &[]).unwrap();
+                with(|s| {
+                    let java = s.decode_value(env, &item, "Ljava/lang/Object;").unwrap();
+                    let model = s
+                        .model_context()
+                        .allocate("net/minecraft/world/item/Item$Properties")
+                        .unwrap();
+                    assert!(s.handles.id(&java).is_some());
+                    assert_eq!(s.unknown_count(), 0);
+                    assert_eq!(
+                        s.handles.id(&model),
+                        None,
+                        "model {model:?} resolves to live JVM object {java:?}"
+                    );
+                    assert_ne!(number(&java), number(&model));
+                });
+                return Ok(());
+            }
+            let category = env
+                .get_static_field(
+                    "net/minecraft/world/entity/MobCategory",
+                    "MISC",
+                    "Lnet/minecraft/world/entity/MobCategory;",
+                )
+                .unwrap()
+                .l()
+                .unwrap();
+            let mut make = || {
+                let answer = env
+                    .call_static_method(
+                        "net/minecraft/world/entity/EntityType$Builder",
+                        "createNothing",
+                        concat!(
+                            "(Lnet/minecraft/world/entity/MobCategory;)",
+                            "Lnet/minecraft/world/entity/EntityType$Builder;"
+                        ),
+                        &[JValue::Object(&category)],
+                    )
+                    .and_then(|v| v.l());
+                assert!(
+                    answer.is_ok(),
+                    "new builder refused: {}",
+                    crate::java_error(env)
+                );
+                answer.unwrap()
+            };
+            let first = make();
+            let second = make();
+            assert!(!env.is_same_object(&first, &second).unwrap());
+            let same = env
+                .call_method(
+                    &held,
+                    "stacksTo",
+                    "(I)Lnet/minecraft/world/item/Item$Properties;",
+                    &[JValue::Int(16)],
+                )
+                .unwrap()
+                .l()
+                .unwrap();
+            assert!(env.is_same_object(&held, same).unwrap());
+            assert_eq!(with(|s| s.unknown_count()), 0);
+            Ok(())
+        });
+        attachment.detach().unwrap();
+        // SAFETY: the only attachment has detached.
+        unsafe { vm.destroy() }.unwrap();
+        result.unwrap();
+    }
+
+    #[test]
+    fn java_serials_share_the_floor_and_keep_their_origin() {
+        let mut state = State::new(StdHost::new(), Facts::default());
+        let class = "demo/A#B";
+        for serial in [0, 12, (usize::MAX / 2) + 1] {
+            state.host().raise_allocation_floor(serial, 0);
+            let java = state.java_object(class).unwrap();
+            let model = state.model_context().allocate(class).unwrap();
+            assert_eq!(number(&java), serial);
+            assert_eq!(number(&model), serial + 1);
+            assert!(java_allocated(&java));
+            assert!(!java_allocated(&model));
+            let Value::Host(ref handle) = java else {
+                unreachable!()
+            };
+            assert_eq!(handle.key(), format!("{class}#0{serial}"));
+            let rebuilt = Value::Host(HostRef::new(HostKind::JarObject, handle.key()));
+            let stripped = Value::Host(HostRef::new(
+                HostKind::JarObject,
+                format!("{class}#{serial}"),
+            ));
+            state.handles.insert(1, java, true);
+            assert_eq!(state.handles.id(&rebuilt), Some(1));
+            assert_eq!(state.handles.id(&stripped), None);
+            assert!(!java_allocated(&stripped));
+            state.handles.remove(1);
+            assert!(java_allocated(&rebuilt));
+        }
+    }
+
+    #[test]
+    fn the_last_java_serial_exhausts_both_allocators() {
+        let mut state = State::new(StdHost::new(), Facts::default());
+        state.host().raise_allocation_floor(usize::MAX - 1, 0);
+        let last = state.java_object("java/lang/Object").unwrap();
+        assert_eq!(number(&last), usize::MAX - 1);
+        assert!(
+            matches!(state.java_object("java/lang/Object"), Err(Fail::Refuse(reason)) if reason == "Java handle serial exhausted")
+        );
+        assert!(state.model_context().allocate("java/lang/Object").is_err());
+        assert_eq!(state.host().allocation_floor().0, usize::MAX);
+        assert_eq!(state.unknown_count(), 1);
+    }
 
     /// The number of a jar object's handle (`class#n`).
     fn number(value: &Value) -> usize {
