@@ -3121,30 +3121,36 @@ public class SysProps {
             "java/util/Properties#clear()V",
             false,
         ),
-        // calls-r3 re-review M4: non-String keys and values stay counted and never run mod equals/hashCode
+        // calls-r3 re-review M4: non-String keys and values stay counted and never run mod
+        // equals/hashCode. The counted call hands back a placeholder the probe only stores or
+        // drops, so the run is hollow, not refused; ThrowingKey's "boom-" would fail it.
         (
             "nonstring-get.jar",
             "p.SysProps::nonStringKeyGetColliding",
             "java/util/Properties#get(Ljava/lang/Object;)Ljava/lang/Object;",
-            true,
+            false,
         ),
         (
             "nonstring-throw-put.jar",
             "p.SysProps::nonStringKeyThrowingPut",
             "java/util/Properties#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-            true,
+            false,
         ),
         (
             "nonstring-val-put.jar",
             "p.SysProps::nonStringValuePut",
             "java/util/Properties#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-            true,
+            false,
         ),
     ] {
         let j = mod_jar(file, "sysprops", entry);
         let census = launch(&rt, &[&j], "main", true);
         let expected_verdict = if expect_refused { "refused" } else { "hollow" };
         assert_eq!(census["verdict"], expected_verdict, "{file}: {census}");
+        assert!(
+            !census.to_string().contains("boom-"),
+            "{file}: mod key code ran: {census}"
+        );
         assert!(
             census["counted_calls"].get(expected_count).is_some(),
             "{file}: expected count {expected_count} in {census}"
