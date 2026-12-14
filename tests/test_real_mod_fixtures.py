@@ -45,6 +45,32 @@ CLASS_RETENTION_SOURCES = {
 }
 
 
+def probe_dir(target: Path) -> Path:
+    """Prefer a complete pair, keeping a lone native probe for native-only checks."""
+    native = [target / name for name in ("fast", "debug")
+              if (target / name / "horizon-native-java").is_file()]
+    for path in native:
+        if (path / "horizon-jvm").is_file():
+            return path
+    return native[0] if native else target / "debug"
+
+
+class ProbeSelectionTest(unittest.TestCase):
+    def test_partial_fast_build_does_not_hide_debug_pair(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            fast, debug = target / "fast", target / "debug"
+            fast.mkdir()
+            debug.mkdir()
+            (fast / "horizon-native-java").touch()
+            self.assertEqual(probe_dir(target), fast)
+            (debug / "horizon-jvm").touch()
+            (debug / "horizon-native-java").touch()
+            self.assertEqual(probe_dir(target), debug)
+            (fast / "horizon-jvm").touch()
+            self.assertEqual(probe_dir(target), fast)
+
+
 class RealModFixtureTest(unittest.TestCase):
     def setUp(self) -> None:
         if shutil.which("javac") is None:
@@ -86,11 +112,7 @@ class RealModFixtureTest(unittest.TestCase):
 
     @property
     def bin_dir(self) -> Path:
-        for name in ("fast", "debug"):
-            path = ROOT / "target" / name
-            if (path / "horizon-native-java").is_file():
-                return path
-        return ROOT / "target" / "debug"
+        return probe_dir(ROOT / "target")
 
     def require_probes(self) -> None:
         """The corpus builds both probes up front; without them a Fabric jar is only metadata-only."""
