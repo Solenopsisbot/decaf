@@ -11252,6 +11252,77 @@ fn codecs_r5_overridden_method_reference_observations() {
     let mut mismatches = Vec::new();
     for (case, expected, count, both) in [
         (
+            "splitCaller",
+            "java.lang.StackStreamFactory$StackFrameTraverser",
+            "java/lang/StackWalker#getCallerClass",
+            false,
+        ),
+        (
+            "splitFull",
+            "java.lang.StackStreamFactory$StackFrameTraverser",
+            "java/lang/StackWalker#walk",
+            false,
+        ),
+        (
+            "splitClasses",
+            "java.lang.StackStreamFactory$StackFrameTraverser",
+            "java/lang/StackWalker#walk",
+            false,
+        ),
+        ("splitFirst", "probe.StackObservation", "", false),
+        (
+            "splitRemainingCaller",
+            "java.lang.StackStreamFactory$StackFrameTraverser",
+            "",
+            false,
+        ),
+        (
+            "splitDeep",
+            "probe.StackObservation",
+            "java/lang/StackWalker#walk",
+            false,
+        ),
+        (
+            "plainSplit",
+            "java.util.stream.StreamSpliterators$WrappingSpliterator",
+            "",
+            false,
+        ),
+        (
+            "runtimeClassIndex",
+            "java.lang.IllegalAccessException",
+            "",
+            false,
+        ),
+        (
+            "runtimeFullIndex",
+            "java.lang.IllegalAccessException",
+            "",
+            false,
+        ),
+        (
+            "equalArray",
+            "refilled",
+            "ExceptionUtils#getRootCauseStackTrace(",
+            true,
+        ),
+        (
+            "equalList",
+            "refilled",
+            "ExceptionUtils#getRootCauseStackTraceList(",
+            true,
+        ),
+        (
+            "equalPrint",
+            "refilled",
+            "ExceptionUtils#printRootCauseStackTrace(",
+            true,
+        ),
+        ("equalJdk", "fixed", "", false),
+        ("plainRootArray", "fixed", "", true),
+        ("plainRootList", "fixed", "", true),
+        ("plainRootPrint", "fixed", "", true),
+        (
             "nestedCaller",
             "java.lang.StackStreamFactory$StackFrameTraverser",
             "",
@@ -11365,6 +11436,12 @@ fn codecs_r5_overridden_method_reference_observations() {
         ("fixed", "fixed", "", false),
         ("fixedStream", "fixed", "", false),
         ("fixedReader", "fixed", "", false),
+        (
+            "benignMessage",
+            "benign",
+            "#printStackTrace(Ljava/io/PrintWriter;)V",
+            false,
+        ),
         // These destinations are safe on the JDK, but we have no constructor
         // record for a method reference or an explicit charset overload.
         (
@@ -11381,68 +11458,92 @@ fn codecs_r5_overridden_method_reference_observations() {
         ),
     ] {
         for bound in [true, false].into_iter().take(if both { 2 } else { 1 }) {
-            let visits = if case.starts_with("reason") || case == "reflectIndex" {
-                1
+            let count = if !bound && case.starts_with("equal") {
+                "java/lang/reflect/Method#invoke"
             } else {
-                2
+                count
             };
-            let id = format!("observation_{}_{bound}", case.to_lowercase());
-            let jar = build_mod_jar_with_cp(
-                &s.dir.join(tag),
-                &id,
-                &libs,
-                "fabric",
-                "probe/StackObservation.java",
-                &include_str!("fixtures/StackObservation.java")
-                    .replace("@CASE@", case)
-                    .replace("@EXPECTED@", expected)
-                    .replace("@BOUND@", &bound.to_string())
-                    .replace("@VISITS@", &visits.to_string())
-                    .replace("@COUNT@", &(!count.is_empty()).to_string()),
-            );
-            let cp = std::env::join_paths(std::iter::once(&jar).chain(&libs)).unwrap();
-            let oracle = Command::new("java")
-                .arg("-cp")
-                .arg(cp)
-                .arg("probe.StackObservation")
-                .output()
-                .unwrap();
-            assert!(
-                oracle.status.success(),
-                "{id}: {}",
-                String::from_utf8_lossy(&oracle.stderr)
-            );
-            assert_eq!(
-                String::from_utf8_lossy(&oracle.stdout),
-                format!("{expected}|{expected}"),
-                "JDK 25 {id}"
-            );
-            let hs = run_hotspot_full(
-                s,
-                "main",
-                &facts,
-                &run_cp,
-                "-Ddecaf.rewrite.cache=off",
-                &jar,
-            );
-            let counts = hotspot_counts(&hs);
-            let failed = hs["failed"].as_array().unwrap();
-            let ok = if count.is_empty() {
-                counts.is_empty() && failed.is_empty()
-            } else {
-                counts.len() == 1
-                    && counts[0].0.contains(count)
-                    && ((failed.is_empty() && counts[0].1 == visits)
-                        || (matches!(
-                            case,
-                            "hidden" | "library" | "print" | "reasonLibrary" | "nestedDeep"
-                        ) && counts[0].1 == 1
-                            && trace_reader_refusal(failed, &counts[0].0)))
-            };
-            if !ok {
-                mismatches.push(format!(
-                    "{id} JDK={expected} counts={counts:?} failed={failed:?}"
-                ));
+            // A one-visit entrypoint checks cold multiplicity independently.
+            // Repeat with two visits only when the first can actually return.
+            let first = if count.is_empty() { 2 } else { 1 };
+            for visits in first..=2 {
+                let id = format!("observation_{}_{bound}_{visits}", case.to_lowercase());
+                let jar = build_mod_jar_with_cp(
+                    &s.dir.join(tag),
+                    &id,
+                    &libs,
+                    "fabric",
+                    "probe/StackObservation.java",
+                    &include_str!("fixtures/StackObservation.java")
+                        .replace("@CASE@", case)
+                        .replace("@EXPECTED@", expected)
+                        .replace("@BOUND@", &bound.to_string())
+                        .replace("@VISITS@", &visits.to_string())
+                        .replace("@COUNT@", &(!count.is_empty()).to_string()),
+                );
+                let cp = std::env::join_paths(std::iter::once(&jar).chain(&libs)).unwrap();
+                let oracle = Command::new("java")
+                    .arg("-cp")
+                    .arg(cp)
+                    .arg("probe.StackObservation")
+                    .output()
+                    .unwrap();
+                assert!(
+                    oracle.status.success(),
+                    "{id}: {}",
+                    String::from_utf8_lossy(&oracle.stderr)
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&oracle.stdout),
+                    format!("{expected}|{expected}"),
+                    "JDK 25 {id}"
+                );
+                let hs = run_hotspot_full(
+                    s,
+                    "main",
+                    &facts,
+                    &run_cp,
+                    "-Ddecaf.rewrite.cache=off",
+                    &jar,
+                );
+                let counts = hotspot_counts(&hs);
+                let failed = hs["failed"].as_array().unwrap();
+                let refuses = counts.len() == 1 && trace_reader_refusal(failed, &counts[0].0);
+                let ok = if count.is_empty() {
+                    counts.is_empty() && failed.is_empty()
+                } else {
+                    let output_ok = if case == "reflectIndex" {
+                        refuses
+                    } else {
+                        failed.is_empty()
+                            || (matches!(
+                                case,
+                                "hidden"
+                                    | "library"
+                                    | "print"
+                                    | "reasonLibrary"
+                                    | "nestedDeep"
+                                    | "equalArray"
+                                    | "equalList"
+                                    | "splitCaller"
+                                    | "splitFull"
+                                    | "splitClasses"
+                                    | "splitDeep"
+                            ) && refuses)
+                    };
+                    counts.len() == 1
+                        && counts[0].0.contains(count)
+                        && counts[0].1 == visits
+                        && output_ok
+                };
+                if !ok {
+                    mismatches.push(format!(
+                        "{id} JDK={expected} counts={counts:?} failed={failed:?}"
+                    ));
+                }
+                if !ok || refuses {
+                    break;
+                }
             }
         }
     }

@@ -604,6 +604,19 @@ public final class Boundary {
 
         WalkPath(java.util.stream.Stream<StackWalker.StackFrame> stream) {
             frames = stream.toList();
+            // A filtered spliterator can fill its buffer and return from
+            // StackFrameTraverser.tryAdvance *before* invoking the action.
+            // There is then no original caller frame to expose. Charge a
+            // nested observation only when it actually reaches that wrapper
+            // under our active walk. Ordinary stream traversals stay visible.
+            boolean guarded = false;
+            for (int i = frames.size() - 1; i >= 0; i--) {
+                if (i > 0 && at(i, TRAVERSER, "consumeFrames")
+                        && frames.get(i - 1).getDeclaringClass() == WalkFrames.class) guarded = true;
+                if (guarded && frames.get(i).getClassName().startsWith("java.util.stream.StreamSpliterators$")) {
+                    uncertain.add(frames.get(i));
+                }
+            }
             for (int i = 2; i < frames.size(); i++) {
                 if (!at(i, TRAVERSER, "forEachRemaining") && !at(i, TRAVERSER, "tryAdvance")) continue;
                 int end = i + 1;
@@ -618,10 +631,11 @@ public final class Boundary {
                 if (at(i, TRAVERSER, "forEachRemaining")
                         && at(i - 2, "java.util.stream.ForEachOps$ForEachOp$OfRef", "accept")) {
                     injected.add(frames.get(i - 2));
-                    // Below the traverser a filtered terminal has additional
-                    // pipeline machinery, unlike the original stream head.
-                    for (int j = i + 1; j < end && isStream(j); j++) uncertain.add(frames.get(j));
                 }
+                // Spliterator.forEachRemaining can use consumer::accept
+                // instead of a terminal sink. Both paths have the additional
+                // filtered pipeline below the traverser.
+                for (int j = i + 1; j < end && isStream(j); j++) uncertain.add(frames.get(j));
             }
         }
 
@@ -792,10 +806,31 @@ public final class Boundary {
                 || !MEMORY_PRINTERS.contains(arg);
     }
 
-    private static boolean argsContainDecafThrowable(Object[] args, int fromIndex) {
+    // Commons builds the root-cause list with ArrayList.contains. A cause's
+    // equals can replace its trace after our check. JDK printing uses identity,
+    // as do our own checks. Inspect this hook only on the Commons cause path,
+    // after printedTraceCounts has verified the accessors for the whole graph.
+    private static boolean customCauseEquality(Throwable root) {
+        var seen = new IdentityHashMap<Throwable, Boolean>();
+        try {
+            for (Throwable t = root.getCause(); t != null && seen.put(t, true) == null; t = t.getCause()) {
+                if (t.getClass().getMethod("equals", Object.class).getDeclaringClass() != Object.class) return true;
+            }
+            return false;
+        } catch (ReflectiveOperationException | LinkageError | SecurityException unavailable) {
+            return true;
+        }
+    }
+
+    private static boolean traceReaderCounts(String method, Object[] args, int fromIndex) {
+        boolean rootCause = switch (method) {
+            case "getRootCauseStackTrace", "getRootCauseStackTraceList", "printRootCauseStackTrace" -> true;
+            default -> false;
+        };
         if (args == null) return false;
         for (int i = fromIndex; i < args.length; i++) {
-            if (unknownPrinter(args[i]) || (args[i] instanceof Throwable t && printedTraceCounts(t))) {
+            if (unknownPrinter(args[i]) || (args[i] instanceof Throwable t
+                    && (printedTraceCounts(t) || (rootCause && customCauseEquality(t))))) {
                 return true;
             }
         }
@@ -1211,15 +1246,16 @@ public final class Boundary {
                             // Method.invoke(target, Object... arguments) keeps the reader's
                             // arguments in a single array. The static target is ignored.
                             if (args.length > 2 && args[2] instanceof Object[] actual
-                                    && argsContainDecafThrowable(actual, 0)) {
+                                    && traceReaderCounts(member.getName(), actual, 0)) {
                                 return counted(owner, name, desc, result);
                             }
                         } else if (decision.action == Action.GUARD
-                                && member.getDeclaringClass() == StackWalker.StackFrame.class
+                                && StackWalker.StackFrame.class.isAssignableFrom(member.getDeclaringClass())
                                 && member.getName().equals("getByteCodeIndex")) {
-                            // Let Method.invoke validate its arguments and wrap the JDK's
-                            // class-only UnsupportedOperationException. Discard any successful
-                            // index, which can describe the rewritten method.
+                            // Method.invoke checks access to the package-private JDK frame
+                            // classes before calling the accessor. Through the public interface
+                            // it wraps the class-only UnsupportedOperationException. Discard a
+                            // successful index, which can describe the rewritten method.
                             Object ignored = (Object) originalArray.invokeExact(args);
                             return counted(owner, name, desc, result);
                         } else if (decision.action == Action.GUARD
@@ -1490,7 +1526,7 @@ public final class Boundary {
                     return trace;
                 }
             } else if (LibraryPolicy.stackTraceReader(owner, name)) {
-                if (argsContainDecafThrowable(args, isStatic ? 0 : 1)) {
+                if (traceReaderCounts(name, args, isStatic ? 0 : 1)) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
             } else if (LibraryPolicy.unverifiedHiddenClassReader(owner, name)) {

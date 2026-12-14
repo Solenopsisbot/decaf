@@ -4,11 +4,11 @@ import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.lang.StackWalker.StackFrame;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.file.FileSystemException;
-import java.util.function.Consumer;
-import java.lang.StackWalker.StackFrame;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
@@ -167,12 +167,39 @@ public class StackObservation {
         return seen;
     }
 
-    static String reflectiveIndex(boolean mod) throws ReflectiveOperationException {
-        StackWalker w = CASE.equals("reflectClassIndex") ? CLASSES : WALK;
+    static String split() {
+        seen = "none";
+        Consumer<StackFrame> action = unused -> {
+            seen = switch (CASE) {
+                case "splitCaller", "splitRemainingCaller" -> WALK.getCallerClass().getName();
+                case "splitFull" -> WALK.walk(s -> s.skip(1).findFirst().orElseThrow().getClassName());
+                case "splitClasses" -> CLASSES.walk(s -> s.skip(1).findFirst().orElseThrow().getClassName());
+                case "splitDeep" -> WALK.walk(s -> s.skip(2).findFirst().orElseThrow().getClassName());
+                default -> WALK.walk(s -> s.findFirst().orElseThrow().getClassName());
+            };
+            throw new Stop();
+        };
+        try {
+            if (CASE.equals("splitDeep") || CASE.equals("splitRemainingCaller")) {
+                WALK.walk(s -> { s.spliterator().forEachRemaining(action); return null; });
+            } else {
+                WALK.walk(s -> s.spliterator().tryAdvance(action));
+            }
+        } catch (Stop done) {}
+        return seen;
+    }
+
+    static String reflectiveIndex() throws ReflectiveOperationException {
+        StackWalker w = CASE.equals("reflectClassIndex") || CASE.equals("runtimeClassIndex") ? CLASSES : WALK;
         StackFrame frame = (StackFrame) read(w, s -> s.findFirst().orElseThrow());
         try {
-            Object result = StackFrame.class.getMethod("getByteCodeIndex").invoke(frame);
-            return mod ? "returned" : result.toString();
+            Class<?> owner = CASE.startsWith("runtime") ? frame.getClass() : StackFrame.class;
+            Object result = owner.getMethod("getByteCodeIndex").invoke(frame);
+            // The mod must get a placeholder that refuses this use. Merely
+            // counting and returning the transformed Integer would leak it.
+            return result.toString();
+        } catch (IllegalAccessException e) {
+            return e.getClass().getName();
         } catch (InvocationTargetException e) {
             return e.getCause().getClass().getName();
         }
@@ -206,6 +233,53 @@ public class StackObservation {
         }
     }
 
+    static final class Equality extends RuntimeException {
+        @Override public boolean equals(Object other) {
+            callbacks++;
+            fillInStackTrace();
+            return this == other;
+        }
+    }
+
+    static String rootTrace(boolean mod) throws ReflectiveOperationException {
+        Throwable cause = CASE.startsWith("plainRoot") ? new RuntimeException("inner") : new Equality();
+        cause.setStackTrace(CASE.startsWith("equal") && !CASE.equals("equalJdk")
+                ? new StackTraceElement[0]
+                : new StackTraceElement[] { new StackTraceElement("x.Cause", "frame", "Cause.java", 2) });
+        Throwable outer = new RuntimeException("outer", cause);
+        outer.setStackTrace(new StackTraceElement[] { new StackTraceElement("x.Fixed", "frame", "Fixed.java", 1) });
+        StringWriter sw = new StringWriter();
+        PrintWriter pw = new PrintWriter(sw);
+        String text;
+        try {
+            if (CASE.equals("equalJdk")) {
+                outer.printStackTrace(pw);
+                text = sw.toString();
+            } else if (CASE.endsWith("Print")) {
+                if (BOUND) ExceptionUtils.printRootCauseStackTrace(outer, pw);
+                else ExceptionUtils.class.getMethod("printRootCauseStackTrace", Throwable.class, PrintWriter.class)
+                        .invoke(null, outer, pw);
+                text = sw.toString();
+            } else if (CASE.endsWith("Array")) {
+                String[] lines = BOUND ? ExceptionUtils.getRootCauseStackTrace(outer)
+                        : (String[]) ExceptionUtils.class.getMethod("getRootCauseStackTrace", Throwable.class)
+                                .invoke(null, outer);
+                text = String.join("\n", lines);
+            } else {
+                Object lines = BOUND ? ExceptionUtils.getRootCauseStackTraceList(outer)
+                        : ExceptionUtils.class.getMethod("getRootCauseStackTraceList", Throwable.class)
+                                .invoke(null, outer);
+                text = lines.toString();
+            }
+        } finally {
+            if (mod && COUNT && !sw.toString().isEmpty()) throw new IllegalStateException("written " + sw);
+        }
+        if (text.contains("decaf.")) return "leaked";
+        if (callbacks > 0 && text.contains("StackObservation$Equality.equals")) return "refilled";
+        return text.contains("x.Cause.frame(Cause.java:2)") && text.contains("x.Fixed.frame(Fixed.java:1)")
+                ? "fixed" : "other";
+    }
+
     static String observe(boolean mod) throws ReflectiveOperationException {
         callbacks = 0;
         switch (CASE) {
@@ -216,7 +290,19 @@ public class StackObservation {
                 Stream.of(1).filter(i -> true).forEach(i -> seen = WALK.getCallerClass().getName());
                 return seen;
             }
-            case "reflectIndex", "reflectClassIndex" -> { return reflectiveIndex(mod); }
+            case "reflectIndex", "reflectClassIndex", "runtimeClassIndex", "runtimeFullIndex" -> {
+                return reflectiveIndex();
+            }
+            case "splitCaller", "splitFull", "splitClasses", "splitFirst", "splitDeep", "splitRemainingCaller" -> {
+                return split();
+            }
+            case "plainSplit" -> {
+                Stream.of(1).filter(i -> true).spliterator().tryAdvance(i -> seen = WALK.getCallerClass().getName());
+                return seen;
+            }
+            case "equalArray", "equalList", "equalPrint", "plainRootArray", "plainRootList", "plainRootPrint", "equalJdk" -> {
+                return rootTrace(mod);
+            }
             case "reason", "reasonLibrary", "reasonReflect", "reasonUri", "reasonPath", "plainFile" -> { return reason(mod); }
             case "index" -> { return read(WALK, s -> s.findFirst().orElseThrow().getByteCodeIndex()).toString(); }
             case "savedIndex" -> {
@@ -229,9 +315,10 @@ public class StackObservation {
                     return "returned";
                 } catch (UnsupportedOperationException expected) { return "unsupported"; }
             }
-            case "header", "library", "message", "localized", "print", "sink", "fixed", "fixedStream", "fixedReader", "factoryWriter", "utfStream" -> {
+            case "header", "library", "message", "localized", "print", "sink", "fixed", "fixedStream", "fixedReader", "factoryWriter", "utfStream", "benignMessage" -> {
                 Throwable t = switch (CASE) {
                     case "header", "library" -> new Header();
+                    case "benignMessage" -> new java.util.MissingFormatArgumentException("%s");
                     case "message" -> new Message();
                     case "localized" -> new Localized();
                     case "print" -> new Print();
@@ -255,6 +342,8 @@ public class StackObservation {
                 }
                 if (out.isEmpty()) return "empty";
                 if (out.equals("override")) return "override";
+                if (out.equals("java.util.MissingFormatArgumentException: Format specifier '%s'" + System.lineSeparator()))
+                    return "benign";
                 if (out.contains("decaf.")) return "leaked";
                 if (out.contains("Suppressed: java.lang.RuntimeException: added")) return "added";
                 return out.equals("java.lang.RuntimeException: fixed" + System.lineSeparator()) ? "fixed" : "wrong";
@@ -273,17 +362,18 @@ public class StackObservation {
 
     public void onInitialize() throws ReflectiveOperationException {
         for (int i = 0; i < @VISITS@; i++) {
-            String answer;
+            String answer = "no result";
             try {
                 answer = observe(true);
             } finally {
-                if (callbacks != 0) throw new IllegalStateException("formatter ran " + callbacks);
+                if (callbacks != 0) throw new IllegalStateException("formatter ran " + callbacks + " got " + answer);
             }
             if (answer.equals("leaked")
+                    || (CASE.startsWith("split") && COUNT)
                     || (!COUNT && !EXPECTED.equals(answer))
                     || ((CASE.equals("index") || CASE.equals("savedIndex")) && !answer.equals("0"))
                     || (COUNT && (CASE.equals("header") || CASE.equals("message") || CASE.equals("localized")
-                            || CASE.equals("sink") || CASE.equals("factoryWriter") || CASE.equals("utfStream"))
+                            || CASE.equals("sink") || CASE.equals("benignMessage") || CASE.equals("factoryWriter") || CASE.equals("utfStream"))
                             && !answer.equals("empty"))) {
                 throw new IllegalStateException("observation " + CASE + " run " + i + " got " + answer + " callbacks " + callbacks);
             }
