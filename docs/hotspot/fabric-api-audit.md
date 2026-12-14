@@ -1,13 +1,17 @@
 # Fabric API audit: file-inert entrypoints (realpack-r20)
 
-Decaf's HotSpot host serves Fabric API from generated shims (docs/hotspot/shims.md). It never
-runs Fabric API's own `main` entrypoints. It counts them instead (`Entrypoints.run`, the
-`hostShim` branch), and before r20 every such count set the **file epoch**. After the epoch,
-every file call in the launch is counted, because the counted call might have changed a file
-(docs/hotspot/sandbox.md, "File epoch"). Fabric API is in every Fabric launch that matters, and
-17 of its entrypoints are host shims, so the epoch was set in every Fabric API launch before any
-mod ran. In r20-scan, `ApiLookupImpl#onInitialize` (the first of them) set the epoch for 19 of
-the 30 settled mods measured, and `LifecycleEventsImpl#onInitialize` for one more.
+Decaf counts 17 Fabric API entrypoints served by generated shims
+([shims.md](shims.md), `Entrypoints.run`'s `hostShim` branch). It runs the other two
+`main` entrypoints, `BiomeModifiersImpl` and `ModProtocolInit`. Before r20 every counted
+shim entrypoint marked the launch's file state unknown, setting the **file epoch**.
+Subsequent file calls count because the earlier call might have changed a file
+([sandbox.md](sandbox.md), “File epoch”).
+
+In the original 30-mod scan, the first recorded transition came from
+`ApiLookupImpl#onInitialize` in 18 launches and `LifecycleEventsImpl#onInitialize` in one.
+The earlier estimate of 20 included Almanac and Better Combat, whose traces start elsewhere,
+and missed Traveler's Backpack. The [r20 results](scale.md#realpack-r20) keep the original
+20-mod group separate from this trace count.
 
 r20 audits those 17 members over the real code: Fabric API 0.168.0+26.3 and the Minecraft 26.3
 server. Each one is **file-inert** when the conditions below hold. When they hold, the call is
@@ -257,23 +261,40 @@ The core tiers' flagged JDK calls, all members together, are:
 
 ## What it does to the epoch
 
-The entry only stops the epoch. The call is still counted, so a mod whose stop was the counted
-entrypoint itself does not change. What changes is a mod whose first counted *file* call came
-after Fabric API's entrypoints: it now reads its config through the file model instead of being
-counted. Condition 4 is strict on purpose. The settled pack's performance mods mix into closure
-classes (`MappedRegistry`, `Identifier`, `BlockItem`, `ArrayBackedEvent`, `VarInt`,
-`ResourceLoaderImpl`), so in big packs the entries do not apply, and the call counts as before.
-docs/hotspot/scale.md (realpack-r20) has the measured effect.
+The audit can prevent a specific count from setting the epoch. It never clears an earlier
+epoch. A later call can still mark file state unknown. The real-launch test checks that
+all 17 members count and that none of them sets the baseline epoch. It does not require
+a particular later setter.
 
-**The epoch still comes during Fabric API's entrypoints.** The 17 audited members are host shims:
-Decaf counts them and runs none of them. Fabric API's other two `main` entrypoints are not shims,
-so Decaf runs them: `BiomeModifiersImpl` and `ModProtocolInit`. `BiomeModifiersImpl` is second in
-resolver order, right after `ApiLookupImpl`. It builds its codecs with
-`ExtraCodecs#idResolverCodec`, which Decaf counts (a game value with no model: the game-models lane).
-That count sets the epoch. So in every Fabric API launch, even one where all 17 entries apply, a
-mod's file calls after Fabric API's entrypoints are counted until that codec is modelled. The
-real-launch fixture (`tests/fabric_api_audit.rs`, baseline) pins this: no audited member sets the
-epoch, and the first epoch is not an audited member's.
+On `7e7bd8fe1` the codec model covers `ExtraCodecs#idResolverCodec`, the previous suspect
+in `BiomeModifiersImpl`. The first recorded transition in 14 of the 29 standalone traces
+is now `DynamicRegistries#register(ResourceKey, Codec)`. That call is outside this audit.
+No launch in the original 20-mod group kept file state known throughout.
+
+### Integration with the calls property model
+
+The separate combined build `547819cae` on 2026-12-14 changed the first transition in the
+real-input fixture's dump-property case. On standalone r20 the plugin changes its properties
+copy and the first transition is `ApiLookupImpl#onInitialize`. With calls r4, the plugin's
+`java/util/Properties#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;`
+already counts once and sets the epoch. The combined run passed the baseline and mixin
+cases and checked that all 17 property-case entries counted with the epoch. Its
+`Files#exists` probe counted once. The first-event assertion at
+`tests/fabric_api_audit.rs:412` then failed, so that run never exercised the repacked jar.
+
+Keep the earlier property count. When integrating, assert that exact first event on the
+combined tree and rerun through the repacked-jar case. Standalone r20 retains its own
+assertions. The integrated property check must require a known-unset overlay value as
+well as the host-model check. A set or unknown value prevents the exemption.
+
+In the combined scan, 20 of 37 file cases first recorded the same
+`DynamicRegistries#register` call (12 failed contributions and 8 with counts only).
+Fabric API alone also recorded it first. The 20 are a subset of the 37. Before changing
+its treatment, the realpack and game-model work needs to establish how registration
+uses the registry and codec, which callbacks can run and whether any can change files.
+The first transition in a process can occur before the loader restores the file state
+after config-plugin analysis. It does not by itself prove what caused a later file stop.
+The full 198-mod launch stops during Mixin selection, before this audit runs.
 
 ## Residual assumptions
 

@@ -2455,4 +2455,3 @@ Open sites in the core (receivers the closure did not create):
 - `net/fabricmc/fabric/impl/base/event/ArrayBackedEvent#sortPhases(Ljava/util/List;)V` ← `net/fabricmc/fabric/impl/base/event/ArrayBackedEvent#register(Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)V`
 - `net/fabricmc/fabric/impl/base/event/ArrayBackedEvent#update()V` ← `net/fabricmc/fabric/impl/base/event/ArrayBackedEvent#<init>(Ljava/lang/Class;Ljava/util/function/Function;Lnet/fabricmc/fabric/impl/base/event/StableInvoker;)V`
 - `net/fabricmc/fabric/impl/base/toposort/SortableNode#getDescription()Ljava/lang/String;` ← `net/fabricmc/fabric/impl/base/toposort/NodeSorting#sort(Ljava/util/List;Ljava/lang/String;Ljava/util/Comparator;)Z`
-

@@ -802,7 +802,7 @@ def write_report(path, result, data_members, preinit):
         op = [(k, [c for c in v if c in core]) for k, v in m["open_sites"].items()]
         out += [f"- `{k}` ← `{v[0]}`" for k, v in sorted(op) if v] or ["- none"]
         out.append("")
-    open(path, "w").write("\n".join(out) + "\n")
+    open(path, "w").write("\n".join(out))
 
 
 if __name__ == "__main__":

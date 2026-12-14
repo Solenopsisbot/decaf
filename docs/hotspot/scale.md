@@ -2209,6 +2209,76 @@ boot blockers: servercore's `FileChannel#open`, vmp-fabric's `Files#newOutputStr
   (review r19 M1). Since the review fix, the `DeleteOnClose`, `AppendCreate` and `WriteAppendCreate` rows
   open missing files, and that revert fails them.
 
+#### Realpack r20
+
+Measured 2026-12-14 on arm64 with JDK 25, Fabric Loader 0.20.1 and Fabric API
+0.168.0+26.3. The comparison uses `db5eaf766` (r19 at `2da75a1a5` with HotSpot
+`c63426624`) and standalone r20 at `7e7bd8fe1`. Both used the same Fabric shim release
+`fdcd7c055` and facts digest `c7d02f8d…44cd`. The integration run with other branches
+is a separate measurement.
+
+| Settled set of 198 | Base | r20 |
+|---|---:|---:|
+| Kept by the greedy pass | 192 | 194 |
+| Ran clean / hollow / partial | 27 / 33 / 93 | 27 / 34 / 94 |
+| Refused | 23 | 21 |
+| No entrypoint / no entrypoint with counts | 21 / 1 | 21 / 1 |
+| Per-mod entrypoints / failures / counted calls, summed | 251 / 110 / 1,018 | 254 / 113 / 1,034 |
+| All 198 together, declared entrypoints / counted calls / bridge refusals | 229 / 236 / 2 | 229 / 236 / 2 |
+
+**Two mods get past selection.** The [Mixin service](mixin.md#the-services-class)
+has Fabric's class identity and returns itself as the class and bytecode provider.
+Controlify can load its Fabric platform through `getClassProvider().findClass`.
+It goes from refused to partial, with two entrypoints, one failure at `LocalTime#now`
+and 12 counts. Ksyxis can read the bytecode provider's class name. It goes from
+refused to hollow, with one entrypoint, no failures and four counts, starting with
+`net/minecraft/class_864#<clinit>`. No other verdict or per-mod count changed.
+
+**How to read the failure total.** The harness subtracts dependency failures by exact
+message. BetterEnd contributed three failures in the r20 pass and one on base, with
+the same first stop (`TextColor#BLACK`) and 16 counts. In six paired replays on each
+revision, dependencies failed 12 times and the full group 13 times in every pair.
+One base replay also attributed three failures to BetterEnd. Wover's `LibWoverPortal`
+and `LibWoverStory` failed to access `BuiltInRegistries$RegistryBootstrap` in both
+launches but the messages contained different `FabricClassLoader` identity hashes.
+Ignoring only those hashes leaves the single BetterEnd failure in all 12 pairs.
+The table retains the original measurements. For CT Overhaul Village, Rechiseled and
+SmartBrainLib only Java source line numbers changed in the first stop.
+
+**Greedy and combined launch.** The greedy pass retains Controlify and Ksyxis with no
+new drops. It still drops c2me-fabric (`System#setProperty`), DistantHorizons
+(`Files#newInputStream`), ServerCore (`Proxy#getInvocationHandler`) and VMP
+(`LogManager#getContext`). Greedy accepts partial launches. Both full sets resolve
+and then stop during Mixin selection at Kiwi's `File#listFiles(FileFilter)`.
+The earlier bridge refusal is `System#setProperty`. There are 89 distinct counted
+members on each side. One `IMixinService#getClassProvider` count disappears and
+one `ILogger#log(Level,String,Object[])` count appears under the stricter throwable
+check.
+
+**Parity board.** Three runs per jar on each side used identical jar and shim hashes.
+All 70 classes and verdicts held steady (2 MATCH, 4 HOTSPOT_UNVERIFIED, 15
+HOTSPOT_WORSE, 14 NOT_REACHED, 35 DIVERGENT). There were no unstable rows or
+process failures. Distinct counted members rose from 62 to 63. AdvancementScreenshot
+and EntityCulling each added one `ILogger#log(Level,String,Object[])` count.
+
+**File state.** The [Fabric API audit](fabric-api-audit.md) keeps all 17 shim calls
+counted. In the original list of 20 file cases, zero retained known file state
+throughout. The first recorded transition in 14 moved from `ApiLookupImpl` to
+`DynamicRegistries#register(ResourceKey, Codec)`. Neither overload of
+`ExtraCodecs#idResolverCodec` appeared among the counts in the 29-mod rescan.
+
+- Kiwi and Resourceful Lib declare `getStreamCodec`. Serene Seasons includes
+  GlitchCore's `ItemStack` mixin. These three still record `ApiLookupImpl` first.
+- Simple Voice Chat bundles a different `fabric-api-base` and first records
+  `LifecycleEventsImpl`.
+- Almanac and Better Combat first record `Files#move` and `ParticleType#<init>`
+  respectively. The original list omitted Traveler's Backpack, where an `ItemStack`
+  mixin keeps `ApiLookupImpl` first.
+
+The separate combined scan found the registration first in 20 of 37 file cases.
+The [integration notes](fabric-api-audit.md#integration-with-the-calls-property-model)
+cover the different inputs and the earlier property count in the combined fixture.
+
 ### Reproduce
 
 ```
