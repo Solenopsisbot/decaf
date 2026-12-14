@@ -539,7 +539,8 @@ Decaf's runtime is parent-first in every loader a mod reaches. So each route tha
 name, arrays included:
 - the class provider;
 - `Class.forName`;
-- `ClassLoader#loadClass` (a GUARD on every JDK loader class), on the mod's loader or the parent's;
+- `ClassLoader#loadClass` and the protected `findSystemClass`, `findLoadedClass` and `findClass` (GUARDs on every
+  JDK loader class, `Policy.classLoaderLookup`), on the mod's loader, a subclass of its own, or the parent's;
 - `Lookup#findClass`;
 - `MethodType.fromMethodDescriptorString` and `ClassDesc`/`MethodTypeDesc#resolveConstantDesc`, which resolve every
   class a descriptor names;

@@ -6265,6 +6265,12 @@ public class Ident {
     public static void loadParent() throws Exception {
         out("found=" + MixinService.class.getClassLoader().loadClass("decaf.rt.Bridge"));
     }
+    // A mod's own loader subclass asks the app loader, where Decaf's runtime is.
+    static final class Own extends ClassLoader {
+        Own() { super(Ident.class.getClassLoader()); }
+        Class<?> system(String name) throws ClassNotFoundException { return findSystemClass(name); }
+    }
+    public static void systemClass() throws Exception { out("found=" + new Own().system("decaf.rt.Bridge")); }
     public static void lookup() throws Exception { out("found=" + MethodHandles.lookup().findClass("decaf.rt.Bridge")); }
     public static void methodType() {
         out("type=" + MethodType.fromMethodDescriptorString("([Ldecaf/rt/Bridge;)V", Ident.class.getClassLoader()));
@@ -6299,6 +6305,7 @@ public class Ident {
         "forNamePlain",
         "loadOwn",
         "loadParent",
+        "systemClass",
         "lookup",
         "methodType",
         "classDesc",
@@ -6318,6 +6325,7 @@ public class Ident {
             "mixins":["identity.mixins.json"]}),
         &[
             "demo/Ident",
+            "demo/Ident$Own",
             "demo/IdentRef",
             "demo/IdentArr",
             "demo/IdT",
@@ -6379,6 +6387,10 @@ public class Ident {
         (
             "loadParent",
             "java/lang/ClassLoader#loadClass(Ljava/lang/String;)Ljava/lang/Class; decaf.rt.Bridge",
+        ),
+        (
+            "systemClass",
+            "java/lang/ClassLoader#findSystemClass(Ljava/lang/String;)Ljava/lang/Class; decaf.rt.Bridge",
         ),
         (
             "lookup",

@@ -188,7 +188,7 @@ final class Policy {
                 && Audited.throwable(owner)) return Action.PASS;
         // Re-review 2 B3: a load by name answers a class Decaf's runtime declares (by any
         // spelling, arrays included) only through a check (Boundary, `guarded`).
-        if (name.equals("loadClass") && owner.endsWith("ClassLoader") && jdk(owner)) return Action.GUARD;
+        if (classLoaderLookup(owner, name)) return Action.GUARD;
         if (owner.equals("java/lang/invoke/MethodType") && name.equals("fromMethodDescriptorString")) return Action.GUARD;
         if (name.equals("resolveConstantDesc") && (owner.equals("java/lang/constant/ClassDesc")
                 || owner.equals("java/lang/constant/MethodTypeDesc") || owner.equals("java/lang/constant/ConstantDesc"))) {
@@ -622,6 +622,18 @@ final class Policy {
         if (LibraryPolicy.library(owner)) return LibraryPolicy.action(owner, name, type);
         if (!jdk(owner) || Audited.passes(owner, name, type)) return Action.PASS;
         return name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+    }
+
+    /**
+     * Re-review 2 B3: a JDK loader's lookups by name. {@code loadClass}, and the protected
+     * {@code findSystemClass} (the app loader, where Decaf's runtime is), {@code findLoadedClass}
+     * and {@code findClass} a mod's own loader subclass can call on itself.
+     */
+    static boolean classLoaderLookup(String owner, String name) {
+        return owner.endsWith("ClassLoader") && jdk(owner) && switch (name) {
+            case "loadClass", "findSystemClass", "findLoadedClass", "findClass" -> true;
+            default -> false;
+        };
     }
 
     /** The packages and classes every member of which is refused ({@link #other}). */

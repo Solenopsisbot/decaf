@@ -765,12 +765,14 @@ public final class Boundary {
                 // Realpack-r20: what reflection sees of the Mixin service's class beyond its
                 // name and shape (Policy.serviceClassExact) is Decaf's: counted.
                 return counted(owner, name, desc, result);
-            } else if (name.equals("loadClass") && owner.endsWith("ClassLoader")) {
+            } else if (Policy.classLoaderLookup(owner, name)) {
                 // Re-review 2 B3: every loader a mod reaches delegates `decaf.` names to Decaf's
                 // runtime (parent-first, FabricClassLoader), arrays through their element. Knot
-                // has no such class.
-                if (args[1] instanceof String className && DecafNames.isDecafName(className)) {
-                    throw Bridge.refuse(owner + "#" + name + desc + " " + className);
+                // has no such class. Any name argument counts (`findClass(module, name)`).
+                for (int i = isStatic ? 0 : 1; i < args.length; i++) {
+                    if (args[i] instanceof String className && DecafNames.isDecafName(className)) {
+                        throw Bridge.refuse(owner + "#" + name + desc + " " + className);
+                    }
                 }
             } else if (owner.equals("java/lang/invoke/MethodType")) {
                 if (args[0] instanceof String descriptor && DecafNames.descriptorNamesDecaf(descriptor)) {
