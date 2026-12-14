@@ -49,14 +49,20 @@ effects invalidate the marker and incur a pool-owner charge. Effects imported
 by observing an already completed task are excluded.
 
 The trusted submit and async hooks retain factory results until the submitting
-call returns. If shutdown rejects a submission, they discard its provisional
-worker registration only after verifying the same thread is still NEW. A
-started worker with no return marker still prevents reuse. This rollback
-only covers synchronous factory calls made as part of that submission.
-A tagged factory worker can use the count, refusal and console natives before
-entering the pool runnable. The first such call looks up the current thread
-by identity and binds its original session and pool owner. A foreign thread
-without a tag gains no access.
+call returns. Shutdown can abandon a worker even when submission returns
+a pending future. The hooks discard a provisional registration only after
+checking that the same thread is still NEW. The submitter must still observe
+the future, even after cancellation. A started worker with no return marker
+still prevents reuse. Only synchronous factory calls within a submission
+have this rollback. A direct `prestartCoreThread()` racing `shutdownNow()`
+has no submission frame and can still conservatively block reuse.
+
+A tagged factory worker can use the count, refusal and console natives or
+observe a future before entering the pool runnable. Its first such operation
+binds the original session and pool owner by thread identity. Poll checks,
+inherited observations and result imports use that identity from the first
+context lookup. A foreign thread without a tag cannot read or modify
+dispatch's observation state.
 
 Queues must be physically empty, including cancelled entries. A custom queue
 or a queue with a potentially contended lock is queried on a daemon under
@@ -100,8 +106,10 @@ If sealing wins a race with a tagged count, the native records the original
 member in the late ledger. A request for a result then raises an already
 counted refusal. In the CLI only workers in pools selected for shutdown
 produce teardown diagnostics. Raw survivors and skipped pools still report
-late events. Multi-session teardown treats the full interrupt interval as
-diagnostic.
+late events. Multi-session teardown treats the entire shutdown interval as
+diagnostic. Production teardown shuts down pools and drains native calls.
+It does not interrupt raw survivors. The embedded interval test injects an
+interrupt into its own waiting raw thread to check diagnostic filtering.
 
 The Fabric CLI sends owned JSON to the process main thread before the JVM
 owner detaches. Detach may need the dispatch thread's public monitor. Once

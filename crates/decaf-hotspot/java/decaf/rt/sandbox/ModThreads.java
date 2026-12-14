@@ -2013,9 +2013,7 @@ public final class ModThreads {
     }
 
     /** Check whether the calling ExecContext has an HB edge from an untimed wait on {@code future}. */
-    private static boolean currentContextObserved(TrackedTask task) {
-        if (task == null) return true; // Untracked completed future (e.g., completedFuture(v))
-        long ctx = currentExecContextIdNative();
+    private static boolean currentContextObserved(TrackedTask task, long ctx) {
         // observedBy caches direct waits. The context set also contains inherited and
         // transitive observations, which grant poll access without importing effects.
         if (task.observedBy.contains(ctx)) return true;
@@ -2030,13 +2028,13 @@ public final class ModThreads {
      */
     private static void countUnobservedFutureAccess(
             TrackedTask task, String owner, String name, String desc) {
-        if (task == null || currentContextObserved(task)) {
-            return;
-        }
+        if (task == null) return; // Untracked completed future (e.g., completedFuture(v))
+        long ctx = currentExecContextIdNative();
+        if (currentContextObserved(task, ctx)) return;
         // Deduplicated per (polling ExecContext, future, call key) -- B8's one execution context:
         // a poll another context already counted went into THAT context's window, so it says
         // nothing about this one, which must count its own timing-dependent read.
-        String key = currentExecContextIdNative() + ":" + task.taskId + ":" + owner + "#" + name + desc;
+        String key = ctx + ":" + task.taskId + ":" + owner + "#" + name + desc;
         if (COUNTED_FUTURE_POLLS.add(key)) {
             countThreadProtocol(owner, name, desc);
         }
@@ -2489,7 +2487,10 @@ public final class ModThreads {
         else SUBMISSION.set(pending.previous);
         synchronized (STATE_LOCK) {
             admissions--;
-            if (!task.rejected || pending.candidates.isEmpty() || !task.pool.pool.isShutdown()) return;
+            // Shutdown can abandon a factory result even when execute returns
+            // normally (CallerRunsPolicy, or addWorker(null) after enqueue).
+            // Only undo the NEW worker. Its future still needs its own join.
+            if (pending.candidates.isEmpty() || !task.pool.pool.isShutdown()) return;
             for (Candidate candidate : pending.candidates) {
                 Thread t = candidate.thread;
                 // Both probes are final. Only roll back a definitively NEW

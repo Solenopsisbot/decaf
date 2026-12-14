@@ -835,6 +835,19 @@ pub fn current_exec_context() -> ExecContextId {
     })
 }
 
+/// Observation keys must never alias dispatch on an unbound thread. A
+/// bound survivor can still account for joins in its original ledger after
+/// close, so this checks identity without admitting a model operation.
+pub(crate) fn observation_context() -> Result<ExecContextId, Fail> {
+    match THREAD_CONTEXT.get() {
+        ThreadContext::Outside if WORKER_BINDING.with(|slot| slot.borrow().is_none()) => {
+            Err(Fail::WrongThread)
+        }
+        ThreadContext::InCall => Err(Fail::Reentrant),
+        _ => Ok(current_exec_context()),
+    }
+}
+
 fn in_task_window() -> bool {
     TASK_WINDOW_STACK.with(|s| !s.borrow().is_empty())
 }
@@ -976,7 +989,12 @@ pub fn merge_context_outcome(session_id: u64, counted_delta: u64, refusals: Vec<
     let Some(ledger) = ledger_for_session(session_id) else {
         return -1;
     };
-    let exec_ctx = current_exec_context();
+    let Ok(exec_ctx) = observation_context() else {
+        return -1;
+    };
+    if !context_matches(session_id) {
+        return -1;
+    }
     if counted_delta > 0 && exec_ctx == ExecContextId::Thread(0) {
         THREAD_COUNTED_CALLS.with(|cell| {
             let (sid, count) = cell.get();

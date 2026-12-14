@@ -332,7 +332,7 @@ extern "system" fn mt_merge_outcome<'l>(
     counted_delta: i64,
     refusals: JObjectArray<'l>,
 ) -> i32 {
-    native::boundary(&mut env, -1, |env| {
+    bridge::worker_boundary(&mut env, -1, |env| {
         let list = read_string_array(env, &refusals);
         if env.exception_check().expect("check pending JNI exception") {
             return -1;
@@ -428,10 +428,20 @@ extern "system" fn mt_is_session_active<'l>(
 }
 
 extern "system" fn mt_current_exec_context_id<'l>(mut env: JNIEnv<'l>, _: JClass<'l>) -> i64 {
-    native::boundary(&mut env, 0, |_| match bridge::current_exec_context() {
-        bridge::ExecContextId::Thread(k) => (k & 0x7fff_ffff_ffff_ffff) as i64,
-        bridge::ExecContextId::Task(id) => (id | (1u64 << 63)) as i64,
-    })
+    // Bind before any Java observation, inheritance or poll deduplication.
+    // Zero is dispatch's real key, never a fallback for an untagged caller.
+    bridge::worker_boundary(
+        &mut env,
+        i64::MIN,
+        |env| match bridge::observation_context() {
+            Ok(bridge::ExecContextId::Thread(k)) => (k & 0x7fff_ffff_ffff_ffff) as i64,
+            Ok(bridge::ExecContextId::Task(id)) => (id | (1u64 << 63)) as i64,
+            Err(fail) => {
+                bridge::reject(env, fail);
+                i64::MIN
+            }
+        },
+    )
 }
 
 extern "system" fn mt_wait_in_flight_worker_natives<'l>(

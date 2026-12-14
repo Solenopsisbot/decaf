@@ -2640,8 +2640,9 @@ public class WorkerReport {
         // SAFETY: all local refs are scoped to this attachment.
         let mut env = unsafe { attachment.raw_env() };
         let (result, _session) = start_fabric(&mut env, &launch).unwrap();
-        // During teardown the embedder deliberately interrupts this worker.
-        // Single-launch CLI leaves it alone and must retain its own late failure.
+        // The trusted fixture injects a real interrupt during embedded teardown
+        // to exercise diagnostic filtering. Production leaves raw workers alone.
+        // The CLI control releases the survivor without an interrupt.
         let noise = timing == "during";
         if noise {
             assert!(result.failures.is_empty(), "{:?}", result.failures);
