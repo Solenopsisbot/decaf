@@ -259,6 +259,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public final class Stage1Probe {
+    /** Stands in for a class defined from a nested JiJ jar that two root mods ship (M13'). */
+    static final class JijHelper {}
+
     private static void check(boolean cond, String msg) {
         if (!cond) throw new AssertionError(msg);
     }
@@ -690,20 +693,26 @@ public final class Stage1Probe {
         ModThreads.registerJarOwners(
                 new String[] { "/virtual/shared-jij.jar" },
                 new String[] { "rootA,rootB" });
-        ModThreads.registerClassOwners("shared/JijHelper", new String[] { "rootA", "rootB" });
+        // Define-time owner lookup as ModClassLoader does it: the class's jar URL (here in the
+        // jar: form) normalizes to the registered plain path and takes BOTH root owners.
+        ModThreads.recordClassOwner(JijHelper.class, "jar:file:/virtual/shared-jij.jar!/");
+        check(ModThreads.ownerModsOf(JijHelper.class).equals(Set.of("rootA", "rootB")),
+                "M13': shared JiJ class owners, got: " + ModThreads.ownerModsOf(JijHelper.class));
         Thread w2 = ModThreads.startForTest(() -> {
             throw new Refused("shared-jij-refusal");
-        }, "jij-worker", "shared/JijHelper");
+        }, "jij-worker", "decaf/rt/sandbox/Stage1Probe$JijHelper");
         ModThreads.joinForTest(w2);
 
         // 5c. Superclass <clinit> (M12') & shared-base dynamic this.getClass() (m20) + @MixinMerged (m17).
         ModThreads.clearPluginMods();
         ModThreads.registerPluginMods("pluginmod1.Mod1Plugin", List.of("pluginmod1"));
         ModThreads.registerPluginMods("pluginmod2.Mod2Plugin", List.of("pluginmod2"));
-        ModThreads.registerClassOwners("com/example/mixinmod/InjectedMixin", new String[] { "mixinmod" });
+        // registerJarOwners resets the class-owner table (production calls it once, in
+        // FabricPlan::open, before Mixin's Configs register mixin owners), so it goes first.
         ModThreads.registerJarOwners(
                 new String[] { targetJar },
                 new String[] { "targetmod" });
+        ModThreads.registerClassOwners("com/example/mixinmod/InjectedMixin", new String[] { "mixinmod" });
         Driver.open(new String[] { pluginJar, targetJar }, factsPath);
 
         // Load the plugin exactly as Service.findClass does (it delegates to loadPluginClass):
@@ -736,6 +745,9 @@ public final class Stage1Probe {
 
         // @MixinMerged (m17): thread constructed inside injected method attributes to mixinmod, NOT targetmod!
         Class<?> targetCls = Class.forName("targetmod.WovenTarget", true, Driver.loader);
+        // ModClassLoader recorded the define-time owner from the class's jar URL (M13').
+        check(ModThreads.ownerModsOf(targetCls).equals(Set.of("targetmod")),
+                "M13': define-time owner of targetmod.WovenTarget, got: " + ModThreads.ownerModsOf(targetCls));
         Thread mergedThread = (Thread) targetCls.getMethod("injectedConstruct").invoke(null);
         ModThreads.ThreadTag mergedTag = tagOf(mergedThread);
         check(mergedTag != null && mergedTag.origin.modIds().contains("mixinmod")

@@ -633,6 +633,14 @@ public final class ModThreads {
             } catch (Exception ignored) {
                 s = s.substring(5);
             }
+        } else {
+            // A plain path (Plan.paths) normalizes the same way as a define-time file: URL, so a
+            // relative or non-normalized launch path still finds its owners.
+            try {
+                s = java.nio.file.Path.of(s).toAbsolutePath().normalize().toString();
+            } catch (Exception ignored) {
+                // Not a path this platform can parse: keep it verbatim.
+            }
         }
         return s;
     }
