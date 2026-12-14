@@ -22,10 +22,13 @@ import java.lang.classfile.ClassHierarchyResolver;
 import java.lang.classfile.ClassModel;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.CodeModel;
+import java.lang.classfile.CodeTransform;
 import java.lang.classfile.Instruction;
 import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.Opcode;
+import java.lang.classfile.attribute.CodeAttribute;
+import java.lang.classfile.attribute.StackMapFrameInfo;
 import java.lang.classfile.instruction.DiscontinuedInstruction;
 import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
@@ -466,7 +469,11 @@ public class ModClassLoader extends URLClassLoader {
     private Class<?> timedDefine(String name, byte[] bytes, boolean rewritten) {
         Scale.begin();
         try {
-            return defineClass(name, bytes, 0, bytes.length);
+            Class<?> defined = defineClass(name, bytes, 0, bytes.length);
+            if (ModThreads.inPluginHierarchy(defined)) {
+                ModThreads.recordConstructorCalls(defined, new ConstructorCalls(bytes));
+            }
+            return defined;
         } catch (VerifyError | ClassFormatError e) {
             if (rewritten) throw Bridge.refuse(name.replace('.', '/') + ": " + e);
             throw e;
@@ -841,9 +848,86 @@ public class ModClassLoader extends URLClassLoader {
         });
     }
 
-    // Never inject a plugin receiver access into <init>. An invokespecial to the superclass may
-    // initialize a different object, e.g. super(new Base()). ModThreads recognizes the live
-    // registered constructor frame at origin capture, including arguments and super calls.
+    /**
+     * Determine whether a suspended constructor call delegates to this/super or initializes
+     * a separate allocation. StackWalker reports BCIs in the final, possibly cached rewrite.
+     * Retain those bytes only for plugin hierarchies and classify ambiguous sites on demand.
+     */
+    public final class ConstructorCalls {
+        private record Site(String descriptor, int bci) {}
+        private final byte[] bytes;
+        private final java.util.concurrent.ConcurrentHashMap<Site, Boolean> delegation =
+                new java.util.concurrent.ConcurrentHashMap<>();
+
+        private ConstructorCalls(byte[] bytes) {
+            this.bytes = bytes;
+        }
+
+        public boolean delegates(StackWalker.StackFrame caller) {
+            Site site = new Site(caller.getDescriptor(), caller.getByteCodeIndex());
+            try {
+                return delegation.computeIfAbsent(site, this::classify);
+            } catch (RuntimeException | VerifyError e) {
+                throw Bridge.refuse("cannot identify plugin constructor receiver at " + caller + ": " + e);
+            }
+        }
+
+        private boolean classify(Site site) {
+            // Ask the JDK stack-map generator for the verifier types immediately before
+            // this invocation. Only a disposable copy gets the branch and its unique
+            // two-byte target. No execution path ever reads an uninitialized receiver.
+            class Probe implements CodeTransform {
+                int offset;
+                boolean found;
+                Label target;
+                int arguments;
+
+                @Override
+                public void accept(CodeBuilder code, CodeElement element) {
+                    if (element instanceof Instruction ins) {
+                        if (offset == site.bci) {
+                            found = true;
+                            if (ins instanceof InvokeInstruction call
+                                    && call.opcode() == Opcode.INVOKESPECIAL
+                                    && call.name().equalsString("<init>")) {
+                                target = code.newLabel();
+                                arguments = call.typeSymbol().parameterCount();
+                                code.iconst_0().ifne(target);
+                            }
+                        }
+                        offset = advanceOffset(offset, ins);
+                    }
+                    code.with(element);
+                }
+
+                @Override
+                public void atEnd(CodeBuilder code) {
+                    if (target != null) code.labelBinding(target).aconst_null().athrow();
+                }
+            }
+            Probe probe = new Probe();
+            var cf = rewriteClassFile.withOptions(ClassFile.StackMapsOption.GENERATE_STACK_MAPS);
+            java.util.function.Predicate<MethodModel> ctor = method ->
+                    method.methodName().equalsString("<init>") && method.methodType().equalsString(site.descriptor);
+            byte[] copy = cf.transformClass(cf.parse(bytes), ClassTransform.transformingMethodBodies(ctor, probe));
+            if (!probe.found) throw new IllegalStateException("missing constructor BCI");
+            if (probe.target == null) return false; // e.g. a reflective construction
+            var method = cf.parse(copy).methods().stream().filter(ctor).findFirst().orElseThrow();
+            CodeAttribute code = (CodeAttribute) method.code().orElseThrow();
+            var frames = code.findAttribute(Attributes.stackMapTable()).orElseThrow().entries();
+            var target = frames.getLast();
+            if (code.labelToBci(target.target()) != code.codeLength() - 2) {
+                throw new IllegalStateException("missing constructor probe frame");
+            }
+            var stack = target.stack();
+            // Long and double arguments occupy one verification_type_info each.
+            var receiver = stack.get(stack.size() - probe.arguments - 1);
+            if (receiver == StackMapFrameInfo.SimpleVerificationTypeInfo.UNINITIALIZED_THIS) return true;
+            if (receiver instanceof StackMapFrameInfo.UninitializedVerificationTypeInfo) return false;
+            throw new IllegalStateException("unexpected constructor receiver " + receiver);
+        }
+    }
+
     protected Set<String> rewrittenMethods(ClassModel cm) {
         Set<String> methods = null;
         for (MethodModel mm : cm.methods()) {

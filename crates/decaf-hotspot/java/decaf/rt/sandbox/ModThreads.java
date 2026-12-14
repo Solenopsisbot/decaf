@@ -235,6 +235,7 @@ public final class ModThreads {
     private static final class ClassOwners {
         volatile Set<String> roots = Set.of();
         volatile Map<String, String> merged = Map.of();
+        volatile ModClassLoader.ConstructorCalls constructors;
     }
     private static final ClassValue<ClassOwners> CLASS_OWNER_MODS = new ClassValue<>() {
         @Override protected ClassOwners computeValue(Class<?> type) { return new ClassOwners(); }
@@ -711,6 +712,19 @@ public final class ModThreads {
         return mods == null ? Set.of() : mods;
     }
 
+    // A non-plugin can sit between two registered constructors. Define-time superclass
+    // loading ensures that such an intermediate class inherits this marker too.
+    public static boolean inPluginHierarchy(Class<?> type) {
+        if (type.getClassLoader() != pluginLoader.get()) return false;
+        Class<?> parent = type.getSuperclass();
+        return !pluginModsFor(type.getClassLoader(), type.getName()).isEmpty()
+                || parent != null && CLASS_OWNER_MODS.get(parent).constructors != null;
+    }
+
+    public static void recordConstructorCalls(Class<?> type, ModClassLoader.ConstructorCalls calls) {
+        CLASS_OWNER_MODS.get(type).constructors = calls;
+    }
+
     public static Set<String> ownerModsOf(Class<?> cls) {
         return cls == null ? Set.of() : CLASS_OWNER_MODS.get(cls).roots;
     }
@@ -828,24 +842,31 @@ public final class ModThreads {
         }
     }
 
-    // Look only inside the innermost explicit dispatch. The JVM itself brackets constructor
-    // execution, including super arguments, delegating constructors and exceptional exits.
-    // Counting the remaining frames avoids depending on reflection/JIT helper frame names.
+    // Follow only calls that initialize the same object. The argument in
+    // ChildPlugin() { super(new BasePlugin()); } has its own plugin dispatch, even though
+    // both constructor stacks contain BasePlugin followed immediately by ChildPlugin.
     private static Origin pluginConstructor(long boundaryDepth) {
-        return STACK.walk(frames -> {
-            var it = frames.iterator();
-            while (it.hasNext()) {
-                var frame = it.next();
+        return STACK.walk(stream -> {
+            var frames = stream.toList();
+            long limit = frames.size() - boundaryDepth;
+            for (int i = 0; i < limit; i++) {
+                var frame = frames.get(i);
                 if (!frame.getMethodName().equals("<init>")) continue;
-                Class<?> cls = frame.getDeclaringClass();
-                Set<String> mods = pluginModsFor(cls.getClassLoader(), cls.getName());
-                if (mods.isEmpty()) continue;
-                long depth = 1;
-                while (depth <= boundaryDepth && it.hasNext()) {
-                    it.next();
-                    depth++;
+                Class<?> type = frame.getDeclaringClass();
+                if (pluginModsFor(type.getClassLoader(), type.getName()).isEmpty()) continue;
+                while (i + 1 < limit) {
+                    var caller = frames.get(i + 1);
+                    if (!caller.getMethodName().equals("<init>")) break;
+                    Class<?> outer = caller.getDeclaringClass();
+                    if (outer != type && outer.getSuperclass() != type) break;
+                    var calls = CLASS_OWNER_MODS.get(outer).constructors;
+                    if (calls == null) throw new Refused("missing plugin constructor metadata for " + outer);
+                    if (!calls.delegates(caller)) break;
+                    type = outer;
+                    i++;
                 }
-                return depth > boundaryDepth ? new Origin(mods, "mixin-plugin:<init>") : null;
+                Set<String> mods = pluginModsFor(type.getClassLoader(), type.getName());
+                if (!mods.isEmpty()) return new Origin(mods, "mixin-plugin:<init>");
             }
             return null;
         });

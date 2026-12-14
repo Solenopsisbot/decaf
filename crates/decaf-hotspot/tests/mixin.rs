@@ -1252,6 +1252,213 @@ public class SharedMixin {
     ));
 }
 
+/// Both a base plugin and its subclass have configs. As in worker_reporting_in_cli_and_fabric_start,
+/// the trusted harness starts real supervised workers. Join after Mixin has checked its own
+/// refusal window so an observed worker refusal doesn't also abort selection.
+#[test]
+fn registered_plugin_constructor_owners_in_cli_and_embed() {
+    use decaf_hotspot::embed::{FabricLaunch, start_fabric};
+    use decaf_hotspot::vm::{Vm, VmConfig};
+
+    // Mixin owns JVM-wide state and may export files relative to the process directory.
+    // Give the embedded launch the same isolation as the CLI.
+    if std::env::var_os("DECAF_PLUGIN_REPORT_CHILD").is_none() {
+        let cwd = work("plugin-report-cwd");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .current_dir(&cwd.0)
+            .args([
+                "--exact",
+                "registered_plugin_constructor_owners_in_cli_and_embed",
+                "--nocapture",
+            ])
+            .env("DECAF_PLUGIN_REPORT_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        return;
+    }
+    let work = work("plugin-constructors");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let probe = r#"package threadtest;
+import decaf.rt.Refused;
+import decaf.rt.sandbox.ModThreads;
+import java.util.*;
+public final class Probe {
+    static final List<Thread> workers = new ArrayList<>();
+    static final Map<String, Set<String>> callbacks = new LinkedHashMap<>();
+    static final List<String> mismatches = new ArrayList<>();
+    static boolean inChild;
+    public static void beginChild() { inChild = true; }
+    public static void constructed(Thread sample, boolean inherited) {
+        String site = inherited ? "inherited" : inChild ? "argument" : "direct";
+        if (inherited) inChild = false;
+        Thread worker = ModThreads.startForTest(() -> {
+            try { throw new Refused(site); } catch (Refused expected) {}
+        }, site, null);
+        workers.add(worker);
+        // The normal INIT hook and the trusted worker's stack fallback must agree.
+        if (!ModThreads.originForTest(worker).equals(ModThreads.originForTest(sample))) {
+            mismatches.add(site);
+        }
+    }
+    public static void callback(String site, Thread sample) {
+        callbacks.put(site, ModThreads.originForTest(sample).modIds());
+    }
+    public static void finish() throws Exception {
+        for (Thread worker : workers) ModThreads.joinForTest(worker);
+        if (!mismatches.isEmpty()) throw new AssertionError("tag mismatch at " + mismatches);
+        var base = Set.of("configa", "library");
+        var child = Set.of("configb", "library");
+        if (!callbacks.equals(Map.of("nested", base, "returned", child, "throwing", base, "caught", child))) {
+            throw new AssertionError("nested plugin callbacks: " + callbacks);
+        }
+        if (!ModThreads.resolveOrigin(null).modIds().isEmpty()) throw new AssertionError("origin leaked");
+    }
+}"#;
+    let entrypoints = include_str!("../java/decaf/rt/fabric/Entrypoints.java").replacen(
+        "        }\n    }\n\n    /** H7: why Mixin",
+        "        }\n        threadtest.Probe.finish();\n    }\n\n    /** H7: why Mixin",
+        1,
+    );
+    assert!(entrypoints.contains("threadtest.Probe.finish();"));
+    javac(
+        &["-cp", rt.classes.to_str().unwrap()],
+        &[
+            write(&work.0.join("Entrypoints.java"), &entrypoints),
+            write(&work.0.join("Probe.java"), probe),
+        ],
+        &rt.classes,
+    );
+    rt.compile_with(
+        &[
+            (
+                "lib/BasePlugin.java",
+                r#"package lib;
+import java.util.*;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.*;
+import threadtest.Probe;
+public class BasePlugin implements IMixinConfigPlugin {
+    final BasePlugin argument;
+    public BasePlugin() { this(null); }
+    public BasePlugin(BasePlugin arg) { this(arg, 1L, 2.0); }
+    private BasePlugin(BasePlugin arg, long wide, double more) {
+        argument = arg;
+        Probe.constructed(new Thread(), arg != null);
+    }
+    public void onLoad(String pkg) {
+        if (argument != null) {
+            argument.onLoad("nested");
+            Probe.callback("returned", new Thread());
+            try { argument.onLoad("throwing"); }
+            catch (IllegalArgumentException expected) { Probe.callback("caught", new Thread()); }
+        } else if (pkg.equals("nested") || pkg.equals("throwing")) {
+            Probe.callback(pkg, new Thread());
+            if (pkg.equals("throwing")) throw new IllegalArgumentException();
+        }
+    }
+    public String getRefMapperConfig() { return null; }
+    public boolean shouldApplyMixin(String t, String m) { return true; }
+    public void acceptTargets(Set<String> a, Set<String> b) {}
+    public List<String> getMixins() { return null; }
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
+}"#,
+            ),
+            (
+                "lib/Main.java",
+                "package lib; public class Main { public static void run() {} }",
+            ),
+            (
+                "lib/ChildPlugin.java",
+                r#"package lib;
+public final class ChildPlugin extends BasePlugin {
+    public ChildPlugin() {
+        threadtest.Probe.beginChild();
+        super(new BasePlugin());
+    }
+}"#,
+            ),
+        ],
+        std::slice::from_ref(&rt.classes),
+    );
+    let library = rt.jar(
+        "library.jar",
+        json!({"schemaVersion":1,"id":"library","version":"1","entrypoints":{"main":["lib.Main::run"]}}),
+        &["lib/BasePlugin", "lib/ChildPlugin", "lib/Main"],
+        vec![],
+    );
+    let config = |id: &str, plugin: &str| {
+        let name = format!("{id}.mixins.json");
+        rt.jar(
+            &format!("{id}.jar"),
+            json!({"schemaVersion":1,"id":id,"version":"1","mixins":[name]}),
+            &[],
+            vec![(
+                &name,
+                serde_json::to_vec(&json!({"required":true,"package":format!("{id}.mixins"),
+                    "plugin":format!("lib.{plugin}"),"mixins":[]}))
+                .unwrap(),
+            )],
+        )
+    };
+    let a = config("configa", "BasePlugin");
+    let b = config("configb", "ChildPlugin");
+    let roots = [library.as_path(), a.as_path(), b.as_path()];
+    let cli = rt.launch(&roots, "main", true, "-Ddecaf.threads.test.hooks=1");
+    assert_eq!(cli["booted"], true, "{cli}");
+    let mut reported: Vec<String> = serde_json::from_value(cli["failed"].clone()).unwrap();
+    reported.sort();
+    let jars = roots.map(|p| p.display().to_string());
+    let resolver = std::env::var("DECAF_FABRIC_RESOLVER_CP").unwrap();
+    let launch = FabricLaunch {
+        jars: &jars,
+        kind: "main",
+        facts: rt.facts.to_str().unwrap(),
+        resolver: &resolver,
+        game_version: None,
+    };
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let mut config = VmConfig::from_env(&class_path(&parent)).unwrap();
+    for opt in [
+        "-Ddecaf.spike.facts=1",
+        "-Ddecaf.threads.test.hooks=1",
+        "--enable-native-access=ALL-UNNAMED",
+    ] {
+        config.options.push(opt.into());
+    }
+    let vm = Vm::create(&config).unwrap();
+    let mut embedded = {
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all local references are scoped to this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        let (result, _session) = start_fabric(&mut env, &launch).unwrap();
+        result.failures
+    };
+    // SAFETY: detached after the session and its supervised workers finished.
+    unsafe { vm.destroy() }.unwrap();
+    embedded.sort();
+    eprintln!("CLI {reported:?}\nembed {embedded:?}");
+    let expected = [
+        "mod-thread configa (mixin-plugin:<init>): argument",
+        "mod-thread configa (mixin-plugin:<init>): direct",
+        "mod-thread configb (mixin-plugin:<init>): inherited",
+        "mod-thread library (mixin-plugin:<init>): argument",
+        "mod-thread library (mixin-plugin:<init>): direct",
+        "mod-thread library (mixin-plugin:<init>): inherited",
+    ];
+    assert_eq!(reported, expected, "{cli}");
+    assert_eq!(embedded, expected);
+}
+
 /// A mixin that targets a mod class and a game class at once stays with H5a: the game
 /// class runs in Decaf's host, so Mixin never sees it, and the mod class would run without
 /// part of its real weave. Every load of that mod class counts.
