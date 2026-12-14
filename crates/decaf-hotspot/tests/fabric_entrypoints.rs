@@ -2770,6 +2770,16 @@ public class SysProps {
                 class(&rt.fixture, "p/SysPropsOracle.class"),
             ),
             ("p/SysProps.class", class(&rt.fixture, "p/SysProps.class")),
+            // calls-r3 M4's non-String keys are nested classes: a class missing from the jar
+            // fails its first use with NoClassDefFoundError instead of reaching the overlay.
+            (
+                "p/SysProps$CollidingKey.class",
+                class(&rt.fixture, "p/SysProps$CollidingKey.class"),
+            ),
+            (
+                "p/SysProps$ThrowingKey.class",
+                class(&rt.fixture, "p/SysProps$ThrowingKey.class"),
+            ),
             ("oracle.txt", oracle_bytes.clone()),
         ]
     };

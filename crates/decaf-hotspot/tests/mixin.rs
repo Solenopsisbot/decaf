@@ -5743,6 +5743,13 @@ public class GameTargetMixin {}"#,
 /// targets a mod class, a plugin's `getMixins()` companion targeting a game class is still
 /// applied by H5a. Pairing that jar with a non-builtin `IExtension` must record the B1 count
 /// rather than reporting `ran-clean`.
+///
+/// Unlike a listed mixin (which `Configs` leaves to H5a by its target's name alone), a plugin
+/// companion's targets are resolved by real Mixin through `Service#getClassNode`: a target it
+/// cannot find is dropped (`@Mixin target ... was not found`) before `readSelection` sees it,
+/// exactly as Fabric's Mixin drops a client-only class such as `net.minecraft.client.KeyMapping`
+/// on a dedicated server. So the companion targets a server class, and the launch puts a
+/// stand-in for it on the parent class path, where the server shims serve the real one.
 #[test]
 fn non_builtin_mixin_extension_with_plugin_companion_game_mixin_is_counted() {
     let work = work("mixin-ext-companion");
@@ -5788,7 +5795,12 @@ public class Main {
         ),
         (
             "rb/mixin/GameCompanion.java",
-            "package rb.mixin; @org.spongepowered.asm.mixin.Mixin(targets = \"net.minecraft.client.KeyMapping\") public class GameCompanion {}",
+            "package rb.mixin; @org.spongepowered.asm.mixin.Mixin(targets = \"net.minecraft.server.MinecraftServer\") public class GameCompanion {}",
+        ),
+        (
+            // The game class the companion targets: on the parent class path only (below).
+            "net/minecraft/server/MinecraftServer.java",
+            "package net.minecraft.server; public class MinecraftServer {}",
         ),
         (
             "rb/Plugin.java",
@@ -5837,15 +5849,30 @@ public class Plugin implements IMixinConfigPlugin {
         )],
     );
 
+    // The game jar the real launch serves from the parent class path (the server shims):
+    // just the stand-in class, outside every mod jar.
+    let game = work.0.join("game");
+    let standin = "net/minecraft/server/MinecraftServer.class";
+    fs::create_dir_all(game.join("net/minecraft/server")).unwrap();
+    fs::copy(rt.fixture.join(standin), game.join(standin)).unwrap();
+    let extra = [game];
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
     let expected_key = "org/spongepowered/asm/mixin/transformer/ext/Extensions#preApply(Mixin extension may cancel or adjust mixins H5a applies)V";
     let has_b1 = |report: &serde_json::Value| {
         report["unknown_host_calls"]
             .as_array()
             .is_some_and(|rows| rows.iter().any(|r| r[0] == expected_key && r[1] == 1))
     };
+    // Mixin must have resolved the companion's game target: a dropped target leaves nothing
+    // for the gate to see, and the probe below would pass or fail for the wrong reason.
+    let target_found =
+        |report: &serde_json::Value| !report["mixin"]["log"].to_string().contains("was not found");
 
     // Control: companion jar alone (no non-builtin extension) has no B1 count.
-    let alone = rt.launch(&[&comp_jar], "main", true, "");
+    let alone = rt.launch_with(&cwd, &[&comp_jar], "main", &extra, "");
+    assert!(target_found(&alone), "{alone}");
     assert!(
         !has_b1(&alone),
         "unexpected B1 count without non-builtin extension: {alone}"
@@ -5853,7 +5880,8 @@ public class Plugin implements IMixinConfigPlugin {
 
     // Probe A1: non-builtin extension + companion game-target mixin (left_to_h5a == 0):
     // must record the B1 count and never report ran-clean.
-    let paired = rt.launch(&[&ext_jar, &comp_jar], "main", true, "");
+    let paired = rt.launch_with(&cwd, &[&ext_jar, &comp_jar], "main", &extra, "");
+    assert!(target_found(&paired), "{paired}");
     assert_eq!(paired["mixin"]["left_to_h5a"], 0, "{paired}");
     assert_ne!(paired["verdict"], "ran-clean", "{paired}");
     assert_eq!(paired["verdict"], "ran-hollow", "{paired}");

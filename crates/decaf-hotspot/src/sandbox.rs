@@ -4216,7 +4216,9 @@ public class MultiSessionProbe {
         let orig_vendor = get_host_prop(&mut env, "java.vendor").unwrap();
         assert_eq!(get_host_prop(&mut env, "decaf.m5.added"), None);
 
-        let open_probe = |env: &mut JNIEnv<'_>| -> JClass<'_> {
+        // A fn, not a closure: the returned class borrows `env`'s lifetime, which a closure's
+        // signature cannot name.
+        fn open_probe<'l>(env: &mut JNIEnv<'l>, jar_path: &Path, facts_path: &Path) -> JClass<'l> {
             let jars = crate::jstrings(env, &[jar_path.to_str().unwrap().to_owned()]).unwrap();
             let facts = env.new_string(facts_path.to_str().unwrap()).unwrap();
             env.call_static_method(
@@ -4240,14 +4242,14 @@ public class MultiSessionProbe {
                 .l()
                 .unwrap();
             JClass::from(cls)
-        };
+        }
 
         // ---- Session 1: modify pre-existing, clear pre-existing, add new; verify both
         //      System.setProperties(null) and Installation::drop restore all three exactly.
         {
             let _session1 =
                 bridge::install(bridge::State::new(seeded(&native_jar), Facts::default()));
-            let probe = open_probe(&mut env);
+            let probe = open_probe(&mut env, &jar_path, &facts_path);
             assert_eq!(
                 hotspot(&mut env, &probe, "mutateAllThree"),
                 Ok(Some("mutated".to_owned()))
@@ -4298,7 +4300,7 @@ public class MultiSessionProbe {
                 Some("added-before-drop")
             );
             assert!(
-                bridge::with(|s| s.host.unknown_host_calls().is_empty()),
+                bridge::with(|s| s.host().unknown_host_calls().is_empty()),
                 "session 1 must stay uncounted"
             );
         }
@@ -4324,7 +4326,7 @@ public class MultiSessionProbe {
         {
             let _session2 =
                 bridge::install(bridge::State::new(seeded(&native_jar), Facts::default()));
-            let probe = open_probe(&mut env);
+            let probe = open_probe(&mut env, &jar_path, &facts_path);
             assert_eq!(
                 hotspot(&mut env, &probe, "session2EvilKeys"),
                 Ok(Some("s2-done".to_owned()))
@@ -4353,13 +4355,13 @@ public class MultiSessionProbe {
         {
             let _session3 =
                 bridge::install(bridge::State::new(seeded(&native_jar), Facts::default()));
-            let probe = open_probe(&mut env);
+            let probe = open_probe(&mut env, &jar_path, &facts_path);
             assert_eq!(
                 hotspot(&mut env, &probe, "session3Clean"),
                 Ok(Some("s3-clean".to_owned()))
             );
             assert!(
-                bridge::with(|s| s.host.unknown_host_calls().is_empty()),
+                bridge::with(|s| s.host().unknown_host_calls().is_empty()),
                 "session 3 must run completely clean"
             );
         }
