@@ -984,6 +984,18 @@ fn hotspot(s: &Surface, jar: &Path) -> Value {
     report
 }
 
+/// `net.minecraft.IdentifierException` as the production shim (fabric `fdcd7c055`) has it: MC
+/// 26.3's exact `super(StringEscapeUtils.escapeJava(msg)[, cause])` prologue. A surface that
+/// parses a bad identifier carries it, so `Identifier.CODEC`'s error supplier takes the verified
+/// `[String, IdentifierException]` shape there, as in production; without it the unverified
+/// fallback runs and counts (`IDEX_FALLBACK_COUNT`).
+const IDENTIFIER_EXCEPTION_SRC: &str = r#"package net.minecraft;
+import org.apache.commons.lang3.StringEscapeUtils;
+public class IdentifierException extends RuntimeException {
+    public IdentifierException(String msg) { super(StringEscapeUtils.escapeJava(msg)); }
+    public IdentifierException(String msg, Throwable cause) { super(StringEscapeUtils.escapeJava(msg), cause); }
+} // end"#;
+
 /// Review r5 (item 3): what building `Identifier.CODEC`'s unverified error-supplier fallback
 /// counts, on a surface without a verified `IdentifierException(String)` constructor.
 const IDEX_FALLBACK_COUNT: &str = "net/minecraft/IdentifierException#<init>(Ljava/lang/String;)V";
@@ -3840,7 +3852,12 @@ fn r10_t1_exact_dfu_static_codecs_and_honest_unmodeled_placeholders() {
         libs.join("log4j-slf4j2-impl-2.26.0.jar"),
         libs.join("commons-lang3-3.20.0.jar"),
     ];
+    // Production's IdentifierException, so bad identifiers take the verified error shape.
     let api_files = vec![
+        (
+            "net/minecraft/IdentifierException.java".into(),
+            IDENTIFIER_EXCEPTION_SRC.into(),
+        ),
         (
             "net/minecraft/resources/Identifier.java".into(),
             r#"package net.minecraft.resources;
@@ -7014,7 +7031,12 @@ fn codecs_r1_wover_int_providers_vec3i_non_empty_list_and_resource_key() {
     let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r1-wover") else {
         return;
     };
+    // Production's IdentifierException, so a bad identifier takes the verified error shape.
     let api_files: Vec<(String, String)> = vec![
+        (
+            "net/minecraft/IdentifierException.java".into(),
+            IDENTIFIER_EXCEPTION_SRC.into(),
+        ),
         (
             "net/minecraft/core/Registry.java".into(),
             "package net.minecraft.core; public interface Registry<T> {} // end".into(),
@@ -8463,13 +8485,7 @@ public interface StreamCodec<B, V> {
     let mut prod_api_files = api_files.clone();
     prod_api_files.push((
         "net/minecraft/IdentifierException.java".into(),
-        r#"package net.minecraft;
-import org.apache.commons.lang3.StringEscapeUtils;
-public class IdentifierException extends RuntimeException {
-    public IdentifierException(String msg) { super(StringEscapeUtils.escapeJava(msg)); }
-    public IdentifierException(String msg, Throwable cause) { super(StringEscapeUtils.escapeJava(msg), cause); }
-} // end"#
-            .into(),
+        IDENTIFIER_EXCEPTION_SRC.into(),
     ));
     let (prod_api_classes, prod_shims_jar, prod_facts) =
         build_full_shim_surface(s, "codecs-r4-b12-prod", &dfu_cp, &prod_api_files);

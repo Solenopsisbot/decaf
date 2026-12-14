@@ -138,6 +138,13 @@ public final class LogRows {
     private final StringBuilder rows = new StringBuilder();
     private boolean oracle;
 
+    /*
+     * throwableRows: the rows that log a Boom are left out on Decaf. Logging renders a throwable
+     * by reading its stack trace, which calls Boom's override, and the override's
+     * super.getStackTrace() is the mod's own observation of a trace that ends in Decaf's launcher
+     * frames: counted (docs/hotspot/bridge.md, M-stack), so it has no real answer to compare.
+     */
+
     /** Whether a row looks up a marker Minecraft links: Decaf counts the lookup. */
     private boolean skip(String marker) {
         return !oracle && java.util.Set.of("NETWORK_PACKETS", "PACKET_RECEIVED", "PACKET_SENT").contains(marker);
@@ -228,6 +235,7 @@ public final class LogRows {
         row("slf4j.atInfo.class", a.atInfo().getClass().getName());
         row("slf4j.atDebug.class", a.atDebug().getClass().getName());
         row("slf4j.atTrace.class", a.atTrace().getClass().getName());
+        if (!oracle) return; // the throwable rows below are counted on Decaf (see throwableRows)
         Boom boom = new Boom();
         a.info("x", boom);
         row("throwable.info", boom.counts());
@@ -369,9 +377,12 @@ public final class LogRows {
         multi = new MultiMsg();
         l.debug(multi);
         row("log4j.multi.debug", multi.counts());
-        Boom boom = chained();
-        l.error(new Msg(), boom);
-        row("log4j.throwable.error", chainCounts(boom));
+        if (oracle) {
+            // Counted on Decaf, like the slf4j throwable rows (see throwableRows).
+            Boom boom = chained();
+            l.error(new Msg(), boom);
+            row("log4j.throwable.error", chainCounts(boom));
+        }
         org.apache.logging.log4j.ThreadContext.put("t", "1");
         row("log4j.threadContext", org.apache.logging.log4j.ThreadContext.get("t") + "/" + MDC.get("t"));
         org.apache.logging.log4j.ThreadContext.clearAll();

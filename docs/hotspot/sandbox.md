@@ -1021,7 +1021,10 @@ configurations differ a lot. A Fabric server never formats a debug argument and 
 client's XML layout asks a `MultiformatMessage` for its formats. The root logger's `NETWORK_PACKETS` filter shows only in what the appenders render, since Log4j formats a parameterized message when it creates the event, before the logger's filters: the real server reads a filtered throwable `0/0/0`. `tests/game_logging.rs` installs each
 configuration in a plain JVM and gets every row exactly, with nothing on stdout or stderr.
 `fabric_mods_log_through_the_games_log4j` (tests/mixin.rs) and `neoforge_mods_log_through_fmls_configuration`
-(tests/neoforge.rs) run the same probe as a Decaf mod and get every row but the counted ones below.
+(tests/neoforge.rs) run the same probe as a Decaf mod and get every row except the counted ones below and
+the rows that log a throwable: rendering one reads its trace through the probe's `getStackTrace` override, whose
+`super.getStackTrace()` is the mod's own look at a trace ending in Decaf's launcher frames, and counts (M-stack,
+[bridge.md](bridge.md)). Throwables the mod doesn't subclass are rendered by Log4j's own code, which isn't guarded.
 
 **Nothing a mod supplies changes it.** `GameLogging.install` runs on the parent with the parent as the thread's
 context loader. It sets the `ConfigurationFactory` programmatically, so Log4j never looks up `log4j2.xml`,

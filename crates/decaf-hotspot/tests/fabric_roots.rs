@@ -408,7 +408,9 @@ public class Probe implements ModInitializer {{
         texts.add(String.valueOf(Probe.class.getClassLoader()));
         texts.add(String.valueOf(loader.getGameDir()));
         texts.add(String.valueOf(loader.getConfigDir()));
-        for (StackTraceElement frame : new Throwable().getStackTrace()) texts.add(String.valueOf(frame));
+        // The mod's own frame as a trace element (loader name, file). A whole trace taken here
+        // counts: it ends in Decaf's launcher frames (M-stack), so only this frame is read.
+        for (StackTraceElement frame : StackWalker.getInstance().walk(s -> s.limit(1).map(StackWalker.StackFrame::toStackTraceElement).toList())) texts.add(String.valueOf(frame));
         for (String text : texts) {{
             for (String host : HOSTS) {{
                 if (text.contains(host)) throw new AssertionError("a host path reaches the mod: " + text);

@@ -471,7 +471,15 @@ fn neoforge_mods_log_through_fmls_configuration() {
         .unwrap();
     assert!(jarred.success());
 
-    const COUNTED: [&str; 10] = [
+    // The rows that log a throwable: logging reads its trace through the mod's override, whose
+    // super.getStackTrace() counts (M-stack: the trace ends in Decaf's launcher frames).
+    const COUNTED: [&str; 16] = [
+        "throwable.info",
+        "throwable.debug",
+        "throwable.error",
+        "throwable.chain.warn",
+        "throwable.chain.debug",
+        "log4j.throwable.error",
         "link.NETWORK_PACKETS",
         "link.PACKET_RECEIVED",
         "link.PACKET_SENT",
