@@ -17,9 +17,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Free runner disk
-        # `cargo test` links ~470 test binaries (one per tests/*.rs file) into target/debug, which
-        # filled the hosted runner's disk: runs ended with 78-85 MB free and failed with "No space
-        # left on device" / ld bus errors on whichever binary linked last. The image preinstalls
+        # `cargo test` links ~470 test binaries (one per tests/*.rs file) into target/debug: 87 GB
+        # of target/ in Dec 2026, against 87 GB free on a fresh 145 GB runner. Runs ended with 78-85
+        # MB free and failed with "No space left on device" / ld bus errors on whichever binary
+        # linked last. The image preinstalls
         # SDKs this job never uses; deleting them changes nothing about the build or the tests.
         # The JDK and Python come from /opt/hostedtoolcache, so only CodeQL is removed from there.
         run: |
@@ -84,7 +85,10 @@ jobs:
         if: always()
         run: |
           df -h /
-          du -sh target target/debug/deps "$HOME/.cargo" "$HOME/.rustup" 2> /dev/null || true
+          # One du per path: given nested paths in one call, du counts each file once and drops the inner one.
+          for path in target target/debug/deps "$HOME/.cargo" "$HOME/.rustup"; do
+            du -sh "$path" 2> /dev/null || true
+          done
 
   # `mod/` is excluded from the workspace (the launcher builds it against Sunrise's own lock), so
   # the workspace gates above never compile it. This job does, so a mod PR's green check means the
