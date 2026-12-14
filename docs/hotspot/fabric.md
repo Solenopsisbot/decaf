@@ -294,7 +294,17 @@ Every channel that could hand a mod a host path for a mod jar:
 | `Class#getResource`, `ClassLoader#getResource` URLs | out of scope, no host path: the sandbox's `decaf-resource:` URLs, whose text names the resource, not a jar. Not exact either (the real game prints `jar:file:...!/name`); pre-existing |
 | `URLClassLoader#getURLs`, `#findResource` | counted (the `java/net` default) |
 | class loader `toString`, stack trace frames | no host path (the loader class and an identity hash; frames name classes and source files). The class loader's class name differs from real Fabric's `KnotClassLoader`, which predates this round |
+| the dispatch thread: `getName`, `threadId`/`getId`, `getStackTrace`, `toString` and concatenation, the context class loader | `getName` exact (`"main"`) on a server-role launch, counted on a client (`"Render thread"` in MC 26.3) and wherever the side is unknown. `threadId`, `getId`, `Thread#getStackTrace` and `toString` (directly or through a concatenation or `String.valueOf`) are counted on every kind: an attached thread's id and Decaf's frames under the entrypoint differ from real Java. The context class loader is exact: the loader that defines mod classes, as Knot's is. `Throwable#getStackTrace` and `StackWalker` stay residue, like the frames above |
 | `getGameDir`, `getConfigDir`, `getModsDir` | the `/horizon` texts above |
+
+The thread string guards inspect at most 64 arguments in a guarded formatter array.
+Larger arrays count and refuse before formatting. This limit also applies when the
+format string would only have used a few arguments.
+For a mutable `MessageFormat` destination and a nonempty argument array,
+the guard also counts and refuses subclasses, explicit subformats and patterns
+with more than 64 format elements. Default conversions read each argument when
+the JDK appends it, so earlier callbacks see the current destination and can
+change a later argument.
 
 The built-ins stay counted:
 - `java`: the real loader's root is the `java.home` directory, a host path that would be honest only if Decaf's sandbox JVM

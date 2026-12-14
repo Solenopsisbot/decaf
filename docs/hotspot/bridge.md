@@ -10,7 +10,10 @@ One bridge session serves one JVM owner thread. The CLI's driver opens it with `
 
 ```rust
 let state = State::try_new(host, facts)?.with_routes(routes)?;
-bridge::scope(&mut env, state, |env| run_mods(env))?;
+bridge::scope(&mut env, |env| {
+    let _installation = bridge::try_install(state)?;
+    run_mods(env)
+})?;
 ```
 
 Three more entry points serve an embedder that drives Java itself, as H6's sandbox fixture does:
@@ -23,9 +26,101 @@ Three more entry points serve an embedder that drives Java itself, as H6's sandb
 
 The state's backend is reached as the state's own, so the loader, the sandbox and the parity report read `s.host`, `s.host_calls` and the rest unchanged.
 
+### Reinstalling on the same attachment
+
+Keep one `bridge::scope` open across sequential installations. Drop each
+`Installation` before calling `try_install` again, even after moving its host
+out with `close_with_host`. The old guard owns the bridge state until drop.
+The next installation resets handle generations and dispatch identity. A
+non-null handle for a retained object gets a new ID. Ending the scope calls
+`Bridge.shutdown`, which permanently stops the Java handle reaper. Opening a
+second scope in that JVM does not restore a usable handle table.
+
+Stage 1 leaves mod starts gated. Its trusted supervision tests run real workers.
+At finish, new submissions close and the supervisor drains registered tasks and
+checks for JDK idle parks or clean worker exit. It classifies raw threads without
+waiting for their exit. Only a mod-observed untimed join can establish that
+edge. An unobserved task is charged to its submitter. A worker blocked in a queue
+callback is charged to its pool owner. For a terminated worker, the supervisor
+compares its own counts and refusals at normal return from the pool runnable
+and after termination. The pool retains numeric identities and exit evidence
+through classification even if the JVM collects the worker. New factory
+effects invalidate the marker and incur a pool-owner charge. Effects imported
+by observing an already completed task are excluded.
+
+The trusted submit and async hooks retain factory results until the submitting
+call returns. Shutdown can abandon a worker even when submission returns
+a pending future. The hooks discard a provisional registration only after
+checking that the same thread is still NEW. The submitter must still observe
+the future, even after cancellation. A started worker with no return marker
+still prevents reuse. Only synchronous factory calls within a submission
+have this rollback. A direct `prestartCoreThread()` racing `shutdownNow()`
+has no submission frame and can still conservatively block reuse.
+
+A tagged factory worker can use the count, refusal and console natives or
+observe a future before entering the pool runnable. Its first such operation
+binds the original session and pool owner by thread identity. Poll checks,
+inherited observations and result imports use that identity from the first
+context lookup. A foreign thread without a tag cannot read or modify
+dispatch's observation state.
+
+Queues must be physically empty, including cancelled entries. A custom queue
+or a queue with a potentially contended lock is queried on a daemon under
+the shared deadline. A failed or blocked query cannot certify reuse. Once
+the budget expires, no further queue helper is started. A worker leaving
+a timed park may still prove clean exit within that same budget. This is
+a snapshot and assumes a truthful queue implementation. Fork/join counts
+are the JDK's estimates. The supervisor also checks worker parks and joins.
+
+The trusted future hooks distinguish manual completion from completion by the
+underlying function. An untimed wait for a manually completed stage imports
+neither the function's effects nor the effects of its inputs. The hooks reject
+`completeAsync`, `obtrudeValue` and `obtrudeException` with
+`UnsupportedOperationException`. Real asynchronous mod starts remain gated.
+
+The embedder shares its launch deadline with both drain and teardown. A standalone
+launch with no deadline gives those two steps one second together. A surviving
+worker, an unobserved task or an uncertified shutdown prevents JVM reuse, even
+if the worker exits later. Native admission closes before VM destruction waits
+for the last in-flight callback.
+
+Dispatch waits for shutdown through a private latch. A queue callback holding
+the teardown thread's monitor cannot prevent that wait from expiring. A rename
+takes the target monitor before updating session metadata and rechecks the
+binding. On a poisoned JVM, restoring the host's Java thread name is best effort.
+If a survivor holds the monitor for over 50 ms or half the remaining budget,
+whichever is shorter, close cancels the pending rename and proceeds.
+
+The CLI and `FabricStart` take the worker failure list under the same lock as
+the host report. A refusal logged by its constructor is charged once. A
+placeholder diagnostic remains visible to stage guards and adds no second
+charge. Tagged callbacks after the cutoff report to the originating ledger.
+Through the post-teardown snapshot, each late event adds one unknown call
+and one failure per attributed owner. CLI, facts and embedded reports use the
+same count key. A launch with a successful stage and a late failure becomes
+partial unless the report was already refused. Later events remain in the
+durable ledger and cannot amend an already returned report. A raw runner
+starting its body after close can still bind to that ledger for reporting.
+Model access requires the matching active session and an unsealed report.
+If sealing wins a race with a tagged count, the native records the original
+member in the late ledger. A request for a result then raises an already
+counted refusal. In the CLI only workers in pools selected for shutdown
+produce teardown diagnostics. Raw survivors and skipped pools still report
+late events. Multi-session teardown treats the entire shutdown interval as
+diagnostic. Production teardown shuts down pools and drains native calls.
+It does not interrupt raw survivors. The embedded interval test injects an
+interrupt into its own waiting raw thread to check diagnostic filtering.
+
+The Fabric CLI sends owned JSON to the process main thread before the JVM
+owner detaches. Detach may need the dispatch thread's public monitor. Once
+the output is flushed, the main thread waits at most five seconds for detach
+before exiting with status 124. Only the JVM owner handles JNI references,
+detaches, and then invokes bounded VM destruction. This process-level fallback
+does not cover an embedder's own detach or a blocked output stream.
+
 ### Native admission and unwind handling
 
-A native is answered on a thread the bridge admitted. A Java-managed thread without admission, or a call after the session closed, raises a counted `Refused` and counts in `outside_context_refusals`. The sandbox's natives give the same answer. Mod code can reach one from a thread the bridge did not admit, such as a JDK thread running a callback. The bridge used to fail there with an uncounted `InternalError`; the call is now refused and counted once, in `outside_context_refusals` (or `reentrant_refusals` for a call that came back while the state was borrowed). The `Refused` it throws is marked as already counted, so its constructor does not list it again with the bridge's refusals; the CLI's verdict, the NeoForge census and `embed::take_host` add those counters to the refusals, and before this round they counted a foreign thread's refusal twice. The Java reaper can only release handles, and Rust verifies that the caller is the reaper before inspecting the slab. Every registered JNI entry goes through H1's `decaf_hotspot::native::boundary`, which turns a Rust panic into an `InternalError` unless a Java exception is already pending.
+A native is answered on a thread the bridge admitted. A Java-managed thread without admission, or a call after the session closed, raises a counted `Refused` and counts in `outside_context_refusals`. The sandbox's natives give the same answer. Mod code can reach one from a thread the bridge did not admit, such as a JDK thread running a callback. The bridge used to fail there with an uncounted `InternalError`; the call is now refused and counted once, in `outside_context_refusals` (or `reentrant_refusals` for a call that came back while the state was borrowed). The `Refused` it throws is marked as already counted, so its constructor does not list it again with the bridge's refusals; the CLI's verdict, the NeoForge census and `embed::take_host` add those counters to the refusals, and before this round they counted a foreign thread's refusal twice. The Java reaper can only release handles, and Rust verifies that the caller is the reaper before inspecting the slab. The registered JNI callbacks use H1's `decaf_hotspot::native::boundary` for worker admission and panic handling, including the benchmark's `BridgeProbe.upcallLoop`. The sole exception is `Carriers.factsEpoch`, which only loads an atomic counter and touches neither JNI nor the session. Inside the boundary a Rust panic becomes an `InternalError` unless a Java exception is already pending.
 
 The session lock serializes calls from attached threads and drains in-flight work at shutdown. The owner holds it for the whole of each native call, a model call included, and the reaper waits on it for every handle it releases. A waiter spins for about a microsecond, which catches the gap between two short calls, and then parks until the holder releases the lock. It used to spin and yield for as long as the holder held it, which burned up to a core during long host calls (H9, `scale.md` item 9). The uncontended path is still an exchange to take the lock and a plain store to release it, plus one relaxed load of the parked-waiter count. Because that load is not ordered after the store, a release can miss a waiter that is parking at that instant, so a parked waiter also wakes every millisecond and looks again: a missed wakeup costs it at most that, never the lock. `std::Mutex` was not used: its release is a second atomic exchange, and an uncontended lock and unlock measured 16 ns with it against about 5 ns here.
 

@@ -138,7 +138,9 @@ public final class Service {
             throw decaf.rt.Bridge.refuse("Mixin service findClass " + binary
                     + ": a class outside the mods, which Mixin would construct as trusted code");
         }
-        return Class.forName(binary, initialize, loader);
+        // Stage 1 (M12'): the plugin mod origin is pushed BEFORE Class.forName so a superclass
+        // <clinit> (e.g. AbstractDhMixinPlugin.<clinit>) inherits the declaring mod's attribution.
+        return decaf.rt.sandbox.ModThreads.loadPluginClass(binary, initialize, loader);
     }
 
     /** Mixin's own platform agents and profiler; Decaf's classes are refused (H7 adversarial round). */

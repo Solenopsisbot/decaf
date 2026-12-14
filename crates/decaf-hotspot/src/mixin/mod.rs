@@ -48,7 +48,7 @@ pub fn register(env: &mut JNIEnv) -> Result<(), String> {
 }
 
 extern "system" fn counted_total(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
-    decaf_hotspot::native::boundary(
+    crate::bridge::worker_boundary(
         &mut env,
         -1,
         |env| match crate::bridge::try_with_thread_counted() {

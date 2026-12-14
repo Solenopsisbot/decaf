@@ -44,6 +44,41 @@ counted, and the interpreter counts `store`, so HotSpot counts it too. Setting
 launch's time), so it would trade one wrong answer for another. `storeToXML` writes no date and
 stays the JDK's own. The gates below take precedence over package defaults.
 
+### Thread text in formatters
+
+Thread text can expose the JVM's numeric thread ID. Rewritten formatting calls
+and reflective invocation guard conversions before later callbacks can see
+the text. Supported mutable destinations remain live during formatting.
+
+With nonempty argument arrays, mutable `MessageFormat` counts and refuses
+subclasses, custom `FieldPosition` callbacks, explicit subformats (including
+ones installed during conversion), and more than 64 arguments or format
+elements. For Log4j's `ParameterizedMessage`, the guard inspects the trusted
+implementation's arguments. It conservatively rejects inherited base methods
+on subclasses, more than 64 arguments, recursive containers, JDK thread text
+and arguments that could invoke callbacks before the last slot. This can
+refuse an unused argument. A final observer can still read the real builder.
+These checks cover the supported formatting paths. Custom formatters may
+perform conversions outside those paths.
+
+### Inline executor identity
+
+Modeled pool tasks run on the dispatch thread until real starts are enabled.
+Inside a task, `Thread.currentThread`, `Thread.holdsLock` and thread-local
+`get`, `set` and `remove` count. This includes method references, nested
+tasks and synchronous callbacks invoked by the task. The guard ends when
+the outermost task returns or throws. A task that captured the dispatch
+thread cannot silently rename it or replace its handler. A child constructed
+there has no known inherited daemon status. Accessing that status counts.
+Thread-local reads can skip an initializer, so they can invalidate file answers.
+
+The guard covers rewritten calls and the library paths identified below.
+An inline task still shares the caller's physical stack and Java monitors.
+Implicit JVM behavior such as copying inheritable thread locals when a
+thread is constructed, custom logging providers, and callbacks scheduled
+outside the synchronous task can have additional effects. This is a limit
+of inline execution. The guard does not simulate a separate worker.
+
 | Gate | Reason |
 |---|---|
 | `java.lang.System`, `Runtime`, `ProcessBuilder`, `Process` and `ProcessHandle` | Environment and JVM state, native loading, process creation, and VM termination. |
@@ -1180,6 +1215,39 @@ analysis over the libraries' bytecode:
 - a class with a tainted override that a caller cannot see (a hidden instance subclass) taints that class's
   constructors, to a fixpoint;
 - a member reaching a REFUSE sink refuses, otherwise it counts; a tainted constructor always refuses.
+
+After those rules reach a fixed point, a second pass propagates access to
+current thread identity, monitor ownership and thread-local state. A method
+that reaches only these additional sinks runs normally outside inline work.
+It counts inside an inline task, where constructors on the same paths refuse
+before invocation. This preserves ordinary Guava cache and Gson operations.
+The existing exception for restoring an interrupt flag covers the
+`interrupt()` instruction alone. Every `currentThread()` and
+`Thread::currentThread` remains a separate input to the second pass.
+The provider chooses the thread-local storage behind SLF4J and Log4j.
+The second pass starts at the methods declared by `MDC`, `MDCAdapter` and
+`ThreadContext` too. This includes a captured `MDCCloseable.close()` through
+its call to `MDC.remove` and the game binding's `Log4jMDCAdapter.put` through
+`ThreadContext.put`. Only the mod's call counts, once. Outside the task the
+same closeable removes the key normally. Regenerate `LibraryMembers` before
+`GatedMembers` so the interface dispatch table includes conditional guards.
+
+For a parent library method declared with a conditional guard,
+`Lookup.findVirtual`, `findStatic` and `unreflect` run the JDK access checks
+and return a handle that applies the direct call's guard at invocation.
+A mod can bind that handle with `MethodHandle.bindTo` outside a task and
+invoke it inside one. The handle is an adapter, so it cannot be cracked as
+a direct handle with `revealDirect`. Conditional constructors, special
+invocation and `Lookup.bind` still refuse at lookup.
+
+For a passing JDK interface member listed in `GatedMembers.interfaceSelects`,
+`findVirtual` and `unreflect` also select the implementation at invocation,
+as the direct rewrite does. For example, the same `Closeable.close` handle
+can run a mod's own close method and count a captured `MDCCloseable.close`
+in an inline task. Outside the task both run normally. Ordinary
+`Method.invoke` already checks the selected override and counts a skipped
+call at `Method.invoke`. Other passing supertypes remain outside this
+handle selection rule.
 
 Some sinks are harmless or out of a mod's reach, and the generator excludes them with a reason in the code:
 environment and clock reads, `Random`, `Charset` identity and the coders, `printStackTrace` to a given stream, the self-interrupt

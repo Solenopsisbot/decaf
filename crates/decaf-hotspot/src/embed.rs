@@ -123,10 +123,19 @@ fn resolvable_game_version(game_version: Option<&str>) -> Result<(), String> {
 /// the facts, the seeded host, and the interpreter-side bootstrap (`loader::fabric::prepare`).
 /// Holds no JNI state.
 pub struct Prepared {
+    start_deadline: Option<std::time::Instant>,
     jar: NativeJar,
     host: StdHost,
     plan: fabric::Plan,
     facts: facts::Facts,
+}
+
+impl Prepared {
+    /// Use the same deadline for supervision as for selection and entrypoint dispatch.
+    pub fn with_start_deadline(mut self, deadline: std::time::Instant) -> Self {
+        self.start_deadline = Some(deadline);
+        self
+    }
 }
 
 /// Prepare one Fabric launch from the real loader's `selection` of it ([`select_fabric`]): read
@@ -159,6 +168,7 @@ pub fn prepare_fabric(launch: &FabricLaunch<'_>, selection: Selection) -> Result
         host = host.with_game_version(version);
     }
     Ok(Prepared {
+        start_deadline: None,
         jar,
         host,
         plan,
@@ -194,50 +204,52 @@ pub fn start_prepared(
 ) -> Result<(FabricStart, Session), String> {
     // Steps 2-3 of `loader::run`, without its report. Keep the two in step.
     let Prepared {
+        start_deadline,
         jar,
         host,
         mut plan,
         facts: read,
     } = prepared;
     let entries = std::mem::take(&mut plan.entries);
-    let ((ran, failures), host, host_calls, bridge_counted) = in_session(env, host, read, |env| {
-        let jfacts = env.new_string(facts).map_err(|e| e.to_string())?;
-        plan.open(env, &jfacts)?;
+    let ((ran, failures), host, host_calls, bridge_counted) =
+        in_session(env, host, read, start_deadline, |env| {
+            let jfacts = env.new_string(facts).map_err(|e| e.to_string())?;
+            plan.open(env, &jfacts)?;
 
-        let mut ran = 0;
-        let mut failures = std::mem::take(&mut plan.bootstrap_failures);
-        let booted = failures.is_empty();
-        for (index, (kind, entry)) in entries.iter().enumerate().filter(|_| booted) {
-            if let Some(reason) = plan.entry_failures.get(&index) {
-                failures.push(format!("{kind} {}: {reason}", entry.class));
-                continue;
-            }
-            if let Some(adapter) = &entry.adapter {
-                failures.push(format!("{}: adapter {adapter} not supported", entry.class));
-                continue;
-            }
-            let class = env.new_string(&entry.class).map_err(|e| e.to_string())?;
-            let outcome = fabric::invoke(env, &class, entry, kind, plan.slots[index]);
-            match outcome.and_then(|v| v.l().map_err(|e| e.to_string())) {
-                Ok(thrown) if thrown.is_null() => ran += 1,
-                Ok(thrown) => {
-                    let text: String = env
-                        .get_string((&thrown).into())
-                        .map(Into::into)
-                        .unwrap_or_default();
-                    failures.push(format!("{kind} {}: {text}", entry.class));
+            let mut ran = 0;
+            let mut failures = std::mem::take(&mut plan.bootstrap_failures);
+            let booted = failures.is_empty();
+            for (index, (kind, entry)) in entries.iter().enumerate().filter(|_| booted) {
+                if let Some(reason) = plan.entry_failures.get(&index) {
+                    failures.push(format!("{kind} {}: {reason}", entry.class));
+                    continue;
                 }
-                Err(e) => failures.push(format!("{kind} {}: {e}", entry.class)),
+                if let Some(adapter) = &entry.adapter {
+                    failures.push(format!("{}: adapter {adapter} not supported", entry.class));
+                    continue;
+                }
+                let class = env.new_string(&entry.class).map_err(|e| e.to_string())?;
+                let outcome = fabric::invoke(env, &class, entry, kind, plan.slots[index]);
+                match outcome.and_then(|v| v.l().map_err(|e| e.to_string())) {
+                    Ok(thrown) if thrown.is_null() => ran += 1,
+                    Ok(thrown) => {
+                        let text: String = env
+                            .get_string((&thrown).into())
+                            .map(Into::into)
+                            .unwrap_or_default();
+                        failures.push(format!("{kind} {}: {text}", entry.class));
+                    }
+                    Err(e) => failures.push(format!("{kind} {}: {e}", entry.class)),
+                }
             }
-        }
-        fabric::record_refused_loads(env, &plan)?;
-        fabric::record_missing_loads(env)?;
-        env.call_static_method("decaf/rt/Driver", "releaseStartupCaches", "()V", &[])
-            .map_err(|_| crate::java_error(env))?;
-        bridge::verify_rewrite_cache(env)?;
-        crate::scale::trim_malloc();
-        Ok((ran, failures))
-    })?;
+            fabric::record_refused_loads(env, &plan)?;
+            fabric::record_missing_loads(env)?;
+            env.call_static_method("decaf/rt/Driver", "releaseStartupCaches", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            bridge::verify_rewrite_cache(env)?;
+            crate::scale::trim_malloc();
+            Ok((ran, failures))
+        })?;
 
     let start = FabricStart {
         jar,
@@ -255,6 +267,8 @@ pub fn start_prepared(
     Ok((start, Session { _plan: plan }))
 }
 
+type LaunchOutcome = (usize, Vec<String>);
+
 /// Run `body` in one bridge session over `host`, then close the session and take the host back
 /// out of it: `(body's answer, host, host calls, calls moved)`. One of the two bridge uses of
 /// this module.
@@ -262,18 +276,33 @@ pub fn start_prepared(
 /// H6's sandbox natives are registered first; the bridge registers its own as the session
 /// opens (`bridge::scope`). The session closes before this returns, whether `body` succeeded or
 /// not, so nothing a mod's thread calls later reaches the host.
-fn in_session<'l, T>(
+fn in_session<'l>(
     env: &mut JNIEnv<'l>,
     host: StdHost,
     facts: facts::Facts,
-    body: impl FnOnce(&mut JNIEnv<'l>) -> Result<T, String>,
-) -> Result<(T, StdHost, u64, usize), String> {
+    start_deadline: Option<std::time::Instant>,
+    body: impl FnOnce(&mut JNIEnv<'l>) -> Result<LaunchOutcome, String>,
+) -> Result<(LaunchOutcome, StdHost, u64, usize), String> {
     crate::sandbox::register(env)?;
     bridge::scope(env, |env| {
-        let _installation = bridge::install(bridge::State::try_new(host, facts)?);
-        let answer = body(env)?;
-        let ((host_calls, moved), host) = bridge::close_with_host(take_host)?;
-        Ok((answer, host, host_calls, moved))
+        let installation = bridge::try_install(bridge::State::try_new(host, facts)?)?;
+        if let Some(deadline) = start_deadline {
+            installation.set_start_deadline(deadline);
+        }
+        let session_id = bridge::active_session_id();
+        let (ran, mut failures) = body(env)?;
+        let _ = bridge::finish_window(env)?;
+        let ((host_calls, mut moved), mut host) = bridge::close_with_host(|s| {
+            bridge::seal_report(s, &mut failures);
+            take_host(s)
+        })?;
+        bridge::teardown_threads(env, session_id, false)?;
+        let late = bridge::fold_session_late_events(session_id, &mut host);
+        moved += late.len();
+        for event in &late {
+            bridge::append_failures(&mut failures, event);
+        }
+        Ok(((ran, failures), host, host_calls, moved))
     })
 }
 

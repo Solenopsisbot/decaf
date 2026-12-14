@@ -172,6 +172,13 @@ final class Configs {
         String pkg = config.has("package") && config.get("package").isJsonPrimitive()
                 ? config.get("package").getAsString() : "";
         if (!pkg.isEmpty()) packagePrefixes.add(pkg);
+        // Stage 1 (M12', m20): record plugin class -> declaring mod ID before Mixin loads the plugin.
+        if (config.has("plugin") && config.get("plugin").isJsonPrimitive()) {
+            String plugin = config.get("plugin").getAsString();
+            if (!plugin.isEmpty()) {
+                decaf.rt.sandbox.ModThreads.registerPluginMods(loader, plugin, List.of(modId));
+            }
+        }
         boolean required = config.get("required") instanceof JsonElement r && r.isJsonPrimitive() && r.getAsBoolean();
         int keptHere = 0, droppedHere = 0;
         for (String list : LIST_KEYS) {
@@ -189,6 +196,8 @@ final class Configs {
                     auditMixins.put(name, Map.entry(modId, listed == null ? List.of("?")
                             : listed.stream().map(t -> t.replace('.', '/')).toList()));
                 }
+                // A config can list a class supplied by another jar (or on the other side).
+                // ModClassLoader resolves @MixinMerged from the actual class resource.
                 // A config whose fabric-compat Decaf cannot compute exactly weaves nothing:
                 // the compatibility level changes how Mixin applies injectors.
                 if (compat >= 0 && weaves(name, applies)) {

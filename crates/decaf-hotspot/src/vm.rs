@@ -4,7 +4,7 @@ use jni::errors::{Error as JniError, JniError::ThreadDetached, StartJvmError};
 use jni::{AttachGuard, InitArgsBuilder, JNIEnv, JNIVersion, JavaVM, JvmError};
 use std::env;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -40,6 +40,8 @@ pub enum VmError {
     ShutdownTimeout,
     #[error("HotSpot shutdown worker disconnected")]
     ShutdownDisconnected,
+    #[error("worker native(s) ({0}) did not drain before JVM destroy")]
+    WorkerNativeDrainTimeout(usize),
     #[error("destroying HotSpot: {0}")]
     Destroy(#[source] JniError),
     #[error("reading or trimming the Java heap: {0}")]
@@ -337,6 +339,18 @@ impl Vm {
     /// The caller must uphold the same contract as `destroy`.
     pub unsafe fn destroy_bounded(self, deadline: std::time::Duration) -> Result<(), VmError> {
         let started = std::time::Instant::now();
+        // Stage 1 (m5): drain in-flight worker JNI natives before invoking DestroyJavaVM so no
+        // worker daemon holding STATE can be frozen mid-native. On drain timeout, refuse to call
+        // DestroyJavaVM and leave the JVM for process exit.
+        // Linearize rejection of all new native entrants before sampling the count.
+        IN_FLIGHT_WORKER_NATIVES.fetch_or(NATIVES_CLOSED, Ordering::AcqRel);
+        let drain_bound = deadline.min(std::time::Duration::from_millis(250));
+        if let Err(remaining) = wait_in_flight_worker_natives(drain_bound, 0) {
+            // `Vm` has no `Drop` (a `JavaVM` handle destroys nothing), so returning here leaves
+            // the JVM running for process exit.
+            return Err(VmError::WorkerNativeDrainTimeout(remaining));
+        }
+        let remaining_deadline = deadline.saturating_sub(started.elapsed());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("decaf-vm-shutdown".into())
@@ -345,7 +359,7 @@ impl Vm {
                 let _ = tx.send(unsafe { self.0.destroy() }.map_err(VmError::Destroy));
             })
             .map_err(VmError::ShutdownWorker)?;
-        match rx.recv_timeout(deadline) {
+        match rx.recv_timeout(remaining_deadline) {
             Ok(result) => {
                 // A launch that recorded a `selective` archive's class list dumps it now that
                 // its VM is gone (docs/hotspot/vm.md, "Selective archive").
@@ -439,6 +453,51 @@ impl Drop for ThreadAttachment<'_> {
         if let Err(e) = self.release() {
             eprintln!("Decaf: {e}");
         }
+    }
+}
+
+// The high bit closes admission permanently. The rest count registered
+// JNI callbacks through native::boundary. Carriers.factsEpoch only reads
+// an atomic and holds no session state or JNI references.
+const NATIVES_CLOSED: usize = 1 << (usize::BITS - 1);
+static IN_FLIGHT_WORKER_NATIVES: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII guard tracking an in-flight mod-worker native call so [`Vm::destroy_bounded`] never
+/// calls `JNI_DestroyJavaVM` while a worker holds `STATE`.
+pub(crate) struct WorkerNativeGuard;
+
+impl Drop for WorkerNativeGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_WORKER_NATIVES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn enter_worker_native() -> Option<WorkerNativeGuard> {
+    IN_FLIGHT_WORKER_NATIVES
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            (value < NATIVES_CLOSED - 1).then(|| value + 1)
+        })
+        .ok()
+        .map(|_| WorkerNativeGuard)
+}
+
+/// Wait up to `timeout` for all in-flight worker JNI natives to exit.
+/// Returns `Ok(())` once drained, or `Err(remaining)` on timeout (m5).
+pub(crate) fn wait_in_flight_worker_natives(
+    timeout: std::time::Duration,
+    caller: usize,
+) -> Result<(), usize> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let count = (IN_FLIGHT_WORKER_NATIVES.load(Ordering::Acquire) & !NATIVES_CLOSED)
+            .saturating_sub(caller);
+        if count == 0 {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(count);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 

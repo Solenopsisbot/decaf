@@ -907,6 +907,558 @@ public class MissingMixin {
     assert!(calls.contains("demo/Target#<load>()V"), "{report}");
 }
 
+/// Threads Stage 1, B8(a) through a real Mixin weave (`docs/hotspot/threads.md` §4 item 7):
+/// a weave that runs inside a supervised task reads the refusal window of that task's
+/// `ExecContext`, so a refusal Mixin swallows while weaving there (a plugin's `preApply`
+/// catching H6's refusal of `new URL(String)`) still fails the transformation, as on the
+/// dispatch thread. The task comes from the Stage 1 test hooks (`-Ddecaf.threads.test.hooks=1`)
+/// through a harness class on the parent class path, which mod code calls like any non-JDK
+/// class; the target class is first loaded inside the task. The same jar with a quiet plugin
+/// weaves inside the task and reads clean, so the hooks themselves count nothing.
+#[test]
+fn a_weave_inside_a_task_sees_that_tasks_refusals() {
+    let work = work("b8a-weave");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let harness = work.0.join("harness");
+    fs::create_dir_all(&harness).unwrap();
+    let source = write(
+        &work.0.join("harness-src/threadtest/InTask.java"),
+        r#"package threadtest;
+import decaf.rt.sandbox.ModThreads;
+import java.util.concurrent.*;
+/** Runs a mod's body as one supervised task on a one-worker pool and blocks on it, untimed. */
+public final class InTask {
+    public static void run(Runnable body) throws Exception {
+        ThreadPoolExecutor pool = ModThreads.newSupervisedPoolForTest(1, 1, 60L, TimeUnit.SECONDS,
+                null, Executors.defaultThreadFactory(), null, "demo/B8Use");
+        try {
+            ModThreads.getForTest(ModThreads.submitRunnableForTest(pool, body, "demo/B8Use"));
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException r) throw r;
+            if (cause instanceof Error err) throw err;
+            throw e;
+        } finally {
+            pool.shutdown();
+        }
+    }
+}"#,
+    );
+    let rt_cp = rt.classes.to_string_lossy().into_owned();
+    javac(&["-cp", &rt_cp], &[source], &harness);
+    rt.compile_with(
+        &[
+            (
+                "demo/B8Target.java",
+                "package demo; public class B8Target { public static int value() { return 5; } }",
+            ),
+            (
+                "demo/B8Body.java",
+                r#"package demo;
+public class B8Body {
+    // The first use of B8Target, so its weave runs on the task's worker.
+    public static void body() {
+        int value = B8Target.value();
+        if (value != 42) throw new AssertionError("unwoven " + value);
+    }
+}"#,
+            ),
+            (
+                "demo/B8Use.java",
+                r#"package demo;
+public class B8Use {
+    public static void run() throws Exception { threadtest.InTask.run(B8Body::body); }
+}"#,
+            ),
+            (
+                "demo/mixin/B8Mixin.java",
+                r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(demo.B8Target.class)
+public class B8Mixin {
+    @Inject(method = "value()I", at = @At("HEAD"), cancellable = true)
+    private static void value(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(42); }
+}"#,
+            ),
+            (
+                "demo/B8QuietPlugin.java",
+                r#"package demo;
+import java.util.*;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.*;
+public class B8QuietPlugin implements IMixinConfigPlugin {
+    public void onLoad(String mixinPackage) {}
+    public String getRefMapperConfig() { return null; }
+    public boolean shouldApplyMixin(String target, String mixin) { return true; }
+    public void acceptTargets(Set<String> mine, Set<String> others) {}
+    public List<String> getMixins() { return null; }
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
+}"#,
+            ),
+            (
+                "demo/B8RefusePlugin.java",
+                r#"package demo;
+import java.util.*;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.*;
+public class B8RefusePlugin implements IMixinConfigPlugin {
+    public void onLoad(String mixinPackage) {}
+    public String getRefMapperConfig() { return null; }
+    public boolean shouldApplyMixin(String target, String mixin) { return true; }
+    public void acceptTargets(Set<String> mine, Set<String> others) {}
+    public List<String> getMixins() { return null; }
+    // Runs while Mixin weaves B8Target, on the task's worker. The refusal is swallowed here.
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {
+        try {
+            new java.net.URL("http://example.invalid/");
+        } catch (Throwable ignored) {
+        }
+    }
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
+}"#,
+            ),
+        ],
+        std::slice::from_ref(&harness),
+    );
+    let jar = |file: &str, plugin: &str| {
+        let config = format!(
+            r#"{{"required":true,"package":"demo.mixin","plugin":"demo.{plugin}","mixins":["B8Mixin"]}}"#
+        );
+        rt.jar(
+            file,
+            json!({"schemaVersion":1,"id":"b8a","version":"1","mixins":["b8a.mixins.json"],
+                   "entrypoints":{"main":["demo.B8Use::run"]}}),
+            &[
+                "demo/B8Target",
+                "demo/B8Body",
+                "demo/B8Use",
+                "demo/mixin/B8Mixin",
+                &format!("demo/{plugin}"),
+            ],
+            vec![
+                ("b8a.mixins.json", config.into_bytes()),
+                ("decaf-test-jar.txt", file.as_bytes().to_vec()),
+            ],
+        )
+    };
+    let hooks = "-Ddecaf.threads.test.hooks=1";
+
+    let quiet = jar("b8a-quiet.jar", "B8QuietPlugin");
+    let cwd = work.0.join("cwd-quiet");
+    fs::create_dir_all(&cwd).unwrap();
+    let report = rt.launch_with(
+        &cwd,
+        &[&quiet],
+        "main",
+        std::slice::from_ref(&harness),
+        hooks,
+    );
+    assert_clean(&report);
+
+    let refuse = jar("b8a-refuse.jar", "B8RefusePlugin");
+    let cwd = work.0.join("cwd-refuse");
+    fs::create_dir_all(&cwd).unwrap();
+    let report = rt.launch_with(
+        &cwd,
+        &[&refuse],
+        "main",
+        std::slice::from_ref(&harness),
+        hooks,
+    );
+    assert_eq!(report["verdict"], "refused", "{report}");
+    let failed = report["failed"].to_string();
+    assert!(
+        failed.contains("Mixin transformation of demo.B8Target failed")
+            && failed.contains("refused while weaving"),
+        "the weave inside the task must see the task's refusal: {report}"
+    );
+    assert_eq!(report["mixin"]["failed_transformations"], 1, "{report}");
+}
+
+/// M12', M13', m17, m20. Let Fabric select the same nested mixin from two roots.
+/// Config owner, plugin superclass, task submitter and target all have distinct owners.
+#[test]
+fn a_weave_inside_a_task_preserves_plugin_and_shared_mixin_owners() {
+    let work = work("thread-owners");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let harness = work.0.join("harness");
+    let probe = write(
+        &work.0.join("harness-src/threadtest/Owners.java"),
+        r#"package threadtest;
+import decaf.rt.sandbox.ModThreads;
+import java.util.*;
+import java.util.concurrent.*;
+public final class Owners {
+    private static final Map<String,Set<String>> seen = new ConcurrentHashMap<>();
+    public static void record(String site, Thread thread) {
+        var origin = ModThreads.originForTest(thread);
+        seen.put(site, origin == null ? Set.of() : origin.modIds());
+    }
+    public static void fallback() {
+        seen.put("fallback", ModThreads.resolveOrigin(null).modIds());
+    }
+    private static void expect(String site, String... owners) {
+        if (!Set.of(owners).equals(seen.get(site))) throw new AssertionError(site + " " + seen);
+    }
+    public static void run(Runnable body) throws Exception {
+        var pool = ModThreads.newSupervisedPoolForTest(1, 1, 60L, TimeUnit.SECONDS,
+                null, Executors.defaultThreadFactory(), null, "app/Main");
+        try {
+            ModThreads.getForTest(ModThreads.submitRunnableForTest(pool, body, "app/Main"));
+        } finally {
+            pool.shutdown();
+        }
+        for (String site : List.of("clinit", "argument", "super", "ctor", "load", "pre")) {
+            expect(site, "pluginconfig", "library");
+        }
+        for (String site : List.of("direct", "reference", "fallback")) {
+            expect(site, "submitter", "roota", "rootb");
+        }
+        expect("ordinary", "submitter", "targetmod");
+        expect("unregistered", "submitter", "library");
+    }
+}"#,
+    );
+    javac(&["-cp", &rt.classes.to_string_lossy()], &[probe], &harness);
+    rt.compile_with(
+        &[
+            (
+                "app/Main.java",
+                r#"package app;
+public class Main {
+    public static void run() throws Exception { threadtest.Owners.run(Main::body); }
+    private static void body() {
+        target.Target.call();
+        new lib.Base().onLoad("unregistered");
+    }
+}"#,
+            ),
+            (
+                "target/Target.java",
+                r#"package target;
+public class Target {
+    public static void call() { threadtest.Owners.record("ordinary", new Thread()); }
+}"#,
+            ),
+            (
+                "lib/Base.java",
+                r#"package lib;
+import java.util.*;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
+import threadtest.Owners;
+// No plugin interface here. Both callback implementations are inherited by the plugin.
+public class Base {
+    static { Owners.record("clinit", new Thread()); }
+    public Base() {}
+    public Base(Base arg) { Owners.record("super", new Thread()); }
+    public static Base argument(Base b) { Owners.record("argument", new Thread()); return b; }
+    public static void constructed() { Owners.record("ctor", new Thread()); }
+    public void onLoad(String name) {
+        Owners.record(name.equals("unregistered") ? name : "load", new Thread());
+    }
+    public String getRefMapperConfig() { return null; }
+    public boolean shouldApplyMixin(String t, String m) { return true; }
+    public void acceptTargets(Set<String> a, Set<String> b) {}
+    public List<String> getMixins() { return null; }
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {
+        Owners.record("pre", new Thread());
+    }
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
+}"#,
+            ),
+            (
+                "plugin/Concrete.java",
+                r#"package plugin;
+import lib.Base;
+import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
+public final class Concrete extends Base implements IMixinConfigPlugin {
+    public Concrete() { super(argument(new Base())); constructed(); }
+}"#,
+            ),
+            (
+                "shared/SharedMixin.java",
+                r#"package shared;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import java.util.function.Supplier;
+import threadtest.Owners;
+@Mixin(target.Target.class)
+public class SharedMixin {
+    @Inject(method = "call()V", at = @At("HEAD"), require = 1)
+    private static void capture(CallbackInfo ci) {
+        Owners.record("direct", new Thread());
+        Supplier<Thread> make = Thread::new;
+        Owners.record("reference", make.get());
+        Owners.fallback();
+    }
+}"#,
+            ),
+        ],
+        std::slice::from_ref(&harness),
+    );
+    let simple = |id: &str, name: &str| {
+        rt.jar(
+            &format!("{id}.jar"),
+            json!({"schemaVersion":1,"id":id,"version":"1"}),
+            &[name],
+            vec![],
+        )
+    };
+    let library = simple("library", "lib/Base");
+    let target = simple("targetmod", "target/Target");
+    let shared = fs::read(simple("nested", "shared/SharedMixin")).unwrap();
+    let root = |id: &str| {
+        rt.jar(
+            &format!("{id}.jar"),
+            json!({"schemaVersion":1,"id":id,"version":"1","jars":[{"file":"META-INF/jars/shared.jar"}]}),
+            &[],
+            vec![("META-INF/jars/shared.jar", shared.clone())],
+        )
+    };
+    let a = root("roota");
+    let b = root("rootb");
+    let plugin = rt.jar(
+        "plugin.jar",
+        json!({"schemaVersion":1,"id":"pluginconfig","version":"1","mixins":["plugin.mixins.json"]}),
+        &["plugin/Concrete"],
+        vec![(
+            "plugin.mixins.json",
+            br#"{"required":true,"package":"shared","plugin":"plugin.Concrete","mixins":["SharedMixin"]}"#.to_vec(),
+        )],
+    );
+    let app = rt.jar(
+        "app.jar",
+        json!({"schemaVersion":1,"id":"submitter","version":"1","entrypoints":{"main":["app.Main::run"]}}),
+        &["app/Main"],
+        vec![],
+    );
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    assert_clean(&rt.launch_with(
+        &cwd,
+        &[&app, &plugin, &library, &target, &b, &a],
+        "main",
+        &[harness],
+        "-Ddecaf.threads.test.hooks=1",
+    ));
+}
+
+/// Both a base plugin and its subclass have configs. As in worker_reporting_in_cli_and_fabric_start,
+/// the trusted harness starts real supervised workers. Join after Mixin has checked its own
+/// refusal window so an observed worker refusal doesn't also abort selection.
+#[test]
+fn registered_plugin_constructor_owners_in_cli_and_embed() {
+    use decaf_hotspot::embed::{FabricLaunch, start_fabric};
+    use decaf_hotspot::vm::{Vm, VmConfig};
+
+    // Mixin owns JVM-wide state and may export files relative to the process directory.
+    // Give the embedded launch the same isolation as the CLI.
+    if std::env::var_os("DECAF_PLUGIN_REPORT_CHILD").is_none() {
+        let cwd = work("plugin-report-cwd");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .current_dir(&cwd.0)
+            .args([
+                "--exact",
+                "registered_plugin_constructor_owners_in_cli_and_embed",
+                "--nocapture",
+            ])
+            .env("DECAF_PLUGIN_REPORT_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        return;
+    }
+    let work = work("plugin-constructors");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let probe = r#"package threadtest;
+import decaf.rt.Refused;
+import decaf.rt.sandbox.ModThreads;
+import java.util.*;
+public final class Probe {
+    static final List<Thread> workers = new ArrayList<>();
+    static final Map<String, Set<String>> callbacks = new LinkedHashMap<>();
+    static final List<String> mismatches = new ArrayList<>();
+    static boolean inChild;
+    public static void beginChild() { inChild = true; }
+    public static void constructed(Thread sample, boolean inherited) {
+        String site = inherited ? "inherited" : inChild ? "argument" : "direct";
+        if (inherited) inChild = false;
+        Thread worker = ModThreads.startForTest(() -> {
+            try { throw new Refused(site); } catch (Refused expected) {}
+        }, site, null);
+        workers.add(worker);
+        // The normal INIT hook and the trusted worker's stack fallback must agree.
+        if (!ModThreads.originForTest(worker).equals(ModThreads.originForTest(sample))) {
+            mismatches.add(site);
+        }
+    }
+    public static void callback(String site, Thread sample) {
+        callbacks.put(site, ModThreads.originForTest(sample).modIds());
+    }
+    public static void finish() throws Exception {
+        for (Thread worker : workers) ModThreads.joinForTest(worker);
+        if (!mismatches.isEmpty()) throw new AssertionError("tag mismatch at " + mismatches);
+        var base = Set.of("configa", "library");
+        var child = Set.of("configb", "library");
+        if (!callbacks.equals(Map.of("nested", base, "returned", child, "throwing", base, "caught", child))) {
+            throw new AssertionError("nested plugin callbacks: " + callbacks);
+        }
+        if (!ModThreads.resolveOrigin(null).modIds().isEmpty()) throw new AssertionError("origin leaked");
+    }
+}"#;
+    let entrypoints = include_str!("../java/decaf/rt/fabric/Entrypoints.java").replacen(
+        "        }\n    }\n\n    /** H7: why Mixin",
+        "        }\n        threadtest.Probe.finish();\n    }\n\n    /** H7: why Mixin",
+        1,
+    );
+    assert!(entrypoints.contains("threadtest.Probe.finish();"));
+    javac(
+        &["-cp", rt.classes.to_str().unwrap()],
+        &[
+            write(&work.0.join("Entrypoints.java"), &entrypoints),
+            write(&work.0.join("Probe.java"), probe),
+        ],
+        &rt.classes,
+    );
+    rt.compile_with(
+        &[
+            (
+                "lib/BasePlugin.java",
+                r#"package lib;
+import java.util.*;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.*;
+import threadtest.Probe;
+public class BasePlugin implements IMixinConfigPlugin {
+    final BasePlugin argument;
+    public BasePlugin() { this(null); }
+    public BasePlugin(BasePlugin arg) { this(arg, 1L, 2.0); }
+    private BasePlugin(BasePlugin arg, long wide, double more) {
+        argument = arg;
+        Probe.constructed(new Thread(), arg != null);
+    }
+    public void onLoad(String pkg) {
+        if (argument != null) {
+            argument.onLoad("nested");
+            Probe.callback("returned", new Thread());
+            try { argument.onLoad("throwing"); }
+            catch (IllegalArgumentException expected) { Probe.callback("caught", new Thread()); }
+        } else if (pkg.equals("nested") || pkg.equals("throwing")) {
+            Probe.callback(pkg, new Thread());
+            if (pkg.equals("throwing")) throw new IllegalArgumentException();
+        }
+    }
+    public String getRefMapperConfig() { return null; }
+    public boolean shouldApplyMixin(String t, String m) { return true; }
+    public void acceptTargets(Set<String> a, Set<String> b) {}
+    public List<String> getMixins() { return null; }
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
+}"#,
+            ),
+            (
+                "lib/Main.java",
+                "package lib; public class Main { public static void run() {} }",
+            ),
+            (
+                "lib/ChildPlugin.java",
+                r#"package lib;
+public final class ChildPlugin extends BasePlugin {
+    public ChildPlugin() {
+        threadtest.Probe.beginChild();
+        super(new BasePlugin());
+    }
+}"#,
+            ),
+        ],
+        std::slice::from_ref(&rt.classes),
+    );
+    let library = rt.jar(
+        "library.jar",
+        json!({"schemaVersion":1,"id":"library","version":"1","entrypoints":{"main":["lib.Main::run"]}}),
+        &["lib/BasePlugin", "lib/ChildPlugin", "lib/Main"],
+        vec![],
+    );
+    let config = |id: &str, plugin: &str| {
+        let name = format!("{id}.mixins.json");
+        rt.jar(
+            &format!("{id}.jar"),
+            json!({"schemaVersion":1,"id":id,"version":"1","mixins":[name]}),
+            &[],
+            vec![(
+                &name,
+                serde_json::to_vec(&json!({"required":true,"package":format!("{id}.mixins"),
+                    "plugin":format!("lib.{plugin}"),"mixins":[]}))
+                .unwrap(),
+            )],
+        )
+    };
+    let a = config("configa", "BasePlugin");
+    let b = config("configb", "ChildPlugin");
+    let roots = [library.as_path(), a.as_path(), b.as_path()];
+    let cli = rt.launch(&roots, "main", true, "-Ddecaf.threads.test.hooks=1");
+    assert_eq!(cli["booted"], true, "{cli}");
+    let mut reported: Vec<String> = serde_json::from_value(cli["failed"].clone()).unwrap();
+    reported.sort();
+    let jars = roots.map(|p| p.display().to_string());
+    let resolver = std::env::var("DECAF_FABRIC_RESOLVER_CP").unwrap();
+    let launch = FabricLaunch {
+        jars: &jars,
+        kind: "main",
+        facts: rt.facts.to_str().unwrap(),
+        resolver: &resolver,
+        game_version: None,
+    };
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let mut config = VmConfig::from_env(&class_path(&parent)).unwrap();
+    for opt in [
+        "-Ddecaf.spike.facts=1",
+        "-Ddecaf.threads.test.hooks=1",
+        "--enable-native-access=ALL-UNNAMED",
+    ] {
+        config.options.push(opt.into());
+    }
+    let vm = Vm::create(&config).unwrap();
+    let mut embedded = {
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all local references are scoped to this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        let (result, _session) = start_fabric(&mut env, &launch).unwrap();
+        result.failures
+    };
+    // SAFETY: detached after the session and its supervised workers finished.
+    unsafe { vm.destroy() }.unwrap();
+    embedded.sort();
+    eprintln!("CLI {reported:?}\nembed {embedded:?}");
+    let expected = [
+        "mod-thread configa (mixin-plugin:<init>): argument",
+        "mod-thread configa (mixin-plugin:<init>): direct",
+        "mod-thread configb (mixin-plugin:<init>): inherited",
+        "mod-thread library (mixin-plugin:<init>): argument",
+        "mod-thread library (mixin-plugin:<init>): direct",
+        "mod-thread library (mixin-plugin:<init>): inherited",
+    ];
+    assert_eq!(reported, expected, "{cli}");
+    assert_eq!(embedded, expected);
+}
+
 /// A mixin that targets a mod class and a game class at once stays with H5a: the game
 /// class runs in Decaf's host, so Mixin never sees it, and the mod class would run without
 /// part of its real weave. Every load of that mod class counts.
@@ -4276,6 +4828,184 @@ public class Libs {
         var decorated = com.google.common.util.concurrent.MoreExecutors.listeningDecorator(pool);
         out("thread=" + decorated.submit(() -> Thread.currentThread().getName()).get());
     }
+    public static void inlineLibrary() throws Exception {
+        var builder = com.google.common.cache.CacheBuilder.newBuilder();
+        java.util.function.Supplier<com.google.common.cache.Cache<Object, Object>> build = builder::build;
+        java.util.function.Supplier<com.google.gson.Gson> make = com.google.gson.Gson::new;
+        var gson = make.get();
+        java.util.function.BiConsumer<Object, Appendable> serialize = gson::toJson;
+        StringBuilder output = new StringBuilder();
+        build.get().put("k", "v");
+        org.slf4j.MDC.put("caller", "intact");
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            for (Runnable callback : java.util.List.<Runnable>of(
+                    () -> builder.build(), build::get, () -> gson.toJson(1, output), () -> serialize.accept(2, output),
+                    () -> org.slf4j.MDC.put("caller", "changed"), org.slf4j.MDC::clear)) {
+                pool.submit(callback).get();
+            }
+        } finally {
+            pool.shutdown();
+        }
+        serialize.accept(7, output);
+        out("outside=" + output + "/" + build.get().size() + "/" + org.slf4j.MDC.get("caller"));
+    }
+    public static void inlineMdc() throws Exception {
+        var pool = Executors.newSingleThreadExecutor();
+        var adapter = org.slf4j.MDC.getMDCAdapter();
+        var binding = (org.apache.logging.slf4j.Log4jMDCAdapter) adapter;
+        StringBuilder values = new StringBuilder();
+        try (var entry = org.slf4j.MDC.putCloseable("caller", "intact")) {
+            java.util.function.BiConsumer<String, String> put = adapter::put;
+            java.util.function.BiConsumer<String, String> bound = binding::put;
+            for (Runnable callback : java.util.List.<Runnable>of(
+                    () -> entry.close(), entry::close,
+                    () -> adapter.put("caller", "interface"), () -> put.accept("caller", "bound"),
+                    () -> binding.put("caller", "binding"), () -> bound.accept("caller", "concrete"))) {
+                adapter.put("caller", "intact");
+                pool.submit(callback).get();
+                values.append(org.slf4j.MDC.get("caller")).append('/');
+            }
+            bound.accept("caller", "outside");
+            values.append(adapter.get("caller"));
+        } finally {
+            pool.shutdown();
+        }
+        out("mdc=" + values + "/" + org.slf4j.MDC.get("caller"));
+    }
+    public static void libraryHandles() throws Throwable {
+        var lookup = java.lang.invoke.MethodHandles.lookup();
+        var gson = new com.google.gson.Gson();
+        var output = new StringBuilder();
+        var builder = com.google.common.cache.CacheBuilder.newBuilder();
+        var serialize = lookup.findVirtual(com.google.gson.Gson.class, "toJson",
+                java.lang.invoke.MethodType.methodType(void.class, Object.class, Appendable.class)).bindTo(gson);
+        var build = lookup.unreflect(com.google.common.cache.CacheBuilder.class.getMethod("build"));
+        var put = lookup.findStatic(org.slf4j.MDC.class, "put",
+                java.lang.invoke.MethodType.methodType(void.class, String.class, String.class));
+        put.invokeExact("caller", "intact");
+        serialize.invokeExact((Object) 1, (Appendable) output);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            pool.submit(() -> {
+                try {
+                    serialize.invokeExact((Object) 2, (Appendable) output);
+                    build.invoke(builder);
+                    put.invokeExact("caller", "changed");
+                } catch (Throwable t) {
+                    throw new AssertionError(t);
+                }
+            }).get();
+        } finally {
+            pool.shutdown();
+        }
+        serialize.invokeExact((Object) 3, (Appendable) output);
+        var cache = (com.google.common.cache.Cache<?, ?>) build.invokeExact(builder);
+        out("handles=" + output + "/" + cache.size() + "/" + org.slf4j.MDC.get("caller"));
+    }
+    public static void libraryHandleBind() throws Exception {
+        java.lang.invoke.MethodHandles.lookup().bind(new com.google.gson.Gson(), "toJson",
+                java.lang.invoke.MethodType.methodType(void.class, Object.class, Appendable.class));
+        out("unchecked bound handle");
+    }
+    public static void indirectClose() throws Throwable {
+        var pool = Executors.newSingleThreadExecutor();
+        var close = java.lang.invoke.MethodHandles.lookup().findVirtual(java.io.Closeable.class, "close",
+                java.lang.invoke.MethodType.methodType(void.class));
+        try (var entry = org.slf4j.MDC.putCloseable("caller", "intact")) {
+            pool.submit(() -> {
+                try {
+                    close.invokeExact((java.io.Closeable) entry);
+                } catch (Throwable e) {
+                    throw new AssertionError(e);
+                }
+            }).get();
+            out("indirect=" + org.slf4j.MDC.get("caller"));
+        } finally {
+            pool.shutdown();
+        }
+    }
+    public static void indirectHandles() throws Throwable {
+        var lookup = java.lang.invoke.MethodHandles.lookup();
+        var noAccess = lookup.dropLookupMode(java.lang.invoke.MethodHandles.Lookup.PUBLIC);
+        var type = java.lang.invoke.MethodType.methodType(void.class);
+        var method = java.io.Closeable.class.getMethod("close");
+        try {
+            noAccess.findVirtual(java.io.Closeable.class, "close", type);
+            throw new AssertionError("findVirtual bypassed access checks");
+        } catch (IllegalAccessException expected) {}
+        try {
+            noAccess.unreflect(method);
+            throw new AssertionError("unreflect bypassed access checks");
+        } catch (IllegalAccessException expected) {}
+
+        var pool = Executors.newSingleThreadExecutor();
+        int[] calls = {0};
+        java.io.Closeable local = () -> calls[0]++;
+        StringBuilder values = new StringBuilder();
+        try {
+            for (var close : java.util.List.of(lookup.findVirtual(java.io.Closeable.class, "close", type),
+                    lookup.unreflect(method))) {
+                var reader = new java.io.StringReader("open");
+                java.io.Closeable entry = org.slf4j.MDC.putCloseable("caller", "intact");
+                var bound = close.bindTo(entry);
+                // Use one handle on mod, library and JDK receivers. A cached selection
+                // must still check the task marker when the very same receiver returns.
+                close.invokeExact(local);
+                pool.submit(() -> {
+                    try {
+                        close.invokeExact(entry);
+                        close.invokeExact(local);
+                        close.invokeExact((java.io.Closeable) reader);
+                        try {
+                            close.invokeExact((java.io.Closeable) null);
+                            throw new AssertionError("missing null receiver check");
+                        } catch (NullPointerException expected) {}
+                    } catch (Throwable e) {
+                        throw new AssertionError(e);
+                    }
+                }).get();
+                try {
+                    reader.read();
+                    throw new AssertionError("reader still open");
+                } catch (java.io.IOException expected) {}
+                values.append(org.slf4j.MDC.get("caller")).append('/');
+                close.invokeExact(entry);
+                values.append(org.slf4j.MDC.get("caller")).append('/');
+                org.slf4j.MDC.put("caller", "bound");
+                pool.submit(() -> {
+                    try { bound.invokeExact(); }
+                    catch (Throwable e) { throw new AssertionError(e); }
+                }).get();
+                values.append(org.slf4j.MDC.get("caller")).append('/');
+                bound.invokeExact();
+                values.append(org.slf4j.MDC.get("caller")).append('/');
+            }
+        } finally {
+            pool.shutdown();
+        }
+        out("mixed=" + values + calls[0]);
+    }
+    public static void reflectiveClose() throws Exception {
+        var method = java.io.Closeable.class.getMethod("close");
+        var entry = org.slf4j.MDC.putCloseable("caller", "intact");
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            pool.submit(() -> { method.invoke(entry); return null; }).get();
+        } finally {
+            pool.shutdown();
+        }
+        String retained = org.slf4j.MDC.get("caller");
+        method.invoke(entry);
+        out("reflect=" + retained + "/" + org.slf4j.MDC.get("caller"));
+    }
+    public static void inlineLibraryConstructor() {
+        java.util.function.Supplier<com.google.gson.Gson> make = com.google.gson.Gson::new;
+        var pool = Executors.newSingleThreadExecutor();
+        try { pool.execute(make::get); }
+        finally { pool.shutdown(); }
+        out("constructor ran");
+    }
     public static void oshi() throws Exception {
         oshi.util.ExecutingCommand.runNative("touch oshi.txt");
         out("oshi=returned");
@@ -4347,6 +5077,14 @@ fn parent_library_calls_are_gated() {
         "reference",
         "constructor",
         "executor",
+        "inlineLibrary",
+        "inlineLibraryConstructor",
+        "indirectClose",
+        "indirectHandles",
+        "reflectiveClose",
+        "inlineMdc",
+        "libraryHandles",
+        "libraryHandleBind",
         "netty",
         "oshi",
         "logUtils",
@@ -4407,7 +5145,121 @@ fn parent_library_calls_are_gated() {
         assert_eq!(report["unknown_host_call_count"], 0, "{stage}: {report}");
         assert_eq!(files_under(&cwd), Vec::<String>::new(), "{stage}: {report}");
     }
+    let cwd = work.0.join("cwd-indirect");
+    fs::create_dir_all(&cwd).unwrap();
+    let report = rt.launch_with(&cwd, &[&jar], "indirectClose", &extra, "");
+    assert_eq!(observed(&report), "indirect=intact", "{report}");
+    assert_eq!(report["unknown_host_call_count"], 1, "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([["org/slf4j/MDC$MDCCloseable#close()V", 1]]),
+        "{report}"
+    );
+    let cwd = work.0.join("cwd-mixed");
+    fs::create_dir_all(&cwd).unwrap();
+    let report = rt.launch_with(&cwd, &[&jar], "indirectHandles", &extra, "");
+    assert_eq!(
+        observed(&report),
+        "mixed=intact/null/bound/null/intact/null/bound/null/4",
+        "{report}"
+    );
+    assert_eq!(report["unknown_host_call_count"], 4, "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([["org/slf4j/MDC$MDCCloseable#close()V", 4]]),
+        "{report}"
+    );
+    // Ordinary reflection already selects the override and counts at Method.invoke.
+    let cwd = work.0.join("cwd-reflect");
+    fs::create_dir_all(&cwd).unwrap();
+    let report = rt.launch_with(&cwd, &[&jar], "reflectiveClose", &extra, "");
+    assert_eq!(observed(&report), "reflect=intact/null", "{report}");
+    assert_eq!(report["unknown_host_call_count"], 1, "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([[
+            "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+            1
+        ]]),
+        "{report}"
+    );
+    let cwd = work.0.join("cwd-mdc");
+    fs::create_dir_all(&cwd).unwrap();
+    let report = rt.launch_with(&cwd, &[&jar], "inlineMdc", &extra, "");
+    assert_eq!(
+        observed(&report),
+        "mdc=intact/intact/intact/intact/intact/intact/outside/null",
+        "{report}"
+    );
+    assert_eq!(report["unknown_host_call_count"], 6, "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([
+            [
+                "org/apache/logging/slf4j/Log4jMDCAdapter#put(Ljava/lang/String;Ljava/lang/String;)V",
+                2
+            ],
+            ["org/slf4j/MDC$MDCCloseable#close()V", 2],
+            [
+                "org/slf4j/spi/MDCAdapter#put(Ljava/lang/String;Ljava/lang/String;)V",
+                2
+            ]
+        ]),
+        "{report}"
+    );
+    let cwd = work.0.join("cwd-handles");
+    fs::create_dir_all(&cwd).unwrap();
+    let report = rt.launch_with(&cwd, &[&jar], "libraryHandles", &extra, "");
+    assert_eq!(observed(&report), "handles=13/0/intact", "{report}");
+    assert_eq!(report["unknown_host_call_count"], 3, "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([
+            [
+                "com/google/common/cache/CacheBuilder#build()Lcom/google/common/cache/Cache;",
+                1
+            ],
+            [
+                "com/google/gson/Gson#toJson(Ljava/lang/Object;Ljava/lang/Appendable;)V",
+                1
+            ],
+            [
+                "org/slf4j/MDC#put(Ljava/lang/String;Ljava/lang/String;)V",
+                1
+            ]
+        ]),
+        "{report}"
+    );
+    let cwd = work.0.join("cwd-inline");
+    fs::create_dir_all(&cwd).unwrap();
+    let report = rt.launch_with(&cwd, &[&jar], "inlineLibrary", &extra, "");
+    assert_eq!(observed(&report), "outside=7/0/intact", "{report}");
+    assert_eq!(report["unknown_host_call_count"], 6, "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([
+            [
+                "com/google/common/cache/CacheBuilder#build()Lcom/google/common/cache/Cache;",
+                2
+            ],
+            [
+                "com/google/gson/Gson#toJson(Ljava/lang/Object;Ljava/lang/Appendable;)V",
+                2
+            ],
+            ["org/slf4j/MDC#clear()V", 1],
+            [
+                "org/slf4j/MDC#put(Ljava/lang/String;Ljava/lang/String;)V",
+                1
+            ]
+        ]),
+        "{report}"
+    );
     for (stage, member) in [
+        (
+            "libraryHandleBind",
+            "com/google/gson/Gson#toJson(Ljava/lang/Object;Ljava/lang/Appendable;)V",
+        ),
+        ("inlineLibraryConstructor", "com/google/gson/Gson#<init>()V"),
         (
             "constructor",
             "org/apache/commons/io/output/FileWriterWithEncoding#<init>(Ljava/io/File;Ljava/lang/String;)V",
@@ -4652,6 +5504,83 @@ fn a_mods_logging_prints_nothing() {
         "{stderr}"
     );
     assert_eq!(files_under(&cwd), Vec::<String>::new(), "{report}");
+}
+
+/// Threads, Log4j `%t` on a client launch (`docs/hotspot/threads.md` §5, M11′/M20): real MC
+/// 26.3 logs a client's entrypoints from `"Render thread"`, Decaf's dispatch thread is named
+/// `"main"`, so a formatted `%t` would be wrong there. It never reaches a mod: a mod's logging
+/// is clean and prints nothing, and every way a mod could format or read a log event's thread
+/// itself (Log4j core's `PatternLayout`, `LogEvent#getThreadName`) is counted.
+#[test]
+fn a_client_mods_logging_never_answers_the_dispatch_thread_name() {
+    let work = work("logging-thread");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    rt.compile_with(
+        &[(
+            "tlog/Probe.java",
+            r#"package tlog;
+public class Probe {
+    public static void quiet() {
+        org.slf4j.LoggerFactory.getLogger("tlog").info("tlog-token slf4j");
+        org.apache.logging.log4j.LogManager.getLogger("tlog").warn("tlog-token log4j");
+    }
+    public static void layout() {
+        Object layout = org.apache.logging.log4j.core.layout.PatternLayout.newBuilder()
+                .withPattern("%t").build();
+        throw new AssertionError("OBSERVED layout=" + layout);
+    }
+    public static void event() {
+        org.apache.logging.log4j.core.LogEvent event =
+                org.apache.logging.log4j.core.impl.Log4jLogEvent.newBuilder().build();
+        throw new AssertionError("OBSERVED thread=" + event.getThreadName());
+    }
+}"#,
+        )],
+        &extra,
+    );
+    let jar = rt.jar(
+        "tlog.jar",
+        json!({"schemaVersion":1,"id":"tlog","version":"1","entrypoints":{
+            "quiet":["tlog.Probe::quiet"],
+            "layout":["tlog.Probe::layout"],
+            "event":["tlog.Probe::event"],
+        }}),
+        &["tlog/Probe"],
+        vec![("decaf-test-jar.txt", b"tlog.jar".to_vec())],
+    );
+
+    let cwd = work.0.join("cwd-quiet");
+    fs::create_dir_all(&cwd).unwrap();
+    let (report, stdout, stderr) = rt.launch_output(&cwd, &[&jar], "quiet,client", &extra);
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    assert!(!stdout.contains("tlog-token"), "{stdout}");
+    assert!(!stderr.contains("tlog-token"), "{stderr}");
+
+    for (kind, member) in [
+        (
+            "layout,client",
+            "org/apache/logging/log4j/core/layout/PatternLayout#newBuilder",
+        ),
+        (
+            "event,client",
+            "org/apache/logging/log4j/core/impl/Log4jLogEvent#newBuilder",
+        ),
+    ] {
+        let cwd = work
+            .0
+            .join(format!("cwd-{}", kind.split(',').next().unwrap()));
+        fs::create_dir_all(&cwd).unwrap();
+        let report = rt.launch_with(&cwd, &[&jar], kind, &extra, "");
+        assert_ne!(report["verdict"], "ran-clean", "{kind}: {report}");
+        assert!(report.to_string().contains(member), "{kind}: {report}");
+        assert_eq!(observed(&report), "", "{kind}: {report}");
+    }
 }
 
 /// realpack-r5: `System.getLogger(name)` runs as the JDK runs it for the game's mods. With no

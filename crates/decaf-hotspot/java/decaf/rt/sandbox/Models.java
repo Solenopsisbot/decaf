@@ -124,10 +124,43 @@ final class Models {
             return java.util.UUID.fromString((String) Boundary.model(owner, name, desc, new String[0]));
         }
         if (owner.equals("java/lang/Thread")) {
-            Thread thread = (Thread) args[0];
-            if (thread.getState() == Thread.State.NEW) thread.setName((String) args[1]);
-            else Boundary.count(owner, name, desc);
-            return null;
+            return switch (name) {
+                case "currentThread" -> InlineExecutor.currentThread();
+                case "getName" -> ModThreads.getName((Thread) args[0]);
+                case "setName" -> {
+                    ModThreads.setName((Thread) args[0], (String) args[1]);
+                    yield null;
+                }
+                case "isDaemon" -> ModThreads.isDaemon((Thread) args[0]);
+                case "setDaemon" -> {
+                    ModThreads.setDaemon((Thread) args[0], (boolean) args[1]);
+                    yield null;
+                }
+                case "getContextClassLoader" -> ModThreads.getContextClassLoader((Thread) args[0]);
+                case "getUncaughtExceptionHandler" -> ModThreads.getUncaughtExceptionHandler((Thread) args[0]);
+                case "setUncaughtExceptionHandler" -> {
+                    ModThreads.setUncaughtExceptionHandler(
+                            (Thread) args[0], (Thread.UncaughtExceptionHandler) args[1]);
+                    yield null;
+                }
+                case "setDefaultUncaughtExceptionHandler" -> {
+                    ModThreads.setDefaultUncaughtExceptionHandler((Thread.UncaughtExceptionHandler) args[0]);
+                    yield null;
+                }
+                case "getDefaultUncaughtExceptionHandler" -> ModThreads.getDefaultUncaughtExceptionHandler();
+                default -> {
+                    Boundary.count(owner, name, desc);
+                    yield null;
+                }
+            };
+        }
+        if (owner.equals("java/util/concurrent/ForkJoinWorkerThread")) {
+            return switch (name) {
+                case "getPool" -> ModThreads.getForkJoinPool((java.util.concurrent.ForkJoinWorkerThread) args[0]);
+                case "getPoolIndex" -> ModThreads.getForkJoinPoolIndex(
+                        (java.util.concurrent.ForkJoinWorkerThread) args[0]);
+                default -> Boundary.counted(owner, name, desc, Object.class);
+            };
         }
         if (owner.equals("java/util/Random")) return random(name, desc, args);
         if (name.equals("parallelStream")) return ParallelStreams.parallel(((java.util.Collection<?>) args[0]).stream());

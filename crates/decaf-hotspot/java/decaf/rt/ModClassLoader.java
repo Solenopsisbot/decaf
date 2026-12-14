@@ -4,11 +4,14 @@ import static java.lang.constant.ConstantDescs.*;
 
 import decaf.rt.sandbox.ClassInputs;
 import decaf.rt.sandbox.Boundary;
+import decaf.rt.sandbox.ModThreads;
 import decaf.rt.sandbox.Rewrite;
 import decaf.rt.sandbox.RewriteCache;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.classfile.AnnotationValue;
+import java.lang.classfile.Attributes;
 import java.lang.classfile.ClassBuilder;
 import java.lang.classfile.ClassElement;
 import java.lang.classfile.ClassFileVersion;
@@ -19,14 +22,19 @@ import java.lang.classfile.ClassHierarchyResolver;
 import java.lang.classfile.ClassModel;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.CodeModel;
+import java.lang.classfile.CodeTransform;
 import java.lang.classfile.Instruction;
+import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.Opcode;
+import java.lang.classfile.attribute.CodeAttribute;
+import java.lang.classfile.attribute.StackMapFrameInfo;
 import java.lang.classfile.instruction.DiscontinuedInstruction;
 import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.LookupSwitchInstruction;
+import java.lang.classfile.instruction.ReturnInstruction;
 import java.lang.classfile.instruction.TableSwitchInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDesc;
@@ -71,6 +79,14 @@ public class ModClassLoader extends URLClassLoader {
     /** Shim enum constants: {@code owner.name}; real fields, never rewritten. */
     private final Set<String> enumConstants = new HashSet<>();
     private final ShimFields fullFields;
+    // Keep the launch's immutable owner index with its loader. A later plan can reuse a
+    // binary name or even the same jar path under different surviving roots.
+    private final Map<String, Set<String>> jarOwners = ModThreads.jarOwnerSnapshot();
+
+    public final Set<String> ownersOfJar(String normalizedPath) {
+        return jarOwners.getOrDefault(normalizedPath, Set.of());
+    }
+
     private final ClassInputs inputs = new ClassInputs(this::getResource, this::openResource);
     private final Rewrite sandbox = new Rewrite(inputs);
     private final RewriteCache rewriteCache;
@@ -435,7 +451,14 @@ public class ModClassLoader extends URLClassLoader {
         // names a class of Decaf's runtime would resolve it parent-first. Refused by name.
         String runtime = decaf.rt.sandbox.DecafNames.runtimeReference(woven);
         if (runtime != null) throw Bridge.refuse(name.replace('.', '/') + " references Decaf's runtime class " + runtime);
+        Map<String, String> merged = null;
         if (woven != bytes) {
+            // Preserve merged frame ownership for stack fallback, even on rewrite cache hits.
+            merged = new HashMap<>();
+            for (MethodModel method : plainClassFile.parse(woven).methods()) {
+                String mixin = mixinMergedOwner(method);
+                if (mixin != null) merged.put(methodKey(method), mixin);
+            }
             String internal = name.replace('.', '/');
             key += "\nmixin " + ClassInputs.digest(woven);
             // H7: H6's hierarchy queries read the woven class, mixin-added supertypes included.
@@ -451,7 +474,11 @@ public class ModClassLoader extends URLClassLoader {
             Scale.end(Scale.REWRITE);
         }
         recordTransformNanos(System.nanoTime() - t0);
-        return timedDefine(name, bytes, bytes != woven);
+        Class<?> defined = timedDefine(name, bytes, bytes != woven);
+        // Stage 1 (M13'): define-time class -> root mod owner mapping without CodeSource.
+        ModThreads.recordClassOwner(defined, url.toString());
+        if (merged != null && !merged.isEmpty()) ModThreads.recordMergedOwners(defined, merged);
+        return defined;
     }
 
     /** H9: {@link #transform(byte[])} as the REWRITE phase. */
@@ -468,7 +495,11 @@ public class ModClassLoader extends URLClassLoader {
     private Class<?> timedDefine(String name, byte[] bytes, boolean rewritten) {
         Scale.begin();
         try {
-            return defineClass(name, bytes, 0, bytes.length);
+            Class<?> defined = defineClass(name, bytes, 0, bytes.length);
+            if (ModThreads.inPluginHierarchy(defined)) {
+                ModThreads.recordConstructorCalls(defined, new ConstructorCalls(bytes));
+            }
+            return defined;
         } catch (VerifyError | ClassFormatError e) {
             if (rewritten) throw Bridge.refuse(name.replace('.', '/') + ": " + e);
             throw e;
@@ -694,21 +725,30 @@ public class ModClassLoader extends URLClassLoader {
                     if (bumpVersion && ce instanceof ClassFileVersion) {
                         clb.withVersion(ClassFile.JAVA_7_VERSION, 0);
                     } else if (ce instanceof MethodModel mm && methods.contains(methodKey(mm))) {
-                        String source = cls + "#" + mm.methodName().stringValue();
+                        String mName = mm.methodName().stringValue();
+                        String source = cls + "#" + mName;
+                        String merged = mixinMergedOwner(mm);
+                        Rewrite.setMethodOriginClass(merged != null ? merged : cls);
+                        boolean wrapCallback = pluginCallback(mm);
                         int[] offset = {0};
                         clb.transformMethod(mm, (mb, me) -> {
                             if (me instanceof CodeModel code) {
-                                mb.transformCode(code, (cob, coe) -> {
-                                    int siteOffset = offset[0];
-                                    if (coe instanceof Instruction ins) {
-                                        offset[0] = advanceOffset(siteOffset, ins);
-                                    }
-                                    rewrite(cob, coe, source, siteOffset, sandboxPass);
-                                });
+                                if (wrapCallback) {
+                                    wrapPluginCallback(mb, code, mName, source, offset, sandboxPass);
+                                } else {
+                                    mb.transformCode(code, (cob, coe) -> {
+                                        int siteOffset = offset[0];
+                                        if (coe instanceof Instruction ins) {
+                                            offset[0] = advanceOffset(siteOffset, ins);
+                                        }
+                                        rewrite(cob, coe, source, siteOffset, sandboxPass);
+                                    });
+                                }
                             } else {
                                 mb.with(me);
                             }
                         });
+                        Rewrite.setMethodOriginClass(cls);
                     } else if (bumpVersion && ce instanceof MethodModel mm && mm.code().isPresent()) {
                         clb.transformMethod(mm, (mb, me) -> {
                             if (me instanceof CodeModel code) {
@@ -754,26 +794,183 @@ public class ModClassLoader extends URLClassLoader {
         return false;
     }
 
+    private static final ClassDesc MOD_THREADS_CD = ClassDesc.of("decaf.rt.sandbox.ModThreads");
+    private static final MethodTypeDesc PUSH_PLUGIN_ORIGIN =
+            MethodTypeDesc.of(CD_boolean, CD_Class, CD_String);
+    private static final MethodTypeDesc POP_PLUGIN_ORIGIN = MethodTypeDesc.of(CD_void, CD_boolean);
+
+    /** Stage 1 (m17): read {@code @MixinMerged(mixin = ...)} internal class name if present. */
+    private static String mixinMergedOwner(MethodModel mm) {
+        var opt = mm.findAttribute(Attributes.runtimeVisibleAnnotations());
+        if (opt.isEmpty()) return null;
+        for (var ann : opt.get().annotations()) {
+            if (!ann.className().equalsString("Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;")) {
+                continue;
+            }
+            for (var evp : ann.elements()) {
+                if (evp.name().equalsString("mixin")
+                        && evp.value() instanceof AnnotationValue.OfString s) {
+                    return s.stringValue().replace('.', '/');
+                }
+            }
+        }
+        return null;
+    }
+
+    // A plain base can supply the implementation before any plugin subclass is loaded.
+    // Only the concrete receiver can tell whether this is a registered plugin.
+    private static boolean pluginCallback(MethodModel method) {
+        return (method.flags().flagsMask() & (ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC))
+                == ClassFile.ACC_PUBLIC && Rewrite.isMixinPluginCallback(
+                        method.methodName().stringValue(), method.methodType().stringValue());
+    }
+
+    /** Stage 1 (M12', m20): wrap a Mixin plugin callback with pushPluginOrigin(this.getClass(), name) / finally pop. */
+    private void wrapPluginCallback(
+            java.lang.classfile.MethodBuilder mb, CodeModel code, String callbackName,
+            String source, int[] offset, Rewrite.Pass sandboxPass) {
+        mb.transformCode(code, new java.lang.classfile.CodeTransform() {
+            Label tryStart;
+            Label tryEnd;
+            Label catchHandler;
+            int pushed;
+
+            @Override
+            public void atStart(CodeBuilder cob) {
+                tryStart = cob.newLabel();
+                tryEnd = cob.newLabel();
+                catchHandler = cob.newLabel();
+                pushed = cob.allocateLocal(java.lang.classfile.TypeKind.INT);
+                cob.aload(0)
+                   .invokevirtual(CD_Object, "getClass", MethodTypeDesc.of(CD_Class))
+                   .ldc(callbackName)
+                   .invokestatic(MOD_THREADS_CD, "pushPluginOrigin", PUSH_PLUGIN_ORIGIN)
+                   .istore(pushed)
+                   .labelBinding(tryStart);
+            }
+
+            @Override
+            public void accept(CodeBuilder cob, CodeElement coe) {
+                int siteOffset = offset[0];
+                if (coe instanceof Instruction ins) {
+                    offset[0] = advanceOffset(siteOffset, ins);
+                }
+                if (coe instanceof ReturnInstruction) {
+                    cob.iload(pushed).invokestatic(MOD_THREADS_CD, "popPluginOrigin", POP_PLUGIN_ORIGIN);
+                    cob.with(coe);
+                    return;
+                }
+                rewrite(cob, coe, source, siteOffset, sandboxPass);
+            }
+
+            @Override
+            public void atEnd(CodeBuilder cob) {
+                cob.labelBinding(tryEnd)
+                   .exceptionCatchAll(tryStart, tryEnd, catchHandler)
+                   .labelBinding(catchHandler)
+                   .iload(pushed).invokestatic(MOD_THREADS_CD, "popPluginOrigin", POP_PLUGIN_ORIGIN)
+                   .athrow();
+            }
+        });
+    }
+
     /**
-     * Single-pass scan over every method's bytecode without materializing
-     * {@code CompoundElement.elementList()}. Checks cheap O(1) guards first and short-circuits
-     * once a rewritten instruction is found.
+     * Determine whether a suspended constructor call delegates to this/super or initializes
+     * a separate allocation. StackWalker reports BCIs in the final, possibly cached rewrite.
+     * Retain those bytes only for plugin hierarchies and classify ambiguous sites on demand.
      */
+    public final class ConstructorCalls {
+        private record Site(String descriptor, int bci) {}
+        private final byte[] bytes;
+        private final java.util.concurrent.ConcurrentHashMap<Site, Boolean> delegation =
+                new java.util.concurrent.ConcurrentHashMap<>();
+
+        private ConstructorCalls(byte[] bytes) {
+            this.bytes = bytes;
+        }
+
+        public boolean delegates(StackWalker.StackFrame caller) {
+            Site site = new Site(caller.getDescriptor(), caller.getByteCodeIndex());
+            try {
+                return delegation.computeIfAbsent(site, this::classify);
+            } catch (RuntimeException | VerifyError e) {
+                throw Bridge.refuse("cannot identify plugin constructor receiver at " + caller + ": " + e);
+            }
+        }
+
+        private boolean classify(Site site) {
+            // Ask the JDK stack-map generator for the verifier types immediately before
+            // this invocation. Only a disposable copy gets the branch and its unique
+            // two-byte target. No execution path ever reads an uninitialized receiver.
+            class Probe implements CodeTransform {
+                int offset;
+                boolean found;
+                Label target;
+                int arguments;
+
+                @Override
+                public void accept(CodeBuilder code, CodeElement element) {
+                    if (element instanceof Instruction ins) {
+                        if (offset == site.bci) {
+                            found = true;
+                            if (ins instanceof InvokeInstruction call
+                                    && call.opcode() == Opcode.INVOKESPECIAL
+                                    && call.name().equalsString("<init>")) {
+                                target = code.newLabel();
+                                arguments = call.typeSymbol().parameterCount();
+                                code.iconst_0().ifne(target);
+                            }
+                        }
+                        offset = advanceOffset(offset, ins);
+                    }
+                    code.with(element);
+                }
+
+                @Override
+                public void atEnd(CodeBuilder code) {
+                    if (target != null) code.labelBinding(target).aconst_null().athrow();
+                }
+            }
+            Probe probe = new Probe();
+            var cf = rewriteClassFile.withOptions(ClassFile.StackMapsOption.GENERATE_STACK_MAPS);
+            java.util.function.Predicate<MethodModel> ctor = method ->
+                    method.methodName().equalsString("<init>") && method.methodType().equalsString(site.descriptor);
+            byte[] copy = cf.transformClass(cf.parse(bytes), ClassTransform.transformingMethodBodies(ctor, probe));
+            if (!probe.found) throw new IllegalStateException("missing constructor BCI");
+            if (probe.target == null) return false; // e.g. a reflective construction
+            var method = cf.parse(copy).methods().stream().filter(ctor).findFirst().orElseThrow();
+            CodeAttribute code = (CodeAttribute) method.code().orElseThrow();
+            var frames = code.findAttribute(Attributes.stackMapTable()).orElseThrow().entries();
+            var target = frames.getLast();
+            if (code.labelToBci(target.target()) != code.codeLength() - 2) {
+                throw new IllegalStateException("missing constructor probe frame");
+            }
+            var stack = target.stack();
+            // Long and double arguments occupy one verification_type_info each.
+            var receiver = stack.get(stack.size() - probe.arguments - 1);
+            if (receiver == StackMapFrameInfo.SimpleVerificationTypeInfo.UNINITIALIZED_THIS) return true;
+            if (receiver instanceof StackMapFrameInfo.UninitializedVerificationTypeInfo) return false;
+            throw new IllegalStateException("unexpected constructor receiver " + receiver);
+        }
+    }
+
     protected Set<String> rewrittenMethods(ClassModel cm) {
         Set<String> methods = null;
         for (MethodModel mm : cm.methods()) {
             var opt = mm.code();
             if (opt.isEmpty()) continue;
-            boolean found = false;
-            for (CodeElement e : opt.get()) {
-                if (sandbox.fastNeeds(e)
-                        || needsCustomRewrite(e)
-                        || e instanceof InvokeDynamicInstruction idi && (isLambda(idi) || sandbox.needsInvokeDynamic(idi))
-                        || e instanceof InvokeInstruction call
-                            && (fullFields != null && fullFields.routedOwner(call) != null || sandbox.needsInvoke(call))
-                        || e instanceof FieldInstruction fi && rewritesField(fi)) {
-                    found = true;
-                    break;
+            boolean found = pluginCallback(mm);
+            if (!found) {
+                for (CodeElement e : opt.get()) {
+                    if (sandbox.fastNeeds(e)
+                            || needsCustomRewrite(e)
+                            || e instanceof InvokeDynamicInstruction idi && (isLambda(idi) || sandbox.needsInvokeDynamic(idi))
+                            || e instanceof InvokeInstruction call
+                                && (fullFields != null && fullFields.routedOwner(call) != null || sandbox.needsInvoke(call))
+                            || e instanceof FieldInstruction fi && rewritesField(fi)) {
+                        found = true;
+                        break;
+                    }
                 }
             }
             if (found) {

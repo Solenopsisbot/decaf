@@ -11,6 +11,16 @@ final class Policy {
      */
     enum Action { PASS, COUNT, REFUSE, MODEL, GUARD, INIT, SELECT }
 
+    /** These JDK accesses run normally outside a simulated pool task. */
+    static boolean inlineIdentity(String owner, String name) {
+        return switch (owner) {
+            case "java/lang/Thread" -> name.equals("currentThread") || name.equals("holdsLock");
+            case "java/lang/ThreadLocal", "java/lang/InheritableThreadLocal" ->
+                    name.equals("get") || name.equals("set") || name.equals("remove");
+            default -> false;
+        };
+    }
+
     /** The tables a cold JVM must not build: javac turns each into a hash switch. */
     private static boolean fileModel(String name) {
         return switch (name) {
@@ -231,11 +241,27 @@ final class Policy {
             case "java/lang/IO" -> Action.REFUSE;
             case "java/lang/Thread" -> switch (name) {
                 case "start", "sleep", "join", "yield", "onSpinWait", "interrupt", "interrupted", "setPriority", "activeCount",
-                        "setContextClassLoader", "setDefaultUncaughtExceptionHandler" -> Action.COUNT;
-                case "setName" -> Action.MODEL;
-                case "<init>", "currentThread", "getName", "getId", "threadId", "setDaemon",
-                        "isDaemon", "getContextClassLoader", "getStackTrace", "run", "isInterrupted", "isAlive",
-                        "holdsLock" -> Action.PASS;
+                        "setContextClassLoader", "getId", "threadId", "getStackTrace" -> Action.COUNT;
+                case "<init>" -> Action.INIT;
+                case "setName", "getName", "isDaemon", "setDaemon", "getContextClassLoader",
+                        "getUncaughtExceptionHandler", "setUncaughtExceptionHandler",
+                        "setDefaultUncaughtExceptionHandler", "getDefaultUncaughtExceptionHandler" -> Action.MODEL;
+                // getStackTrace counts (Stage 0 follow-up review): every trace from mod code ends in
+                // Decaf's frames (decaf.rt.fabric.Entrypoints, ModThreads wrappers) where real Java
+                // has Knot's and Minecraft's. Throwable#getStackTrace and StackWalker stay the
+                // documented residue (docs/hotspot/fabric.md).
+                case "currentThread" -> Action.MODEL;
+                case "holdsLock" -> Action.GUARD;
+                case "run", "isInterrupted", "isAlive" -> Action.PASS;
+                default -> Action.COUNT;
+            };
+            case "java/lang/ThreadLocal", "java/lang/InheritableThreadLocal" -> switch (name) {
+                case "get", "set", "remove" -> Action.GUARD;
+                default -> other(owner, name, type);
+            };
+            case "java/util/concurrent/ForkJoinWorkerThread" -> switch (name) {
+                case "getPool", "getPoolIndex" -> Action.MODEL;
+                case "<init>" -> Action.REFUSE;
                 default -> Action.COUNT;
             };
             case "java/lang/ThreadGroup", "java/util/Timer" -> Action.REFUSE;

@@ -81,7 +81,16 @@ public final class Boundary {
      * file-inert allow-list at {@code tier}, the richest of its receiver and operands
      * ({@link #operandTier}).
      */
-    static native int count(String owner, String name, String desc, int tier);
+    static int count(String owner, String name, String desc, int tier) {
+        int shape = countNative(owner, name, desc, tier);
+        if (shape == LATE_COUNT) throw decaf.rt.Refused.alreadyCounted(owner + "#" + name + desc + ": post-close count");
+        return shape;
+    }
+
+    // Only a supervision operation with no host result can ignore a late
+    // shape. Every other caller must refuse instead of fabricating an answer.
+    private static final int LATE_COUNT = -2;
+    static native int countNative(String owner, String name, String desc, int tier);
 
     /** {@link #count(String, String, String, int)} for a call whose operands were not classified: {@link #OTHER}. */
     static int count(String owner, String name, String desc) {
@@ -407,6 +416,10 @@ public final class Boundary {
         JulErrors.contain(handler);
     }
 
+    public static void checkInlineConstructor(String key) {
+        if (InlineExecutor.inTask()) throw Bridge.refuse(key);
+    }
+
     public static Object castExecutor(Object value) {
         if (!(value instanceof InlineExecutor executor)) return value;
         count("java/util/concurrent/ThreadPoolExecutor", "<checkcast>",
@@ -593,8 +606,9 @@ public final class Boundary {
             isVirtual = kind == 0 && (plan == Action.SELECT || !Modifier.isFinal(type.parameterType(0).getModifiers()));
             result = type.returnType();
             slow = Handles.DISPATCH.bindTo(this).asCollector(Object[].class, type.parameterCount()).asType(type);
-            selectDirect = plan == Action.SELECT
-                    ? lookup.findVirtual(type.parameterType(0), name, memberType).asFixedArity().asType(type) : null;
+            // A lookup or unreflect site already has the caller's access-checked handle.
+            selectDirect = plan != Action.SELECT ? null : original != null ? original
+                    : lookup.findVirtual(type.parameterType(0), name, memberType).asFixedArity().asType(type);
             if (isVirtual) {
                 MethodHandle selector = Handles.RECEIVER_TARGET.bindTo(this)
                         .asType(MethodType.methodType(MethodHandle.class, type.parameterType(0)));
@@ -687,8 +701,7 @@ public final class Boundary {
                 if (Policy.trusted(declaring)) {
                     Action action = memberAction(method);
                     if (action != Action.PASS) {
-                        MethodHandle original = action == Action.GUARD
-                                ? lookup.findVirtual(type.parameterType(0), name, memberType).asFixedArity() : null;
+                        MethodHandle original = action == Action.GUARD ? selectDirect : null;
                         target = new Site(lookup, declaring, name, desc, action, 3, original, type, memberType)
                                 .callSite.getTarget();
                     }
@@ -747,6 +760,12 @@ public final class Boundary {
 
         private Object guarded(Object[] args) throws Throwable {
             Object receiver = isStatic ? null : args[0];
+            // A simulated pool task has neither the caller's monitor ownership
+            // nor access to its thread-local map. Do not even run initialValue.
+            if (Policy.inlineIdentity(owner, name) || LibraryPolicy.library(owner)) {
+                if (InlineExecutor.inTask()) return counted(owner, name, desc, result);
+                return (Object) originalArray.invokeExact(args);
+            }
             if (receiver instanceof AccessibleObject && receiver instanceof Member member) {
                 if (name.equals("setAccessible") || name.equals("trySetAccessible")) {
                     if (name.equals("trySetAccessible") || Boolean.TRUE.equals(args[1])) {
@@ -779,6 +798,7 @@ public final class Boundary {
                         // (review round 5: reflection is on no allow-list).
                         return counted(owner, name, desc, result);
                     }
+                    if (formatMember(decision.member)) return invokeFormatter((Method) decision.member, args);
                 }
             } else if (isStatic && owner.startsWith("java/lang/reflect/") && name.equals("setAccessible")) {
                 if (Boolean.TRUE.equals(args[1])) {
@@ -806,7 +826,17 @@ public final class Boundary {
                             throw Bridge.refuse(memberKey(target));
                         }
                     } else if (memberAction(target) != Action.PASS || shim(target.getDeclaringClass())) {
+                        if (name.equals("unreflect") && target instanceof Method method
+                                && conditionalLibraryMethod(method.getDeclaringClass(), method.getName(), descriptor(method))) {
+                            return guardedHandle(lk, args, method.getDeclaringClass(), method.getName(),
+                                    descriptor(method), Modifier.isStatic(method.getModifiers()), Action.GUARD);
+                        }
                         throw Bridge.refuse(memberKey(target));
+                    } else if (name.equals("unreflect") && target instanceof Method method
+                            && !Modifier.isStatic(method.getModifiers())
+                            && selectsInterface(method.getDeclaringClass(), method.getName(), descriptor(method))) {
+                        return guardedHandle(lk, args, method.getDeclaringClass(), method.getName(),
+                                descriptor(method), false, Action.SELECT);
                     }
                 } else {
                     Class<?> target = args[1] instanceof Class<?> cls ? cls : args[1].getClass();
@@ -841,12 +871,18 @@ public final class Boundary {
                                     : internal(target) + "#" + member + type);
                         }
                     } else if (action(target, member, type) != Action.PASS || shim(target)) {
+                        if ((name.equals("findVirtual") || name.equals("findStatic"))
+                                && conditionalLibraryMethod(target, member, type)) {
+                            return guardedHandle(lk, args, target, member, type, name.equals("findStatic"), Action.GUARD);
+                        }
                         // realpack-r10 (F1): a handle to a JDK member that does not pass is refused,
                         // like every other lookup here. `findVirtual` and `findStatic` used to throw
                         // `NoSuchMethodException` (the interpreter's answer for `Runtime#exec`), which
                         // real Java never throws for a member that exists: a mod that caught it ran
                         // on a wrong answer.
                         throw Bridge.refuse(internal(target) + "#" + member + type);
+                    } else if (name.equals("findVirtual") && selectsInterface(target, member, type)) {
+                        return guardedHandle(lk, args, target, member, type, false, Action.SELECT);
                     }
                 }
             } else if (isStatic && owner.equals("java/lang/invoke/MethodHandles")) {
@@ -961,10 +997,110 @@ public final class Boundary {
             return (Object) originalArray.invokeExact(args);
         }
 
+        // Match Rewrite.resolvedSite for a passing virtual call through a JDK interface.
+        private static boolean selectsInterface(Class<?> target, String member, String desc) {
+            String owner = internal(target);
+            return target.isInterface() && Policy.jdk(owner) && GatedMembers.interfaceSelects(owner, member, desc);
+        }
+
+        private boolean conditionalLibraryMethod(Class<?> target, String member, String desc) {
+            String owner = internal(target);
+            return !shim(target) && LibraryPolicy.library(owner)
+                    && LibraryPolicy.action(owner, member, desc) == Action.GUARD;
+        }
+
+        // Let the original lookup perform its access checks. A captured handle may cross
+        // the task boundary in either direction, so dispatch every invocation through
+        // the same site as the corresponding direct call, including virtual overrides.
+        private MethodHandle guardedHandle(MethodHandles.Lookup caller, Object[] args,
+                Class<?> target, String member, String desc, boolean isStatic, Action plan) throws Throwable {
+            MethodHandle handle = (MethodHandle) (Object) originalArray.invokeExact(args);
+            MethodType type = handle.type();
+            MethodType memberType = isStatic ? type : type.dropParameterTypes(0, 1);
+            Site site = new Site(caller, internal(target), member, desc, plan, isStatic ? 1 : 0,
+                    handle.asFixedArity(), type, memberType);
+            MethodHandle invocation = site.callSite.dynamicInvoker();
+            // Handle calls lack the formatting checks emitted around a direct invocation.
+            // Apply them per call so a bound message is checked only when formatted.
+            if (!isStatic && member.equals("getFormattedMessage") && desc.equals("()Ljava/lang/String;")) {
+                var local = MethodHandles.lookup();
+                var receiver = type.parameterType(0);
+                MethodHandle before = local.findStatic(Site.class, "checkedMessage",
+                        MethodType.methodType(Object.class, Object.class));
+                invocation = MethodHandles.filterArguments(invocation, 0,
+                        before.asType(MethodType.methodType(receiver, receiver)));
+                invocation = MethodHandles.filterReturnValue(invocation, local.findStatic(ModThreads.class,
+                        "checkString", MethodType.methodType(String.class, String.class)));
+            }
+            return invocation.withVarargs(handle.isVarargsCollector());
+        }
+
+        private static Object checkedMessage(Object receiver) {
+            ModThreads.checkLogMessage(receiver, null, "getFormattedMessage");
+            return receiver;
+        }
+
         private boolean reflectionPasses(Member member, Object receiver) {
             if (member == null || FileStreams.standIn(receiver)) return false;
             var decision = reflectionRule(member).decision(receiver);
-            return !decision.denied && decision.passes(receiver);
+            return !decision.denied && decision.passes(receiver) && !formatMember(decision.member);
+        }
+
+        // Keep lookup policy independent. Method.invoke must also run the conversion guard
+        // for a PASS target, after access policy and virtual target selection.
+        private static boolean formatMember(Member member) {
+            if (!(member instanceof Method method)) return false;
+            Class<?> type = method.getDeclaringClass();
+            return switch (method.getName()) {
+                case "format", "formatted", "printf" -> type == String.class || type == java.util.Formatter.class
+                        || type == java.text.Format.class || type == java.text.MessageFormat.class
+                        || type == PrintStream.class || type == java.io.PrintWriter.class
+                        || type.getName().equals("org.apache.logging.log4j.message.ParameterizedMessage");
+                case "getFormattedMessage", "formatTo" ->
+                        type.getName().equals("org.apache.logging.log4j.message.ParameterizedMessage");
+                default -> false;
+            };
+        }
+
+        private Object invokeFormatter(Method method, Object[] args) throws Throwable {
+            Object target = args[1];
+            Object[] parameters = (Object[]) args[2];
+            int n = parameters == null ? 0 : parameters.length;
+            if (n != method.getParameterCount()) return (Object) originalArray.invokeExact(args);
+            Class<?> type = method.getDeclaringClass();
+            String operation = method.getName();
+            int start = -1;
+            if (type == String.class || type == java.util.Formatter.class
+                    || type == PrintStream.class || type == java.io.PrintWriter.class) {
+                Object pattern = n == 1 ? target : parameters[n - 2];
+                if (pattern instanceof String text && parameters[n - 1] instanceof Object[] values) {
+                    var call = type == PrintStream.class || type == java.io.PrintWriter.class
+                            ? ModThreads.printArguments(target, values, text, null, operation, n == 3)
+                            : ModThreads.formatArguments(text, values);
+                    // The mod may retain both argument arrays. Replace only our own operands.
+                    Object[] copy = java.util.Arrays.copyOf(parameters, n, Object[].class);
+                    if (n == 1) args[1] = call.pattern();
+                    else copy[n - 2] = call.pattern();
+                    copy[n - 1] = call.arguments();
+                    args[2] = copy;
+                }
+            } else if (type == java.text.Format.class || type == java.text.MessageFormat.class) {
+                if (n == 3 && parameters[1] instanceof StringBuffer out &&
+                        (parameters[2] == null || parameters[2] instanceof java.text.FieldPosition)) {
+                    Object[] copy = java.util.Arrays.copyOf(parameters, n, Object[].class);
+                    copy[0] = ModThreads.messageArguments(target, copy[0], out, (java.text.FieldPosition) copy[2]);
+                    args[2] = copy;
+                }
+            } else if (operation.equals("formatTo") && parameters[0] instanceof StringBuilder out) {
+                start = ModThreads.startLog(target, out, null);
+            } else if (operation.equals("getFormattedMessage")) {
+                ModThreads.checkLogMessage(target, null, operation);
+            } else if (operation.equals("format") && parameters[1] instanceof Object[] values) {
+                ModThreads.checkLogArguments(values);
+            }
+            Object value = (Object) originalArray.invokeExact(args);
+            if (start >= 0) ModThreads.finishLog((StringBuilder) parameters[0], start);
+            return value instanceof String text ? ModThreads.checkString(text) : value;
         }
 
         private MemberRule reflectionRule(Member member) {
@@ -986,8 +1122,12 @@ public final class Boundary {
                 }
                 // Object.getClass is final, so reflective invocation never selects an override
                 // and never runs the direct call's FileStreams.jdkClass filter.
-                return action == Action.PASS && !(member.getDeclaringClass() == Object.class
+                if (action == Action.PASS) return !(member.getDeclaringClass() == Object.class
                         && member.getName().equals("getClass") && isMixinLogger(receiver));
+                String owner = internal(member.getDeclaringClass());
+                return (Policy.inlineIdentity(owner, member.getName()) ||
+                        ((action == Action.GUARD || action == Action.INIT) && LibraryPolicy.library(owner)))
+                        && !InlineExecutor.inTask();
             }
         }
 

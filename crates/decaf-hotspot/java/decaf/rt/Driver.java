@@ -28,7 +28,7 @@ public final class Driver {
 
     /**
      * Stage 0 (`docs/hotspot/threads.md`, M23): reset ambient dispatch-thread state (interrupt
-     * flag, priority, uncaught exception handler, and pre-server phase name {@code "main"}) at
+     * flag, priority and uncaught exception handler; the name is {@code Bridge}'s) at
      * session open so a prior session in the same JVM cannot leak thread state into Session N+1.
      */
     public static void resetDispatchThread() {
@@ -40,9 +40,8 @@ public final class Driver {
         if (current.getUncaughtExceptionHandler() != current.getThreadGroup()) {
             current.setUncaughtExceptionHandler(null);
         }
-        if (Bridge.isDispatchThread() && !"main".equals(current.getName())) {
-            current.setName("main");
-        }
+        // Bridge owns the dispatch name across bind and clear. Preserve any explicit
+        // mod rename until the active session ends.
     }
 
     /**

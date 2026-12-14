@@ -2279,6 +2279,142 @@ public class Main {{
     );
 }
 
+/// B1/M1 of the Stage 0 follow-up review: the dispatch thread is named `"main"` at session
+/// open, which is what Fabric Loader 0.20.1 answers through every phase of a server-role launch.
+/// On a client-role launch MC 26.3's `Main.main` renames the thread `"Render thread"` before
+/// `new Minecraft(...)`, where Fabric runs the `main` and `client` entrypoints, so there a mod's
+/// read counts (a `String` has no placeholder: it refuses at return), directly and through
+/// reflection; a method handle on it is refused. String concatenation hands the thread to the
+/// JDK's `Thread#toString`, whose name and id differ from real Java on every kind, so Stage 1's
+/// string post-check (`ModThreads.checkString`) counts it as that `toString` even on a server
+/// launch. Reverting the count in `ModThreads.getName` makes the client launch read clean.
+#[test]
+fn the_dispatch_thread_name_is_exact_on_a_server_launch_and_counted_on_a_client_launch() {
+    let work = work("thread-name-fixture");
+    let rt = runtime(&work);
+    let main = write(
+        &work.0.join("n/Name.java"),
+        r#"package n;
+public class Name {
+    public static Object kept;
+    public static void direct() {
+        String name = Thread.currentThread().getName();
+        if (!"main".equals(name)) throw new AssertionError("name " + name);
+    }
+    public static void reflective() {
+        try {
+            kept = Thread.class.getMethod("getName").invoke(Thread.currentThread());
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+    public static void handle() {
+        try {
+            kept = java.lang.invoke.MethodHandles.lookup().findVirtual(Thread.class, "getName",
+                    java.lang.invoke.MethodType.methodType(String.class)).invoke(Thread.currentThread());
+        } catch (Throwable e) {
+            throw new RuntimeException(e);
+        }
+    }
+    public static void concat() {
+        kept = "on " + Thread.currentThread();
+    }
+    public static void id() {
+        kept = Thread.currentThread().threadId();
+    }
+    @SuppressWarnings("deprecation")
+    public static void legacyId() {
+        kept = Thread.currentThread().getId();
+    }
+    public static void stack() {
+        kept = Thread.currentThread().getStackTrace();
+    }
+    public static void loader() {
+        // Knot sets the thread context class loader to the loader that defines mod classes;
+        // Decaf's FabricClassLoader is that loader too (Class#getClassLoader is PASS).
+        ClassLoader context = Thread.currentThread().getContextClassLoader();
+        if (context != Name.class.getClassLoader()) throw new AssertionError("context " + context);
+    }
+}"#,
+    );
+    javac(&["--release", "25"], &[main], &rt.fixture);
+    let mod_jar = |file: &str, entry: &str| {
+        let path = work.0.join(file);
+        fs::write(
+            &path,
+            jar(
+                json!({"schemaVersion":1,"id":"namer","version":"1","entrypoints":{"main":[entry]}}),
+                vec![("n/Name.class", class(&rt.fixture, "n/Name.class"))],
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let get_name = "java/lang/Thread#getName()Ljava/lang/String;";
+
+    let direct = mod_jar("direct.jar", "n.Name::direct");
+    let server = launch(&rt, &[&direct], "main", true);
+    assert_eq!(server["verdict"], "ran-clean", "{server}");
+    assert_eq!(server["counted_calls"], json!({}), "{server}");
+
+    let client = launch(&rt, &[&direct], "main-client", true);
+    assert_ne!(client["verdict"], "ran-clean", "{client}");
+    assert_eq!(client["counted_calls"][get_name], 1, "{client}");
+
+    // Reflection reaches the same member: a non-PASS member's reflective call counts.
+    let reflective = mod_jar("reflective.jar", "n.Name::reflective");
+    let client = launch(&rt, &[&reflective], "main-client", true);
+    assert_ne!(client["verdict"], "ran-clean", "{client}");
+    assert!(
+        client["counted_calls"]
+            .as_object()
+            .is_some_and(|calls| calls
+                .keys()
+                .any(|k| k.starts_with("java/lang/reflect/Method#invoke"))),
+        "{client}"
+    );
+
+    // A method handle on a non-PASS member is refused at lookup.
+    let handle = mod_jar("handle.jar", "n.Name::handle");
+    let client = launch(&rt, &[&handle], "main-client", true);
+    assert_ne!(client["verdict"], "ran-clean", "{client}");
+
+    // The dispatch thread's id, legacy id and stack trace differ from real Java on every kind
+    // (an attached thread, and Decaf's frames under the entrypoint): each counts once.
+    for (entry, key) in [
+        ("n.Name::id", "java/lang/Thread#threadId()J"),
+        ("n.Name::legacyId", "java/lang/Thread#getId()J"),
+        (
+            "n.Name::stack",
+            "java/lang/Thread#getStackTrace()[Ljava/lang/StackTraceElement;",
+        ),
+    ] {
+        let file = format!("{}.jar", entry.rsplit(':').next().unwrap());
+        let jar = mod_jar(&file, entry);
+        let server = launch(&rt, &[&jar], "main", true);
+        assert_ne!(server["verdict"], "ran-clean", "{entry}: {server}");
+        assert_eq!(server["counted_calls"][key], 1, "{entry}: {server}");
+    }
+
+    // The context class loader is exact: the loader that defines the mod's classes, as Knot's
+    // is, on both roles. Its class name is the documented residue (docs/hotspot/fabric.md).
+    let loader = mod_jar("loader.jar", "n.Name::loader");
+    for kind in ["main", "main-client"] {
+        let report = launch(&rt, &[&loader], kind, true);
+        assert_eq!(report["verdict"], "ran-clean", "{kind}: {report}");
+        assert_eq!(report["counted_calls"], json!({}), "{kind}: {report}");
+    }
+
+    // Concatenation reaches Thread#toString inside the JDK: counted on a server launch too.
+    let concat = mod_jar("concat.jar", "n.Name::concat");
+    let server = launch(&rt, &[&concat], "main", true);
+    assert_ne!(server["verdict"], "ran-clean", "{server}");
+    assert_eq!(
+        server["counted_calls"]["java/lang/Thread#toString()Ljava/lang/String;"], 1,
+        "{server}"
+    );
+}
+
 /// `ScheduledThreadPoolExecutor` policy flag getters/setters pass on the exact JDK class (0
 /// counts); mod subclasses stay counted, and task scheduling (`schedule`) stays counted.
 #[test]
@@ -3012,5 +3148,360 @@ public class CountMixin {
         census["counted_calls"],
         json!({"kotlin/decafb1/Target#<load>()V": 1}),
         "{census}"
+    );
+}
+
+/// Compile the trusted worker into this fixture's runtime. The mod jar itself has
+/// no access to supervision hooks. Exercise both launchers with identical inputs.
+#[test]
+fn worker_reporting_in_cli_and_fabric_start() {
+    // The late case poisons its JVM permanently. Keep it in its own process.
+    let timing = std::env::var("DECAF_REPORT_LATE_WORKER").unwrap_or_default();
+    let late = !timing.is_empty();
+    if !late {
+        let mut failed = Vec::new();
+        for when in ["before", "during", "after"] {
+            let status = Command::new("timeout")
+                .arg("45s")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "worker_reporting_in_cli_and_fabric_start",
+                    "--nocapture",
+                ])
+                .env("DECAF_REPORT_LATE_WORKER", when)
+                .status()
+                .unwrap();
+            if !status.success() {
+                failed.push((when, status));
+            }
+        }
+        assert!(failed.is_empty(), "late report: {failed:?}");
+    }
+    use decaf_hotspot::embed::{FabricLaunch, start_fabric};
+    use decaf_hotspot::vm::{Vm, VmConfig};
+
+    let work = work("worker-report");
+    let rt = runtime(&work);
+    let entrypoints = include_str!("../java/decaf/rt/fabric/Entrypoints.java").replacen(
+        "        resetLaunchState();",
+        "        resetLaunchState();\n        decaf.rt.sandbox.WorkerReport.run();",
+        1,
+    );
+    let helper = if late {
+        r#"package decaf.rt.sandbox;
+import decaf.rt.Refused;
+import java.util.concurrent.*;
+public class WorkerReport {
+    static final CountDownLatch ready = new CountDownLatch(1), release = new CountDownLatch(1);
+    static Thread worker;
+    public static void run() throws Exception {
+        System.setProperty("decaf.threads.test.hooks", "1");
+        ModThreads.pushDispatchOrigin("reportmod", "main");
+        try {
+            // One genuinely targeted worker alongside the unrelated survivor.
+            var pool = ModThreads.newSupervisedPoolForTest(1, 1, 1, TimeUnit.DAYS, null, null, null, "r/Report");
+            if (!pool.prestartCoreThread()) throw new AssertionError("setup: no pool worker");
+            worker = ModThreads.startForTest(() -> {
+                ready.countDown();
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("release timeout");
+                } catch (InterruptedException e) {
+                    new Refused("interrupt-noise");
+                    interrupted = true;
+                    return;
+                }
+                new Refused("late-worker");
+            }, "late-worker", "r/Report");
+            if (!ready.await(2, TimeUnit.SECONDS)) throw new AssertionError("setup: worker not ready");
+        } finally { ModThreads.popDispatchOrigin(); }
+    }
+    static volatile boolean interrupted, shutdown;
+    static void poolExit() {
+        new Refused("pool-shutdown-noise");
+        shutdown = true;
+    }
+    public static void afterSeal(boolean interrupt) throws InterruptedException {
+        if (interrupt) worker.interrupt();
+        else release.countDown();
+        if (!worker.join(java.time.Duration.ofSeconds(2))) throw new AssertionError("late worker stuck");
+        if (interrupted != interrupt) throw new AssertionError("interrupt mismatch");
+    }
+}"#
+    } else {
+        r#"package decaf.rt.sandbox;
+import decaf.rt.Refused;
+public class WorkerReport {
+    public static void run() throws Exception {
+        System.setProperty("decaf.threads.test.hooks", "1");
+        ModThreads.pushDispatchOrigin("reportmod", "main");
+        try {
+            Thread worker = ModThreads.startForTest(() -> {
+                try { throw new Refused("worker-caught"); } catch (Refused ignored) {}
+                Boundary.count("java/lang/Thread", "getId", "()J", Boundary.OTHER);
+                throw Refused.alreadyCounted("diagnostic-only");
+            }, "report-worker", "r/Report");
+            ModThreads.joinForTest(worker);
+        } finally {
+            ModThreads.popDispatchOrigin();
+        }
+    }
+}"#
+    };
+    let mut sources = vec![
+        write(&work.0.join("Entrypoints.java"), &entrypoints),
+        write(&work.0.join("WorkerReport.java"), helper),
+    ];
+    if late {
+        let (anchor, replacement) = match timing.as_str() {
+            "before" => (
+                "        setTeardownInProgressNative(sessionId, true, targets);",
+                "        WorkerReport.afterSeal(false);\n        setTeardownInProgressNative(sessionId, true, targets);",
+            ),
+            "during" => (
+                "            boolean clean = stopPools(pools, singleLaunch, deadline);",
+                "            WorkerReport.afterSeal(!singleLaunch);\n            boolean clean = stopPools(pools, singleLaunch, deadline);",
+            ),
+            "after" => (
+                "            setTeardownInProgressNative(sessionId, false, null);",
+                "            setTeardownInProgressNative(sessionId, false, null);\n            WorkerReport.afterSeal(false);",
+            ),
+            _ => unreachable!(),
+        };
+        let threads = include_str!("../java/decaf/rt/sandbox/ModThreads.java").replacen(
+            anchor,
+            replacement,
+            1,
+        );
+        // Exercise the normal default worker park and shutdown. Inject only
+        // its diagnostic, just before the supervised runnable records exit.
+        let threads = threads.replacen(
+            "tag.exit = WorkerExit.snapshot(tag);",
+            "WorkerReport.poolExit(); tag.exit = WorkerExit.snapshot(tag);",
+            1,
+        ).replacen(
+            "boolean clean = stopPools(pools, singleLaunch, deadline);",
+            "boolean clean = stopPools(pools, singleLaunch, deadline);\n            if (!WorkerReport.shutdown) throw new AssertionError(\"pool did not exit\");",
+            1,
+        );
+        assert!(threads.contains("WorkerReport.afterSeal("));
+        assert!(threads.contains("WorkerReport.poolExit();"));
+        assert!(threads.contains("if (!WorkerReport.shutdown)"));
+        sources.push(write(&work.0.join("ModThreads.java"), &threads));
+    }
+    javac(
+        &["--release", "25", "-cp", rt.classes.to_str().unwrap()],
+        &sources,
+        &rt.classes,
+    );
+    let source = write(
+        &work.0.join("Report.java"),
+        "package r; public class Report { public static void run() {} }",
+    );
+    javac(&["--release", "25"], &[source], &rt.fixture);
+    let root = work.0.join("worker.jar");
+    fs::write(
+        &root,
+        jar(
+            json!({"schemaVersion":1,"id":"reportmod","version":"1","entrypoints":{"main":["r.Report::run"]}}),
+            vec![("r/Report.class", class(&rt.fixture, "r/Report.class"))],
+        ),
+    )
+    .unwrap();
+    let cli = launch(&rt, &[&root], "main", false);
+    let failures = if late {
+        ["mod-thread reportmod late (main): late-worker"]
+    } else {
+        ["mod-thread reportmod (main): worker-caught"]
+    };
+    let census = late.then(|| launch(&rt, &[&root], "main", true));
+    if !late {
+        assert_eq!(cli["failed"], json!(failures), "{cli}");
+        assert_eq!(cli["unknown_host_call_count"], 1, "{cli}");
+        assert_eq!(cli["bridge_refusals"], json!(["worker-caught"]), "{cli}");
+    }
+
+    let resolver = std::env::var("DECAF_FABRIC_RESOLVER_CP").unwrap();
+    let jars = [root.display().to_string()];
+    let launch = FabricLaunch {
+        jars: &jars,
+        kind: "main",
+        facts: rt.facts.to_str().unwrap(),
+        resolver: &resolver,
+        game_version: None,
+    };
+    let mut config = VmConfig::from_env(rt.classes.to_str().unwrap()).unwrap();
+    config.options.push("-Ddecaf.spike.facts=1".into());
+    config
+        .options
+        .push("--enable-native-access=ALL-UNNAMED".into());
+    let vm = Vm::create(&config).unwrap();
+    {
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all local refs are scoped to this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        let (result, _session) = start_fabric(&mut env, &launch).unwrap();
+        // The trusted fixture injects a real interrupt during embedded teardown
+        // to exercise diagnostic filtering. Production leaves raw workers alone.
+        // The CLI control releases the survivor without an interrupt.
+        let noise = timing == "during";
+        if noise {
+            assert!(result.failures.is_empty(), "{:?}", result.failures);
+        } else {
+            assert_eq!(result.failures, failures);
+        }
+        assert_eq!(result.bridge_counted, usize::from(!noise));
+        assert_eq!(
+            result.host.unknown_host_call_count(),
+            1 + usize::from(!noise)
+        );
+        if let Some(census) = census {
+            let expected = [
+                (
+                    "bridge: hotspot: late mod-thread event: late-worker".to_string(),
+                    1,
+                ),
+                ("hotspot#mod thread outlived session()V".to_string(), 1),
+            ];
+            let embedded = result.host.unknown_host_calls();
+            assert_eq!(embedded, expected[usize::from(noise)..]);
+            eprintln!(
+                "report {timing} cli={} late={} keys={} failed={} facts={} reason={} embed={} keys={embedded:?} failed={:?}",
+                cli["verdict"],
+                cli["late_mod_thread_events"],
+                cli["unknown_host_calls"],
+                cli["failed"],
+                census["verdict"],
+                census["reason"],
+                result.bridge_counted,
+                result.failures
+            );
+            assert_eq!(cli["late_mod_thread_events"], 1, "{cli}");
+            assert_eq!(cli["failed"], json!(failures), "{cli}");
+            assert_eq!(cli["verdict"], "ran-partial", "{cli}");
+            assert_eq!(cli["unknown_host_call_count"], 2);
+            assert_eq!(cli["unknown_host_calls"], json!(expected));
+            assert_eq!(census["verdict"], "partial");
+            assert_eq!(census["reason"], failures[0]);
+            assert_eq!(phase(&census, "entrypoints")["failures"], json!(failures));
+            for (key, n) in expected {
+                assert_eq!(census["counted_calls"][key], n);
+            }
+        }
+    }
+    // SAFETY: detached, no live workers.
+    unsafe { vm.destroy() }.unwrap();
+}
+
+#[test]
+fn dispatch_monitor_cannot_hold_the_cli_report_hostage() {
+    let work = work("held-dispatch");
+    let rt = runtime(&work);
+    let entrypoints = include_str!("../java/decaf/rt/fabric/Entrypoints.java").replacen(
+        "        resetLaunchState();",
+        "        resetLaunchState();\n        decaf.rt.sandbox.HoldDispatch.run();",
+        1,
+    );
+    let helper = r#"package decaf.rt.sandbox;
+import java.nio.file.*;
+import java.util.concurrent.*;
+
+public class HoldDispatch {
+    public static void run() throws Exception {
+        System.setProperty("decaf.threads.test.hooks", "1");
+        Thread dispatch = Thread.currentThread();
+        if ("rename".equals(System.getenv("HOLD_MODE"))) ModThreads.setName(dispatch, "renamed");
+        var held = new CountDownLatch(1);
+        Path marker = Path.of(System.getenv("HOLD_MARKER"));
+        ModThreads.pushDispatchOrigin("holder", "main");
+        try {
+            ModThreads.startForTest(() -> {
+                synchronized (dispatch) {
+                    try {
+                        Files.writeString(marker, "held");
+                        held.countDown();
+                        Thread.sleep(7500);
+                        Files.writeString(marker, "watchdog");
+                    } catch (Exception e) { throw new AssertionError(e); }
+                }
+            }, "monitor-owner", "r/Report");
+            if (!held.await(2, TimeUnit.SECONDS)) throw new AssertionError("setup: dispatch not held");
+        } finally { ModThreads.popDispatchOrigin(); }
+    }
+}"#;
+    javac(
+        &["--release", "25", "-cp", rt.classes.to_str().unwrap()],
+        &[
+            write(&work.0.join("Entrypoints.java"), &entrypoints),
+            write(&work.0.join("HoldDispatch.java"), helper),
+        ],
+        &rt.classes,
+    );
+    let source = write(
+        &work.0.join("Report.java"),
+        "package r; public class Report { public static void run() {} }",
+    );
+    javac(&["--release", "25"], &[source], &rt.fixture);
+    let root = work.0.join("holder.jar");
+    fs::write(&root,jar(json!({"schemaVersion":1,"id":"holder","version":"1","entrypoints":{"main":["r.Report::run"]}}),
+        vec![("r/Report.class",class(&rt.fixture,"r/Report.class"))])).unwrap();
+    let mut failures = Vec::new();
+    for mode in ["unchanged", "rename"] {
+        let marker = work.0.join(mode);
+        let report_file = work.0.join("report.json");
+        let mut command = Command::new("timeout");
+        command
+            .args([
+                "-k",
+                "2s",
+                "17s",
+                env!("CARGO_BIN_EXE_decaf-hotspot"),
+                "run",
+                "--kind",
+                "main",
+                "--cp",
+            ])
+            .arg(&rt.classes)
+            .arg("--facts")
+            .arg(&rt.facts)
+            .arg(&root)
+            .env("TMPDIR", &rt.tmp)
+            .env("DECAF_SPIKE_FACTS", "1")
+            .env("HOLD_MODE", mode)
+            .env("HOLD_MARKER", &marker);
+        if mode == "rename" {
+            command.arg("--report-file").arg(&report_file);
+        }
+        let out = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let state =
+            fs::read_to_string(&marker).unwrap_or_else(|e| panic!("setup {mode}: {e}, {stderr}"));
+        let result = if mode == "rename" {
+            fs::read(&report_file).unwrap()
+        } else {
+            out.stdout
+        };
+        let report: Value = serde_json::from_slice(&result)
+            .unwrap_or_else(|e| panic!("report {mode}: {e}, {stderr}"));
+        assert_eq!(
+            report["unknown_host_calls"],
+            json!([["hotspot#mod thread outlived session()V", 1]]),
+            "{report}"
+        );
+        assert_eq!(report["verdict"], "ran-hollow");
+        eprintln!(
+            "dispatch {mode}: marker={state} exit={} stderr={stderr}",
+            out.status
+        );
+        if state != "held"
+            || out.status.code() != Some(124)
+            || !stderr.contains("JNI detach timed out")
+        {
+            failures.push(mode);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "dispatch watchdog or missing bounded detach failure: {failures:?}"
     );
 }

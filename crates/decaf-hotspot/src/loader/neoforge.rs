@@ -104,7 +104,7 @@ pub fn run(
         // The bridge classifies this jar's event subscribers itself, and
         // answers for objects the JVM allocates from its shim classes.
         state.set_neoforge_jar(Arc::clone(&jar));
-        let _session = bridge::install(state);
+        let _session = bridge::try_install(state)?;
 
         let t = Instant::now();
         // FML installs its own log4j2.xml on a server; a client keeps the launcher's.

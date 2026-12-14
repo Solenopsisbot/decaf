@@ -82,7 +82,7 @@ public final class RewriteCache {
             var digest = new StringBuilder();
             for (Class<?> type : new Class<?>[] { ModClassLoader.class, fields, decaf.rt.Lambdas.class,
                     RewriteCache.class, Rewrite.class, Audited.class, Policy.class, Policy.Action.class,
-                    Boundary.class, ClassInputs.class }) {
+                    Boundary.class, ModThreads.class, ClassInputs.class }) {
                 String artifact = artifact(type);
                 if (artifact.isEmpty()) return "";
                 digest.append(artifact);

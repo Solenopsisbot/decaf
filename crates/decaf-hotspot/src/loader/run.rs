@@ -7,7 +7,11 @@ use decaf_hotspot::vm::Vm;
 use jni::objects::JValue;
 use serde_json::json;
 use std::{path::PathBuf, time::Instant};
-pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, String> {
+pub(crate) fn run<'vm>(
+    args: &Args,
+    owner: &'vm mut Option<Vm>,
+    command_attachment: &mut Option<crate::vm::ThreadAttachment<'vm>>,
+) -> Result<serde_json::Value, String> {
     let t_all = Instant::now();
     let rss_start = rss();
     // lazyjars: the refusal counter is process-wide; this launch reports its own.
@@ -171,16 +175,20 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
 
     // 3. The natives, the mod class loader, on the JVM step 1 created.
     let (vm, rss_before_vm, create_ms, rss_after_vm) = vm.ok_or("no JVM")?;
-    let mut attachment = vm.attach().map_err(|e| e.to_string())?;
+    // Keep this guard in the dispatcher across every return, including
+    // errors, so the CLI can publish before a potentially blocked detach.
+    let attachment = command_attachment.insert(vm.attach().map_err(|e| e.to_string())?);
     // SAFETY: JNI references stay inside this command and the dispatcher owns the VM.
     let mut env = unsafe { attachment.raw_env() };
     // H6's natives. The bridge registers its own when the session opens.
     sandbox::register(&mut env)?;
     crate::scale::bridge_prof::reset();
     // One bridge session for the whole load: the natives, the state and its teardown.
-    let report = bridge::scope(&mut env, |env| -> Result<serde_json::Value, String> {
+    let mut session_id = 0u64;
+    let mut report = bridge::scope(&mut env, |env| -> Result<serde_json::Value, String> {
         let t_bridge = Instant::now();
-        let _session = bridge::install(bridge::State::try_new(host, facts)?);
+        let _session = bridge::try_install(bridge::State::try_new(host, facts)?)?.single_launch();
+        session_id = bridge::active_session_id();
         let bridge_init_ms = ms(t_bridge);
 
         let t = Instant::now();
@@ -258,6 +266,7 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
         let t_ver = Instant::now();
         bridge::verify_rewrite_cache(env)?;
         let verify_cache_ms = ms(t_ver);
+        let _ = bridge::finish_window(env)?;
         let t_trim = Instant::now();
         crate::scale::trim_malloc();
         let trim_ms = ms(t_trim);
@@ -265,9 +274,11 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
         let entry_ms = ms(t);
         let rss_after_entry = rss();
         if args.facts_json {
-            let mut report = bridge::with(|s| {
+            let mut report = bridge::try_with(|s| {
+                bridge::seal_report(s, &mut failures);
                 crate::parity::facts_json(s, &jar, server, ran, &failures, bootstrap, t_all)
-            });
+            })
+            .map_err(|fail| format!("report session: {fail:?}"))?;
             report["nested_entrypoints"] =
                 json!(fabric.as_ref().is_some_and(|p| p.nested_entrypoints));
             if fabric.is_none() {
@@ -283,7 +294,8 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
             .map_err(|e| format!("{e}: {}", java_error(env)))?;
 
         // 4. The report, in the probe's terms.
-        let mut report = bridge::with(|s| {
+        let mut report = bridge::try_with(|s| {
+            bridge::seal_report(s, &mut failures);
             // Re-verify mapped facts.bin and read the jar first: a mutated facts.bin or
             // refused re-parse of a dropped listener class (lazyparse) is counted, poisons
             // the session and refuses the verdict.
@@ -360,7 +372,7 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
                     "after_open": rss_after_open.0, "after_entry": rss_after_entry.0, "hwm": rss_after_entry.1,
                 },
             })
-        });
+        }).map_err(|fail| format!("report session: {fail:?}"))?;
         if let Some(plan) = &fabric {
             report["nested_entrypoints"] = json!(plan.nested_entrypoints);
             report["mixin_configs"] = json!(plan.configs);
@@ -386,8 +398,112 @@ pub(crate) fn run(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Val
         report["rss_kib"]["hwm_end"] = rss().1.into();
         Ok(report)
     })?;
-    attachment.detach().map_err(|e| e.to_string())?;
+    // Stage 1 (B1', m5, m6): cooperative teardown and post-teardown durable ledger re-read so
+    // any late post-close refusal or count lands in Session 1's report and never yields ran-clean.
+    fold_late_events(&mut report, &bridge::session_late_events(session_id))?;
     Ok(report)
+}
+
+/// The CLI has already serialized the host by teardown. Apply the same delta
+/// as the embedder, once per event even when it has several attributed owners.
+fn fold_late_events(
+    report: &mut serde_json::Value,
+    late: &[bridge::AttributedEvent],
+) -> Result<(), String> {
+    if late.is_empty() {
+        return Ok(());
+    }
+    let mut failures = Vec::new();
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for event in late {
+        bridge::append_failures(&mut failures, event);
+        *counts
+            .entry(format!("bridge: {}", bridge::late_event_hook(event)))
+            .or_default() += 1;
+    }
+    report["late_mod_thread_events"] = json!(late.len());
+    // A report-level refusal or zero successful entrypoints still wins. For
+    // every other verdict, a new failed stage makes the launch partial.
+    let refused = report["verdict"] == "refused";
+    if report.get("counted_calls").is_some() {
+        for (key, n) in counts {
+            let entry = &mut report["counted_calls"][key];
+            *entry = json!(entry.as_u64().unwrap_or_default() + n as u64);
+        }
+        if let Some(phase) = report["phases"]
+            .as_array_mut()
+            .and_then(|phases| phases.last_mut())
+        {
+            let rows = phase["failures"]
+                .as_array_mut()
+                .ok_or("missing phase failures")?;
+            rows.extend(failures.iter().cloned().map(serde_json::Value::String));
+        }
+        if !refused {
+            let mut reasons = Vec::new();
+            if report["verdict"] == "partial"
+                && let Some(reason) = report["reason"].as_str()
+            {
+                reasons.push(reason.to_owned());
+            }
+            reasons.extend(failures);
+            report["reason"] = json!(reasons.join("\n"));
+            report["verdict"] = json!("partial");
+        }
+    } else {
+        let previous: Vec<(String, usize)> =
+            serde_json::from_value(report["unknown_host_calls"].take())
+                .map_err(|e| format!("read host counts: {e}"))?;
+        for (key, n) in previous {
+            *counts.entry(key).or_default() += n;
+        }
+        report["unknown_host_calls"] = json!(counts.into_iter().collect::<Vec<_>>());
+        report["unknown_host_call_count"] = json!(
+            report["unknown_host_call_count"]
+                .as_u64()
+                .ok_or("missing host count")?
+                + late.len() as u64
+        );
+        report["failed"]
+            .as_array_mut()
+            .ok_or("missing failures")?
+            .extend(failures.into_iter().map(serde_json::Value::String));
+        if !refused {
+            report["verdict"] = json!("ran-partial");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod late_report_tests {
+    use super::*;
+
+    #[test]
+    fn late_events_count_once_per_event_and_keep_refusals() {
+        let event = bridge::AttributedEvent {
+            mod_ids: vec!["a".into(), "b".into()],
+            stage: "main".into(),
+            thread_name: "worker".into(),
+            reason: "reason".into(),
+            post_close: true,
+        };
+        let key = "bridge: hotspot: late mod-thread event: reason";
+        let late = [event.clone(), event];
+        let mut report = json!({"verdict":"refused", "unknown_host_calls":[[key, 1]],
+            "unknown_host_call_count":1, "failed":["prior"]});
+        fold_late_events(&mut report, &late).unwrap();
+        assert_eq!(report["verdict"], "refused");
+        assert_eq!(report["unknown_host_calls"], json!([[key, 3]]));
+        assert_eq!(report["unknown_host_call_count"], 3);
+        assert_eq!(report["failed"].as_array().unwrap().len(), 5);
+        let mut census = json!({"verdict":"partial","reason":"prior","counted_calls":{},
+            "phases":[{"stage":"entrypoints","failures":["prior"]}]});
+        fold_late_events(&mut census, &late).unwrap();
+        assert_eq!(census["counted_calls"][key], 2);
+        assert_eq!(census["phases"][0]["failures"], report["failed"]);
+        assert_eq!(census["reason"].as_str().unwrap().lines().count(), 5);
+    }
 }
 
 #[cfg(test)]
@@ -432,14 +548,14 @@ mod stale_surface_tests {
             ),
         ] {
             let mut owner = None;
-            let refused = run(&args(dir.path(), stale, false), &mut owner);
+            let refused = run(&args(dir.path(), stale, false), &mut owner, &mut None);
             let expected = format!("refused: stale {release} shim release 70d9b323f:");
             assert!(
                 refused.as_ref().is_err_and(|e| e.starts_with(&expected)),
                 "{refused:?}"
             );
             assert!(owner.is_none(), "a VM was created");
-            let census = run(&args(dir.path(), stale, true), &mut owner).unwrap();
+            let census = run(&args(dir.path(), stale, true), &mut owner, &mut None).unwrap();
             assert_eq!(census["verdict"], "refused", "{census}");
             assert_eq!(census["stage"], "shims", "{census}");
             assert!(

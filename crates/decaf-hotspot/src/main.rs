@@ -20,6 +20,8 @@ mod archive;
 pub mod embed;
 mod file_digest;
 pub mod native;
+#[doc(hidden)]
+pub mod threads_test_support;
 pub mod vm;
 
 mod bridge;
@@ -210,18 +212,6 @@ fn extract_nested(jar: &Path, out: &Path, found: &mut Vec<String>) -> Result<(),
 /// The `decaf-hotspot` command (`src/bin/launcher.rs`).
 #[doc(hidden)]
 pub fn main() -> std::process::ExitCode {
-    // JNI, HotSpot and debug interpreter callbacks share this native stack.
-    let status = std::thread::Builder::new()
-        .name("decaf-jvm".to_owned())
-        .stack_size(32 * 1024 * 1024)
-        .spawn(driver)
-        .expect("start JVM worker")
-        .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    std::process::ExitCode::from(status)
-}
-
-fn driver() -> u8 {
     let args = parse_args();
     use std::io::Write;
     let mut output: Box<dyn Write> = match args.report_file {
@@ -229,33 +219,79 @@ fn driver() -> u8 {
             Ok(file) => Box::new(file),
             Err(e) => {
                 eprintln!("opening report {}: {e}", path.display());
-                return 1;
+                return std::process::ExitCode::FAILURE;
             }
         },
         None => Box::new(std::io::stdout()),
     };
+    // A platform thread's JNI detach needs its public Thread monitor. A
+    // surviving mod worker can hold it indefinitely. Hand off only owned
+    // report data and keep both the attachment and the VM on their owner.
+    let (publish, reports) = std::sync::mpsc::sync_channel(0);
+    let (detached, done) = std::sync::mpsc::sync_channel(0);
+    let worker = std::thread::Builder::new()
+        .name("decaf-jvm".to_owned())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || driver(args, publish, detached))
+        .expect("start JVM worker");
+    let mut wrote = false;
+    if let Ok(report) = reports.recv() {
+        wrote = writeln!(output, "{report}")
+            .and_then(|_| output.flush())
+            .is_ok();
+        drop(output);
+        if matches!(
+            done.recv_timeout(std::time::Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) {
+            eprintln!("Decaf: JNI detach timed out");
+            shutdown_timeout();
+        }
+    }
+    let status = worker
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    std::process::ExitCode::from(if wrote { status } else { 1 })
+}
+
+fn shutdown_timeout() -> ! {
+    // The report has been flushed. Calling JVM shutdown under a live
+    // attachment, or waiting for process cleanup hooks, is unsafe here.
+    unsafe extern "C" {
+        fn _exit(status: i32) -> !;
+    }
+    // SAFETY: _exit takes a status code and terminates this CLI process.
+    unsafe { _exit(124) }
+}
+
+fn driver(
+    args: Args,
+    publish: std::sync::mpsc::SyncSender<serde_json::Value>,
+    detached: std::sync::mpsc::SyncSender<()>,
+) -> u8 {
     let mut owner = None;
+    let mut attachment = None;
     let result = match args.cmd.as_str() {
         "bare" => bare(&args, &mut owner),
         "bridge-bench" => create_vm(&mut owner, &args.cp)
             .and_then(|(vm, _)| with_bridge(vm, |env| bridge::bench::measure(env, args.n))),
         "run" if args.kind.starts_with("neoforge") => loader::neoforge::run(&args, &mut owner),
         "run" if !args.links.is_empty() => Err("--link requires --kind neoforge".into()),
-        "run" => loader::run(&args, &mut owner),
+        "run" => loader::run(&args, &mut owner, &mut attachment),
         "copies" => copies(&args, &mut owner),
         other => Err(format!("unknown command {other:?}")),
     };
-    let (report, mut status) = match result {
+    let (report, status) = match result {
         Ok(report) => (report, 0),
         Err(e) => (json!({"status": "error", "error": e}), 1),
     };
-    if writeln!(output, "{report}")
-        .and_then(|_| output.flush())
-        .is_err()
-    {
-        status = 1;
+    publish.send(report).expect("CLI report receiver");
+    if let Err(e) = attachment.map(vm::ThreadAttachment::detach).transpose() {
+        eprintln!("Decaf: {e}");
+        return 1;
     }
-    drop(output);
+    // The rendezvous also ensures the report is flushed before destroy.
+    detached.send(()).expect("CLI detach receiver");
     if let Some(vm) = owner {
         use std::io::Write;
         let _ = std::io::stdout().flush();
@@ -268,11 +304,7 @@ fn driver() -> u8 {
         // receive a refusal from the closed native gate.
         if let Err(e) = unsafe { vm.destroy() } {
             if matches!(e, VmError::ShutdownTimeout) {
-                // The report is already flushed. Shutdown hooks may still be blocked.
-                unsafe extern "C" {
-                    fn _exit(status: i32) -> !;
-                }
-                unsafe { _exit(124) }
+                shutdown_timeout();
             }
             eprintln!("Decaf: {e}");
             return 1;
@@ -307,10 +339,10 @@ fn copies(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, Stri
         if let Some(release) = facts.stale_release() {
             return Err(format!("refused: {}", facts::stale_surface_reason(release)));
         }
-        let _session = bridge::install(bridge::State::try_new(
+        let _session = bridge::try_install(bridge::State::try_new(
             StdHost::new().with_environment_type("SERVER"),
             facts,
-        )?);
+        )?)?;
         let rss0 = rss();
         let jars = jstrings(env, &args.jars)?;
         let facts = env.new_string(&args.facts).map_err(|e| e.to_string())?;

@@ -25,7 +25,7 @@ public final class Refused extends Error {
      * stage guards look ({@code Boundary.logRaised}), so a mod that catches it cannot run its
      * stage to completion (docs/hotspot/bridge.md, "Placeholders").
      */
-    static Refused alreadyCounted(String what) {
+    public static Refused alreadyCounted(String what) {
         return new Refused(what, false);
     }
 

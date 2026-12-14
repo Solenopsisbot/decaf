@@ -131,13 +131,19 @@ public final class FileStreams {
      * see the JDK type. The channel streams' JDK classes are internal to {@code java.base}.
      */
     public static Class<?> jdkClass(Class<?> type) {
+        if (type == null) return null;
+        // Stage 1 (B2'b, m9): CommonPoolWorker stands in for ForkJoinPool's internal
+        // InnocuousForkJoinWorkerThread; exposing its real class would leak Decaf's class name.
+        if (ModThreads.isCommonPoolWorkerClass(type)) {
+            return (Class<?>) Boundary.counted(
+                    "java/util/concurrent/ForkJoinWorkerThread", "getClass", "()Ljava/lang/Class;", Class.class);
+        }
         // Realpack-r16 review B1: the asynchronous channel's stand-in. The JDK's class
         // (`sun.nio.ch.SimpleAsynchronousFileChannelImpl`) is not its superclass, so, as for
         // the channel streams below, counted rather than mapped.
         if (type == AsyncFiles.Channel.class || type == FileChannels.Channel.class) {
             return (Class<?>) Boundary.counted("java/lang/Object", "getClass", "()Ljava/lang/Class;", Class.class);
         }
-        if (type == null) return type;
         if (type.getEnclosingClass() != FileStreams.class) {
             // Review r19 B2: the Mixin logger (`decaf.rt.mixin.impl.Log`), which the service's
             // `getLogger` hands mods uncounted, would leak a `decaf.` name where Fabric's is

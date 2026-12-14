@@ -69,8 +69,11 @@ public final class Entrypoints {
             declarations[i] = new Declaration(rows[n], rows[n + 1], rows[n + 2], rows[n + 3], rows[n + 4], rows[n + 5]);
         }
         Driver.resetDispatchThread();
+        // B1: say the side before Mixin selection runs any mod code (Bridge.dispatchNameExact).
+        decaf.rt.Bridge.setDispatchSide(side);
         resetLaunchState();
         auditNeedsWeaver = mixinRows.length != 0;
+        decaf.rt.sandbox.ModThreads.clearPluginMods();
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
                 pluginCounted, side, mixinRows);
         decaf.rt.DfuCodecs.resetSession();
@@ -634,12 +637,22 @@ public final class Entrypoints {
     }
 
     public static String invoke(String binaryName, String method, int slot) throws Throwable {
-        int before = BEFORE == null ? 0 : (int) BEFORE.invokeExact();
-        String outcome = run(binaryName, method, slot);
-        // realpack-r16: the entrypoint's deferred async-write handlers, before its refusals are read.
-        if (DRAIN != null) DRAIN.invokeExact();
-        String refusal = AFTER == null ? null : (String) AFTER.invokeExact(before);
-        return refusal == null ? outcome : refusal;
+        Declaration decl = declarations != null && slot >= 0 && slot < declarations.length
+                ? declarations[slot] : null;
+        if (decl != null) decaf.rt.sandbox.ModThreads.enterFabricPhase(decl.kind());
+        decaf.rt.sandbox.ModThreads.pushDispatchOrigin(
+                decl != null ? decl.provider() : null,
+                decl != null ? decl.kind() : "entrypoint");
+        try {
+            int before = BEFORE == null ? 0 : (int) BEFORE.invokeExact();
+            String outcome = run(binaryName, method, slot);
+            // Drain within the entrypoint's origin and refusal window.
+            if (DRAIN != null) DRAIN.invokeExact();
+            String refusal = AFTER == null ? null : (String) AFTER.invokeExact(before);
+            return refusal == null ? outcome : refusal;
+        } finally {
+            decaf.rt.sandbox.ModThreads.popDispatchOrigin();
+        }
     }
 
     /** The interface Fabric gives {@code DefaultLanguageAdapter.create} for a stage, or null. */

@@ -1033,16 +1033,17 @@ fn refusal_window(env: &mut JNIEnv) -> i32 {
         .unwrap()
 }
 
-/// The session ledger's view of the threads: the threads with a refusal window, the threads
-/// with a counted total, this thread's total, and whether the ledger is closed.
-fn ledger_threads() -> (usize, usize, u64, bool) {
+/// The dispatch context and the per-context ledger must agree with the Java windows.
+fn ledger_contexts() -> (usize, usize, u64, bool) {
     with(|s| {
         let ledger = s.ledger.lock().unwrap();
-        let mine = std::thread::current().id();
+        let mine = super::current_exec_context();
+        assert_eq!(mine, super::ExecContextId::Thread(0));
+        assert!(ledger.context_refusals.contains_key(&mine));
         (
-            ledger.thread_refusals.len(),
-            ledger.thread_counted.len(),
-            ledger.thread_counted.get(&mine).copied().unwrap_or(0),
+            ledger.context_refusals.len(),
+            ledger.context_counted.len(),
+            ledger.context_counted.get(&mine).copied().unwrap_or(0),
             ledger.closed,
         )
     })
@@ -1108,7 +1109,7 @@ fn two_worlds_in_one_session_keep_the_dispatch_threads_stage0_state() {
         let world1_window = refusal_window(env);
         assert_eq!(world1_window, 1, "world 1's window");
         assert_eq!(
-            ledger_threads(),
+            ledger_contexts(),
             (1, 1, world1_total as u64, false),
             "world 1's ledger: one thread, this one"
         );
@@ -1160,7 +1161,7 @@ fn two_worlds_in_one_session_keep_the_dispatch_threads_stage0_state() {
         let first: String = env.get_string(&JString::from(first)).unwrap().into();
         assert!(first.contains("world 1's refusal"), "{first}");
         assert_eq!(
-            ledger_threads(),
+            ledger_contexts(),
             (1, 1, world2_total as u64, false),
             "world 2's ledger: one thread, this one"
         );
