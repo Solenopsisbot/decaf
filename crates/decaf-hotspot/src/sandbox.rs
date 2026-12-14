@@ -217,13 +217,18 @@ fn with_model<R>(env: &mut JNIEnv<'_>, f: impl FnOnce(&mut bridge::State) -> R) 
 
 extern "system" fn refusal_count(mut env: JNIEnv<'_>, _: JClass<'_>) -> i32 {
     native::boundary(&mut env, 0, |env| {
-        with_state(env, |s| s.raised.len() as i32).unwrap_or(0)
+        let tid = std::thread::current().id();
+        with_state(env, |s| s.thread_refusal_count(tid) as i32).unwrap_or(0)
     })
 }
 
 extern "system" fn refusal_at(mut env: JNIEnv<'_>, _: JClass<'_>, index: i32) -> jni::sys::jstring {
     native::boundary(&mut env, std::ptr::null_mut(), |env| {
-        let text = with_state(env, |s| s.raised.get(index as usize).cloned()).flatten();
+        if index < 0 {
+            return std::ptr::null_mut();
+        }
+        let tid = std::thread::current().id();
+        let text = with_state(env, |s| s.thread_refusal_at(tid, index as usize)).flatten();
         text.map_or(std::ptr::null_mut(), |text| {
             env.new_string(text)
                 .map_or(std::ptr::null_mut(), JString::into_raw)

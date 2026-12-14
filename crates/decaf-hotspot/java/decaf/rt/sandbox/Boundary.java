@@ -233,20 +233,105 @@ public final class Boundary {
         }
     }
 
-    private static final ThreadLocal<PrintStream[]> CONSOLES = ThreadLocal.withInitial(
-            () -> new PrintStream[] { newConsole(), newConsole() });
-
-    private static PrintStream newConsole() {
-        return new PrintStream(new OutputStream() {
-            @Override public void write(int b) { write(new byte[] {(byte) b}, 0, 1); }
+    /**
+     * Stage 0 (S0-m2): unbuffered thread-safe {@link PrintStream} writing straight through
+     * {@link #writeConsole}. Standard {@link PrintStream} buffers characters in an internal
+     * {@code BufferedWriter} whose write index is not reset when {@code writeConsole} throws
+     * {@link decaf.rt.Refused} (an {@code Error}, not {@code IOException}), which would leak the
+     * refused thread's bytes into the next writer's output. Every public write/print/format/append
+     * path here calls {@link #writeConsole} directly under {@code synchronized (this)} with zero
+     * intermediate character buffer.
+     */
+    private static final class ConsoleStream extends PrintStream {
+        private static final OutputStream SINK = new OutputStream() {
+            @Override public void write(int b) {
+                writeConsole(new String(new byte[] {(byte) b}, StandardCharsets.UTF_8));
+            }
             @Override public void write(byte[] bytes, int offset, int length) {
+                Objects.checkFromIndexSize(offset, length, bytes.length);
                 writeConsole(new String(bytes, offset, length, StandardCharsets.UTF_8));
             }
-        }, false, StandardCharsets.UTF_8);
+        };
+
+        ConsoleStream() {
+            super(SINK, false, StandardCharsets.UTF_8);
+        }
+
+        private synchronized void emit(String text) {
+            writeConsole(text);
+        }
+
+        @Override public void flush() {}
+        @Override public void close() {}
+
+        @Override public synchronized void write(int b) {
+            writeConsole(new String(new byte[] {(byte) b}, StandardCharsets.UTF_8));
+        }
+        @Override public synchronized void write(byte[] buf, int off, int len) {
+            Objects.checkFromIndexSize(off, len, buf.length);
+            writeConsole(new String(buf, off, len, StandardCharsets.UTF_8));
+        }
+        @Override public void writeBytes(byte[] buf) {
+            write(buf, 0, buf.length);
+        }
+
+        @Override public void print(boolean b) { emit(String.valueOf(b)); }
+        @Override public void print(char c) { emit(String.valueOf(c)); }
+        @Override public void print(int i) { emit(String.valueOf(i)); }
+        @Override public void print(long l) { emit(String.valueOf(l)); }
+        @Override public void print(float f) { emit(String.valueOf(f)); }
+        @Override public void print(double d) { emit(String.valueOf(d)); }
+        @Override public void print(char[] s) { emit(String.valueOf(s)); }
+        @Override public void print(String s) { emit(String.valueOf(s)); }
+        @Override public void print(Object obj) { emit(String.valueOf(obj)); }
+
+        @Override public void println() { emit(System.lineSeparator()); }
+        @Override public void println(boolean x) { emit(String.valueOf(x) + System.lineSeparator()); }
+        @Override public void println(char x) { emit(String.valueOf(x) + System.lineSeparator()); }
+        @Override public void println(int x) { emit(String.valueOf(x) + System.lineSeparator()); }
+        @Override public void println(long x) { emit(String.valueOf(x) + System.lineSeparator()); }
+        @Override public void println(float x) { emit(String.valueOf(x) + System.lineSeparator()); }
+        @Override public void println(double x) { emit(String.valueOf(x) + System.lineSeparator()); }
+        @Override public void println(char[] x) { emit(String.valueOf(x) + System.lineSeparator()); }
+        @Override public void println(String x) { emit(String.valueOf(x) + System.lineSeparator()); }
+        @Override public void println(Object x) { emit(String.valueOf(x) + System.lineSeparator()); }
+
+        @Override public PrintStream printf(String format, Object... args) {
+            return format(format, args);
+        }
+        @Override public PrintStream printf(java.util.Locale l, String format, Object... args) {
+            return format(l, format, args);
+        }
+        @Override public PrintStream format(String format, Object... args) {
+            emit(String.format(format, args));
+            return this;
+        }
+        @Override public PrintStream format(java.util.Locale l, String format, Object... args) {
+            emit(String.format(l, format, args));
+            return this;
+        }
+
+        @Override public PrintStream append(CharSequence csq) {
+            emit(String.valueOf(csq));
+            return this;
+        }
+        @Override public PrintStream append(CharSequence csq, int start, int end) {
+            CharSequence cs = csq == null ? "null" : csq;
+            emit(cs.subSequence(start, end).toString());
+            return this;
+        }
+        @Override public PrintStream append(char c) {
+            emit(String.valueOf(c));
+            return this;
+        }
     }
 
+    /** Stage 0: shared thread-safe unbuffered PrintStream pair. */
+    private static final PrintStream CONSOLE_OUT = new ConsoleStream();
+    private static final PrintStream CONSOLE_ERR = new ConsoleStream();
+
     public static PrintStream console(boolean error) {
-        return CONSOLES.get()[error ? 1 : 0];
+        return error ? CONSOLE_ERR : CONSOLE_OUT;
     }
     public static native int refusalCount();
     public static native String refusalAt(int index);
