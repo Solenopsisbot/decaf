@@ -1835,6 +1835,13 @@ public final class ModThreads {
             else super.completeExceptionally(result.failure);
         }
 
+        private Void helpSkipped(T ignored, Throwable failure) {
+            // A result is already visible. This losing completion only runs
+            // postComplete, without trying to claim a winner or observe an input.
+            if (task.externallyCompleted && isDone()) super.complete(null);
+            return null;
+        }
+
         private T relay(T value, Throwable failure) {
             dependent = null; // the private destination has already completed
             Result<T> prior = winner.compareAndExchange(null, new Result<>(value, failure, false));
@@ -1902,6 +1909,12 @@ public final class ModThreads {
         SupervisedFuture<T> visible = (SupervisedFuture<T>) link.<T>thenCompose(
                 target -> source.handle(target::relay));
         registerFutureTask(visible, task);
+        // JDK 25 pops the newest action first on direct completion. Register
+        // this one below the relay so retiring a skipped destination leaves
+        // a path for the input's postFire to drain visible siblings while
+        // the manual writer runs a callback. handle consumes a late failure
+        // without formatting it. A natural completion still relays iteratively.
+        source.handle(visible::helpSkipped);
         link.complete(visible);
         return visible;
     }

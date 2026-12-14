@@ -322,6 +322,81 @@ public final class ManualCompletion {
                 shape + "/" + kind + " formatted a late failure " + formatted + " times");
     }
 
+    // JDK 25 pops the newer callback first. Its nested upstream completion
+    // must drain the older reader even when the middle stage was skipped.
+    static <T> void siblings(String shape, boolean plain, CompletableFuture<Integer> input,
+            CompletableFuture<T> middle, T winner, Runnable command, AtomicInteger skipped) {
+        AtomicInteger reads = new AtomicInteger();
+        AtomicInteger callbacks = new AtomicInteger();
+        AtomicBoolean helped = new AtomicBoolean();
+        java.util.function.Function<T, Integer> read = v -> {
+            reads.incrementAndGet();
+            check(java.util.Objects.equals(v, winner), "reader saw wrong winner");
+            if (!plain) Boundary.logRaised("reader");
+            return v == null ? 1 : (Integer) v + 1;
+        };
+        CompletableFuture<Integer> reader = plain ? middle.thenApply(read)
+                : ModThreads.thenApplyForTest(middle, read, owner);
+        java.util.function.Consumer<T> callback = v -> {
+            callbacks.incrementAndGet();
+            check(java.util.Objects.equals(v, winner), "callback saw wrong winner");
+            check(!reader.isDone(), "reader ran before callback");
+            check(input.complete(7), "upstream lost");
+            // Joining here would deadlock on a broken relay. Sample before returning.
+            helped.set(reader.isDone());
+            if (!plain) Boundary.logRaised("callback");
+        };
+        CompletableFuture<Void> action = plain ? middle.thenAccept(callback)
+                : ModThreads.thenAcceptForTest(middle, callback, owner);
+        long c = Counted.total();
+        int r = Boundary.refusalCount();
+        check(middle.complete(winner), "manual winner lost");
+        command.run();
+        check(action.isDone() && reader.isDone(), "outer completion did not drain");
+        int expected = winner == null ? 1 : 100;
+        if (plain) {
+            action.join();
+            check(reader.join() == expected && java.util.Objects.equals(middle.join(), winner)
+                    && input.join() == 7, "plain result");
+        } else {
+            ModThreads.cfJoinForTest(action);
+            check(ModThreads.cfJoinForTest(reader) == expected
+                    && java.util.Objects.equals(ModThreads.cfJoinForTest(middle), winner), "result");
+            check(Counted.total() == c && Boundary.refusalCount() == r + 2
+                    && "callback".equals(Boundary.refusalAt(r))
+                    && "reader".equals(Boundary.refusalAt(r + 1)), "sibling effects");
+            check(ModThreads.isDoneForTest(input) && Counted.total() == c + 1,
+                    "manual completion granted input observation");
+            check(ModThreads.cfJoinForTest(input) == 7 && Counted.total() == c + 1
+                    && Boundary.refusalCount() == r + 2, "input effects");
+        }
+        check(skipped.get() == 0 && reads.get() == 1 && callbacks.get() == 1, "body counts");
+        check(helped.get(), shape + " upstream failed to drain reader");
+    }
+
+    static void skipped(String shape, boolean plain) {
+        AtomicReference<Runnable> held = new AtomicReference<>();
+        AtomicInteger calls = new AtomicInteger();
+        CompletableFuture<Integer> f = plain
+                ? CompletableFuture.supplyAsync(calls::incrementAndGet, held::set)
+                : ModThreads.supplyAsyncForTest(calls::incrementAndGet, held::set, owner);
+        if (shape.equals("apply")) {
+            var d = plain ? f.thenApply(v -> calls.incrementAndGet())
+                    : ModThreads.thenApplyForTest(f, v -> calls.incrementAndGet(), owner);
+            siblings(shape, plain, f, d, 99, held.get(), calls);
+        } else {
+            CompletableFuture<Void> d = switch (shape) {
+                case "accept" -> plain ? f.thenAccept(v -> calls.incrementAndGet())
+                        : ModThreads.thenAcceptForTest(f, v -> calls.incrementAndGet(), owner);
+                case "all" -> plain ? CompletableFuture.allOf(f) : ModThreads.allOfForTest(f);
+                case "pair" -> plain ? CompletableFuture.allOf(f, CompletableFuture.completedFuture(0))
+                        : ModThreads.allOfForTest(f, CompletableFuture.completedFuture(0));
+                default -> throw new AssertionError(shape);
+            };
+            siblings(shape, plain, f, d, null, held.get(), calls);
+        }
+    }
+
     static void pendingChain() {
         AtomicReference<Runnable> held = new AtomicReference<>();
         CompletableFuture<Integer> first = ModThreads.supplyAsyncForTest(
@@ -352,6 +427,7 @@ public final class ManualCompletion {
                 case "help" -> help(parts[1]);
                 case "format" -> formatting(parts[1], parts[2]);
                 case "chain" -> pendingChain();
+                case "plain", "skipped" -> skipped(parts[1], parts[0].equals("plain"));
                 default -> { return external(parts[0], parts[1], parts[2]); }
             }
             return scenario;
@@ -387,6 +463,10 @@ fn manual_completion_does_not_join_the_body_or_its_inputs() {
     }
     cases.push("help-supplier".into());
     cases.push("chain".into());
+    for shape in ["apply", "accept", "all", "pair"] {
+        cases.push(format!("plain-{shape}"));
+        cases.push(format!("skipped-{shape}"));
+    }
     let mut failures = Vec::new();
     for case in cases {
         let status = Command::new("timeout")
@@ -453,6 +533,9 @@ fn exercise(case: &str) {
                 "controls" => (true, 5, case),
                 "accessor" => (true, 1, case),
                 "chain" => (true, 1, case),
+                _ if case.starts_with("plain-") => (true, 0, case),
+                "skipped-all" | "skipped-pair" => (true, 3, case),
+                _ if case.starts_with("skipped-") => (true, 4, case),
                 "help-supplier" => (false, 3, case),
                 _ if case.starts_with("help-") => (true, 2, case),
                 _ if case.starts_with("format-all-") => (true, 0, case),
