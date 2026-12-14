@@ -412,6 +412,10 @@ public class ModClassLoader extends URLClassLoader {
         if (decaf.rt.sandbox.AsyncFiles.watched(name)) {
             sourceDigests.put(name, woven != bytes ? WOVEN : decaf.rt.sandbox.AsyncFiles.digest(bytes));
         }
+        // Re-review 2 B3: mod bytecode (woven included: a mixin's code lands in its target) that
+        // names a class of Decaf's runtime would resolve it parent-first. Refused by name.
+        String runtime = decaf.rt.sandbox.DecafNames.runtimeReference(woven);
+        if (runtime != null) throw Bridge.refuse(name.replace('.', '/') + " references Decaf's runtime class " + runtime);
         if (woven != bytes) {
             String internal = name.replace('.', '/');
             key += "\nmixin " + ClassInputs.digest(woven);

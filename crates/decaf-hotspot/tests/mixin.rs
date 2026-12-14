@@ -6189,7 +6189,10 @@ public class LogLibs {
 /// - `ClassLoader#loadClass`, its own loader's or the parent's;
 /// - `Lookup#findClass`;
 /// - `MethodType.fromMethodDescriptorString`;
-/// - `ClassDesc#resolveConstantDesc`.
+/// - `ClassDesc#resolveConstantDesc`;
+/// - the mod's own bytecode: a class constant, a cast or `instanceof`, an array type
+///   (`IdentRef`, compiled against a stub `decaf.rt.Bridge` the jar never holds), refused
+///   when the class is defined.
 /// A Decaf name is refused (Knot has no such class) and the service array's loader and
 /// resources are counted. JDK and mod names, arrays included, run as written.
 #[test]
@@ -6204,6 +6207,16 @@ fn class_identity_checks_read_the_element_class() {
         .unwrap();
     rt.compile(&[
         *stub,
+        // Compile-time only, like the service stub: the jar never holds it.
+        ("decaf/rt/Bridge.java", "package decaf.rt; public class Bridge {}"),
+        (
+            "demo/IdentRef.java",
+            "package demo; public class IdentRef { public static void run() { throw new AssertionError(\"OBSERVED found=\" + decaf.rt.Bridge.class); } }",
+        ),
+        (
+            "demo/IdentArr.java",
+            "package demo; public class IdentArr { public static void run() { Object o = new Object(); throw new AssertionError(\"OBSERVED arr=\" + (o instanceof decaf.rt.Bridge[][])); } }",
+        ),
         (
             "demo/IdT.java",
             "package demo; public class IdT { public static int v() { return 1; } }",
@@ -6294,12 +6307,22 @@ public class Ident {
     let entrypoints: serde_json::Map<String, Value> = stages
         .iter()
         .map(|s| (s.to_string(), json!([format!("demo.Ident::{s}")])))
+        .chain([
+            ("staticRef".to_string(), json!(["demo.IdentRef::run"])),
+            ("staticArray".to_string(), json!(["demo.IdentArr::run"])),
+        ])
         .collect();
     let jar = rt.jar(
         "identity.jar",
         json!({"schemaVersion":1,"id":"identity","version":"1","entrypoints":entrypoints,
             "mixins":["identity.mixins.json"]}),
-        &["demo/Ident", "demo/IdT", "demo/mixin/IdMixin"],
+        &[
+            "demo/Ident",
+            "demo/IdentRef",
+            "demo/IdentArr",
+            "demo/IdT",
+            "demo/mixin/IdMixin",
+        ],
         vec![(
             "identity.mixins.json",
             br#"{"required":true,"package":"demo.mixin","mixins":["IdMixin"]}"#.to_vec(),
@@ -6372,6 +6395,24 @@ public class Ident {
     ] {
         let report = rt.launch(&[&jar], stage, true, "");
         assert_eq!(report["verdict"], "refused", "{stage}: {report}");
+        assert!(
+            report["failed"].to_string().contains(refusal),
+            "{stage}: want {refusal:?} in {report}"
+        );
+        assert_eq!(observed(&report), "", "{stage}: {report}");
+    }
+    // The mod's own bytecode naming a Decaf class: its class is refused as it is defined.
+    for (stage, refusal) in [
+        (
+            "staticRef",
+            "demo/IdentRef references Decaf's runtime class decaf/rt/Bridge",
+        ),
+        (
+            "staticArray",
+            "demo/IdentArr references Decaf's runtime class [[Ldecaf/rt/Bridge;",
+        ),
+    ] {
+        let report = rt.launch(&[&jar], stage, true, "");
         assert!(
             report["failed"].to_string().contains(refusal),
             "{stage}: want {refusal:?} in {report}"

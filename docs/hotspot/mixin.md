@@ -542,7 +542,11 @@ name, arrays included:
 - `ClassLoader#loadClass` (a GUARD on every JDK loader class), on the mod's loader or the parent's;
 - `Lookup#findClass`;
 - `MethodType.fromMethodDescriptorString` and `ClassDesc`/`MethodTypeDesc#resolveConstantDesc`, which resolve every
-  class a descriptor names.
+  class a descriptor names;
+- the mod's own bytecode. A class entry (`ldc`, cast, `instanceof`, `new`, an array of any dimension, a catch type, a
+  supertype, an owner) or a method type constant that names a Decaf class refuses the class as it is defined
+  (`DecafNames.runtimeReference`, over the woven bytes, since a mixin's code lands in its target). Only a class whose
+  bytes contain `decaf/` is parsed. None of the settled pack's 88,005 classes do, nested jars included.
 
 `ModClassLoader.isShim` is deliberately not canonicalised. An array of a shim class has only the JVM's own members
 (`clone`, `length`), never host answers, so treating it as a shim would refuse `Item[]::clone`

@@ -73,6 +73,48 @@ public final class DecafNames {
         return false;
     }
 
+    private static final byte[] DECAF_SLASH = "decaf/".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+
+    /**
+     * Re-review 2 B3: the first class of Decaf's runtime that class file {@code bytes} names
+     * where the JVM would resolve it through the defining loader, or null. That covers a class
+     * entry ({@code ldc}, {@code checkcast}, {@code instanceof}, {@code new}, an array of any
+     * dimension, a catch type, a supertype, a member's owner) and a method type constant. Decaf's
+     * runtime is parent-first in the mod loader, so mod bytecode that names one would get Decaf's
+     * class, where Knot has none. The scan only parses a class whose bytes contain
+     * {@code decaf/}. None of the settled pack's 88,005 classes do, nested jars included.
+     */
+    public static String runtimeReference(byte[] bytes) {
+        if (!contains(bytes, DECAF_SLASH)) return null;
+        java.lang.classfile.ClassModel model;
+        try {
+            model = java.lang.classfile.ClassFile.of().parse(bytes);
+        } catch (IllegalArgumentException malformed) {
+            return null; // the define reports its ClassFormatError, as for any other class
+        }
+        for (var entry : model.constantPool()) {
+            if (entry instanceof java.lang.classfile.constantpool.ClassEntry c && isDecafName(c.asInternalName())) {
+                return c.asInternalName();
+            }
+            if (entry instanceof java.lang.classfile.constantpool.MethodTypeEntry m
+                    && descriptorNamesDecaf(m.descriptor().stringValue())) {
+                return m.descriptor().stringValue();
+            }
+        }
+        return null;
+    }
+
+    private static boolean contains(byte[] bytes, byte[] needle) {
+        outer:
+        for (int i = 0, last = bytes.length - needle.length; i <= last; i++) {
+            for (int j = 0; j < needle.length; j++) {
+                if (bytes[i + j] != needle[j]) continue outer;
+            }
+            return true;
+        }
+        return false;
+    }
+
     /** {@code name} with backslashes as slashes and its empty, {@code .} and {@code ..} segments resolved. */
     public static String normalized(String name) {
         java.util.ArrayDeque<String> segments = new java.util.ArrayDeque<>();
