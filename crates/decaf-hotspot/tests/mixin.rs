@@ -4340,21 +4340,22 @@ public class Libs {
         java.util.function.Supplier<com.google.common.cache.Cache<Object, Object>> build = builder::build;
         java.util.function.Supplier<com.google.gson.Gson> make = com.google.gson.Gson::new;
         var gson = make.get();
-        java.util.function.Function<Object, String> serialize = gson::toJson;
+        java.util.function.BiConsumer<Object, Appendable> serialize = gson::toJson;
+        StringBuilder output = new StringBuilder();
         build.get().put("k", "v");
         org.slf4j.MDC.put("caller", "intact");
         var pool = Executors.newSingleThreadExecutor();
         try {
             for (Runnable callback : java.util.List.<Runnable>of(
-                    () -> builder.build(), build::get, () -> gson.toJson(7), () -> serialize.apply(7),
+                    () -> builder.build(), build::get, () -> gson.toJson(1, output), () -> serialize.accept(2, output),
                     () -> org.slf4j.MDC.put("caller", "changed"), org.slf4j.MDC::clear)) {
-                try { pool.submit(callback).get(); }
-                catch (ExecutionException counted) { /* a counted result may refuse at return */ }
+                pool.submit(callback).get();
             }
         } finally {
             pool.shutdown();
         }
-        out("outside=" + serialize.apply(7) + "/" + build.get().size() + "/" + org.slf4j.MDC.get("caller"));
+        serialize.accept(7, output);
+        out("outside=" + output + "/" + build.get().size() + "/" + org.slf4j.MDC.get("caller"));
     }
     public static void inlineLibraryConstructor() {
         java.util.function.Supplier<com.google.gson.Gson> make = com.google.gson.Gson::new;
@@ -4501,17 +4502,25 @@ fn parent_library_calls_are_gated() {
     let report = rt.launch_with(&cwd, &[&jar], "inlineLibrary", &extra, "");
     assert_eq!(observed(&report), "outside=7/0/intact", "{report}");
     assert_eq!(report["unknown_host_call_count"], 6, "{report}");
-    for member in [
-        "com/google/common/cache/CacheBuilder#build",
-        "com/google/gson/Gson#toJson",
-        "org/slf4j/MDC#put",
-        "org/slf4j/MDC#clear",
-    ] {
-        assert!(
-            report["unknown_host_calls"].to_string().contains(member),
-            "{report}"
-        );
-    }
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([
+            [
+                "com/google/common/cache/CacheBuilder#build()Lcom/google/common/cache/Cache;",
+                2
+            ],
+            [
+                "com/google/gson/Gson#toJson(Ljava/lang/Object;Ljava/lang/Appendable;)V",
+                2
+            ],
+            ["org/slf4j/MDC#clear()V", 1],
+            [
+                "org/slf4j/MDC#put(Ljava/lang/String;Ljava/lang/String;)V",
+                1
+            ]
+        ]),
+        "{report}"
+    );
     for (stage, member) in [
         ("inlineLibraryConstructor", "com/google/gson/Gson#<init>()V"),
         (
