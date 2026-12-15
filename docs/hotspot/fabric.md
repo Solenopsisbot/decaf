@@ -36,13 +36,80 @@ default setting or explicit `true` stop at `LogManager.getContext(false)`.
 The full 198 hit Kiwi's filtered listing earlier in selection. Keep configured
 measurements separate from default results.
 
+## Running the settled 198 with explicit settings
+
+The configured server launch accepts all 198 pinned input jars. Fabric selects
+186 roots and skips the 12 client-only jars listed in the settlement.
+This is a **partial boot**. The default launch still stops at Kiwi's filtered
+directory listing during Mixin selection.
+
+Use the release HotSpot binary, Fabric facts, runtime classpath and verified mod
+directory from the [pack measurements](scale.md). The helper reads the committed
+[settled order](realpack-results/vanilla/settle.json) and checks each jar's size
+and SHA-512 before emitting any arguments. It works offline. Run from the
+repository root in Bash with `BIN`, `CP`, `FACTS` and `JARS_DIR` set.
+
+```bash
+set -e
+args_file=$(mktemp)
+trap 'rm -f "$args_file"' EXIT
+python3 crates/decaf-hotspot/scripts/realpack.py fabric-198-args \
+  --dir "$JARS_DIR" > "$args_file"
+mapfile -d '' -t pack < "$args_file"
+unshare -rn "$BIN" run --kind fabric --cp "$CP" --facts "$FACTS" \
+  --report-file boot.json "${pack[@]}"
+unshare -rn "$BIN" ticks --kind fabric --cp "$CP" --facts "$FACTS" \
+  --n 200 --report-file ticks.json "${pack[@]}"
+```
+
+The helper supplies three launch inputs. Each can also be passed directly.
+
+```bash
+--fabric-load-late com_electronwill_night-config_core,c2me-base,c2me-notickvd,distanthorizons \
+--fabric-config $'vmp.properties=use_async_logging=false\n' \
+--fabric-config $'c2me.toml=version = 3\n[vanillaWorldGenOptimizations.nativeAcceleration]\nenabled = false\n'
+```
+
+VMP uses synchronous logging and C2ME disables native acceleration. The order
+puts Iceberg's bundled NightConfig first and lets Kiwi check its directory
+before later plugins make file state unknown. Later listings still count and
+can refuse. The original 200-jar manifest includes Krypton and Just Enough
+Breeding, which were already outside the settled 198.
+
+`--fabric-load-late` models Fabric Loader 0.20.1's `fabric.debug.loadLate`
+property on the Fabric `run` and `ticks` CLI. Following resolution, each exact
+comma-separated mod ID moves to the end in turn. Case and whitespace matter.
+Aliases and unknown IDs have no effect on order. Nested mods move independently
+of their parents. The final mention of a repeated ID determines its position.
+When a selected jar matches, Decaf orders provider URLs by mod ID and applies
+the moves. With no jar match the existing roots-first classpath is preserved.
+MixinExtras remains parent-loaded and its config follows the requested order.
+The raw property is visible to plugins, participates in the rewrite cache key
+and appears as `fabric_load_late` in the report. Embedded launches keep their
+existing inputs.
+
+Check `booted`, `verdict` and `failed` together. In the tested launch,
+`booted: true` means the loader reached the main and server stages. Of 229
+entrypoint declarations, 113 succeeded and 116 failed. A separate
+`--kind preLaunch,main,server` probe recorded eight additional failures.
+Seven class declarations lack an invocation mapping, and the loader supplies
+MixinExtras outside the selected mod set. The client probe still refused
+during Mixin selection.
+
+The synthetic `ticks` harness recorded 114 successful entrypoints and 115
+failures. The extra success was ModernFix. In three runs of 200 ticks each,
+3,799 of 3,800 callbacks succeeded each time. The first server tick had one
+failed callback and five counted calls. Later ticks had none. These timings
+cover synthetic listener dispatch and collection only. They cannot establish
+live game MSPT.
+
 ## Loader contract
 
 The real Fabric Loader 0.20.1 selects every Fabric launch's mods ("The real resolver", below). Decaf does not choose among candidates, versions or aliases itself: it reads the jars Fabric selected, roots and nested, and refuses when its own reading of one differs from Fabric's (another id or version). The selected archives supply bytes, classes, resources, metadata and services to one host and one Java mod class loader. That loader finds a class or resource through a package index (`decaf.rt.JarIndex`) that returns `URLClassLoader`'s own answer in `URLClassPath`'s order, and after resolve the host keeps the linked classes' bytes rather than their parsed form ([scale.md](scale.md), scale-2).
 
 Nothing stands in for a mod Fabric did not select. The host answers `isModLoaded`, the mod list and the containers for the selected mods and the loader's builtins only (`java`, `minecraft`, `fabricloader`, its MixinExtras 0.5.5; `StdHost::with_real_fabric_selection`). Fabric API is a jar like any other: a mod that depends on it, or on one of its modules, needs the real jar in the launch, as on real Fabric. Selected nested mods contribute entrypoints in the same stage order as top-level mods. This intentionally differs from the interpreter's single-root probe, which links nested classes and runs their bootstrap injectors but invokes only root declarations. H8's boolean `nested_entrypoints` marks a launch whose requested stages include a selected nested declaration, including a declaration that later fails.
 
-The context loader prefers the parent for JDK, Decaf, Minecraft, loader and Fabric API packages, including `net.fabricmc.fabric.impl`, and for game libraries such as Gson, Guava and SLF4J. SLF4J is bound to the game's Log4j with Mojang's server configuration, or the launcher's client configuration on the client side, before the loader opens ([sandbox.md](sandbox.md), "Game logging"). A library the game does not ship, night-config among them, is child-first: a mod that bundles its own copy loads it, as Knot does, and a mod that bundles none still finds a copy on the host class path. Mod classes and their class resources share one identity throughout the selected set. Within a stage, entrypoints run in mod-id order, then declaration order: Fabric Loader 0.20.1's `ModResolver` sorts the selected mods by id and adds them in that order, with no shuffle outside a dev launch (`tests/oracle/RealpackOracle.java resolve` prints the real order). Until the real-pack loader round (2026-12-09) Decaf ran them dependency-first, which put a library's entrypoint before a dependent whose id sorts first. Each declaration owns a receiver. A typed lifecycle `FabricLoader.getEntrypoints` query and the later stage obtain the same object. Repeating a declaration creates a distinct slot. Explicit static methods need no receiver.
+The context loader prefers the parent for JDK, Decaf, Minecraft, loader and Fabric API packages, including `net.fabricmc.fabric.impl`, and for game libraries such as Gson, Guava and SLF4J. SLF4J is bound to the game's Log4j with Mojang's server configuration, or the launcher's client configuration on the client side, before the loader opens ([sandbox.md](sandbox.md), "Game logging"). A library the game does not ship, night-config among them, is child-first: a mod that bundles its own copy loads it, as Knot does, and a mod that bundles none still finds a copy on the host class path. Mod classes and their class resources share one identity throughout the selected set. By default, entrypoints within a stage run in mod-id order, then declaration order. Fabric Loader 0.20.1's `ModResolver` sorts the selected mods by id and adds them in that order, with no shuffle outside a dev launch (`tests/oracle/RealpackOracle.java resolve` prints the real order). Until the real-pack loader round (2026-12-09) Decaf ran them dependency-first, which put a library's entrypoint before a dependent whose id sorts first. Each declaration owns a receiver. A typed lifecycle `FabricLoader.getEntrypoints` query and the later stage obtain the same object. Repeating a declaration creates a distinct slot. Explicit static methods need no receiver.
 
 | Requested kind | Stages on the selected side |
 |---|---|

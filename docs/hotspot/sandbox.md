@@ -44,6 +44,24 @@ counted, and the interpreter counts `store`, so HotSpot counts it too. Setting
 launch's time), so it would trade one wrong answer for another. `storeToXML` writes no date and
 stays the JDK's own. The gates below take precedence over package defaults.
 
+### Caller names during Mixin plugin initialization
+
+Some logger constructors scan the current thread's trace solely to append the
+first caller's class name. `InitializerCaller` recognizes one exact private
+helper after weaving. It checks the loop, branches, exclusions and return
+value and requires the constructor to pass the result directly into
+`StringBuilder.append(String)`. A local store, a handler or an altered filter
+keeps the ordinary stack-trace policy.
+
+The rewrite also checks the live call site. Only plugin class loading on the
+dispatch thread qualifies. An entrypoint with a matching stage name cannot
+select this path. The helper, its own no-argument constructor and a different
+class's static initializer must be consecutive frames in the same mod loader.
+The guard checks for hidden frames and truncated or disabled traces. It returns
+only the class name, preserving the usual scheduling check for pending virtual
+file writes. All misses take the original counted path. This gives no permission
+to start a worker or to read a directory after file state becomes unknown.
+
 ### Thread text in formatters
 
 Thread text can expose the JVM's numeric thread ID. Rewritten formatting calls

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real ~200-mod Fabric pack for the H9 scale measurements (docs/hotspot/scale.md, "Real pack").
 
-Two modes:
+Modes:
 
   realpack.py resolve [--target 200] [--game 26.3] [--out realpack.manifest.json]
       Ask Modrinth's public API (api.modrinth.com) for the most-downloaded Fabric mods that have
@@ -15,6 +15,10 @@ Two modes:
       Download every manifest entry from cdn.modrinth.com (and nowhere else) into DIR and verify
       its sha512 and size. Reproducible: the manifest pins version ids and hashes. A file that is
       already present with the right hash is not downloaded again.
+
+  realpack.py fabric-198-args --dir DIR
+      Verify the settled server inputs offline. Emit NUL-separated arguments for
+      Decaf's configured Fabric run or ticks command, in the recorded root order.
 
 Nothing here talks to any Minecraft service; mod jars are never committed (the manifest is).
 The User-Agent is generic on purpose.
@@ -171,6 +175,30 @@ def fetch(args):
     sys.exit(1 if bad else 0)
 
 
+def fabric_198_args(args):
+    order = HERE.parents[2] / "docs/hotspot/realpack-results/vanilla/settle.json"
+    slugs = json.loads(order.read_bytes())["accepted"]
+    mods = {m["slug"]: m for m in json.loads(DEFAULT_MANIFEST.read_bytes())["mods"]}
+    excluded = {"krypton", "justenoughbreeding"}
+    if len(slugs) != 198 or len(set(slugs)) != 198 or set(slugs) != set(mods) - excluded:
+        raise SystemExit("unexpected 26.3 settled pack membership")
+    argv = [
+        "--fabric-load-late", "com_electronwill_night-config_core,c2me-base,c2me-notickvd,distanthorizons",
+        "--fabric-config", "vmp.properties=use_async_logging=false\n",
+        "--fabric-config", "c2me.toml=version = 3\n[vanillaWorldGenOptimizations.nativeAcceleration]\nenabled = false\n",
+    ]
+    directory = Path(args.dir).absolute()
+    for slug in slugs:
+        mod = mods[slug]
+        path = directory / mod["filename"]
+        if (not path.is_file() or path.stat().st_size != mod["size"]
+                or hashlib.sha512(path.read_bytes()).hexdigest() != mod["sha512"]):
+            raise SystemExit(f"missing or changed input for {slug}: {path}")
+        argv.append(str(path))
+    # Emit nothing on a failed pin check, even for the last root.
+    sys.stdout.buffer.write(("\0".join(argv) + "\0").encode())
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="mode", required=True)
@@ -181,8 +209,10 @@ def main():
     f = sub.add_parser("fetch")
     f.add_argument("--dir", required=True)
     f.add_argument("--manifest", default=str(DEFAULT_MANIFEST))
+    a = sub.add_parser("fabric-198-args")
+    a.add_argument("--dir", required=True)
     args = p.parse_args()
-    {"resolve": resolve, "fetch": fetch}[args.mode](args)
+    {"resolve": resolve, "fetch": fetch, "fabric-198-args": fabric_198_args}[args.mode](args)
 
 
 if __name__ == "__main__":
