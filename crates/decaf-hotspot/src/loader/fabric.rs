@@ -8,7 +8,6 @@ use horizon_native_java::{
 use jni::JNIEnv;
 use jni::objects::{JObject, JObjectArray, JValue};
 use serde_json::{Value, json};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 #[cfg(unix)]
@@ -97,6 +96,7 @@ pub struct Plan {
     /// H7: `decaf.rt.mixin.Weaving.open`'s config rows (`crate::mixin::config_rows`).
     mixin_rows: Vec<String>,
     config_key: Option<String>,
+    load_late: Option<String>,
     side: &'static str,
     query_entries: Vec<String>,
     pub slots: Vec<i32>,
@@ -135,6 +135,7 @@ impl Plan {
             plugin_counted: self.plugin_counted.to_vec(),
             mixin_rows: self.mixin_rows.to_vec(),
             config_key: self.config_key.clone(),
+            load_late: self.load_late.clone(),
             side: self.side,
             query_entries: self.query_entries.to_vec(),
             slots: self.slots.clone(),
@@ -230,10 +231,17 @@ impl Plan {
             JValue::Object(&declared),
         ];
         let digest;
+        let late;
         let suffix = if let Some(key) = &self.config_key {
             digest = env.new_string(key).map_err(|e| e.to_string())?;
             args.push(JValue::Object(&digest));
-            "Ljava/lang/String;"
+            if let Some(value) = &self.load_late {
+                late = env.new_string(value).map_err(|e| e.to_string())?;
+                args.push(JValue::Object(&late));
+                "Ljava/lang/String;Ljava/lang/String;"
+            } else {
+                "Ljava/lang/String;"
+            }
         } else {
             ""
         };
@@ -313,7 +321,7 @@ fn raise_open_file_limit() {
 /// the host already answers (the JVM loads `urls`, so that file is the one to read).
 fn real_metadata(
     mut host: StdHost,
-    providers: &[Cow<'_, NativeJar>],
+    providers: &[NativeJar],
     urls: &[String],
 ) -> Result<StdHost, Refusal> {
     use super::fabric_view::{MANIFEST, TOML_METADATA, real_entries_of_path};
@@ -429,7 +437,7 @@ fn parse_roots(paths: &[String]) -> Vec<Result<NativeJar, String>> {
 fn provider_has_class(
     name: &str,
     primary: &NativeJar,
-    providers: &[Cow<'_, NativeJar>],
+    providers: &[NativeJar],
     linked: &LinkedClassTable,
 ) -> bool {
     if primary.contains_class(name) {
@@ -883,7 +891,7 @@ fn nested_origin(nested: &super::real::Nested) -> Option<FabricExactOrigin> {
 /// (`FabricExactMod::jar`): a root jar's real path, a nested jar's private copy of Fabric's own
 /// extracted copy. `None` leaves the container's path members counted.
 fn exact_fabric_mods(
-    providers: &[Cow<'_, NativeJar>],
+    providers: &[NativeJar],
     origins: &[Option<FabricExactOrigin>],
     jars: &[Option<FabricExactJar>],
 ) -> BTreeMap<String, FabricExactMod> {
@@ -967,11 +975,13 @@ fn resolve(
     drop(parsed);
     steps.mark("parse");
     let (root_paths, root_jars): (Vec<_>, Vec<_>) = roots.into_iter().unzip();
-    let primary = root_jars.first().ok_or("no Fabric mod for this side")?;
+    if root_jars.is_empty() {
+        return Err("no Fabric mod for this side".into());
+    }
     let archives_dir = archives.create()?;
     let mut urls: Vec<String> = root_paths.iter().map(|s| s.to_string()).collect();
     let mut origins = urls.clone();
-    let mut providers: Vec<_> = root_jars.iter().map(Cow::Borrowed).collect();
+    let mut providers = root_jars;
     // hotspot-modmeta: where Fabric Loader 0.20.1 says each container came from, for the ones
     // Decaf can place exactly (`exact_fabric_mods`). Indexed like `providers`.
     // realpack-r7/r8: the jar Fabric opens as each one's root (`ModContainerImpl.obtainRootPath`
@@ -987,7 +997,7 @@ fn resolve(
         let (file, jar) = parsed?;
         urls.push(file.to_string_lossy().into_owned());
         origins.push(nested.origin.clone());
-        providers.push(Cow::Owned(jar));
+        providers.push(jar);
         exact_origins.push(nested_origin(nested));
         // realpack-r8: a nested jar's root is a zip file system over Fabric's extracted copy,
         // `<gameDir>/.fabric/processedMods/<getDefaultFileName()>`. `RealResolver` extracted
@@ -1050,6 +1060,49 @@ fn resolve(
     drop(selection);
     drop_colliding_nested(&mut exact_jars, root_paths.len());
     steps.mark("nested");
+    // Loader 0.20.1 applies fabric.debug.loadLate after resolution and before freeze.
+    // A nested provider moves independently of its origin. Keep each URL, owner set
+    // and container together. The default launch retains its original class path.
+    let late = config
+        .load_late
+        .as_deref()
+        .map(horizon_native_java::fabric_load_late_rank);
+    let mut nested: Vec<bool> = (0..providers.len())
+        .map(|i| i >= root_paths.len())
+        .collect();
+    let moved = late.as_ref().filter(|rank| {
+        providers.iter().any(|jar| {
+            jar.fabric_id
+                .as_deref()
+                .is_some_and(|id| rank.contains_key(id))
+        })
+    });
+    if let Some(rank) = moved {
+        let mut order: Vec<usize> = (0..providers.len()).collect();
+        order.sort_by_key(|&i| {
+            let id = providers[i].fabric_id.as_deref().unwrap_or_default();
+            (rank.get(id).copied(), id)
+        });
+        let mut destination = vec![0; order.len()];
+        for (i, old) in order.into_iter().enumerate() {
+            destination[old] = i;
+        }
+        for i in 0..destination.len() {
+            while destination[i] != i {
+                let j = destination[i];
+                providers.swap(i, j);
+                urls.swap(i, j);
+                origins.swap(i, j);
+                exact_origins.swap(i, j);
+                exact_jars.swap(i, j);
+                jar_owner_mods.swap(i, j);
+                nested.swap(i, j);
+                destination.swap(i, j);
+            }
+        }
+    }
+    config.configure_plugins(providers.iter_mut());
+    let primary = &providers[0];
     let mut nodes = providers
         .iter()
         .enumerate()
@@ -1062,7 +1115,9 @@ fn resolve(
     // ModResolver sorts selected providers by id; entrypoints run in this order (below). The
     // dependency plan uses it as its tie break. A universal archive contributes only its
     // Fabric identity.
-    nodes.sort_by(|(_, a), (_, b)| a.fabric_id.cmp(&b.fabric_id));
+    if moved.is_none() {
+        nodes.sort_by(|(_, a), (_, b)| a.fabric_id.cmp(&b.fabric_id));
+    }
     // The plan orders the load decisions (dependencies first). Fabric has already checked the
     // set's dependencies, so only an id or alias two selected mods share is an error here.
     let graph = dependencies::plan(
@@ -1101,35 +1156,54 @@ fn resolve(
     // every selected mod, in mod order, and fails on an adapter name it has no adapter for: its
     // own `default` or a key of a selected mod's `languageAdapters`. The name is the one the
     // metadata spells: a declaration without `adapter` is `default`, an explicit `""` is `""`.
-    if let Some(reason) = missing_adapter(nodes.iter().map(|(i, _)| providers[*i].as_ref())) {
+    if let Some(reason) = missing_adapter(nodes.iter().map(|(i, _)| &providers[*i])) {
         return Err(Refusal::at("setup", reason));
     }
-    // H7: Fabric adds configs in `getModsInternal()` order, which is mod-id order here. Read
+    // H7: Fabric adds configs in `getModsInternal()` order, including any loadLate moves. Read
     // before any mod code runs (seed, config plugins): a `depends` or `breaks` range on either
     // MixinExtras id that leaves the builtin copy out is a resolver answer, so it refuses here,
     // at resolve; a `fabric.mod.json` the reader cannot take refuses at load as before.
-    let mixin_rows = crate::mixin::config_rows(&urls, nodes.iter().map(|(i, _)| *i), client)
+    let mut mixin_rows = crate::mixin::config_rows(&urls, nodes.iter().map(|(i, _)| *i), client)
         .map_err(|e| match e {
             crate::mixin::RowsError::MixinExtras(reason) => Refusal::at("resolve", reason),
             crate::mixin::RowsError::Metadata(reason) => Refusal::at("load", reason),
         })?;
+    // MixinExtras comes from the loader, outside providers. Mark its exact place
+    // among the reordered rows, even if none of the late ids declares a config.
+    if let Some(rank) = &late
+        && !mixin_rows.is_empty()
+    {
+        let key = |id: &str| rank.get(id).copied();
+        let at = mixin_rows
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take_while(|row| (key(&row[0]), row[0].as_str()) < (key("mixinextras"), "mixinextras"))
+            .count()
+            * 4;
+        mixin_rows.splice(
+            at..at,
+            ["mixinextras", "mixinextras.init.mixins.json", "10000", "-1"].map(String::from),
+        );
+    }
     steps.mark("mixin_rows");
     let links: Vec<_> = providers
         .iter()
         .enumerate()
         .skip(1)
-        .map(|(i, jar)| (origins[i].as_str(), jar.as_ref(), i >= root_jars.len()))
+        .map(|(i, jar)| (origins[i].as_str(), jar, nested[i]))
         .collect();
     // The host answers the mod set Fabric selected and its builtins, and nothing else as
     // loaded: no Fabric API stand-in (`StdHost::with_real_fabric_selection`).
+    let mut seed = StdHost::with_counted_history()
+        .with_environment_type(side)
+        .with_real_fabric_selection()
+        .with_neoforge_game_classes(false);
+    if let Some(raw) = &config.load_late {
+        seed.set_fabric_load_late(raw);
+    }
     let host = primary
-        .seed_selected_fabric(
-            StdHost::with_counted_history()
-                .with_environment_type(side)
-                .with_real_fabric_selection()
-                .with_neoforge_game_classes(false),
-            &links,
-        )
+        .seed_selected_fabric_with_origin(seed, nested[0].then_some(origins[0].as_str()), &links)
         .map_err(|e| Refusal::at("seed", e))?;
     // Review of r5 (B5): a dual-loader jar's model is its Fabric view, and hnj answers the
     // interpreter's resource reads from the models. The real bytes of what a view rewrote go in
@@ -1156,7 +1230,7 @@ fn resolve(
     let mut plugin_counted = BTreeSet::new();
     let mut query_entries = Vec::new();
     let mut slots_by_stage = BTreeMap::new();
-    // FabricLoader.getEntrypoints exposes providers in mod-id order.
+    // FabricLoader.getEntrypoints exposes providers in loader order.
     for (i, _) in &nodes {
         let provider = &providers[*i];
         for (kind, declared) in &provider.fabric_entrypoints {
@@ -1257,7 +1331,7 @@ fn resolve(
     let mut nested_entrypoints = false;
     let mut slots = Vec::new();
     // Real pack: Fabric Loader 0.20.1 runs a stage's entrypoints in `getModsInternal()`
-    // order, which is `ModResolver`'s mod-id order (no shuffle outside a dev launch), then
+    // order, including explicit loadLate moves, then
     // declaration order within a mod: not dependency-first. `RealpackOracle resolve` against
     // the real loader prints that order (WorldEdit with Fabric API: fabric-events-interaction,
     // fabric-lifecycle-events, fabric-networking's two, worldedit, worldeditcui); `nodes` is
@@ -1266,7 +1340,7 @@ fn resolve(
         for node in 0..nodes.len() {
             let provider = &providers[nodes[node].0];
             let entries = provider.discover_entrypoints_on(stage, side);
-            nested_entrypoints |= nodes[node].0 >= root_jars.len() && !entries.is_empty();
+            nested_entrypoints |= nested[nodes[node].0] && !entries.is_empty();
             slots.extend(
                 (0..entries.len()).map(|ordinal| slots_by_stage[&(nodes[node].0, stage, ordinal)]),
             );
@@ -1281,7 +1355,7 @@ fn resolve(
         &mut [BootstrapUnit {
             runner: primary,
             host: &mut host,
-            sources: providers.iter().map(|p| p.as_ref()).collect(),
+            sources: providers.iter().collect(),
         }],
         &ExecutionBudget::UNBOUNDED,
     );
@@ -1326,7 +1400,7 @@ fn resolve(
         }
     }
     counted_classes.retain(|name| !refused_classes.contains(name));
-    // H7: Fabric adds configs in `getModsInternal()` order, which is mod-id order here.
+    // H7: Fabric adds configs in `getModsInternal()` order, including any loadLate moves.
     steps.mark("state_and_rows");
     // Scale-2 (docs/hotspot/scale.md): the interpreter's work over the whole pack is done; from
     // here the JVM runs mod code, and the host's linked classes serve only what H4's models
@@ -1336,7 +1410,7 @@ fn resolve(
     let dormant = host.make_linked_classes_dormant();
     // lazyparse: the root jar outlives resolve (the bridge keeps it). A class of it that
     // resolve parsed again goes back to its summary and bytes, like the linked classes.
-    let mut root = root_jars.into_iter().next().unwrap();
+    let mut root = providers.swap_remove(0);
     root.make_classes_dormant();
     steps.mark("dormant");
     Ok((
@@ -1354,6 +1428,7 @@ fn resolve(
             plugin_counted: plugin_counted.into_iter().collect(),
             mixin_rows,
             config_key: config.cache_key(),
+            load_late: config.load_late.clone(),
             side: if client { "CLIENT" } else { "SERVER" },
             query_entries,
             slots,
@@ -1592,7 +1667,7 @@ mod tests {
             jar("dup"),
             jar("dup"),
         ];
-        let providers: Vec<Cow<'_, NativeJar>> = jars.iter().map(Cow::Borrowed).collect();
+        let providers = jars;
         let nested = |parent: &str| FabricExactOrigin::Nested {
             parent: parent.to_owned(),
             entry: Some("META-INF/jars/x.jar".to_owned()),

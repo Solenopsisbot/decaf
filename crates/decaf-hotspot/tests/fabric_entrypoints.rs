@@ -134,6 +134,16 @@ fn runtime(work: &Work) -> Runtime {
 
 /// One `decaf-hotspot run`; `census` selects the `--facts-json` report.
 fn launch(rt: &Runtime, jars: &[&Path], stage: &str, census: bool) -> Value {
+    launch_with_args(rt, jars, stage, census, &[])
+}
+
+fn launch_with_args(
+    rt: &Runtime,
+    jars: &[&Path],
+    stage: &str,
+    census: bool,
+    args: &[&str],
+) -> Value {
     let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
     command
         .env("TMPDIR", &rt.tmp)
@@ -142,6 +152,7 @@ fn launch(rt: &Runtime, jars: &[&Path], stage: &str, census: bool) -> Value {
         .arg("--facts")
         .arg(&rt.facts)
         .env("DECAF_SPIKE_FACTS", "1")
+        .args(args)
         .args(jars);
     if census {
         command.arg("--facts-json");
@@ -170,6 +181,100 @@ fn phase<'a>(report: &'a Value, stage: &str) -> &'a Value {
         .iter()
         .find(|p| p["stage"] == stage)
         .unwrap_or_else(|| panic!("no {stage} phase: {report}"))
+}
+
+/// The stage and the loader query must agree, including the nested provider. A repeated
+/// id moves again, whereas a provided alias, wrong case and leading space never match.
+#[test]
+fn fabric_load_late_orders_entrypoints_and_queries() {
+    let work = work("load-late");
+    let rt = runtime(&work);
+    let source = write(
+        &work.0.join("Order.java"),
+        r#"import net.fabricmc.api.DedicatedServerModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
+public class Order {
+    static String order = "";
+    static void add(DedicatedServerModInitializer self, String id) {
+        var queried = FabricLoader.getInstance().getEntrypoints("server", DedicatedServerModInitializer.class);
+        if (queried.size() != 3 || queried.get(order.length()) != self)
+            throw new AssertionError("query disagrees at " + id);
+        order += id;
+    }
+    public static class A implements DedicatedServerModInitializer {
+        public void onInitializeServer() { add(this, "a"); }
+    }
+    public static class B implements DedicatedServerModInitializer {
+        public void onInitializeServer() { add(this, "b"); }
+    }
+    public static class Z implements DedicatedServerModInitializer {
+        public void onInitializeServer() { add(this, "z"); }
+    }
+    public static void normal() { if (!order.equals("abz")) throw new AssertionError(order); }
+    public static void check() {
+        throw new AssertionError("OBSERVED " + order + "/" + System.getProperty("fabric.debug.loadLate") + "/");
+    }
+}"#,
+    );
+    javac(
+        &["-cp", rt.classes.to_str().unwrap()],
+        &[source],
+        &rt.fixture,
+    );
+    let file = |name: &'static str| (name, class(&rt.fixture, name));
+    let beta = jar(
+        json!({"schemaVersion":1,"id":"beta","version":"1","provides":["alias"],
+               "entrypoints":{"server":["Order$B"]}}),
+        vec![file("Order$B.class")],
+    );
+    let zeta = work.0.join("zeta.jar");
+    let root = jar(
+        json!({"schemaVersion":1,"id":"zeta","version":"1","jars":[{"file":"beta.jar"}],
+               "depends":{"beta":"*"},"entrypoints":{"server":["Order$Z"],
+               "normal":["Order::normal"],"check":["Order::check"]}}),
+        vec![
+            file("Order.class"),
+            file("Order$Z.class"),
+            ("beta.jar", beta),
+        ],
+    );
+    fs::write(&zeta, root).unwrap();
+    let alpha = work.0.join("alpha.jar");
+    fs::write(
+        &alpha,
+        jar(
+            json!({"schemaVersion":1,"id":"alpha","version":"1","depends":{"zeta":"*"},
+               "entrypoints":{"server":["Order$A"]}}),
+            vec![file("Order$A.class")],
+        ),
+    )
+    .unwrap();
+    let jars: &[&Path] = &[&zeta, &alpha];
+    let normal = launch(&rt, jars, "server,normal", false);
+    assert_eq!(normal["verdict"], "ran-clean", "{normal}");
+    for (value, expected) in [
+        ("alpha", "bza"),
+        ("alpha,beta", "zab"),
+        ("alpha,beta,alpha,ZETA, zeta,alias,,missing,", "zba"),
+    ] {
+        let report = launch_with_args(
+            &rt,
+            jars,
+            "server,check",
+            false,
+            &["--fabric-load-late", value],
+        );
+        assert_eq!(report["unknown_host_call_count"], 0, "{report}");
+        let failures = report["failed"].as_array().unwrap();
+        assert_eq!(failures.len(), 1, "{report}");
+        assert!(
+            failures[0]
+                .as_str()
+                .unwrap()
+                .contains(&format!("OBSERVED {expected}/{value}/")),
+            "{report}"
+        );
+    }
 }
 
 #[test]

@@ -124,10 +124,16 @@ final class Configs {
             Map<String, String> owner = new LinkedHashMap<>();
             URL extras = loader.getResource(MIXINEXTRAS_CONFIG);
             boolean extrasAdded = extras == null;
+            // With an explicit loadLate launch the resolver sends the exact insertion
+            // point, including when MixinExtras itself was moved.
+            boolean explicit = false;
+            for (int i = 0; i + 3 < rows.length; i += 4) {
+                if (MIXINEXTRAS_ID.equals(rows[i])) explicit = true;
+            }
             for (int i = 0; i + 3 < rows.length; i += 4) {
                 String modId = rows[i], path = rows[i + 1];
                 // Fabric adds the builtin MixinExtras mod's config at its place in mod-id order.
-                if (!extrasAdded && modId.compareTo(MIXINEXTRAS_ID) > 0) {
+                if (!extrasAdded && (explicit ? modId.equals(MIXINEXTRAS_ID) : modId.compareTo(MIXINEXTRAS_ID) > 0)) {
                     addExtras(owner, extras);
                     extrasAdded = true;
                 }

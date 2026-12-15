@@ -114,8 +114,8 @@ public abstract class BMixin {
   private static int rd() { return 13; } }
 ";
 
-/// A config plugin answering `shouldApplyMixin` with `answer` for every mixin.
-fn plugin(answer: bool) -> String {
+/// A config plugin evaluating `answer` in `shouldApplyMixin` for every mixin.
+fn plugin(answer: impl std::fmt::Display) -> String {
     format!(
         "package demo.mx;
 import java.util.List;
@@ -434,5 +434,47 @@ fn r20_config_plugin_decides_the_mixin_target() {
         };
         assert_eq!(mixin_counts(&host), expected, "plugin answers {answer}");
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A plugin can veto an otherwise invalid required mixin before target validation.
+/// The decision is cached on both sides and recomputed after the primary jar is rehomed.
+#[test]
+fn isolated_plugin_planning_uses_launch_property_and_virtual_config() {
+    let root = scratch("plugin-launch");
+    let source = plugin(
+        r#"!("za,, z".equals(System.getProperty("fabric.debug.loadLate"))
+            && new java.io.File("/horizon/game/config/demo.conf").isFile())"#,
+    );
+    let invalid = T_MIXIN.replace("class TMixin {", "class TMixin { public static int bad;");
+    let (original, _) = mod_a(
+        &root,
+        "launch",
+        &[("TMixin", &invalid)],
+        true,
+        Some(&source),
+    );
+    let check = |jar: &NativeJar, applies: bool| {
+        for side in [MixinSide::Server, MixinSide::Client] {
+            let failed = jar.failed_required_targets(side);
+            assert_eq!(failed.contains_key("demo/T"), applies);
+            assert_eq!(
+                jar.cached_config_plugins(side).verdict(
+                    "za.mixins.json",
+                    "demo/mx/TMixin",
+                    "demo/T"
+                ),
+                Some(applies)
+            );
+        }
+    };
+    check(&original, true);
+    let mut configured = original.clone();
+    let files = BTreeMap::from([("demo.conf".to_owned(), "on".to_owned())]);
+    NativeJar::configure_fabric_plugins(std::iter::once(&mut configured), Some("za,, z"), &files);
+    check(&configured, false);
+    rehome_after_resolve(&mut configured, &mut StdHost::new());
+    check(&configured, false);
+    check(&original, true);
     let _ = std::fs::remove_dir_all(&root);
 }

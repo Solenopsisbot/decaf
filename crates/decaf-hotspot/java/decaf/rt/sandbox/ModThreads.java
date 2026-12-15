@@ -238,11 +238,11 @@ public final class ModThreads {
     };
 
     private static final StackWalker STACK = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
-    private record Dispatch(Origin origin, long depth) {
+    private record Dispatch(Origin origin, long depth, boolean pluginLoad) {
         // Skip capture and its caller (push... or TaskFrame.<init>). The remaining frames
         // include the boundary containing the callback, Class.forName or task body.
-        static Dispatch capture(Origin origin) {
-            return new Dispatch(origin, PLUGIN_CLASS_MODS.isEmpty() ? 0 : STACK.walk(s -> s.skip(2).count()));
+        static Dispatch capture(Origin origin, boolean pluginLoad) {
+            return new Dispatch(origin, PLUGIN_CLASS_MODS.isEmpty() ? 0 : STACK.walk(s -> s.skip(2).count()), pluginLoad);
         }
     }
     private static final ThreadLocal<Deque<Dispatch>> DISPATCH_CONTEXT =
@@ -336,7 +336,7 @@ public final class ModThreads {
         final Dispatch dispatch;
 
         TaskFrame(long sessionId, long taskId, Origin origin) {
-            this.dispatch = Dispatch.capture(origin);
+            this.dispatch = Dispatch.capture(origin, false);
             this.sessionId = sessionId;
             this.taskId = taskId;
             this.origin = origin;
@@ -771,13 +771,13 @@ public final class ModThreads {
     /** Push a dispatch-context origin onto the current thread (entrypoints, Mixin plugin load/callbacks). */
     public static void pushDispatchOrigin(Collection<String> modIds, String stage) {
         DISPATCH_CONTEXT.get().push(Dispatch.capture(new Origin(
-                modIds == null ? Set.of() : new TreeSet<>(modIds), stage)));
+                modIds == null ? Set.of() : new TreeSet<>(modIds), stage), false));
     }
 
     /** Convenience overload for single-mod dispatch contexts (entrypoints). */
     public static void pushDispatchOrigin(String modId, String stage) {
         DISPATCH_CONTEXT.get().push(Dispatch.capture(new Origin(
-                (modId == null || modId.isEmpty()) ? Set.of() : Set.of(modId), stage)));
+                (modId == null || modId.isEmpty()) ? Set.of() : Set.of(modId), stage), false));
     }
 
     /**
@@ -787,7 +787,7 @@ public final class ModThreads {
     public static boolean pushPluginOrigin(Class<?> concrete, String callbackName) {
         Set<String> mods = pluginModsFor(concrete.getClassLoader(), concrete.getName());
         if (mods.isEmpty()) return false;
-        DISPATCH_CONTEXT.get().push(Dispatch.capture(new Origin(mods, "mixin-plugin:" + callbackName)));
+        DISPATCH_CONTEXT.get().push(Dispatch.capture(new Origin(mods, "mixin-plugin:" + callbackName), false));
         return true;
     }
 
@@ -800,6 +800,12 @@ public final class ModThreads {
         if (!stack.isEmpty()) {
             stack.pop();
         }
+    }
+
+    private static void pushPluginLoad(Set<String> mods) {
+        // An arbitrary entrypoint can have this same stage name. Only this call
+        // from loadPluginClass identifies a Mixin plugin initialization.
+        DISPATCH_CONTEXT.get().push(Dispatch.capture(new Origin(mods, "mixin-plugin:<clinit>"), true));
     }
 
     /**
@@ -816,7 +822,7 @@ public final class ModThreads {
         Set<String> pluginMods = pluginModsFor(loader, binaryName);
         boolean pushed = !pluginMods.isEmpty();
         if (pushed) {
-            pushDispatchOrigin(pluginMods, "mixin-plugin:<clinit>");
+            pushPluginLoad(pluginMods);
         }
         try {
             return Class.forName(binaryName, initialize, loader);
@@ -861,6 +867,49 @@ public final class ModThreads {
                 if (!roots.isEmpty()) return roots;
             }
             return Set.of();
+        });
+    }
+
+    private static final StackWalker INITIALIZER_FRAMES = StackWalker.getInstance(Set.of(
+            StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_HIDDEN_FRAMES));
+
+    /**
+     * Called only by the injected guard in {@link InitializerCaller}. The ordinary trace
+     * starts at Thread.getStackTrace, skips two frames of the same class and stops at
+     * the allocating initializer. Include even hidden and reflective frames in this
+     * proof so an indirect invocation between those three frames always misses.
+     */
+    public static String initializerCaller(Thread receiver) {
+        Dispatch dispatch = DISPATCH_CONTEXT.get().peek();
+        if (receiver != Thread.currentThread() || receiver != dispatchThread || receiver.getClass() != Thread.class
+                || InlineExecutor.inTask() || !JAVA_TASK_WINDOWS.get().isEmpty() || dispatch == null
+                || !dispatch.pluginLoad() || new Throwable().getStackTrace().length < 4) return null;
+        return INITIALIZER_FRAMES.walk(stream -> {
+            var frames = stream.skip(1).limit(3).toList();
+            if (frames.size() != 3) return null;
+            var helper = frames.get(0);
+            var ctor = frames.get(1);
+            var init = frames.get(2);
+            Class<?> self = helper.getDeclaringClass();
+            Class<?> caller = init.getDeclaringClass();
+            if (self.isHidden() || caller.isHidden() || caller == self
+                    || !(self.getClassLoader() instanceof ModClassLoader loader)
+                    || loader != pluginLoader.get() || caller.getClassLoader() != loader
+                    || !helper.getDescriptor().equals("()Ljava/lang/String;")
+                    || helper.getMethodName().startsWith(Rewrite.FORWARDER_PREFIX)
+                    || ctor.getDeclaringClass() != self || !ctor.getMethodName().equals("<init>")
+                    || !ctor.getDescriptor().equals("()V") || !init.getMethodName().equals("<clinit>")
+                    || !init.getDescriptor().equals("()V")) return null;
+            for (Class<?> type : new Class<?>[] {self, caller}) {
+                String name = type.getName();
+                if (name.startsWith("decaf.") || name.startsWith("java.") || loader.isShim(name.replace('.', '/'))) {
+                    return null;
+                }
+            }
+            // Preserve the boundary's scheduling point. A queued NightConfig write
+            // remains deferred while this initializer is on the stack.
+            if (AsyncFiles.any()) AsyncFiles.drainIfFree();
+            return caller.getName();
         });
     }
 

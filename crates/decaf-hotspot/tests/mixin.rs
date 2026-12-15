@@ -280,7 +280,7 @@ impl Runtime {
         stage: &str,
         parent: &[&Path],
         opts: &str,
-        config: &[&str],
+        args: &[&str],
     ) -> (Value, String, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
             .current_dir(cwd)
@@ -291,7 +291,7 @@ impl Runtime {
             .arg("--facts")
             .arg(&self.facts)
             .env("DECAF_SPIKE_FACTS", "1")
-            .args(config.iter().flat_map(|file| ["--fabric-config", *file]))
+            .args(args)
             .args(jars)
             .output()
             .unwrap();
@@ -844,7 +844,7 @@ public class KeepMixin { /** @author d @reason t */ @Overwrite public static int
             "main",
             &parent,
             opts,
-            &[&format!("options.properties={setting}")],
+            &["--fabric-config", &format!("options.properties={setting}")],
         );
         assert_eq!(observed(&report), format!("{setting}/modified"), "{report}");
         assert_eq!(report["fabric_config"][0]["name"], "options.properties");
@@ -1646,6 +1646,253 @@ public class FailPlugin implements IMixinConfigPlugin {
     assert!(!failed.contains("entrypoint ran"), "{report}");
 }
 
+/// The constructor consumes a private caller scan immediately. Initializing Channel
+/// recursively uses the same builder for two more classes before Base finishes.
+const CALLER_SCAN_PLUGIN: &str = r#"package demo;
+import java.util.*;
+import java.util.concurrent.*;
+import org.apache.logging.log4j.*;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.*;
+
+class Builder {
+    int limit = -1;
+    final String name;
+    Builder() {
+        name = new StringBuilder().append("Case-").append(select()).toString();
+    }
+    private static String select() {
+        StackTraceElement[] trace = Thread.currentThread().getStackTrace();
+        String result = "??";
+        for (int i = 1; i < trace.length; i++) {
+            StackTraceElement frame = trace[i];
+            if (!frame.getClassName().equals(Builder.class.getName())
+                    && frame.getClassName().indexOf("java.lang.Thread") != 0) {
+                result = frame.getClassName();
+                break;
+            }
+        }
+        return result;
+    }
+    Channel build() { return new Channel(name); }
+}
+class Channel {
+    static final ThreadPoolExecutor pool = Pools.make();
+    static final Logger local = LogManager.getLogger();
+    // SUBMIT
+    final Logger logger;
+    Channel(String name) { logger = LogManager.getLogger("Case-" + name); }
+    void check(Class<?> owner) {
+        String expected = "Case-Case-" + owner.getName();
+        if (!expected.equals(logger.getName()) || logger != LogManager.getLogger(expected))
+            throw new AssertionError("wrong logger for " + expected);
+    }
+}
+class Pools {
+    static final Channel channel = new Builder().build();
+    static ThreadPoolExecutor make() {
+        return new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+                new LinkedBlockingQueue<>(), new Factory());
+    }
+}
+class Factory implements ThreadFactory {
+    static final Channel channel = new Builder().build();
+    public Thread newThread(Runnable r) { throw new AssertionError("factory called"); }
+}
+class Base {
+    static final Channel first = new Builder().build();
+    static Channel indirect() { return new Builder().build(); }
+}
+public class Entry extends Base implements IMixinConfigPlugin {
+    static final Channel second = new Builder().build();
+    public void onLoad(String mixinPackage) {
+        first.check(Base.class);
+        Pools.channel.check(Pools.class);
+        Factory.channel.check(Factory.class);
+        second.check(Entry.class);
+        if (!Channel.local.getName().equals(Channel.class.getName()))
+            throw new AssertionError("wrong no-argument logger");
+        Main.checked = true;
+    }
+    public String getRefMapperConfig() { return null; }
+    public boolean shouldApplyMixin(String target, String mixin) { return true; }
+    public void acceptTargets(Set<String> mine, Set<String> others) {}
+    public List<String> getMixins() { return null; }
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
+}"#;
+
+#[test]
+fn caller_scan_in_config_plugin_initializers() {
+    let work = work("caller-scan");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let dir = rt.libs[0].parent().unwrap();
+    let logging = [
+        "log4j-api-2.26.0.jar",
+        "log4j-core-2.26.0.jar",
+        "log4j-slf4j2-impl-2.26.0.jar",
+        "slf4j-api-2.0.17.jar",
+    ]
+    .map(|file| dir.join(file));
+    if logging.iter().any(|p| !p.is_file()) {
+        let note = "caller scan test skipped: missing logging jars (scripts/fetch_logging.sh)";
+        assert!(std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(), "{note}");
+        eprintln!("{note}");
+        return;
+    }
+    let later = plugin(
+        r#"
+        if (!Main.checked) return;
+        if (new java.io.File("absent").listFiles((java.io.FileFilter) f -> true) != null)
+            throw new AssertionError("expected null listing");
+        Main.listed = true;
+        "#,
+        "return true;",
+    );
+    let fixture = |source: &str| {
+        rt.compile_with(
+            &[
+                ("demo/Entry.java", source),
+                ("demo/Plug.java", &later),
+                (
+                    "demo/Main.java",
+                    r#"package demo;
+public class Main {
+    static boolean checked, listed;
+    public static void other() { Pretend.channel.check(Pretend.class); }
+    public static class Pretend { static final Channel channel = new Builder().build(); }
+    public static void run() {
+        if (!checked || !listed) throw new AssertionError("plugin skipped");
+    }
+}"#,
+                ),
+            ],
+            &logging,
+        );
+        rt.jar(
+            "caller.jar",
+            json!({"schemaVersion":1,"id":"caller","version":"1",
+                "mixins":["caller.mixins.json","later.mixins.json"],
+                "entrypoints":{"main":["demo.Main::run"],"mixin-plugin:<clinit>":["demo.Main::other"]}}),
+            &[
+                "demo/Main",
+                "demo/Main$Pretend",
+                "demo/Entry",
+                "demo/Base",
+                "demo/Builder",
+                "demo/Channel",
+                "demo/Pools",
+                "demo/Factory",
+                "demo/Plug",
+            ],
+            vec![
+                (
+                    "caller.mixins.json",
+                    br#"{"package":"caller.mixins","plugin":"demo.Entry","mixins":[]}"#.to_vec(),
+                ),
+                (
+                    "later.mixins.json",
+                    br#"{"package":"later.mixins","plugin":"demo.Plug","mixins":[]}"#.to_vec(),
+                ),
+            ],
+        )
+    };
+    let cwd = work.0.join("cwd");
+    fs::create_dir(&cwd).unwrap();
+    let run = |jar: &Path, opts: &str| rt.launch_with(&cwd, &[jar], "main", &logging, opts);
+    let jar = fixture(CALLER_SCAN_PLUGIN);
+    let report = run(&jar, "");
+    assert_clean(&report);
+    assert_eq!(report["mixin"]["selection_counted"], false, "{report}");
+    assert_eq!(report["bridge_refusals"], json!([]), "{report}");
+
+    // PluginHandle catches the refusal from <clinit> and logs it. The original
+    // stack call and the guarded logger must each still count exactly once.
+    let stack = "java/lang/Thread#getStackTrace()[Ljava/lang/StackTraceElement;";
+    // A custom stage with the same display name is still an ordinary entrypoint.
+    let other = rt.launch_with(&cwd, &[&jar], "mixin-plugin:<clinit>", &logging, "");
+    assert_eq!(other["unknown_host_calls"], json!([[stack, 1]]), "{other}");
+    assert_eq!(
+        other["fabric_boot"]["first_open_refusal"],
+        Value::Null,
+        "{other}"
+    );
+    let log = "org/spongepowered/asm/logging/ILogger#log(Lorg/spongepowered/asm/logging/Level;Ljava/lang/String;[Ljava/lang/Object;)V";
+    let fallback = |case: &str, report: Value| {
+        assert_eq!(report["verdict"], "refused", "{case}: {report}");
+        assert_eq!(
+            report["unknown_host_calls"],
+            json!([[stack, 1], [log, 1]]),
+            "{case}: {report}"
+        );
+        let reason = format!("{stack}: unknown value from counted host call {stack} was used");
+        assert_eq!(
+            report["fabric_boot"]["first_open_refusal"], reason,
+            "{case}: {report}"
+        );
+        assert_eq!(
+            report["bridge_refusals"],
+            json!([reason, format!("Mixin selection: {reason}")]),
+            "{case}: {report}"
+        );
+    };
+    for opts in ["-XX:MaxJavaStackTraceDepth=3", "-XX:-StackTraceInThrowable"] {
+        fallback(opts, run(&jar, opts));
+    }
+    for (case, src) in [
+        (
+            "stored",
+            CALLER_SCAN_PLUGIN.replace(
+                r#"name = new StringBuilder().append("Case-").append(select()).toString();"#,
+                r#"String value = select(); name = new StringBuilder().append("Case-").append(value).toString();"#,
+            ),
+        ),
+        (
+            "indirect",
+            CALLER_SCAN_PLUGIN.replace("first = new Builder().build()", "first = indirect()"),
+        ),
+        (
+            "prefix",
+            CALLER_SCAN_PLUGIN.replace("java.lang.Thread", "java.lang.Threads"),
+        ),
+        (
+            "handler",
+            CALLER_SCAN_PLUGIN
+                .replace("select() {", "select() { try {")
+                .replace(
+                    "return result;",
+                    "return result; } catch (RuntimeException e) { throw e; }",
+                ),
+        ),
+    ] {
+        fallback(case, run(&fixture(&src), ""));
+    }
+
+    // A successful scan grants no authority to execute work. A counted submission
+    // still invalidates the next plugin's listing. Neither path can start a thread.
+    let scheduled = CALLER_SCAN_PLUGIN.replace(
+        "// SUBMIT",
+        r#"static { pool.execute(() -> { throw new AssertionError("task ran"); }); }"#,
+    );
+    let report = run(&fixture(&scheduled), "");
+    let execute = "java/util/concurrent/ThreadPoolExecutor#execute(Ljava/lang/Runnable;)V";
+    let listing = "java/io/File#listFiles(Ljava/io/FileFilter;)[Ljava/io/File;";
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert_eq!(
+        report["fabric_boot"]["after_open"]["cause"]["member"], execute,
+        "{report}"
+    );
+    assert_eq!(
+        report["bridge_refusals"],
+        json!([format!(
+            "{listing}: unknown value from counted host call {listing} was used"
+        )]),
+        "{report}"
+    );
+}
+
 /// The three diagnostics can name three different operations during one selection.
 #[test]
 fn fabric_boot_separates_the_file_epoch_caught_refusal_and_selection_error() {
@@ -2271,6 +2518,101 @@ fn mixinextras_config_takes_its_mod_id_place() {
         json!(["aaa", "mixinextras", "zzz"]),
         "{report}"
     );
+}
+
+/// Alpha weaves Target only if its plugin runs first. Keep the jars and rewrite cache
+/// fixed while moving the plugins and the loader's own MixinExtras config.
+#[test]
+fn fabric_load_late_orders_mixin_plugins_with_a_shared_cache() {
+    let work = work("load-late");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+        (
+            "demo/Main.java",
+            r#"package demo;
+public class Main {
+    public static String order = "", late;
+    public static boolean keep;
+    public static void run() {
+        throw new AssertionError("OBSERVED " + order + "/" + late + "/" + Target.count());
+    }
+}"#,
+        ),
+        (
+            "demo/Plug.java",
+            &plugin(
+                r#"Main.keep = Main.order.isEmpty();
+               Main.order += "a";
+               Main.late = System.getProperty("fabric.debug.loadLate");"#,
+                "return Main.keep;",
+            ),
+        ),
+        (
+            "demo/Other.java",
+            &plugin(r#"Main.order += "z";"#, "return true;").replace("class Plug ", "class Other "),
+        ),
+    ]);
+    let target = rt.jar(
+        "target.jar",
+        json!({"schemaVersion":1,"id":"target","version":"1","entrypoints":{"main":["demo.Main::run"]}}),
+        &["demo/Main", "demo/Target"],
+        vec![],
+    );
+    let alpha = rt.jar(
+        "alpha.jar",
+        json!({"schemaVersion":1,"id":"alpha","version":"1","mixins":["alpha.json"]}),
+        &["demo/Plug", "demo/mixin/OnlyMixin"],
+        vec![("alpha.json",
+            br#"{"required":true,"package":"demo.mixin","plugin":"demo.Plug","mixins":["OnlyMixin"]}"#.to_vec())],
+    );
+    let zeta = rt.jar(
+        "zeta.jar",
+        json!({"schemaVersion":1,"id":"zeta","version":"1","mixins":["zeta.json"]}),
+        &["demo/Other"],
+        vec![(
+            "zeta.json",
+            br#"{"required":true,"package":"zeta.mixin","plugin":"demo.Other","mixins":[]}"#
+                .to_vec(),
+        )],
+    );
+    let cwd = work.0.join("cwd");
+    fs::create_dir(&cwd).unwrap();
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let cache = work.0.join("cache");
+    let opts = format!("-Ddecaf.rewrite.cache={}", cache.display());
+    for (value, ids, order, count) in [
+        ("missing", ["alpha", "mixinextras", "zeta"], "az", 42),
+        ("alpha", ["mixinextras", "zeta", "alpha"], "za", 5),
+        (
+            "alpha,mixinextras",
+            ["zeta", "alpha", "mixinextras"],
+            "za",
+            5,
+        ),
+        ("missing", ["alpha", "mixinextras", "zeta"], "az", 42),
+    ] {
+        let (report, _, _) = rt.run_output(
+            &cwd,
+            &[&target, &zeta, &alpha],
+            "main",
+            &parent,
+            &opts,
+            &["--fabric-load-late", value],
+        );
+        assert_eq!(report["mixin"]["config_order"], json!(ids), "{report}");
+        assert_eq!(
+            observed(&report),
+            format!("{order}/{value}/{count}"),
+            "{report}"
+        );
+        assert_eq!(report["unknown_host_call_count"], 0, "{report}");
+        assert!(!cache_files(&cache).is_empty(), "nothing cached: {report}");
+    }
 }
 
 /// Only the mixin jar changes between launches that share one rewrite cache: each launch

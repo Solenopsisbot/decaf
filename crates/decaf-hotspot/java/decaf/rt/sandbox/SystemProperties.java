@@ -163,6 +163,9 @@ public final class SystemProperties {
             // fabric-loader-0.20.1.jar MinecraftGameProvider#setupLogHandler bc 0-7
             "log4j2.formatMsgNoLookups", "true");
 
+    /** Fixed values for this launch, including any explicit Fabric JVM option on either side. */
+    private static volatile Map<String, String> launchFixed = STOCK_FIXED;
+
     /**
      * (b3) Launch-/host-dependent exact keys (checked before {@link #STOCK_UNSET_PREFIXES}). Both
      * reads and writes stay counted.
@@ -309,7 +312,24 @@ public final class SystemProperties {
     public static void useLaunchModel(String model) {
         stockFabricServer = "fabric-server".equals(model);
         neoforgeLaunch = "neoforge".equals(model);
+        setFabricLoadLate(null);
         checkHostCharset(java.nio.charset.Charset.defaultCharset());
+    }
+
+    /**
+     * Called by Fabric after selecting the side and before plugin selection. Preserve the raw
+     * {@code -D} value (including an empty string) in the overlay only. Like other VM defaults,
+     * it survives {@code System.setProperties(null)} within the launch.
+     */
+    public static void setFabricLoadLate(String value) {
+        Map<String, String> defaults = stockFabricServer ? STOCK_FIXED : Map.of();
+        if (value == null || neoforgeLaunch) {
+            launchFixed = defaults;
+            return;
+        }
+        var fixed = new HashMap<>(defaults);
+        fixed.put("fabric.debug.loadLate", value);
+        launchFixed = Map.copyOf(fixed);
     }
 
     /**
@@ -326,20 +346,15 @@ public final class SystemProperties {
         }
     }
 
-    /** The (b1) value of {@code key} in this launch's model, or null when it has none. */
-    private static String stockFixed(String key) {
-        return stockFabricServer ? STOCK_FIXED.get(key) : null;
-    }
-
-    /** (b1) True iff {@code key} has a fixed constant value on a stock Fabric 0.20.1 server launch. */
+    /** True for a (b1) fixed key or an explicit Fabric launch option. */
     static boolean isStockFixed(String key) {
-        return key != null && stockFabricServer && STOCK_FIXED.containsKey(key);
+        return key != null && launchFixed.containsKey(key);
     }
 
     /** (b3) True iff {@code key} is launch-/host-dependent or JVM-cached (reads and writes both count). */
     static boolean isLaunchCounted(String key) {
-        if (key == null || INTRINSIC_EXACT.contains(key)) return false;
-        if (STOCK_FIXED.containsKey(key)) return !stockFabricServer;
+        if (key == null || INTRINSIC_EXACT.contains(key) || isStockFixed(key)) return false;
+        if (STOCK_FIXED.containsKey(key)) return true;
         if (LAUNCH_COUNTED_EXACT.contains(key)) return true;
         for (String prefix : LAUNCH_COUNTED_PREFIXES) {
             if (key.startsWith(prefix)) return true;
@@ -356,7 +371,7 @@ public final class SystemProperties {
 
     /** (b2) True iff {@code key} is verified unset ({@code null}) on a stock Fabric 0.20.1 server launch. */
     static boolean isStockUnset(String key) {
-        if (key == null || INTRINSIC_EXACT.contains(key) || STOCK_FIXED.containsKey(key)
+        if (key == null || INTRINSIC_EXACT.contains(key) || isStockFixed(key)
                 || isLaunchCounted(key)) {
             return false;
         }
@@ -451,7 +466,7 @@ public final class SystemProperties {
         if (isLaunchCounted(key)) {
             return new OverlayLookup(OverlayStatus.UNKNOWN, null);
         }
-        String fixed = stockFixed(key);
+        String fixed = launchFixed.get(key);
         if (fixed != null) {
             return new OverlayLookup(OverlayStatus.SET, fixed);
         }
@@ -544,6 +559,7 @@ public final class SystemProperties {
     public static void reset() {
         stockFabricServer = true;
         neoforgeLaunch = false;
+        launchFixed = STOCK_FIXED;
         List<State> active;
         synchronized (STATES) {
             if (!dirty && STATES.isEmpty()) return;
@@ -639,7 +655,7 @@ public final class SystemProperties {
         String fixedValue(String key) {
             // System.setProperties(null) rebuilds the VM defaults, without running Fabric again.
             if (!launcherDefaults && key.equals("log4j2.formatMsgNoLookups")) return null;
-            return stockFixed(key);
+            return launchFixed.get(key);
         }
 
         State(ClassLoader loader) {
@@ -864,11 +880,9 @@ public final class SystemProperties {
             for (Map.Entry<String, String> entry : intrinsic.entrySet()) {
                 super.put(entry.getKey(), entry.getValue());
             }
-            if (stockFabricServer) {
-                for (Map.Entry<String, String> entry : STOCK_FIXED.entrySet()) {
-                    String value = state.fixedValue(entry.getKey());
-                    if (value != null) super.put(entry.getKey(), value);
-                }
+            for (String key : launchFixed.keySet()) {
+                String value = state.fixedValue(key);
+                if (value != null) super.put(key, value);
             }
             for (int i = 0; i + 1 < modEntries.length; i += 2) {
                 super.put(modEntries[i], modEntries[i + 1]);

@@ -123,6 +123,7 @@ pub use fabric_json::fabric_mod_json;
 #[cfg(test)]
 use fabric_json::lenient_json_text;
 mod fabric_mods;
+pub use fabric_mods::fabric_load_late_rank;
 mod fabric_registry;
 mod fabric_resource_conditions;
 mod fabric_version;
@@ -6355,6 +6356,45 @@ impl StdHost {
         self
     }
 
+    /// Seed Fabric's raw `-Dfabric.debug.loadLate` value before mod discovery
+    /// or any plugin can materialize this launch's System properties.
+    pub fn set_fabric_load_late(&mut self, value: &str) {
+        self.properties
+            .insert(FABRIC_LOAD_LATE.to_owned(), value.to_owned());
+    }
+
+    /// Install the launcher's validated, flat config files in the virtual game directory.
+    pub fn seed_fabric_config_files(
+        &mut self,
+        config: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        if config.is_empty() {
+            return Ok(());
+        }
+        let (paths, mut files, mut bytes, dirs) = self.persistent_io_state();
+        for (name, text) in config {
+            let path = format!("/horizon/game/config/{name}");
+            if self.io_file_unknown(&path)
+                || self.io_is_directory(&path)
+                || files.contains_key(&path)
+                || bytes.contains_key(&path)
+            {
+                return Err(format!(
+                    "cannot seed occupied or unknown config file {name}"
+                ));
+            }
+            bytes.insert(path.clone(), text.as_bytes().to_vec());
+            files.insert(path, text.clone());
+        }
+        self.store_persistent_io_state(paths, files, bytes, dirs)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Loader order uses the launch value even if a mod edits the live table later.
+    pub fn fabric_load_late(&self) -> Option<&str> {
+        self.properties.get(FABRIC_LOAD_LATE).map(String::as_str)
+    }
+
     /// Seed the synthetic instance-callback bridges `woven` added so each
     /// bridge's `getstatic` finds its callback owner's instance.
     ///
@@ -10776,6 +10816,10 @@ impl Host for StdHost {
         // Fabric's resolver presents selected mod candidates by id while
         // retaining each metadata document's declared entrypoint order.
         rows.sort_by(|(_, left), (_, right)| left.cmp(right));
+        if let Some(value) = self.fabric_load_late() {
+            let rank = fabric_load_late_rank(value);
+            rows.sort_by_key(|(_, id)| rank.get(id.as_str()).copied());
+        }
         rows
     }
 
@@ -18309,6 +18353,10 @@ impl Host for StdHost {
                 // retaining each provider's declaration order. `invoke` uses
                 // the same stable ordering below through `fabric_entrypoints`.
                 entries.sort_by(|left, right| left.provider.cmp(&right.provider));
+                if let Some(value) = self.fabric_load_late() {
+                    let rank = fabric_load_late_rank(value);
+                    entries.sort_by_key(|entry| rank.get(entry.provider.as_str()).copied());
+                }
                 if entries.is_empty() {
                     // `EntrypointStorage.getEntrypoints` of a key no mod
                     // declares: `Collections.emptyList()`, one shared object.
@@ -21164,6 +21212,7 @@ impl StdHost {
 /// The identity [`StdHost::cached_collection`] keys `System`'s own objects
 /// under.
 const SYSTEM_IDENTITY: &str = "java/lang/System";
+const FABRIC_LOAD_LATE: &str = "fabric.debug.loadLate";
 
 /// What a cached collection is cached under: a handle's encoded kind and key
 /// (a mod container, a map), or a host marker's own text; `None` for a value
@@ -25645,6 +25694,7 @@ pub fn rehome_after_resolve_with(
         native_id: root.native_id.clone(),
         native_declarations: root.native_declarations.clone(),
         class_annotation_warnings: root.class_annotation_warnings.clone(),
+        plugin_launch: root.plugin_launch.as_deref().cloned().map(Arc::new),
         server_config_plugins: Arc::new(std::sync::OnceLock::new()),
         client_config_plugins: Arc::new(std::sync::OnceLock::new()),
         server_failed_required_targets: Arc::new(std::sync::OnceLock::new()),
@@ -25928,6 +25978,8 @@ pub struct NativeJar {
     /// skipped so one bad attribute cannot fail the whole jar. Exposed through
     /// [`Self::class_annotation_warnings`].
     class_annotation_warnings: Vec<String>,
+    /// Immutable CLI inputs shared by the selected jars of a configured Fabric launch.
+    plugin_launch: Option<Arc<mixin_plugins::PluginLaunch>>,
     /// Cached Mixin config-plugin sessions per physical side so runtime indexing
     /// and game-hook dispatch share one gated evaluation without re-running plugins.
     server_config_plugins: Arc<std::sync::OnceLock<Arc<mixin_plugins::ConfigPlugins>>>,
@@ -28104,13 +28156,17 @@ impl NativeJar {
                 self.classes.insert(name.as_str(), class);
             }
         }
+        self.reset_mixin_caches();
+        self.mixins_woven = true;
+        Ok(self)
+    }
+
+    fn reset_mixin_caches(&mut self) {
         self.server_config_plugins = Arc::new(std::sync::OnceLock::new());
         self.client_config_plugins = Arc::new(std::sync::OnceLock::new());
         self.server_failed_required_targets = Arc::new(std::sync::OnceLock::new());
         self.client_failed_required_targets = Arc::new(std::sync::OnceLock::new());
         self.meta_cache = Arc::new(interface_mixins::JarMetaCache::default());
-        self.mixins_woven = true;
-        Ok(self)
     }
 
     /// Decide what can be woven into this jar at load, and weave it.
@@ -29281,7 +29337,23 @@ impl NativeJar {
         host: StdHost,
         others: &[(&str, &NativeJar, bool)],
     ) -> Result<StdHost, String> {
+        self.seed_selected_fabric_with_origin(host, None, others)
+    }
+
+    /// As above, but a loader-ordered class path can put a nested jar first.
+    pub fn seed_selected_fabric_with_origin(
+        &self,
+        host: StdHost,
+        primary_nested_origin: Option<&str>,
+        others: &[(&str, &NativeJar, bool)],
+    ) -> Result<StdHost, String> {
         let mut host = self.seed_host_inner(host, false);
+        if let (Some(path), Some(id)) = (primary_nested_origin, &self.fabric_id) {
+            host.fabric_origins
+                .insert(id.clone(), ("nested".into(), path.into()));
+            host.loaded_nested_hashes
+                .insert(nested_jars::identity(self));
+        }
         if let Some(e) = host.fabric_resolution_errors.first() {
             return Err(e.clone());
         }
@@ -60037,6 +60109,51 @@ mandatory = true
                 .unwrap(),
             Value::Int(0)
         );
+    }
+
+    #[test]
+    fn fabric_load_late_preserves_the_raw_launch_property() {
+        let mut host = StdHost::new();
+        let key = Value::Ref(Some("fabric.debug.loadLate".into()));
+        let property = MethodRef {
+            owner: "java/lang/System".into(),
+            name: "getProperty".into(),
+            descriptor: "(Ljava/lang/String;)Ljava/lang/String;".into(),
+        };
+        let read = |host: &mut StdHost| host.invoke(&property, std::slice::from_ref(&key)).unwrap();
+        let raw = "beta, alpha,,beta,";
+        host.set_fabric_load_late(raw);
+        assert_eq!(read(&mut host), Value::Ref(Some(raw.into())));
+        let table = host
+            .invoke(
+                &MethodRef {
+                    owner: "java/lang/System".into(),
+                    name: "getProperties".into(),
+                    descriptor: "()Ljava/util/Properties;".into(),
+                },
+                &[],
+            )
+            .unwrap();
+        let put = MethodRef {
+            owner: "java/util/Properties".into(),
+            name: "put".into(),
+            descriptor: "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;".into(),
+        };
+        let changed = Value::Ref(Some("changed".into()));
+        assert_eq!(
+            host.invoke_instance(&put, &table, &[key.clone(), changed.clone()])
+                .unwrap(),
+            Value::Ref(Some(raw.into()))
+        );
+        assert_eq!(read(&mut host), changed);
+        assert_eq!(host.fabric_load_late(), Some(raw));
+        assert_eq!(host.unknown_host_call_count(), 0);
+
+        let mut next = StdHost::new();
+        assert_eq!(next.fabric_load_late(), None);
+        assert_eq!(read(&mut next), Value::Ref(None));
+        next.set_fabric_load_late("");
+        assert_eq!(read(&mut next), Value::Ref(Some(String::new())));
     }
 
     #[test]

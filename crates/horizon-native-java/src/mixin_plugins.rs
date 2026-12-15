@@ -190,7 +190,40 @@ pub(crate) fn running_config_plugins() -> bool {
     RUNNING_CONFIG_PLUGINS.with(std::cell::Cell::get)
 }
 
+#[derive(Clone)]
+pub(super) struct PluginLaunch {
+    load_late: Option<String>,
+    files: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for PluginLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginLaunch").finish_non_exhaustive()
+    }
+}
+
 impl NativeJar {
+    /// Bind isolated plugin planning to this launch, before linking any selected jar.
+    /// Clones from a different launch must never share memoized plugin decisions.
+    pub fn configure_fabric_plugins<'a>(
+        jars: impl Iterator<Item = &'a mut NativeJar>,
+        load_late: Option<&str>,
+        files: &BTreeMap<String, String>,
+    ) {
+        let launch = (load_late.is_some() || !files.is_empty()).then(|| {
+            Arc::new(PluginLaunch {
+                load_late: load_late.map(str::to_owned),
+                files: files.clone(),
+            })
+        });
+        for jar in jars {
+            if launch.is_some() || jar.plugin_launch.is_some() {
+                jar.plugin_launch = launch.clone();
+                jar.reset_mixin_caches();
+            }
+        }
+    }
+
     /// Cached [`ConfigPlugins`] session results for `side`, computed once per jar
     /// and shared across runtime indexing and game-hook dispatch.
     ///
@@ -369,8 +402,15 @@ impl NativeJar {
 
     /// The host a plugin runs on: the jar alone on `side`, strict.
     fn config_plugin_host(&self, side: MixinSide) -> Result<StdHost, String> {
+        let mut seed = StdHost::new();
+        if let Some(launch) = &self.plugin_launch {
+            if let Some(raw) = &launch.load_late {
+                seed.set_fabric_load_late(raw);
+            }
+            seed.seed_fabric_config_files(&launch.files)?;
+        }
         let mut host = self
-            .try_seed_host(StdHost::new())
+            .try_seed_host(seed)
             .map_err(|error| error.to_string())?
             .with_environment_type(match side {
                 MixinSide::Client => "CLIENT",

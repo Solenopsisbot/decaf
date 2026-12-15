@@ -3,6 +3,7 @@ package decaf.rt;
 import static java.lang.constant.ConstantDescs.*;
 
 import decaf.rt.sandbox.ClassInputs;
+import decaf.rt.sandbox.InitializerCaller;
 import decaf.rt.sandbox.Tweaks;
 import decaf.rt.sandbox.TweakSites;
 import decaf.rt.sandbox.Boundary;
@@ -765,6 +766,10 @@ public class ModClassLoader extends URLClassLoader {
                         String merged = mixinMergedOwner(mm);
                         Rewrite.setMethodOriginClass(merged != null ? merged : cls);
                         boolean wrapCallback = pluginCallback(mm);
+                        boolean callerScan = InitializerCaller.matches(cm, mm, e ->
+                                needsCustomRewrite(e) || tweakPlan(cls, e) != null
+                                || e instanceof InvokeInstruction i && fullFields != null
+                                        && fullFields.routedOwner(i) != null);
                         int[] offset = {0};
                         clb.transformMethod(mm, (mb, me) -> {
                             if (me instanceof CodeModel code) {
@@ -775,6 +780,9 @@ public class ModClassLoader extends URLClassLoader {
                                         int siteOffset = offset[0];
                                         if (coe instanceof Instruction ins) {
                                             offset[0] = advanceOffset(siteOffset, ins);
+                                        }
+                                        if (callerScan && siteOffset == 3 && coe instanceof InvokeInstruction) {
+                                            InitializerCaller.guard(cob);
                                         }
                                         rewrite(cob, coe, source, siteOffset, sandboxPass);
                                     });

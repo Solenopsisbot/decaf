@@ -3,10 +3,11 @@
 //!
 //! **The list.** `FabricLoaderImpl.getAllMods` is
 //! `Collections.unmodifiableList(mods)`, and `setup` adds a container for each
-//! mod `ModResolver.resolve` selected, in the resolver's order.
+//! mod `ModResolver.resolve` selected.
 //! `findCompatibleSet` ends with `sort(Comparator.comparing(ModCandidateImpl::getId))`
 //! (bytecode offset 841), and the dev-only shuffle never runs in production, so
-//! the list is in mod-id order. The run holds:
+//! the default list is in mod-id order. On HotSpot, Fabric Loader 0.20.1's
+//! `fabric.debug.loadLate` can then move selected ids to the end. The run holds:
 //!
 //! * every jar in it that has Fabric metadata, with its own `fabric.mod.json`:
 //!   the running jar, its linked siblings and the nested (JiJ) jars of both;
@@ -147,6 +148,19 @@ fn cv_type(value: &serde_json::Value) -> &'static str {
         serde_json::Value::Bool(_) => "BOOLEAN",
         serde_json::Value::Null => "NULL",
     }
+}
+
+/// Fabric Loader 0.20.1's `setup` moves each exact id in `fabric.debug.loadLate`
+/// to the end in turn. The last mention determines its final position. A stable
+/// sort by `rank.get(id)` keeps unmentioned mods first in resolver order.
+pub fn fabric_load_late_rank(value: &str) -> BTreeMap<&str, usize> {
+    let mut rank = BTreeMap::new();
+    for (position, id) in value.split(',').enumerate() {
+        if !id.is_empty() {
+            rank.insert(id, position);
+        }
+    }
+    rank
 }
 
 impl StdHost {
@@ -362,22 +376,27 @@ impl StdHost {
             .collect()
     }
 
-    /// Every container `getAllMods` lists, in mod-id order.
+    /// Every container `getAllMods` lists, in loader order, including builtins.
     pub(crate) fn fabric_containers(&self) -> Vec<Value> {
         let mut ids = self
             .fabric_metadata
             .keys()
-            .cloned()
+            .map(String::as_str)
             .collect::<BTreeSet<_>>();
         ids.extend(
             BUILTIN_MODS
                 .iter()
                 .chain(dependencies::HOST_PROVIDED_MODS)
-                .filter(|id| self.builtin_fabric_mod(id))
-                .map(|id| (*id).to_owned()),
+                .copied()
+                .filter(|id| self.builtin_fabric_mod(id)),
         );
+        let mut ids: Vec<_> = ids.into_iter().collect();
+        if let Some(value) = self.fabric_load_late() {
+            let rank = fabric_load_late_rank(value);
+            ids.sort_by_key(|id| rank.get(*id).copied());
+        }
         ids.into_iter()
-            .map(|id| self.fabric_container(&id))
+            .map(|id| self.fabric_container(id))
             .collect()
     }
 
@@ -1025,6 +1044,55 @@ mod tests {
         let mut old: serde_json::Value = serde_json::from_str(LOADER_METADATA).unwrap();
         old["version"] = "0.20.1".into();
         assert_eq!(old, jar);
+    }
+
+    #[test]
+    fn get_all_mods_uses_the_launch_order_for_jars_and_builtins() {
+        fn all(host: &mut StdHost, owner: &str) -> Vec<String> {
+            let method = MethodRef {
+                owner: owner.into(),
+                name: "getAllMods".into(),
+                descriptor: "()Ljava/util/Collection;".into(),
+            };
+            let view = host
+                .invoke_instance(&method, &host_fabric_runtime::loader(), &[])
+                .unwrap();
+            host.collection_contents(&view)
+                .unwrap()
+                .iter()
+                .map(|value| loader::container_id(value).unwrap())
+                .collect()
+        }
+
+        let api = "net/fabricmc/loader/api/FabricLoader";
+        let legacy = "net/fabricmc/loader/FabricLoader";
+        let mut host = StdHost::new().with_real_fabric_selection();
+        host.record_fabric_metadata(&fabric("beta", &["alias"]));
+        host.record_fabric_metadata(&fabric("alpha", &[]));
+        host.set_exact_fabric_mods(BTreeMap::new());
+        assert_eq!(
+            all(&mut host, api),
+            [
+                "alpha",
+                "beta",
+                "fabricloader",
+                "java",
+                "minecraft",
+                "mixinextras"
+            ]
+        );
+        host.set_fabric_load_late("alpha,java,alpha,alias, beta,BETA,missing,,");
+        let expected = [
+            "beta",
+            "fabricloader",
+            "minecraft",
+            "mixinextras",
+            "java",
+            "alpha",
+        ];
+        assert_eq!(all(&mut host, api), expected);
+        assert_eq!(all(&mut host, legacy), expected);
+        assert_eq!(host.unknown_host_call_count(), 0);
     }
 
     #[test]

@@ -96,7 +96,7 @@ struct Args {
 }
 
 fn parse_args() -> Args {
-    let mut it = std::env::args().skip(1);
+    let mut it = std::env::args().skip(1).peekable();
     let mut a = Args {
         cmd: it.next().unwrap_or_default(),
         report_file: None,
@@ -119,8 +119,21 @@ fn parse_args() -> Args {
     while let Some(x) = it.next() {
         match x.as_str() {
             "--report-file" => a.report_file = Some(it.next().unwrap_or_default().into()),
+            "--fabric-load-late" => match it.next_if(|v| !v.starts_with("--")) {
+                Some(raw) if a.fabric_config.load_late.is_none() => {
+                    a.fabric_config.load_late = Some(raw)
+                }
+                Some(_) => a.config_error = Some("duplicate --fabric-load-late".into()),
+                None => {
+                    a.config_error =
+                        Some("--fabric-load-late expects comma-separated mod ids".into())
+                }
+            },
             "--fabric-config" => {
-                if let Err(error) = a.fabric_config.add(&it.next().unwrap_or_default()) {
+                if let Err(error) = a
+                    .fabric_config
+                    .add(&it.next_if(|v| !v.starts_with("--")).unwrap_or_default())
+                {
                     a.config_error = Some(error);
                 }
             }
@@ -149,7 +162,7 @@ fn parse_args() -> Args {
             || a.facts_json)
     {
         a.config_error =
-            Some("--fabric-config requires Fabric run or ticks without --facts-json".into());
+            Some("--fabric-config and --fabric-load-late require Fabric run or ticks without --facts-json".into());
     }
     a
 }

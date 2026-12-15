@@ -1,11 +1,14 @@
-//! Explicit inputs for the CLI's virtual config directory. No host file access.
-use horizon_native_java::{Host, StdHost};
+//! Explicit Fabric CLI inputs. No host file access.
+use horizon_native_java::{NativeJar, StdHost};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
-pub(crate) struct FabricConfig(BTreeMap<String, String>);
+pub(crate) struct FabricConfig {
+    files: BTreeMap<String, String>,
+    pub load_late: Option<String>,
+}
 
 impl FabricConfig {
     pub fn add(&mut self, input: &str) -> Result<(), String> {
@@ -21,55 +24,50 @@ impl FabricConfig {
         {
             return Err("--fabric-config requires a plain file name using ASCII letters, digits, dot, dash or underscore".into());
         }
-        if self.0.contains_key(name) {
+        if self.files.contains_key(name) {
             return Err(format!("duplicate --fabric-config file {name}"));
         }
-        self.0.insert(name.into(), text.into());
+        self.files.insert(name.into(), text.into());
         Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.files.is_empty() && self.load_late.is_none()
     }
 
     /// Install once, before the first plugin. Normal snapshot and restore then
     /// give the JVM the same original files as the interpreter.
     pub fn seed(&self, host: &mut StdHost) -> Result<(), String> {
-        if self.is_empty() {
-            return Ok(());
-        }
-        let (paths, mut files, mut bytes, dirs) = host.persistent_io_state();
-        for (name, text) in &self.0 {
-            let path = format!("/horizon/game/config/{name}");
-            if host.io_file_unknown(&path)
-                || host.io_is_directory(&path)
-                || files.contains_key(&path)
-                || bytes.contains_key(&path)
-            {
-                return Err(format!(
-                    "cannot seed occupied or unknown config file {name}"
-                ));
-            }
-            bytes.insert(path.clone(), text.as_bytes().to_vec());
-            files.insert(path, text.clone());
-        }
-        host.store_persistent_io_state(paths, files, bytes, dirs)
-            .map_err(|e| e.to_string())
+        host.seed_fabric_config_files(&self.files)
+    }
+
+    /// Include isolated Mixin planning hosts before any selected jar is linked.
+    pub fn configure_plugins<'a>(&self, jars: impl Iterator<Item = &'a mut NativeJar>) {
+        NativeJar::configure_fabric_plugins(jars, self.load_late.as_deref(), &self.files);
     }
 
     pub fn annotate(&self, report: &mut Value) {
-        if !self.is_empty() {
+        if let Some(value) = &self.load_late {
+            report["fabric_load_late"] = json!(value);
+        }
+        if !self.files.is_empty() {
             report["fabric_config"] = self.manifest();
         }
     }
 
     /// A plugin can change woven methods without changing the selected mixin names.
     pub fn cache_key(&self) -> Option<String> {
-        (!self.is_empty()).then(|| format!("{:x}", Sha256::digest(self.manifest().to_string())))
+        (!self.is_empty()).then(|| {
+            let manifest = match &self.load_late {
+                Some(raw) => json!({"files": self.manifest(), "fabric_load_late": raw}),
+                None => self.manifest(),
+            };
+            format!("{:x}", Sha256::digest(manifest.to_string()))
+        })
     }
 
     fn manifest(&self) -> Value {
-        Value::Array(self.0.iter().map(|(name, text)| json!({
+        Value::Array(self.files.iter().map(|(name, text)| json!({
             "name": name, "bytes": text.len(), "sha256": format!("{:x}", Sha256::digest(text.as_bytes()))
         })).collect())
     }
@@ -78,6 +76,7 @@ impl FabricConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use horizon_native_java::Host;
 
     #[test]
     fn fabric_config_is_flat_and_preserves_original_bytes() {

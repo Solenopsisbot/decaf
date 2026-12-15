@@ -14,6 +14,49 @@ public final class PolicyProbe {
         charsets();
         sha256();
         members();
+        fabricLoadLate();
+    }
+
+    private static void fabricLoadLate() {
+        String key = "fabric.debug.loadLate";
+        String ambient = System.getProperty(key);
+        ClassLoader loader = PolicyProbe.class.getClassLoader();
+        try {
+            for (String side : new String[] {"fabric-server", "fabric-client"}) {
+                SystemProperties.reset();
+                SystemProperties.useLaunchModel(side);
+                boolean server = side.equals("fabric-server");
+                var before = SystemProperties.lookup(loader, key);
+                if (!(server ? before.isUnset() : before.isUnknown())) {
+                    throw new AssertionError(side + " default " + before);
+                }
+                String raw = server ? "beta, alpha,,beta," : "";
+                SystemProperties.setFabricLoadLate(raw);
+                if (!raw.equals(SystemProperties.lookup(loader, key).value())
+                        || !SystemProperties.isWriteProtected(key)
+                        || SystemProperties.canLibraryRead(loader, key)
+                        || SystemProperties.isStockUnset(key)
+                        || !SystemProperties.lookup(loader, "fabric.debug.other").equals(before)) {
+                    throw new AssertionError(side + " loadLate classification");
+                }
+                Object direct = SystemProperties.invoke(loader, "java/lang/System", "getProperty",
+                        "(Ljava/lang/String;)Ljava/lang/String;", new Object[] {key});
+                // PolicyProbe runs before the native host is installed. Supply empty mod seeds.
+                var state = new SystemProperties.State(loader);
+                var table = new SystemProperties.OverlayProperties(state, state.intrinsicSnapshot, new String[0]);
+                state.properties = table;
+                if (!raw.equals(direct) || !raw.equals(table.getProperty(key))
+                        || !raw.equals(SystemProperties.lookup(loader, key).value())
+                        || !java.util.Objects.equals(ambient, System.getProperty(key))) {
+                    throw new AssertionError(side + " loadLate property");
+                }
+            }
+        } finally {
+            SystemProperties.reset();
+        }
+        if (!SystemProperties.lookup(loader, key).isUnset()) {
+            throw new AssertionError("loadLate survived reset");
+        }
     }
 
     /** The cache file name is SHA-256; the implementation must match the JDK's for every length. */
