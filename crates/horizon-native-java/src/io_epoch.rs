@@ -166,7 +166,8 @@ pub fn is_jdk_data_class(class: &str) -> bool {
 /// - The stats (`exists`, `readAttributes`, ...) allow `NOFOLLOW_LINKS`: the model keeps no
 ///   symbolic links (creating one is a counted write that sets the epoch), so for every path
 ///   it answers, following a link and not following one give the same answer.
-/// - `newInputStream` allows `READ`, the default it adds itself.
+/// - `newInputStream` allows `READ`, the default it adds itself. The singleton `CREATE`
+///   exception is checked on the entire array in `io_options_allowed`, never per element.
 /// - The writers allow the options `open_options.rs` checks as JDK 25 does. Within them it
 ///   answers only the exact combinations (create-or-truncate, `writeString`'s own) and counts
 ///   the rest. `SYNC`, `DSYNC` and `SPARSE` are listed: they decide when the bytes reach the
@@ -903,6 +904,24 @@ impl<H: Host> Runtime<'_, H> {
             })
     }
 
+    /// On JDK 25 Unix, CREATE has no effect when opening for input alone. Match the
+    /// complete call so mixed and repeated options keep their existing epoch rules.
+    pub(crate) fn io_create_input(&self, r: &MethodRef, args: &[Value]) -> bool {
+        let [path, options] = args else {
+            return false;
+        };
+        r.owner == "java/nio/file/Files"
+            && r.name == "newInputStream"
+            && r.descriptor
+                == "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;"
+            && host_path::path_key(path).is_some()
+            && matches!(
+                self.owned_array(options).as_deref(),
+                Some([Value::Ref(Some(marker))])
+                    if marker == "enum/java/nio/file/StandardOpenOption/CREATE"
+            )
+    }
+
     /// Review round 6 (R5-H1): whether every option `r` takes in `args` is on
     /// [`option_allowed`]'s list for `r`. Anything that is not one of the JDK's constants (a
     /// mod's option, a placeholder) is not. Review round 7 (B6): neither is a `null` option
@@ -912,6 +931,9 @@ impl<H: Host> Runtime<'_, H> {
     /// the one exception is a `null` element of `copy`/`move` and of the `Path` writers, whose
     /// models throw it exactly.
     pub(crate) fn io_options_allowed(&self, r: &MethodRef, args: &[Value]) -> bool {
+        if self.io_create_input(r, args) {
+            return true;
+        }
         for (param, value) in crate::jdk_string_builder::parameters(&r.descriptor)
             .into_iter()
             .zip(args)

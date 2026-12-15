@@ -978,7 +978,7 @@ impl HostContext<'_, '_> {
             };
         }
         let Some(marker) = receiver else {
-            // `Files.newInputStream`: only the default open (no options). `newOutputStream`:
+            // `Files.newInputStream`: no options or CREATE alone. `newOutputStream`:
             // no options, or a set the model's create-or-truncate open answers exactly
             // (`CREATE` and `TRUNCATE_EXISTING`, with any of `WRITE`, `SYNC`, `DSYNC`,
             // `SPARSE`: Sound Physics' configs). Anything else is counted.
@@ -993,7 +993,16 @@ impl HostContext<'_, '_> {
                     .is_some_and(|options| crate::open_options::creates_or_truncates(&options));
             return match (owner, m.name.as_str(), path) {
                 ("java/nio/file/Files", "newInputStream", Some(path)) => {
-                    if default_open && self.stream_read_open(&path, false) {
+                    let create_input = self.runtime.io_create_input(m, args);
+                    // CREATE on a read never creates. Let the interpreter throw
+                    // NoSuchFileException with the caller's original path.
+                    let missing = create_input
+                        && !self.runtime.io_file_unknown(&path)
+                        && !self.stream_open_on(&path, None)
+                        && self.runtime.file_kind(&path) == file_attributes::FileKind::Missing;
+                    if missing
+                        || ((default_open || create_input) && self.stream_read_open(&path, false))
+                    {
                         StreamVerdict::Answer
                     } else {
                         count(None)

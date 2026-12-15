@@ -440,7 +440,10 @@ marked unknown in the default model, so calls on them are counted. See
    `OpenOption`, `CopyOption` or `LinkOption` varargs is answered only when every option is
    on that member's list; anything else (`DELETE_ON_CLOSE`, `NOFOLLOW_LINKS` off a stat, a
    mod's option, an option on a member with no list) is counted and sets the epoch.
-   `newInputStream` takes `READ`; the writes (`newOutputStream`, `newBufferedWriter`,
+   `newInputStream` lists `READ` as file-inert. The stream gate also recognizes the exact
+   array `[CREATE]` on its own. On JDK 25 Unix this is a read-only open. A mixed array
+   containing `CREATE` still counts and sets the epoch.
+   The writes (`newOutputStream`, `newBufferedWriter`,
    `write`, `writeString`) take `READ`, `WRITE`, `APPEND`, `TRUNCATE_EXISTING`, `CREATE`,
    `CREATE_NEW` and also `SPARSE`, `SYNC` and `DSYNC`, which change durability and layout,
    never contents (Sound Physics writes its configs with `SYNC`); `copy` takes
@@ -1065,7 +1068,7 @@ call before the interpreter sees it.
   | `FileWriter(String\|File[, boolean])`, `FileWriter(…, UTF_8[, boolean])` | as `FileOutputStream`, and an append starts from a known file whose bytes are UTF-8 |
   | `Files.newBufferedReader(p[, UTF_8])` | a `BufferedReader` over the `FileReader` stand-in for `p` (a missing file answers the model's `NoSuchFileException`) |
   | `Files.newBufferedWriter(p[, UTF_8][, CREATE, TRUNCATE_EXISTING, …])` | a `BufferedWriter` over the `FileWriter` stand-in for `p`, with the options `newOutputStream` takes (round 11: night-config's `WRITE, CREATE, TRUNCATE_EXISTING` is the default open, `Models.createOrTruncate`) |
-  | `Files.newInputStream(p)` | no options, under the same conditions as `FileInputStream` |
+  | `Files.newInputStream(p[, CREATE])` | no options or just `CREATE`, under the same conditions as `FileInputStream`. With `CREATE` alone a known missing file in a known directory throws `NoSuchFileException` with the given path and stays absent (`FileProbe.channelCreateMissing`). |
   | `Files.newOutputStream(p[, CREATE, TRUNCATE_EXISTING, …])` | no options, or `CREATE` and `TRUNCATE_EXISTING` with only `WRITE`/`SYNC`/`DSYNC`/`SPARSE` (Sound Physics' configs), under the `FileOutputStream` conditions; over a file only readers hold, the readers are retired (rule 4) |
   | `write(int)`, `write(byte[])`, `write(byte[], int, int)` on a byte stream | the stream is open, its file known, the array non-null and the range valid |
   | `FileWriter.write(int\|String\|String, int, int\|char[]\|char[], int, int)` | open, known file, valid range, and no surrogate anywhere in the text written |

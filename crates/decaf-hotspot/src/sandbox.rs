@@ -2287,6 +2287,10 @@ mod tests {
         // `None`: the interpreter is not compared (its stand-ins are its own classes, or the
         // probe reaches a path it counts wholesale).
         type Counts = &'static [(&'static str, usize)];
+        const COUNTED_INPUTS: Counts = &[(
+            "java/nio/file/Files#newInputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
+            2,
+        )];
         // Probes whose counted number or `Class` HotSpot refuses (no placeholder), by count.
         const REFUSED: &[(&str, usize)] = &[
             ("readerChecks", 3),
@@ -2576,6 +2580,25 @@ mod tests {
             ("readerChars", "xtrue", &[], Some(&[])),
             ("channelOutput", "a=1\nb", &[], Some(&[])),
             ("channelInput", "chan-1", &[], Some(&[])),
+            ("channelCreate", "false|flag=false\n", &[], Some(&[])),
+            (
+                "channelCreateMissing",
+                "java.nio.file.NoSuchFileException: config/h6-fs-create-missing|false",
+                &[],
+                Some(&[]),
+            ),
+            (
+                "channelCreateGates",
+                "[-1, 0, 42]",
+                COUNTED_INPUTS,
+                Some(COUNTED_INPUTS),
+            ),
+            (
+                "channelCreateMixed",
+                "done",
+                COUNTED_INPUTS,
+                Some(COUNTED_INPUTS),
+            ),
             (
                 "channelCounted",
                 "opened",

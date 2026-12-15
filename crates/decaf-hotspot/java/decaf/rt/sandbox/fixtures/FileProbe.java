@@ -190,6 +190,46 @@ public final class FileProbe {
         }
     }
 
+    /** On JDK 25 Unix, CREATE alone leaves an input stream read-only. */
+    public static String channelCreate() throws Exception {
+        Path path = Path.of("config/h6-fs-create.properties");
+        Files.writeString(path, "flag=false\n");
+        var props = new java.util.Properties();
+        try (InputStream in = Files.newInputStream(path, StandardOpenOption.CREATE)) {
+            props.load(in);
+        }
+        return props.getProperty("flag") + "|" + Files.readString(path);
+    }
+
+    public static String channelCreateMissing() throws Exception {
+        Path path = Path.of("config/h6-fs-create-missing");
+        try (InputStream in = Files.newInputStream(path, StandardOpenOption.CREATE)) {
+            return "opened";
+        } catch (java.nio.file.NoSuchFileException missing) {
+            return failure(missing) + "|" + Files.exists(path);
+        }
+    }
+
+    /** A second open and a directory still count. Only the first stream can read. */
+    public static String channelCreateGates() throws Exception {
+        Path path = Path.of("config/h6-fs-create.bin");
+        Files.write(path, new byte[] {-1, 0, 42});
+        try (InputStream in = Files.newInputStream(path, StandardOpenOption.CREATE)) {
+            Files.newInputStream(path, StandardOpenOption.CREATE);
+            Files.newInputStream(Path.of("config"), StandardOpenOption.CREATE);
+            return Arrays.toString(in.readAllBytes());
+        }
+    }
+
+    /** The mixed array still sets the epoch. Even the singleton counts after it. */
+    public static String channelCreateMixed() throws Exception {
+        Path path = Path.of("config/h6-fs-create-mixed");
+        Files.writeString(path, "known");
+        Files.newInputStream(path, StandardOpenOption.CREATE, StandardOpenOption.READ);
+        Files.newInputStream(path, StandardOpenOption.CREATE);
+        return "done";
+    }
+
     /** An option set the interpreter does not model is counted; its stream is never used. */
     public static String channelCounted() throws Exception {
         OutputStream out = Files.newOutputStream(Path.of("config/h6-fs-append.txt"), StandardOpenOption.APPEND);

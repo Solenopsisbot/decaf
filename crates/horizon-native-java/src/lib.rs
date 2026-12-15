@@ -40419,15 +40419,19 @@ impl<H: Host> Runtime<'_, H> {
                     ("newInputStream", descriptor)
                         if descriptor.starts_with("(Ljava/nio/file/Path;") =>
                     {
-                        // Only the default open (no options) is modelled: `WRITE` and
-                        // `APPEND` throw, `DELETE_ON_CLOSE` deletes at close, and a null
-                        // option or array throws first. A directory fails at the first
-                        // read with the OS's words. All counted.
+                        // CREATE alone is a read-only open. Reuse the channel reader
+                        // (including NoSuchFileException) only for the VFS's own files.
+                        // A directory fails on first read with the OS's words: counted.
                         let default_open = args
                             .get(1)
                             .is_some_and(|options| self.io_empty_array(options));
-                        if !default_open
-                            || self.file_kind(&path) == file_attributes::FileKind::Directory
+                        let kind = self.file_kind(&path);
+                        let create_input = self.io_create_input(r, args)
+                            && (kind == file_attributes::FileKind::Missing
+                                || self.io_files.contains_key(&path)
+                                || self.io_file_bytes.contains_key(&path));
+                        if !(default_open || create_input)
+                            || kind == file_attributes::FileKind::Directory
                         {
                             return self.host.unknown_operand_call(r).map(Some);
                         }
