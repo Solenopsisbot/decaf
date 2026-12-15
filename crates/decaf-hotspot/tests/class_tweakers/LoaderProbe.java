@@ -3,6 +3,7 @@ package decaf.rt;
 import decaf.rt.fabric.Entrypoints;
 import decaf.rt.sandbox.ClassInputs;
 import decaf.rt.sandbox.RewriteCache;
+import decaf.rt.sandbox.Tweaks;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
@@ -21,7 +22,16 @@ public final class LoaderProbe {
 
     private static ModClassLoader fabric(String jar) throws Exception {
         Entrypoints.open(new String[] {jar}, FACTS, NONE, NONE, NONE, NONE, NONE, "SERVER", NONE, NONE);
-        return Driver.loader;
+        // This VM can open another pack. The real parent classes must keep
+        // their original access even when the first pack requested an overlay.
+        var loader = Driver.loader;
+        var locked = Class.forName("net.minecraft.fixture.Locked", false, loader);
+        var steps = Class.forName("net.minecraft.fixture.Steps", false, loader);
+        var callback = Class.forName("net.minecraft.fixture.Callbacks$Callback", false, loader);
+        check(java.lang.reflect.Modifier.isFinal(locked.getModifiers()), "shared class opened");
+        check(java.lang.reflect.Modifier.isFinal(steps.getMethod("step").getModifiers()), "shared method opened");
+        check(!java.lang.reflect.Modifier.isPublic(callback.getModifiers()), "shared callback opened");
+        return loader;
     }
 
     private static void check(boolean ok, String message) {
@@ -67,7 +77,27 @@ public final class LoaderProbe {
         }
     }
 
+    // Simulate the one private JNI call from an otherwise trusted probe. No
+    // class or mod rows are needed to exercise the surface lifetime gate.
+    private static void reserve() throws Exception {
+        var method = Class.forName("decaf.rt.sandbox.LaunchAccess")
+                .getDeclaredMethod("reserve", String.class, String[].class);
+        method.setAccessible(true);
+        method.invoke(null, Path.of(".").toRealPath().toString(), NONE);
+    }
+
     public static void main(String[] args) throws Exception {
+        if (args.length == 1 && args[0].equals("reserved")) {
+            reserve();
+            Tweaks.read(NONE, FACTS);
+            try {
+                Tweaks.read(new String[]{"nonexistent.jar"}, FACTS);
+                throw new AssertionError("opened a second pack on a reserved game surface");
+            } catch (java.io.IOException expected) {
+                if (!expected.getMessage().contains("single-use")) throw expected;
+            }
+            return;
+        }
         String text = Files.readString(Path.of(args[2]));
         String digest = ClassInputs.digest(text.getBytes(StandardCharsets.UTF_8));
         String context = ClassInputs.digest(("tweaks\n\n" + digest).getBytes(StandardCharsets.UTF_8));
@@ -91,6 +121,13 @@ public final class LoaderProbe {
                     }
                 }
             }
+        }
+        try {
+            reserve();
+            throw new AssertionError("reserved a shared surface after a pack already opened");
+        } catch (java.lang.reflect.InvocationTargetException expected) {
+            if (!(expected.getCause() instanceof java.io.IOException e)
+                    || !e.getMessage().contains("already in use")) throw expected;
         }
         if (!errors.isEmpty()) throw new AssertionError(String.join("\n", errors));
     }

@@ -1,7 +1,7 @@
 use super::{fabric, real};
 use crate::{
-    Args, bridge, create_vm, crossings, extract_nested, facts, java_error, jstrings, ms, rss,
-    sandbox, tick_bench,
+    Args, bridge, crossings, extract_nested, facts, java_error, jstrings, ms, rss, sandbox,
+    tick_bench,
 };
 use decaf_hotspot::vm::Vm;
 use jni::objects::JValue;
@@ -26,6 +26,7 @@ pub(crate) fn run<'vm>(
     args: &Args,
     owner: &'vm mut Option<Vm>,
     command_attachment: &mut Option<crate::vm::ThreadAttachment<'vm>>,
+    game_overlay: &mut Option<tempfile::TempDir>,
 ) -> Result<serde_json::Value, String> {
     let t_all = Instant::now();
     let rss_start = rss();
@@ -60,15 +61,19 @@ pub(crate) fn run<'vm>(
         (selection, None)
     } else {
         let rss_before_vm = rss();
-        let (vm, create_ms) = create_vm(owner, &args.cp)?;
+        let (vm, create_ms) = super::create_fabric_vm(owner, &args.cp, game_overlay)?;
         let rss_after_vm = rss();
         // A missing or unpinned loader jar refuses the launch like Fabric's own refusal; a
         // failed attach or detach is an error of the run. `select_in_vm` checks the pins as it
         // copies the jars, so the value is read and hashed once.
         let selection = match real::class_path_value() {
-            Ok(cp) => {
-                crate::attached(vm, |env| Ok(real::select_in_vm(env, &cp, &args.jars, side)))?
-            }
+            Ok(cp) => crate::attached(vm, |env| {
+                let selected = real::select_in_vm(env, &cp, &args.jars, side);
+                if selected.is_ok() {
+                    super::reserve_game_access(env, game_overlay.as_ref())?;
+                }
+                Ok(selected)
+            })?,
             Err(e) => Err(fabric::Refusal::at("resolve", e)),
         };
         (
@@ -600,14 +605,25 @@ mod stale_surface_tests {
             ),
         ] {
             let mut owner = None;
-            let refused = run(&args(dir.path(), stale, false), &mut owner, &mut None);
+            let refused = run(
+                &args(dir.path(), stale, false),
+                &mut owner,
+                &mut None,
+                &mut None,
+            );
             let expected = format!("refused: stale {release} shim release 70d9b323f:");
             assert!(
                 refused.as_ref().is_err_and(|e| e.starts_with(&expected)),
                 "{refused:?}"
             );
             assert!(owner.is_none(), "a VM was created");
-            let census = run(&args(dir.path(), stale, true), &mut owner, &mut None).unwrap();
+            let census = run(
+                &args(dir.path(), stale, true),
+                &mut owner,
+                &mut None,
+                &mut None,
+            )
+            .unwrap();
             assert_eq!(census["verdict"], "refused", "{census}");
             assert_eq!(census["stage"], "shims", "{census}");
             assert!(

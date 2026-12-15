@@ -247,6 +247,9 @@ macro_rules! lane {
                     }
                     let arrays = s.lane_arrays(env, &route, args)?;
                     let answer = dispatch(&mut s.backend, &s.handles, &route, recv, args, &arrays)?;
+                    if route.member.name == "buildAndRegister" && let [id] = args.as_slice() {
+                        s.retain_rule_id(env, *id, &answer)?;
+                    }
                     // As on the boxed path: a loader metadata/origin or game-model answer with no
                     // exact shim class crosses as a counted placeholder.
                     let answer = s.count_unshimmed_loader(&route, answer)?;

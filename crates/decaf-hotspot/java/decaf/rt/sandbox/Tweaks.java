@@ -41,10 +41,10 @@ import decaf.rt.UnknownClassCarrier;
  * {@code ClassCastException} or a missing field where real Fabric runs, and a mod that
  * catches the error could end ran-clean on a wrong answer.
  *
- * <p>{@link TweakSites} finds each such site in a mod class from the table here; the site is then
- * counted or refused instead ({@link #counted}, {@link #checkType}, {@link #injected}). Applying
- * the tweakers to the surface itself, so the widened member behaves as it does on Fabric, is
- * separate work.
+ * <p>On a one-shot launch {@link LaunchAccess} applies a subset of access changes to the
+ * generated shims. {@link TweakSites} still finds each site where the actual surface differs
+ * from the requested one and counts or refuses it ({@link #counted}, {@link #checkType},
+ * {@link #injected}).
  */
 public final class Tweaks {
     private Tweaks() {}
@@ -78,7 +78,23 @@ public final class Tweaks {
      * file from mod"}).
      */
     public static Table read(String[] jars) {
+        return read(new Builder(), jars);
+    }
+
+    /** Only the one-shot command reserves a private game surface. The loader's
+     * ordinary table and that surface must come from exactly the same reads. */
+    public static Table read(String[] jars, String facts) throws IOException {
         var builder = new Builder();
+        builder.launch = LaunchAccess.begin(facts);
+        var table = read(builder, jars);
+        if (builder.launch == null) return table;
+        String applied = builder.launch.install();
+        if (applied.isEmpty()) return table;
+        return new Table(table.classes(), table.methods(), table.fields(), table.injected(),
+                table.enums(), table.memberNames(), table.digest() + "\naccess\n" + applied);
+    }
+
+    private static Table read(Builder builder, String[] jars) {
         for (String jar : jars) {
             try (var file = new JarFile(jar)) {
                 ZipEntry meta = file.getEntry("fabric.mod.json");
@@ -122,6 +138,7 @@ public final class Tweaks {
      * for an unobfuscated 26.x game. The transitive prefix only affects development tools.
      */
     static final class Builder {
+        LaunchAccess launch;
         final Map<String, Integer> classes = new HashMap<>(), methods = new HashMap<>(), fields = new HashMap<>();
         final Map<String, Set<String>> injected = new HashMap<>(), enums = new HashMap<>();
         final Set<String> memberNames = new HashSet<>();
@@ -196,6 +213,9 @@ public final class Tweaks {
                     }
                     default -> throw Bridge.refuse("Unsupported type: '" + t[1] + "' in " + file);
                 }
+                // Keep the actual tokens for a launch permission. A concatenated key can
+                // collide with a malformed name or descriptor in an untrusted file.
+                if (launch != null) launch.declare(t, access);
                 // AccessWidenerImpl.applyAccess also opens the owner of a widened member.
                 if (access != MUTABLE) classes.merge(t[2], access, (a, b) -> a | b);
             }

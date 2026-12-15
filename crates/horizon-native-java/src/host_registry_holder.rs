@@ -440,6 +440,17 @@ pub(crate) fn static_call(
     if crate::host_registry::is_root_registry(registry) {
         return Some(host.unknown_host_call(r));
     }
+    if crate::host_registry::registry_id(registry) == Some("minecraft:game_rule") {
+        let id = host_ids::identifier_key(id_or_key)
+            .map(str::to_owned)
+            .or_else(|| host_ids::resource_key_parts(id_or_key).map(|(_, id)| id));
+        if id
+            .as_deref()
+            .is_some_and(|id| host.rule_registration_conflict("minecraft:game_rule", id, value))
+        {
+            return Some(host.unknown_host_call(r));
+        }
+    }
     // `registerForHolder` is `MappedRegistry.register`, which starts with
     // `Objects.requireNonNull(value)`: a null value throws and registers nothing, so the call
     // is counted and nothing is recorded or bound (r22 review M1, as `register` does, r21 FU1).
@@ -729,6 +740,11 @@ fn registry_call(
             let Holding::Entry(entry) = host.registration_holding(registry, value) else {
                 return Some(host.unknown_host_call(r));
             };
+            if registry == "minecraft:game_rule"
+                && let Some(identifier) = host.fabric_rules.identifier(value)
+            {
+                return Some(Ok(identifier));
+            }
             Some(Ok(host_ids::identifier_of_text(&entry.id)))
         }
         ("containsKey", "(Lnet/minecraft/resources/Identifier;)Z")

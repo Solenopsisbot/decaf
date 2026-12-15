@@ -149,6 +149,14 @@ The README's decision ("counted placeholders on HotSpot", 2026-12-04), as built.
 
 `decaf.rt.Placeholders` (`java/decaf/rt/`) generates the classes with `java.lang.classfile`, one per declared type, cached in a `ClassValue`, each in its own small loader whose parent is the type's loader. The object carries the call's interpreter key and text in two private fields. The same placeholder crossing twice is the same Java object while it is reachable (the handle slab's reverse index), so two reads of a `static final` agree.
 
+A read of `BlockState.CODEC`, `UUIDUtil.CODEC` or `UUIDUtil.AUTHLIB_CODEC` still counts. On the pinned Fabric surface, the bridge records the exact placeholder from the static field route in `DfuCodecs` for this loader and bridge epoch. The 26.3 oracle identified all three as distinct, non-null DFU `Codec$2` instances. Their names are unknown. The bridge keeps the placeholder and refuses attempts to inspect it.
+
+Three methods can wrap that reference without inspecting it. `fieldOf(String)`, `optionalFieldOf(String)` and `listOf()` call the original parent DFU 10.0.21 interface defaults after verifying the class digests and receiver identity. The resulting DFU wrappers retain the same reference, including through storage and record construction. Empty lists and absent optionals can decode without using it. An operation that reaches the leaf, including a request for its name, raises the producer's original counted refusal. All other producers and overloads keep their original refusal.
+
+The same defaults apply to `LootItemCondition.CODEC`. Vanilla's `LootItemConditionalFunction.commonFields` calls `optionalFieldOf(String)` on this field. The pinned Fabric declarations and DFU 10.0.21 contain no override of these three methods applicable to a `Codec` implementation.
+
+The same three deferred defaults also apply to `DataComponentPatch.CODEC`, still counted. The 26.3 `ItemStackTemplate` oracle captures a components codec with a `DataComponentPatch` value function. It supports a non-null field at registration. The bridge does not infer a name or model either conversion.
+
 Back across the boundary, `mint` recognises a generated placeholder by its package and decodes it to the same `UnknownValue` (`Placeholders.key`); a final shim placeholder is already bound to it in the slab (`adopt`). A native then:
 
 - refuses a placeholder receiver before the host runs, as the interpreter's `invoke_host_instance` does. That includes H3's instance field accessors, so reading a field of a shim placeholder refuses.

@@ -1060,6 +1060,8 @@ impl crate::StdHost {
             ))
             .is_some_and(|(registry, location)| {
                 crate::vanilla_registry_keys::is_static_resource_key(&registry, &location, neoforge)
+                    // MappedRegistry retains the key as well as its Identifier.
+                    || (!neoforge && self.fabric_rules.holds_key(&registry, &location))
             }),
             // Static `BuiltInRegistries.*` (and `NeoForgeRegistries.*` on NeoForge only).
             HostKind::Registry => handle.key().get(1..).is_some_and(|id| {
@@ -1082,9 +1084,14 @@ impl crate::StdHost {
             }
             // Fabric API static final `Identifier` constants (`Event.DEFAULT_PHASE`,
             // `ResourceReloaderKeys$Server.FUNCTIONS`, `ServerMessageDecoratorEvent.{CONTENT,STYLING}_PHASE`,
-            // `RecipeSynchronization.RECIPE_SYNC_EVENT_PHASE`) on Fabric only. Dynamic
-            // `HostKind::Identifier` handles are never pinned.
+            // `RecipeSynchronization.RECIPE_SYNC_EVENT_PHASE`) on Fabric only.
             HostKind::FabricStaticIdentifier => !neoforge,
+            // The registration retains this Identifier instance, never another
+            // fresh object with the same text.
+            HostKind::Identifier => !neoforge && self.fabric_rules.holds_identifier(handle),
+            HostKind::GameRuleCategory => self.verified_rule_handle(handle),
+            // GameRuleEventsImpl.VALUE_UPDATES retains the event for the session.
+            HostKind::FabricEvent => !neoforge && crate::host_events::is_rule_event(handle),
             // Exact `public static final TagKey` fields (`EntityTypeTags.*` in `vanilla_values.rs`).
             // Because `TagKey.create` interns through `TagKey.VALUES`, a dynamic `create` equal
             // to any static field shares the same handle and is also pinned.

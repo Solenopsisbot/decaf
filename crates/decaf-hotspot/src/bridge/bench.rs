@@ -846,9 +846,21 @@ mod tests {
         let mut cp = vec![out.clone()];
         if let Some(dir) = shims {
             cp.push(dir.join("shims.jar"));
-            cp.extend(std::env::split_paths(
-                &std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap(),
-            ));
+            let libs = std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap();
+            // This isolated loader test compiles no logging/impl (see
+            // java_sources). Give it only its API dependencies. A partial
+            // logging stack is correctly rejected by GameLogging.ensure.
+            cp.extend(std::env::split_paths(&libs).filter(|path| {
+                test != "game_rule_literal_sites"
+                    || path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            ["brigadier-", "datafixerupper-", "fastutil-", "guava-"]
+                                .iter()
+                                .any(|prefix| name.starts_with(prefix))
+                        })
+            }));
         }
         let cp = std::env::join_paths(cp).unwrap();
         let mut config = VmConfig::from_env(cp.to_str().unwrap()).unwrap();
@@ -1105,6 +1117,105 @@ mod tests {
         drop(previous);
         attachment.detach().unwrap();
         // SAFETY: the last scope joined its reaper and the owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    fn game_rule_carriers_require_pinned_facts_and_original_allocations() {
+        use super::super::{FABRIC_BOOLEAN_BUILDER, FABRIC_RULE_BUILDER, GAME_RULE_CATEGORY};
+        let mut facts = Facts::default();
+        for class in [
+            GAME_RULE_CATEGORY,
+            FABRIC_RULE_BUILDER,
+            FABRIC_BOOLEAN_BUILDER,
+        ] {
+            facts.insert_class(class, Shim::default());
+        }
+        facts.set_full_surface_digest(
+            "c7d02f8d9c00c8cf17c54e7efd5bc67dc18f331bb140c76a0ae6fe20b8ec44cd",
+        );
+        let mut s = State::new(StdHost::with_counted_history(), facts);
+        let field = route(
+            GAME_RULE_CATEGORY,
+            "DROPS",
+            &format!("L{GAME_RULE_CATEGORY};"),
+            RouteKind::StaticField,
+        );
+        let factory = route(
+            FABRIC_RULE_BUILDER,
+            "forBoolean",
+            &format!("(Z)L{FABRIC_BOOLEAN_BUILDER};"),
+            RouteKind::Static,
+        );
+        let category = s.backend.host().get_static(&field.member).unwrap();
+        let builder = s
+            .backend
+            .host()
+            .literal_game_rule_call(&factory.member, &[Value::Int(1)])
+            .unwrap();
+        for value in [category, builder] {
+            let Value::Host(h) = &value else { panic!() };
+            assert!(s.backend.host().verified_rule_handle(h));
+            assert!(
+                !s.backend
+                    .host()
+                    .verified_rule_handle(&HostRef::new(h.kind(), h.key()))
+            );
+            assert!(s.exact_shim_class(h).is_none());
+            assert!(!s.should_session_pin(&value));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn game_rule_literal_sites() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims("game_rule_literal_sites", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all JNI references stay within this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let path = dir.join("facts.txt");
+            let facts = Facts::read(path.to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(),facts)?);
+            let input = env.new_string(path.to_string_lossy()).unwrap();
+            let array = env.call_static_method("decaf/rt/GameRuleProbe","run","(Ljava/lang/String;)[Ljava/lang/Object;", &[JValue::Object(&input)])
+                .and_then(|v| v.l()).map_err(|_|crate::java_error(env))?;
+            let array = JObjectArray::from(array);
+            let builder = env.get_object_array_element(&array,0).unwrap();
+            let bounded = env.get_object_array_element(&array,1).unwrap();
+            let value = super::super::linked_value(env,&builder)?.unwrap();
+            let Value::Host(h) = &value else { panic!("unlinked builder") };
+            assert_eq!(h.kind(), HostKind::FabricBooleanRuleBuilder);
+            let forged = Value::Host(HostRef::new(h.kind(),h.key()));
+            assert!(super::super::java_for_or_why(env, forged, "Ljava/lang/Object;").is_err());
+            let id = with(|s| s.backend.host().invoke(&route("net/minecraft/resources/Identifier","fromNamespaceAndPath",
+                "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",RouteKind::Static).member,
+                &[Value::Ref(Some("example".into())), Value::Ref(Some("flag".into()))]).unwrap());
+            let identifier = super::super::java_for_or_why(env,id.clone(),"Lnet/minecraft/resources/Identifier;")?;
+            let rule = env.call_method(&builder,"buildAndRegister",
+                "(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/world/level/gamerules/GameRule;",
+                &[JValue::Object(&identifier)]).and_then(|v|v.l()).map_err(|_|crate::java_error(env))?;
+            for (rule,expected) in [(&rule,"example:flag"), (&bounded,"example:radius")] {
+                let actual = env.call_method(rule,"id","()Ljava/lang/String;",&[])
+                    .and_then(|v|v.l()).map_err(|_|crate::java_error(env))?;
+                let text:String = env.get_string((&actual).into()).unwrap().into();
+                assert_eq!(text,expected);
+            }
+            with(|s| {
+                assert!(s.session_pins.contains_key(&s.handles.id(&id).unwrap()));
+                assert!(!s.session_pins.contains_key(&s.handles.id(&value).unwrap()));
+                assert_eq!(s.unknown_count(),0);
+            });
+            Ok(())
+        }).unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: the scope joined its reaper and the owner detached.
         unsafe { vm.destroy() }.unwrap();
         std::fs::remove_dir_all(out).unwrap();
     }

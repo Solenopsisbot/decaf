@@ -118,6 +118,7 @@ pub use fabric_exact::{
     FabricExactCustomIterEntries, FabricExactJar, FabricExactMod, FabricExactOrigin,
     FabricExactRoot, fabric_exact_provides, fabric_exact_root, fabric_version_display_class,
 };
+mod fabric_game_rules;
 mod fabric_json;
 pub use fabric_json::fabric_mod_json;
 #[cfg(test)]
@@ -4779,6 +4780,7 @@ pub struct StdHost {
     io_file_bytes: cow_io::IoFileBytes,
     io_dirs: cow_io::IoDirs,
     registrations: Vec<RegistryEntry>,
+    fabric_rules: fabric_game_rules::State,
     /// Registry keys (`registry/id`) whose declaration was inferred from the
     /// builder calls a registration's value carries. An explicit adapter may
     /// replace these; every other declaration stays all-or-nothing.
@@ -5366,6 +5368,7 @@ impl StdHost {
             io_file_bytes: Default::default(),
             io_dirs: Default::default(),
             registrations: Vec::new(),
+            fabric_rules: fabric_game_rules::State::default(),
             inferred_declarations: BTreeSet::new(),
             content_builders: Default::default(),
             bootstrap_injectors_ran: false,
@@ -8826,6 +8829,9 @@ impl StdHost {
             (!namespace.is_empty() && !path.is_empty()).then(|| format!("{namespace}:{path}"))
         })?;
         let value = args.get(value_index).cloned().unwrap_or(Value::Void);
+        if self.rule_registration_conflict(registry, &id, &value) {
+            return None;
+        }
         // Every `register` overload ends in `MappedRegistry.register(key, value, info)`, whose
         // first act is `Objects.requireNonNull(value)` (26.3): a `null` value throws there and
         // registers nothing. The call stays counted, and nothing is recorded (r21 re-review
@@ -9429,6 +9435,7 @@ impl StdHost {
     /// record becomes unknown. An item or block already built keeps the record its constructor
     /// read (26.3's constructors read the builder once).
     pub(crate) fn counted_call_reached(&mut self, value: &Value) {
+        self.fabric_rules.invalidate(value);
         let Some(marker) = expect_ref(value) else {
             return;
         };
@@ -9447,6 +9454,7 @@ impl StdHost {
     /// A counted call's reachable set could not be bounded (the walk saturated): every tracked
     /// property builder may have been changed, so every builder's record becomes unknown.
     pub(crate) fn counted_call_reached_everything(&mut self) {
+        self.fabric_rules.builders.clear();
         let builders = self
             .item_property_builders
             .keys()
@@ -11933,6 +11941,9 @@ impl Host for StdHost {
             return value;
         }
         self.record(r, None, &[]);
+        if let Some(value) = self.rule_category_field(r) {
+            return Ok(value);
+        }
         // `ModEnvironment` and `CustomValue.CvType` (`fabric_mods.rs`).
         // ModOrigin.Kind constants (mod_origin.rs).
         if let Some(value) = host_creative_tab::feature_flag_static_field(r) {
@@ -12535,6 +12546,9 @@ impl Host for StdHost {
             self.random_bit_scope = None;
         }
         self.record(r, None, args);
+        if let Some(result) = self.rule_event(r, args) {
+            return result;
+        }
         if let Some(result) = vanilla_values::static_call(self, r, args) {
             return result;
         }
@@ -13810,7 +13824,11 @@ impl Host for StdHost {
                 let (registry, location) =
                     (args.first().unwrap_or(&null), args.get(1).unwrap_or(&null));
                 let id = java_identifier::id_text(self, location);
-                Ok(host_ids::resource_key(registry, location, id))
+                let key = host_ids::resource_key(registry, location, id);
+                if !self.is_neoforge_game_classes() {
+                    self.fabric_rules.note_created_key(&key);
+                }
+                Ok(key)
             }
             ("net/minecraft/tags/TagKey", "create", descriptor)
                 if descriptor.ends_with("Lnet/minecraft/tags/TagKey;") =>
@@ -14166,6 +14184,9 @@ impl Host for StdHost {
             return value;
         }
         self.record(r, Some(receiver), args);
+        if let Some(result) = self.rule_instance(r, receiver, args) {
+            return result;
+        }
         if let Some(value) = bootstrap_constants::virtual_call(receiver, r) {
             return Ok(value);
         }
@@ -18227,7 +18248,10 @@ impl Host for StdHost {
                         "identifier" | "location",
                         "()Lnet/minecraft/resources/Identifier;"
                         | "()Lnet/minecraft/resources/ResourceLocation;",
-                    ) => host_ids::key_location(receiver),
+                    ) => self
+                        .fabric_rules
+                        .key_identifier(receiver)
+                        .or_else(|| host_ids::key_location(receiver)),
                     // `ResourceKey.registry()`: the registry's id.
                     (
                         "registry",

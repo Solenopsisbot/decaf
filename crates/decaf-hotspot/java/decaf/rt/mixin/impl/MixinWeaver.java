@@ -2,6 +2,7 @@ package decaf.rt.mixin.impl;
 
 import decaf.rt.Refused;
 import decaf.rt.sandbox.Boundary;
+import decaf.rt.sandbox.MixinNodes;
 import decaf.rt.mixin.Counted;
 import decaf.rt.mixin.Weaving;
 
@@ -23,6 +24,8 @@ import org.spongepowered.asm.mixin.FabricUtil;
 import org.spongepowered.asm.mixin.MixinEnvironment;
 import org.spongepowered.asm.mixin.Mixins;
 import org.spongepowered.asm.mixin.transformer.Config;
+import org.spongepowered.asm.mixin.transformer.ext.Extensions;
+import org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext;
 import org.spongepowered.asm.service.MixinService;
 
 /**
@@ -142,6 +145,11 @@ public final class MixinWeaver implements Weaving {
         }
     }
 
+    /** Called from the pinned TargetClassContext in place of its Extensions.preApply call. */
+    public static void preApply(Extensions registry, ITargetClassContext context, java.util.SortedSet<?> mixins) {
+        MixinNodes.preApply(mixins, () -> registry.preApply(context));
+    }
+
     /** See {@link Weaving#open}. */
     public static Weaving open(ClassLoader loader, Owners owners, String side, String[] rows) throws Exception {
         if (!OPENED.compareAndSet(false, true))
@@ -162,6 +170,7 @@ public final class MixinWeaver implements Weaving {
         installPropertyService();
         // H7 adversarial round: before anything can load Mixin's exporter (docs/hotspot/mixin.md).
         MixinFiles.install(MixinBootstrap.class.getClassLoader());
+        MixinNodes.install(loader, MixinBootstrap.class);
         MixinBootstrap.init();
 
         Map<String, Configs.Selected> byName = new HashMap<>();
@@ -507,12 +516,15 @@ public final class MixinWeaver implements Weaving {
         byte[] out;
         int before = Boundary.refusalCount();
         long counted = countedHere();
+        MixinNodes.Trace edits = MixinNodes.begin();
+        boolean changed = true;
         try {
             out = Service.transformer.transformClassBytes(name, name, bytes);
             reselect();
             // A refusal Mixin swallowed while weaving this class (see start()).
             String refusal = Boundary.refusalAt(before);
             if (refusal != null) throw new IllegalStateException("refused while weaving: " + refusal);
+            changed = countedHere() != counted;
         } catch (Throwable t) {
             synchronized (this) {
                 failed++;
@@ -520,6 +532,9 @@ public final class MixinWeaver implements Weaving {
             }
             // fabric-loader's Knot: "Mixin transformation of <class> failed".
             throw new Refused("Mixin transformation of " + name + " failed: " + Weaving.describe(t));
+        } finally {
+            // A counted or failed weave may have left an edit that another target will use.
+            if (edits != null && edits.finish(changed)) uncertain.add(name);
         }
         if (out != bytes) {
             synchronized (this) {
@@ -528,7 +543,7 @@ public final class MixinWeaver implements Weaving {
         }
         // The weave ran a counted call, or selection did and this class is woven: the bytes
         // may differ from Fabric's. loaded() counts this load and every later one.
-        if (countedHere() != counted || (selectionCounted && out != bytes)) uncertain.add(name);
+        if (changed || (selectionCounted && out != bytes)) uncertain.add(name);
         return out;
     }
 

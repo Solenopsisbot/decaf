@@ -87,6 +87,7 @@ public class ModClassLoader extends URLClassLoader {
     /** Shim enum constants: {@code owner.name}; real fields, never rewritten. */
     private final Set<String> enumConstants = new HashSet<>();
     private final ShimFields fullFields;
+    private final boolean ruleSurface;
     // Keep the launch's immutable owner index with its loader. A later plan can reuse a
     // binary name or even the same jar path under different surviving roots.
     private final Map<String, Set<String>> jarOwners = ModThreads.jarOwnerSnapshot();
@@ -211,6 +212,10 @@ public class ModClassLoader extends URLClassLoader {
         // first line avoids a 23 MiB Old-Gen byte[] spike and skips parsing 186k unused rows.
         Path factsPath = Path.of(facts);
         String shimDigest = readFullSurfaceDigest(factsPath);
+        // Preserve ordinary calls (including the existing counted tweaker
+        // plan) on all other surfaces. The header alone never authorizes a
+        // call. Rust verifies the full table, Java checks the actual shims.
+        ruleSurface = "c7d02f8d9c00c8cf17c54e7efd5bc67dc18f331bb140c76a0ae6fe20b8ec44cd".equals(shimDigest);
         if (shimDigest != null) {
             var shimIndex = ShimFields.index(parent, shimDigest);
             shims = null;
@@ -776,7 +781,7 @@ public class ModClassLoader extends URLClassLoader {
                                 if (wrapCallback) {
                                     wrapPluginCallback(mb, code, mName, source, offset, sandboxPass);
                                 } else {
-                                    mb.transformCode(code, loaderQueries(cm, cls, offset, (cob, coe) -> {
+                                    mb.transformCode(code, loaderQueries(cm, code, cls, offset, (cob, coe) -> {
                                         int siteOffset = offset[0];
                                         if (coe instanceof Instruction ins) {
                                             offset[0] = advanceOffset(siteOffset, ins);
@@ -840,17 +845,63 @@ public class ModClassLoader extends URLClassLoader {
     private static final String LOADER_IMPL = "net/fabricmc/loader/impl/FabricLoaderImpl";
     private static final String LOADER_API = "net/fabricmc/loader/api/FabricLoader";
 
+    private static final DirectMethodHandleDesc RULE_LITERAL_SITE = MethodHandleDesc.ofMethod(
+            DirectMethodHandleDesc.Kind.STATIC, ClassDesc.of("decaf.rt.Carriers"), "literalRuleSite",
+            MethodTypeDesc.of(CD_CallSite, CD_MethodHandles_Lookup, CD_String, CD_MethodType));
+
+    // A line number may start at the call rather than its first argument.
+    // Metadata between the two is harmless only when no control-flow edge
+    // could enter at that position. Keep all labels and exception metadata.
+    private static boolean straightLine(CodeModel body) {
+        if (!(body instanceof CodeAttribute code) || !code.exceptionHandlers().isEmpty()) return false;
+        for (var element : body) {
+            if (element instanceof java.lang.classfile.instruction.BranchInstruction
+                    || element instanceof TableSwitchInstruction || element instanceof LookupSwitchInstruction
+                    || element instanceof DiscontinuedInstruction) return false;
+        }
+        return true;
+    }
+
+    // A counted primitive answer may have the same bits as a constant.
+    // Prove adjacency on the original code, breaking at potential joins. A
+    // nonliteral call still takes the ordinary counted path. In particular
+    // a private method is eligible only at an already widened call site.
+    private boolean literalRuleSite(String caller, InvokeInstruction call, int integers, boolean bool) {
+        if (!ruleSurface || integers == 0 || call.opcode() != Opcode.INVOKESTATIC || call.isInterface()
+                || needsCustomRewrite(call) || sandbox.needsInvoke(call)) return false;
+        String owner = call.owner().asInternalName();
+        if (bool && owner.equals(Carriers.RULE_BUILDER) && call.name().equalsString("forBoolean")
+                && call.type().equalsString(Carriers.FOR_BOOLEAN)) {
+            return isShim(owner) && isShim(Carriers.BOOLEAN_BUILDER) && tweakPlan(caller, call) == null;
+        }
+        if (integers < 3 || !owner.equals(Carriers.RULE + "s") || !call.name().equalsString("registerInteger")
+                || !call.type().equalsString(Carriers.REGISTER_INTEGER) || !isShim(owner)) return false;
+        var plan = tweakPlan(caller, call);
+        return plan != null && plan.kind() == TweakSites.Kind.COUNT
+                && plan.key().equals("class tweaker method " + owner + "#registerInteger" + Carriers.REGISTER_INTEGER);
+    }
+
     /**
      * Fabric Loader 0.20.1's API getInstance() reads FabricLoaderImpl.INSTANCE. The host
      * carrier implements the API but cannot inhabit that final implementation class. Use
      * the API only when the very next element consumes the singleton in an environment
      * query. Even a label between the two could introduce a different receiver.
      */
-    private CodeTransform loaderQueries(ClassModel cm, String caller, int[] offset, CodeTransform next) {
+    private CodeTransform loaderQueries(ClassModel cm, CodeModel body, String caller, int[] offset, CodeTransform next) {
         // invokestatic with an InterfaceMethodref requires class file version 52.
         if (fullFields == null || !hasFabricLoader() || cm.majorVersion() < ClassFile.JAVA_8_VERSION) return next;
         return new CodeTransform() {
             FieldInstruction pending;
+            int integers;
+            boolean bool;
+            boolean metadata;
+            Boolean linear;
+
+            private boolean uninterrupted() {
+                if (!metadata) return true;
+                if (linear == null) linear = straightLine(body);
+                return linear;
+            }
 
             @Override
             public void accept(CodeBuilder code, CodeElement element) {
@@ -871,6 +922,25 @@ public class ModClassLoader extends URLClassLoader {
                         return;
                     }
                     next.accept(code, field);
+                }
+                if (element instanceof InvokeInstruction call && literalRuleSite(caller, call, integers, bool)
+                        && uninterrupted()) {
+                    code.invokedynamic(DynamicCallSiteDesc.of(RULE_LITERAL_SITE, call.name().stringValue(), call.typeSymbol()));
+                    offset[0] += call.sizeInBytes();
+                    integers = 0;
+                    bool = false;
+                    return;
+                }
+                if (element instanceof java.lang.classfile.instruction.ConstantInstruction c
+                        && c.constantValue() instanceof Integer n && !needsCustomRewrite(element)) {
+                    if (integers == 0) metadata = false;
+                    integers++;
+                    bool = n == 0 || n == 1;
+                } else if (!(element instanceof Instruction)) {
+                    metadata = true;
+                } else {
+                    integers = 0;
+                    bool = false;
                 }
                 if (element instanceof FieldInstruction f && f.opcode() == Opcode.GETSTATIC
                         && f.name().equalsString("INSTANCE") && f.owner().asInternalName().equals(LOADER_IMPL)
@@ -1069,6 +1139,10 @@ public class ModClassLoader extends URLClassLoader {
                             || e instanceof InvokeDynamicInstruction idi && (isLambda(idi) || sandbox.needsInvokeDynamic(idi))
                             || e instanceof InvokeInstruction call
                                 && (fullFields != null && fullFields.routedOwner(call) != null || sandbox.needsInvoke(call))
+                            || ruleSurface && fullFields != null && hasFabricLoader() && e instanceof InvokeInstruction factory
+                                && factory.opcode() == Opcode.INVOKESTATIC && factory.name().equalsString("forBoolean")
+                                && factory.owner().asInternalName().equals(Carriers.RULE_BUILDER)
+                                && factory.type().equalsString(Carriers.FOR_BOOLEAN)
                             || e instanceof FieldInstruction fi && rewritesField(fi)
                             || tweakPlan(caller, e) != null) {
                         found = true;

@@ -252,7 +252,101 @@ public final class Carriers {
         }
     }
 
-    private static boolean pinnedClass(Class<?> cls, String expected) throws Exception {
+    static final String RULE_BUILDER = "net/fabricmc/fabric/api/gamerule/v1/GameRuleBuilder";
+    static final String BOOLEAN_BUILDER = RULE_BUILDER + "$BooleanRuleBuilder";
+    static final String RULE = "net/minecraft/world/level/gamerules/GameRule";
+    static final String CATEGORY = RULE + "Category";
+    static final String FOR_BOOLEAN = "(Z)L" + BOOLEAN_BUILDER + ";";
+    static final String REGISTER_INTEGER = "(Ljava/lang/String;L" + CATEGORY + ";III)L" + RULE + ";";
+
+    // Parent-loaded fdcd7c055 shims only. The pins cover every body, the
+    // static field accessors, inherited builder methods and covariant bridges.
+    // No unguarded default interface or inherited non-Object methods.
+    static boolean isGameRuleShim(Class<?> cls) {
+        try {
+            if (cls == null || !isShim(cls) || cls.getInterfaces().length != 0
+                    || (cls.getModifiers() & ~Modifier.STATIC) != (Modifier.PUBLIC | Modifier.FINAL)
+                    || !pinnedClass(load(RULE), "0ad06b847d406b3b6a37498926f0a4b30b9d5cdbf2ad792eeacdef3c2fd270be")) {
+                return false;
+            }
+            if (cls == load(CATEGORY)) {
+                return cls.getSuperclass() == Record.class && cls.isRecord()
+                        && shimDeclaresMethod(CATEGORY, "toString", "()Ljava/lang/String;")
+                        && shimDeclaresMethod(CATEGORY, "equals", "(Ljava/lang/Object;)Z")
+                        && shimDeclaresMethod(CATEGORY, "hashCode", "()I")
+                        && pinnedClass(cls, "26855a7237d1ac6b1e1c48fa243ad3ae4347b152dac42efe2a9f4c119aa737d8");
+            }
+            Class<?> base = load(RULE_BUILDER);
+            return cls == load(BOOLEAN_BUILDER) && cls.getSuperclass() == base
+                    && isShim(base) && base.getSuperclass() == Object.class && base.getInterfaces().length == 0
+                    && cls.getMethod("equals", Object.class).getDeclaringClass() == Object.class
+                    && cls.getMethod("hashCode").getDeclaringClass() == Object.class
+                    && cls.getMethod("toString").getDeclaringClass() == Object.class
+                    && pinnedClass(base, "fbb7411f74c6c00ad42e0d80a2c051fc5f4440831981cc82b75b0bb2dac63f80")
+                    && pinnedClass(cls, "5ecc9295297d9399c625b10a2b257542876d799d3b9e08186251b9ffffb2fbe0");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    // A private array binds the proof to this exact crossing. A normal shim,
+    // named call or scalar route can never reuse the proof while it is live.
+    private static final ThreadLocal<Object[]> RULE_LITERALS = new ThreadLocal<>();
+
+    static boolean literalRuleOperands(Object[] args) {
+        return args != null && RULE_LITERALS.get() == args;
+    }
+
+    private static Object literalRuleCall(String owner, String name, String desc, Object[] args) {
+        int route = Bridge.declaredRoute(owner, name, desc);
+        if (RULE_LITERALS.get() != null) throw Bridge.refuse("nested literal game rule call");
+        RULE_LITERALS.set(args);
+        try {
+            return Bridge.call(route, null, args);
+        } finally {
+            RULE_LITERALS.remove();
+        }
+    }
+
+    // Only emitted by ModClassLoader for adjacent constants. Preserve the
+    // original verifier descriptor, including the concrete category class.
+    public static java.lang.invoke.CallSite literalRuleSite(MethodHandles.Lookup caller, String name, MethodType type)
+            throws ReflectiveOperationException {
+        String desc = type.descriptorString();
+        String owner;
+        if (!(caller.lookupClass().getClassLoader() instanceof ModClassLoader)
+                || !caller.hasFullPrivilegeAccess() || !isGameRuleShim(load(CATEGORY))) {
+            throw Bridge.refuse("unverified game rule site");
+        }
+        if (name.equals("forBoolean") && desc.equals(FOR_BOOLEAN)
+                && type.returnType() == load(BOOLEAN_BUILDER) && isGameRuleShim(type.returnType())) {
+            owner = RULE_BUILDER;
+        } else if (name.equals("registerInteger") && desc.equals(REGISTER_INTEGER)
+                && type.parameterType(1) == load(CATEGORY) && type.returnType() == load(RULE)
+                && pinnedIntegerOwner()) {
+            owner = RULE + "s";
+        } else {
+            throw Bridge.refuse("unverified game rule call");
+        }
+        var lookup = MethodHandles.lookup();
+        lookup.ensureInitialized(load(owner));
+        var target = lookup.findStatic(Carriers.class, "literalRuleCall",
+                MethodType.methodType(Object.class, String.class, String.class, String.class, Object[].class));
+        return new java.lang.invoke.ConstantCallSite(target.bindTo(owner).bindTo(name).bindTo(desc)
+                .asCollector(Object[].class, type.parameterCount()).asType(type));
+    }
+
+    private static boolean pinnedIntegerOwner() {
+        try {
+            Class<?> rules = load(RULE + "s");
+            return isShim(rules)
+                    && pinnedClass(rules, "4fb6737afa1ff4c384bb9295978316f512fd7c4100a588aa4edc9a35539f5886");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    static boolean pinnedClass(Class<?> cls, String expected) throws Exception {
         if (cls == null || cls.getClassLoader() != Carriers.class.getClassLoader()) return false;
         try (var stream = cls.getResourceAsStream("/" + internal(cls) + ".class")) {
             if (stream == null) return false;

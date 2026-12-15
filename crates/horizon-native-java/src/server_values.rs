@@ -36,8 +36,8 @@ pub(crate) fn to_string(key: &str) -> Option<String> {
     if let Some(id) = key.strip_prefix(LEVEL_RESOURCE) {
         return Some(format!("/{id}"));
     }
-    // `GameRule.toString` is its id's short form: a vanilla rule's id (the
-    // only rules a key names) is in `minecraft`.
+    // `GameRule.toString` is its id's short form. Only `minecraft` drops
+    // its namespace. Fabric registrations retain other namespaces.
     if let Some(id) = key.strip_prefix(GAME_RULE) {
         return Some(id.to_owned());
     }

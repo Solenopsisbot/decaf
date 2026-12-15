@@ -1328,7 +1328,7 @@ fn tweaker_loader_lifetime_and_cache_context() {
     // These exact lines (no comments) are also the reader's digest input.
     let rows = write(
         &s.dir.join("lifetime.classtweaker"),
-        "classTweaker v2 official\naccessible method game/Entity tick ()V\naccessible method game/Rules registerInteger (Ljava/lang/String;I)I\ninject-interface game/Item fixture/Extra\n",
+        "classTweaker v2 official\naccessible method game/Entity tick ()V\naccessible method game/Rules registerInteger (Ljava/lang/String;I)I\ninject-interface game/Item fixture/Extra\nextendable class net/minecraft/fixture/Locked\nextendable method net/minecraft/fixture/Steps step ()I\naccessible class net/minecraft/fixture/Callbacks$Callback\n",
     );
     let body =
         r#"KEPT = Rules.registerInteger("x", 3); KEPT = (Object) new Item() instanceof Parent;"#;
@@ -1349,4 +1349,289 @@ fn tweaker_loader_lifetime_and_cache_context() {
         .arg(tweaked)
         .arg(bare)
         .arg(rows));
+    run(Command::new("java").current_dir(&s.dir).args([
+        "-cp",
+        "probe:runtime:shims/shims.jar",
+        "decaf.rt.LoaderProbe",
+        "reserved",
+    ]));
+}
+
+/// The parent must define the actual widened classes. A method reference to the
+/// private static bridge, unlike an ordinary invocation, cannot use a counted site.
+/// Keep the caller and rewrite cache across launches while changing just the provider.
+#[test]
+fn selected_game_access_is_exact_and_private_to_one_launch() {
+    let s = surface();
+    let caller = mod_jar(
+        s,
+        "game_access",
+        r#"
+        if ((net.minecraft.resources.Identifier.class.getModifiers() & 16) == 0)
+            throw new AssertionError("changed an audited exact carrier");
+        class Child extends net.minecraft.fixture.Locked {
+            @Override public int open() { return 2; }
+        }
+        class Derived extends net.minecraft.fixture.Steps {
+            @Override public int step() { return 17; }
+        }
+        if (Child.class.getSuperclass() != net.minecraft.fixture.Locked.class ||
+            Derived.class.getSuperclass() != net.minecraft.fixture.Steps.class)
+            throw new AssertionError("split shim identity");
+        net.minecraft.fixture.Callbacks.Callback cb = () -> 17;
+        if (cb.run() != 17 || (net.minecraft.fixture.Callbacks.Callback.class.getModifiers() & 1) == 0)
+            throw new AssertionError("callback not open");
+        java.util.function.Consumer<net.minecraft.fixture.Callbacks.Callback> send =
+            net.minecraft.fixture.Callbacks::submit;
+        send.accept(cb);
+        try {
+            net.minecraft.fixture.Callbacks.submit(cb, 0);
+            throw new AssertionError("opened another overload");
+        } catch (IllegalAccessError expected) {}
+        "#,
+        None,
+    );
+    let dir = s.dir.join("game-grant");
+    let provider = dir.join("provider.jar");
+    let classes = dir.join("classes");
+    write(
+        &classes.join("fabric.mod.json"),
+        r#"{"schemaVersion":1,"id":"game-grant","version":"1","accessWidener":"game.ct"}"#,
+    );
+    let class = "extendable class net/minecraft/fixture/Locked";
+    let method = "extendable method net/minecraft/fixture/Steps step ()I";
+    let callback = "accessible class net/minecraft/fixture/Callbacks$Callback";
+    let submit = "accessible method net/minecraft/fixture/Callbacks submit (Lnet/minecraft/fixture/Callbacks$Callback;)V";
+    let grant = |rows: &[&str]| {
+        write(
+            &classes.join("game.ct"),
+            &format!("classTweaker v2 official\n{}\n", rows.join("\n")),
+        );
+        run(Command::new("jar")
+            .arg("cf")
+            .arg(&provider)
+            .arg("-C")
+            .arg(&classes)
+            .arg("."));
+    };
+    let execute = |cp: &str, with_grant: bool| {
+        let mut cmd = command_with_cp(s, &caller, cp);
+        cmd.env_remove("DECAF_ARCHIVE_MODE")
+            .env("DECAF_JVM_OPTS", "-Ddecaf.rewrite.cache=game-grant/cache");
+        if with_grant {
+            cmd.arg(&provider);
+        }
+        run_report(cmd)
+    };
+    let cp = "runtime:shims/shims.jar";
+    let check = |report: &Value, expected: &str| {
+        assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+        assert!(
+            report["failed"][0].as_str().unwrap().contains(expected),
+            "{report}"
+        );
+    };
+    let original = fs::read(s.dir.join("shims/shims.jar")).unwrap();
+    grant(&[
+        class,
+        method,
+        callback,
+        submit,
+        "extendable class net/minecraft/resources/Identifier",
+    ]);
+    for warm in [false, true] {
+        let report = execute(cp, true);
+        assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+        assert_eq!(
+            report["scale"]["rewrite_cache_hits"].as_u64().unwrap() > 0,
+            warm,
+            "{report}"
+        );
+        assert_eq!(
+            counts(&report),
+            ["net/minecraft/fixture/Callbacks#submit(Lnet/minecraft/fixture/Callbacks$Callback;)V"],
+            "{report}"
+        );
+        assert_eq!(report["unknown_host_call_count"], 1, "{report}");
+        check(&execute(cp, false), "final class");
+    }
+    // A class with the right binary name but served before the indexed
+    // shim jar is ineligible. The existing definition guard still fires.
+    check(
+        &execute("game:runtime:shims/shims.jar", true),
+        "extends final net/minecraft/fixture/Locked",
+    );
+    // The callback type can appear only in a lambda site's result. An
+    // ineligible parent class must still cause a recorded refusal there.
+    let lambda = mod_jar(
+        s,
+        "game_callback_shadow",
+        r#"
+        try {
+            net.minecraft.fixture.Callbacks.Callback f = () -> 9;
+            KEPT = f;
+        } catch (IllegalAccessError swallowed) {}
+        "#,
+        None,
+    );
+    let mut cmd = command_with_cp(s, &lambda, "game:runtime:shims/shims.jar");
+    cmd.env_remove("DECAF_ARCHIVE_MODE").arg(&provider);
+    let shadow = run_report(cmd);
+    assert_eq!(shadow["verdict"], "refused", "{shadow}");
+    assert_eq!(shadow["failed"].as_array().unwrap().len(), 1, "{shadow}");
+    assert_eq!(
+        shadow["bridge_refusals"].as_array().unwrap().len(),
+        1,
+        "{shadow}"
+    );
+    assert!(
+        shadow["bridge_refusals"][0]
+            .as_str()
+            .unwrap()
+            .contains("class tweaker accessible class net/minecraft/fixture/Callbacks$Callback"),
+        "{shadow}"
+    );
+    assert_eq!(shadow["unknown_host_call_count"], 0, "{shadow}");
+    // A real, already non-final method also opens its final class. A
+    // nonexistent descriptor never qualifies for that authority.
+    grant(&[
+        "extendable method net/minecraft/fixture/Locked open ()I",
+        method,
+        callback,
+        submit,
+    ]);
+    let implicit = execute(cp, true);
+    assert_eq!(implicit["failed"], serde_json::json!([]), "{implicit}");
+    assert_eq!(implicit["unknown_host_call_count"], 1, "{implicit}");
+    grant(&[
+        "extendable method net/minecraft/fixture/Locked open (I)I",
+        method,
+        callback,
+        submit,
+    ]);
+    check(
+        &execute(cp, true),
+        "extends final net/minecraft/fixture/Locked",
+    );
+    // This row would collide with open()I if the name and descriptor
+    // were trusted as a single concatenated string.
+    grant(&[
+        "extendable method net/minecraft/fixture/Locked open( )I",
+        method,
+        callback,
+        submit,
+    ]);
+    check(
+        &execute(cp, true),
+        "extends final net/minecraft/fixture/Locked",
+    );
+    grant(&[
+        class,
+        "extendable method net/minecraft/fixture/Steps step (I)I",
+        callback,
+        submit,
+    ]);
+    let wrong_overload = execute(cp, true);
+    check(&wrong_overload, "overrides final");
+    assert_eq!(
+        wrong_overload["bridge_refusals"],
+        serde_json::json!([]),
+        "{wrong_overload}"
+    );
+    grant(&[class, method, callback]);
+    check(&execute(cp, true), "IllegalAccessError");
+    grant(&[class, method, submit]);
+    check(&execute(cp, true), "IllegalAccessError");
+    let constructor = mod_jar(
+        s,
+        "game_ctor",
+        r#"
+        KEPT = new net.minecraft.fixture.Callbacks(() -> {});
+        try {
+            KEPT = new net.minecraft.fixture.Callbacks(3);
+            throw new AssertionError("opened another constructor");
+        } catch (IllegalAccessError expected) {}
+        "#,
+        None,
+    );
+    let construct = |target: &Path| {
+        let mut cmd = command_with_cp(s, target, cp);
+        cmd.env_remove("DECAF_ARCHIVE_MODE").arg(&provider);
+        run_report(cmd)
+    };
+    check(&construct(&constructor), "IllegalAccessError");
+    grant(&[
+        "accessible method net/minecraft/fixture/Callbacks <init> (Lnet/minecraft/fixture/Callbacks$Factory;)V",
+    ]);
+    let report = construct(&constructor);
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(
+        counts(&report),
+        ["net/minecraft/fixture/Callbacks#<init>(Lnet/minecraft/fixture/Callbacks$Factory;)V"],
+        "{report}"
+    );
+    assert_eq!(report["unknown_host_call_count"], 1, "{report}");
+
+    // A subclass can invoke the generated constructor. A subsequent write
+    // to a still-private final field needs its own access and mutability
+    // grants and stays counted with the symbolic field owner.
+    let inherited = mod_jar(
+        s,
+        "game_ctor_sub",
+        r#"
+        class SubCallbacks extends net.minecraft.fixture.Callbacks {
+            SubCallbacks() {
+                super(() -> {});
+                factory = () -> {};
+            }
+        }
+        KEPT = new SubCallbacks();
+        "#,
+        None,
+    );
+    grant(&[
+        "accessible method net/minecraft/fixture/Callbacks <init> (Lnet/minecraft/fixture/Callbacks$Factory;)V",
+        "accessible field net/minecraft/fixture/Callbacks factory Lnet/minecraft/fixture/Callbacks$Factory;",
+        "mutable field net/minecraft/fixture/Callbacks factory Lnet/minecraft/fixture/Callbacks$Factory;",
+    ]);
+    let report = construct(&inherited);
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(
+        counts(&report),
+        [
+            "fixture/Mod$1SubCallbacks#factory:Lnet/minecraft/fixture/Callbacks$Factory;",
+            "net/minecraft/fixture/Callbacks#<init>(Lnet/minecraft/fixture/Callbacks$Factory;)V",
+        ],
+        "{report}"
+    );
+    assert_eq!(report["unknown_host_call_count"], 2, "{report}");
+
+    // An unsupported constructor still takes the existing refusal path,
+    // even with an exact accessible grant on the same indexed owner.
+    let other_constructor = mod_jar(
+        s,
+        "game_ctor_other",
+        "KEPT = new net.minecraft.fixture.Callbacks(3);",
+        None,
+    );
+    grant(&["accessible method net/minecraft/fixture/Callbacks <init> (I)V"]);
+    check(
+        &construct(&other_constructor),
+        "class tweaker method net/minecraft/fixture/Callbacks#<init>(I)V",
+    );
+    // This root still appears on the command line but Fabric excludes it
+    // on the server. Its grants must never reach the launch surface.
+    write(
+        &classes.join("fabric.mod.json"),
+        r#"{"schemaVersion":1,"id":"game-grant","version":"1","environment":"client","accessWidener":"game.ct"}"#,
+    );
+    grant(&[class, method, callback, submit]);
+    let excluded = execute(cp, true);
+    check(&excluded, "final class");
+    assert_eq!(
+        excluded["bridge_refusals"],
+        serde_json::json!([]),
+        "{excluded}"
+    );
+    assert_eq!(fs::read(s.dir.join("shims/shims.jar")).unwrap(), original);
 }

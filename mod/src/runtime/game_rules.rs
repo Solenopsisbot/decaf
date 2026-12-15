@@ -190,7 +190,7 @@ pub(crate) fn fresh_dedicated_server() -> std::collections::BTreeMap<String, Gam
 /// `serialize(T)` and `getCommandResult(T)` take the boxed value. `None` for
 /// any other value (a `null`, a box of the other type), which the caller
 /// refuses rather than guess vanilla's `ClassCastException`/NPE.
-fn argument(default: GameRuleValue, value: &Value) -> Option<GameRuleValue> {
+pub(crate) fn argument(default: GameRuleValue, value: &Value) -> Option<GameRuleValue> {
     match default {
         GameRuleValue::Bool(_) => boxed_boolean(value).map(GameRuleValue::Bool),
         GameRuleValue::Int(_) => match value {

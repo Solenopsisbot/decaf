@@ -7832,6 +7832,331 @@ public class Main {
     }
 }
 
+/// A real extension publishes a copy and changes an injector's method selector. A later
+/// extension, a cached getter and the second target must all observe the same publication.
+/// Only the copy made for this State in the current preApply is eligible.
+#[test]
+fn mixin_extension_publishes_its_own_copy_during_preapply() {
+    let work = work("mixin-node-copy");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        (
+            "mn/First.java",
+            "package mn; public class First { public static int a(int input) { return 1; } public static int b(int input) { return 2; } public static int plain() { return 71; } }",
+        ),
+        (
+            "mn/Middle.java",
+            "package mn; public class Middle { public static int plain() { return 71; } }",
+        ),
+        (
+            "mn/Second.java",
+            "package mn; public class Second { public static int a(int input) { return 3; } public static int b(int input) { return 4; } public static int plain() { return 71; } }",
+        ),
+        (
+            "mn/mixin/Edit.java",
+            r#"package mn.mixin;
+import com.llamalad7.mixinextras.sugar.Local;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin({mn.First.class, mn.Second.class})
+public class Edit {
+    @Inject(method = "a(I)I", at = @At("HEAD"), cancellable = true)
+    // MixinExtras must wrap the *published* node before Sponge applies the injector.
+    private static void change(CallbackInfoReturnable<Integer> cir, @Local(argsOnly = true) int input) {
+        cir.setReturnValue(40 + input);
+    }
+}"#,
+        ),
+        (
+            "mn/mixin/Other.java",
+            "package mn.mixin; @org.spongepowered.asm.mixin.Mixin({mn.First.class, mn.Middle.class}) public class Other {}",
+        ),
+        (
+            "mn/Ext.java",
+            r#"package mn;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.reflect.Field;
+import java.util.*;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
+import org.spongepowered.asm.mixin.transformer.IMixinTransformer;
+import org.spongepowered.asm.mixin.transformer.ext.*;
+public class Ext implements IExtension {
+    static String mode;
+    static Field field;
+    static MethodHandle early;
+    static Object state;
+    static ClassNode published, unused, target;
+    static int reads;
+    final boolean observer;
+    Ext(boolean observer) { this.observer = observer; }
+    public boolean checkActive(MixinEnvironment env) { return true; }
+    public void export(MixinEnvironment env, String name, boolean force, ClassNode node) {}
+    public void postApply(ITargetClassContext ctx) {
+        if (ctx.getClassNode() != target || ctx.getClassNode() != target)
+            throw new AssertionError("postApply identity");
+    }
+    static void changeOperand(ClassNode node, String method, int before, int after) {
+        for (var m : node.methods) {
+            if (!m.name.equals(method)) continue;
+            for (var insn : m.instructions) {
+                if (insn instanceof org.objectweb.asm.tree.IntInsnNode i && i.operand == before) {
+                    i.operand = after;
+                    return;
+                }
+            }
+        }
+        throw new AssertionError("missing operand in " + method);
+    }
+    static Object stateOf(IMixinInfo info) throws Exception {
+        var getState = info.getClass().getDeclaredMethod("getState");
+        getState.setAccessible(true);
+        return getState.invoke(info);
+    }
+    static void verify() throws Throwable {
+        var late = MethodHandles.lookup().unreflectGetter(field);
+        if (field.get(state) != published || early.invoke(state) != published
+                || late.invoke(state) != published) throw new AssertionError("inconsistent node");
+    }
+    public void preApply(ITargetClassContext ctx) {
+        try {
+            ClassNode node = ctx.getClassNode();
+            if (node != ctx.getClassNode()) throw new AssertionError("preApply identity");
+            if (observer) {
+                if (target != node) throw new AssertionError("observer identity");
+            } else {
+                target = node;
+                changeOperand(target, "plain", 71, 72);
+            }
+            if (node.name.equals("mn/Middle")) {
+                // No read of Edit's State in this weave. Mutate a retained alias.
+                // Even a retained node left untouched may have been changed by this callback.
+                if (!observer && new java.util.Date().getTime() == 0 && !mode.equals("untouched"))
+                    changeOperand(published, "change", 40, 50);
+                return;
+            }
+            if (observer) {
+                verify();
+                reads++;
+                if (mode.equals("after") && reads == 1) throw new IllegalStateException("after publication");
+                return;
+            }
+            Field list = ctx.getClass().getDeclaredField("mixins");
+            list.setAccessible(true);
+            IMixinInfo edit = null, other = null;
+            for (Object o : (SortedSet<?>) list.get(ctx)) {
+                var info = (IMixinInfo) o;
+                if (info.getClassName().equals("mn.mixin.Edit")) edit = info;
+                else other = info;
+            }
+            ClassNode copy = edit.getClassNode(0);
+            Object current = stateOf(edit);
+            if (state == null) {
+                state = current;
+                if (mode.equals("wrong")) current = stateOf(other);
+                field = state.getClass().getDeclaredField("classNode");
+                if (!mode.equals("closed")) field.setAccessible(true);
+                early = MethodHandles.privateLookupIn(state.getClass(), MethodHandles.lookup())
+                        .findGetter(state.getClass(), "classNode", ClassNode.class);
+                if (mode.equals("closed")) { field.set(state, copy); return; }
+                if (mode.equals("original")) {
+                    // The original tree also escapes through a handle before publication.
+                    published = (ClassNode) early.invoke(state);
+                    return;
+                }
+                if (field.get(state) != early.invoke(state) || field.get(state) == copy)
+                    throw new AssertionError("expected distinct copy");
+                if (mode.equals("other")) copy = new ClassNode();
+                if (mode.equals("nullValue")) copy = null;
+                if (mode.equals("same")) copy = (ClassNode) field.get(state);
+                if (mode.equals("flags")) copy = edit.getClassNode(8);
+                if (mode.equals("stale") || mode.equals("outside") || mode.equals("failure"))
+                    unused = edit.getClassNode(0);
+                if (mode.equals("failure")) throw new IllegalStateException("forced failure");
+                if (mode.equals("counted")) new java.util.Date().getTime();
+                if (mode.equals("twoCopies")) {
+                    ClassNode first = edit.getClassNode(0);
+                    field.set(current, first);
+                    if (field.get(current) != first) throw new AssertionError("first copy");
+                }
+                if (mode.equals("ok") || mode.equals("counted") || mode.equals("twoCopies")
+                        || mode.equals("alias") || mode.equals("after") || unused != null) {
+                    for (var m : copy.methods) {
+                        if (!m.name.equals("change")) continue;
+                        for (var a : m.visibleAnnotations) {
+                            if (!a.desc.endsWith("/Inject;")) continue;
+                            a.values.set(a.values.indexOf("method") + 1, new ArrayList<>(List.of("b(I)I")));
+                        }
+                    }
+                }
+            } else {
+                if (state != current) throw new AssertionError("different state");
+                verify();
+                if (mode.equals("stale")) copy = unused;
+            }
+            field.set(current, copy);
+            if (mode.equals("twice")) field.set(current, copy);
+            published = copy;
+            verify();
+        } catch (Throwable e) {
+            throw new AssertionError(e);
+        }
+    }
+    static void run(String operation) throws Throwable {
+        mode = operation;
+        var registry = (Extensions) ((IMixinTransformer) MixinEnvironment.getDefaultEnvironment()
+                .getActiveTransformer()).getExtensions();
+        Field active = Extensions.class.getDeclaredField("activeExtensions");
+        active.setAccessible(true);
+        List<IExtension> extensions = new ArrayList<>(registry.getActiveExtensions());
+        extensions.add(0, new Ext(false));
+        extensions.add(new Ext(true));
+        active.set(registry, extensions);
+        try {
+            if (First.plain() != 72) throw new AssertionError("live first target");
+            if (operation.equals("unmodified") || operation.equals("original")
+                    || operation.equals("untouched") || operation.equals("ordinary")) {
+                if (First.a(2) != 42 || First.b(2) != 2) throw new AssertionError("unchanged first");
+            } else if (First.a(2) != 1 || First.b(2) != 42) throw new AssertionError("first target");
+        } catch (Throwable failure) {
+            if (!operation.equals("failure") && !operation.equals("after")) throw failure;
+        }
+        if (operation.equals("outside") || operation.equals("failure")) field.set(state, unused);
+        if (operation.equals("ordinary")) new java.util.Date().getTime();
+        if ((operation.equals("alias") || operation.equals("original") || operation.equals("untouched"))
+                && Middle.plain() != 72) throw new AssertionError("live middle target");
+        if (Second.plain() != 72 || reads != 2) throw new AssertionError("live second target");
+        if (operation.equals("unmodified") || operation.equals("original")
+                || operation.equals("untouched") || operation.equals("ordinary")) {
+            if (Second.a(3) != (operation.equals("original") ? 53 : 43) || Second.b(3) != 4)
+                throw new AssertionError("second selector");
+        } else if (Second.a(3) != 3 || Second.b(3) != (operation.equals("alias") ? 53 : 43))
+            throw new AssertionError("second target");
+        verify();
+    }
+    public static void ok() throws Throwable { run("ok"); }
+    public static void counted() throws Throwable { run("counted"); }
+    public static void alias() throws Throwable { run("alias"); }
+    public static void original() throws Throwable { run("original"); }
+    public static void untouched() throws Throwable { run("untouched"); }
+    public static void ordinary() throws Throwable { run("ordinary"); }
+    public static void after() throws Throwable { run("after"); }
+    public static void twoCopies() throws Throwable { run("twoCopies"); }
+    public static void unmodified() throws Throwable { run("unmodified"); }
+    public static void wrong() throws Throwable { run("wrong"); }
+    public static void other() throws Throwable { run("other"); }
+    public static void nullValue() throws Throwable { run("nullValue"); }
+    public static void same() throws Throwable { run("same"); }
+    public static void flags() throws Throwable { run("flags"); }
+    public static void closed() throws Throwable { run("closed"); }
+    public static void twice() throws Throwable { run("twice"); }
+    public static void outside() throws Throwable { run("outside"); }
+    public static void stale() throws Throwable { run("stale"); }
+    public static void failure() throws Throwable { run("failure"); }
+}"#,
+        ),
+    ]);
+    let launch = |method: &str| {
+        let jar = rt.jar(
+            &format!("mn-{method}.jar"),
+            json!({"schemaVersion":1,"id":"mn","version":"1","mixins":["mn.mixins.json"],
+                "entrypoints":{"main":[format!("mn.Ext::{method}")]}}),
+            &[
+                "mn/Ext",
+                "mn/First",
+                "mn/Middle",
+                "mn/Second",
+                "mn/mixin/Edit",
+                "mn/mixin/Other",
+            ],
+            vec![(
+                "mn.mixins.json",
+                br#"{"required":true,"package":"mn.mixin","mixins":["Edit","Other"],
+                      "injectors":{"defaultRequire":1}}"#
+                    .to_vec(),
+            )],
+        );
+        rt.launch(&[&jar], "main", true, "")
+    };
+    for method in ["ok", "twoCopies", "unmodified"] {
+        let report = launch(method);
+        assert_eq!(report["verdict"], "ran-clean", "{method}: {report}");
+        assert_eq!(report["unknown_host_call_count"], 0, "{report}");
+        assert_eq!(report["mixin"]["woven_classes"], 2, "{report}");
+    }
+    // A count outside any extension callback has no bearing on either target.
+    let report = launch("ordinary");
+    assert_eq!(report["failed"], json!([]), "{report}");
+    assert_eq!(report["unknown_host_call_count"], 1, "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([["java/util/Date#<init>()V", 1]]),
+        "{report}"
+    );
+    for (method, changed) in [
+        ("counted", "First"),
+        ("alias", "Middle"),
+        ("original", "Middle"),
+        ("untouched", "Middle"),
+    ] {
+        let report = launch(method);
+        assert_eq!(report["failed"], json!([]), "{method}: {report}");
+        assert_eq!(report["mixin"]["selection_counted"], false, "{report}");
+        assert_eq!(report["mixin"]["failed_transformations"], 0, "{report}");
+        assert_eq!(report["unknown_host_call_count"], 3, "{report}");
+        assert_eq!(
+            report["unknown_host_calls"],
+            json!([
+                ["java/util/Date#<init>()V", 1],
+                [format!("mn/{changed}#<load>()V"), 1],
+                ["mn/Second#<load>()V", 1]
+            ]),
+            "{method}: {report}"
+        );
+    }
+    let report = launch("after");
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert!(
+        report["bridge_refusals"]
+            .to_string()
+            .contains("Mixin transformation of mn.First failed:"),
+        "{report}"
+    );
+    assert_eq!(report["mixin"]["selection_counted"], false, "{report}");
+    assert_eq!(report["mixin"]["failed_transformations"], 1, "{report}");
+    assert_eq!(report["unknown_host_call_count"], 2, "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([["mn/First#<load>()V", 1], ["mn/Second#<load>()V", 1]]),
+        "{report}"
+    );
+    for method in [
+        "wrong",
+        "other",
+        "nullValue",
+        "same",
+        "flags",
+        "closed",
+        "twice",
+        "outside",
+        "stale",
+        "failure",
+    ] {
+        let report = launch(method);
+        assert_eq!(report["verdict"], "refused", "{method}: {report}");
+        assert!(
+            report["bridge_refusals"].as_array().unwrap().iter().any(|r|
+                r == "org/spongepowered/asm/mixin/transformer/MixinInfo$State#classNodeLorg/objectweb/asm/tree/ClassNode;"),
+            "{method}: {report}"
+        );
+    }
+}
+
 /// Exact-class `MethodHandles#privateLookupIn` and exact-member `Lookup.{findGetter,findSetter,
 /// findVirtual}` into real parent-loaded `sponge-mixin` classes (`Extensions`, `TargetClassContext`,
 /// `MixinInfo`, `MixinInfo$State`) pass with zero counts (mixinconstraints `MixinHacks` pattern),
@@ -7921,6 +8246,17 @@ public class Main {
         kept = MethodHandles.privateLookupIn(tcc, MethodHandles.lookup())
                 .findSetter(tcc, "mixins", SortedSet.class);
     }
+    public static void disallowedNodeSetter() throws Throwable {
+        Class<?> state = Class.forName("org.spongepowered.asm.mixin.transformer.MixinInfo$State");
+        kept = MethodHandles.privateLookupIn(state, MethodHandles.lookup())
+                .findSetter(state, "classNode", ClassNode.class);
+    }
+    public static void unreflectNodeSetter() throws Throwable {
+        Class<?> state = Class.forName("org.spongepowered.asm.mixin.transformer.MixinInfo$State");
+        var field = state.getDeclaredField("classNode");
+        field.setAccessible(true);
+        kept = MethodHandles.lookup().unreflectSetter(field);
+    }
     public static void unreflectGetterGenerators() throws Throwable {
         MethodHandles.Lookup extLookup = MethodHandles.privateLookupIn(Extensions.class, MethodHandles.lookup());
         kept = extLookup.unreflectGetter(Extensions.class.getDeclaredField("generators"));
@@ -8008,6 +8344,16 @@ public class Main {
             "pl-disallowed-setter.jar",
             "pl.Main::disallowedMixinSetter",
             "org/spongepowered/asm/mixin/transformer/TargetClassContext#mixins",
+        ),
+        (
+            "pl-node-setter.jar",
+            "pl.Main::disallowedNodeSetter",
+            "org/spongepowered/asm/mixin/transformer/MixinInfo$State#classNode",
+        ),
+        (
+            "pl-unreflect-node-setter.jar",
+            "pl.Main::unreflectNodeSetter",
+            "org/spongepowered/asm/mixin/transformer/MixinInfo$State#classNode",
         ),
         (
             "pl-unreflect-generators.jar",

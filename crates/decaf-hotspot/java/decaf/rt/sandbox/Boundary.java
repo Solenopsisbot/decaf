@@ -1414,6 +1414,14 @@ public final class Boundary {
                     Object target = args.length > 1 ? args[1] : null;
                     var decision = reflectionRule(member).decision(target);
                     if (decision.denied) throw Bridge.refuse(memberKey(decision.member));
+                    if (decision.action == Action.MODEL && member instanceof Field field
+                            && MixinNodes.models(field.getDeclaringClass(), field.getName())) {
+                        // The raw setter never runs. Validate the live copy even on a cached site.
+                        if (!MixinNodes.publish(lookup.lookupClass().getClassLoader(), field, target, args[2])) {
+                            throw Bridge.refuse(memberKey(field));
+                        }
+                        return null;
+                    }
                     if (decision.action == Action.INIT && member instanceof Constructor<?> ctor
                             && GameGson.made(internal(ctor.getDeclaringClass()), "<init>", descriptor(ctor))) {
                         if (InlineExecutor.inTask()) return counted(owner, name, desc, result);
@@ -1528,6 +1536,10 @@ public final class Boundary {
                         if (!realMixinUnreflectAllowed(name, target)) {
                             throw Bridge.refuse(memberKey(target));
                         }
+                        if (name.equals("unreflectGetter")
+                                && MixinNodes.models(target.getDeclaringClass(), target.getName())) {
+                            return MixinNodes.getter((MethodHandle) (Object) originalArray.invokeExact(args));
+                        }
                     } else if (memberAction(target) != Action.PASS || shim(target.getDeclaringClass())) {
                         if (name.equals("unreflect") && target instanceof Method method
                                 && conditionalLibraryMethod(method.getDeclaringClass(), method.getName(), descriptor(method))) {
@@ -1596,6 +1608,9 @@ public final class Boundary {
                         if (LibraryPolicy.countedStaticField(declaring, member, desc)) {
                             throw Bridge.refuse(declaring + "#" + member + desc);
                         }
+                    }
+                    if (name.equals("findGetter") && MixinNodes.models(target, member)) {
+                        return MixinNodes.getter((MethodHandle) (Object) originalArray.invokeExact(args));
                     }
                 }
             } else if (isStatic && owner.equals("java/lang/reflect/Proxy") && name.equals("getInvocationHandler")) {
@@ -1948,6 +1963,10 @@ public final class Boundary {
                 }
             }
             Object answer = (Object) originalArray.invokeExact(args);
+            if (receiver instanceof Field field && name.equals("get")
+                    && MixinNodes.models(field.getDeclaringClass(), field.getName())) {
+                answer = MixinNodes.exposed(answer, args[1]);
+            }
             // calls-r4 ruling 1: every name-to-class route (ClassLoader#loadClass and find*,
             // MethodType.fromMethodDescriptorString, resolveConstantDesc, Lookup#findClass, a
             // library member returning Class) is GUARD; none may hand mod code Guava's
@@ -2067,6 +2086,8 @@ public final class Boundary {
 
         private boolean reflectionPasses(Member member, Object receiver) {
             if (member == null || FileStreams.standIn(receiver)) return false;
+            if (member instanceof Field && member.getName().equals("classNode")
+                    && MixinNodes.models(member.getDeclaringClass(), member.getName())) return false;
             var decision = reflectionRule(member).decision(receiver);
             return !decision.denied && decision.passes(receiver) && !formatMember(decision.member);
         }
@@ -2204,6 +2225,13 @@ public final class Boundary {
             boolean mixinFieldDenied = member instanceof Field field
                     && internal(owner).startsWith("org/spongepowered/asm/mixin/")
                     && !realMixinFieldAllowed(field, name.startsWith("set"));
+            // A single in-memory model, never a PASS or a raw setter. The same parent and
+            // read permissions apply, and publish checks scope and identity on each call.
+            if (mixinFieldDenied && member instanceof Field field && name.equals("set")
+                    && desc.equals("(Ljava/lang/Object;Ljava/lang/Object;)V")
+                    && MixinNodes.models(owner, field.getName()) && realMixinFieldAllowed(field, false)) {
+                return new MemberDecision(member, Action.MODEL, shim || Policy.internal(internal(owner)));
+            }
             return new MemberDecision(member, memberAction(member),
                     mixinFieldDenied || (shim && !constant) || Policy.internal(internal(owner)));
         }

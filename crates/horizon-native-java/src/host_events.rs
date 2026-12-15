@@ -17,7 +17,7 @@
 //! |---|---|---|---|
 //! | [`HostKind::NeoForgeBus`] | `game`, `mod` + its id, `mod` alone (mod not known) | `net.neoforged.bus.EventBus` | one bus per key, except `mod` |
 //! | [`HostKind::ForgeBus`] | the event class whose `BUS` it is | not known; surely Forge's `bus.EventBus` | one per event class |
-//! | [`HostKind::FabricEvent`] | `field` + owner + name, `array` + serial (`createArrayBacked`), `registry` + its text | `…impl.base.event.ArrayBackedEvent` | one per key |
+//! | [`HostKind::FabricEvent`] | `field` + owner + name, `array` + serial (`createArrayBacked`), `registry` + its text, `rule` + its id | `…impl.base.event.ArrayBackedEvent` | one per key |
 //! | [`HostKind::FabricInvoker`] | its event's key | not known (a lambda or proxy of the callback type) | a fresh value: `register` builds a new one |
 //! | [`HostKind::ImcMessage`] | the message's index on the IMC bus | `InterModComms$IMCMessage` | one per message |
 //! | [`HostKind::ImcSupplier`] | the message's index | not known (the sender's lambda); surely a `Supplier` | one per message |
@@ -141,6 +141,18 @@ pub(crate) fn fabric_registry_event(registry: &str) -> Value {
     handle_of(HostKind::FabricEvent, &[text("registry"), text(registry)])
 }
 
+/// GameRuleEventsImpl uses VALUE_UPDATES.computeIfAbsent on an IdentityHashMap.
+/// Each game-rule key denotes one registration. Only the event is modelled,
+/// so registrations remain visible in GameListeners.unsupported.
+pub(crate) fn fabric_rule_event(id: &str) -> Value {
+    handle_of(HostKind::FabricEvent, &[text("rule"), text(id)])
+}
+
+pub(crate) fn is_rule_event(handle: &HostRef) -> bool {
+    handle.kind() == HostKind::FabricEvent
+        && matches!(handle.held(), [kind, Value::Ref(Some(_))] if *kind == text("rule"))
+}
+
 /// The `(owner, field)` an API field's event names.
 pub(crate) fn fabric_field_of(value: &Value) -> Option<(String, String)> {
     match values_of(value, HostKind::FabricEvent)?.as_slice() {
@@ -171,6 +183,9 @@ pub(crate) fn fabric_event_name(value: &Value) -> Option<String> {
         [kind, Value::Ref(Some(tab))] if *kind == text("tab") => format!(
             "net/fabricmc/fabric/api/creativetab/v1/CreativeModeTabEvents.modifyOutputEvent/{tab}"
         ),
+        [kind, Value::Ref(Some(id))] if *kind == text("rule") => {
+            format!("net/fabricmc/fabric/api/gamerule/v1/GameRuleEvents.changeCallback/{id}")
+        }
         [kind, Value::Ref(Some(registry))] if *kind == text("registry") => format!(
             "net/fabricmc/fabric/api/event/registry/RegistryEntryAddedCallback.event/{registry}"
         ),

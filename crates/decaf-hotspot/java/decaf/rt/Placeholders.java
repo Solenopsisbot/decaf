@@ -48,6 +48,8 @@ import java.util.Set;
  *       {@code toString}, {@code hashCode} and {@code equals}, with a body that throws a counted
  *       {@link Refused} naming the call that produced the placeholder. The text is the
  *       interpreter's {@code UnknownValueUsed} text, which H8's harness pairs by member.
+ *       Three verified {@code Codec} defaults can wrap an admitted, already-counted
+ *       field without using its data. See {@link DfuCodecs#pinnedRegistrationDefaults}.
  *   <li>A <b>final concrete shim class</b>: the shim class itself, allocated without running a
  *       constructor. Every method on it is a bridge stub, and the bridge refuses a placeholder
  *       receiver or argument. It cannot implement {@link Placeholder}, so it is marked instead
@@ -109,7 +111,7 @@ public final class Placeholders {
         }
     };
 
-    /** Plans for JDK and library types, whose own code must never run on a placeholder. */
+    /** Plans for JDK and library types, including the guarded DFU defaults below. */
     private static final ClassValue<Plan> PLANS = new ClassValue<>() {
         @Override
         protected Plan computeValue(Class<?> type) {
@@ -291,6 +293,12 @@ public final class Placeholders {
     }
 
     // ---- using one ------------------------------------------------------------------------
+
+    /** The guard in the three deferred DFU wrapper constructors. All other
+     * placeholders, including other Codec values, keep their original refusal. */
+    public static void checkCodecField(Object self, String site) {
+        if (!DfuCodecs.admittedCodecField(self)) throw used(self, site);
+    }
 
     /**
      * The body of every generated method: the refusal of the use {@code site} of the
@@ -701,6 +709,8 @@ public final class Placeholders {
         Map<String, Method> methods = overridable(type, shim);
         String name = PACKAGE + type.getName() + "$$Placeholder";
         ClassDesc declared = ClassDesc.of(type.getName());
+        boolean codec = !shim && type.getName().equals("com.mojang.serialization.Codec")
+                && DfuCodecs.pinnedRegistrationDefaults(type);
         byte[] bytes = ClassFile.of().build(ClassDesc.of(name), cb -> {
             cb.withFlags(ACC_PUBLIC | ACC_FINAL | ACC_SUPER | ACC_SYNTHETIC);
             if (type.isInterface()) {
@@ -713,6 +723,20 @@ public final class Placeholders {
             for (Method method : methods.values()) {
                 String descriptor = descriptor(method);
                 String site = internal(method.getDeclaringClass()) + "#" + method.getName() + descriptor;
+                if (codec && DfuCodecs.registrationDefault(type, method, descriptor)) {
+                    // The only admitted arguments are zero arguments or a single
+                    // String. Invoke the exact parent default on the same object.
+                    MethodTypeDesc signature = MethodTypeDesc.ofDescriptor(descriptor);
+                    cb.withMethodBody(method.getName(), signature,
+                            ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC, code -> {
+                                code.aload(0).ldc(site).invokestatic(SELF, "checkCodecField",
+                                        MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_void, CD_Object, CD_String));
+                                code.aload(0);
+                                if (signature.parameterCount() == 1) code.aload(1);
+                                code.invokespecial(declared, method.getName(), signature, true).areturn();
+                            });
+                    continue;
+                }
                 cb.withMethodBody(method.getName(), MethodTypeDesc.ofDescriptor(descriptor),
                         ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC, code -> code
                                 .aload(0)

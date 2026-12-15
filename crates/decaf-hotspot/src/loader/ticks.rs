@@ -30,8 +30,8 @@
 //! `DECAF_FABRIC_RESOLVER_CP` names the real Fabric Loader, as for `run`.
 
 use super::real;
+use crate::Args;
 use crate::embed::{self, FabricLaunch, ListenerOutcome};
-use crate::{Args, create_vm};
 use decaf_hotspot::vm::Vm;
 use horizon_native_java::events::{
     EventContext, EventFacade, EventFiring, FacadeLevel, GameEvent, GameListener, PhaseOrdering,
@@ -125,9 +125,10 @@ pub(crate) fn run<'vm>(
     args: &Args,
     owner: &'vm mut Option<Vm>,
     command_attachment: &mut Option<crate::vm::ThreadAttachment<'vm>>,
+    game_overlay: &mut Option<tempfile::TempDir>,
 ) -> Result<serde_json::Value, String> {
     let t_all = Instant::now();
-    let (vm, create_ms) = create_vm(owner, &args.cp)?;
+    let (vm, create_ms) = super::create_fabric_vm(owner, &args.cp, game_overlay)?;
     let resolver = real::class_path_value()?;
     let launch = FabricLaunch {
         jars: &args.jars,
@@ -138,7 +139,11 @@ pub(crate) fn run<'vm>(
     };
     // The mod's order: the real selection attached, the preparation detached, the start
     // attached again (`engine_hotspot::owner_main`).
-    let selection = crate::attached(vm, |env| embed::select_fabric(env, &launch))?;
+    let selection = crate::attached(vm, |env| {
+        let selected = embed::select_fabric(env, &launch)?;
+        super::reserve_game_access(env, game_overlay.as_ref())?;
+        Ok(selected)
+    })?;
     let prepared = embed::prepare_fabric_with_config(&launch, selection, &args.fabric_config)?;
     // As for run, publish the result before a potentially blocked JNI detach.
     let attachment = command_attachment.insert(vm.attach().map_err(|e| e.to_string())?);

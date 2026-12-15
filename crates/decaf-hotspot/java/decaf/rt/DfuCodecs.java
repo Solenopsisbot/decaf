@@ -308,6 +308,8 @@ public final class DfuCodecs {
         Function<Object, Object> blockPosToIntStreamFn;
         MethodHandle vec3iOffsetCheckCtor;
         MethodHandle intProviderValidateCtor;
+        // Actual #705 placeholder objects only. Never compare their keys, classes or equals.
+        final IdentityHashMap<Object, Long> countedCodecFields = new IdentityHashMap<>();
         Object identifierCodec;
         Object vec3iCodec;
         Object nonNegativeIntCodec;
@@ -415,6 +417,82 @@ public final class DfuCodecs {
             activeSession = new SessionSlot(loader, fresh);
             return fresh;
         }
+    }
+
+    /**
+     * A field with an unknown DFU name cannot be safely materialized as a Codec$2.
+     * Its read still counts. Rust admits the identity of the resulting placeholder
+     * only after checking the original static route, surface and handle provenance.
+     * This JNI upcall holds the bridge state, so it must never call mod code.
+     */
+    private static void admitCodecField(Object receiver, long epoch) {
+        if (Driver.loader == null || !(receiver instanceof Placeholder)) return;
+        var fields = session().countedCodecFields;
+        synchronized (fields) {
+            fields.put(receiver, epoch);
+        }
+    }
+
+    /**
+     * The parent DFU 10.0.21 methods below construct wrappers without consulting
+     * the receiver. fieldOf captures its name in a supplier, optionalFieldOf
+     * constructs OptionalFieldCodec, and listOf constructs ListCodec. The exact
+     * receiver stays inside each wrapper. All data operations and any attempt to
+     * stringify that receiver still reach the ordinary counted refusal. In
+     * particular xmap reads the receiver's name eagerly and cannot be included.
+     */
+    static boolean pinnedRegistrationDefaults(Class<?> type) {
+        // Once per placeholder class, with no class initialization or mod lookup.
+        String pkg = "com.mojang.serialization.";
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        if (type.getClassLoader() != parent || !type.getName().equals(pkg + "Codec")) return false;
+        try {
+            return Carriers.pinnedClass(type,
+                            "e484b1e2e712891e207a1f8f2f7a0d908544e9dfd30b19f7460045654727dc00")
+                    && Carriers.pinnedClass(Class.forName(pkg + "Codec$2", false, parent),
+                            "5a6e8337a93fa10d8dcd3151ef99bebc294cc41e0a06133733df28869c40103f")
+                    && Carriers.pinnedClass(Class.forName(pkg + "Encoder", false, parent),
+                            "5c60d11f6e76c3f96f70ac03be84ed37006e9cd17d9ffe8c6f0dbd246e7dcb82")
+                    && Carriers.pinnedClass(Class.forName(pkg + "Decoder", false, parent),
+                            "51e1a2e002a4a3ba6ddb388a86a81e1bbd406dae52eb08a299fea2928bec4ee0")
+                    && Carriers.pinnedClass(Class.forName(pkg + "MapCodec$2", false, parent),
+                            "d19476a21bebf12ac26ea0ea745ef2c72c79be072f372878ac5ddbb839c3d53b")
+                    && Carriers.pinnedClass(Class.forName(pkg + "MapCodec", false, parent),
+                            "13f446155fd0a5bbf2367c85a3997062ebb57dacf30a71a5c8e5d94077d21b05")
+                    && Carriers.pinnedClass(Class.forName(pkg + "codecs.FieldEncoder", false, parent),
+                            "3fd2b71d9b365c2956b0ecbefabc2e473ed883c6203bd5ac21cea1f510866b75")
+                    && Carriers.pinnedClass(Class.forName(pkg + "codecs.FieldDecoder", false, parent),
+                            "a4664a24275f7c87aed935b2c70346535108c57e97460a6abb2e9def5bfaa05d")
+                    && Carriers.pinnedClass(Class.forName(pkg + "codecs.OptionalFieldCodec", false, parent),
+                            "f144037c701c95df9c7ac755ba6d521700a8a867cfbc85a1945478e7b8c8a702")
+                    && Carriers.pinnedClass(Class.forName(pkg + "codecs.ListCodec", false, parent),
+                            "1477156b8a7e8cf5981c32d7a038303c6495fcd6854029c90553e5892aac4699");
+        } catch (Exception | LinkageError unavailable) {
+            return false;
+        }
+    }
+
+    static boolean registrationDefault(Class<?> type, Method method, String descriptor) {
+        if (type != method.getDeclaringClass() || !method.isDefault() || method.isBridge()) {
+            return false;
+        }
+        return switch (method.getName()) {
+            case "fieldOf", "optionalFieldOf" ->
+                    descriptor.equals("(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;");
+            case "listOf" -> descriptor.equals("()Lcom/mojang/serialization/Codec;");
+            default -> false;
+        };
+    }
+
+    static boolean admittedCodecField(Object receiver) {
+        SessionSlot slot = activeSession;
+        if (slot == null || slot.loader() != Driver.loader) return false;
+        var fields = slot.state().countedCodecFields;
+        Long epoch;
+        synchronized (fields) {
+            epoch = fields.get(receiver);
+        }
+        return epoch != null && epoch == Carriers.factsEpoch();
     }
 
     /**

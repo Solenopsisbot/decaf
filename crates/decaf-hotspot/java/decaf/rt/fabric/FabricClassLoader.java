@@ -171,7 +171,7 @@ final class FabricClassLoader extends ModClassLoader {
     FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted, String[] weaveRefused,
             String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows, String configKey) throws IOException {
         this(jars, facts, refused, counted, weaveRefused, weaveCounted, pluginCounted, side, mixinRows,
-                configKey, Tweaks.read(jars));
+                configKey, Tweaks.read(jars, facts));
     }
 
     private FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted,

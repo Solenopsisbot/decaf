@@ -2958,6 +2958,13 @@ impl State {
         let Value::Host(handle) = value else {
             return false;
         };
+        if matches!(
+            handle.class(),
+            Some(GAME_RULE_CATEGORY | FABRIC_BOOLEAN_BUILDER)
+        ) {
+            return handle.kind() == HostKind::GameRuleCategory
+                && self.exact_shim_class(handle).is_some();
+        }
         // Neither a fresh set nor a jar object naming a property class
         // may acquire a static pin.
         if handle.kind() == HostKind::FeatureFlagSet
@@ -3826,6 +3833,17 @@ impl State {
     /// verified-exact-shim allow-list (B2), and present in `facts` as a non-adapter shim.
     fn exact_shim_class<'a>(&mut self, handle: &'a HostRef) -> Option<&'a str> {
         let exact = handle.class()?;
+        if matches!(exact, GAME_RULE_CATEGORY | FABRIC_BOOLEAN_BUILDER)
+            && (!self.facts.pinned_fabric_surface()
+                || !self.routes.uses_facts(&self.facts)
+                || !matches!(
+                    handle.kind(),
+                    HostKind::GameRuleCategory | HostKind::FabricBooleanRuleBuilder
+                )
+                || !self.backend.host().verified_rule_handle(handle))
+        {
+            return None;
+        }
         if matches!(exact, ENUM_PROPERTY | BOOLEAN_PROPERTY)
             && (handle.kind() != HostKind::BlockStateProperty
                 || !handle.canonical()
@@ -4237,6 +4255,22 @@ impl State {
         // Check before reuse as well as allocation, including direct host
         // crossings outside a producing route.
         if let Value::Host(handle) = &value
+            && matches!(
+                handle.kind(),
+                HostKind::GameRuleCategory | HostKind::FabricBooleanRuleBuilder
+            )
+            && self.exact_shim_class(handle).is_none()
+        {
+            return Err(Fail::Refuse("unverified game rule carrier".into()));
+        }
+        if let Value::Host(handle) = &value
+            && handle.kind() == HostKind::GameRegistryObject
+            && handle.key().starts_with("game-rule/")
+            && !self.backend.host().known_rule_object(handle)
+        {
+            return Err(Fail::Refuse("unregistered game rule".into()));
+        }
+        if let Value::Host(handle) = &value
             && handle.kind() == HostKind::BlockStateProperty
             && self.exact_shim_class(handle).is_none()
         {
@@ -4475,6 +4509,18 @@ impl State {
                 "bare alloc_object on unverified class {}",
                 class.class
             );
+            if matches!(carrier, GAME_RULE_CATEGORY | FABRIC_BOOLEAN_BUILDER)
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isGameRuleShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited game rule shim".into()));
+            }
             if matches!(carrier, ENUM_PROPERTY | BOOLEAN_PROPERTY)
                 && !env
                     .call_static_method(
@@ -4601,6 +4647,68 @@ impl State {
             Answer::Object(obj) => Ok(obj),
             Answer::Long(_) => Err(Fail::Jni),
         }
+    }
+
+    /// Only a real read of the pinned field can give this object's identity
+    /// access to deferred DFU construction. Do not infer it from a descriptor,
+    /// a printed unknown key, a Java-created placeholder or a prior session.
+    fn admit_codec_field(
+        &mut self,
+        env: &mut JNIEnv,
+        route: i32,
+        value: &Value,
+        obj: &JObject,
+    ) -> Result<(), Fail> {
+        if !self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts) {
+            return Ok(());
+        }
+        let Some(field) = self.facts.try_member(route as usize) else {
+            return Ok(());
+        };
+        if !field.field || !field.is_static || field.desc != "Lcom/mojang/serialization/Codec;" {
+            return Ok(());
+        }
+        // 26.3 OracleCodecs/OracleExact (game_codecs.rs) show these three
+        // fields are non-null, distinct Codec$2 instances with no overrides.
+        let oracle = matches!(
+            (field.owner, field.name),
+            ("net/minecraft/world/level/block/state/BlockState", "CODEC")
+                | ("net/minecraft/core/UUIDUtil", "CODEC" | "AUTHLIB_CODEC")
+        );
+        // The full Fabric surface and DFU 10.0.21 declare no applicable
+        // overrides of the three defaults on any Codec implementation.
+        // The loot field is dereferenced by vanilla commonFields (dfu_codec.rs).
+        // The ItemStackTemplate oracle captures the components codec and its
+        // DataComponentPatch value function. This field stays counted, too.
+        let registration = matches!(
+            (field.owner, field.name),
+            ("net/minecraft/core/component/DataComponentPatch", "CODEC")
+                | (
+                    "net/minecraft/world/level/storage/loot/predicates/LootItemCondition",
+                    "CODEC"
+                )
+        );
+        if !oracle && !registration {
+            return Ok(());
+        }
+        let Some(id) = self.handles.id(value) else {
+            return Ok(());
+        };
+        if self.handles.java_origin(id) {
+            return Ok(());
+        }
+        // The JVM table retains this exact placeholder until DfuCodecs.resetSession.
+        // The epoch also revokes it on bridge teardown without a loader change.
+        env.call_static_method(
+            "decaf/rt/DfuCodecs",
+            "admitCodecField",
+            "(Ljava/lang/Object;J)V",
+            &[
+                JValue::Object(obj),
+                JValue::Long(FACTS_EPOCH.load(Ordering::Acquire) as i64),
+            ],
+        )?;
+        Ok(())
     }
 
     /// A counted call's placeholder (`HostKind::UnknownValue`) as a Java object of the
@@ -5100,6 +5208,27 @@ impl State {
         Ok(out)
     }
 
+    // Registry.register retains the precise Identifier passed to the builder.
+    // Its first crossing may have been before any static root existed.
+    fn retain_rule_id(&mut self, env: &mut JNIEnv, id: i64, answer: &Value) -> Result<(), Fail> {
+        if id != 0
+            && matches!(answer, Value::Host(h) if self.backend.host().verified_rule_handle(h))
+            && let Some(Value::Host(identifier)) = self.handles.get(id)
+            && matches!(
+                identifier.kind(),
+                HostKind::Identifier | HostKind::FabricStaticIdentifier
+            )
+            && self.backend.host().is_strongly_reachable_handle(identifier)
+        {
+            let object = self.object_for(env, id)?;
+            if !object.is_null() {
+                self.pin_for_session(env, id, &object)?;
+                env.delete_local_ref(object)?;
+            }
+        }
+        Ok(())
+    }
+
     /// A boxed shim call up to its answer, with the declared result type.
     /// The caller encodes the answer; see [`native_object`].
     fn boxed_answer<'l>(
@@ -5204,6 +5333,34 @@ impl State {
             let answer = self.shape_union(env, &route, &first, rest)?;
             return Ok(Produced::Value(answer, Arc::clone(&route.result)));
         }
+        // The trusted loader proved adjacent literals in the original bytecode.
+        // No proof travels through a named call, forged route, scalar ABI or
+        // another Object[] whose boxed primitive values merely compare equal.
+        let literal_rule = if route.kind == RouteKind::Static
+            && recv.is_null()
+            && matches!(
+                (route.member.owner.as_str(), route.member.name.as_str()),
+                (FABRIC_RULE_BUILDER, "forBoolean")
+                    | (
+                        "net/minecraft/world/level/gamerules/GameRules",
+                        "registerInteger"
+                    )
+            )
+            && self.facts.pinned_fabric_surface()
+            && self.routes.uses_facts(&self.facts)
+            && let Some(a) = args.filter(|a| !a.is_null())
+            && env.get_array_length(a)? as usize == route.params.len()
+        {
+            env.call_static_method(
+                "decaf/rt/Carriers",
+                "literalRuleOperands",
+                "([Ljava/lang/Object;)Z",
+                &[JValue::Object(a)],
+            )?
+            .z()?
+        } else {
+            false
+        };
         let args = match args {
             Some(args) => self.args(env, args, &route.params)?,
             None => Vec::new(),
@@ -5217,9 +5374,18 @@ impl State {
             return Ok(Produced::Value(Value::Int(hash), Arc::clone(&route.result)));
         }
         let arrays = self.boxed_arrays(env, &route, &args)?;
-        let answer = self
-            .backend
-            .dispatch(&route, receiver.as_ref(), &args, &arrays)?;
+        let answer = self.backend.dispatch_checked(
+            &route,
+            receiver.as_ref(),
+            &args,
+            &arrays,
+            literal_rule,
+        )?;
+        if route.member.name == "buildAndRegister"
+            && let [arg] = args.as_slice()
+        {
+            self.retain_rule_id(env, self.handles.id(arg).unwrap_or(0), &answer)?;
+        }
         if route.member.name == "next"
             && route.member.descriptor == "()Ljava/lang/Object;"
             && self.backend.host().closed_level(&answer)
@@ -5695,6 +5861,17 @@ impl Backend {
         args: &[Value],
         arrays: &[(usize, String, Vec<Value>)],
     ) -> Result<Value, Fail> {
+        self.dispatch_checked(route, receiver, args, arrays, false)
+    }
+
+    fn dispatch_checked(
+        &mut self,
+        route: &Route,
+        receiver: Option<&Value>,
+        args: &[Value],
+        arrays: &[(usize, String, Vec<Value>)],
+        literal_rule: bool,
+    ) -> Result<Value, Fail> {
         // #705: a placeholder receiver is a use. Every instruction that uses a receiver
         // refuses it before it dispatches (`invoke_host_instance`, `HostContext::call`), so
         // nothing runs and nothing more is counted. The refusal names the producing call.
@@ -5748,11 +5925,22 @@ impl Backend {
             );
         // A counted property observation must not leak a neutral primitive
         // (hashCode, equals or getInternalIndex) on either transport.
-        let property =
-            matches!(receiver, Some(Value::Host(h)) if h.kind() == HostKind::BlockStateProperty);
+        let property = matches!(receiver, Some(Value::Host(h)) if matches!(h.kind(),
+            HostKind::BlockStateProperty | HostKind::GameRuleCategory | HostKind::FabricBooleanRuleBuilder)
+            || self.host().verified_rule_handle(h));
         let before =
             (route.reference_result() || predicate_test || property).then_some(counted_before);
         let (door, result) = match route.kind {
+            RouteKind::Static if literal_rule && receiver.is_none() => {
+                Door::Host.refuse_placeholder_arguments(args)?;
+                self.host_calls += 1;
+                (
+                    Door::Host,
+                    self.host()
+                        .literal_game_rule_call(r, args)
+                        .map_err(native_fail),
+                )
+            }
             RouteKind::StaticField => (Door::Host, self.static_field(r)),
             RouteKind::InstanceField => {
                 self.host_calls += 1;
@@ -6140,6 +6328,9 @@ pub(crate) enum Produced<'l> {
     Value(Value, Arc<str>),
     /// FabricLoaderImpl owns these two Path objects strongly for the whole session.
     LoaderDirectory(Value, Arc<str>),
+    /// A static Codec read that already counted. Encode the ordinary #705
+    /// placeholder, then check the producing route before admitting any DFU default.
+    CountedCodecField(Value, Arc<str>, i32),
     /// A stored field's `String` (`Route::stored_string`) read through route `route` on the
     /// handle `receiver` (0 for a static field): encoded by `State::stored_string`.
     Stored {
@@ -6206,6 +6397,13 @@ fn intern_string<'l>(env: &mut JNIEnv<'l>, text: &str) -> Result<JObject<'l>, Fa
 /// field) when the route answers a stored field's `String` and the receiver has a handle; that
 /// answer is then encoded once per receiver, so repeated reads are one Java object.
 fn produced<'l>(route: &Route, id: i32, receiver: Option<i64>, answer: Value) -> Produced<'l> {
+    if route.kind == RouteKind::StaticField
+        && route.member.descriptor == "Lcom/mojang/serialization/Codec;"
+        && matches!(&answer, Value::Host(h) if h.kind() == HostKind::UnknownValue
+            && h.key() == placeholder_key(&route.member))
+    {
+        return Produced::CountedCodecField(answer, Arc::clone(&route.result), id);
+    }
     // The same HostKind also represents arbitrary paths and fresh legacy Files.
     // Only the two loader getters establish this lifetime, regardless of path text.
     if matches!(&answer, Value::Host(h) if h.kind() == HostKind::Path)
@@ -6802,9 +7000,10 @@ fn native_object<'l>(
 ) -> jobject {
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
     let out = decaf_hotspot::native::boundary(env, std::ptr::null_mut(), |env| {
-        let (answer, ty, pin) = match retrying(env, call) {
-            Ok(Produced::Value(answer, ty)) => (answer, ty, false),
-            Ok(Produced::LoaderDirectory(answer, ty)) => (answer, ty, true),
+        let (answer, ty, pin, codec_field) = match retrying(env, call) {
+            Ok(Produced::Value(answer, ty)) => (answer, ty, false, None),
+            Ok(Produced::LoaderDirectory(answer, ty)) => (answer, ty, true, None),
+            Ok(Produced::CountedCodecField(answer, ty, id)) => (answer, ty, false, Some(id)),
             Ok(Produced::Stored {
                 text,
                 receiver,
@@ -6926,6 +7125,9 @@ fn native_object<'l>(
         };
         match retrying(env, |state, env| {
             let object = state.encode_value(env, answer.clone(), &ty)?;
+            if let Some(route) = codec_field {
+                state.admit_codec_field(env, route, &answer, &object)?;
+            }
             if pin {
                 let id = state.handles.id(&answer).ok_or_else(|| {
                     Fail::Refuse("loader directory has no bridge identity".into())
@@ -7116,6 +7318,8 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::FabricAnyVersionPredicate
             | HostKind::CommandRequirement
             | HostKind::BlockStateProperty
+            | HostKind::GameRuleCategory
+            | HostKind::FabricBooleanRuleBuilder
             | HostKind::ModelledCodec
             | HostKind::DfuCodec
             | HostKind::DfuEither
@@ -7181,6 +7385,11 @@ pub(crate) struct ExactShimEntry {
 /// [`EXACT_SHIM_IDENTITY_OBJECT`].
 pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
+        class: GAME_RULE_CATEGORY,
+        pin: PinPolicy::Always("static final fields of GameRuleCategory"),
+        why: "Fabric fdcd7c055 only, Record, no interfaces, all Object overrides routed and byte-pinned by Carriers.isGameRuleShim",
+    },
+    ExactShimEntry {
         class: ENUM_PROPERTY,
         pin: PinPolicy::Always("captured static final BlockStateProperties enum fields"),
         why: "Fabric fdcd7c055 only, final, no interfaces, Property and EnumProperty route Object methods, verified by Carriers.isBlockStatePropertyShim",
@@ -7198,7 +7407,7 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: "net/minecraft/resources/Identifier",
         pin: PinPolicy::WhenHostStronglyReachable(
-            "pinned iff FabricStaticIdentifier (Event.DEFAULT_PHASE, ResourceReloaderKeys$Server.FUNCTIONS, ServerMessageDecoratorEvent.{CONTENT,STYLING}_PHASE, RecipeSynchronization.RECIPE_SYNC_EVENT_PHASE on Fabric); dynamic Identifier is unpinned",
+            "pinned for FabricStaticIdentifier and the precise Identifier retained by a Fabric GAME_RULE registration",
         ),
         why: "final, super=Object, ifaces=[Comparable]; toString/equals/hashCode are shim bridge stubs in 70d9b323f",
     },
@@ -7340,6 +7549,10 @@ fn is_identity_hashed_registry_object(handle: &HostRef) -> bool {
 const ANY_VERSION_PREDICATE: &str =
     "net/fabricmc/loader/impl/util/version/VersionPredicateParser$AnyVersionPredicate";
 
+const GAME_RULE_CATEGORY: &str = "net/minecraft/world/level/gamerules/GameRuleCategory";
+const FABRIC_RULE_BUILDER: &str = "net/fabricmc/fabric/api/gamerule/v1/GameRuleBuilder";
+const FABRIC_BOOLEAN_BUILDER: &str =
+    "net/fabricmc/fabric/api/gamerule/v1/GameRuleBuilder$BooleanRuleBuilder";
 const ENUM_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/EnumProperty";
 const BOOLEAN_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/BooleanProperty";
 const FEATURE_FLAG_SET: &str = "net/minecraft/world/flag/FeatureFlagSet";
@@ -7351,6 +7564,11 @@ const FEATURE_FLAG_SET: &str = "net/minecraft/world/flag/FeatureFlagSet";
 /// Every entry carries an explicit [`PinPolicy`] stating where its real-game counterpart is
 /// strongly reachable (or why it is weak/unpinned in the real game).
 pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
+    ExactShimEntry {
+        class: FABRIC_BOOLEAN_BUILDER,
+        pin: PinPolicy::WhenHostStronglyReachable("a builder has no static or registered root"),
+        why: "Fabric fdcd7c055 only, final, extends GameRuleBuilder then Object, no interfaces, identity methods inherited unchanged, both shims byte-pinned by Carriers.isGameRuleShim",
+    },
     ExactShimEntry {
         class: FEATURE_FLAG_SET,
         pin: PinPolicy::Always(
@@ -7481,16 +7699,15 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: "net/minecraft/resources/ResourceKey",
         pin: PinPolicy::WhenHostStronglyReachable(
-            "pinned for exact static final ResourceKey fields (Registries.*, Enchantments.*, CreativeModeTabs.*, DamageTypes.*, Level.OVERWORLD/NETHER/END, and NeoForgeRegistries$Keys.* on NeoForge only); not pinned for other dynamic ResourceKey.create calls (weak in real ResourceKey.VALUES)",
+            "pinned for exact static final ResourceKey fields (Registries.*, Enchantments.*, CreativeModeTabs.*, DamageTypes.*, Level.OVERWORLD/NETHER/END, and NeoForgeRegistries$Keys.* on NeoForge only), plus completed Fabric GAME_RULE registrations. Other dynamic keys remain weak in ResourceKey.VALUES",
         ),
         why: "super=Object; toString is a shim bridge stub; equals/hashCode are Object identity on 26.3 (interned singleton)",
     },
-    // The host makes a `GameRule` handle only for a `GameRules.<FIELD>` the 26.3 jar declares
-    // (`facade_server::static_field`), so every one is a static final of `GameRules`.
+    // Vanilla fields and completed registrations both have session roots.
     ExactShimEntry {
         class: "net/minecraft/world/level/gamerules/GameRule",
         pin: PinPolicy::Always(
-            "pinned: every modelled rule is a GameRules static final (the host makes `game-rule/` handles only for those fields), so the real object lives for the JVM's lifetime",
+            "pinned by GameRules static fields or a completed GAME_RULE registration",
         ),
         why: "final, super=Object, ifaces=[FeatureElement] (a shim, so its isEnabled default routes); toString is a shim bridge stub (host-answered id); equals/hashCode are Object identity in the 26.3 server jar and NeoForge 26.3.0.101's patched one",
     },
@@ -8056,12 +8273,13 @@ fn is_verified_exact_shim(class: &str) -> bool {
     exact_shim_entry(class).is_some()
 }
 
+fn placeholder_key(call: &MethodRef) -> String {
+    serde_json::to_string(&[&call.owner, &call.name, &call.descriptor])
+        .expect("a placeholder key is three strings")
+}
+
 fn placeholder_value(call: &MethodRef) -> Value {
-    Value::Host(HostRef::new(
-        HostKind::UnknownValue,
-        serde_json::to_string(&[&call.owner, &call.name, &call.descriptor])
-            .expect("a placeholder key is three strings"),
-    ))
+    Value::Host(HostRef::new(HostKind::UnknownValue, placeholder_key(call)))
 }
 
 /// The counted call a placeholder's key names (`["owner","name","descriptor"]`,

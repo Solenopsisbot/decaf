@@ -747,6 +747,7 @@ impl StdHost {
             .chain(self.item_lores.keys())
             .chain(self.item_required_features.keys())
             .chain(self.item_property_builders.keys())
+            .chain(self.fabric_rules.builders.keys())
             .chain(self.block_property_builders.keys())
             .chain(self.block_state_properties.keys())
             .chain(self.state_definition_builders.keys())
@@ -787,6 +788,7 @@ impl StdHost {
         self.throwable_causes.retain(|key, _| keep(key));
         self.throwable_suppressed.retain(|key, _| keep(key));
         self.item_property_builders.retain(|key, _| keep(key));
+        self.fabric_rules.builders.retain(|key, _| keep(key));
         self.block_property_builders.retain(|key, _| keep(key));
         self.block_state_properties.retain(|key, _| keep(key));
         self.state_definition_builders.retain(|key, _| keep(key));
@@ -839,6 +841,7 @@ fn collectable(marker: &str) -> bool {
     // A host-created ranged attribute or block property builder follows the heap.
     if let Some(serial) = marker
         .strip_prefix("ranged-attribute/")
+        .or_else(|| marker.strip_prefix("game-rule-builder/"))
         .or_else(|| marker.strip_prefix("block/properties/"))
     {
         return !serial.is_empty() && serial.bytes().all(|b| b.is_ascii_digit());
@@ -910,7 +913,7 @@ fn heap_entries(heap: &JavaHeap, host: &StdHost) -> usize {
 }
 
 /// The tables [`heap_entries`] counts, by name.
-fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize); 24] {
+fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize); 25] {
     [
         ("fields", heap.fields.len()),
         ("arrays", heap.arrays.len()),
@@ -939,6 +942,7 @@ fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize);
         ("block_use", host.block_use.entry_count()),
         // Builder rows (review14 R15-1): released with their object, so they count toward the
         // collection trigger like any other per-object table.
+        ("game_rule_builders", host.fabric_rules.builders.len()),
         ("item_property_builders", host.item_property_builders.len()),
         (
             "block_property_builders",
@@ -1175,6 +1179,7 @@ fn heap_bytes(heap: &JavaHeap, host: &StdHost) -> usize {
         }))
         .chain(std::iter::once(host.guava_tables.estimated_bytes()))
         // Builder rows (review14 R15-1), at what they take (review15 F2).
+        .chain(std::iter::once(host.fabric_rules.estimated_bytes()))
         .chain(std::iter::once(builder_rows_bytes(host)))
         .sum()
 }
@@ -3621,6 +3626,7 @@ mod tests {
             "placement_arrays",
             "content_builders",
             "item_property_builders",
+            "fabric_rules",
             "block_property_builders",
             "block_state_properties",
             "state_definition_builders",

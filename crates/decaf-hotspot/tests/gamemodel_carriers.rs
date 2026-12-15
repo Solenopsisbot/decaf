@@ -6226,6 +6226,222 @@ public class PhCheck {{
     }
 }
 
+/// A static read still counts on every access. Three DFU defaults may wrap
+/// that exact reference, while observations, conversions and shim arguments
+/// keep the original #705 refusal. This test needs the full pinned surface.
+#[test]
+fn counted_codec_fields_support_lazy_dfu_registration_only() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-codec-fields";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/CodecFields.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.JavaOps;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.core.UUIDUtil;
+import java.util.List;
+import java.util.Map;
+public class CodecFields {{
+    private static Codec<BlockState> stored;
+    private record States(BlockState in, BlockState out) {{}}
+    private static Codec<BlockState> read() {{ return stored; }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let report = launch(
+        "dfu_registration",
+        r#"
+        stored = BlockState.CODEC;
+        var input = read().fieldOf("in");
+        var output = BlockState.CODEC.fieldOf("out");
+        if (input.getClass() != Codec.INT.fieldOf("in").getClass()
+                || !"com.mojang.serialization.MapCodec$2".equals(input.getClass().getName())
+                || input == output)
+            throw new AssertionError("expected fresh DFU fields");
+        MapCodec<States> states = RecordCodecBuilder.mapCodec(i -> i.group(
+            input.forGetter(States::in), output.forGetter(States::out)).apply(i, States::new));
+        if (!states.keys(JavaOps.INSTANCE).toList().equals(List.of("in", "in", "out", "out")))
+            throw new AssertionError("record keys");
+        var list = UUIDUtil.AUTHLIB_CODEC.listOf();
+        if (list.getClass() != Codec.INT.listOf().getClass()
+                || !list.parse(JavaOps.INSTANCE, List.of()).getOrThrow().isEmpty())
+            throw new AssertionError("empty list must not consume a leaf");
+        var components = net.minecraft.core.component.DataComponentPatch.CODEC.fieldOf("components");
+        if (components.getClass() != input.getClass()
+                || !components.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("components")))
+            throw new AssertionError("component field");
+        var optional = UUIDUtil.CODEC.optionalFieldOf("id");
+        if (optional.getClass() != Codec.INT.optionalFieldOf("id").getClass()
+                || optional.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow().isPresent())
+            throw new AssertionError("absent field must not consume a leaf");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    let counts = hotspot_counts(&report);
+    assert_eq!(counts.len(), 4, "{report}");
+    for (member, expected) in [
+        ("BlockState#CODEC", 2),
+        ("DataComponentPatch#CODEC", 1),
+        ("UUIDUtil#AUTHLIB_CODEC", 1),
+        ("UUIDUtil#CODEC", 1),
+    ] {
+        assert!(
+            counts
+                .iter()
+                .any(|(key, n)| key.contains(member) && *n == expected),
+            "{report}"
+        );
+    }
+    let fields = launch(
+        "dfu_other_registration",
+        r#"
+        var wrapped0 = net.minecraft.world.level.storage.loot.predicates.LootItemCondition.CODEC.optionalFieldOf("k0");
+        if (wrapped0.getClass() != Codec.INT.optionalFieldOf("k0").getClass()
+                || !wrapped0.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("k0")))
+            throw new AssertionError("keys k0");
+        "#,
+        &facts,
+    );
+    assert_eq!(fields["failed"], serde_json::json!([]), "{fields}");
+    let counts = hotspot_counts(&fields);
+    assert_eq!(counts.len(), 1, "{fields}");
+    assert!(
+        counts
+            .iter()
+            .any(|(key, n)| key.contains("LootItemCondition#CODEC") && *n == 1),
+        "{fields}"
+    );
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    for (name, code, member, surface) in [
+        (
+            "dfu_loot_bad",
+            r#"net.minecraft.world.level.storage.loot.predicates.LootItemCondition.CODEC.optionalFieldOf("k0").codec().parse(JavaOps.INSTANCE, Map.of("k0", "bad"));"#,
+            "LootItemCondition#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_loot_sibling",
+            r#"net.minecraft.world.level.storage.loot.predicates.LootItemCondition.DIRECT_CODEC.optionalFieldOf("k0");"#,
+            "LootItemCondition#DIRECT_CODEC",
+            &facts,
+        ),
+        (
+            "dfu_component_name",
+            r#"net.minecraft.core.component.DataComponentPatch.CODEC.fieldOf("components").toString();"#,
+            "DataComponentPatch#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_unpinned",
+            r#"BlockState.CODEC.fieldOf("in");"#,
+            "BlockState#CODEC",
+            &changed,
+        ),
+        (
+            "dfu_sibling",
+            r#"BlockState.FULL_CODEC.fieldOf("in");"#,
+            "BlockState#FULL_CODEC",
+            &facts,
+        ),
+        (
+            "dfu_name",
+            r#"stored = BlockState.CODEC; read().fieldOf("in").toString();"#,
+            "BlockState#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_class",
+            "stored = BlockState.CODEC; read().getClass();",
+            "BlockState#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_identity",
+            "stored = BlockState.CODEC; if (stored == read()) throw new AssertionError();",
+            "BlockState#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_raw",
+            "String.valueOf(BlockState.CODEC);",
+            "BlockState#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_factory_arg",
+            "net.minecraft.util.random.Weighted.codec(BlockState.CODEC);",
+            "BlockState#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_decode",
+            r#"UUIDUtil.AUTHLIB_CODEC.listOf().parse(JavaOps.INSTANCE, List.of("bad"));"#,
+            "UUIDUtil#AUTHLIB_CODEC",
+            &facts,
+        ),
+        (
+            "dfu_encode",
+            "UUIDUtil.CODEC.listOf().encodeStart(JavaOps.INSTANCE, List.of(new java.util.UUID(1L, 2L)));",
+            "UUIDUtil#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_eager_name",
+            "UUIDUtil.AUTHLIB_CODEC.listOf().<List<java.util.UUID>>xmap(v -> v, v -> v);",
+            "UUIDUtil#AUTHLIB_CODEC",
+            &facts,
+        ),
+    ] {
+        let report = launch(name, code, surface);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{name}: {report}");
+        assert!(
+            failed[0].as_str().unwrap().contains(member)
+                && failed[0]
+                    .as_str()
+                    .unwrap()
+                    .contains("unknown value from counted host call"),
+            "{name}: {report}"
+        );
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 1, "{name}: {report}");
+        assert!(counts[0].0.contains(member), "{name}: {report}");
+        assert_eq!(counts[0].1, 1, "{name}: {report}");
+    }
+}
+
 /// Only the pinned Fabric field yields an EnumCodec. Exercise the same DFU
 /// interface calls a registration makes, then cross the shim boundary.
 #[test]

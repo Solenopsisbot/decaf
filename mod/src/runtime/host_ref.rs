@@ -757,6 +757,10 @@ pub enum HostKind {
     NeoForgePermissionType,
     /// Fabric Loader's single AnyVersionPredicate.INSTANCE, keyed by the empty string.
     FabricAnyVersionPredicate,
+    /// A public static final category, keyed by field name.
+    GameRuleCategory,
+    /// A Fabric BooleanRuleBuilder allocation. The serial belongs to its host.
+    FabricBooleanRuleBuilder,
     /// An audited static BlockStateProperties field, keyed by field name.
     BlockStateProperty,
 }
@@ -3373,6 +3377,56 @@ const KINDS: &[KindInfo] = &[
         class: ClassRule::Fixed(crate::runtime::fabric_version::ANY_PREDICATE),
         canonical: canonical_when_empty,
         methods: &crate::runtime::fabric_version::PREDICATE_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::GameRuleCategory,
+        tag: "grcat",
+        class: ClassRule::MaybeFromKey {
+            class_of: |key| {
+                crate::runtime::fabric_game_rules::CATEGORIES
+                    .contains(&key)
+                    .then_some(crate::runtime::fabric_game_rules::CATEGORY)
+            },
+            declared: |_| &[],
+        },
+        canonical: always_canonical,
+        methods: &Methods {
+            // A record with a single Identifier component. Distinct audited
+            // category fields have distinct ids. Other records are unproven.
+            equals: |h, other, _| {
+                Ok(match other {
+                    Value::Host(v) if v.kind() == HostKind::GameRuleCategory => Some(v == h),
+                    Value::Ref(None) => Some(false),
+                    _ => None,
+                })
+            },
+            instance_of: |h, wanted, hierarchy| {
+                if wanted == "java/lang/Record" {
+                    Some(true)
+                } else {
+                    instance_of_class(h, wanted, hierarchy)
+                }
+            },
+            crosses_jars: |_, _| false,
+            ..crate::runtime::game_object::IDENTITY_METHODS
+        },
+    },
+    KindInfo {
+        kind: HostKind::FabricBooleanRuleBuilder,
+        tag: "grbool",
+        class: ClassRule::FromKey(|_| crate::runtime::fabric_game_rules::BOOLEAN_BUILDER),
+        canonical: always_canonical,
+        methods: &Methods {
+            instance_of: |h, wanted, hierarchy| {
+                if wanted == crate::runtime::fabric_game_rules::BUILDER {
+                    Some(true)
+                } else {
+                    instance_of_class(h, wanted, hierarchy)
+                }
+            },
+            crosses_jars: |_, _| false,
+            ..crate::runtime::game_object::IDENTITY_METHODS
+        },
     },
     KindInfo {
         kind: HostKind::BlockStateProperty,

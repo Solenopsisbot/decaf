@@ -706,8 +706,8 @@ pub(crate) fn exact_value_class(key: &str) -> Option<&'static str> {
 }
 
 /// Exact runtime class for `HostKind::GameRegistryObject` keys whose class is proven. A
-/// `game-rule/<id>` marker stands for one of the 26.3 `GameRules`' static `GameRule` fields
-/// (`facade_server::static_field` makes one only for a rule the 26.3 jar declares), and
+/// `game-rule/<id>` marker stands for a 26.3 `GameRules` static field or a rule
+/// registered by the Fabric host (`fabric_game_rules`). In both cases
 /// `GameRule` is `final` there (`javap`: `public final class GameRule<T> implements
 /// FeatureElement`), so every rule is exactly that class. Every other registry object is of
 /// many classes (`Item`, `Block` subclasses...) and keeps its declared types.

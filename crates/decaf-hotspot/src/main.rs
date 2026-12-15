@@ -319,6 +319,9 @@ fn driver(
 ) -> u8 {
     let mut owner = None;
     let mut attachment = None;
+    // The private class path entry must survive session close, late class loads
+    // and the VM's shutdown hooks. It belongs only to this one-shot command.
+    let mut game_overlay = None;
     let result = if let Some(error) = args.config_error.as_ref() {
         Err(error.clone())
     } else {
@@ -328,8 +331,8 @@ fn driver(
                 .and_then(|(vm, _)| with_bridge(vm, |env| bridge::bench::measure(env, args.n))),
             "run" if args.kind.starts_with("neoforge") => loader::neoforge::run(&args, &mut owner),
             "run" if !args.links.is_empty() => Err("--link requires --kind neoforge".into()),
-            "run" => loader::run(&args, &mut owner, &mut attachment),
-            "ticks" => loader::ticks(&args, &mut owner, &mut attachment),
+            "run" => loader::run(&args, &mut owner, &mut attachment, &mut game_overlay),
+            "ticks" => loader::ticks(&args, &mut owner, &mut attachment, &mut game_overlay),
             "copies" => copies(&args, &mut owner),
             other => Err(format!("unknown command {other:?}")),
         }

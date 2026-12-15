@@ -757,6 +757,15 @@ final class LibraryPolicy {
                     || name.equals("getActiveExtensions") && type.equals("()Ljava/util/List;"))
                     ? Action.PASS : Action.COUNT;
         }
+        // IExtension sees the same mutable target as config plugins. In the pinned
+        // TargetClassContext this public getter is one field read. The private field,
+        // ClassInfo and other context methods remain gated. Woven bytes still go through
+        // ModClassLoader's validation and rewrite.
+        if ((rest.equals("mixin/transformer/ext/ITargetClassContext")
+                || rest.equals("mixin/transformer/TargetClassContext"))
+                && name.equals("getClassNode") && type.equals("()Lorg/objectweb/asm/tree/ClassNode;")) {
+            return Action.PASS;
+        }
         // Real sponge-mixin state queries used by mixinsquared / mixinconstraints extensions
         // (docs/hotspot/sandbox.md, "Reflection and module reads"): pure field/refmap reads on
         // Decaf's real MixinInfo instances.

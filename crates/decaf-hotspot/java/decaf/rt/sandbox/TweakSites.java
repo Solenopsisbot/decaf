@@ -470,6 +470,14 @@ public final class TweakSites {
             case NewMultiArrayInstruction a -> refuse(closedClass(element(a.arrayType().asSymbol())));
             case LoadConstantInstruction c -> constant(caller, c.constantValue());
             case InvokeDynamicInstruction d -> {
+                // The lambda's interface is the call site's result, not a bootstrap
+                // argument. A shared or ineligible shim can still be inaccessible.
+                var factory = d.bootstrapMethod();
+                if (factory.owner().descriptorString().equals("Ljava/lang/invoke/LambdaMetafactory;")
+                        && (factory.methodName().equals("metafactory") || factory.methodName().equals("altMetafactory"))) {
+                    String closed = closedClass(element(d.typeSymbol().returnType()));
+                    if (closed != null) yield new Plan(Kind.REFUSE, closed);
+                }
                 for (ConstantDesc arg : d.bootstrapArgs()) {
                     Plan p = constant(caller, arg);
                     if (p != null) yield new Plan(Kind.REFUSE, p.key);

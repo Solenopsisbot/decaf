@@ -375,6 +375,33 @@ Every decision Mixin makes is unchanged. A forced export counts
 `ExtensionClassExporter#dumpClass(Ljava/lang/String;Lorg/objectweb/asm/tree/ClassNode;)Ljava/io/File;` and writes
 nothing. If the exporter was already loaded unpatched, the launch fails rather than running Mixin.
 
+**Copies edited by an extension** (`mixin_extension_publishes_its_own_copy_during_preapply`).
+In sponge-mixin 0.17.5, `IMixinInfo.getClassNode(0)` creates a fresh `MixinClassNode` using
+`State.createClassNode` and ASM's visitor. MixinSquared's annotation adjuster publishes that
+copy even when it did not change a method. A later extension can observe its identity. A
+second target of the same mixin can observe both the publication and any subsequent edits.
+
+`MixinNodes` keeps the last published node per real State for the lifetime of the one
+transformer. The raw field stays private, final and read-only. At boot, using the same
+class-definition mechanism as `MixinFiles`, it checks the SHA-256 of the three pinned
+classes and defines them in their original packages and protection domains.
+`TargetClassContext.preApply` supplies the real selection before any extension runs.
+`State.createClassNode` records which State produced each copy. Both reads in State and
+MixinExtras 0.5.5's separate reflective reader in `MixinInternals.getClassNode` use the
+published object after the original field read. A different class digest leaves the model
+disabled. An early definition that prevents installing the hooks fails boot.
+
+The [reflection guard](sandbox.md#reflection-and-module-reads) only models a publication for
+the exact State and its own unconsumed copy during that call to `preApply`. Nested weaves
+have their own scopes. The scope closes in a `finally` block. As with other extension effects,
+a later failure leaves an earlier publication visible. A counted or failed transformation
+marks the nodes it used uncertain. Extensions can also retain an original or published tree
+and change it during another callback without reading that State again. When extensions ran,
+this rule conservatively covers all trees already exposed to mods, including unrelated ones.
+Plain loads without extension dispatch do not trigger that broader rule. Later weaves reading
+an uncertain tree inherit its uncertainty.
+H5a still counts the presence of a non-builtin extension alongside excluded mixins.
+
 **The mod-facing Mixin API** (`mixin_api_for_mods_is_gated`). Mixin, MixinExtras and ASM sit on the parent class
 path and are never rewritten, so a mod reached all of them unchecked: one `setOption(DEBUG_EXPORT, true)` turned
 exporting on. `LibraryPolicy` (H6's `Policy` consults it) passes what the 60-jar corpus uses:
@@ -383,6 +410,10 @@ exporting on. `LibraryPolicy` (H6's `Policy` consults it) passes what the 60-jar
 - MixinExtras' `injector`, `sugar` and `expression` packages (`Operation`, the `Local*Ref`s), and
   `MixinExtrasBootstrap.init`, which is idempotent once Decaf's boot has run it;
 - the `injection`, `extensibility` and annotation packages, and `Mixins` (H7 reads late configs);
+- `ITargetClassContext.getClassNode()` and its implementation on `TargetClassContext`.
+  This is the live target tree already shared with config plugins. Extensions can read its
+  source map in `postApply`. Woven bytes still pass through the normal sandbox checks.
+  The private `classNode` field and `getClassInfo()` stay gated;
 - `MixinEnvironment`'s `get*`/`is*` reads, `org.spongepowered.asm.util.Annotations` and `Bytecode` (not its
   `dump*`/`print*` methods);
 - in-memory ASM;
