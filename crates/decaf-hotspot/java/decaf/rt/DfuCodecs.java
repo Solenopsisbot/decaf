@@ -130,6 +130,10 @@ import java.util.stream.IntStream;
  *       {@code Registry$$Lambda} class), {@code MapCodec.recursive("MobEffectInstance.Details", ...)},
  *       and {@code MobEffectInstance$$Lambda} BiFunction singleton.</li>
  * </ul>
+ *
+ * <p>Two additional models derive from pinned Fabric shim signatures. The bridge
+ * pins one {@code Direction.CODEC} enum codec per session. Each {@code TagKey.codec}
+ * call maps the cached {@code Identifier.CODEC} to a fresh codec for its registry.
  */
 public final class DfuCodecs {
     private static final String REGISTRY = "net/minecraft/core/Registry";
@@ -138,6 +142,7 @@ public final class DfuCodecs {
     private static final String INGREDIENT = "net/minecraft/world/item/crafting/Ingredient";
     private static final String ITEM_STACK_TEMPLATE = "net/minecraft/world/item/ItemStackTemplate";
     private static final String COMPONENT_SERIALIZATION = "net/minecraft/network/chat/ComponentSerialization";
+    private static final String DIRECTION = "net/minecraft/core/Direction";
     private static final String DECORATION = "net/minecraft/world/level/levelgen/GenerationStep$Decoration";
     private static final String SPAWNER_DATA = "net/minecraft/world/level/biome/MobSpawnSettings$SpawnerData";
     private static final String ENV_ATTR_MAP = "net/minecraft/world/attribute/EnvironmentAttributeMap";
@@ -148,6 +153,7 @@ public final class DfuCodecs {
     private static final String INT_PROVIDER = "net/minecraft/util/valueproviders/IntProvider";
     private static final String CONSTANT_INT = "net/minecraft/util/valueproviders/ConstantInt";
     private static final String VEC3I = "net/minecraft/core/Vec3i";
+    private static final String TAG_KEY = "net/minecraft/tags/TagKey";
     private static final String RESOURCE_KEY = "net/minecraft/resources/ResourceKey";
     private static final String BLOCK_PREDICATE =
             "net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate";
@@ -295,6 +301,7 @@ public final class DfuCodecs {
         Function<Object, Object> weightedValueGetter;
         Function<Object, Object> weightedWeightGetter;
         Function<Object, Object> resourceKeyIdentifierGetter;
+        Function<Object, Object> tagKeyLocationGetter;
         Function<Object, Object> structurePoolElementProjectionGetter;
         Function<Object, Object> commonInfoShowNotificationGetter;
         Function<Object, Object> vec3iToIntStreamFn;
@@ -476,7 +483,7 @@ public final class DfuCodecs {
                 requireRecordCodecBuilderP1(parent);
                 return true;
             }
-            if (DECORATION.equals(owner) && "CODEC".equals(name)) {
+            if ((DECORATION.equals(owner) || DIRECTION.equals(owner)) && "CODEC".equals(name)) {
                 return isShimCodecAvailable(ENUM_CODEC, codecCls, parent);
             }
             if (INGREDIENT.equals(owner) && "CODEC".equals(name)) {
@@ -647,6 +654,18 @@ public final class DfuCodecs {
                     codecCls.getMethod("validate", Function.class);
                     yield true;
                 }
+                case "tagKeyCodec" -> {
+                    if (Driver.loader == null || !isAvailable(IDENTIFIER, "CODEC")) yield false;
+                    Class<?> tag = Driver.classFor(TAG_KEY);
+                    Class<?> key = Driver.classFor(RESOURCE_KEY);
+                    Class<?> id = Driver.classFor(IDENTIFIER);
+                    if (tag == null || key == null || id == null) yield false;
+                    Method create = tag.getMethod("create", key, id);
+                    Method location = tag.getMethod("location");
+                    codecCls.getMethod("xmap", Function.class, Function.class);
+                    yield Modifier.isStatic(create.getModifiers()) && create.getReturnType() == tag
+                            && !Modifier.isStatic(location.getModifiers()) && location.getReturnType() == id;
+                }
                 case "resourceKeyCodec" -> {
                     if (Driver.loader == null) yield false;
                     Class<?> idCls = Driver.classFor("net/minecraft/resources/Identifier");
@@ -764,7 +783,7 @@ public final class DfuCodecs {
             if (COMMON_INFO.equals(owner) && "MAP_CODEC".equals(name)) {
                 return buildCommonInfoMapCodec(codecCls, parent);
             }
-            if (DECORATION.equals(owner) && "CODEC".equals(name)) {
+            if ((DECORATION.equals(owner) || DIRECTION.equals(owner)) && "CODEC".equals(name)) {
                 return allocateShimCodec(ENUM_CODEC, codecCls, parent);
             }
             if (INGREDIENT.equals(owner) && "CODEC".equals(name)) {
@@ -1327,6 +1346,33 @@ public final class DfuCodecs {
         Function<Object, Object> toKey = id -> invokeUnwrapped(create, null, registryKey, id);
         Function<Object, Object> fromKey = getOrBuildResourceKeyIdentifierGetter(identifier);
         return invokeUnwrapped(xmap, idCodec, toKey, fromKey);
+    }
+
+    /**
+     * Plain tag identifiers use Identifier.CODEC. The pinned lambda$codec$0 captures
+     * ResourceKey and maps Identifier to TagKey. The hash-prefixed syntax belongs
+     * to the separate hashedCodec factory.
+     */
+    public static Object tagKeyCodec(Object registryKey) throws Throwable {
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codec = Class.forName("com.mojang.serialization.Codec", true, parent);
+        Class<?> result = Class.forName("com.mojang.serialization.DataResult", true, parent);
+        Class<?> tag = Driver.classFor(TAG_KEY);
+        Class<?> key = Driver.classFor(RESOURCE_KEY);
+        Class<?> id = Driver.classFor(IDENTIFIER);
+        if (tag == null || key == null || id == null) return null;
+        Method create = tag.getMethod("create", key, id);
+        Function<Object, Object> toTag = value -> invokeUnwrapped(create, null, registryKey, value);
+        Function<Object, Object> fromTag;
+        SessionState st = session();
+        synchronized (st) {
+            if (st.tagKeyLocationGetter == null) {
+                st.tagKeyLocationGetter = defineMethodRefGetter(TAG_KEY, TAG_KEY, tag.getMethod("location"));
+            }
+            fromTag = st.tagKeyLocationGetter;
+        }
+        return invokeUnwrapped(codec.getMethod("xmap", Function.class, Function.class),
+                getOrBuildIdentifierCodec(codec, result), toTag, fromTag);
     }
 
     // ---- StreamCodec#apply & ByteBufCodecs CodecOperation factories -----------------------

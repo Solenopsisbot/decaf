@@ -296,8 +296,10 @@ Both entrypoints still failed, leaving 115 failures.
 
 ### Static block properties on Fabric
 
-The pinned 26.3 bridge returns typed handles for `HORIZONTAL_FACING`,
-`DOOR_HINGE` and `WATERLOGGED` on `BlockStateProperties`. A handle names the
+The pinned 26.3 bridge returns typed handles for the 51 boolean and 41 enum
+fields captured on `BlockStateProperties`. Their names, kinds and ordered
+values distinguish the fields, including `HALF` and `DOUBLE_BLOCK_HALF`.
+The 32 integer fields still lack an audited exact shim. A handle names the
 field, so a string spelling an old marker cannot impersonate it. The bridge
 checks the facts and routes, the declaring class, the base property class and
 the two concrete class files. Repeated reads share a Java object within one

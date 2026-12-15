@@ -1751,7 +1751,7 @@ fn caller_scan_in_config_plugin_initializers() {
         "#,
         "return true;",
     );
-    let fixture = |source: &str| {
+    let fixture = |source: &str, server: &str| {
         rt.compile_with(
             &[
                 ("demo/Entry.java", source),
@@ -1761,8 +1761,19 @@ fn caller_scan_in_config_plugin_initializers() {
                     r#"package demo;
 public class Main {
     static boolean checked, listed;
+    public static class ServerBase { static final Channel base = new Builder().build(); }
+    public static class Server extends ServerBase {
+        static final Channel own = new Builder().build();
+        public void onInitializeServer() {
+            base.check(ServerBase.class);
+            own.check(Server.class);
+        }
+    }
     public static void other() { Pretend.channel.check(Pretend.class); }
-    public static class Pretend { static final Channel channel = new Builder().build(); }
+    public static class Pretend {
+        static final Channel channel = new Builder().build();
+        public void onInitializeServer() { channel.check(Pretend.class); }
+    }
     public static void run() {
         if (!checked || !listed) throw new AssertionError("plugin skipped");
     }
@@ -1775,10 +1786,13 @@ public class Main {
             "caller.jar",
             json!({"schemaVersion":1,"id":"caller","version":"1",
                 "mixins":["caller.mixins.json","later.mixins.json"],
-                "entrypoints":{"main":["demo.Main::run"],"mixin-plugin:<clinit>":["demo.Main::other"]}}),
+                "entrypoints":{"main":["demo.Main::run"],"server":[server],
+                    "mixin-plugin:<clinit>":["demo.Main::other"]}}),
             &[
                 "demo/Main",
                 "demo/Main$Pretend",
+                "demo/Main$ServerBase",
+                "demo/Main$Server",
                 "demo/Entry",
                 "demo/Base",
                 "demo/Builder",
@@ -1802,11 +1816,17 @@ public class Main {
     let cwd = work.0.join("cwd");
     fs::create_dir(&cwd).unwrap();
     let run = |jar: &Path, opts: &str| rt.launch_with(&cwd, &[jar], "main", &logging, opts);
-    let jar = fixture(CALLER_SCAN_PLUGIN);
+    let server = "demo.Main$Server";
+    let jar = fixture(CALLER_SCAN_PLUGIN, server);
     let report = run(&jar, "");
     assert_clean(&report);
     assert_eq!(report["mixin"]["selection_counted"], false, "{report}");
     assert_eq!(report["bridge_refusals"], json!([]), "{report}");
+
+    let dedicated = rt.launch_with(&cwd, &[&jar], "server", &logging, "");
+    assert_clean(&dedicated);
+    assert_eq!(dedicated["entrypoints"], json!([server]), "{dedicated}");
+    assert_eq!(dedicated["bridge_refusals"], json!([]), "{dedicated}");
 
     // PluginHandle catches the refusal from <clinit> and logs it. The original
     // stack call and the guarded logger must each still count exactly once.
@@ -1841,6 +1861,36 @@ public class Main {
     for opts in ["-XX:MaxJavaStackTraceDepth=3", "-XX:-StackTraceInThrowable"] {
         fallback(opts, run(&jar, opts));
     }
+    // The classes are defined by caller.jar, but a different provider declares Pretend.
+    let foreign = rt.jar(
+        "foreign.jar",
+        json!({"schemaVersion":1,"id":"foreign","version":"1",
+            "entrypoints":{"server":["demo.Main$Pretend"]}}),
+        &[],
+        vec![],
+    );
+    let wrong_owner = rt.launch_with(&cwd, &[&jar, &foreign], "server", &logging, "");
+    assert_eq!(
+        wrong_owner["unknown_host_calls"],
+        json!([[stack, 1]]),
+        "{wrong_owner}"
+    );
+    assert_eq!(
+        wrong_owner["failed"].as_array().unwrap().len(),
+        1,
+        "{wrong_owner}"
+    );
+
+    // Same provider, stage, class and method, but a member declaration must still count.
+    let member = fixture(CALLER_SCAN_PLUGIN, "demo.Main$Server::onInitializeServer");
+    let denied = rt.launch_with(&cwd, &[&member], "server", &logging, "");
+    assert_eq!(
+        denied["unknown_host_calls"],
+        json!([[stack, 1]]),
+        "{denied}"
+    );
+    assert_eq!(denied["failed"].as_array().unwrap().len(), 1, "{denied}");
+
     for (case, src) in [
         (
             "stored",
@@ -1867,7 +1917,7 @@ public class Main {
                 ),
         ),
     ] {
-        fallback(case, run(&fixture(&src), ""));
+        fallback(case, run(&fixture(&src, server), ""));
     }
 
     // A successful scan grants no authority to execute work. A counted submission
@@ -1876,7 +1926,7 @@ public class Main {
         "// SUBMIT",
         r#"static { pool.execute(() -> { throw new AssertionError("task ran"); }); }"#,
     );
-    let report = run(&fixture(&scheduled), "");
+    let report = run(&fixture(&scheduled, server), "");
     let execute = "java/util/concurrent/ThreadPoolExecutor#execute(Ljava/lang/Runnable;)V";
     let listing = "java/io/File#listFiles(Ljava/io/FileFilter;)[Ljava/io/File;";
     assert_eq!(report["verdict"], "refused", "{report}");

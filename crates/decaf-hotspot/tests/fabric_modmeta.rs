@@ -578,8 +578,8 @@ public class Probe implements ModInitializer {{
         containers(this);
         // realpack-r5: the legacy `net.fabricmc.loader.FabricLoader.INSTANCE` is the loader
         // `getInstance()` returns (its `<clinit>` stores `FabricLoaderImpl.InitHelper.get()`),
-        // and answers through it. (`FabricLoaderImpl.INSTANCE` stays counted: a final class no
-        // carrier of the loader can be.)
+        // and answers through it. A stored `FabricLoaderImpl.INSTANCE` stays counted. Only
+        // adjacent environment queries can use the API directly.
         @SuppressWarnings("deprecation")
         net.fabricmc.loader.FabricLoader legacy = net.fabricmc.loader.FabricLoader.INSTANCE;
         if (legacy != FabricLoader.getInstance()
@@ -968,6 +968,16 @@ public class Cases {
         FabricLoader loader = net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE;
         kept = loader.getEntrypoints("ep_ok", Runnable.class);
     }
+    // A stored implementation reference cannot be substituted by the API carrier.
+    public static void storedEnvironment() {
+        var impl = net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE;
+        kept = impl.isDevelopmentEnvironment();
+    }
+    // The invocation is a branch target, even though the field immediately precedes it.
+    public static void joinedEnvironment() {
+        kept = (kept != null ? null : net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE)
+                .isDevelopmentEnvironment();
+    }
     public static void placeholderContainers() {
         FabricLoader loader = net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE;
         kept = loader.getEntrypointContainers("ep_ok", Runnable.class);
@@ -1026,6 +1036,14 @@ public class Cases {
         (
             "placeholderLoader",
             "api/FabricLoader#getEntrypoints(Ljava/lang/String;Ljava/lang/Class;)Ljava/util/List;: unknown value",
+        ),
+        (
+            "storedEnvironment",
+            "impl/FabricLoaderImpl#isDevelopmentEnvironment()Z: unknown value",
+        ),
+        (
+            "joinedEnvironment",
+            "impl/FabricLoaderImpl#isDevelopmentEnvironment()Z: unknown value",
         ),
         (
             "placeholderContainers",
@@ -1258,7 +1276,7 @@ fn builtins_raw_game_version_invoke_entrypoints_and_field_entrypoint() {
         return;
     };
     let work = work("calls-r1-loader");
-    let loader = inputs.loader.to_str().unwrap();
+    let cp = format!("{}:{}", inputs.loader.display(), inputs.cp);
     let src = work.0.join("src/probe");
     fs::create_dir_all(&src).unwrap();
     fs::write(
@@ -1306,6 +1324,13 @@ public class FieldEntry implements ModInitializer {
         net.fabricmc.loader.FabricLoader legacy = net.fabricmc.loader.FabricLoader.INSTANCE;
         if (!"26.3".equals(fl.getRawGameVersion()) || !"26.3".equals(legacy.getRawGameVersion()))
             throw new AssertionError("raw game version: " + fl.getRawGameVersion());
+
+        // The game-side answers must agree with the builtin verified by the resolver.
+        var current = net.minecraft.SharedConstants.getCurrentVersion();
+        var detected = net.minecraft.DetectedVersion.tryDetectVersion();
+        if (!current.stable() || !fl.getRawGameVersion().equals(current.name())
+                || !current.name().equals(detected.name()))
+            throw new AssertionError("world version disagrees with Fabric Loader");
 
         // 3. Static-field entrypoint instance identity through getEntrypoints / invokeEntrypoints.
         var mains = fl.getEntrypoints("main", ModInitializer.class);
@@ -1357,7 +1382,7 @@ public class FieldEntry implements ModInitializer {
     .unwrap();
     let classes = work.0.join("classes");
     javac(
-        &["-cp", loader],
+        &["-cp", &cp],
         &[
             src.join("FieldEntry.java"),
             src.join("BoomA.java"),
@@ -1709,6 +1734,10 @@ public final class LoaderProbe implements ModInitializer {
         FabricLoader api = FabricLoader.getInstance();
         net.fabricmc.loader.FabricLoader legacy = net.fabricmc.loader.FabricLoader.INSTANCE;
         check(api == legacy, "api == legacy INSTANCE");
+        check(!net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE.isDevelopmentEnvironment(),
+                "direct development query");
+        check(net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE.getEnvironmentType() == expectedSide,
+                "direct side query");
 
         for (int pass = 0; pass < 2; pass++) {
             String tag = pass == 0 ? "api" : "legacy";

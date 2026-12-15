@@ -73,7 +73,8 @@ pub(super) struct Route {
     /// needs them ([`Route::models`]).
     models: OnceLock<Models>,
     pub(super) interface_member: Option<(HostKind, MethodRef)>,
-    registration_returns_value: bool,
+    /// Exact key kind required for an identity-returning Registry.register overload.
+    registration_key: Option<HostKind>,
     /// The real member answers a `String` its receiver (or, for a static field, its class)
     /// keeps in a field, so repeated reads are one Java object. The bridge encodes such an
     /// answer once per receiver (`State::stored_string`).
@@ -121,6 +122,7 @@ pub(super) enum DfuCodecCall {
     Vec3iOffsetCodec,
     NonEmptyList,
     ResourceKeyCodec,
+    TagKeyCodec,
     WeightedFromMapCodec,
     WeightedFromCodec,
     HolderSet { mode: HolderSetMode },
@@ -152,6 +154,7 @@ impl DfuCodecCall {
             Self::Vec3iOffsetCodec => "vec3iOffsetCodec",
             Self::NonEmptyList => "nonEmptyList",
             Self::ResourceKeyCodec => "resourceKeyCodec",
+            Self::TagKeyCodec => "tagKeyCodec",
             Self::WeightedFromMapCodec => "weightedCodecFromMapCodec",
             Self::WeightedFromCodec => "weightedCodecFromCodec",
             Self::HolderSet { .. } => "holderSetCodec",
@@ -227,6 +230,11 @@ fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
             "codec",
             "(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;",
         ) => Some(DfuCodecCall::ResourceKeyCodec),
+        (
+            "net/minecraft/tags/TagKey",
+            "codec",
+            "(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::TagKeyCodec),
         (
             "net/minecraft/util/random/Weighted",
             "codec",
@@ -390,7 +398,8 @@ fn dfu_static_codec(kind: RouteKind, m: &MethodRef) -> bool {
                 "TEMPLATE_CODEC",
                 "Lcom/mojang/serialization/Codec;",
             ) | (
-                "net/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool$Projection",
+                "net/minecraft/core/Direction"
+                    | "net/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool$Projection",
                 "CODEC",
                 "Lnet/minecraft/util/StringRepresentable$EnumCodec;",
             ) | (
@@ -707,11 +716,22 @@ impl Route {
             interface_member: (spec.kind == RouteKind::Virtual)
                 .then(|| event_interface(&spec.member))
                 .flatten(),
-            registration_returns_value: spec.kind == RouteKind::Static
+            registration_key: if spec.kind == RouteKind::Static
                 && spec.member.owner == "net/minecraft/core/Registry"
                 && spec.member.name == "register"
-                && desc
-                    == "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;",
+            {
+                match desc.as_str() {
+                    "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;" => {
+                        Some(HostKind::Identifier)
+                    }
+                    "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Ljava/lang/Object;" => {
+                        Some(HostKind::ResourceKey)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            },
             stored_string: stored_string(spec.kind, &spec.member),
             stored_double: stored_double(spec.kind, &spec.member),
             interned_string: interned_string(spec.kind, &spec.member),
@@ -775,13 +795,12 @@ impl Route {
     }
 
     pub(super) fn returns_registered_object(&self, answer: &Value, args: &[Value]) -> bool {
-        self.registration_returns_value
-            && matches!(
-                (answer, args),
-                (Value::Host(answer), [Value::Host(registry), Value::Host(id), Value::Host(object)])
-                    if registry.kind() == HostKind::Registry && id.kind() == HostKind::Identifier
-                        && answer.origin() == object.origin()
-            )
+        matches!(
+            (answer, args),
+            (Value::Host(answer), [Value::Host(registry), Value::Host(id), Value::Host(object)])
+                if registry.kind() == HostKind::Registry && self.registration_key == Some(id.kind())
+                    && answer.origin() == object.origin()
+        )
     }
 }
 
@@ -1726,7 +1745,7 @@ mod tests {
     /// Everything a call reads of a route.
     fn summary(r: &Route) -> String {
         format!(
-            "{:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {} {:?} {} {:?} {:?} {} {:?} {} {} {} {}",
+            "{:?} {:?} {:?} {} {} {:?} {:?} {} {} {} {} {} {:?} {} {:?} {:?} {} {:?} {:?} {} {} {}",
             r.kind,
             r.member,
             r.params,
@@ -1745,7 +1764,7 @@ mod tests {
             r.keeps,
             r.has_array_param,
             r.interface_member,
-            r.registration_returns_value,
+            r.registration_key,
             r.stored_string,
             r.stored_double,
             r.interned_string,

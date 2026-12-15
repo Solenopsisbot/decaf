@@ -437,6 +437,9 @@ pub(crate) fn static_call(
     let [registry, id_or_key, value] = args else {
         return Some(host.unknown_host_call(r));
     };
+    if crate::host_registry::is_root_registry(registry) {
+        return Some(host.unknown_host_call(r));
+    }
     // `registerForHolder` is `MappedRegistry.register`, which starts with
     // `Objects.requireNonNull(value)`: a null value throws and registers nothing, so the call
     // is counted and nothing is recorded or bound (r22 review M1, as `register` does, r21 FU1).
@@ -607,6 +610,11 @@ fn registry_call(
     receiver: &Value,
     args: &[Value],
 ) -> Option<Result<Value, NativeError>> {
+    // The id-indexed registration table can hold a jar registry named
+    // minecraft:root. Only registry_lookup may resolve actual root entries.
+    if crate::host_registry::is_root_registry(receiver) {
+        return None;
+    }
     let registry = crate::host_registry::registry_id(receiver)?;
     match (r.name.as_str(), r.descriptor.as_str()) {
         ("get", "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;")

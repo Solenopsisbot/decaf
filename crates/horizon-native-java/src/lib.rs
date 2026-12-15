@@ -8266,15 +8266,17 @@ impl StdHost {
         }
     }
 
-    // Each of these statics has a different captured name and value domain.
-    // The captured declared classes are final in the 26.3 facts.
+    // The 26.3 public static final fields of these two final classes have
+    // distinct (name, kind, ordered values) tuples. A field therefore names
+    // exactly one object. IntegerProperty has no audited exact shim.
     fn typed_property_class(field: &str) -> Option<&'static str> {
-        match field {
-            "HORIZONTAL_FACING" | "DOOR_HINGE" | "WATERLOGGED" => {
-                Self::captured_property_type(field)
-            }
-            _ => None,
-        }
+        Self::captured_property_type(field).filter(|class| {
+            matches!(
+                *class,
+                "net/minecraft/world/level/block/state/properties/BooleanProperty"
+                    | "net/minecraft/world/level/block/state/properties/EnumProperty"
+            )
+        })
     }
 
     fn property_field(value: &Value) -> Option<&str> {
@@ -8775,6 +8777,14 @@ impl StdHost {
                 | "net/minecraft/core/DefaultedMappedRegistry"
         ) || r.name != "register"
             || args.len() < 2
+        {
+            return None;
+        }
+        // The root's entries are not part of the id-indexed jar registry
+        // table. Count root writes before recording any side effects.
+        if receiver
+            .or_else(|| args.first())
+            .is_some_and(host_registry::is_root_registry)
         {
             return None;
         }
@@ -12094,6 +12104,12 @@ impl Host for StdHost {
         {
             return Ok(Value::Ref(Some("registration/stable".into())));
         }
+        if r.owner == "net/minecraft/core/registries/BuiltInRegistries"
+            && r.name == "REGISTRY"
+            && r.descriptor == "Lnet/minecraft/core/Registry;"
+        {
+            return Ok(host_registry::root_registry());
+        }
         if let Some(id) = registry_static_id(&r.owner, &r.name) {
             return Ok(if r.descriptor == "Lnet/minecraft/resources/ResourceKey;" {
                 host_ids::registry_key_of(id)
@@ -12864,9 +12880,18 @@ impl Host for StdHost {
                 "net/fabricmc/fabric/api/event/registry/RegistryEntryAddedCallback",
                 "event",
                 "(Lnet/minecraft/core/Registry;)Lnet/fabricmc/fabric/api/event/Event;",
-            ) => Ok(host_events::fabric_registry_event(expect_string(
-                Self::argument(r, args, 0)?,
-            ))),
+            ) => match args {
+                // MappedRegistryMixin constructs one event per instance.
+                // Preserve the entire handle key, including the distinct
+                // built-in root. expect_string loses all registry identity.
+                [Value::Host(registry)]
+                    if registry.kind() == HostKind::Registry
+                        && host_registry::registry_class(registry.key()).is_some() =>
+                {
+                    Ok(host_events::fabric_registry_event(registry.key()))
+                }
+                _ => self.unknown_host_call(r),
+            },
             ("java/lang/Short", "valueOf", "(S)Ljava/lang/Short;") => {
                 let value = expect_int(r, Self::argument(r, args, 0)?)?;
                 let value = i16::try_from(value).map_err(|_| {
@@ -18172,6 +18197,9 @@ impl Host for StdHost {
                 let id = host_registry::registry_id(receiver)
                     .unwrap_or_default()
                     .to_owned();
+                if host_registry::is_root_registry(receiver) {
+                    return self.unknown_host_call(r);
+                }
                 if !self.jar_registries.contains(&id) {
                     self.unknown_host_call(r)?;
                 }
@@ -53267,12 +53295,16 @@ mod tests {
     #[test]
     fn block_state_property_uses_typed_static_identity() {
         let mut host = StdHost::new().with_strict_unknown_host_calls();
-        for (field, class) in [
-            ("HORIZONTAL_FACING", "EnumProperty"),
-            ("DOOR_HINGE", "EnumProperty"),
-            ("WATERLOGGED", "BooleanProperty"),
-        ] {
-            let class = format!("net/minecraft/world/level/block/state/properties/{class}");
+        let mut domains = std::collections::BTreeSet::new();
+        for row in vanilla_block_state_properties::TABLE.lines() {
+            let (field, domain) = row.split_once('|').unwrap();
+            let class = domain.rsplit_once('|').unwrap().1;
+            if class.ends_with("/IntegerProperty") {
+                assert!(StdHost::typed_property_class(field).is_none());
+                continue;
+            }
+            assert!(domains.insert(domain), "possible alias at {field}");
+            assert!(vanilla_block_state_properties::property_to_string(field).is_some());
             let mut member = MethodRef {
                 owner: "net/minecraft/world/level/block/state/properties/BlockStateProperties"
                     .into(),
@@ -53284,7 +53316,7 @@ mod tests {
             let (Value::Host(a), Value::Host(b)) = (&first, &second) else {
                 panic!()
             };
-            assert_eq!(a.class(), Some(class.as_str()));
+            assert_eq!(a.class(), Some(class));
             assert_eq!(a.same_object(b), Some(true));
             assert_eq!(StdHost::property_field(&first), Some(field));
             let marker = Value::Ref(Some(format!("property/BlockStateProperties.{field}")));
@@ -53295,6 +53327,8 @@ mod tests {
                 Err(NativeError::UnknownHostCall(_))
             ));
         }
+        assert_eq!(domains.len(), 92);
+        assert!(StdHost::typed_property_class("HAS_BOTTLE_3").is_none());
     }
 
     #[test]

@@ -18,6 +18,26 @@ public final class Bridge {
     /** Compatibility entry point for boxed signatures. */
     public static native Object call(int route, Object receiver, Object[] args);
 
+    /**
+     * Boxed Optionull.mapOrDefault (see horizon-native-java's optionull.rs). Keep the
+     * live receiver and callback together on HotSpot. The interpreter cannot invoke an
+     * annotation method reference on a JVM proxy. Check all operands as the bridge does.
+     */
+    @SuppressWarnings("unchecked")
+    private static Object mapOrDefault(Object value, Object mapper, Object fallback) {
+        String site = "net/minecraft/Optionull#mapOrDefault"
+                + "(Ljava/lang/Object;Ljava/util/function/Function;Ljava/lang/Object;)Ljava/lang/Object;";
+        Placeholders.check(value, site);
+        Placeholders.check(mapper, site);
+        Placeholders.check(fallback, site);
+        if (mapper != null && !(mapper instanceof java.util.function.Function<?, ?>)) throw new Refused(site);
+        if (value == null) return fallback;
+        if (mapper == null) {
+            throw new NullPointerException("Cannot invoke \"java.util.function.Function.apply(Object)\" because \"map\" is null");
+        }
+        return Placeholders.checked(((java.util.function.Function<Object, Object>) mapper).apply(value), site);
+    }
+
     /** Link an inherited library method once, and keep the resulting route ID. */
     public static native int linkVirtual(String owner, String name, String desc);
 

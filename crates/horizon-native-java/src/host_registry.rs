@@ -13,7 +13,8 @@
 //!
 //! * `Registry`: key one digit for what the host knows of its implementation
 //!   (`0` only a `Registry`, `1` a `MappedRegistry`, `2` a
-//!   `DefaultedMappedRegistry`) followed by the registry's id. One object per
+//!   `DefaultedMappedRegistry`, `3` the root `MappedRegistry`) followed by
+//!   the registry's id. One object per
 //!   registry key, so canonical. Its exact class is not known, so the class
 //!   is unknown ([`ClassRule::Unknown`](crate::host_ref::ClassRule)):
 //!   `getClass()` is counted, `instanceof` answers from the types it surely
@@ -170,6 +171,19 @@ pub(crate) const ONLY_REGISTRY: char = '0';
 pub(crate) const MAPPED: char = '1';
 pub(crate) const DEFAULTED_MAPPED: char = '2';
 
+/// BuiltInRegistries.REGISTRY is the root MappedRegistry. It isn't one of
+/// its own entries. A custom builder using the same id must not acquire
+/// its identity, static lifetime or entries.
+const ROOT_HANDLE: &str = "3minecraft:root";
+
+pub(crate) fn root_registry() -> Value {
+    Value::Host(HostRef::new(HostKind::Registry, ROOT_HANDLE))
+}
+
+pub(crate) fn is_root_registry(value: &Value) -> bool {
+    matches!(value, Value::Host(handle) if handle.kind() == HostKind::Registry && handle.key() == ROOT_HANDLE)
+}
+
 /// Whether `id` is a vanilla built-in or one of NeoForge 26.3.0.101's 10 built-in
 /// `MappedRegistry` instances created with `Lifecycle.stable()`.
 pub(crate) fn is_stable_built_in(id: &str) -> bool {
@@ -238,6 +252,7 @@ pub(crate) const DEFAULTED_MAPPED_REGISTRY: &str = "net/minecraft/core/Defaulted
 pub(crate) fn registry_class(key: &str) -> Option<&'static str> {
     match key.chars().next() {
         Some(DEFAULTED_MAPPED) => Some(DEFAULTED_MAPPED_REGISTRY),
+        _ if key == ROOT_HANDLE => Some(MAPPED_REGISTRY),
         Some(MAPPED) => Some(MAPPED_REGISTRY),
         _ => None,
     }
@@ -288,6 +303,7 @@ pub(crate) const REGISTRY_CLASS_SIDE: crate::host_ref::ClassSide = crate::host_r
 pub(crate) fn registry_types(key: &str) -> &'static [&'static str] {
     match key.chars().next() {
         Some(DEFAULTED_MAPPED) => DEFAULTED_TYPES,
+        _ if key == ROOT_HANDLE => BUILT_IN_TYPES,
         Some(MAPPED) => BUILT_IN_TYPES,
         _ => REGISTRY_TYPES,
     }
@@ -1047,7 +1063,8 @@ impl crate::StdHost {
             }),
             // Static `BuiltInRegistries.*` (and `NeoForgeRegistries.*` on NeoForge only).
             HostKind::Registry => handle.key().get(1..).is_some_and(|id| {
-                crate::vanilla_registries::is_built_in(id)
+                handle.key() == ROOT_HANDLE
+                    || crate::vanilla_registries::is_built_in(id)
                     || (neoforge && crate::neoforge_registries::is_built_in(id))
             }),
             // Registered `AttachmentType`s are strongly reachable from

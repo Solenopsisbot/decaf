@@ -67,6 +67,16 @@ public final class Util {
 } // Util
 "#;
 
+const OPTIONULL: &str = r#"package net.minecraft;
+
+public final class Optionull {
+    @SuppressWarnings("unchecked")
+    public static <T, R> R mapOrDefault(T value, java.util.function.Function<T, R> map, R fallback) {
+        return (R) decaf.rt.Bridge.call(2, null, new Object[] { value, map, fallback });
+    }
+}
+"#;
+
 /// Each check's outcome, one line each.
 const PROBE: &str = r#"package demo;
 
@@ -75,8 +85,43 @@ import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import net.minecraft.util.Util;
+import net.minecraft.Optionull;
 
 public final class Probe {
+    @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
+    public @interface Label {
+        String value();
+        String translation() default "default";
+    }
+
+    @Label("field") public static int labeled;
+
+    public static int closed(Object level) {
+        int[] calls = { 0 };
+        try {
+            Optionull.mapOrDefault(level, value -> { calls[0]++; return value; }, null);
+            throw new AssertionError("accepted closed input");
+        } catch (decaf.rt.Refused expected) {}
+        try {
+            Optionull.mapOrDefault(null, null, level);
+            throw new AssertionError("accepted closed fallback");
+        } catch (decaf.rt.Refused expected) {}
+        try {
+            Optionull.mapOrDefault("live", value -> { calls[0]++; return level; }, null);
+            throw new AssertionError("accepted closed result");
+        } catch (decaf.rt.Refused expected) {}
+        return calls[0];
+    }
+
+    public static String opaque() {
+        Object unknown = decaf.rt.Placeholders.forCall(Object.class, "demo/Source", "read", "()Ljava/lang/Object;");
+        try {
+            return Optionull.mapOrDefault(unknown, value -> "ran", "fallback");
+        } catch (decaf.rt.Refused refusal) {
+            return refusal.getMessage();
+        }
+    }
+
     public static String run() {
         StringBuilder out = new StringBuilder();
         Object mine = new Object();
@@ -101,6 +146,27 @@ public final class Probe {
             Util.make("x", (Consumer<Object>) null);
         } catch (NullPointerException e) {
             out.append("npe-consumer=").append(e.getMessage()).append('\n');
+        }
+        try {
+            Label label = Probe.class.getField("labeled").getAnnotation(Label.class);
+            out.append("label=").append(Optionull.mapOrDefault(label, Label::value, "missing"))
+                    .append(',').append(Optionull.mapOrDefault(label, Label::translation, "missing")).append('\n');
+        } catch (NoSuchFieldException e) {
+            throw new AssertionError(e);
+        }
+        out.append("map=").append(Optionull.mapOrDefault(null, null, mine) == mine)
+                .append(',').append(Optionull.mapOrDefault(mine, v -> Util.make(() -> v), null) == mine)
+                .append(',').append(Optionull.mapOrDefault(mine, v -> null, mine) == null).append('\n');
+        try {
+            Optionull.mapOrDefault(mine, null, mine);
+        } catch (NullPointerException e) {
+            out.append("npe-map=").append(e.getMessage()).append('\n');
+        }
+        int[] calls = { 0 };
+        try {
+            Optionull.mapOrDefault(mine, v -> { calls[0]++; throw boom; }, null);
+        } catch (IllegalStateException e) {
+            out.append("map-threw=").append(e == boom).append(',').append(calls[0]).append('\n');
         }
         // A route `Bridge.alias` links for another owner (a mod's subclass of the non-final
         // `Util` calling `make` through its own name) runs the same trampoline.
@@ -151,6 +217,7 @@ fn util_make_runs_the_mods_own_lambda_in_java() {
     let mut sources = Vec::new();
     java_sources(&crate_dir.join("java/decaf/rt"), &mut sources);
     sources.push(write_java(&src, "net/minecraft/util/Util.java", UTIL));
+    sources.push(write_java(&src, "net/minecraft/Optionull.java", OPTIONULL));
     sources.push(write_java(&src, "demo/Probe.java", PROBE));
     let javac = Command::new("javac")
         .args(["--release", "25", "-d"])
@@ -191,6 +258,14 @@ fn util_make_runs_the_mods_own_lambda_in_java() {
             "make",
             "(Ljava/lang/Object;Ljava/util/function/Consumer;)Ljava/lang/Object;",
         );
+        facts.insert_class("net/minecraft/Optionull", Shim::default());
+        facts.push_member(
+            false,
+            true,
+            "net/minecraft/Optionull",
+            "mapOrDefault",
+            "(Ljava/lang/Object;Ljava/util/function/Function;Ljava/lang/Object;)Ljava/lang/Object;",
+        );
         let state = State::try_new(StdHost::with_counted_history(), facts)?;
         let session = install(state);
 
@@ -207,6 +282,10 @@ fn util_make_runs_the_mods_own_lambda_in_java() {
              thrown=true\n\
              npe-supplier=Cannot invoke \"java.util.function.Supplier.get()\" because \"factory\" is null\n\
              npe-consumer=Cannot invoke \"java.util.function.Consumer.accept(Object)\" because \"consumer\" is null\n\
+             label=field,default\n\
+             map=true,true,true\n\
+             npe-map=Cannot invoke \"java.util.function.Function.apply(Object)\" because \"map\" is null\n\
+             map-threw=true,1\n\
              alias=true|true\n",
         );
         // Nothing reached the host: no call counted, no refusal raised.
@@ -220,6 +299,47 @@ fn util_make_runs_the_mods_own_lambda_in_java() {
             "refusals raised: {:?}",
             with(|s| s.raised.clone())
         );
+        let opaque = env
+            .call_static_method("demo/Probe", "opaque", "()Ljava/lang/String;", &[])
+            .and_then(|v| v.l())
+            .unwrap();
+        let refusal: String = env.get_string(&JString::from(opaque)).unwrap().into();
+        assert!(
+            refusal.contains("demo/Source#read()Ljava/lang/Object;"),
+            "{refusal}"
+        );
+        assert!(with(|s| s.raised.contains(&refusal)));
+        // Keep a Java reference after the level it represents has closed. No model
+        // reads are necessary: admission must refuse on either side of the mapper.
+        let level = env.new_object("java/lang/Object", "()V", &[]).unwrap();
+        let before = with(|s| {
+            let value = super::Value::Host(super::HostRef::new(
+                super::HostKind::GameLevel,
+                "game/level/minecraft:overworld",
+            ));
+            s.adopt(env, &level, value).unwrap();
+            s.backend.host().begin_server_stopped(None);
+            s.refusals.len()
+        });
+        let calls = env
+            .call_static_method(
+                "demo/Probe",
+                "closed",
+                "(Ljava/lang/Object;)I",
+                &[super::JValue::Object(&level)],
+            )
+            .and_then(|v| v.i())
+            .unwrap();
+        assert_eq!(calls, 1);
+        with(|s| {
+            let failures = &s.refusals[before..];
+            assert_eq!(failures.len(), 3, "{failures:?}");
+            assert!(
+                failures
+                    .iter()
+                    .all(|text| text.contains("closed server level"))
+            );
+        });
         // A poisoned session refuses every call, counted (r21 review F6.4): the trampoline
         // must not answer past it, so the lambda never runs.
         let _ = with(|s| s.poison(Box::new(String::from("a test panic"))));

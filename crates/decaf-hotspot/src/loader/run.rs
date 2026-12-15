@@ -187,6 +187,9 @@ pub(crate) fn run<'vm>(
         }
         std::process::exit(0);
     }
+    // Match `ticks`: the resolver verified the minecraft builtin. Seed the game-side
+    // WorldVersion after interpreter bootstrap and before opening the bridge.
+    let host = host.with_game_version(real::MINECRAFT);
     // The bridge takes the jar by shared reference.
     let jar = std::sync::Arc::new(jar);
     let facts = facts?;

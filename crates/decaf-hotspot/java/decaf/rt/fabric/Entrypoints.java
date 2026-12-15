@@ -659,9 +659,15 @@ public final class Entrypoints {
         Declaration decl = declarations != null && slot >= 0 && slot < declarations.length
                 ? declarations[slot] : null;
         if (decl != null) decaf.rt.sandbox.ModThreads.enterFabricPhase(decl.kind());
-        decaf.rt.sandbox.ModThreads.pushDispatchOrigin(
-                decl != null ? decl.provider() : null,
-                decl != null ? decl.kind() : "entrypoint");
+        if (decl != null && "server".equals(decl.kind()) && decl.className().equals(binaryName)
+                && decl.method().isEmpty() && defaultAdapter(decl.adapter())
+                && method.equals(stageMethod(decl.kind())) && !decl.provider().isEmpty()) {
+            decaf.rt.sandbox.ModThreads.pushServerClassOrigin(decl.provider(), Driver.loader);
+        } else {
+            decaf.rt.sandbox.ModThreads.pushDispatchOrigin(
+                    decl != null ? decl.provider() : null,
+                    decl != null ? decl.kind() : "entrypoint");
+        }
         try {
             int before = BEFORE == null ? 0 : (int) BEFORE.invokeExact();
             String outcome = run(binaryName, method, slot);

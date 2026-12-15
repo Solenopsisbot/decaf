@@ -130,12 +130,13 @@ pub(crate) fn fabric_array_event(serial: usize) -> Value {
     )
 }
 
-/// `RegistryEntryAddedCallback.event(registry)`, named by its registry's text.
 /// Fabric creative-tab events are cached by their ResourceKey.
 pub(crate) fn fabric_tab_event(key: &str) -> Value {
     handle_of(HostKind::FabricEvent, &[text("tab"), text(key)])
 }
 
+/// `RegistryEntryAddedCallback.event(registry)`, keyed by the complete
+/// registry handle so the built-in root cannot alias a custom registry.
 pub(crate) fn fabric_registry_event(registry: &str) -> Value {
     handle_of(HostKind::FabricEvent, &[text("registry"), text(registry)])
 }

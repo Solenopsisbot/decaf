@@ -294,8 +294,9 @@ pub struct Selection(crate::loader::real::Selection);
 ///
 /// The real resolver's `minecraft` builtin is [`crate::loader::real::MINECRAFT`]: a launch whose
 /// [`FabricLaunch::game_version`] names another version refuses before the resolver runs, since
-/// Fabric would have selected that game's mods against that game's version. `None` (the
-/// `decaf-hotspot run` launches, which have no running game) selects for that version.
+/// Fabric would have selected that game's mods against that game's version. `None` selects
+/// for the builtin version but leaves the embedded host's game version unset. The Fabric
+/// CLI commands `run` and `ticks` both seed the builtin version after bootstrap.
 pub fn select_fabric(env: &mut JNIEnv<'_>, launch: &FabricLaunch<'_>) -> Result<Selection, String> {
     resolvable_game_version(launch.game_version)?;
     crate::loader::real::select_in_vm(env, launch.resolver, launch.jars, fabric::side(launch.kind))

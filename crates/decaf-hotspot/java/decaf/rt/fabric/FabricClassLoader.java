@@ -368,6 +368,11 @@ final class FabricClassLoader extends ModClassLoader {
         };
     }
 
+    @Override
+    protected boolean hasFabricLoader() {
+        return true;
+    }
+
     // Decaf's own entrypoint query joins the methods a weave rewrites: the JDK dispatches a
     // proxy itself, so the query reaches the host's declarations instead. Hooked directly into
     // ModClassLoader's single-pass scan to avoid scanning every method's bytecode twice.

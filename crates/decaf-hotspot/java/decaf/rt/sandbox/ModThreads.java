@@ -238,11 +238,12 @@ public final class ModThreads {
     };
 
     private static final StackWalker STACK = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
-    private record Dispatch(Origin origin, long depth, boolean pluginLoad) {
+    private record Dispatch(Origin origin, long depth, boolean pluginLoad, ModClassLoader serverLoader) {
         // Skip capture and its caller (push... or TaskFrame.<init>). The remaining frames
         // include the boundary containing the callback, Class.forName or task body.
         static Dispatch capture(Origin origin, boolean pluginLoad) {
-            return new Dispatch(origin, PLUGIN_CLASS_MODS.isEmpty() ? 0 : STACK.walk(s -> s.skip(2).count()), pluginLoad);
+            long depth = PLUGIN_CLASS_MODS.isEmpty() ? 0 : STACK.walk(s -> s.skip(2).count());
+            return new Dispatch(origin, depth, pluginLoad, null);
         }
     }
     private static final ThreadLocal<Deque<Dispatch>> DISPATCH_CONTEXT =
@@ -780,6 +781,12 @@ public final class ModThreads {
                 (modId == null || modId.isEmpty()) ? Set.of() : Set.of(modId), stage), false));
     }
 
+    /** Only Entrypoints.invoke for an actual default-adapter server class, never a member or stage label. */
+    public static void pushServerClassOrigin(String provider, ModClassLoader loader) {
+        Dispatch d = Dispatch.capture(new Origin(Set.of(provider), "server"), false);
+        DISPATCH_CONTEXT.get().push(new Dispatch(d.origin(), d.depth(), false, loader));
+    }
+
     /**
      * Push Mixin plugin origin resolved dynamically via {@code this.getClass()} so shared library
      * base classes attribute to the concrete subclass's mod(s) (m20).
@@ -883,7 +890,8 @@ public final class ModThreads {
         Dispatch dispatch = DISPATCH_CONTEXT.get().peek();
         if (receiver != Thread.currentThread() || receiver != dispatchThread || receiver.getClass() != Thread.class
                 || InlineExecutor.inTask() || !JAVA_TASK_WINDOWS.get().isEmpty() || dispatch == null
-                || !dispatch.pluginLoad() || new Throwable().getStackTrace().length < 4) return null;
+                || (!dispatch.pluginLoad() && dispatch.serverLoader() == null)
+                || new Throwable().getStackTrace().length < 4) return null;
         return INITIALIZER_FRAMES.walk(stream -> {
             var frames = stream.skip(1).limit(3).toList();
             if (frames.size() != 3) return null;
@@ -894,12 +902,21 @@ public final class ModThreads {
             Class<?> caller = init.getDeclaringClass();
             if (self.isHidden() || caller.isHidden() || caller == self
                     || !(self.getClassLoader() instanceof ModClassLoader loader)
-                    || loader != pluginLoader.get() || caller.getClassLoader() != loader
+                    || caller.getClassLoader() != loader
                     || !helper.getDescriptor().equals("()Ljava/lang/String;")
                     || helper.getMethodName().startsWith(Rewrite.FORWARDER_PREFIX)
                     || ctor.getDeclaringClass() != self || !ctor.getMethodName().equals("<init>")
                     || !ctor.getDescriptor().equals("()V") || !init.getMethodName().equals("<clinit>")
                     || !init.getDescriptor().equals("()V")) return null;
+            if (dispatch.pluginLoad()) {
+                if (loader != pluginLoader.get()) return null;
+            } else {
+                // Require both definitions to belong solely to this declaration's provider.
+                // Shared, missing and foreign roots cannot establish a local computation.
+                Set<String> provider = dispatch.origin().modIds();
+                if (loader != dispatch.serverLoader() || provider.size() != 1
+                        || !provider.equals(ownerModsOf(self)) || !provider.equals(ownerModsOf(caller))) return null;
+            }
             for (Class<?> type : new Class<?>[] {self, caller}) {
                 String name = type.getName();
                 if (name.startsWith("decaf.") || name.startsWith("java.") || loader.isShim(name.replace('.', '/'))) {

@@ -712,6 +712,8 @@ enum Fast {
     /// 26.3's `Util.make(Supplier)` (`consumer: false`) or `Util.make(T, Consumer)`, run as
     /// its Java trampoline ([`util_make`]).
     UtilMake { consumer: bool },
+    /// A live Java Function, with the original argument and fallback.
+    MapOrDefault,
     /// A `ListTag` member run on the shim's own Java list ([`list_tag`]).
     ListTag(ListOp),
 }
@@ -798,7 +800,7 @@ const LIST_TAG_OPS: &[(&str, &str, ListOp)] = &[
     ("toString", "()Ljava/lang/String;", ListOp::ToString),
 ];
 
-/// The declared rows of 26.3's two `Util.make` statics and of [`LIST_TAG_OPS`] in `routes`.
+/// The declared rows of 26.3's callback helpers and of [`LIST_TAG_OPS`] in `routes`.
 fn fast_routes(routes: &Routes) -> Vec<(i32, Fast)> {
     let make = [(MAKE_SUPPLIER, false), (MAKE_CONSUMER, true)]
         .into_iter()
@@ -813,7 +815,15 @@ fn fast_routes(routes: &Routes) -> Vec<(i32, Fast)> {
             .declared(LIST_TAG, name, descriptor)
             .map(|id| (id, Fast::ListTag(op)))
     });
-    make.chain(list_tag).collect()
+    let map_or_default = routes
+        .declared(
+            "net/minecraft/Optionull",
+            "mapOrDefault",
+            "(Ljava/lang/Object;Ljava/util/function/Function;Ljava/lang/Object;)Ljava/lang/Object;",
+        )
+        .filter(|&id| routes.get(id).is_some_and(|r| r.kind == RouteKind::Static))
+        .map(|id| (id, Fast::MapOrDefault));
+    make.chain(list_tag).chain(map_or_default).collect()
 }
 
 fn fast_route(id: i32) -> Option<Fast> {
@@ -3858,6 +3868,13 @@ impl State {
         owner: &str,
         name: &str,
     ) -> Result<bool, Fail> {
+        // Fabric fdcd7c055 declares Direction.CODEC as EnumCodec<Direction>
+        // and has no subclass of EnumCodec. Keep other surfaces counted.
+        if owner == "net/minecraft/core/Direction"
+            && (!self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts))
+        {
+            return Ok(false);
+        }
         let j_owner = env.new_string(owner)?;
         let j_name = env.new_string(name)?;
         let available = env
@@ -3876,6 +3893,11 @@ impl State {
     /// Whether `decaf.rt.DfuCodecs.isFactoryAvailable(kind)` reports the named JVM-side DFU
     /// factory can run in this JVM/session without initializing any shim class.
     fn is_dfu_factory_available(&mut self, env: &mut JNIEnv, kind: &str) -> Result<bool, Fail> {
+        if kind == "tagKeyCodec"
+            && (!self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts))
+        {
+            return Ok(false);
+        }
         let j_kind = env.new_string(kind)?;
         let available = env
             .call_static_method(
@@ -6412,15 +6434,16 @@ impl<'l> DfuCodecCallOp<'l> {
                 )?
                 .l()?
             }
-            DfuCodecCall::ResourceKeyCodec => {
+            DfuCodecCall::ResourceKeyCodec | DfuCodecCall::TagKeyCodec => {
                 let [registry_key] = self.objs.as_slice() else {
-                    return Err(Fail::Refuse(
-                        "ResourceKey.codec expects 1 object arg".into(),
-                    ));
+                    return Err(Fail::Refuse(format!(
+                        "{} expects 1 object arg",
+                        self.call.factory_name()
+                    )));
                 };
                 env.call_static_method(
                     "decaf/rt/DfuCodecs",
-                    "resourceKeyCodec",
+                    self.call.factory_name(),
                     "(Ljava/lang/Object;)Ljava/lang/Object;",
                     &[JValue::Object(registry_key)],
                 )?
@@ -7159,14 +7182,12 @@ pub(crate) struct ExactShimEntry {
 pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: ENUM_PROPERTY,
-        pin: PinPolicy::Always(
-            "static final BlockStateProperties.HORIZONTAL_FACING and DOOR_HINGE",
-        ),
+        pin: PinPolicy::Always("captured static final BlockStateProperties enum fields"),
         why: "Fabric fdcd7c055 only, final, no interfaces, Property and EnumProperty route Object methods, verified by Carriers.isBlockStatePropertyShim",
     },
     ExactShimEntry {
         class: BOOLEAN_PROPERTY,
-        pin: PinPolicy::Always("static final BlockStateProperties.WATERLOGGED"),
+        pin: PinPolicy::Always("captured static final BlockStateProperties boolean fields"),
         why: "Fabric fdcd7c055 only, final, no interfaces, Property routes Object methods, verified by Carriers.isBlockStatePropertyShim",
     },
     ExactShimEntry {
@@ -7945,7 +7966,7 @@ pub(crate) const EXACT_SHIM_DFU_CODEC: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: "net/minecraft/util/StringRepresentable$EnumCodec",
         pin: PinPolicy::Always(
-            "pinned for static final GenerationStep$Decoration.CODEC and StructureTemplatePool$Projection.CODEC",
+            "pinned for static final Direction.CODEC, GenerationStep$Decoration.CODEC and StructureTemplatePool$Projection.CODEC",
         ),
         why: "implements DFU Codec with audited Codec/Encoder/Decoder defaults only; super chain StringRepresentableCodec -> Object, all shim; Object equals/hashCode/toString, decode/encode/byName are shim bridge stubs",
     },
@@ -8197,13 +8218,13 @@ pub(crate) fn reject(env: &mut JNIEnv, fail: Fail) {
 
 extern "system" fn call<'l>(
     mut env: JNIEnv<'l>,
-    _c: JClass<'l>,
+    bridge: JClass<'l>,
     id: jint,
     recv: JObject<'l>,
     args: JObjectArray<'l>,
 ) -> jobject {
-    // 26.3's `Util.make` only runs the mod's own lambda. Run it here, in Java, with no
-    // bridge state borrowed, instead of handing the lambda to the host's model.
+    // Run 26.3's pure callback helpers in Java, with no bridge state borrowed.
+    // A method reference can need a live JVM receiver such as an annotation proxy.
     //
     // Only in an active, unpoisoned session (r21 review F6.4): a session that is closing, or
     // that a panic poisoned, refuses every call, counted, and these must not answer past it.
@@ -8216,6 +8237,17 @@ extern "system" fn call<'l>(
     {
         match fast_route(id) {
             Some(Fast::UtilMake { consumer }) => return util_make(&mut env, &args, consumer),
+            Some(Fast::MapOrDefault) => {
+                return decaf_hotspot::native::boundary(&mut env, std::ptr::null_mut(), |env| {
+                    match map_or_default(env, &bridge, id, &recv, &args) {
+                        Ok(value) => value.into_raw(),
+                        Err(fail) => {
+                            native_failure(env, fail, |s| s.member_text(id));
+                            std::ptr::null_mut()
+                        }
+                    }
+                });
+            }
             // A `ListTag` member whose body is one call on its list runs that call on the
             // shim's own list, unless it hands the call back to the route.
             Some(Fast::ListTag(op)) => {
@@ -8231,6 +8263,74 @@ extern "system" fn call<'l>(
         |s| s.member_text(id),
         |s, env| s.boxed_answer(env, id, None, &recv, Some(&args)),
     )
+}
+
+/// Decode against the declared type for admission only. An unlinked carrier must
+/// pass the same mint checks as a normal boxed operand. Keep the Java reference
+/// itself so the callback receives and returns the original objects.
+fn validate_map_reference(
+    state: &mut State,
+    env: &mut JNIEnv,
+    object: &JObject,
+    ty: &str,
+) -> Result<(), Fail> {
+    let value = state.decode_value(env, object, ty)?;
+    if let Some(call) = placeholder_call(&value) {
+        return Err(Fail::Placeholder(call));
+    }
+    let host = state.backend.host();
+    if host.closed_level(&value) {
+        return Err(Fail::Refuse("closed server level".into()));
+    }
+    if host.stale_server(&value) {
+        return Err(Fail::Refuse("stale server crossing".into()));
+    }
+    Ok(())
+}
+
+fn map_or_default<'l>(
+    env: &mut JNIEnv<'l>,
+    bridge: &JClass<'l>,
+    id: jint,
+    recv: &JObject<'l>,
+    args: &JObjectArray<'l>,
+) -> Result<JObject<'l>, Fail> {
+    if !recv.is_null() || args.is_null() || env.get_array_length(args)? != 3 {
+        return Err(Fail::Refuse(
+            "expected three static mapOrDefault arguments".into(),
+        ));
+    }
+    // Snapshot once: never consult the caller's argument array again after checking it.
+    let operands = [
+        env.get_object_array_element(args, 0)?,
+        env.get_object_array_element(args, 1)?,
+        env.get_object_array_element(args, 2)?,
+    ];
+    let (session, route) = retrying(env, |state, env| {
+        state.ensure_models_bound()?;
+        let route = Arc::clone(state.route(id)?);
+        for (operand, ty) in operands.iter().zip(&route.params) {
+            validate_map_reference(state, env, operand, ty)?;
+        }
+        Ok((state.session_id, route))
+    })?;
+    // Only validation may retry. A callback can itself enter the bridge and
+    // return a retained closed level even when all three arguments were live.
+    let result = env
+        .call_static_method(
+            bridge,
+            "mapOrDefault",
+            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            &operands.each_ref().map(JValue::Object),
+        )?
+        .l()?;
+    retrying(env, |state, env| {
+        if session != state.session_id {
+            return Err(Fail::Refuse("mapOrDefault crossed sessions".into()));
+        }
+        validate_map_reference(state, env, &result, &route.result)
+    })?;
+    Ok(result)
 }
 
 /// `Util.make(Supplier)` and `Util.make(T, Consumer)` as 26.3 runs them:
@@ -9018,7 +9118,7 @@ extern "system" fn alias(
                 },
             };
             let id = s.routes.link(spec).map_err(Fail::Refuse)?;
-            // An alias of a `Util.make` or `ListTag` row is answered as its declaration is.
+            // An alias of a fast route is answered as its declaration is.
             if let Some(fast) = fast_route(declaration) {
                 let mut routes = FAST_ROUTES.write().unwrap_or_else(|e| e.into_inner());
                 if !routes.iter().any(|&(route, _)| route == id) {

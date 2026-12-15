@@ -6226,6 +6226,171 @@ public class PhCheck {{
     }
 }
 
+/// Only the pinned Fabric field yields an EnumCodec. Exercise the same DFU
+/// interface calls a registration makes, then cross the shim boundary.
+#[test]
+fn direction_codec_field_and_list_use_the_pinned_enum_codec() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "direction-codec";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/DirectionCodec.java",
+            &format!(
+                r#"package probe;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.core.Direction;
+import net.minecraft.util.StringRepresentable;
+public class DirectionCodec {{
+    public void onInitialize() {{
+        Codec<Direction> codec = Direction.CODEC;
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let report = launch(
+        "direction_codec",
+        r#"
+        var field = codec.fieldOf("facing");
+        if (codec != Direction.CODEC || codec.getClass() != StringRepresentable.EnumCodec.class)
+            throw new AssertionError("Direction.CODEC identity");
+        String expected = codec.getClass().getName() + "@" + Integer.toHexString(codec.hashCode());
+        if (!("Field[facing: " + expected + "]").equals(field.toString())
+            || !("ListCodec[" + expected + "]").equals(codec.listOf().toString()))
+            throw new AssertionError("derived codec names");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert!(hotspot_counts(&report).is_empty(), "{report}");
+
+    // A matching surface header alone cannot authorize the field.
+    let altered = s.dir.join(tag).join("unpinned.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&altered, text).unwrap();
+    for (name, body, member, surface) in [
+        (
+            "direction_unpinned",
+            r#"codec.fieldOf("facing");"#,
+            "Direction#CODEC",
+            &altered,
+        ),
+        (
+            "direction_lookup",
+            r#"Direction.CODEC.byName("north").name();"#,
+            "StringRepresentable$EnumCodec#byName",
+            &facts,
+        ),
+        (
+            "direction_parse",
+            r#"codec.parse(JsonOps.INSTANCE, new JsonPrimitive("north")).result();"#,
+            "StringRepresentable$StringRepresentableCodec#decode",
+            &facts,
+        ),
+        (
+            "direction_encode",
+            "codec.encodeStart(JsonOps.INSTANCE, Direction.NORTH).result();",
+            "StringRepresentable$StringRepresentableCodec#encode",
+            &facts,
+        ),
+        (
+            "direction_sibling",
+            r#"Direction.VERTICAL_CODEC.fieldOf("facing");"#,
+            "Direction#VERTICAL_CODEC",
+            &facts,
+        ),
+    ] {
+        let report = launch(name, body, surface);
+        assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 1, "{report}");
+        assert!(counts[0].0.contains(member), "{report}");
+    }
+}
+
+#[test]
+fn pinned_tag_codec_round_trips_plain_identifiers() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "tag-codec";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    // Looking up Identifier.parse by reflection also resolves the pinned
+    // Identifier reader methods, whose descriptors reference Brigadier.
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let jar = build_mod_jar_with_cp(
+        &s.dir.join(tag),
+        "tag_codec",
+        &cp,
+        "fabric",
+        "probe/TagCodec.java",
+        r##"package probe;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.tags.TagKey;
+public class TagCodec {
+    public void onInitialize() {
+        var key = ResourceKey.createRegistryKey(Identifier.parse("minecraft:item"));
+        var codec = TagKey.codec(key);
+        if (!"ListCodec[String[comapFlatMapped][xmapped]]".equals(codec.listOf().toString())
+                || codec == TagKey.codec(key)) throw new AssertionError("TagKey.codec shape");
+        var input = new JsonPrimitive("test:metals");
+        var parsed = codec.parse(JsonOps.INSTANCE, input).getOrThrow();
+        if (parsed != TagKey.create(key, Identifier.parse("test:metals")))
+            throw new AssertionError("registry-specific interned tag");
+        if (!input.equals(codec.encodeStart(JsonOps.INSTANCE, parsed).getOrThrow()))
+            throw new AssertionError("plain identifier round trip");
+        if (!codec.parse(JsonOps.INSTANCE, new JsonPrimitive("#test:metals")).isError())
+            throw new AssertionError("hashed syntax accepted by plain tag codec");
+    }
+}"##,
+    );
+    let report = run_hotspot_full(
+        s,
+        "main",
+        &facts,
+        &run_cp,
+        "-Ddecaf.rewrite.cache=off",
+        &jar,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert!(hotspot_counts(&report).is_empty(), "{report}");
+}
+
 /// Codecs R1: `RegistryCodecs.holderSet`, `HolderSetCodec.create`, `GenerationStep$Decoration.CODEC`,
 /// `MobSpawnSettings$SpawnerData.CODEC`, and `EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL`
 /// build exact DFU/shim codec objects with 0 counts for construction and combinators, and count+refuse

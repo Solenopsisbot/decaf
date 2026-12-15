@@ -69,6 +69,21 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Result<Value,
         ))));
     }
     match (r.owner.as_str(), r.name.as_str()) {
+        // Vanilla 26.3 tag data uses tags/<registry path>, including
+        // tags/worldgen/biome. Fabric registry sync 8.0.7's RegistriesMixin
+        // leaves minecraft paths intact but prefixes other paths with their
+        // namespace. Without evidence of that mixin, count custom keys.
+        ("net/minecraft/core/registries/Registries", "tagsDirPath")
+            if r.descriptor == "(Lnet/minecraft/resources/ResourceKey;)Ljava/lang/String;" =>
+        {
+            let [key] = args else { return None };
+            let (registry, id) = host_ids::resource_key_parts(key)?;
+            if registry != "minecraft:root" || !vanilla_registries::is_known_registry_key(&id) {
+                return None;
+            }
+            let path = id.strip_prefix("minecraft:")?;
+            Some(Ok(Value::Ref(Some(format!("tags/{path}")))))
+        }
         ("net/minecraft/resources/ResourceKey", "createRegistryKey")
             if r.descriptor
                 == "(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;" =>
@@ -141,6 +156,11 @@ pub(crate) fn instance_call(
         // Fluent setters answer the builder itself.
         _ if r.descriptor.ends_with(&format!(")L{BUILDER};")) => Some(Ok(receiver.clone())),
         "buildAndRegister" => {
+            // from(BuiltInRegistries.REGISTRY) cannot establish a jar-owned
+            // registry or prove a successful registration of the root itself.
+            if host_registry::is_root_registry(&registry) {
+                return Some(host.unknown_host_call(r));
+            }
             // A registry the jar built holds only what the jar registers
             // into it: its walk is exact (`registry_contents.rs`). A vanilla
             // one handed to `from` holds the game's entries too.
@@ -155,5 +175,65 @@ pub(crate) fn instance_call(
             Some(Ok(registry))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_dir_path_uses_the_vanilla_registry_key() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let mut method = MethodRef {
+            owner: "net/minecraft/core/registries/Registries".into(),
+            name: "tagsDirPath".into(),
+            descriptor: "(Lnet/minecraft/resources/ResourceKey;)Ljava/lang/String;".into(),
+        };
+        for (name, expected) in [
+            ("BLOCK", "tags/block"),
+            ("ITEM", "tags/item"),
+            ("ENCHANTMENT", "tags/enchantment"),
+            ("ENTITY_TYPE", "tags/entity_type"),
+            ("BIOME", "tags/worldgen/biome"),
+        ] {
+            let key = host
+                .get_static(&MethodRef {
+                    owner: method.owner.clone(),
+                    name: name.into(),
+                    descriptor: "Lnet/minecraft/resources/ResourceKey;".into(),
+                })
+                .unwrap();
+            assert_eq!(
+                host.invoke(&method, &[key]).unwrap(),
+                Value::Ref(Some(expected.into()))
+            );
+        }
+        assert_eq!(host.unknown_host_call_count(), 0);
+
+        let block = host_ids::registry_key_of("minecraft:block");
+        for args in [
+            vec![],
+            vec![block.clone(), block.clone()],
+            vec![Value::Ref(None)],
+            vec![Value::Ref(Some("minecraft:block".into()))],
+            vec![host_ids::identifier_of_text("minecraft:block")],
+            vec![host_ids::resource_key_named(
+                "minecraft:item",
+                "minecraft:block",
+            )],
+            vec![host_ids::registry_key_of("custom:block")],
+        ] {
+            assert!(matches!(
+                host.invoke(&method, &args),
+                Err(NativeError::UnknownHostCall(_))
+            ));
+        }
+        method.descriptor = "(Ljava/lang/Object;)Ljava/lang/String;".into();
+        assert!(matches!(
+            host.invoke(&method, &[block]),
+            Err(NativeError::UnknownHostCall(_))
+        ));
+        assert_eq!(host.unknown_host_call_count(), 8);
     }
 }

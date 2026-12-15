@@ -192,6 +192,7 @@ fn a_built_in_registry_crosses_as_its_exact_pinned_class() {
                 "net.minecraft.core.DefaultedMappedRegistry",
             ),
             ("SOUND_EVENT", REGISTRY, "net.minecraft.core.MappedRegistry"),
+            ("REGISTRY", REGISTRY, "net.minecraft.core.MappedRegistry"),
         ] {
             let first = read(env, field, descriptor);
             assert_eq!(first.class, class, "{field}");
@@ -214,4 +215,102 @@ fn a_built_in_registry_crosses_as_its_exact_pinned_class() {
     unsafe { vm.destroy() }.unwrap();
     let _ = std::fs::remove_dir_all(&out);
     result.unwrap();
+}
+
+/// A counted numeric answer makes subsequent, unproven stack sizes unknown. Export
+/// must count the missing item settings, but register still returns its argument.
+#[test]
+fn keyed_registration_keeps_identity_and_counts_unknown_settings() {
+    use super::{RouteKind, RouteSpec};
+    use horizon_native_java::{Host, HostKind, HostRef};
+
+    const PROPS: &str = "net/minecraft/world/item/Item$Properties";
+    let member = |owner: &str, name: &str, descriptor: &str| MethodRef {
+        owner: owner.into(),
+        name: name.into(),
+        descriptor: descriptor.into(),
+    };
+    const REGISTER: &str = "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Ljava/lang/Object;";
+    const CREATE: &str = "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;";
+    let mut state = State::new(StdHost::with_counted_history(), Facts::default())
+        .with_routes([RouteSpec {
+            kind: RouteKind::Static,
+            member: member("net/minecraft/core/Registry", "register", REGISTER),
+        }])
+        .unwrap();
+    state.ensure_models_bound().unwrap();
+    let route = std::sync::Arc::clone(state.route(0).unwrap());
+    let item = state.java_object("demo/Item").unwrap();
+    let props = state.java_object(PROPS).unwrap();
+    let host = state.host();
+    let registry = host
+        .get_static(&member(
+            "net/minecraft/core/registries/BuiltInRegistries",
+            "ITEM",
+            DEFAULTED,
+        ))
+        .unwrap();
+    let items = host
+        .get_static(&member(
+            "net/minecraft/core/registries/Registries",
+            "ITEM",
+            "Lnet/minecraft/resources/ResourceKey;",
+        ))
+        .unwrap();
+    let id = Value::Host(HostRef::new(HostKind::Identifier, "demo:test"));
+    let key = host
+        .invoke(
+            &member("net/minecraft/resources/ResourceKey", "create", CREATE),
+            &[items, id.clone()],
+        )
+        .unwrap();
+    host.invoke(&member("demo/Gauges", "base", "()I"), &[])
+        .unwrap();
+    host.invoke_instance(&member(PROPS, "<init>", "()V"), &props, &[])
+        .unwrap();
+    host.invoke_instance(
+        &member(
+            PROPS,
+            "setId",
+            "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/item/Item$Properties;",
+        ),
+        &props,
+        std::slice::from_ref(&key),
+    )
+    .unwrap();
+    host.invoke_instance(
+        &member(
+            PROPS,
+            "stacksTo",
+            "(I)Lnet/minecraft/world/item/Item$Properties;",
+        ),
+        &props,
+        &[Value::Int(1)],
+    )
+    .unwrap();
+    host.invoke_instance(
+        &member(
+            "net/minecraft/world/item/Item",
+            "<init>",
+            "(Lnet/minecraft/world/item/Item$Properties;)V",
+        ),
+        &item,
+        &[props],
+    )
+    .unwrap();
+    assert_eq!(host.unknown_host_call_count(), 1);
+    let args = [registry.clone(), key, item.clone()];
+    let answer = state.backend.dispatch(&route, None, &args, &[]).unwrap();
+    assert_eq!(answer, item);
+    let host = state.host();
+    assert_eq!(host.registrations().len(), 1);
+    let row = &host.registrations()[0];
+    assert_eq!(row.id, "demo:test");
+    assert!(row.declaration.is_none());
+    assert_eq!(host.unknown_host_call_count(), 2);
+    assert!(host.unknown_host_calls().contains(&(
+        "net/minecraft/core/Registry#register minecraft:item: Item$Properties settings the declaration carries are not known".into(), 1)));
+    assert!(!route.returns_registered_object(&answer, &[registry, id, item]));
+    let other = state.java_object("demo/Item").unwrap();
+    assert!(!route.returns_registered_object(&other, &args));
 }

@@ -1123,6 +1123,7 @@ mod tests {
             "DOOR_HINGE",
             "WATERLOGGED",
             "HALF",
+            "OPEN",
             "HAS_BOTTLE_0",
         ] {
             let handle = HostRef::new(HostKind::BlockStateProperty, key);
@@ -1131,8 +1132,8 @@ mod tests {
         }
     }
 
-    /// The generated getters resolve the captured statics. Only those three
-    /// share session identity. A legacy marker remains ordinary Java text.
+    /// Generated getters retain one identity per captured boolean or enum field
+    /// within each session. A legacy marker remains ordinary Java text.
     #[test]
     #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
     fn block_state_property_static_identity() {
@@ -1160,7 +1161,7 @@ mod tests {
                         assert!(s.exact_shim_class(&other).is_none());
                         assert!(!s.should_session_pin(&Value::Host(other)));
                     }
-                    for key in ["HALF", "HAS_BOTTLE_0"] {
+                    for key in ["AGE_7", "HAS_BOTTLE_3", "half"] {
                         let other = HostRef::new(HostKind::BlockStateProperty, key);
                         assert!(s.exact_shim_class(&other).is_none());
                         assert!(!s.should_session_pin(&Value::Host(other)));
@@ -1171,6 +1172,10 @@ mod tests {
                     ("HORIZONTAL_FACING", "EnumProperty", "EnumProperty{name=facing, clazz=class net.minecraft.core.Direction, values=[north, south, west, east]}"),
                     ("DOOR_HINGE", "EnumProperty", "EnumProperty{name=hinge, clazz=class net.minecraft.world.level.block.state.properties.DoorHingeSide, values=[left, right]}"),
                     ("WATERLOGGED", "BooleanProperty", "BooleanProperty{name=waterlogged, clazz=class java.lang.Boolean, values=[true, false]}"),
+                    ("OPEN", "BooleanProperty", "BooleanProperty{name=open, clazz=class java.lang.Boolean, values=[true, false]}"),
+                    ("HAS_BOTTLE_0", "BooleanProperty", "BooleanProperty{name=has_bottle_0, clazz=class java.lang.Boolean, values=[true, false]}"),
+                    ("HALF", "EnumProperty", "EnumProperty{name=half, clazz=class net.minecraft.world.level.block.state.properties.Half, values=[top, bottom]}"),
+                    ("DOUBLE_BLOCK_HALF", "EnumProperty", "EnumProperty{name=half, clazz=class net.minecraft.world.level.block.state.properties.DoubleBlockHalf, values=[upper, lower]}"),
                 ] {
                     let class = format!("{package}/{class}");
                     let desc = format!("L{class};");
@@ -1215,7 +1220,7 @@ mod tests {
                     let error = crate::java_error(env);
                     assert!(error.contains("counted opaque result"), "{error}");
                 }
-                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 3);
+                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), held.len());
                 with(|s| {
                     let hash = route(&format!("{package}/Property"), "hashCode", "()I", RouteKind::Virtual);
                     let route = s.routes.link(hash).unwrap();
@@ -1225,12 +1230,11 @@ mod tests {
                         assert!(matches!(lanes::invoke(s, None, route, recv, []), Err(Fail::Counted)));
                     }
                 });
-                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 6);
-                for (field, class) in [("HALF", "EnumProperty"), ("HAS_BOTTLE_0", "BooleanProperty")] {
-                    assert!(env.call_static_method(&owner, format!("$decaf$get${field}"), format!("()L{package}/{class};"), &[]).is_err());
-                    let error = crate::java_error(env);
-                    assert!(error.contains("no shim class"), "{error}");
-                }
+                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 2 * held.len());
+                // IntegerProperty remains outside the verified class set.
+                assert!(env.call_static_method(&owner, "$decaf$get$AGE_7", format!("()L{package}/IntegerProperty;"), &[]).is_err());
+                let error = crate::java_error(env);
+                assert!(error.contains("no shim class"), "{error}");
                 previous = held;
                 Ok(())
             })

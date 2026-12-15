@@ -776,7 +776,7 @@ public class ModClassLoader extends URLClassLoader {
                                 if (wrapCallback) {
                                     wrapPluginCallback(mb, code, mName, source, offset, sandboxPass);
                                 } else {
-                                    mb.transformCode(code, (cob, coe) -> {
+                                    mb.transformCode(code, loaderQueries(cm, cls, offset, (cob, coe) -> {
                                         int siteOffset = offset[0];
                                         if (coe instanceof Instruction ins) {
                                             offset[0] = advanceOffset(siteOffset, ins);
@@ -785,7 +785,7 @@ public class ModClassLoader extends URLClassLoader {
                                             InitializerCaller.guard(cob);
                                         }
                                         rewrite(cob, coe, source, siteOffset, sandboxPass);
-                                    });
+                                    }));
                                 }
                             } else {
                                 mb.with(me);
@@ -830,6 +830,64 @@ public class ModClassLoader extends URLClassLoader {
 
     protected static String methodKey(MethodModel method) {
         return method.methodName().stringValue() + method.methodType().stringValue();
+    }
+
+    /** Only a Fabric launch installs the matching loader singleton. */
+    protected boolean hasFabricLoader() {
+        return false;
+    }
+
+    private static final String LOADER_IMPL = "net/fabricmc/loader/impl/FabricLoaderImpl";
+    private static final String LOADER_API = "net/fabricmc/loader/api/FabricLoader";
+
+    /**
+     * Fabric Loader 0.20.1's API getInstance() reads FabricLoaderImpl.INSTANCE. The host
+     * carrier implements the API but cannot inhabit that final implementation class. Use
+     * the API only when the very next element consumes the singleton in an environment
+     * query. Even a label between the two could introduce a different receiver.
+     */
+    private CodeTransform loaderQueries(ClassModel cm, String caller, int[] offset, CodeTransform next) {
+        // invokestatic with an InterfaceMethodref requires class file version 52.
+        if (fullFields == null || !hasFabricLoader() || cm.majorVersion() < ClassFile.JAVA_8_VERSION) return next;
+        return new CodeTransform() {
+            FieldInstruction pending;
+
+            @Override
+            public void accept(CodeBuilder code, CodeElement element) {
+                if (pending != null) {
+                    var field = pending;
+                    pending = null;
+                    if (element instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEVIRTUAL
+                            && !call.isInterface() && call.owner().asInternalName().equals(LOADER_IMPL)
+                            && (call.name().equalsString("isDevelopmentEnvironment") && call.type().equalsString("()Z")
+                                || call.name().equalsString("getEnvironmentType")
+                                    && call.type().equalsString("()Lnet/fabricmc/api/EnvType;"))
+                            && tweakPlan(caller, call) == null) {
+                        var api = ClassDesc.ofInternalName(LOADER_API);
+                        code.invokestatic(api, "getInstance", MethodTypeDesc.of(api), true)
+                                .invokeinterface(api, call.name().stringValue(), call.typeSymbol());
+                        // Subsequent lambda keys use the original bytecode offsets.
+                        offset[0] += field.sizeInBytes() + call.sizeInBytes();
+                        return;
+                    }
+                    next.accept(code, field);
+                }
+                if (element instanceof FieldInstruction f && f.opcode() == Opcode.GETSTATIC
+                        && f.name().equalsString("INSTANCE") && f.owner().asInternalName().equals(LOADER_IMPL)
+                        && f.type().equalsString("L" + LOADER_IMPL + ";")
+                        && isShim(LOADER_IMPL) && isShim(LOADER_API) && rewritesField(f)
+                        && tweakPlan(caller, f) == null) {
+                    pending = f;
+                } else {
+                    next.accept(code, element);
+                }
+            }
+
+            @Override
+            public void atEnd(CodeBuilder code) {
+                if (pending != null) next.accept(code, pending);
+            }
+        };
     }
 
     /** Subclass hook for loader-specific instructions rewritten in {@link #rewrite}. */
