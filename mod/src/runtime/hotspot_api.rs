@@ -1134,12 +1134,21 @@ impl HostContext<'_, '_> {
         self.runtime.io_mark_path_unknown(&path);
     }
 
+    /// Read the live root mark and the counted call behind it, if any. A path can
+    /// be marked directly, so the mark alone determines whether the root is unknown.
+    pub fn file_epoch(&self) -> (bool, Option<&(MethodRef, OperandTier)>) {
+        let unknown = self.runtime.io_file_unknown("/");
+        let cause = self.runtime.host.io_epoch_cause.as_deref();
+        (unknown, cause.filter(|_| unknown))
+    }
+
     /// Test support (decaf-hotspot's probe tables run many independent probes in one
     /// session): drop every unknown mark, the epoch included, so one probe's counted call
     /// does not decide the next probe's answers. The bridge never calls it.
     #[doc(hidden)]
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn reset_file_marks_for_test(&mut self) {
+        self.runtime.host.io_epoch_cause = None;
         self.runtime
             .io_paths
             .retain(|key, _| !key.starts_with("?unknown-") && !key.starts_with("?open-reader:"));
@@ -2074,6 +2083,62 @@ mod tests {
     use super::*;
 
     use crate::runtime::events::{EventContext, EventFacade, EventFiring, GameEvent};
+
+    #[test]
+    fn file_epoch_cause_follows_the_active_namespace() {
+        let open = |host| HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
+        let host = StdHost::new();
+        let clean = host.files_snapshot();
+        let first = MethodRef {
+            owner: "demo/Plugin".into(),
+            name: "first".into(),
+            descriptor: "()V".into(),
+        };
+        let later = MethodRef {
+            name: "later".into(),
+            ..first.clone()
+        };
+        let mut session = open(host);
+        {
+            let mut ctx = session.enter();
+            ctx.note_counted_call(
+                &MethodRef {
+                    owner: "java/lang/Thread".into(),
+                    name: "getStackTrace".into(),
+                    descriptor: "()[Ljava/lang/StackTraceElement;".into(),
+                },
+                OperandTier::Pure,
+            );
+            assert_eq!(ctx.file_epoch(), (false, None));
+            ctx.note_counted_call(&first, OperandTier::Pure);
+            ctx.note_counted_call(&later, OperandTier::Other);
+            assert_eq!(
+                ctx.file_epoch(),
+                (true, Some(&(first.clone(), OperandTier::Pure)))
+            );
+        }
+        let mut host = session.finish().unwrap();
+        let marked = host.files_snapshot();
+        host.restore_files(clean);
+        let mut session = open(host);
+        assert_eq!(session.enter().file_epoch(), (false, None));
+        session.enter().mark_path_unknown("/");
+        assert_eq!(session.enter().file_epoch(), (true, None));
+        session.enter().reset_file_marks_for_test();
+        session
+            .enter()
+            .note_counted_call(&later, OperandTier::Other);
+        assert_eq!(
+            session.enter().file_epoch(),
+            (true, Some(&(later, OperandTier::Other)))
+        );
+        let mut host = session.finish().unwrap();
+        host.restore_files(marked);
+        assert_eq!(
+            open(host).enter().file_epoch(),
+            (true, Some(&(first, OperandTier::Pure)))
+        );
+    }
 
     /// Realpack-r14: what a run inside `with_host_io` stored joins the open session, except its
     /// counted-reachability sentinel (`reachable_taint::ALL_UNCERTAIN`): it would make every

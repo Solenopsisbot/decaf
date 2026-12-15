@@ -272,6 +272,19 @@ marked unknown in the default model, so calls on them are counted. See
    never answered, so they always set the epoch. With `DECAF_EPOCH_TRACE=<file>` set, the first
    member that sets the epoch in a process is written there (`tools/hotspot_parity.py` reports
    it per row as `epoch_first`).
+
+   A Fabric CLI launch also reports `fabric_boot` in the ordinary JSON output. Read
+   `before_open`, `after_open` and `after_entrypoints` to locate the transition in the
+   active file model. Each has a `root_unknown` flag. When a counted call set that flag,
+   `cause.member` and `cause.operand_tier` identify the call. A direct mark can have a
+   null cause. Restoring the files after an interpreter plugin run restores the cause too.
+   The process trace can therefore name a different member.
+
+   `first_open_refusal` is the first refusal recorded on the dispatch thread during loader
+   opening, even if a plugin caught it. `selection_failure` is the error Mixin selection
+   contributed to `failed`. Either can be null. An earlier bootstrap failure is excluded.
+   A failed selection skips entrypoints, so both later samples show the state before any
+   entrypoint ran. The facts JSON format is unchanged.
 2. **The strict path rule** (`Runtime::io_path_answerable`, before any model and before any
    Java-side `Path.of`). A path is answered only when it is relative to the game folder or
    absolute below a modelled root (`/horizon/game`, `/horizon/game/config`,

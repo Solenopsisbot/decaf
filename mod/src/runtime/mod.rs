@@ -4115,6 +4115,10 @@ pub trait Host {
         self.store_persistent_class_state(fields, initialized)
     }
 
+    /// Observe the counted call that first made the entire file namespace uncertain.
+    /// Diagnostic only. Direct path marks need not have a corresponding call.
+    fn observe_file_epoch(&mut self, _cause: &MethodRef, _tier: OperandTier) {}
+
     /// The per-jar virtual file namespace. A resident host owns these tables
     /// so one callback can read and stat a file written by an earlier callback.
     /// The default host has no persistent namespace.
@@ -4599,6 +4603,7 @@ pub struct UnknownCallsMark {
 /// The host's file model at one point (`StdHost::files_snapshot`, fileio round 11).
 #[derive(Clone, Debug, Default)]
 pub struct FilesSnapshot {
+    epoch_cause: Option<Arc<(MethodRef, OperandTier)>>,
     paths: BTreeMap<String, String>,
     files: cow_io::IoFiles,
     file_bytes: cow_io::IoFileBytes,
@@ -4768,6 +4773,8 @@ pub struct StdHost {
     /// a single Runtime, so callbacks in one jar run share their namespace.
     io_paths: BTreeMap<String, String>,
     io_files: cow_io::IoFiles,
+    // Follows the files across plugin rollback, separate from mod-visible paths.
+    io_epoch_cause: Option<Arc<(MethodRef, OperandTier)>>,
     io_file_bytes: cow_io::IoFileBytes,
     io_dirs: cow_io::IoDirs,
     registrations: Vec<RegistryEntry>,
@@ -5354,6 +5361,7 @@ impl StdHost {
             console_out: String::new(),
             io_paths: BTreeMap::new(),
             io_files: Default::default(),
+            io_epoch_cause: None,
             io_file_bytes: Default::default(),
             io_dirs: Default::default(),
             registrations: Vec::new(),
@@ -5616,6 +5624,7 @@ impl StdHost {
     /// as the one run real Fabric makes, and that run must see the game folder as it was.
     pub fn files_snapshot(&self) -> FilesSnapshot {
         FilesSnapshot {
+            epoch_cause: self.io_epoch_cause.clone(),
             paths: self.io_paths.clone(),
             files: self.io_files.clone(),
             file_bytes: self.io_file_bytes.clone(),
@@ -5638,6 +5647,7 @@ impl StdHost {
                         || jar_object::packaged_key_class(key) == Some("java/io/File"))
             })
             .collect();
+        self.io_epoch_cause = snapshot.epoch_cause;
         self.io_paths = snapshot.paths;
         self.io_paths.extend(kept);
         self.io_files = snapshot.files;
@@ -18934,6 +18944,10 @@ impl Host for StdHost {
             self.persistent_initialized_classes = initialized;
         }
         Ok(())
+    }
+
+    fn observe_file_epoch(&mut self, cause: &MethodRef, tier: OperandTier) {
+        self.io_epoch_cause = Some(Arc::new((cause.clone(), tier)));
     }
 
     fn persistent_io_state(

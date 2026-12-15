@@ -7,6 +7,21 @@ use decaf_hotspot::vm::Vm;
 use jni::objects::JValue;
 use serde_json::json;
 use std::{path::PathBuf, time::Instant};
+
+/// Sample the active JVM namespace. The process trace can refer to a different
+/// interpreter run, including one whose file effects were rolled back.
+fn file_epoch(state: &mut bridge::State) -> serde_json::Value {
+    let context = state.backend.model_context();
+    let (unknown, cause) = context.file_epoch();
+    json!({
+        "root_unknown": unknown,
+        "cause": cause.map(|(call, tier)| json!({
+            "member": format!("{}#{}{}", call.owner, call.name, call.descriptor),
+            "operand_tier": format!("{tier:?}"),
+        })),
+    })
+}
+
 pub(crate) fn run<'vm>(
     args: &Args,
     owner: &'vm mut Option<Vm>,
@@ -195,12 +210,33 @@ pub(crate) fn run<'vm>(
         let (mut open_ms, mut rss_after_open) = (0.0, (0, 0));
         let nested_dir = std::env::temp_dir().join(format!("decaf-hotspot-{}", std::process::id()));
         let jfacts = env.new_string(&args.facts).map_err(|e| e.to_string())?;
+        let mut fabric_boot = None;
         if let Some(plan) = &mut fabric {
+            // Restrict the refusal window to this open on the dispatch thread.
+            // Missing diagnostics must never become an additional launch failure.
+            let dispatch = bridge::current_exec_context();
+            let prior_failures = plan.bootstrap_failures.len();
+            let before = if args.facts_json {
+                None
+            } else {
+                bridge::try_with(|s| (s.context_refusal_count(dispatch), file_epoch(s))).ok()
+            };
             // H7: opening also records a failed Mixin selection as a bootstrap failure.
             plan.open(env, &jfacts)?;
             // H9: the loader and Mixin's selection, before any entrypoint runs.
             open_ms = ms(t);
             rss_after_open = rss();
+            if let Some((index, before_open)) = before {
+                fabric_boot = bridge::try_with(|s| {
+                    json!({
+                        "before_open": before_open,
+                        "after_open": file_epoch(s),
+                        "first_open_refusal": s.context_refusal_at(dispatch, index),
+                        "selection_failure": plan.bootstrap_failures.get(prior_failures),
+                    })
+                })
+                .ok();
+            }
         } else {
             super::install_game_logging(env, if server { "SERVER" } else { "CLIENT" })?;
             let mut paths = vec![path.display().to_string()];
@@ -255,6 +291,9 @@ pub(crate) fn run<'vm>(
             }
         }
         let t_ep_end = Instant::now();
+        if let Some(boot) = &mut fabric_boot {
+            boot["after_entrypoints"] = bridge::try_with(file_epoch).ok().into();
+        }
         if let Some(plan) = &fabric {
             fabric::record_refused_loads(env, plan)?;
         }
@@ -374,6 +413,7 @@ pub(crate) fn run<'vm>(
             })
         }).map_err(|fail| format!("report session: {fail:?}"))?;
         if let Some(plan) = &fabric {
+            report["fabric_boot"] = fabric_boot.into();
             report["nested_entrypoints"] = json!(plan.nested_entrypoints);
             report["mixin_configs"] = json!(plan.configs);
             // H7: what the real Mixin wove, or null when it did not run.

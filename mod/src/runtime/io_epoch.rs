@@ -630,6 +630,7 @@ impl<H: Host> Runtime<'_, H> {
     pub(crate) fn io_set_epoch(&mut self, cause: &MethodRef, tier: OperandTier) {
         if !self.io_file_unknown("/") {
             trace_epoch(cause, tier);
+            self.host.observe_file_epoch(cause, tier);
         }
         self.io_mark_path_unknown("/");
     }

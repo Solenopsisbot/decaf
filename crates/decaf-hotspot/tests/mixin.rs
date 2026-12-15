@@ -1560,12 +1560,84 @@ public class FailPlugin implements IMixinConfigPlugin {
     );
     let report = rt.launch(&[&jar], "main", true, "");
     assert_eq!(report["verdict"], "refused", "{report}");
+    let boot = &report["fabric_boot"];
+    assert_eq!(boot["selection_failure"], report["failed"][0]);
+    assert_eq!(boot["first_open_refusal"], Value::Null);
+    assert_eq!(
+        boot["before_open"],
+        json!({"root_unknown":false,"cause":null})
+    );
     let failed = report["failed"].to_string();
     assert!(
         failed.contains("mixin config selection") && failed.contains("plugin failed"),
         "{report}"
     );
     assert!(!failed.contains("entrypoint ran"), "{report}");
+}
+
+/// The three diagnostics can name three different operations during one selection.
+#[test]
+fn fabric_boot_separates_the_file_epoch_caught_refusal_and_selection_error() {
+    let work = work("boot-causes");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        (
+            "demo/Main.java",
+            "package demo; public class Main { public static void run() {} }",
+        ),
+        (
+            "demo/Plug.java",
+            &plugin(
+                r#"
+            try { int depth = Thread.currentThread().getStackTrace().length; }
+            catch (Throwable ignored) {}
+            Runtime.getRuntime().maxMemory();
+            throw new AssertionError("last error");
+        "#,
+                "return true;",
+            ),
+        ),
+    ]);
+    let jar = rt.jar(
+        "boot.jar",
+        json!({"schemaVersion":1,"id":"bootcauses","version":"1","mixins":["boot.mixins.json"],
+               "entrypoints":{"main":["demo.Main::run"]}}),
+        &["demo/Main", "demo/Plug"],
+        vec![(
+            "boot.mixins.json",
+            br#"{"package":"demo.mixin","plugin":"demo.Plug","mixins":[]}"#.to_vec(),
+        )],
+    );
+    let report = rt.launch(&[&jar], "main", true, "");
+    let boot = &report["fabric_boot"];
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert_eq!(
+        boot["before_open"],
+        json!({"root_unknown":false,"cause":null})
+    );
+    assert_eq!(boot["after_open"]["root_unknown"], true, "{report}");
+    assert_eq!(
+        boot["after_open"]["cause"]["member"], "java/lang/Runtime#maxMemory()J",
+        "{report}"
+    );
+    assert!(
+        boot["first_open_refusal"]
+            .as_str()
+            .unwrap()
+            .contains("java/lang/Thread#getStackTrace"),
+        "{report}"
+    );
+    assert_eq!(boot["selection_failure"], report["failed"][0]);
+    assert!(
+        boot["selection_failure"]
+            .as_str()
+            .unwrap()
+            .contains("last error"),
+        "{report}"
+    );
+    assert_eq!(boot["after_entrypoints"], boot["after_open"]);
 }
 
 /// Mixin's `PluginHandle` catches any `Throwable` while it instantiates a plugin, logs it
@@ -1629,6 +1701,11 @@ public class VetoedMixin { /** @author d @reason t */ @Overwrite public static i
     );
     let report = rt.launch(&[&jar], "main", true, "");
     assert_eq!(report["verdict"], "refused", "{report}");
+    let boot = &report["fabric_boot"];
+    let first = boot["first_open_refusal"].as_str().expect("caught refusal");
+    assert!(first.contains("setOut"), "{report}");
+    assert_eq!(boot["selection_failure"], report["failed"][0]);
+    assert!(report["failed"][0].as_str().unwrap().contains(first));
     let failed = report["failed"].to_string();
     assert!(
         failed.contains("mixin config selection") && failed.contains("refused while selecting"),
@@ -2442,6 +2519,10 @@ fn plugin_decision_from_a_placeholder_refuses_the_selection() {
         )]),
         "{report}"
     );
+    let boot = &report["fabric_boot"];
+    assert_eq!(boot["first_open_refusal"], refusal);
+    assert_eq!(boot["selection_failure"], report["failed"][0]);
+    assert_eq!(boot["after_open"], boot["after_entrypoints"]);
     assert_eq!(report["bridge_refusals"], json!([refusal]), "{report}");
     assert!(
         report["unknown_host_calls"].to_string().contains(CALL),
