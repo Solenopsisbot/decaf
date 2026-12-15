@@ -115,8 +115,15 @@ public final class LoaderProbe {
                         for (var loader : List.of(first, plain, last)) {
                             loader.releaseStartupCaches();
                             check(loader.verifyRewriteCache() == null, "cache integrity " + loader);
-                            cacheKey(loader, context, loader == first);
-                            cacheKey(loader, "", loader != first);
+                            // Fabric partitions even an unpinned launch with no Mixin
+                            // configs by side. Driver.open has no Fabric launch context.
+                            cacheKey(loader, "", loader == plain);
+                            cacheKey(loader, context, false);
+                            for (String side : List.of("SERVER", "CLIENT")) {
+                                String suffix = "\nside\n" + side;
+                                cacheKey(loader, suffix, loader == last && side.equals("SERVER"));
+                                cacheKey(loader, context + suffix, loader == first && side.equals("SERVER"));
+                            }
                         }
                     }
                 }

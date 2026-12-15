@@ -237,6 +237,68 @@ public final class Rewrite {
             majorVersion = model.majorVersion();
         }
 
+        /**
+         * Certify a javac x -> x.ordinal() adapter or a direct read of a private
+         * final int on a final enum. Check the actual method after weaving and
+         * leave every callback instruction unchanged. The bootstrap argument
+         * carries this proof on rewrite cache hits too.
+         */
+        public String lambdaKind(InvokeDynamicInstruction site) {
+            if (!site.name().equalsString("applyAsInt")
+                    || !site.typeSymbol().descriptorString().equals("()Ljava/util/function/ToIntFunction;")
+                    || site.bootstrapArgs().size() != 3
+                    || !(site.bootstrapArgs().get(1) instanceof DirectMethodHandleDesc target)
+                    || !owner.equals(target.owner())) return "meta";
+            boolean ordinal = target.kind() == DirectMethodHandleDesc.Kind.STATIC
+                    && target.lookupDescriptor().equals("(Ljava/lang/Enum;)I");
+            int enumFlags = ClassFile.ACC_FINAL | ClassFile.ACC_ENUM;
+            if (!ordinal && (target.kind() != DirectMethodHandleDesc.Kind.VIRTUAL
+                    || !target.lookupDescriptor().equals("()I")
+                    || (model.flags().flagsMask() & enumFlags) != enumFlags
+                    || !site.bootstrapArgs().get(0).equals(MethodTypeDesc.of(CD_int, CD_Object))
+                    || !site.bootstrapArgs().get(2).equals(MethodTypeDesc.of(CD_int, owner)))) return "meta";
+            int flags = ordinal ? ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC | ClassFile.ACC_SYNTHETIC
+                    : ClassFile.ACC_PUBLIC;
+            for (var method : model.methods()) {
+                if (!method.methodName().equalsString(target.methodName())
+                        || !method.methodType().equalsString(target.lookupDescriptor())) continue;
+                if (method.flags().flagsMask() != flags
+                        || !(method.code().orElse(null) instanceof java.lang.classfile.attribute.CodeAttribute code)
+                        || code.codeLength() != 5 || !code.exceptionHandlers().isEmpty()) return "meta";
+                int at = 0;
+                String kind = "meta";
+                for (var element : code) {
+                    if (!(element instanceof java.lang.classfile.Instruction op)) continue;
+                    if (needs(op)) return "meta";
+                    switch (at++) {
+                        case 0 -> { if (op.opcode() != Opcode.ALOAD_0) return "meta"; }
+                        case 1 -> {
+                            if (ordinal && op instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEVIRTUAL
+                                    && call.owner().asInternalName().equals("java/lang/Enum")
+                                    && call.name().equalsString("ordinal") && call.type().equalsString("()I")) {
+                                kind = "metaOrdinal";
+                            } else if (!ordinal && op instanceof FieldInstruction read && read.opcode() == Opcode.GETFIELD
+                                    && read.owner().asSymbol().equals(owner) && read.type().equalsString("I")) {
+                                for (var field : model.fields()) {
+                                    if (field.fieldName().equalsString(read.name().stringValue())
+                                            && field.fieldType().equalsString("I")
+                                            && field.flags().flagsMask() == (ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL)
+                                            && read.name().stringValue().length() <= 128) {
+                                        kind = "metaIntField:" + read.name().stringValue();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        case 2 -> { if (op.opcode() != Opcode.IRETURN) return "meta"; }
+                        default -> { return "meta"; }
+                    }
+                }
+                return at == 3 ? kind : "meta";
+            }
+            return "meta";
+        }
+
         /** The mod loader retains ownership of the LambdaMetafactory bootstrap and its keys. */
         public String lambda(InvokeDynamicInstruction i, List<ConstantDesc> args) {
             Site site = lambdaSite(i);

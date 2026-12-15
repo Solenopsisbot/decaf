@@ -233,6 +233,31 @@ public final class Carriers {
         }
     }
 
+    // Fabric fdcd7c055. Only these constructor bodies and their final
+    // fields are audited for capture of an already counted component.
+    static boolean pinnedStreamConstructors() {
+        try {
+            return pinnedClass(load("net/minecraft/world/phys/Vec3"),
+                            "3b5d585deef551ab59283aded55eae44d1a6ac2a08f5f596088667a329d36624")
+                    && pinnedClass(load("net/minecraft/world/item/component/SuspiciousStewEffects$Entry"),
+                            "47515bc53ca021b948016900510e88d830ab897fffc0528159af775623f29bc4")
+                    && pinnedClass(load("net/minecraft/core/component/DataComponentPatch"),
+                            "2888b8f4473bf6de63d59d8381531568f86beb9a20df12c1f764497b479225ff")
+                    && pinnedClass(load("net/minecraft/network/codec/StreamCodec$11"),
+                            "292702475c42f7a0d7b68da1e84d83bded336c8699d60dcd2f6f850688f915fb")
+                    && pinnedClass(load("net/minecraft/network/codec/StreamCodec"),
+                            "672b1755d78f5661b0b9a85ad8a9c1d047f93552e33823e2b2e9dbd115b00b95")
+                    && pinnedClass(load("net/minecraft/network/codec/StreamCodec$8"),
+                            "272b32180e83c5681be756aba4b455d10b8f41fd9b831345ba59059220a9296a")
+                    && pinnedClass(load("net/minecraft/network/codec/ByteBufCodecs"),
+                            "ba0dd7e4512925b7d3857b0e55349598d95871973fe2c1f95da487e07cc73247")
+                    && pinnedClass(load("net/minecraft/network/codec/ByteBufCodecs$26"),
+                            "a1b0e11d629a4e3a34a5b1f6effe49fb40e3cb0fd876c104d290a80af9856b45");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // Fabric fdcd7c055. Object.toString calls this class's routed hashCode.
     // The two static sets are admitted separately from generic final shims.
     static boolean isFeatureFlagSetShim(Class<?> cls) {
@@ -342,6 +367,179 @@ public final class Carriers {
             return isShim(rules)
                     && pinnedClass(rules, "4fb6737afa1ff4c384bb9295978316f512fd7c4100a588aa4edc9a35539f5886");
         } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    // Storage for a counted placeholder only. The two package-private methods
+    // a generated subclass cannot override are routed receiver stubs. Every
+    // public method (including the Holder defaults and Object methods) can be
+    // overridden by Placeholders. No constructor or Direct instance is used.
+    static boolean isHolderPlaceholderBase() {
+        try {
+            String owner = "net/minecraft/core/Holder";
+            Class<?> holder = load(owner);
+            Class<?> ref = load(owner + "$Reference");
+            Class<?> direct = load(owner + "$Direct");
+            return isShim(holder) && isShim(ref) && isShim(direct)
+                    && holder.isInterface() && holder.isSealed() && holder.getInterfaces().length == 0
+                    && Set.of(holder.getPermittedSubclasses()).equals(Set.of(ref, direct))
+                    && carrierable(ref) && ref.getSuperclass() == Object.class
+                    && Arrays.equals(ref.getInterfaces(), new Class<?>[]{holder})
+                    && shimDeclaresMethod(owner + "$Reference", "bindKey",
+                            "(Lnet/minecraft/resources/ResourceKey;)V")
+                    && shimDeclaresMethod(owner + "$Reference", "bindTags", "(Ljava/util/Collection;)V")
+                    && pinnedClass(holder, "2478d638eabd42b7e1d6abd2d2467ab4aa00580c061980390de3a4b9f3d75642")
+                    && pinnedClass(ref, "a47cf208e0268c527c918a035598290520928ce69a9eb6777216240e2bdfde34")
+                    && pinnedClass(direct, "3adfa037af997e97724871f278513d9d6db88158767d7643168c5435e5898e4b");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    // The anonymous Codec overload is distinct from the adjacent MapCodec, whose
+    // superclass has additional state. Pin the owner, concrete class and every source
+    // of a non-shim default method before admitting this one class.
+    static boolean isCompressedCodecShim(Class<?> cls) throws Exception {
+        String owner = "net/minecraft/util/ExtraCodecs$2";
+        Class<?> outer = load("net/minecraft/util/ExtraCodecs");
+        Class<?> codec = load("com/mojang/serialization/Codec");
+        Class<?> encoder = load("com/mojang/serialization/Encoder");
+        Class<?> decoder = load("com/mojang/serialization/Decoder");
+        if (cls == null || cls != load(owner) || !isShim(cls) || !isShim(outer)
+                || cls.getClassLoader() != Carriers.class.getClassLoader()
+                || cls.getSuperclass() != Object.class || cls.getNestHost() != outer
+                || !Arrays.equals(cls.getInterfaces(), new Class<?>[]{codec})
+                || !pinnedClass(outer, "0a539c7381fdf89200466117e5e908ae43b5b2272eed689e71f4f27e546c95fb")
+                || !pinnedClass(codec, "e484b1e2e712891e207a1f8f2f7a0d908544e9dfd30b19f7460045654727dc00")
+                || !pinnedClass(encoder, "5c60d11f6e76c3f96f70ac03be84ed37006e9cd17d9ffe8c6f0dbd246e7dcb82")
+                || !pinnedClass(decoder, "51e1a2e002a4a3ba6ddb388a86a81e1bbd406dae52eb08a299fea2928bec4ee0"))
+            return false;
+
+        // Class.getEnclosingMethod would also link unrelated authlib descriptors on
+        // ExtraCodecs. Read just the enclosing method of the verified shim instead.
+        try (var stream = cls.getResourceAsStream("/" + owner + ".class")) {
+            if (stream == null) return false;
+            byte[] bytes = stream.readAllBytes();
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes);
+            if (!java.util.HexFormat.of().formatHex(digest).equals(
+                    "6d6463fddb2bbdaafcefff98ee602026e087dfa08c5e04cf504a774648daa355")) return false;
+            var enclosing = ClassFile.of().parse(bytes)
+                    .findAttribute(java.lang.classfile.Attributes.enclosingMethod()).orElseThrow();
+            String c = codec.descriptorString();
+            if (!enclosing.enclosingClass().asInternalName().equals(internal(outer))
+                    || !enclosing.enclosingMethodName().orElseThrow().equalsString("orCompressed")
+                    || !enclosing.enclosingMethodType().orElseThrow().equalsString("(" + c + c + ")" + c)) return false;
+        }
+        if (cls.getDeclaredFields().length != 2 || !cls.getDeclaredConstructor(Marker.class).isSynthetic()
+                || cls.getMethod("equals", Object.class).getDeclaringClass() != Object.class
+                || cls.getMethod("hashCode").getDeclaringClass() != Object.class) return false;
+        for (String name : List.of("val$normal", "val$compressed")) {
+            Field f = cls.getDeclaredField(name);
+            if (f.getType() != codec || f.getModifiers() != (ACC_SYNTHETIC | ACC_FINAL)) return false;
+        }
+        String ops = "Lcom/mojang/serialization/DynamicOps;";
+        String result = "Lcom/mojang/serialization/DataResult;";
+        Set<String> routed = new HashSet<>(Set.of(TO_STRING,
+                "encode(Ljava/lang/Object;" + ops + "Ljava/lang/Object;)" + result,
+                "decode(" + ops + "Ljava/lang/Object;)" + result));
+        for (Method method : cls.getMethods()) {
+            Class<?> source = method.getDeclaringClass();
+            if (Modifier.isStatic(method.getModifiers()) || source == Object.class) continue;
+            if (source == cls) {
+                String desc = descriptor(method);
+                if (!routed.remove(method.getName() + desc)
+                        || !shimDeclaresMethod(owner, method.getName(), desc)) return false;
+            } else if (!method.isDefault() || (source != codec && source != encoder && source != decoder)) {
+                return false;
+            }
+        }
+        return routed.isEmpty();
+    }
+
+    // Admission for *capturing* an already-counted index lookup. No key is hashed,
+    // resolved or compared, and no user-controlled List implementation is called.
+    private static boolean deferEnumLookup(Object list) {
+        if (list == null || list.getClass() != Arrays.asList().getClass()) return false;
+        Object[] values = ((List<?>) list).toArray();
+        if (values.length == 0 || !(values[0] instanceof Enum<?> first)) return false;
+        Class<?> type = first.getDeclaringClass();
+        for (int i = 0; i < values.length; i++) {
+            if (!(values[i] instanceof Enum<?> value) || value.getDeclaringClass() != type
+                    || value.ordinal() != i || Placeholders.isPlaceholder(value)) return false;
+        }
+        try {
+            Class<?> util = load("net/minecraft/util/Util");
+            Class<?> extra = load("net/minecraft/util/ExtraCodecs");
+            return Driver.loader != null && isShim(util) && isShim(extra)
+                    && Driver.classFor("net/minecraft/util/Util") == util
+                    && Driver.classFor("net/minecraft/util/ExtraCodecs") == extra
+                    && pinnedClass(util, "0ee68ee0e4f15f7d7d61166a5bdd0b7487dcce487b77eebe47876a634c64f715")
+                    && pinnedClass(extra, "0a539c7381fdf89200466117e5e908ae43b5b2272eed689e71f4f27e546c95fb")
+                    && pinnedClass(load("com/mojang/serialization/Codec"),
+                            "e484b1e2e712891e207a1f8f2f7a0d908544e9dfd30b19f7460045654727dc00")
+                    && pinnedClass(load("com/mojang/serialization/Encoder"),
+                            "5c60d11f6e76c3f96f70ac03be84ed37006e9cd17d9ffe8c6f0dbd246e7dcb82")
+                    && pinnedClass(load("com/mojang/serialization/Decoder"),
+                            "51e1a2e002a4a3ba6ddb388a86a81e1bbd406dae52eb08a299fea2928bec4ee0");
+        } catch (Exception | LinkageError unavailable) {
+            return false;
+        }
+    }
+
+    /**
+     * Only a live generated carrier of the exact WorldVersion interface can take the
+     * immediate pack query path. Leave nulls and mod implementations on their own path
+     * before the calling loader resolves the PackFormat consumer.
+     */
+    public static boolean isPackVersionReceiver(Object version, Object type, Class<?> world) {
+        if (!(version instanceof UnknownClassCarrier) || !(type instanceof Enum<?> pack)) return false;
+        Class<?> carrier = version.getClass();
+        Spec spec = NAME_OWNERS.get(carrier.getName());
+        return spec != null && CACHE.get(spec) == carrier && spec.unknownClass
+                && spec.superclass == Object.class && spec.interfaces.size() == 1
+                && spec.epoch == factsEpoch() && world == spec.interfaces.getFirst()
+                && world == load("net/minecraft/WorldVersion")
+                && pack.getDeclaringClass() == load("net/minecraft/server/packs/PackType");
+    }
+
+    /** Recheck after class loading. A negative result runs the original two instructions. */
+    public static int packFormatComponent(Object version, Object type, Class<?> format, boolean minor) {
+        Class<?> world = load("net/minecraft/WorldVersion");
+        if (!isPackVersionReceiver(version, type, world)
+                || format != load("net/minecraft/server/packs/metadata/pack/PackFormat")) return -1;
+        Enum<?> pack = (Enum<?>) type;
+        if (!packShims(world, pack.getDeclaringClass(), format, pack)) return -1;
+        return packComponent(version, pack, minor);
+    }
+
+    private static native int packComponent(Object version, Object pack, boolean minor);
+
+    private static boolean packShims(Class<?> world, Class<?> packs, Class<?> format, Enum<?> pack) {
+        try {
+            // Pinned Fabric fdcd7c055. The interface, enum initializer and record accessors
+            // must all belong to the audited release. No PackFormat allocation is admitted.
+            if (!isShim(world) || !isShim(packs) || !isShim(format)
+                    || !pinnedClass(world, "c070e2b7f9ae7ef8f533639e45d3af63dae248375752299c99e1f8f9e3281ae9")
+                    || !pinnedClass(packs, "8218e4a51a1d2482506170c7ec63ea424053b93a5f46b1d61b50d179bf9fed44")
+                    || !pinnedClass(format, "38f035679c10ce99279a8147203658397b35fcbcf2d2355f734f11107e9b84d4")
+                    || !world.isInterface() || !packs.isEnum() || !format.isRecord()
+                    || !Modifier.isFinal(format.getModifiers())
+                    || !shimDeclaresMethod(internal(world), "packVersion",
+                            "(Lnet/minecraft/server/packs/PackType;)Lnet/minecraft/server/packs/metadata/pack/PackFormat;")
+                    || !shimDeclaresMethod(internal(format), "major", "()I")
+                    || !shimDeclaresMethod(internal(format), "minor", "()I")) return false;
+            Method producer = world.getDeclaredMethod("packVersion", packs);
+            if (!Modifier.isAbstract(producer.getModifiers()) || !Modifier.isPublic(producer.getModifiers())
+                    || producer.getReturnType() != format) return false;
+            return switch (pack.ordinal()) {
+                case 0 -> pack.name().equals("CLIENT_RESOURCES")
+                        && packs.getField("CLIENT_RESOURCES").get(null) == pack;
+                case 1 -> pack.name().equals("SERVER_DATA")
+                        && packs.getField("SERVER_DATA").get(null) == pack;
+                default -> false;
+            };
+        } catch (Exception | LinkageError unavailable) {
             return false;
         }
     }

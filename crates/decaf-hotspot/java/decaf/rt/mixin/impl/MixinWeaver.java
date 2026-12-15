@@ -575,6 +575,17 @@ public final class MixinWeaver implements Weaving {
     }
 
     @Override
+    public synchronized boolean untouchedPackage(String prefix) {
+        if (!started || failure != null) return false;
+        for (var name : candidates) if (name.startsWith(prefix)) return false;
+        for (var name : uncertain) if (name.startsWith(prefix)) return false;
+        for (var pkg : configs.packagePrefixes) {
+            if ((pkg + ".").startsWith(prefix) || prefix.startsWith(pkg + ".")) return false;
+        }
+        return true;
+    }
+
+    @Override
     public void loaded(String name) {
         if (uncertain.contains(name)) count(name);
     }

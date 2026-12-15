@@ -25,6 +25,8 @@ struct Slot {
     /// object, a lambda, an array. A host value adopted onto a Java wrapper is
     /// not one, since the value itself can make a new wrapper.
     java_origin: bool,
+    /// Set only for an eligible counted enum lookup, lost on slot reuse.
+    deferred_lookup: bool,
 }
 
 /// What makes two host values one Java object, as a reverse-index key.
@@ -184,6 +186,25 @@ impl Handles {
             .is_some_and(|slot| slot.live == id && slot.java_origin)
     }
 
+    /// Permission belongs to one handle generation, never to the common #705 key.
+    /// A cached placeholder shared with any unaudited producer remains ineligible.
+    pub(super) fn lookup_provenance(&mut self, id: i64, fresh: bool, eligible: bool) {
+        if let Some(Some(slot)) = self.slots.get_mut(id as u32 as usize)
+            && slot.live == id
+            && !slot.java_origin
+            && matches!(&slot.value, Value::Host(h) if h.kind() == HostKind::UnknownValue)
+        {
+            slot.deferred_lookup = eligible && (fresh || slot.deferred_lookup);
+        }
+    }
+
+    pub(super) fn can_defer_lookup(&self, id: i64) -> bool {
+        self.slots
+            .get(id as u32 as usize)
+            .and_then(|slot| slot.as_ref())
+            .is_some_and(|slot| slot.live == id && slot.deferred_lookup && !slot.java_origin)
+    }
+
     pub(super) fn id(&self, value: &Value) -> Option<i64> {
         match value {
             Value::Host(handle) => self.hosts.get(&View::of(handle) as &dyn Lookup).copied(),
@@ -212,6 +233,7 @@ impl Handles {
             live: id,
             value,
             java_origin,
+            deferred_lookup: false,
         });
         previous
     }
@@ -247,5 +269,32 @@ impl Handles {
             _ => {}
         }
         Some(value)
+    }
+}
+
+#[cfg(test)]
+mod deferred_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn lookup_permission_never_spreads_to_unverified_aliases_or_new_generations() {
+        let mut handles = Handles::default();
+        let lookup = Value::Host(HostRef::new(HostKind::UnknownValue, "opaque"));
+        handles.insert(7, lookup.clone(), false);
+        handles.lookup_provenance(7, true, true);
+        handles.lookup_provenance(7, false, true);
+        assert!(handles.can_defer_lookup(7));
+        handles.lookup_provenance(7, false, false);
+        handles.lookup_provenance(7, false, true);
+        assert!(!handles.can_defer_lookup(7));
+        let next = (1_i64 << 32) | 7;
+        handles.insert(next, lookup.clone(), false);
+        handles.lookup_provenance(next, true, true);
+        assert!(!handles.can_defer_lookup(7));
+        assert!(handles.can_defer_lookup(next));
+        handles.insert(7, lookup, true);
+        handles.lookup_provenance(7, true, true);
+        assert!(!handles.can_defer_lookup(7));
+        assert!(!handles.can_defer_lookup(next));
     }
 }

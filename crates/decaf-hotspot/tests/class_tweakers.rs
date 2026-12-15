@@ -1635,3 +1635,75 @@ fn selected_game_access_is_exact_and_private_to_one_launch() {
     );
     assert_eq!(fs::read(s.dir.join("shims/shims.jar")).unwrap(), original);
 }
+
+/// A selected grant opens a generated subclass's exact boolean constructor.
+/// An unrelated overload and a shim inheriting a default stay closed.
+#[test]
+fn protected_boolean_constructor_keeps_its_route() {
+    let s = surface();
+    let body = r#"
+        java.util.function.Supplier<net.minecraft.fixture.Flag> supplier =
+            () -> new net.minecraft.fixture.Flag(false);
+        var first = supplier.get();
+        if (first.getClass() != net.minecraft.fixture.Flag.class || first == supplier.get())
+            throw new AssertionError("wrong constructor identity");
+        KEPT = first;
+        try {
+            KEPT = new net.minecraft.fixture.Flag(0);
+            throw new AssertionError("opened another constructor");
+        } catch (IllegalAccessError expected) {}
+    "#;
+    let launch = |jar: &Path, cp: &str| {
+        let mut cmd = command_with_cp(s, jar, cp);
+        cmd.env_remove("DECAF_ARCHIVE_MODE");
+        run_report(cmd)
+    };
+    let cp = "runtime:shims/shims.jar";
+    let grant = write(
+        &s.dir.join("flag.ct"),
+        "classTweaker v2 official\naccessible method net/minecraft/fixture/Flag <init> (Z)V\n",
+    );
+    let caller = mod_jar(s, "flag_ctor", body, Some(grant));
+    let report = launch(&caller, cp);
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(report["bridge_refusals"], serde_json::json!([]), "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        serde_json::json!([["net/minecraft/fixture/Flag#<init>(Z)V", 2]]),
+        "{report}"
+    );
+    assert_eq!(report["unknown_host_call_count"], 2, "{report}");
+
+    let bare = mod_jar(s, "flag_ctor", body, None);
+    let denied = launch(&bare, cp);
+    assert!(
+        denied["failed"][0]
+            .as_str()
+            .unwrap()
+            .contains("IllegalAccessError"),
+        "{denied}"
+    );
+    assert_eq!(denied["unknown_host_call_count"], 0, "{denied}");
+
+    let defaults = mod_jar(
+        s,
+        "flag_default",
+        "KEPT = new net.minecraft.fixture.DefaultFlag(false);",
+        Some(write(
+            &s.dir.join("flag_default.ct"),
+            "classTweaker v2 official\naccessible method net/minecraft/fixture/DefaultFlag <init> (Z)V\n",
+        )),
+    );
+    for (report, name) in [
+        (launch(&caller, "game:runtime:shims/shims.jar"), "Flag"),
+        (launch(&defaults, cp), "DefaultFlag"),
+    ] {
+        let reason = format!("class tweaker method net/minecraft/fixture/{name}#<init>(Z)V");
+        assert!(
+            report["failed"][0].as_str().unwrap().contains(&reason),
+            "{report}"
+        );
+        assert_eq!(report["verdict"], "refused", "{report}");
+        assert_eq!(report["unknown_host_call_count"], 0, "{report}");
+    }
+}

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 pub(crate) struct FabricConfig {
     files: BTreeMap<String, String>,
     pub load_late: Option<String>,
+    pub use_server_arguments: bool,
 }
 
 impl FabricConfig {
@@ -32,7 +33,7 @@ impl FabricConfig {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.load_late.is_none()
+        self.files.is_empty() && self.load_late.is_none() && !self.use_server_arguments
     }
 
     /// Install once, before the first plugin. Normal snapshot and restore then
@@ -47,6 +48,9 @@ impl FabricConfig {
     }
 
     pub fn annotate(&self, report: &mut Value) {
+        if self.use_server_arguments {
+            report["fabric_argument_policy"] = json!("resolver");
+        }
         if let Some(value) = &self.load_late {
             report["fabric_load_late"] = json!(value);
         }
@@ -58,9 +62,11 @@ impl FabricConfig {
     /// A plugin can change woven methods without changing the selected mixin names.
     pub fn cache_key(&self) -> Option<String> {
         (!self.is_empty()).then(|| {
-            let manifest = match &self.load_late {
-                Some(raw) => json!({"files": self.manifest(), "fabric_load_late": raw}),
-                None => self.manifest(),
+            let manifest = match (&self.load_late, self.use_server_arguments) {
+                (raw, true) => json!({"files": self.manifest(), "fabric_load_late": raw,
+                    "fabric_argument_policy": "resolver"}),
+                (Some(raw), false) => json!({"files": self.manifest(), "fabric_load_late": raw}),
+                (None, false) => self.manifest(),
             };
             format!("{:x}", Sha256::digest(manifest.to_string()))
         })
@@ -77,6 +83,20 @@ impl FabricConfig {
 mod tests {
     use super::*;
     use horizon_native_java::Host;
+
+    #[test]
+    fn the_standalone_provider_is_distinct_from_unspecified_arguments() {
+        let mut config = FabricConfig::default();
+        assert!(config.cache_key().is_none());
+        config.add("a.txt=text").unwrap();
+        let files_only = config.cache_key();
+        config.use_server_arguments = true;
+        assert_ne!(config.cache_key(), files_only);
+        let mut report = json!({});
+        config.annotate(&mut report);
+        assert_eq!(report["fabric_argument_policy"], "resolver");
+        assert!(report.get("fabric_argument_source").is_none());
+    }
 
     #[test]
     fn fabric_config_is_flat_and_preserves_original_bytes() {

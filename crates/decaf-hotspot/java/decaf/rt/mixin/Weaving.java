@@ -70,6 +70,11 @@ public interface Weaving {
      */
     void loaded(String name);
 
+    /** True only if no selected, skipped or uncertain weave touched this binary package. */
+    default boolean untouchedPackage(String prefix) {
+        return false;
+    }
+
     /**
      * Classes whose load Decaf counts as unknown, one entry per load: see {@link #loaded},
      * plus classes whose transformation failed or that loaded before selection where Fabric

@@ -73,6 +73,19 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicReference;
 
 public final class Stage0Probe {
+    private static final HostCarrier RETAINED = new HostCarrier() {};
+
+    // This fixture does not install Fabric. Admission must fail before trying
+    // any receiver, surface or fallback dispatch, even a retained carrier.
+    public static String argumentAdmission() throws Throwable {
+        try {
+            decaf.rt.fabric.Entrypoints.getLaunchArguments(RETAINED, false);
+            throw new AssertionError("answered outside dispatch");
+        } catch (Refused refusal) {
+            return refusal.getMessage();
+        }
+    }
+
     public static void nestedRefusals() {
         new Refused("nested ordinary");
         Refused.alreadyCounted("nested placeholder");
@@ -895,6 +908,34 @@ fn threads_stage0_concurrency_hardening() {
             "8-thread ModClassLoader stress test failed: {stress_str}"
         );
 
+        // The launch-argument helper rechecks bridge admission even on an
+        // inline task, and again for the same object after installation ends.
+        let argument_admission = |env: &mut jni::JNIEnv| -> Result<String, String> {
+            let result = env
+                .call_static_method(
+                    "decaf/rt/Stage0Probe",
+                    "argumentAdmission",
+                    "()Ljava/lang/String;",
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let result = JString::from(result);
+            let message: String = env.get_string(&result).map_err(|e| e.to_string())?.into();
+            Ok(message)
+        };
+        let sid = super::active_session_id();
+        assert!(super::enter_task_window(
+            sid,
+            81,
+            vec!["argument-probe".into()],
+            "load".into(),
+            "main".into()
+        ));
+        let outcome = argument_admission(env);
+        super::exit_task_window(sid, 81).unwrap();
+        assert_eq!(outcome?, "bridge call from mod thread");
+
         // 7 (S0-m5 + M23). Pollute dispatch-thread ambient state at the end of Session 1, close
         // Session 1 (asserting M23 restores the thread's actual previous name, not "decaf-jvm"),
         // then test a custom caller thread name across Session 2 open/close, and assert
@@ -906,6 +947,7 @@ fn threads_stage0_concurrency_hardening() {
         let restored = env.exception_occurred().map_err(|e| e.to_string())?;
         env.exception_clear().map_err(|e| e.to_string())?;
         assert!(env.is_same_object(&original, &restored).unwrap());
+        assert_eq!(argument_admission(env)?, "no active bridge context");
 
         let restored_after_s1 = env
             .call_static_method(

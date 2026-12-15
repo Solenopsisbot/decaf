@@ -2,6 +2,82 @@
 
 Ordered registrations match the interpreter for 40/40 corpus jars on `aca4eb799`, which merges H1, H3, H4, H6 and H8. Runes contributes 17 registrations, Architectury contributes one and the other 38 jars register nothing on either runtime. Verdicts agree for 22/40 jars, and verdict and counted-call histogram together for 16/40. All three measures agree for 16/40.
 
+## Server launch arguments
+
+The standalone `run --kind fabric` and `ticks --kind fabric` commands use the
+game provider from their Fabric selection. They pass jar paths to discovery,
+configuration text to the virtual filesystem, and the load-late setting as a
+system property. None of those tokens enters the provider's `Arguments`.
+The report records this choice as `fabric_argument_policy: "resolver"`.
+Only a successful selection and open with the pinned facts, routes and
+parent shim definitions sets `fabric_argument_source: "resolver"`.
+
+The isolated resolver checks its actual empty `Arguments` against the pinned
+0.20.1 `MinecraftGameProvider`. It runs the server's `processArgumentMap` and
+calls `getLaunchArguments` both with and without sanitization. Only two distinct
+empty arrays qualify. On the pinned combined Fabric release, a direct API or
+legacy query of the launch's loader then gets a fresh `String[]` for either
+flag. Each query rechecks bridge admission, the current session's loader
+identity and its verified surface, and adds exactly one host call. The
+rewrite cache records this capability separately. Other receivers keep
+their own methods.
+
+Stage-only probes, `--facts-json`, clients and embedded game launches have
+no such argument source. Those calls stay counted, as do unverified views,
+reflective calls and method handles. This rule says nothing about a separate
+vanilla launch that passes `nogui` or other game arguments.
+
+### Local server option parsing
+
+The 26.3 server library inventory in
+`crates/horizon-native-java/src/fabric_server_bootstrap_classes_26_3.txt`
+pins jopt-simple 5.0.4 at SHA-256
+`df26cc58f235f477db07f753ba5a3ab243ebe5789d9f89ecf68dd62ea9a66c28`.
+The standalone runtime omits this jar. For a launch with a verified argument
+source, a local computation can use its empty-input semantics. This adds no
+library to the class path. Ordinary library policy, class lookup, reflection
+and method handles keep their normal behavior.
+
+The proof uses the woven method's original instructions. It accepts a fresh
+`OptionParser()`, one or more distinct literal ASCII alphanumeric option names
+of at most 64 characters, optional `withRequiredArg()`, an optional
+`withValuesConvertedBy(new PathConverter())`, optional
+`allowsUnrecognizedOptions()`, and one `parse(String[])`. Each parser, spec
+and result has its own reference slot. Any escape, alias, overlapping slot,
+jump into the setup or a query, handler covering setup or unrecognized use
+leaves the original code in place. A query may read a recorded spec only via
+`OptionSet.has(OptionSpec)` or `OptionSet.valueOf(OptionSpec)`. Each operand
+is still evaluated. The input producer, option tests, branch targets and
+remaining sandbox checks all stay in the method.
+
+To reproduce the semantics, inspect the pinned jar's methods below.
+
+* The `OptionParser(boolean)` constructor registers a fresh
+  `NonOptionArgumentSpec` under `[arguments]`.
+  `accepts` validates the singleton name and registers a fresh builder.
+  `OptionSpecBuilder.withRequiredArg` replaces that builder with a fresh
+  spec which requires a value if present. Only `required()` would require
+  the option itself. The proof excludes it, option dependencies and defaults.
+* `PathConverter.<init>` stores the zero-length properties array.
+  `withValuesConvertedBy` stores the converter. Neither performs conversion.
+* `OptionParser.parse` constructs an `ArgumentList`, installs the positional
+  spec in the `OptionSet`, then tests `hasMore()`. On an empty array it
+  runs no argument handler. The availability and required-option checks
+  have no constraints to enforce. The model checks the actual array at the
+  call. A null or nonempty array produces a counted refusal on the parse member.
+* `OptionSet.addWithArgument` uses an identity map. `has` queries this map,
+  and `valuesOf` consults defaults for an absent spec. `valueOf` returns
+  null for an empty list. No path conversion or filesystem operation runs.
+
+The model requires absence of all 59 pinned library classes. The loader
+records these negative lookups as rewrite dependencies and checks again
+at construction, including cache hits. Construction also checks bridge
+admission and the same live session's verified argument source. Any package
+load guard, relevant tweak or potential Mixin target prevents the model.
+The guard decision also partitions the rewrite cache so later guard changes
+retain the original load accounting. Nonmatching methods resolve through
+the ordinary loader, including any bundled copy.
+
 ## Supplying a virtual config file
 
 On the Fabric CLI, repeat `--fabric-config NAME=TEXT` to seed files in
@@ -142,6 +218,8 @@ Since realpack-r6 both queries are rewritten in both spellings a mod can compile
 **Adapters at setup (realpack-r6).** Fabric Loader 0.20.1's `setupMods` stores every entrypoint of every selected mod before Mixin starts, and `EntrypointStorage.add` throws `Could not find adapter '<name>' (mod <id>!)` for a name that is neither its own `default` nor a key of a selected mod's `languageAdapters`. A declaration without `adapter` is `default`; an explicit `"adapter": ""` is the name `""`, which no mod can declare usefully. `loader::fabric` makes the same check after resolution and refuses the launch at the `setup` stage with that message. Decaf still never instantiates the adapter classes themselves (`setupLanguageAdapters`), so a declared adapter whose class would fail to load is not caught here. MixinSquared's adjuster and canceller loop (Do a Barrel Roll) is the use this was built for.
 
 **The legacy `FabricLoader.INSTANCE` (realpack-r5).** `net.fabricmc.loader.FabricLoader.INSTANCE` is the loader `FabricLoader.getInstance()` returns: on 0.20.1 its static initializer stores `FabricLoaderImpl.InitHelper.get()`, as `FabricLoaderImpl`'s does, and `getInstance()` reads `FabricLoaderImpl.INSTANCE`. The host answers the legacy field with the one loader handle, so a call through it (SuperMartijn642's Core Lib config plugin calls `isDevelopmentEnvironment()` on it) gets the API's answer. The loader carrier subclasses the abstract legacy class and cannot inhabit the final `FabricLoaderImpl` class. In Fabric classes with class file version 52 or newer, when `GETSTATIC FabricLoaderImpl.INSTANCE` immediately feeds `INVOKEVIRTUAL isDevelopmentEnvironment()` or `getEnvironmentType()` on that class, the rewriter emits the same query through `FabricLoader.getInstance()`. A label, store or any other intervening element leaves the implementation field read counted.
+
+**WorldVersion pack formats.** On the pinned Fabric 26.3 surface, a `WorldVersion.packVersion(type)` call followed immediately by `PackFormat.major()` or `minor()` can return the requested integer. The Sunrise 26.3 SDK's generated `sunrise-core/src/version.rs` gives `CLIENT_RESOURCES` as 97.1 and `SERVER_DATA` as 121.0. This requires a current or freshly detected host version matching the 26.3 seed and the exact enum constant. A mod implementation still runs its own method. A label, store, duplication or other intervening element keeps the ordinary call path. The host counts unmodelled pack references, including comparisons, because these values do not establish the record's identity.
 
 ### Why a launch refuses, and in which stage
 
@@ -501,7 +579,7 @@ A candidate must be a `net/minecraft/` shim in the active facts, served by the s
 - An `extendable method` can remove the final flag from a public or protected instance method and its owner. A non-final method can still open its final owner when its declaration and route match. A separate `accessible` grant can make the method public.
 - An explicit `accessible class` can open a named member interface containing one abstract callback with no fields or superinterfaces. The interface and both inner-class entries are updated. An explicitly `accessible` static method on its enclosing class can become public if it accepts that newly opened callback.
 
-An explicitly `accessible` constructor can open on a direct subclass of `Object` if it takes such a callback of its own class, including an already public one. Its generated prologue must delegate to the verified synthetic marker constructor with a null marker.
+An explicitly `accessible` constructor can open on a direct subclass of `Object` if it takes such a callback of its own class, including an already public one. A protected `(Z)V` constructor can also open on a concrete shim such as `SimpleParticleType` when its direct, public abstract base extends `Object` and declares a protected, routed constructor with the same descriptor. The base must have no interfaces. Each interface of the concrete class must be a public game shim with a single abstract method, no fields and no superinterfaces. The base constructor stays protected. In both cases the generated prologue must delegate to the verified synthetic marker constructor with a null marker.
 
 Method grants match the declaration's name and descriptor. The generated route ID must match the active bridge route for the same declaration. Method bodies, fields and constructors keep their existing dispatch and accounting. The parent must select each emitted file and define its class from that directory without initialization, or startup fails. The rewrite cache includes a digest of the emitted files in addition to the selected table. The JVM, Mixin and the bytecode planner all use the same parent resources.
 

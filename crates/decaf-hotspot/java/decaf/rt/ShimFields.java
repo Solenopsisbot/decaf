@@ -125,8 +125,12 @@ final class ShimFields {
         this.index = index;
     }
 
+    boolean hasSurface(String digest) {
+        return digest.equals(index.digest);
+    }
+
     boolean isShim(String owner) {
-        if (owner == null) return false;
+        if (owner == null || loader instanceof ModClassLoader mods && mods.absentOnSide(owner)) return false;
         Boolean cached = shimCache.get(owner);
         if (cached != null) return cached;
         boolean answer = index.isShim(parent, owner);

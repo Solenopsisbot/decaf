@@ -82,6 +82,12 @@ public final class Bridge {
     /** Check {@code (targetInternal) operand} for an {@link UnknownClassCarrier}. */
     public static native void carrierCheckCast(Object operand, String targetInternal);
 
+    /** The admitted, verified standalone server session, or zero without its argument source. */
+    public static native long serverOptionSession();
+
+    /** A verified provider query on the active session's own pinned loader. */
+    public static native boolean queryFabricLaunchArguments(Object receiver);
+
     /** Handle {@code receiver.getClass()} for an {@link UnknownClassCarrier} (counts and refuses). */
     public static native void carrierGetClass(Object receiver);
 

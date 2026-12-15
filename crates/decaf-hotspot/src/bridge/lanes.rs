@@ -160,6 +160,8 @@ macro_rules! lane {
                     return Err(Fail::Refuse("scalar route through reference result entry point".into()));
                 }
                 let args = [$($arg),*];
+                let captures = s.stream_captures(env, id, &route)?;
+                let mut copied = false;
                 let answer = if route.shape_union {
                     let &[first, rest] = args.as_slice() else {
                         return Err(Fail::Refuse("shape union expects two arguments".into()));
@@ -230,8 +232,10 @@ macro_rules! lane {
                             return Err(Fail::Refuse("static route has a receiver".into()));
                         }
                         if s.is_dfu_factory_available(env, dfu_call.factory_name())? {
-                            let op = s.prepare_dfu_call_lane(env, dfu_call, &route, recv, &args)?;
-                            return Ok(Produced::DfuCodecCall(op));
+                            let mut op = s.prepare_dfu_call_lane(env, dfu_call, &route, recv, &args)?;
+                            if op.compressed_inputs(s, env, recv != 0, &route)? && op.supports_inputs(env)? {
+                                return Ok(Produced::DfuCodecCall(op));
+                            }
                         }
                     }
                     if route.imc_read {
@@ -246,14 +250,31 @@ macro_rules! lane {
                         }
                     }
                     let arrays = s.lane_arrays(env, &route, args)?;
-                    let answer = dispatch(&mut s.backend, &s.handles, &route, recv, args, &arrays)?;
+                    let answer = if let Some(captures) = &captures && captures.uses_components(s)
+                        && recv == 0 && route.kind == RouteKind::Static && args.len() == route.params.len()
+                    {
+                        let mut inputs = Vec::with_capacity(args.len());
+                        for (&code, &raw) in route.param_codes.iter().zip(&args) {
+                            inputs.push(value(&s.handles, code, raw)?);
+                        }
+                        captures.copy_lanes(env, recv, &args)?;
+                        copied = true;
+                        captures.components(s, env, &mut inputs)?;
+                        s.backend.dispatch(&route, None, &inputs, &arrays)?
+                    } else {
+                        dispatch(&mut s.backend, &s.handles, &route, recv, args, &arrays)?
+                    };
                     if route.member.name == "buildAndRegister" && let [id] = args.as_slice() {
                         s.retain_rule_id(env, *id, &answer)?;
                     }
                     // As on the boxed path: a loader metadata/origin or game-model answer with no
                     // exact shim class crosses as a counted placeholder.
                     let answer = s.count_unshimmed_loader(&route, answer)?;
+                    let leaf = s.stream_leaf(id, &answer);
                     let answer = s.downgrade_unshimmed_answer(env, &route, answer)?;
+                    if let Some(leaf) = leaf && super::placeholder_call(&answer).is_some() {
+                        return Ok(Produced::StreamLeaf(answer, Arc::clone(&route.result), leaf));
+                    }
                     if route.is_constructor {
                         s.install_constructor(&route, recv, &answer)?;
                     }
@@ -262,6 +283,18 @@ macro_rules! lane {
                     }
                     answer
                 };
+                if let Some(captures) = captures && captures.accepts(&answer) {
+                    if !copied {
+                        captures.copy_lanes(env, recv, &args)?;
+                    }
+                    return Ok(Produced::StreamCodec(answer, Arc::clone(&route.result), captures));
+                }
+                if route.member.name == "createIndexLookup" && recv == 0
+                    && let [list] = args.as_slice()
+                    && s.deferred_lookup_source(env, id, &route, &answer, *list)?
+                {
+                    return Ok(Produced::CountedEnumLookup(answer, s.session_id));
+                }
                 // The receiver arrives as its handle ID (0 for a static field).
                 Ok(super::produced(&route, id, Some(recv), answer))
             })

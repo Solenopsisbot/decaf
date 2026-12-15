@@ -164,6 +164,10 @@ fn parse_args() -> Args {
         a.config_error =
             Some("--fabric-config and --fabric-load-late require Fabric run or ticks without --facts-json".into());
     }
+    // The full standalone Fabric dedicated-server command uses the game provider
+    // from selection. Stage probes and embedders have no such argv contract.
+    a.fabric_config.use_server_arguments =
+        matches!(a.cmd.as_str(), "run" | "ticks") && a.kind == "fabric" && !a.facts_json;
     a
 }
 

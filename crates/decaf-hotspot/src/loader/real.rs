@@ -111,6 +111,8 @@ pub struct Selection {
     /// checked them; kept for reports and the tests.
     #[allow(dead_code)]
     pub builtins: Vec<(String, String)>,
+    /// Both raw and sanitized arrays were verified empty by the pinned server provider.
+    pub empty_server_arguments: bool,
     /// Holds the extracted nested jars until the selection is dropped (the plan copies them).
     _folder: tempfile::TempDir,
 }
@@ -431,6 +433,7 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
     };
     let (mut roots, mut nested, mut builtins) = (Vec::new(), Vec::new(), Vec::new());
     let mut minecraft_dependencies = Vec::new();
+    let mut empty_server_arguments = false;
     for line in rest.split('\n').filter(|line| !line.is_empty()) {
         let fields = line
             .split('\t')
@@ -439,6 +442,9 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
             .ok_or_else(|| bad(line))?;
         let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
         match fields.as_slice() {
+            ["server-arguments", "0", "0"] if !empty_server_arguments => {
+                empty_server_arguments = true;
+            }
             ["builtin", id, version] => builtins.push((id.to_string(), version.to_string())),
             ["dependency", "minecraft", kind, target, ranges] => {
                 minecraft_dependencies.push(format!("{kind} {target} {ranges}"));
@@ -541,6 +547,7 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
         roots,
         nested,
         builtins,
+        empty_server_arguments,
         _folder: folder,
     })
 }
@@ -594,6 +601,23 @@ pub(crate) mod tests {
              dependency\tminecraft\tdepends\tjava\t>=25\nbuiltin\tmixinextras\t0.5.5\n\
              dependency\tmixinextras\tdepends\tfabricloader\t>=0.14.25\n{lines}"
         )
+    }
+
+    #[test]
+    fn only_a_single_pair_of_verified_empty_server_views_enables_arguments() {
+        let check = |line: &str| parse(&answer(line), 0, folder());
+        assert!(!check("").unwrap().empty_server_arguments);
+        let views = "server-arguments\t0\t0\n";
+        assert!(check(views).unwrap().empty_server_arguments);
+        for bad in [
+            "server-arguments\t0",
+            "server-arguments\t0\t1",
+            "server-arguments\t2\t0",
+            "server-arguments\t0\t0\t0",
+            &views.repeat(2),
+        ] {
+            assert!(check(bad).is_err(), "{bad}");
+        }
     }
 
     /// Review round 3, B4: every field is escaped, so a carriage return in a version and a
@@ -695,7 +719,9 @@ pub(crate) mod tests {
             "aa",
             r#"{"schemaVersion":1,"id":"aa","version":"1"}"#,
         );
-        let selection = select(&[jar], "SERVER").unwrap();
+        let selection = select(std::slice::from_ref(&jar), "SERVER").unwrap();
+        assert!(selection.empty_server_arguments);
+        assert!(!select(&[jar], "CLIENT").unwrap().empty_server_arguments);
         assert!(
             selection
                 .builtins

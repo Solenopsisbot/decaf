@@ -191,14 +191,18 @@ final class LaunchAccess {
         if (callback(owner, enclosing, false) && ordinary(original(enclosing))) opened.add(owner);
     }
 
+    private static boolean callbackShape(ClassModel model, boolean alreadyPublic) {
+        return model != null && model.flags().flagsMask() == (ACC_ABSTRACT | ACC_INTERFACE | (alreadyPublic ? ACC_PUBLIC : 0))
+                && model.interfaces().isEmpty() && model.fields().isEmpty()
+                && model.findAttribute(Attributes.permittedSubclasses()).isEmpty()
+                && model.methods().size() == 1
+                && model.methods().getFirst().flags().flagsMask() == (ACC_PUBLIC | ACC_ABSTRACT)
+                && !DecafNames.descriptorNamesDecaf(model.methods().getFirst().methodType().stringValue());
+    }
+
     private boolean callback(String owner, String enclosing, boolean alreadyPublic) throws IOException {
         ClassModel model = original(owner);
-        if (model == null || model.flags().flagsMask() != (ACC_ABSTRACT | ACC_INTERFACE | (alreadyPublic ? ACC_PUBLIC : 0))
-                || !model.interfaces().isEmpty() || !model.fields().isEmpty()
-                || model.findAttribute(Attributes.permittedSubclasses()).isPresent()
-                || model.methods().size() != 1
-                || model.methods().getFirst().flags().flagsMask() != (ACC_PUBLIC | ACC_ABSTRACT)
-                || DecafNames.descriptorNamesDecaf(model.methods().getFirst().methodType().stringValue())) return false;
+        if (!callbackShape(model, alreadyPublic)) return false;
         ClassModel outer = original(enclosing);
         return outer != null && member(model, owner, enclosing) && member(outer, owner, enclosing);
     }
@@ -240,11 +244,42 @@ final class LaunchAccess {
         return false;
     }
 
+    private static final Method FLAG_CONSTRUCTOR = new Method("<init>", "(Z)V");
+
+    /**
+     * A protected boolean constructor on a concrete shim such as SimpleParticleType.
+     * ordinary() already checked both markers. Require a matching routed constructor
+     * on the abstract base, no library or default methods and no change to the base.
+     * The generated leaf constructor retains its own route and receiver.
+     */
+    private boolean flagConstructor(ClassModel model, int flags) throws IOException {
+        if (flags != ACC_PROTECTED || (model.flags().flagsMask() & ACC_ABSTRACT) != 0) return false;
+        String parent = model.superclass().orElseThrow().asInternalName();
+        if (!parent.startsWith("net/minecraft/") || parent.indexOf('$') >= 0) return false;
+        ClassModel base = original(parent);
+        if (base == null || (base.flags().flagsMask() & (ACC_PUBLIC | ACC_ABSTRACT)) != (ACC_PUBLIC | ACC_ABSTRACT)
+                || !base.superclass().orElseThrow().asInternalName().equals("java/lang/Object")
+                || base.findAttribute(Attributes.permittedSubclasses()).isPresent()
+                || !base.interfaces().isEmpty()) return false;
+        for (var entry : model.interfaces()) {
+            String name = entry.asInternalName();
+            if (!name.startsWith("net/minecraft/") || !safeName(name)
+                    || !callbackShape(original(name), true)) return false;
+        }
+        for (var method : base.methods()) {
+            if (method.flags().flagsMask() == ACC_PROTECTED && method.methodName().equalsString("<init>")
+                    && method.methodType().equalsString(FLAG_CONSTRUCTOR.descriptor()))
+                return routed(parent, FLAG_CONSTRUCTOR, method);
+        }
+        return false;
+    }
+
     private void inspectMethods(String owner, Map<Method, Integer> permissions) throws IOException {
         if (owner.indexOf('$') >= 0) return;
         String nested = "L" + owner + "$";
-        if (permissions.entrySet().stream().noneMatch(e -> (e.getValue() & Tweaks.EXTENDABLE) != 0
-                || e.getKey().descriptor().contains(nested))) return;
+        if (!permissions.containsKey(FLAG_CONSTRUCTOR)
+                && permissions.entrySet().stream().noneMatch(e -> (e.getValue() & Tweaks.EXTENDABLE) != 0
+                        || e.getKey().descriptor().contains(nested))) return;
         ClassModel model = original(owner);
         if (!ordinary(model)) return;
         for (var method : model.methods()) {
@@ -255,11 +290,10 @@ final class LaunchAccess {
             int result;
             boolean constructor = key.name().equals("<init>");
             if (constructor || (flags & ACC_STATIC) != 0) {
-                // An explicit accessible grant on a callback-taking factory or
-                // constructor. A constructor must have the generated marker prologue
-                // and no external superclass or nontrivial inherited state.
-                if (access != Tweaks.ACCESSIBLE || (flags & ACC_PUBLIC) != 0
-                        || constructor && !model.superclass().orElseThrow().asInternalName().equals("java/lang/Object")
+                if (access != Tweaks.ACCESSIBLE || (flags & ACC_PUBLIC) != 0) continue;
+                if (key.equals(FLAG_CONSTRUCTOR)) {
+                    if (!flagConstructor(model, flags)) continue;
+                } else if (constructor && !model.superclass().orElseThrow().asInternalName().equals("java/lang/Object")
                         || !takesCallback(owner, method, constructor)) continue;
                 result = makePublic(flags);
             } else {

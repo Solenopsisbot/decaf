@@ -21,6 +21,7 @@ import java.lang.invoke.StringConcatException;
 import java.lang.invoke.StringConcatFactory;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -63,7 +64,9 @@ import java.util.Set;
  *       refuses at return, as before.
  * </ul>
  *
- * <p>An object is allocated without a constructor ({@code Unsafe.allocateInstance}), so no
+ * <p>The special counted {@code StructureSettings.CODEC} plan calls the real parent
+ * {@code MapCodec} constructor and inherits the verified final {@code forGetter}.
+ * Otherwise an object is allocated without a constructor ({@code Unsafe.allocateInstance}), so no
  * shim constructor route runs and nothing is counted again. A JDK or library class that is
  * not a shim must be stateless and fully overridable: otherwise its own code would run on an
  * object no constructor initialized, which is a guess.
@@ -84,6 +87,9 @@ public final class Placeholders {
     private static final String PACKAGE = "decaf.rt.placeholder.";
     /** The producing call's interpreter key ({@code ["owner","name","descriptor"]}). */
     private static final String KEY = "$decaf$key";
+    private static final String MAPPING = "$decaf$mapping";
+    private static final String MAP_SIG = "(Ljava/util/function/Function;Ljava/util/function/Function;)"
+            + "Lcom/mojang/serialization/Codec;";
     /** The producing call as {@code owner#name descriptor}, for the refusal text. */
     private static final String CALL = "$decaf$call";
     private static final ClassDesc SELF = ClassDesc.of("decaf.rt.Placeholders");
@@ -153,6 +159,66 @@ public final class Placeholders {
             return null;
         }
         return make(declared, key, call, shim);
+    }
+
+    /**
+     * Only the pinned static StructureSettings.CODEC route calls this, after counting,
+     * outside the bridge lock. Ordinary MapCodec answers still refuse at return.
+     * This placeholder runs the parent constructor, so CompressorHolder initializes
+     * its private cache. The sole non-Object final method, MapCodec.forGetter,
+     * simply calls RecordCodecBuilder.of(getter, this). DFU captures the references
+     * without touching the getter, keys, codec name, cache or data.
+     */
+    private static Object makeStructureSettings(String key, String call) {
+        try {
+            Constructor<?> ctor = StructureSettingsPlan.CTOR;
+            if (ctor == null) return null;
+            Object placeholder = ctor.newInstance();
+            Field[] fields = FIELDS.get(ctor.getDeclaringClass());
+            fields[0].set(placeholder, key);
+            fields[1].set(placeholder, call);
+            return placeholder;
+        } catch (Throwable unavailable) {
+            return null;
+        }
+    }
+
+    /** The class is reusable. Only Rust holds a per-session reference to the object. */
+    private static final class StructureSettingsPlan {
+        static final Constructor<?> CTOR = constructor();
+
+        private static Constructor<?> constructor() {
+            try {
+                String pkg = "com.mojang.serialization.";
+                ClassLoader parent = Placeholders.class.getClassLoader();
+                Class<?> type = Class.forName(pkg + "MapCodec", false, parent);
+                if (!Carriers.pinnedClass(type,
+                                "13f446155fd0a5bbf2367c85a3997062ebb57dacf30a71a5c8e5d94077d21b05")
+                        || !Carriers.pinnedClass(Class.forName(pkg + "CompressorHolder", false, parent),
+                                "38b4d2ec1e28f6c6ef6ac2324d8eba3533e796949dfbeeb37b8d3c549bee433d")
+                        || !Carriers.pinnedClass(Class.forName(pkg + "Compressable", false, parent),
+                                "e6610e0efb52679706aa580151fda5445a71c6e4b467db3d72c400bb0bce561e")
+                        || !Carriers.pinnedClass(Class.forName(pkg + "MapDecoder", false, parent),
+                                "2f4f5da1623c7d2280cae804738354f1a5365f71a836a98cd3475b0c58e929c4")
+                        || !Carriers.pinnedClass(Class.forName(pkg + "MapEncoder", false, parent),
+                                "2054a55a26e3c83e3fdf3e64e199e52d11cf10843aca98c2a2c11e5024ada75c")
+                        || !Carriers.pinnedClass(Class.forName(pkg + "codecs.RecordCodecBuilder", false, parent),
+                                "2e9444a76586d507872d354f6e00f6c4bde6d897ca4e8d5d2cd73928d9978ed8")) {
+                    return null;
+                }
+                Method getter = type.getDeclaredMethod("forGetter", java.util.function.Function.class);
+                if (!Modifier.isFinal(getter.getModifiers()) || !Modifier.isPublic(getter.getModifiers())
+                        || !descriptor(getter).equals("(Ljava/util/function/Function;)"
+                                + "Lcom/mojang/serialization/codecs/RecordCodecBuilder;")) {
+                    return null;
+                }
+                Constructor<?> ctor = generate(type, false, getter).getDeclaredConstructor();
+                ctor.setAccessible(true);
+                return ctor;
+            } catch (Throwable unavailable) {
+                return null;
+            }
+        }
     }
 
     private static Object make(Class<?> declared, String key, String call, boolean shim) {
@@ -294,10 +360,53 @@ public final class Placeholders {
 
     // ---- using one ------------------------------------------------------------------------
 
-    /** The guard in the three deferred DFU wrapper constructors. All other
-     * placeholders, including other Codec values, keep their original refusal. */
-    public static void checkCodecField(Object self, String site) {
-        if (!DfuCodecs.admittedCodecField(self)) throw used(self, site);
+    // A counted mapping is a fresh placeholder. Keep the actual parent captures
+    // alive exactly as long as that object, without adding it to the static field table.
+    private record Mapping(Object result, Object source, Object encoder, Object decoder) {}
+
+    private static boolean mapped(Object self, Object data) {
+        return data instanceof Mapping m && m.result() == self
+                && DfuCodecs.admittedCodecField(m.source(), true);
+    }
+
+    public static void checkCodecField(Object self, Object data, String site) {
+        if (!DfuCodecs.admittedCodecField(self, false) && !mapped(self, data)) throw used(self, site);
+    }
+
+    /** Only the derived mapping may use optionalFieldOf(String, default). */
+    public static void checkMappedOptional(Object self, Object data, Object fallback, String site) {
+        if (!mapped(self, data)) throw used(self, site);
+        if (isPlaceholder(fallback)) throw used(fallback, site);
+    }
+
+    public static void checkMappingSource(Object self, Object to, Object from, String site) {
+        if (!DfuCodecs.admittedCodecField(self, true) || to == null || from == null) throw used(self, site);
+        if (isPlaceholder(to)) throw used(to, site);
+        if (isPlaceholder(from)) throw used(from, site);
+    }
+
+    /**
+     * Codec.xmap and flatXmap wrap the functions and then build an eager
+     * string from the receiver. That string is unknown. Count this call as
+     * well as the original static field and return its own #705 result.
+     */
+    public static Object countedMapping(Object self, String name, Object encoder, Object decoder) {
+        String owner = "com/mojang/serialization/Codec";
+        if (!DfuCodecs.admittedCodecField(self, true)
+                || !(name.equals("xmap") || name.equals("flatXmap"))) {
+            throw used(self, owner + "#" + name + MAP_SIG);
+        }
+        decaf.rt.sandbox.Boundary.countTrusted(owner, name, MAP_SIG);
+        try {
+            Class<?> codec = Class.forName(owner.replace('/', '.'), false, Placeholders.class.getClassLoader());
+            Object result = forCall(codec, owner, name, MAP_SIG);
+            Field data = result.getClass().getDeclaredField(MAPPING);
+            data.setAccessible(true);
+            data.set(result, new Mapping(result, self, encoder, decoder));
+            return result;
+        } catch (ReflectiveOperationException | LinkageError unavailable) {
+            throw used(self, owner + "#" + name + MAP_SIG);
+        }
     }
 
     /**
@@ -594,7 +703,7 @@ public final class Placeholders {
                 // A final concrete shim (check allowed no other final type): itself.
                 return new Plan(type, null, null, null);
             }
-            Class<?> carrier = generate(type, shim);
+            Class<?> carrier = generate(type, shim, null);
             Field[] fields = FIELDS.get(carrier);
             if (fields == null) return new Plan(null, null, null, "generated class has no fields");
             return new Plan(carrier, fields[0], fields[1], null);
@@ -645,13 +754,21 @@ public final class Placeholders {
      * code would run). So is a package-private one, which no class in another package can
      * override; an abstract one of either kind leaves nothing to implement it with.
      */
-    private static Map<String, Method> overridable(Class<?> type, boolean shim) throws Unsupported {
+    private static Map<String, Method> overridable(Class<?> type, boolean shim, Method getter)
+            throws Unsupported {
         var out = new LinkedHashMap<String, Method>();
         var finals = new HashSet<String>();
         // The class chain first, nearest first, so a final declaration blocks the methods it
         // implements; an interface's type starts at Object.
         for (Class<?> c = type.isInterface() ? Object.class : type; c != null; c = c.getSuperclass()) {
-            for (Method method : c.getDeclaredMethods()) consider(c, method, shim, out, finals);
+            for (Method method : c.getDeclaredMethods()) {
+                if (method.equals(getter)) {
+                    // Only the audited final MapCodec.forGetter, never an ordinary plan.
+                    finals.add(method.getName() + descriptor(method));
+                } else {
+                    consider(c, method, shim, out, finals);
+                }
+            }
         }
         for (Class<?> i : interfaces(type)) {
             for (Method method : i.getDeclaredMethods()) consider(i, method, shim, out, finals);
@@ -704,22 +821,65 @@ public final class Placeholders {
         return type.getName().replace('.', '/');
     }
 
+    /** Two verified DFU mapping signatures, and the default-valued optional field on their result. */
+    private static boolean writeCountedMapping(java.lang.classfile.ClassBuilder cb,
+            ClassDesc declared, ClassDesc carrier, String method, String descriptor, String site) {
+        int flags = ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC;
+        MethodTypeDesc guard = MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_void,
+                CD_Object, CD_Object, CD_Object, CD_String);
+        MethodTypeDesc signature = MethodTypeDesc.ofDescriptor(descriptor);
+        if (method.equals("optionalFieldOf") && descriptor.equals(
+                "(Ljava/lang/String;Ljava/lang/Object;)Lcom/mojang/serialization/MapCodec;")) {
+            cb.withMethodBody(method, signature, flags, code -> {
+                code.aload(0).aload(0).getfield(carrier, MAPPING, CD_Object).aload(2).ldc(site)
+                        .invokestatic(SELF, "checkMappedOptional", guard);
+                code.aload(0).aload(1).aload(2).invokespecial(declared, method, signature, true).areturn();
+            });
+            return true;
+        }
+        boolean flat = method.equals("flatXmap");
+        if (!descriptor.equals(MAP_SIG) || !(flat || method.equals("xmap"))) return false;
+        MethodTypeDesc encoder = MethodTypeDesc.ofDescriptor(
+                "(Ljava/util/function/Function;)Lcom/mojang/serialization/Encoder;");
+        MethodTypeDesc decoder = MethodTypeDesc.ofDescriptor(
+                "(Ljava/util/function/Function;)Lcom/mojang/serialization/Decoder;");
+        cb.withMethodBody(method, signature, flags, code -> {
+            code.aload(0).aload(1).aload(2).ldc(site).invokestatic(SELF, "checkMappingSource", guard);
+            // DFU 10.0.21 Codec.xmap/flatXmap, bci 0..13. Resolve each inherited
+            // default via the direct superinterface and keep the order of captures.
+            code.aload(0).ldc(method);
+            code.aload(0).aload(2).invokespecial(declared, flat ? "flatComap" : "comap", encoder, true);
+            code.aload(0).aload(1).invokespecial(declared, flat ? "flatMap" : "map", decoder, true);
+            code.invokestatic(SELF, "countedMapping", MethodTypeDesc.of(
+                    CD_Object, CD_Object, CD_String, CD_Object, CD_Object)).checkcast(declared).areturn();
+        });
+        return true;
+    }
+
     /** Generate and define the placeholder class for {@code type}. */
-    private static Class<?> generate(Class<?> type, boolean shim) throws Unsupported {
-        Map<String, Method> methods = overridable(type, shim);
+    private static Class<?> generate(Class<?> type, boolean shim, Method getter) throws Unsupported {
+        Map<String, Method> methods = overridable(type, shim, getter);
         String name = PACKAGE + type.getName() + "$$Placeholder";
         ClassDesc declared = ClassDesc.of(type.getName());
         boolean codec = !shim && type.getName().equals("com.mojang.serialization.Codec")
                 && DfuCodecs.pinnedRegistrationDefaults(type);
-        byte[] bytes = ClassFile.of().build(ClassDesc.of(name), cb -> {
+        boolean mapping = codec && DfuCodecs.pinnedMappingDefaults();
+        ClassDesc carrier = ClassDesc.of(name);
+        byte[] bytes = ClassFile.of().build(carrier, cb -> {
             cb.withFlags(ACC_PUBLIC | ACC_FINAL | ACC_SUPER | ACC_SYNTHETIC);
             if (type.isInterface()) {
                 cb.withSuperclass(CD_Object).withInterfaceSymbols(declared, MARKER);
             } else {
                 cb.withSuperclass(declared).withInterfaceSymbols(MARKER);
             }
+            if (getter != null) {
+                MethodTypeDesc init = MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_void);
+                cb.withMethodBody("<init>", init, ACC_PRIVATE | ACC_SYNTHETIC, code ->
+                        code.aload(0).invokespecial(declared, "<init>", init).return_());
+            }
             cb.withField(KEY, CD_String, ACC_PRIVATE | ACC_SYNTHETIC);
             cb.withField(CALL, CD_String, ACC_PRIVATE | ACC_SYNTHETIC);
+            if (codec) cb.withField(MAPPING, CD_Object, ACC_PRIVATE | ACC_SYNTHETIC);
             for (Method method : methods.values()) {
                 String descriptor = descriptor(method);
                 String site = internal(method.getDeclaringClass()) + "#" + method.getName() + descriptor;
@@ -729,12 +889,17 @@ public final class Placeholders {
                     MethodTypeDesc signature = MethodTypeDesc.ofDescriptor(descriptor);
                     cb.withMethodBody(method.getName(), signature,
                             ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC, code -> {
-                                code.aload(0).ldc(site).invokestatic(SELF, "checkCodecField",
-                                        MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_void, CD_Object, CD_String));
+                                code.aload(0).aload(0).getfield(carrier, MAPPING, CD_Object).ldc(site)
+                                        .invokestatic(SELF, "checkCodecField", MethodTypeDesc.of(
+                                                java.lang.constant.ConstantDescs.CD_void, CD_Object, CD_Object, CD_String));
                                 code.aload(0);
                                 if (signature.parameterCount() == 1) code.aload(1);
                                 code.invokespecial(declared, method.getName(), signature, true).areturn();
                             });
+                    continue;
+                }
+                if (mapping && method.getDeclaringClass() == type && method.isDefault() && !method.isBridge()
+                        && writeCountedMapping(cb, declared, carrier, method.getName(), descriptor, site)) {
                     continue;
                 }
                 cb.withMethodBody(method.getName(), MethodTypeDesc.ofDescriptor(descriptor),

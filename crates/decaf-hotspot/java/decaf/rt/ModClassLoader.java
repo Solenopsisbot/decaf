@@ -87,6 +87,8 @@ public class ModClassLoader extends URLClassLoader {
     /** Shim enum constants: {@code owner.name}; real fields, never rewritten. */
     private final Set<String> enumConstants = new HashSet<>();
     private final ShimFields fullFields;
+    protected static final String FABRIC_26_3 =
+            "c7d02f8d9c00c8cf17c54e7efd5bc67dc18f331bb140c76a0ae6fe20b8ec44cd";
     private final boolean ruleSurface;
     // Keep the launch's immutable owner index with its loader. A later plan can reuse a
     // binary name or even the same jar path under different surviving roots.
@@ -114,7 +116,10 @@ public class ModClassLoader extends URLClassLoader {
     private final ClassFile rewriteClassFile = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(type -> {
         if (type.isClassOrInterface()) {
             String descriptor = type.descriptorString();
-            inputs.depend(descriptor.substring(1, descriptor.length() - 1));
+            String owner = descriptor.substring(1, descriptor.length() - 1);
+            inputs.depend(owner);
+            // Do not let defaultResolver rediscover a side-exclusive shim through the parent.
+            if (absentOnSide(owner)) return ClassHierarchyResolver.ClassHierarchyInfo.ofClass(CD_Object);
         }
         ClassHierarchyResolver.ClassHierarchyInfo info = hierarchyCache.get(type);
         if (info == null) {
@@ -215,7 +220,7 @@ public class ModClassLoader extends URLClassLoader {
         // Preserve ordinary calls (including the existing counted tweaker
         // plan) on all other surfaces. The header alone never authorizes a
         // call. Rust verifies the full table, Java checks the actual shims.
-        ruleSurface = "c7d02f8d9c00c8cf17c54e7efd5bc67dc18f331bb140c76a0ae6fe20b8ec44cd".equals(shimDigest);
+        ruleSurface = FABRIC_26_3.equals(shimDigest);
         if (shimDigest != null) {
             var shimIndex = ShimFields.index(parent, shimDigest);
             shims = null;
@@ -347,6 +352,15 @@ public class ModClassLoader extends URLClassLoader {
         return false;
     }
 
+    /** A binary or internal name proven absent on this side, even if the parent has a combined shim. */
+    protected boolean absentOnSide(String name) {
+        return false;
+    }
+
+    protected final boolean hasSurface(String digest) {
+        return fullFields != null && fullFields.hasSurface(digest);
+    }
+
     /** Binary names this loader was asked for and no path supplies, in lookup order. */
     private final List<String> missing = new ArrayList<>();
 
@@ -363,6 +377,7 @@ public class ModClassLoader extends URLClassLoader {
         int phase = Scale.MISSING;
         Scale.begin();
         try {
+            if (absentOnSide(name)) throw new ClassNotFoundException(name);
             Class<?> type = super.loadClass(name, resolve);
             phase = type.getClassLoader() == this ? Scale.LOOKUP : Scale.PARENT;
             return type;
@@ -757,6 +772,7 @@ public class ModClassLoader extends URLClassLoader {
         ClassFile cf = bumpVersion
                 ? rewriteClassFile.withOptions(ClassFile.StackMapsOption.GENERATE_STACK_MAPS)
                 : rewriteClassFile;
+        var libraries = localLibraryPlans(cm, methods);
         Rewrite.Pass sandboxPass = sandbox.forClass(cm);
         byte[] out;
         try {
@@ -775,6 +791,7 @@ public class ModClassLoader extends URLClassLoader {
                                 needsCustomRewrite(e) || tweakPlan(cls, e) != null
                                 || e instanceof InvokeInstruction i && fullFields != null
                                         && fullFields.routedOwner(i) != null);
+                        var replacements = libraries.isEmpty() ? null : libraries.get(methodKey(mm));
                         int[] offset = {0};
                         clb.transformMethod(mm, (mb, me) -> {
                             if (me instanceof CodeModel code) {
@@ -785,6 +802,13 @@ public class ModClassLoader extends URLClassLoader {
                                         int siteOffset = offset[0];
                                         if (coe instanceof Instruction ins) {
                                             offset[0] = advanceOffset(siteOffset, ins);
+                                            if (replacements != null) {
+                                                var replacement = replacements.get(siteOffset);
+                                                if (replacement != null) {
+                                                    replacement.accept(cob);
+                                                    return;
+                                                }
+                                            }
                                         }
                                         if (callerScan && siteOffset == 3 && coe instanceof InvokeInstruction) {
                                             InitializerCaller.guard(cob);
@@ -844,6 +868,42 @@ public class ModClassLoader extends URLClassLoader {
 
     private static final String LOADER_IMPL = "net/fabricmc/loader/impl/FabricLoaderImpl";
     private static final String LOADER_API = "net/fabricmc/loader/api/FabricLoader";
+    private static final String WORLD_VERSION = "net/minecraft/WorldVersion";
+    private static final String PACK_TYPE = "net/minecraft/server/packs/PackType";
+    private static final String PACK_FORMAT = "net/minecraft/server/packs/metadata/pack/PackFormat";
+    private static final String PACK_VERSION_DESC = "(L" + PACK_TYPE + ";)L" + PACK_FORMAT + ";";
+
+    /**
+     * The SDK establishes the two integer components but not whether the game's PackFormat
+     * references are shared. Keep the producer and its sole consumer together only when
+     * adjacent, including no intervening label. The original calls go through the normal
+     * rewrite on the fallback branch, preserving virtual dispatch and original site offsets.
+     */
+    private static void packComponent(CodeBuilder code, InvokeInstruction producer,
+            InvokeInstruction consumer, CodeTransform next) {
+        var original = code.newLabel();
+        var miss = code.newLabel();
+        var done = code.newLabel();
+        var carriers = ClassDesc.of("decaf.rt.Carriers");
+        // Keep both owners' load checks in the mod loader before counting the two calls.
+        // A throwing mod override or a null receiver must not resolve the consumer early.
+        code.dup2().ldc(producer.owner().asSymbol())
+                .invokestatic(carriers, "isPackVersionReceiver",
+                        MethodTypeDesc.of(CD_boolean, CD_Object, CD_Object, CD_Class))
+                .ifeq(original)
+                .dup2().ldc(consumer.owner().asSymbol());
+        if (consumer.name().equalsString("minor")) code.iconst_1();
+        else code.iconst_0();
+        code.invokestatic(carriers, "packFormatComponent",
+                        MethodTypeDesc.of(CD_int, CD_Object, CD_Object, CD_Class, CD_boolean))
+                .dup().iflt(miss)
+                .dup_x2().pop().pop2().goto_(done)
+                .labelBinding(miss).pop()
+                .labelBinding(original);
+        next.accept(code, producer);
+        next.accept(code, consumer);
+        code.labelBinding(done);
+    }
 
     private static final DirectMethodHandleDesc RULE_LITERAL_SITE = MethodHandleDesc.ofMethod(
             DirectMethodHandleDesc.Kind.STATIC, ClassDesc.of("decaf.rt.Carriers"), "literalRuleSite",
@@ -892,6 +952,7 @@ public class ModClassLoader extends URLClassLoader {
         if (fullFields == null || !hasFabricLoader() || cm.majorVersion() < ClassFile.JAVA_8_VERSION) return next;
         return new CodeTransform() {
             FieldInstruction pending;
+            InvokeInstruction version;
             int integers;
             boolean bool;
             boolean metadata;
@@ -905,6 +966,19 @@ public class ModClassLoader extends URLClassLoader {
 
             @Override
             public void accept(CodeBuilder code, CodeElement element) {
+                if (version != null) {
+                    var producer = version;
+                    version = null;
+                    if (element instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEVIRTUAL
+                            && !call.isInterface() && call.owner().asInternalName().equals(PACK_FORMAT)
+                            && (call.name().equalsString("major") || call.name().equalsString("minor"))
+                            && call.type().equalsString("()I") && !sandbox.needs(call)
+                            && !needsCustomRewrite(call) && tweakPlan(caller, call) == null) {
+                        packComponent(code, producer, call, next);
+                        return;
+                    }
+                    next.accept(code, producer);
+                }
                 if (pending != null) {
                     var field = pending;
                     pending = null;
@@ -942,7 +1016,14 @@ public class ModClassLoader extends URLClassLoader {
                     integers = 0;
                     bool = false;
                 }
-                if (element instanceof FieldInstruction f && f.opcode() == Opcode.GETSTATIC
+                if (element instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEINTERFACE
+                        && call.isInterface() && call.name().equalsString("packVersion")
+                        && call.owner().asInternalName().equals(WORLD_VERSION)
+                        && call.type().equalsString(PACK_VERSION_DESC)
+                        && isShim(WORLD_VERSION) && isShim(PACK_TYPE) && isShim(PACK_FORMAT)
+                        && !sandbox.needs(call) && !needsCustomRewrite(call) && tweakPlan(caller, call) == null) {
+                    version = call;
+                } else if (element instanceof FieldInstruction f && f.opcode() == Opcode.GETSTATIC
                         && f.name().equalsString("INSTANCE") && f.owner().asInternalName().equals(LOADER_IMPL)
                         && f.type().equalsString("L" + LOADER_IMPL + ";")
                         && isShim(LOADER_IMPL) && isShim(LOADER_API) && rewritesField(f)
@@ -956,8 +1037,22 @@ public class ModClassLoader extends URLClassLoader {
             @Override
             public void atEnd(CodeBuilder code) {
                 if (pending != null) next.accept(code, pending);
+                if (version != null) next.accept(code, version);
             }
         };
+    }
+
+    /** Whole-method proofs on the woven class, indexed by original bytecode offset. */
+    protected Map<String, Map<Integer, java.util.function.Consumer<CodeBuilder>>> localLibraryPlans(
+            ClassModel model, Set<String> rewritten) {
+        return Map.of();
+    }
+
+    /** Record even negative lookups as dependencies before replacing a library operation. */
+    protected final boolean unprovided(String owner) {
+        inputs.depend(owner);
+        return !inputs.keptTarget(owner) && !isShim(owner)
+                && findLoadedClass(owner.replace('/', '.')) == null && getResource(owner + ".class") == null;
     }
 
     /** Subclass hook for loader-specific instructions rewritten in {@link #rewrite}. */
@@ -1209,7 +1304,7 @@ public class ModClassLoader extends URLClassLoader {
      * through its generated accessor ({@link ShimFields#resolve}) is planned the same way: the
      * accessor has the field's own access flags, so it fails where the field would.
      */
-    private decaf.rt.sandbox.TweakSites.Plan tweakPlan(String caller, CodeElement e) {
+    protected final decaf.rt.sandbox.TweakSites.Plan tweakPlan(String caller, CodeElement e) {
         return tweaks.mayPlan(e) ? tweaks.plan(caller, e) : null;
     }
 
@@ -1307,7 +1402,8 @@ public class ModClassLoader extends URLClassLoader {
             args.add(sandboxPass.lambda(idi, args));
             args.add(source);
             args.add(siteOffset);
-            args.add(idi.bootstrapMethod().methodName().equals("altMetafactory") ? "alt" : "meta");
+            args.add(idi.bootstrapMethod().methodName().equals("altMetafactory") ? "alt"
+                    : sandboxPass.lambdaKind(idi));
             cob.invokedynamic(DynamicCallSiteDesc.of(LAMBDAS, idi.name().stringValue(), idi.typeSymbol(),
                     args.toArray(ConstantDesc[]::new)));
             return;

@@ -145,6 +145,43 @@ final class FabricClassLoader extends ModClassLoader {
     private final int pluginStart;
     /** H7: the real Mixin weave for this mod set, or null when the Mixin libraries are absent. */
     final Weaving weaving;
+    final boolean emptyServerArguments;
+    private final long optionsSession;
+
+    // fdcd7c055 combines both 26.3 distributions. The dedicated server has no client
+    // application class (see docs/hotspot/shims.md). Scope the negative lookup to
+    // that exact indexed parent shim and retain normal selection if a mod supplies it.
+    private static final String CLIENT_APP = "net/minecraft/client/Minecraft";
+    private static final String CLIENT_RESOURCE = CLIENT_APP + ".class";
+    private final boolean clientAppAbsent;
+
+    // Pin the parent-first definitions as well as the bridge's facts and routes.
+    // Hash only these fixed, local shim resources, without initializing a class.
+    static boolean pinnedServerShims() {
+        return pinnedShim(CLIENT_RESOURCE,
+                        "f8621660df8c91611e773125baf7b0c6c4abd62a949829bebf9aba375c2d4129")
+                && pinnedShim("net/fabricmc/loader/api/FabricLoader.class",
+                        "35eeddbd5736e4524158f05947229ab5c4c6b44198cefbb7537ba0059b6c54a0")
+                && pinnedShim("net/fabricmc/loader/FabricLoader.class",
+                        "0e459e4ce26dab96e7dc51aa1d395f2be7aa1a650670d5d15953d6feb101f03e");
+    }
+
+    private static boolean pinnedShim(String path, String sha256) {
+        URL url = FabricClassLoader.class.getClassLoader().getResource(path);
+        if (url == null || !(url.getProtocol().equals("file") || url.toExternalForm().startsWith("jar:file:"))) {
+            return false;
+        }
+        try (var in = decaf.rt.sandbox.ClassInputs.open(url)) {
+            return decaf.rt.sandbox.AsyncFiles.digest(in.readAllBytes()).equals(sha256);
+        } catch (IOException unavailable) {
+            return false;
+        }
+    }
+
+    @Override
+    protected boolean absentOnSide(String name) {
+        return clientAppAbsent && (name.equals(CLIENT_APP) || name.equals("net.minecraft.client.Minecraft"));
+    }
 
     /**
      * Realpack-r22: the rewrite cache's context with the pack's class-tweaker table
@@ -169,19 +206,33 @@ final class FabricClassLoader extends ModClassLoader {
      *     weaveCounted, pluginCounted.
      */
     FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted, String[] weaveRefused,
-            String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows, String configKey) throws IOException {
+            String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows, String configKey,
+            boolean pinnedServer, boolean emptyServerArguments) throws IOException {
         this(jars, facts, refused, counted, weaveRefused, weaveCounted, pluginCounted, side, mixinRows,
-                configKey, Tweaks.read(jars, facts));
+                configKey, pinnedServer, emptyServerArguments, Tweaks.read(jars, facts));
     }
 
     private FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted,
             String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side,
-            String[] mixinRows, String configKey, Tweaks.Table table) throws IOException {
+            String[] mixinRows, String configKey, boolean pinnedServer, boolean emptyServerArguments,
+            Tweaks.Table table) throws IOException {
+        // The five guards can change independently of class resources and the tweak table.
+        // A newly guarded package needs the original load and its normal guard accounting.
+        String[][] lists = {refused, counted, weaveRefused, weaveCounted, pluginCounted};
+        boolean localOptions = emptyServerArguments && ServerOptions.unguarded(lists, table);
         // Use this loader's immutable snapshot for both the plan and the rewrite cache.
         super(jars, facts, FabricClassLoader.class.getClassLoader(),
                 tweakContext(Weaving.context(side, mixinRows), table.digest())
+                        + "\nside\n" + side // Weaving.context is empty for launches without Mixin.
+                        + (pinnedServer ? "\npinned-server" : "")
+                        + (emptyServerArguments ? "\nempty-server-arguments" : "")
+                        + (localOptions ? "\nlocal-server-options" : "")
                         + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table);
-        String[][] lists = {refused, counted, weaveRefused, weaveCounted, pluginCounted};
+        boolean release = pinnedServer && "SERVER".equals(side) && hasSurface(FABRIC_26_3);
+        this.emptyServerArguments = release && emptyServerArguments && isShim("net/fabricmc/loader/api/FabricLoader");
+        clientAppAbsent = release
+                && isShim(CLIENT_APP) && findResource(CLIENT_RESOURCE) == null;
+        optionsSession = this.emptyServerArguments && localOptions ? decaf.rt.Bridge.serverOptionSession() : 0;
         int total = 0;
         for (String[] list : lists) total += list.length;
         counts = new AtomicIntegerArray(total);
@@ -217,6 +268,7 @@ final class FabricClassLoader extends ModClassLoader {
 
     /** H7: where this loader takes a class from, as {@link #loadClass} decides it. */
     private int owner(String name) {
+        if (absentOnSide(name)) return Weaving.ABSENT;
         String path = name.replace('.', '/') + ".class";
         if (!parentFirst(name) && findResource(path) != null) return Weaving.MOD;
         if (getParent().getResource(path) != null) return Weaving.PARENT;
@@ -341,6 +393,35 @@ final class FabricClassLoader extends ModClassLoader {
                 : call.opcode() == Opcode.INVOKEVIRTUAL && owner.equals("net/fabricmc/loader/FabricLoader");
     }
 
+    boolean canModelOptions() {
+        return optionsSession != 0 && (weaving == null || weaving.untouchedPackage("joptsimple."))
+                && ServerOptions.absent(this::unprovided);
+    }
+
+    boolean activeOptionSession() {
+        return optionsSession != 0 && optionsSession == decaf.rt.Bridge.serverOptionSession();
+    }
+
+    @Override
+    protected Map<String, Map<Integer, java.util.function.Consumer<CodeBuilder>>> localLibraryPlans(
+            ClassModel model, Set<String> rewritten) {
+        if (optionsSession != 0 && ServerOptions.referencesParser(model) && canModelOptions()) {
+            String caller = model.thisClass().asInternalName();
+            return ServerOptions.plan(model, rewritten, element -> tweakPlan(caller, element) != null);
+        }
+        return Map.of();
+    }
+
+    private boolean launchArgumentsQuery(InvokeInstruction call) {
+        if (!emptyServerArguments || !call.name().equalsString("getLaunchArguments")
+                || !call.type().equalsString("(Z)[Ljava/lang/String;")) return false;
+        String owner = call.owner().asInternalName();
+        return call.opcode() == Opcode.INVOKEINTERFACE && call.isInterface()
+                && owner.equals("net/fabricmc/loader/api/FabricLoader")
+                || call.opcode() == Opcode.INVOKEVIRTUAL && !call.isInterface()
+                && owner.equals("net/fabricmc/loader/FabricLoader") && isShim(owner);
+    }
+
     private static final ClassDesc MOD_CONTAINER = ClassDesc.of("net.fabricmc.loader.api.ModContainer");
 
     /**
@@ -379,7 +460,8 @@ final class FabricClassLoader extends ModClassLoader {
     @Override
     protected boolean needsCustomRewrite(CodeElement element) {
         if (!(element instanceof InvokeInstruction call)) return false;
-        return entrypointQuery(call, "getEntrypoints")
+        return launchArgumentsQuery(call)
+                || entrypointQuery(call, "getEntrypoints")
                 || entrypointQuery(call, "getEntrypointContainers")
                 || invokeEntrypointsQuery(call)
                 || containerCall(call) != null;
@@ -390,7 +472,12 @@ final class FabricClassLoader extends ModClassLoader {
             Rewrite.Pass sandboxPass) {
         if (element instanceof InvokeInstruction call) {
             String container;
-            if (entrypointQuery(call, "getEntrypoints")) {
+            if (launchArgumentsQuery(call) && tweakPlan(source.substring(0, source.lastIndexOf('#')), call) == null) {
+                // Preserve symbolic owner resolution through this loader's load guards.
+                code.ldc(call.owner().asSymbol()).pop().invokestatic(ENTRYPOINTS, "getLaunchArguments",
+                        MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Z)[Ljava/lang/String;"));
+                return;
+            } else if (entrypointQuery(call, "getEntrypoints")) {
                 code.invokestatic(ENTRYPOINTS, "getEntrypoints", GET_ENTRYPOINTS_DESC);
                 return;
             } else if (entrypointQuery(call, "getEntrypointContainers")) {
@@ -417,7 +504,14 @@ final class FabricClassLoader extends ModClassLoader {
 
     // Classfile hierarchy queries must see the same bytes that loadClass defines.
     @Override
+    public java.util.Enumeration<URL> getResources(String name) throws IOException {
+        if (clientAppAbsent && name.equals(CLIENT_RESOURCE)) return java.util.Collections.emptyEnumeration();
+        return super.getResources(name);
+    }
+
+    @Override
     public URL getResource(String name) {
+        if (clientAppAbsent && name.equals(CLIENT_RESOURCE)) return null;
         if (name.endsWith(".class") && !parentFirstResource(name)) {
             URL selected = findResource(name);
             if (selected != null) return selected;

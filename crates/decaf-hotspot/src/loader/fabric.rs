@@ -97,6 +97,7 @@ pub struct Plan {
     mixin_rows: Vec<String>,
     config_key: Option<String>,
     load_late: Option<String>,
+    pub(super) empty_server_arguments: bool,
     side: &'static str,
     query_entries: Vec<String>,
     pub slots: Vec<i32>,
@@ -136,6 +137,7 @@ impl Plan {
             mixin_rows: self.mixin_rows.to_vec(),
             config_key: self.config_key.clone(),
             load_late: self.load_late.clone(),
+            empty_server_arguments: self.empty_server_arguments,
             side: self.side,
             query_entries: self.query_entries.to_vec(),
             slots: self.slots.clone(),
@@ -160,6 +162,7 @@ impl Plan {
     pub fn decisions_json(&self) -> Value {
         json!({
             "paths": self.paths.len(),
+            "resolver_empty_server_arguments": self.empty_server_arguments,
             "entries": self.entries.iter().map(|(k, e)| format!("{k} {} {:?} {:?}", e.class, e.method, e.adapter)).collect::<Vec<_>>(),
             "slots": self.slots,
             "configs": self.configs,
@@ -188,8 +191,11 @@ impl Plan {
             .as_ref()
             .map_err(Clone::clone)
             .and_then(|plan| plan.checked(&self.paths));
-        crate::bridge::try_with(|s| s.fabric_api_audit.install(audit))
-            .map_err(|e| format!("installing Fabric API audit: {e:?}"))?;
+        let pinned_facts = crate::bridge::try_with(|s| {
+            s.fabric_api_audit.install(audit);
+            self.side == "SERVER" && s.pinned_fabric_surface()
+        })
+        .map_err(|e| format!("installing Fabric API audit: {e:?}"))?;
         // Fabric leaves Log4j to Mojang's log4j2.xml on a server and the launcher's
         // client-1.21.2.xml on a client (docs/hotspot/sandbox.md, "Game logging").
         let logging = if self.side == "CLIENT" {
@@ -217,7 +223,20 @@ impl Plan {
         let side = env.new_string(self.side).map_err(|e| e.to_string())?;
         let mixin_rows = crate::jstrings(env, &self.mixin_rows)?;
         let declared = crate::jstrings(env, &self.query_entries)?;
-        // Keep the original JNI entry for unconfigured embeds and runtimes.
+        let pinned_server = pinned_facts
+            && env
+                .call_static_method(
+                    "decaf/rt/fabric/FabricClassLoader",
+                    "pinnedServerShims",
+                    "()Z",
+                    &[],
+                )
+                .and_then(|value| value.z())
+                .map_err(|_| crate::java_error(env))?;
+        self.empty_server_arguments &= pinned_server;
+        crate::bridge::try_with(|s| s.empty_server_arguments = self.empty_server_arguments)
+            .map_err(|e| format!("installing Fabric server arguments: {e:?}"))?;
+        // The side-exclusive shim lookup needs the verified pin even without config files.
         let mut args = vec![
             JValue::Object(&jars),
             JValue::Object(facts),
@@ -232,13 +251,23 @@ impl Plan {
         ];
         let digest;
         let late;
-        let suffix = if let Some(key) = &self.config_key {
+        let key = self.config_key.as_deref().or(pinned_server.then_some(""));
+        let suffix = if let Some(key) = key {
             digest = env.new_string(key).map_err(|e| e.to_string())?;
             args.push(JValue::Object(&digest));
-            if let Some(value) = &self.load_late {
-                late = env.new_string(value).map_err(|e| e.to_string())?;
+            if pinned_server || self.load_late.is_some() {
+                late = match &self.load_late {
+                    Some(value) => JObject::from(env.new_string(value).map_err(|e| e.to_string())?),
+                    None => JObject::null(),
+                };
                 args.push(JValue::Object(&late));
-                "Ljava/lang/String;Ljava/lang/String;"
+                if pinned_server {
+                    args.push(JValue::Bool(1));
+                    args.push(JValue::Bool(u8::from(self.empty_server_arguments)));
+                    "Ljava/lang/String;Ljava/lang/String;ZZ"
+                } else {
+                    "Ljava/lang/String;Ljava/lang/String;"
+                }
             } else {
                 "Ljava/lang/String;"
             }
@@ -1057,6 +1086,8 @@ fn resolve(
         jar_owner_mods.push(roots_found.into_iter().collect::<Vec<_>>().join(","));
     }
     let exact_builtins: BTreeMap<String, String> = selection.builtins.iter().cloned().collect();
+    let empty_server_arguments =
+        config.use_server_arguments && !client && loader_exact && selection.empty_server_arguments;
     drop(selection);
     drop_colliding_nested(&mut exact_jars, root_paths.len());
     steps.mark("nested");
@@ -1429,6 +1460,7 @@ fn resolve(
             mixin_rows,
             config_key: config.cache_key(),
             load_late: config.load_late.clone(),
+            empty_server_arguments,
             side: if client { "CLIENT" } else { "SERVER" },
             query_entries,
             slots,

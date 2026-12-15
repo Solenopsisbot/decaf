@@ -50,6 +50,8 @@ import java.util.zip.ZipFile;
  * {@code fail}, an exception that is not Fabric's refusal (Decaf's proxies, I/O, memory). After
  * {@code ok}:
  * <ul>
+ * <li>{@code server-arguments 0 0}: the provider's raw and sanitized server argument
+ *     arrays are both empty. Omission means unknown. No argument contents cross this boundary.
  * <li>{@code builtin ID VERSION}: a selected mod Decaf's host supplies: {@code minecraft},
  *     {@code java}, {@code fabricloader}, and a mod whose selected parents include
  *     {@code fabricloader} (its nested MixinExtras);
@@ -263,6 +265,9 @@ public final class RealResolver {
         for (int i = 0; i < roots.size(); i++) rootIndex.putIfAbsent(roots.get(i), i);
         EntryCertainChecker certainChecker = new EntryCertainChecker(candidate, cl, out.resolve("parents"));
         StringBuilder answer = new StringBuilder("ok\n");
+        if ("SERVER".equals(sideName) && emptyServerArguments(cl, arguments, envType, side)) {
+            line(answer, "server-arguments", "0", "0");
+        }
         int extracted = 0;
         for (Object c : selected) {
             String id = (String) getId.invoke(c);
@@ -301,6 +306,35 @@ public final class RealResolver {
             }
         }
         return answer.toString();
+    }
+
+    /**
+     * The standalone CLI's full server launch uses this selection's game provider.
+     * Verify both views of its actual Arguments in the isolated, pinned loader. There is
+     * no game lookup: 0.20.1's locateGame consumes fabric.gameVersion and invokes
+     * processArgumentMap, and ArgumentModCandidateFinder consumes fabric.addMods. Each
+     * is a removal on a server. Never infer an empty raw array from a sanitized one.
+     */
+    private static boolean emptyServerArguments(ClassLoader cl, Object args, Class<?> envType, Object side) {
+        try {
+            Class<?> type = args.getClass();
+            if (((String[]) type.getMethod("toArray").invoke(args)).length != 0) return false;
+            Class<?> provider = cl.loadClass("net.fabricmc.loader.impl.game.minecraft.MinecraftGameProvider");
+            Object game = provider.getConstructor().newInstance();
+            var arguments = provider.getDeclaredField("arguments");
+            if (!arguments.trySetAccessible()) return false;
+            arguments.set(game, args);
+            Method process = provider.getDeclaredMethod("processArgumentMap", type, envType);
+            if (!process.trySetAccessible()) return false;
+            process.invoke(null, args, side);
+            Method get = provider.getMethod("getLaunchArguments", boolean.class);
+            String[] raw = (String[]) get.invoke(game, false);
+            String[] safe = (String[]) get.invoke(game, true);
+            return raw != safe && raw.length == 0 && safe.length == 0;
+        } catch (ReflectiveOperationException | LinkageError unavailable) {
+            // The resolver can still select. The API query remains counted in that launch.
+            return false;
+        }
     }
 
     /** One answer line: the fields, each escaped ({@link #escape}), tab separated. */

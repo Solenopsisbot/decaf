@@ -424,6 +424,9 @@ pub(crate) fn run<'vm>(
             })
         }).map_err(|fail| format!("report session: {fail:?}"))?;
         if let Some(plan) = &fabric {
+            if plan.empty_server_arguments {
+                report["fabric_argument_source"] = json!("resolver");
+            }
             report["fabric_boot"] = fabric_boot.into();
             report["nested_entrypoints"] = json!(plan.nested_entrypoints);
             report["mixin_configs"] = json!(plan.configs);

@@ -45,11 +45,12 @@ public final class Lambdas {
         final String targetName;
         final String targetDesc;
         final boolean fresh;
+        final boolean ordinalAdapter;
         private volatile String tail;
         private volatile String fixedKey;
 
         Site(String source, int site, String ifaceName, String targetOwnerOrOverride,
-                String targetName, String targetDesc, boolean fresh) {
+                String targetName, String targetDesc, boolean fresh, boolean ordinalAdapter) {
             this.source = source;
             this.site = site;
             this.ifaceName = ifaceName;
@@ -57,6 +58,7 @@ public final class Lambdas {
             this.targetName = targetName;
             this.targetDesc = targetDesc;
             this.fresh = fresh;
+            this.ordinalAdapter = ordinalAdapter;
         }
 
         private String tail() {
@@ -184,6 +186,54 @@ public final class Lambdas {
         }
     }
 
+    /** Associate a verified GETFIELD handle with its own hidden lambda class.
+     * Putting this handle in the weak-keyed SITES value would pin the loader. */
+    private static final class EnumField {
+        volatile MethodHandle read;
+    }
+    private static final ClassValue<EnumField> ENUM_FIELDS = new ClassValue<>() {
+        @Override protected EnumField computeValue(Class<?> type) { return new EnumField(); }
+    };
+
+    static MethodHandle enumField(Object getter, Class<?> component) {
+        if (!(getter instanceof java.util.function.ToIntFunction<?>)) return null;
+        MethodHandle read = ENUM_FIELDS.get(getter.getClass()).read;
+        return read != null && read.type().parameterType(0) == component ? read : null;
+    }
+
+    private static void registerEnumField(Class<?> lambda, MethodHandles.Lookup caller,
+            MethodHandle target, String kind) {
+        Class<?> owner = caller.lookupClass();
+        MethodHandleInfo info = caller.revealDirect(target);
+        if (!owner.isEnum() || !java.lang.reflect.Modifier.isFinal(owner.getModifiers())
+                || info.getDeclaringClass() != owner || info.getReferenceKind() != MethodHandleInfo.REF_invokeVirtual
+                || !info.getMethodType().equals(MethodType.methodType(int.class))) return;
+        try {
+            // This is a direct, non-static field read with the defining class's
+            // own lookup. It cannot invoke the mod's implementation method.
+            MethodHandle read = caller.findGetter(owner, kind.substring("metaIntField:".length()), int.class);
+            MethodHandleInfo field = caller.revealDirect(read);
+            if (field.getDeclaringClass() == owner && field.getReferenceKind() == MethodHandleInfo.REF_getField
+                    && field.getModifiers() == (java.lang.reflect.Modifier.PRIVATE | java.lang.reflect.Modifier.FINAL)) {
+                ENUM_FIELDS.get(lambda).read = read;
+            }
+        } catch (ReflectiveOperationException unsupported) {
+            // The regular factory retains its counted fallback.
+        }
+    }
+
+    /** Non-capturing final Enum.ordinal or an exact bytecode-checked adapter.
+     * Neither forwarded targets nor formatted callback keys authorize a lookup. */
+    static boolean isEnumOrdinal(Object getter) {
+        if (!(getter instanceof java.util.function.ToIntFunction<?>)) return false;
+        synchronized (SITES) {
+            Site s = SITES.get(getter.getClass());
+            return s != null && !s.fresh && "java.util.function.ToIntFunction".equals(s.ifaceName)
+                    && (s.ordinalAdapter || "java.lang.Enum".equals(s.targetOwnerOrOverride)
+                            && "ordinal".equals(s.targetName) && "()I".equals(s.targetDesc));
+        }
+    }
+
     /** The interpreter-compatible key of a lambda object, or null. */
     static String keyOf(Object o) {
         Class<?> cls = o.getClass();
@@ -223,7 +273,8 @@ public final class Lambdas {
 
     /**
      * {@code args} contains the original bootstrap arguments followed by the original target
-     * (empty for ordinary lambdas), source method, bytecode offset and kind ({@code "meta"} or {@code "alt"}).
+     * (empty for ordinary lambdas), source method, bytecode offset and kind
+     * ({@code "meta"}, verified ordinal/field metadata or {@code "alt"}).
      */
     public static CallSite metafactory(MethodHandles.Lookup caller, String name, MethodType factoryType,
             Object... args) throws LambdaConversionException {
@@ -241,12 +292,15 @@ public final class Lambdas {
         Site site;
         if (!originalTarget.isEmpty()) {
             site = new Site(source, siteIndex, factoryType.returnType().getName(),
-                    originalTarget, null, null, fresh);
+                    originalTarget, null, null, fresh, false);
         } else {
             MethodHandleInfo info = caller.revealDirect((MethodHandle) original[1]);
             site = new Site(source, siteIndex, factoryType.returnType().getName(),
                     info.getDeclaringClass().getName(), info.getName(),
-                    info.getMethodType().toMethodDescriptorString(), fresh);
+                    info.getMethodType().toMethodDescriptorString(), fresh,
+                    "metaOrdinal".equals(args[n - 1]) && info.getDeclaringClass() == caller.lookupClass()
+                            && info.getReferenceKind() == MethodHandleInfo.REF_invokeStatic
+                            && info.getMethodType().equals(MethodType.methodType(int.class, Enum.class)));
         }
         // Plan #9 strict allow-list: a non-capturing lambda linked as a ConstantCallSite already
         // holds its pre-instantiated singleton handle. Reading that constant executes no mod code,
@@ -257,6 +311,12 @@ public final class Lambdas {
                 Object singleton = real.getTarget().invoke();
                 if (singleton != null && singleton.getClass().isSynthetic()) {
                     remember(singleton.getClass(), site);
+                    if (originalTarget.isEmpty() && args[n - 1] instanceof String kind
+                            && kind.startsWith("metaIntField:")
+                            && factoryType.returnType() == java.util.function.ToIntFunction.class
+                            && name.equals("applyAsInt")) {
+                        registerEnumField(singleton.getClass(), caller, (MethodHandle) original[1], kind);
+                    }
                     return real;
                 }
             } catch (Throwable ignored) {

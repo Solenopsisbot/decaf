@@ -24,6 +24,24 @@ Fabric API declares class tweakers in its module metadata. The builder applies t
 
 **Spike facts need an explicit opt-in (realpack-r13).** A release `facts.txt` starts with `# decaf-shims 1 <digest>`, and `ModClassLoader` then rewrites only the fields the release lists. A facts file without that header is the spike format: the loader rewrites every static field of a shim class to a `$g$` getter, listed or not, and a shim jar that is not the one generated from that file has no getter for the unlisted fields. Every such access stops on `NoSuchMethodError`, far from the cause (`fabric_runes` did this for two rounds). So a headerless facts file now loads only with `DECAF_SPIKE_FACTS=1` in the environment (or the system property `decaf.spike.facts=1`, for a caller that embeds the JVM in its own process). Without it the loader fails at load with an `IOException` that names the file and the opt-in. The spike's scripts (`smoke.sh`, `measure.sh`, `measure2.sh`, `runtime/measure.sh`, `mixin_scale.py`, `session_bench.sh`'s boxed ABI), the tests that launch over synthetic or spike facts, and the Java probe fixtures set it. Everything that measures or ships (the parity board, the pack benches, the mod engine, `fabric_modmeta`, `fabric_roots`, `fabric_runes`) uses a pinned release and does not. `fabric_entrypoints::headerless_facts_load_only_with_the_spike_opt_in` pins the refusal.
 
+### Dedicated server lookup of the client application
+
+The combined Fabric surface `fdcd7c055` includes `net/minecraft/client/Minecraft.class`.
+The complete 26.3 class inventories for the two source SHA-256 values in
+`facts/26.3-fabric-sources.json` list this entry once among the 11,383 client classes
+and zero times among the 7,762 dedicated-server classes. To reproduce the check on
+those inputs, count all ZIP names ending in `.class` and the exact entry above in
+each versioned source jar. A startup trace alone cannot prove absence.
+
+For this exact shim surface, Fabric's server loader excludes that parent shim when
+no selected mod supplies the name. The bridge verifies the entire facts file and
+its route table. The loader also checks the SHA-256 of the parent application
+shim and the API and legacy FabricLoader shims before enabling this rule. Resource lookup, Mixin ownership, call and field
+routing and frame computation agree on its absence. A direct reference therefore
+raises the JVM's linkage error where the mod resolves it. The ordinary missing-load
+counter still records each unsuccessful lookup. This rule covers the application
+class alone. Other client declarations remain on the combined surface.
+
 ## Declarations, fields and routes
 
 The JDK class-file writer uses a new constant pool. It retains declaration flags and descriptors, generic signatures, record components, exceptions, annotation defaults, parameter, declaration and type-use annotations, nest and inner-class relationships and permitted subclasses. Each class is checked by independently re-encoding these declarations from its input and output with method bodies removed. Additional synthetic accessors and constructors are excluded from the comparison. Sources compiled for older Java versions receive version 69 headers so interface static accessors verify on the target VM. The generator stops on an original native that needs an explicit registration. The pinned inputs have no such methods.

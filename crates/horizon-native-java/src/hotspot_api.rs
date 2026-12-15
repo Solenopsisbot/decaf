@@ -7,6 +7,34 @@ use super::*;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+impl StdHost {
+    /// Components for an immediate WorldVersion.packVersion query. The bridge proves
+    /// the PackType constant before decoding it. No PackFormat reference is
+    /// created, since the SDK specifies the values but not their object identity.
+    pub fn world_pack_format(&self, version: &Value, pack: &Value) -> Option<(i32, i32)> {
+        // Require the host's live payload. A key reconstructed from marker text is
+        // not evidence that a WorldVersion came from this host.
+        let Value::Host(handle) = version else {
+            return None;
+        };
+        if self.game_version.as_deref() != Some("26.3")
+            || handle.kind() != HostKind::WorldVersion
+            || !matches!(handle.held(), [Value::Ref(Some(name)), ..] if name == "26.3")
+        {
+            return None;
+        }
+        // Sunrise 26.3, sunrise-core/src/version.rs generated from version.json.
+        let Value::Ref(Some(pack)) = pack else {
+            return None;
+        };
+        match pack.as_str() {
+            "enum/net/minecraft/server/packs/PackType/CLIENT_RESOURCES" => Some((97, 1)),
+            "enum/net/minecraft/server/packs/PackType/SERVER_DATA" => Some((121, 0)),
+            _ => None,
+        }
+    }
+}
+
 /// How the shim accesses a member. A constructor returns the initialized object
 /// (some models replace an uninitialized receiver with a typed handle).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2092,6 +2120,49 @@ mod tests {
     use super::*;
 
     use crate::events::{EventContext, EventFacade, EventFiring, GameEvent};
+
+    #[test]
+    fn pack_format_requires_the_seeded_world_version_and_a_known_pack_type() {
+        let current = host_neoforge_loader::world_version("26.3");
+        let detected = host_neoforge_loader::world_version_fresh("26.3");
+        let host = StdHost::new().with_game_version("26.3");
+        let pack = |name: &str| {
+            Value::Ref(Some(format!(
+                "enum/net/minecraft/server/packs/PackType/{name}"
+            )))
+        };
+        let client = pack("CLIENT_RESOURCES");
+        let server = pack("SERVER_DATA");
+        for version in [&current, &detected] {
+            assert_eq!(host.world_pack_format(version, &client), Some((97, 1)));
+            assert_eq!(host.world_pack_format(version, &server), Some((121, 0)));
+            assert_eq!(
+                host.world_pack_format(version, &pack("SERVER_DATA/extra")),
+                None
+            );
+            assert_eq!(host.world_pack_format(version, &Value::Ref(None)), None);
+            let lookalike = Value::Host(HostRef::new(
+                HostKind::JarObject,
+                "enum/net/minecraft/server/packs/PackType/SERVER_DATA",
+            ));
+            assert_eq!(host.world_pack_format(version, &lookalike), None);
+        }
+        let Value::Host(original) = &current else {
+            panic!("expected world version")
+        };
+        for other in [
+            Value::Host(HostRef::new(original.kind(), original.key())),
+            host_neoforge_loader::world_version("26.2"),
+            host_neoforge_loader::mod_info("26.3"),
+            Value::Ref(Some("26.3".into())),
+            Value::Ref(None),
+        ] {
+            assert_eq!(host.world_pack_format(&other, &server), None);
+        }
+        assert_eq!(StdHost::new().world_pack_format(&current, &server), None);
+        let other = StdHost::new().with_game_version("26.2");
+        assert_eq!(other.world_pack_format(&current, &server), None);
+    }
 
     #[test]
     fn file_epoch_cause_follows_the_active_namespace() {

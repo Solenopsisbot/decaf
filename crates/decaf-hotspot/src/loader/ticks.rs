@@ -154,9 +154,16 @@ pub(crate) fn run<'vm>(
         let t = Instant::now();
         let (start, mut session) = embed::start_prepared(&mut env, prepared, &args.facts)?;
         let start_ms = t.elapsed().as_secs_f64() * 1e3;
-        let report = ticks(&mut env, args, &start, &mut session);
+        let report = crate::bridge::try_with(|s| s.empty_server_arguments)
+            .map_err(|e| format!("reading Fabric server argument source: {e:?}"))
+            .and_then(|verified| {
+                ticks(&mut env, args, &start, &mut session).map(|report| (verified, report))
+            });
         session.close(&mut env);
-        report.map(|mut report| {
+        report.map(|(verified, mut report)| {
+            if verified {
+                report["fabric_argument_source"] = json!("resolver");
+            }
             let mut by_cause = std::collections::BTreeMap::<&str, usize>::new();
             for cause in &start.causes {
                 *by_cause.entry(cause.key()).or_default() += 1;

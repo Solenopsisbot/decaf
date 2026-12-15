@@ -74,6 +74,14 @@ public final class Entrypoints {
     public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,
             String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows,
             String[] rows, String configKey, String loadLate) throws Exception {
+        open(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted, pluginCounted,
+                side, mixinRows, rows, configKey, loadLate, false, false);
+    }
+
+    public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,
+            String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows,
+            String[] rows, String configKey, String loadLate, boolean pinnedServer,
+            boolean emptyServerArguments) throws Exception {
         declarations = new Declaration[rows.length / 6];
         instances = new Object[declarations.length];
         @SuppressWarnings("unchecked")
@@ -94,7 +102,7 @@ public final class Entrypoints {
                 "SERVER".equals(side) ? "fabric-server" : "fabric-client");
         if (loadLate != null) decaf.rt.sandbox.SystemProperties.setFabricLoadLate(loadLate);
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
-                pluginCounted, side, mixinRows, configKey);
+                pluginCounted, side, mixinRows, configKey, pinnedServer, emptyServerArguments);
         decaf.rt.DfuCodecs.resetSession();
         Driver.loader = loader;
         Thread.currentThread().setContextClassLoader(loader);
@@ -402,6 +410,24 @@ public final class Entrypoints {
             result.add(made);
         }
         return result;
+    }
+
+    /**
+     * Only the full standalone server command has a verified pair of argument arrays.
+     * The pinned provider returns a fresh String[] for either flag. Another receiver
+     * still dispatches to its own override with the original boolean.
+     */
+    public static String[] getLaunchArguments(Object loader, boolean sanitize) throws Throwable {
+        Objects.requireNonNull(loader);
+        if (decaf.rt.Placeholders.isPlaceholder(loader)) {
+            throw decaf.rt.Placeholders.used(loader,
+                    "net/fabricmc/loader/api/FabricLoader#getLaunchArguments(Z)[Ljava/lang/String;");
+        }
+        if (loader instanceof decaf.rt.HostCarrier && decaf.rt.Bridge.queryFabricLaunchArguments(loader)) {
+            return new String[0];
+        }
+        return (String[]) call(Class.forName(FABRIC_LOADER, false, Driver.loader)
+                .getMethod("getLaunchArguments", boolean.class), loader, sanitize);
     }
 
     private static final String FABRIC_LOADER = "net.fabricmc.loader.api.FabricLoader";

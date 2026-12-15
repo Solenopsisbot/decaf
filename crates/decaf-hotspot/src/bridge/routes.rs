@@ -116,16 +116,19 @@ impl HolderSetMode {
 pub(super) enum DfuCodecCall {
     IdResolverCodec,
     IdResolverCodecInt,
+    OrCompressed,
     IntRange,
     IntProvidersCodec,
     IntProvidersValidateCodec,
     Vec3iOffsetCodec,
     NonEmptyList,
     ResourceKeyCodec,
+    ResourceKeyStreamCodec,
     TagKeyCodec,
     WeightedFromMapCodec,
     WeightedFromCodec,
     HolderSet { mode: HolderSetMode },
+    ByIdMapContinuous,
     StreamCodecApply,
     ByteBufList,
     ByteBufListBounded,
@@ -148,16 +151,19 @@ impl DfuCodecCall {
         match self {
             Self::IdResolverCodec => "idResolverCodec",
             Self::IdResolverCodecInt => "idResolverCodecInt",
+            Self::OrCompressed => "orCompressed",
             Self::IntRange => "intRange",
             Self::IntProvidersCodec => "intProvidersCodec",
             Self::IntProvidersValidateCodec => "intProvidersValidateCodec",
             Self::Vec3iOffsetCodec => "vec3iOffsetCodec",
             Self::NonEmptyList => "nonEmptyList",
             Self::ResourceKeyCodec => "resourceKeyCodec",
+            Self::ResourceKeyStreamCodec => "resourceKeyStreamCodec",
             Self::TagKeyCodec => "tagKeyCodec",
             Self::WeightedFromMapCodec => "weightedCodecFromMapCodec",
             Self::WeightedFromCodec => "weightedCodecFromCodec",
             Self::HolderSet { .. } => "holderSetCodec",
+            Self::ByIdMapContinuous => "byIdMapContinuous",
             Self::StreamCodecApply => "streamCodecApply",
             Self::ByteBufList => "byteBufList",
             Self::ByteBufListBounded => "byteBufListBounded",
@@ -204,6 +210,11 @@ fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
             "idResolverCodec",
             "(Ljava/util/function/ToIntFunction;Ljava/util/function/IntFunction;I)Lcom/mojang/serialization/Codec;",
         ) => Some(DfuCodecCall::IdResolverCodecInt),
+        (
+            "net/minecraft/util/ExtraCodecs",
+            "orCompressed",
+            "(Lcom/mojang/serialization/Codec;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::OrCompressed),
         ("net/minecraft/util/ExtraCodecs", "intRange", "(II)Lcom/mojang/serialization/Codec;") => {
             Some(DfuCodecCall::IntRange)
         }
@@ -230,6 +241,11 @@ fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
             "codec",
             "(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;",
         ) => Some(DfuCodecCall::ResourceKeyCodec),
+        (
+            "net/minecraft/resources/ResourceKey",
+            "streamCodec",
+            "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;",
+        ) => Some(DfuCodecCall::ResourceKeyStreamCodec),
         (
             "net/minecraft/tags/TagKey",
             "codec",
@@ -268,6 +284,11 @@ fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
         ) => Some(DfuCodecCall::HolderSet {
             mode: HolderSetMode::Create,
         }),
+        (
+            "net/minecraft/util/ByIdMap",
+            "continuous",
+            "(Ljava/util/function/ToIntFunction;[Ljava/lang/Object;Lnet/minecraft/util/ByIdMap$OutOfBoundsStrategy;)Ljava/util/function/IntFunction;",
+        ) => Some(DfuCodecCall::ByIdMapContinuous),
         (
             "net/minecraft/network/codec/ByteBufCodecs",
             "list",

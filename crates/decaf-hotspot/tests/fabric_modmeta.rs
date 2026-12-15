@@ -1270,6 +1270,160 @@ fn the_version_classifier_agrees_with_fabrics_parser() {
     assert!(lines.contains(&"[] throws"), "{out}");
 }
 
+/// Only immediate observations of a proven 26.3 PackFormat have scalar answers.
+/// A mod implementation still runs its own code, and identity observations remain unknown.
+#[test]
+fn world_version_pack_components_are_immediate_only() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = work("pack-version");
+    let source = work.0.join("Packs.java");
+    fs::write(
+        &source,
+        r#"package probe;
+import net.minecraft.DetectedVersion;
+import net.minecraft.SharedConstants;
+import net.minecraft.WorldVersion;
+import net.minecraft.server.packs.PackType;
+import net.minecraft.server.packs.metadata.pack.PackFormat;
+import static net.minecraft.server.packs.PackType.*;
+
+public final class Packs implements WorldVersion {
+    private static int calls;
+    private static boolean choose;
+    public PackFormat packVersion(PackType type) {
+        calls++;
+        throw new IllegalArgumentException();
+    }
+    public String name() { throw new AssertionError("unexpected name query"); }
+    public String id() { throw new AssertionError(); }
+    public int protocolVersion() { throw new AssertionError(); }
+    public boolean stable() { throw new AssertionError(); }
+    public java.util.Date buildTime() { throw new AssertionError(); }
+    public net.minecraft.world.level.storage.DataVersion dataVersion() { throw new AssertionError(); }
+    private Packs(int v) { if (v != 121) throw new AssertionError(v); }
+    private static int major(WorldVersion v, PackType p) { return v.packVersion(p).major(); }
+    private static int minor(WorldVersion v, PackType p) { return v.packVersion(p).minor(); }
+    public static void direct() {
+        // Live uninitialized object below the two operands at the rewritten call.
+        var own = new Packs(SharedConstants.getCurrentVersion().packVersion(SERVER_DATA).major());
+        for (var version : new WorldVersion[] {
+                SharedConstants.getCurrentVersion(), DetectedVersion.tryDetectVersion() }) {
+            if (major(version, CLIENT_RESOURCES) != 97 || minor(version, CLIENT_RESOURCES) != 1
+                    || major(version, SERVER_DATA) != 121 || minor(version, SERVER_DATA) != 0)
+                throw new AssertionError("incorrect pack version");
+        }
+        try {
+            major(own, CLIENT_RESOURCES);
+            throw new AssertionError("skipped override");
+        } catch (IllegalArgumentException expected) {
+            if (calls != 1) throw new AssertionError("override invocation count");
+        }
+        try {
+            minor(null, SERVER_DATA);
+            throw new AssertionError("null receiver");
+        } catch (NullPointerException expected) {}
+    }
+    public static void single() {
+        major(SharedConstants.getCurrentVersion(), SERVER_DATA);
+    }
+    public static void twice() {
+        WorldVersion version = SharedConstants.getCurrentVersion();
+        major(version, SERVER_DATA);
+        minor(version, SERVER_DATA);
+    }
+    public static void stored() {
+        PackFormat format = SharedConstants.getCurrentVersion().packVersion(SERVER_DATA);
+        format.major();
+    }
+    public static void joined() {
+        WorldVersion version = SharedConstants.getCurrentVersion();
+        (choose ? version.packVersion(SERVER_DATA) : version.packVersion(CLIENT_RESOURCES)).minor();
+    }
+    public static void identity() {
+        WorldVersion v = SharedConstants.getCurrentVersion();
+        choose = v.packVersion(SERVER_DATA) == v.packVersion(SERVER_DATA);
+    }
+    public static void nullType() { major(SharedConstants.getCurrentVersion(), null); }
+}
+"#,
+    )
+    .unwrap();
+    let classes = work.0.join("classes");
+    javac(&["-cp", &inputs.cp], &[source], &classes);
+    let cases = [
+        ("stored", 1),
+        ("joined", 1),
+        ("identity", 2),
+        ("nullType", 1),
+    ];
+    let mut entrypoints = serde_json::json!({
+        "direct": ["probe.Packs::direct"],
+        "twice": ["probe.Packs::twice"],
+        "single": ["probe.Packs::single"],
+    });
+    for (name, _) in cases {
+        entrypoints[name] = serde_json::json!([format!("probe.Packs::{name}")]);
+    }
+    let meta = serde_json::json!({
+        "schemaVersion": 1, "id": "pack_version_probe", "version": "1", "entrypoints": entrypoints,
+    });
+    let path = work.0.join("probe.jar");
+    fs::write(
+        &path,
+        jar(&[
+            ("fabric.mod.json", meta.to_string().into_bytes()),
+            (
+                "probe/Packs.class",
+                fs::read(classes.join("probe/Packs.class")).unwrap(),
+            ),
+        ]),
+    )
+    .unwrap();
+    let jars = [path];
+    let direct = launch(&inputs, "direct", &jars);
+    assert_eq!(direct["verdict"], "ran-clean", "{direct}");
+    assert_eq!(counted(&direct), BTreeMap::new(), "{direct}");
+    let twice = launch(&inputs, "twice", &jars);
+    let single = launch(&inputs, "single", &jars);
+    assert_eq!(twice["verdict"], "ran-clean", "{twice}");
+    assert_eq!(single["verdict"], "ran-clean", "{single}");
+    assert_eq!(
+        twice["host_calls"],
+        single["host_calls"].as_u64().unwrap() + 2,
+        "{twice}"
+    );
+    let member = "net/minecraft/WorldVersion#packVersion(Lnet/minecraft/server/packs/PackType;)Lnet/minecraft/server/packs/metadata/pack/PackFormat;";
+    // Same surface header and method rows, different source hash. A partial match
+    // must never enable scalar answers for a surface the host did not verify.
+    let facts = work.0.join("changed.txt");
+    let mut source = fs::read(&inputs.facts).unwrap();
+    source.extend_from_slice(b"\n# changed\n");
+    fs::write(&facts, source).unwrap();
+    let changed = Inputs {
+        facts,
+        loader: inputs.loader.clone(),
+        cp: inputs.cp.clone(),
+    };
+    for (name, count) in cases.into_iter().chain([("single", 1)]) {
+        let source = if name == "single" { &changed } else { &inputs };
+        let report = launch(source, name, &jars);
+        assert_eq!(report["verdict"], "refused", "{name}: {report}");
+        assert_eq!(
+            counted(&report),
+            BTreeMap::from([(member.to_owned(), count)]),
+            "{name}: {report}"
+        );
+        assert!(
+            report["failed"].to_string().contains(&format!(
+                "unknown value from counted host call {member} was used"
+            )),
+            "{name}: {report}"
+        );
+    }
+}
+
 #[test]
 fn builtins_raw_game_version_invoke_entrypoints_and_field_entrypoint() {
     let Some(inputs) = inputs() else {
@@ -1705,7 +1859,8 @@ public class GatherMod implements ModInitializer {{
 /// legacy `net.fabricmc.loader.FabricLoader.INSTANCE`, including `getModContainer(null)` returning
 /// `Optional.empty()` (never `null`), side-disabled mods absent on server and present on client,
 /// and `getGameDirectory`/`getConfigDirectory`/`getModsDirectory` returning lexical `File`s.
-/// `getLaunchArguments(boolean)` stays counted.
+/// Stage-only and client launches still count `getLaunchArguments(boolean)`. The full
+/// standalone server command verifies both views of its resolver's arguments.
 #[test]
 fn fabric_loader_mod_set_and_side_resolution_on_api_and_legacy_owners() {
     let Some(inputs) = inputs() else { return };
@@ -1820,6 +1975,40 @@ public final class LoaderProbe implements ModInitializer {
         verifyBoth(env, env == EnvType.CLIENT);
     }
 
+    private static void queries(int n) {
+        FabricLoader api = FabricLoader.getInstance();
+        for (int i = 0; i < n; i++) check(api.getLaunchArguments(i % 2 == 0).length == 0, "arguments");
+    }
+
+    public static void zeroQueries() { queries(0); }
+    public static void oneQuery() { queries(1); }
+    public static void threeQueries() { queries(3); }
+
+    public static void checkLaunchArguments() {
+        FabricLoader api = FabricLoader.getInstance();
+        net.fabricmc.loader.FabricLoader legacy = net.fabricmc.loader.FabricLoader.INSTANCE;
+        String[][] all = {api.getLaunchArguments(false), api.getLaunchArguments(true),
+                legacy.getLaunchArguments(false), legacy.getLaunchArguments(true)};
+        for (int i = 0; i < all.length; i++) {
+            check(all[i].length == 0, "not the provider's array");
+            for (int j = 0; j < i; j++) check(all[i] != all[j], "shared argument array");
+        }
+        FabricLoader own = (FabricLoader) java.lang.reflect.Proxy.newProxyInstance(
+                LoaderProbe.class.getClassLoader(), new Class<?>[]{FabricLoader.class},
+                (proxy, method, args) -> new String[]{(Boolean)args[0] ? "sanitized" : "raw"});
+        check(own.getLaunchArguments(false)[0].equals("raw"), "override false");
+        check(own.getLaunchArguments(true)[0].equals("sanitized"), "override true");
+        try {
+            ((FabricLoader)null).getLaunchArguments(true);
+            throw new AssertionError("null receiver");
+        } catch (NullPointerException expected) {}
+    }
+
+    public static void placeholderArguments() {
+        FabricLoader placeholder = net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE;
+        placeholder.getLaunchArguments(false);
+    }
+
     public static void checkLaunchArgsCounted() {
         String[] args = FabricLoader.getInstance().getLaunchArguments(true);
         if (args.length < 0) throw new AssertionError("unreachable");
@@ -1869,7 +2058,7 @@ public final class LoaderProbe implements ModInitializer {
     assert_eq!(cli["verdict"], "ran-clean", "{cli}");
     assert_eq!(counted(&cli), BTreeMap::new(), "{cli}");
 
-    // 3. Control: getLaunchArguments(boolean) stays counted and refuses at return.
+    // 3. The stage-only probe and client retain counted array refusal.
     let args_jar = work.0.join("launch-args.jar");
     fs::write(
         &args_jar,
@@ -1878,17 +2067,535 @@ public final class LoaderProbe implements ModInitializer {
                 "fabric.mod.json",
                 br#"{"schemaVersion":1,"id":"launch_args","version":"1.0.0","entrypoints":{"main":["probe.LoaderProbe::checkLaunchArgsCounted"]}}"#.to_vec(),
             ),
-            ("probe/LoaderProbe.class", probe_bytes),
+            ("probe/LoaderProbe.class", probe_bytes.clone()),
         ]),
     )
     .unwrap();
-    let args_rep = launch(&inputs, "main", &[args_jar]);
-    assert_eq!(args_rep["verdict"], "refused", "{args_rep}");
+    for kind in ["main", "fabric-client"] {
+        let args_rep = launch(&inputs, kind, std::slice::from_ref(&args_jar));
+        assert_eq!(args_rep["verdict"], "refused", "{args_rep}");
+        assert!(args_rep.get("fabric_argument_source").is_none());
+        assert!(
+            counted(&args_rep).contains_key(
+                "net/fabricmc/loader/api/FabricLoader#getLaunchArguments(Z)[Ljava/lang/String;"
+            ),
+            "{args_rep}"
+        );
+    }
+    let server = |inputs: &Inputs, method: &str| {
+        let path = work.0.join(format!("{method}.jar"));
+        let metadata = serde_json::json!({
+            "schemaVersion":1, "id":"launch_args", "version":"1.0.0",
+            "entrypoints":{"server":[format!("probe.LoaderProbe::{method}")]}
+        });
+        fs::write(
+            &path,
+            jar(&[
+                ("fabric.mod.json", metadata.to_string().into_bytes()),
+                ("probe/LoaderProbe.class", probe_bytes.clone()),
+            ]),
+        )
+        .unwrap();
+        launch(inputs, "fabric", &[path])
+    };
+    let verified = server(&inputs, "checkLaunchArguments");
+    assert_eq!(verified["fabric_argument_policy"], "resolver", "{verified}");
+    assert_eq!(verified["fabric_argument_source"], "resolver", "{verified}");
+    assert_eq!(verified["verdict"], "ran-clean", "{verified}");
+    assert!(counted(&verified).is_empty(), "{verified}");
+    let calls = |method| {
+        let report = server(&inputs, method);
+        assert_eq!(report["verdict"], "ran-clean", "{report}");
+        assert!(counted(&report).is_empty(), "{report}");
+        report["host_calls"].as_u64().unwrap()
+    };
+    let baseline = calls("zeroQueries");
+    assert_eq!(calls("oneQuery"), baseline + 1);
+    assert_eq!(calls("threeQueries"), baseline + 3);
+
+    // The leading release header and every declaration match. The bytes do not.
+    let changed = with_changed_facts(&work, &inputs);
+    let unverified = server(&changed, "oneQuery");
+    assert_eq!(
+        unverified["fabric_argument_policy"], "resolver",
+        "{unverified}"
+    );
     assert!(
-        counted(&args_rep).contains_key(
+        unverified.get("fabric_argument_source").is_none(),
+        "{unverified}"
+    );
+    assert_eq!(unverified["verdict"], "refused", "{unverified}");
+    assert!(
+        counted(&unverified).contains_key(
             "net/fabricmc/loader/api/FabricLoader#getLaunchArguments(Z)[Ljava/lang/String;"
         ),
-        "{args_rep}"
+        "{unverified}"
+    );
+    let no_jar = launch(&inputs, "fabric", &[]);
+    assert!(no_jar.get("fabric_argument_source").is_none(), "{no_jar}");
+
+    let placeholder = server(&inputs, "placeholderArguments");
+    assert_eq!(placeholder["verdict"], "refused", "{placeholder}");
+    assert!(
+        placeholder["failed"]
+            .to_string()
+            .contains("api/FabricLoader#getLaunchArguments(Z)[Ljava/lang/String;: unknown value"),
+        "{placeholder}"
+    );
+}
+
+fn with_changed_facts(work: &Work, inputs: &Inputs) -> Inputs {
+    let facts = work.0.join("changed.txt");
+    let mut bytes = fs::read(&inputs.facts).unwrap();
+    bytes.extend_from_slice(b"\n# changed\n");
+    fs::write(&facts, bytes).unwrap();
+    Inputs {
+        loader: inputs.loader.clone(),
+        facts,
+        cp: inputs.cp.clone(),
+    }
+}
+
+/// The published 26.3 surface combines both sides. Force a direct INVOKESTATIC through
+/// the full ShimFields resolver and a second, independent Class.forName lookup. The
+/// error is catchable at the caller and each failed lookup remains counted.
+#[test]
+fn dedicated_server_cannot_link_the_client_application_shim() {
+    let Some(inputs) = inputs() else { return };
+    let work = work("client-application");
+    let src = work.0.join("Side.java");
+    let stub = work.0.join("Minecraft.java");
+    fs::write(
+        &stub,
+        r#"package net.minecraft.client;
+public class Minecraft {
+    public static Minecraft getInstance() { throw new AssertionError(); }
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        &src,
+        r#"import net.minecraft.client.Minecraft;
+public class Side {
+    public static void server() {
+        try {
+            Minecraft.getInstance();
+            throw new AssertionError("linked the client application on the server");
+        } catch (NoClassDefFoundError expected) {}
+        try {
+            Class.forName("net.minecraft.client.Minecraft", false, Side.class.getClassLoader());
+            throw new AssertionError("found the client application on the server");
+        } catch (ClassNotFoundException expected) {}
+    }
+    public static void present() {
+        if (Minecraft.class == null) throw new AssertionError();
+    }
+}"#,
+    )
+    .unwrap();
+    let classes = work.0.join("classes");
+    javac(&[], &[stub, src], &classes);
+    let probe = ("Side.class", fs::read(classes.join("Side.class")).unwrap());
+    let side = work.0.join("side.jar");
+    fs::write(
+        &side,
+        jar(&[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"sidetest","version":"1","entrypoints":{"server":["Side::server"],"client":["Side::present"]}}"#.to_vec(),
+        ),probe.clone()]),
+    )
+    .unwrap();
+    let server = launch(&inputs, "server", std::slice::from_ref(&side));
+    assert_eq!(server["failed"], serde_json::json!([]), "{server}");
+    assert_eq!(
+        counted(&server),
+        BTreeMap::from([("net/minecraft/client/Minecraft#<load>()V".to_owned(), 2)]),
+        "{server}"
+    );
+    let client = launch(&inputs, "client", &[side]);
+    assert_eq!(client["verdict"], "ran-clean", "{client}");
+
+    let changed = with_changed_facts(&work, &inputs);
+    let without_filter = work.0.join("unverified.jar");
+    fs::write(
+        &without_filter,
+        jar(&[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"unverified","version":"1","entrypoints":{"server":["Side::present"]}}"#.to_vec(),
+        ),probe.clone()]),
+    ).unwrap();
+    let changed = launch(&changed, "server", &[without_filter]);
+    assert_eq!(changed["verdict"], "ran-clean", "{changed}");
+
+    // Side filtering only applies when no mod jar carries the class.
+    let supplied = work.0.join("supplied.jar");
+    let app = "net/minecraft/client/Minecraft.class";
+    fs::write(
+        &supplied,
+        jar(&[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"supplied","version":"1","entrypoints":{"server":["Side::present"]}}"#.to_vec(),
+        ),probe,(app, fs::read(classes.join(app)).unwrap())]),
+    )
+    .unwrap();
+    let supplied = launch(&inputs, "server", &[supplied]);
+    assert_eq!(supplied["verdict"], "ran-clean", "{supplied}");
+}
+
+/// Compile against just the 5.0.4 declarations. The game libraries are absent
+/// from the tested mod unless a case explicitly supplies a conflicting class.
+#[test]
+fn verified_empty_server_options_stay_local() {
+    let Some(inputs) = inputs() else { return };
+    let work = work("server-options");
+    let src = work.0.join("src");
+    let classes = work.0.join("classes");
+    fs::create_dir_all(&src).unwrap();
+    let mut sources = Vec::new();
+    for (name, declaration) in [
+        ("OptionSpec", "interface OptionSpec {}"),
+        ("ValueConverter", "interface ValueConverter {}"),
+        (
+            "OptionParser",
+            r#"class OptionParser {
+            public OptionParser() { throw new AssertionError("bundled parser"); }
+            public OptionSpecBuilder accepts(String name) { throw new AssertionError(); }
+            public void allowsUnrecognizedOptions() {}
+            public OptionSet parse(String... args) { throw new AssertionError(); }
+        }"#,
+        ),
+        (
+            "OptionSpecBuilder",
+            r#"class OptionSpecBuilder implements OptionSpec {
+            public ArgumentAcceptingOptionSpec withRequiredArg() { throw new AssertionError(); }
+        }"#,
+        ),
+        (
+            "ArgumentAcceptingOptionSpec",
+            r#"class ArgumentAcceptingOptionSpec implements OptionSpec {
+            public ArgumentAcceptingOptionSpec withValuesConvertedBy(ValueConverter converter) {
+                throw new AssertionError();
+            }
+            public ArgumentAcceptingOptionSpec required() { throw new AssertionError(); }
+        }"#,
+        ),
+        (
+            "OptionSet",
+            r#"class OptionSet {
+            public boolean has(OptionSpec spec) { throw new AssertionError(); }
+            public Object valueOf(OptionSpec spec) { throw new AssertionError(); }
+        }"#,
+        ),
+    ] {
+        let path = src.join(format!("{name}.java"));
+        fs::write(&path, format!("package joptsimple; public {declaration}")).unwrap();
+        sources.push(path);
+    }
+    for (name, declaration) in [
+        (
+            "PathConverter",
+            "package joptsimple.util; public class PathConverter implements joptsimple.ValueConverter { public PathConverter(PathProperties... props) {} }",
+        ),
+        (
+            "PathProperties",
+            "package joptsimple.util; public enum PathProperties {}",
+        ),
+        (
+            "Strings",
+            "package joptsimple.internal; public class Strings {}",
+        ),
+        (
+            "Probe",
+            r#"import joptsimple.*;
+import joptsimple.util.*;
+import net.fabricmc.fabric.api.gamerule.v1.GameRuleBuilder;
+import net.fabricmc.loader.api.FabricLoader;
+import net.fabricmc.loader.impl.FabricLoaderImpl;
+import net.minecraft.SharedConstants;
+import net.minecraft.server.packs.PackType;
+
+public final class Probe {
+    public static Object saved;
+
+    // These rewrites change instruction sizes before the first parser slot.
+    // Each option query must still use the offsets in the original method.
+    public static void combined() {
+        var version = SharedConstants.getCurrentVersion();
+        int major = version.packVersion(PackType.SERVER_DATA).major();
+        boolean dev = FabricLoaderImpl.INSTANCE.isDevelopmentEnvironment();
+        var first = GameRuleBuilder.forBoolean(true);
+        String[] input = FabricLoader.getInstance().getLaunchArguments(false);
+        OptionParser parser = new OptionParser();
+        var flag = parser.accepts("flag");
+        var value = parser.accepts("port").withRequiredArg();
+        var options = parser.parse(input);
+        boolean present = options.has(flag);
+        var second = GameRuleBuilder.forBoolean(false);
+        int minor = version.packVersion(PackType.CLIENT_RESOURCES).minor();
+        if (options.valueOf(value) != null || present || dev || major != 121 || minor != 1
+                || first == null || second == null || first == second) throw new AssertionError();
+    }
+
+    public static void computedRule() {
+        String[] input = FabricLoader.getInstance().getLaunchArguments(false);
+        OptionParser parser = new OptionParser();
+        var flag = parser.accepts("flag");
+        var options = parser.parse(input);
+        // A verified empty parse yields false, but this argument is still a call.
+        GameRuleBuilder.forBoolean(options.has(flag)).getClass();
+    }
+
+    public static void configured() {
+        String[] input = java.util.Arrays.stream(FabricLoader.getInstance().getLaunchArguments(true))
+                .filter(s -> !s.isEmpty()).toArray(String[]::new);
+        OptionParser parser = new OptionParser();
+        var flag = parser.accepts("alpha");
+        var path = parser.accepts("beta2").withRequiredArg().withValuesConvertedBy(new PathConverter());
+        var value = parser.accepts("gamma").withRequiredArg();
+        parser.allowsUnrecognizedOptions();
+        var result = parser.parse(input);
+        if (result.has(flag)) throw new AssertionError("present");
+        try {
+            if (result.valueOf(path) != null || result.valueOf(value) != null || result.has(path)) {
+                throw new AssertionError("unexpected default");
+            }
+        } catch (IllegalStateException ex) {
+            throw new AssertionError(ex);
+        }
+    }
+
+    public static void run(String[] input) {
+        OptionParser parser = new OptionParser();
+        var flag = parser.accepts("enabled");
+        var options = parser.parse(input);
+        if (options.has(flag)) throw new AssertionError("false option");
+    }
+
+    public static void simple() { run(new String[0]); }
+    public static void nonempty() { run(new String[]{"--enabled"}); }
+    public static void noArray() { run(null); }
+
+    public static void lookup() {
+        simple();
+        try {
+            Class.forName("joptsimple.OptionParser", false, Probe.class.getClassLoader());
+            throw new AssertionError("a modeled computation installed a library class");
+        } catch (ClassNotFoundException expected) {}
+    }
+
+    public static void duplicate() {
+        String[] input = new String[0];
+        OptionParser parser = new OptionParser();
+        var first = parser.accepts("abc");
+        var second = parser.accepts("abc");
+        var options = parser.parse(input);
+        if (options.has(first) || options.has(second)) throw new AssertionError("false option");
+    }
+
+    public static void caughtSetup() {
+        String[] input = new String[0];
+        try {
+            OptionParser parser = new OptionParser();
+            var flag = parser.accepts("abc");
+            var options = parser.parse(input);
+            if (options.has(flag)) throw new AssertionError("false option");
+        } catch (IllegalArgumentException unexpected) { throw new AssertionError(unexpected); }
+    }
+
+    public static void escaping() {
+        String[] input = new String[0];
+        OptionParser parser = new OptionParser();
+        var flag = parser.accepts("enabled");
+        var options = parser.parse(input);
+        if (options.has(flag)) throw new AssertionError("false option");
+        saved = flag;
+    }
+
+    public static void conditional() {
+        String[] input = new String[0];
+        OptionParser parser = new OptionParser();
+        var flag = parser.accepts("abc");
+        if (input.length != 0) parser.allowsUnrecognizedOptions();
+        var options = parser.parse(input);
+        if (options.has(flag)) throw new AssertionError("false option");
+    }
+
+    public static void required() {
+        String[] input = new String[0];
+        OptionParser parser = new OptionParser();
+        var flag = parser.accepts("abc").withRequiredArg().required();
+        var options = parser.parse(input);
+        if (options.has(flag)) throw new AssertionError("false option");
+    }
+
+    public static void dynamic() {
+        String[] input = new String[0];
+        String name = "dynamic";
+        OptionParser parser = new OptionParser();
+        var flag = parser.accepts(name);
+        var options = parser.parse(input);
+        if (options.has(flag)) throw new AssertionError("false option");
+    }
+}"#,
+        ),
+    ] {
+        let path = src.join(format!("{name}.java"));
+        fs::write(&path, declaration).unwrap();
+        sources.push(path);
+    }
+    javac(
+        &["-cp", &format!("{}:{}", inputs.loader.display(), inputs.cp)],
+        &sources,
+        &classes,
+    );
+    // Inspect the same compiled method before loading any probe. JVM names can
+    // contain parentheses, so two name/descriptor pairs can share a text key.
+    // Do not load or execute the changed class. Only ask the planner about it.
+    let check = src.join("OptionProof.java");
+    fs::write(
+        &check,
+        r#"package decaf.rt.fabric;
+import java.lang.classfile.*;
+import java.lang.constant.*;
+import java.nio.file.Path;
+import java.util.Set;
+
+public class OptionProof {
+    private static boolean planned(ClassModel model) {
+        String key = "run([Ljava/lang/String;)V";
+        return ServerOptions.plan(model, Set.of(key), element -> false).containsKey(key);
+    }
+
+    public static void main(String[] args) throws Exception {
+        ClassFile cf = ClassFile.of();
+        ClassModel probe = cf.parse(Path.of(args[0]));
+        if (!planned(probe)) throw new AssertionError("ordinary method had no plan");
+        byte[] ambiguous = cf.transformClass(probe, new ClassTransform() {
+            public void accept(ClassBuilder out, ClassElement element) { out.with(element); }
+            public void atEnd(ClassBuilder out) {
+                // Both pairs flatten to a(LX(LY;)V.
+                out.withMethodBody("a", MethodTypeDesc.of(ConstantDescs.CD_void, ClassDesc.of("X(LY")),
+                        ClassFile.ACC_STATIC, code -> code.return_());
+                out.withMethodBody("a(LX", MethodTypeDesc.of(ConstantDescs.CD_void, ClassDesc.of("Y")),
+                        ClassFile.ACC_STATIC, code -> code.return_());
+            }
+        });
+        if (planned(cf.parse(ambiguous))) throw new AssertionError("ambiguous proof key");
+    }
+}"#,
+    )
+    .unwrap();
+    let checks = work.0.join("proof");
+    let compiled = Command::new("javac")
+        .args(["--release", "25", "-cp", &inputs.cp, "-d"])
+        .arg(&checks)
+        .arg(check)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let proof = Command::new("java")
+        .arg("-cp")
+        .arg(format!("{}:{}", checks.display(), inputs.cp))
+        .arg("decaf.rt.fabric.OptionProof")
+        .arg(classes.join("Probe.class"))
+        .output()
+        .unwrap();
+    assert!(
+        proof.status.success(),
+        "{}",
+        String::from_utf8_lossy(&proof.stderr)
+    );
+    let probe = fs::read(classes.join("Probe.class")).unwrap();
+    let run = |method: &str, kind: &str, extra: &[&str]| {
+        let path = work.0.join(format!("{method}-{kind}-{}.jar", extra.len()));
+        let metadata = serde_json::json!({
+            "schemaVersion":1, "id":"server_options", "version":"1",
+            "entrypoints":{"server":[format!("Probe::{method}")]}
+        });
+        let mut entries = vec![
+            ("fabric.mod.json", metadata.to_string().into_bytes()),
+            ("Probe.class", probe.clone()),
+        ];
+        for &name in extra {
+            entries.push((name, fs::read(classes.join(name)).unwrap()));
+        }
+        fs::write(&path, jar(&entries)).unwrap();
+        launch(&inputs, kind, &[path])
+    };
+    for method in ["configured", "simple", "combined"] {
+        let report = run(method, "fabric", &[]);
+        assert_eq!(report["fabric_argument_source"], "resolver", "{report}");
+        assert_eq!(report["verdict"], "ran-clean", "{report}");
+        assert!(counted(&report).is_empty(), "{report}");
+    }
+    let computed = run("computedRule", "fabric", &[]);
+    assert_eq!(computed["verdict"], "refused", "{computed}");
+    let factory = "net/fabricmc/fabric/api/gamerule/v1/GameRuleBuilder#forBoolean(Z)Lnet/fabricmc/fabric/api/gamerule/v1/GameRuleBuilder$BooleanRuleBuilder;";
+    assert_eq!(
+        counted(&computed),
+        BTreeMap::from([(factory.to_owned(), 1)]),
+        "{computed}"
+    );
+    for method in ["nonempty", "noArray"] {
+        let report = run(method, "fabric", &[]);
+        assert_eq!(report["verdict"], "refused", "{report}");
+        assert_eq!(
+            counted(&report),
+            BTreeMap::from([(
+                "joptsimple/OptionParser#parse([Ljava/lang/String;)Ljoptsimple/OptionSet;"
+                    .to_owned(),
+                1
+            )]),
+            "{report}"
+        );
+    }
+    let lookup = run("lookup", "fabric", &[]);
+    assert_eq!(lookup["failed"], serde_json::json!([]), "{lookup}");
+    assert_eq!(
+        counted(&lookup),
+        BTreeMap::from([("joptsimple/OptionParser#<load>()V".to_owned(), 1)]),
+        "{lookup}"
+    );
+    for (method, kind, extra) in [
+        ("duplicate", "fabric", &[][..]),
+        ("caughtSetup", "fabric", &[][..]),
+        ("escaping", "fabric", &[][..]),
+        ("conditional", "fabric", &[][..]),
+        ("required", "fabric", &[][..]),
+        ("dynamic", "fabric", &[][..]),
+        ("simple", "server", &[][..]),
+        (
+            "simple",
+            "fabric",
+            &["joptsimple/internal/Strings.class"][..],
+        ),
+    ] {
+        let report = run(method, kind, extra);
+        assert_eq!(
+            counted(&report).get("joptsimple/OptionParser#<load>()V"),
+            Some(&1),
+            "{method} {report}"
+        );
+    }
+    let bundled = run(
+        "simple",
+        "fabric",
+        &[
+            "joptsimple/OptionParser.class",
+            "joptsimple/OptionSet.class",
+            "joptsimple/OptionSpec.class",
+            "joptsimple/OptionSpecBuilder.class",
+            "joptsimple/ArgumentAcceptingOptionSpec.class",
+            "joptsimple/ValueConverter.class",
+        ],
+    );
+    assert!(
+        bundled["failed"].to_string().contains("bundled parser"),
+        "{bundled}"
     );
 }
 
@@ -2855,6 +3562,92 @@ public final class EncProbe {
     } else {
         assert!(!out.status.success(), "{text}");
     }
+}
+
+#[test]
+fn particle_holder_registration_preserves_java_identity_after_collection() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let work = work("particle-holder");
+    let src = work.0.join("src/probe/ParticleProbe.java");
+    fs::create_dir_all(src.parent().unwrap()).unwrap();
+    fs::write(
+        &src,
+        r#"package probe;
+
+import java.lang.ref.WeakReference;
+import net.fabricmc.api.ModInitializer;
+import net.minecraft.core.Holder;
+import net.minecraft.core.Registry;
+import net.minecraft.core.particles.SimpleParticleType;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+
+public class ParticleProbe implements ModInitializer {
+    static final class Particle extends SimpleParticleType {
+        Particle() { super(false); }
+    }
+
+    static Holder<?> first, second;
+    static volatile Object pressure;
+
+    static WeakReference<?>[] register() {
+        Particle one = new Particle();
+        Particle two = new Particle();
+        first = Registry.registerForHolder(BuiltInRegistries.PARTICLE_TYPE,
+            Identifier.fromNamespaceAndPath("probe", "one"), one);
+        second = Registry.registerForHolder(BuiltInRegistries.PARTICLE_TYPE,
+            ResourceKey.create(Registries.PARTICLE_TYPE, Identifier.fromNamespaceAndPath("probe", "two")), two);
+        return new WeakReference<?>[] { new WeakReference<>(one), new WeakReference<>(two),
+            new WeakReference<>(new Particle()) };
+    }
+
+    public void onInitialize() {
+        var refs = register();
+        for (int i = 0; refs[2].get() != null; i++) {
+            if (i == 1_000_000) throw new AssertionError("unregistered object never collected");
+            pressure = new byte[1 << 16];
+        }
+        pressure = null;
+        Object one = refs[0].get(), two = refs[1].get();
+        if (one == null || two == null || one == two || first.value() != one || second.value() != two)
+            throw new AssertionError("holder lost its original registration");
+    }
+}
+"#,
+    ).unwrap();
+    let classes = work.0.join("classes");
+    fs::create_dir_all(&classes).unwrap();
+    let cp = format!("{}:{}", inputs.cp, inputs.loader.display());
+    javac(&["-cp", &cp], &[src], &classes);
+    let path = work.0.join("particle.jar");
+    fs::write(&path, jar(&[
+        ("fabric.mod.json", br#"{"schemaVersion":1,"id":"particle_probe","version":"1.0.0","entrypoints":{"main":["probe.ParticleProbe"]}}"#.to_vec()),
+        ("probe/ParticleProbe.class", fs::read(classes.join("probe/ParticleProbe.class")).unwrap()),
+        ("probe/ParticleProbe$Particle.class", fs::read(classes.join("probe/ParticleProbe$Particle.class")).unwrap()),
+    ])).unwrap();
+    let rep = launch(&inputs, "main", &[path]);
+    assert_eq!(rep["failed"], serde_json::json!([]), "{rep}");
+    assert_eq!(rep["bridge_refusals"], serde_json::json!([]), "{rep}");
+    assert_eq!(
+        counted(&rep),
+        BTreeMap::from([(
+            "net/minecraft/core/particles/SimpleParticleType#<init>(Z)V".into(),
+            3
+        )]),
+        "{rep}"
+    );
+    assert_eq!(
+        rep["registrations"],
+        serde_json::json!([
+            {"registry":"minecraft:particle_type", "id":"probe:one", "type":null, "typed":false},
+            {"registry":"minecraft:particle_type", "id":"probe:two", "type":null, "typed":false},
+        ]),
+        "{rep}"
+    );
 }
 
 #[test]

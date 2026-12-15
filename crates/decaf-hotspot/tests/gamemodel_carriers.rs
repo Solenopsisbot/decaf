@@ -6442,6 +6442,518 @@ public class CodecFields {{
     }
 }
 
+/// StructureSettings.CODEC is a stateful MapCodec. Its sole final method
+/// just captures the getter. No other producer receives this placeholder.
+#[test]
+fn counted_structure_settings_map_codec_registers_only_its_final_getter() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-settings-map";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/StructureSettingsField.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.JavaOps;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.world.level.levelgen.structure.Structure.StructureSettings;
+import net.minecraft.world.level.levelgen.structure.pools.StructureTemplatePool;
+import net.minecraft.world.level.levelgen.structure.pools.EmptyPoolElement;
+public class StructureSettingsField {{
+    private static MapCodec<StructureSettings> saved;
+    private record Registration(StructureSettings settings, int size) {{}}
+    private static MapCodec<StructureSettings> read() {{ return saved; }}
+    private static MapCodec<Registration> recordCodec() {{
+        return RecordCodecBuilder.mapCodec(i -> i.group(
+            read().forGetter(Registration::settings),
+            Codec.INT.fieldOf("size").forGetter(Registration::size)
+        ).apply(i, Registration::new));
+    }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let report = launch(
+        "dfu_settings",
+        r#"
+        saved = StructureSettings.CODEC;
+        var first = read().<Registration>forGetter(v -> { throw new AssertionError("eager getter"); });
+        MapCodec<StructureSettings> again = StructureSettings.CODEC;
+        var second = again.forGetter(Registration::settings);
+        if (first.getClass() != RecordCodecBuilder.class || first == second)
+            throw new AssertionError("expected fresh record builders");
+        if (!"com.mojang.serialization.codecs.RecordCodecBuilder$2".equals(recordCodec().getClass().getName()))
+            throw new AssertionError("expected parent record codec");
+        var pool = StructureTemplatePool.CODEC.fieldOf("start_pool");
+        if (!pool.keys(JavaOps.INSTANCE).distinct().toList().equals(java.util.List.of("start_pool")))
+            throw new AssertionError("template pool field");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    let counts = hotspot_counts(&report);
+    assert_eq!(counts.len(), 2, "{report}");
+    let producer = "Structure$StructureSettings#CODEC";
+    for (member, expected) in [(producer, 2), ("StructureTemplatePool#CODEC", 1)] {
+        assert!(
+            counts
+                .iter()
+                .any(|(key, n)| key.contains(member) && *n == expected),
+            "{report}"
+        );
+    }
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    for (name, code, member, surface) in [
+        (
+            "dfu_settings_unpinned",
+            "saved = StructureSettings.CODEC;",
+            producer,
+            &changed,
+        ),
+        (
+            "dfu_settings_sibling",
+            "var other = EmptyPoolElement.CODEC;",
+            "EmptyPoolElement#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_settings_name",
+            "saved = StructureSettings.CODEC; read().toString();",
+            producer,
+            &facts,
+        ),
+        (
+            "dfu_settings_class",
+            "saved = StructureSettings.CODEC; read().getClass();",
+            producer,
+            &facts,
+        ),
+        (
+            "dfu_settings_cache",
+            "saved = StructureSettings.CODEC; read().compressor(JavaOps.INSTANCE);",
+            producer,
+            &facts,
+        ),
+        (
+            "dfu_settings_ops",
+            "saved = StructureSettings.CODEC; read().codec();",
+            producer,
+            &facts,
+        ),
+        (
+            "dfu_settings_keys",
+            "saved = StructureSettings.CODEC; recordCodec().keys(JavaOps.INSTANCE).toList();",
+            producer,
+            &facts,
+        ),
+        (
+            "dfu_settings_argument",
+            "saved = StructureSettings.CODEC; net.minecraft.util.random.Weighted.codec(read());",
+            producer,
+            &facts,
+        ),
+    ] {
+        let report = launch(name, code, surface);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{name}: {report}");
+        assert!(
+            failed[0].as_str().unwrap().contains(member)
+                && failed[0]
+                    .as_str()
+                    .unwrap()
+                    .contains("unknown value from counted host call"),
+            "{name}: {report}"
+        );
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 1, "{name}: {report}");
+        assert!(counts[0].0.contains(member), "{name}: {report}");
+        assert_eq!(counts[0].1, 1, "{name}: {report}");
+    }
+}
+
+/// Both the source and each eager mapping count. A result can be retained
+/// and registered, while its name and all leaf operations stay unknown.
+#[test]
+fn counted_compound_mappings_hold_callbacks_and_refuse_observations() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-compound-codec";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/CompoundMappings.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.JavaOps;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.core.UUIDUtil;
+import java.util.List;
+import java.util.Map;
+public class CompoundMappings {{
+    private static Codec<Integer> stored;
+    private static int calls;
+    private static Codec<Integer> mapped() {{
+        return CompoundTag.CODEC.xmap(
+            tag -> {{ calls++; return 1; }},
+            value -> {{ calls++; return null; }});
+    }}
+    private static Codec<Integer> flat() {{
+        return CompoundTag.CODEC.flatXmap(
+            tag -> {{ calls++; return DataResult.success(2); }},
+            value -> {{ calls++; throw new AssertionError("eager encoder"); }});
+    }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let report = launch(
+        "dfu_opaque_mappings",
+        r#"
+        stored = mapped();
+        Codec<Integer> second = mapped();
+        Codec<Integer> validated = flat();
+        var field = stored.fieldOf("first");
+        if (!field.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("first")))
+            throw new AssertionError("field keys");
+        Integer fallback = second.optionalFieldOf("nbt", 37).codec()
+                .parse(JavaOps.INSTANCE, Map.of()).getOrThrow();
+        if (fallback != 37 || !validated.listOf().parse(JavaOps.INSTANCE, List.of())
+                .getOrThrow().isEmpty() || calls != 0)
+            throw new AssertionError("eager callback or incorrect default");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    let counts = hotspot_counts(&report);
+    assert_eq!(counts.len(), 3, "{report}");
+    for (key, expected) in [
+        ("CompoundTag#CODEC", 3),
+        ("com/mojang/serialization/Codec#xmap(", 2),
+        ("com/mojang/serialization/Codec#flatXmap(", 1),
+    ] {
+        assert!(
+            counts
+                .iter()
+                .any(|(k, n)| k.contains(key) && *n == expected),
+            "{report}"
+        );
+    }
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    let tag_codec = "CompoundTag#CODEC";
+    let xmap = "com/mojang/serialization/Codec#xmap(";
+    let flat = "com/mojang/serialization/Codec#flatXmap(";
+    for (name, code, member, surface) in [
+        ("dfu_map_unpinned", "mapped();", tag_codec, &changed),
+        (
+            "dfu_map_source",
+            "CompoundTag.CODEC.toString();",
+            tag_codec,
+            &facts,
+        ),
+        (
+            "dfu_map_foreign",
+            "UUIDUtil.CODEC.<java.util.UUID>xmap(x -> x, x -> x);",
+            "UUIDUtil#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_map_class",
+            "stored = mapped(); stored.getClass();",
+            xmap,
+            &facts,
+        ),
+        (
+            "dfu_map_nested",
+            "mapped().<Integer>xmap(x -> x, x -> x);",
+            xmap,
+            &facts,
+        ),
+        (
+            "dfu_map_decode",
+            r#"flat().optionalFieldOf("tag", 1).codec().parse(JavaOps.INSTANCE, Map.of("tag", 4));"#,
+            flat,
+            &facts,
+        ),
+        (
+            "dfu_map_name",
+            r#"mapped().fieldOf("tag").toString();"#,
+            xmap,
+            &facts,
+        ),
+        (
+            "dfu_map_encode",
+            "flat().encodeStart(JavaOps.INSTANCE, 4);",
+            flat,
+            &facts,
+        ),
+        (
+            "dfu_map_argument",
+            "net.minecraft.util.random.Weighted.codec(mapped());",
+            xmap,
+            &facts,
+        ),
+    ] {
+        let report = launch(name, code, surface);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{name}: {report}");
+        assert!(
+            failed[0].as_str().unwrap().contains(member)
+                && failed[0]
+                    .as_str()
+                    .unwrap()
+                    .contains("unknown value from counted host call"),
+            "{name}: {report}"
+        );
+        let counts = hotspot_counts(&report);
+        let mapping = member == flat || member == xmap;
+        assert_eq!(
+            counts.len(),
+            if mapping { 2 } else { 1 },
+            "{name}: {report}"
+        );
+        assert!(
+            counts.iter().any(|(k, n)| k.contains(member) && *n == 1),
+            "{name}: {report}"
+        );
+        if mapping {
+            assert!(
+                counts.iter().any(|(k, n)| k.contains(tag_codec) && *n == 1),
+                "{name}: {report}"
+            );
+        }
+    }
+}
+
+/// A sealed Holder may be retained in a mod record, with no claim about
+/// which implementation, registry key or value the counted field holds.
+#[test]
+fn pinned_sealed_holder_placeholder_preserves_counts_and_refuses_observation() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "sealed-holder";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path, opts: &str| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/HolderStorage.java",
+            &format!(
+                r#"package probe;
+import java.util.Map;
+import net.minecraft.core.Holder;
+import net.minecraft.world.level.saveddata.maps.MapDecorationTypes;
+public class HolderStorage {{
+    record Row(Holder<?> decoration) {{}}
+    static final Map<String, Row> ROWS = Map.of(
+        "a", new Row(MapDecorationTypes.DESERT_VILLAGE),
+        "b", new Row(MapDecorationTypes.PLAINS_VILLAGE),
+        "c", new Row(MapDecorationTypes.DESERT_VILLAGE));
+    static Object saved;
+    public void onInitialize() {{
+        if (ROWS.size() != 3) throw new AssertionError();
+        Holder<?> h = ROWS.get("b").decoration();
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, opts, &jar)
+    };
+    let field = |name: &str| {
+        format!(
+            "net/minecraft/world/level/saveddata/maps/MapDecorationTypes#{name}Lnet/minecraft/core/Holder;"
+        )
+    };
+    let first = field("DESERT_VILLAGE");
+    let second = field("PLAINS_VILLAGE");
+    let guarded = "-Ddecaf.rewrite.cache=off";
+    for (name, body, site) in [
+        ("holder_keep", "saved = h;", ""),
+        ("holder_observe", "saved = h.value();", "#value()"),
+        (
+            "holder_default",
+            "saved = h.getRegisteredName();",
+            "#getRegisteredName()",
+        ),
+        (
+            "holder_subtype",
+            "saved = h instanceof Holder.Reference<?>;",
+            "instanceof net/minecraft/core/Holder$Reference",
+        ),
+        (
+            "holder_class",
+            "saved = Holder.Direct.class.isInstance(h);",
+            "java/lang/Class#isInstance",
+        ),
+        (
+            "holder_identity",
+            "saved = h == ROWS.get(\"a\").decoration();",
+            "==",
+        ),
+        ("holder_null", "saved = h == null;", "ifnon"),
+    ] {
+        let report = launch(name, body, &facts, guarded);
+        assert_eq!(
+            hotspot_counts(&report),
+            [(first.clone(), 2), (second.clone(), 1)],
+            "{name}: {report}"
+        );
+        let failures = report["failed"].as_array().unwrap();
+        if site.is_empty() {
+            assert!(failures.is_empty(), "{report}");
+        } else {
+            assert_eq!(failures.len(), 1, "{report}");
+            let failure = failures[0].as_str().unwrap();
+            assert!(
+                failure.contains(site)
+                    && failure.contains(&format!(
+                        "unknown value from counted host call {second} was used"
+                    )),
+                "{name}: {report}"
+            );
+        }
+    }
+
+    // SAVANNA_VILLAGE has no strong reference in ROWS. A separate helper
+    // drops the local before collection. Use another counted Holder as the
+    // GC control to catch any accidental pinning of dynamic producers.
+    let retained = launch(
+        "holder_lifetime",
+        r#"
+        class Retained {
+            static java.lang.ref.WeakReference<Object> field() {
+                return new java.lang.ref.WeakReference<>(MapDecorationTypes.SAVANNA_VILLAGE);
+            }
+            @SuppressWarnings({"rawtypes", "unchecked"})
+            static java.lang.ref.WeakReference<Object> dynamic() {
+                net.minecraft.core.Registry raw = net.minecraft.core.registries.BuiltInRegistries.ITEM;
+                return new java.lang.ref.WeakReference<>(raw.wrapAsHolder("dummy"));
+            }
+            static volatile byte[][] pressure;
+            static void check() {
+                var saved = field();
+                var control = dynamic();
+                for (int round = 0; round < 3 && !control.refersTo(null); round++) {
+                    pressure = new byte[384][];
+                    try {
+                        for (int i = 0; i < pressure.length && !control.refersTo(null); i++)
+                            pressure[i] = new byte[256 * 1024];
+                    } catch (OutOfMemoryError heapFull) {
+                        // The bounded heap has reached a full collection.
+                    } finally {
+                        pressure = null;
+                    }
+                }
+                if (!control.refersTo(null)) throw new AssertionError("pinned dynamic Holder");
+                if (saved.refersTo(null)) throw new AssertionError("lost static Holder");
+            }
+        }
+        Retained.check();
+        "#,
+        &facts,
+        "-Xmx96m -Ddecaf.rewrite.cache=off",
+    );
+    assert_eq!(retained["failed"], serde_json::json!([]), "{retained}");
+    assert_eq!(
+        hotspot_counts(&retained),
+        [
+            ("net/minecraft/core/MappedRegistry#wrapAsHolder(Ljava/lang/Object;)Lnet/minecraft/core/Holder;".into(), 1),
+            (first.clone(), 2),
+            (second.clone(), 1),
+            (field("SAVANNA_VILLAGE"), 1),
+        ],
+        "{retained}"
+    );
+
+    let altered = s.dir.join(tag).join("unpinned.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&altered, text).unwrap();
+    for (name, surface, opts) in [
+        ("holder_unpinned", &altered, guarded),
+        (
+            "holder_unguarded",
+            &facts,
+            "-Ddecaf.placeholders.unguarded=true",
+        ),
+    ] {
+        let report = launch(name, "saved = h;", surface, opts);
+        assert_eq!(hotspot_counts(&report), [(first.clone(), 1)], "{report}");
+        let failures = report["failed"].as_array().unwrap();
+        assert_eq!(failures.len(), 1, "{report}");
+        assert!(
+            failures[0].as_str().unwrap().contains(&format!(
+                "encoding an answer: unknown value from counted host call {first} was used"
+            )),
+            "{report}"
+        );
+    }
+}
+
 /// Only the pinned Fabric field yields an EnumCodec. Exercise the same DFU
 /// interface calls a registration makes, then cross the shim boundary.
 #[test]
@@ -6605,6 +7117,645 @@ public class TagCodec {
     );
     assert_eq!(report["failed"], serde_json::json!([]), "{report}");
     assert!(hotspot_counts(&report).is_empty(), "{report}");
+}
+
+/// Pinned enum ordinals exercise both the JVM lookup and the existing host's
+/// idMapper/composite/map handles. No callback should run at codec construction.
+#[test]
+fn pinned_ordinal_stream_codecs_and_counted_inputs() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "ordinal-stream-codecs";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    let libs = real_libs_dir().unwrap();
+    for name in [
+        "brigadier-1.3.11.jar",
+        "netty-buffer-4.2.16.Final.jar",
+        "netty-common-4.2.16.Final.jar",
+        "joml-1.10.9.jar",
+    ] {
+        cp.push(libs.join(name));
+    }
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/OrdinalCodecs.java",
+            &format!(
+                r#"package probe;
+import java.util.function.IntFunction;
+import java.util.function.ToIntFunction;
+import net.minecraft.network.codec.ByteBufCodecs;
+import net.minecraft.network.codec.StreamCodec;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.util.ByIdMap;
+import static net.minecraft.util.ByIdMap.OutOfBoundsStrategy.*;
+public class OrdinalCodecs {{
+    enum State {{ A, B, C }}
+    enum Indexed {{
+        FIRST(2), SECOND(0), THIRD(1);
+        private final int id;
+        Indexed(int id) {{ this.id = id; }}
+        public int id() {{ return id; }}
+        static IntFunction<Indexed> index() {{ return ByIdMap.continuous(Indexed::id, values(), ZERO); }}
+    }}
+    enum Duplicate {{
+        A(0), B(0);
+        private final int id;
+        Duplicate(int id) {{ this.id = id; }}
+        public int id() {{ return id; }}
+        static IntFunction<Duplicate> index() {{ return ByIdMap.continuous(Duplicate::id, values(), ZERO); }}
+    }}
+    enum Mutable {{
+        A, B;
+        private int id = ordinal();
+        public int id() {{ return id; }}
+        static IntFunction<Mutable> index() {{ return ByIdMap.continuous(Mutable::id, values(), ZERO); }}
+    }}
+    record Packet(State state, int count, boolean enabled) {{}}
+    static final ToIntFunction<State> getter = Enum::ordinal;
+    static <E extends Enum<E>> IntFunction<E> adapted(E[] values) {{
+        return ByIdMap.continuous(x -> x.ordinal(), values, ZERO);
+    }}
+    static <E extends Enum<E>> IntFunction<E> impure(E[] values) {{
+        return ByIdMap.continuous(x -> {{ throw new AssertionError(x.ordinal()); }}, values, ZERO);
+    }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(
+            s,
+            "main",
+            facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off -Xmx96m",
+            &jar,
+        )
+    };
+    let report = launch(
+        "ordinal_codecs",
+        r#"
+        State[] values = {State.C, State.A, State.B};
+        IntFunction<State> wrap = ByIdMap.continuous(getter, values, WRAP);
+        IntFunction<State> again = ByIdMap.continuous(getter, values, WRAP);
+        IntFunction<State> zero = ByIdMap.continuous(getter, values, ZERO);
+        if (adapted(values).apply(2) != State.C) throw new AssertionError("ordinal adapter");
+        var index = Indexed.index();
+        if (index.apply(0) != Indexed.SECOND || index.apply(2) != Indexed.FIRST
+                || index.apply(-1) != Indexed.SECOND) throw new AssertionError("verified field getter");
+        if (values[0] != State.C || values[1] != State.A || values[2] != State.B)
+            throw new AssertionError("mutated source");
+        values[1] = null;
+        if (wrap == again || wrap.getClass() != again.getClass() || wrap.getClass() == zero.getClass()
+                || !zero.getClass().isHidden() || wrap.getClass().getNestHost() != ByIdMap.class)
+            throw new AssertionError("lookup identity");
+        for (int i : new int[]{Integer.MIN_VALUE, -4, -1, 0, 1, 2, 3, Integer.MAX_VALUE}) {
+            if (wrap.apply(i) != State.values()[Math.floorMod(i, 3)]
+                    || zero.apply(i) != State.values()[i >= 0 && i < 3 ? i : 0])
+                throw new AssertionError("bounds " + i);
+        }
+        var byId = ByteBufCodecs.idMapper(zero, getter);
+        if (byId == ByteBufCodecs.idMapper(zero, getter)
+                || !byId.getClass().getName().endsWith("ByteBufCodecs$31"))
+            throw new AssertionError("id mapper");
+        var packet = StreamCodec.composite(byId, Packet::state, ByteBufCodecs.VAR_INT,
+                Packet::count, ByteBufCodecs.BOOL, Packet::enabled, Packet::new);
+        if (!packet.getClass().getName().endsWith("StreamCodec$9")
+                || !packet.map(Packet::state, st -> new Packet(st, 0, false))
+                        .getClass().getName().endsWith("StreamCodec$4")
+                || !byId.apply(ByteBufCodecs.list()).getClass().getName().endsWith("ByteBufCodecs$26"))
+            throw new AssertionError("composition");
+        var registry = ResourceKey.createRegistryKey(Identifier.parse("test:things"));
+        var keys = ResourceKey.streamCodec(registry);
+        if (keys == ResourceKey.streamCodec(registry) || !keys.getClass().getName().endsWith("StreamCodec$4"))
+            throw new AssertionError("registry key mapping");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert!(hotspot_counts(&report).is_empty(), "{report}");
+
+    // Check original callback identities, not just fresh factory class names.
+    // A reference cycle is collectable when the last outer codec is dropped.
+    let retained = launch(
+        "ordinal_retained",
+        r#"
+        class Retained {
+            static Object root;
+            static Object optional;
+            static StreamCodec<?, IntFunction<State>> unit;
+            static java.lang.ref.WeakReference<IntFunction<State>> unitRef;
+            static final java.util.List<java.lang.ref.WeakReference<?>> refs = new java.util.ArrayList<>();
+            static <T> T track(T value) {
+                refs.add(new java.lang.ref.WeakReference<>(value));
+                return value;
+            }
+            static void build() {
+                var lookup = track(ByIdMap.continuous(getter, State.values(), ZERO));
+                var id = track(ByteBufCodecs.idMapper(lookup, getter));
+                Object marker = new Object();
+                java.util.function.Function<Packet, State> state =
+                        track(p -> { throw new AssertionError(marker); });
+                var packet = track(StreamCodec.composite(id, state, ByteBufCodecs.VAR_INT,
+                        Packet::count, ByteBufCodecs.BOOL, Packet::enabled, Packet::new));
+                root = track(packet.map(Packet::state, st -> new Packet(st, 0, false)));
+                // This second lookup has no owner other than the unit codec.
+                var instance = track(ByIdMap.continuous(getter, State.values(), WRAP));
+                unitRef = new java.lang.ref.WeakReference<>(instance);
+                unit = track(StreamCodec.unit(instance));
+                if (!unit.getClass().getName().endsWith("StreamCodec$3"))
+                    throw new AssertionError("wrong unit class");
+                var original = track(ByteBufCodecs.idMapper(ByIdMap.continuous(getter, State.values(), ZERO), getter));
+                optional = track(ByteBufCodecs.optional(original));
+                if (!optional.getClass().getName().endsWith("ByteBufCodecs$25"))
+                    throw new AssertionError("wrong optional class");
+            }
+            // Keep all pressure allocations live together. Recycling a small
+            // ring can leave promoted objects unexamined across many young GCs.
+            static volatile byte[][] pressure;
+            static void collect(java.lang.ref.WeakReference<?> target, String label) {
+                // refersTo(null) never makes the referent strong for a GC.
+                for (int round = 0; round < 3 && !target.refersTo(null); round++) {
+                    pressure = new byte[384][];
+                    try {
+                        for (int i = 0; i < pressure.length && !target.refersTo(null); i++)
+                            pressure[i] = new byte[256 * 1024];
+                    } catch (OutOfMemoryError heapFull) {
+                        // The bounded -Xmx96m heap has reached a full collection.
+                    } finally {
+                        pressure = null;
+                    }
+                }
+                if (!target.refersTo(null)) throw new AssertionError("still reachable: " + label);
+            }
+            static void checkUnit() {
+                if (!unitRef.refersTo(unit.decode(null)))
+                    throw new AssertionError("unit returned a different lookup");
+            }
+            static void check() {
+                build();
+                collect(new java.lang.ref.WeakReference<>(new Object()), "GC control");
+                String[] names = {"lookup", "id mapper", "getter", "composite", "mapped",
+                                  "unit lookup", "unit", "original", "optional"};
+                for (int i = 0; i < refs.size(); i++)
+                    if (refs.get(i).refersTo(null)) throw new AssertionError("lost capture: " + names[i]);
+                checkUnit();
+                optional = null;
+                root = null;
+                unit = null;
+                for (int i = refs.size() - 1; i >= 0; i--) collect(refs.get(i), names[i]);
+            }
+        }
+        Retained.check();
+        "#,
+        &facts,
+    );
+    assert_eq!(retained["failed"], serde_json::json!([]), "{retained}");
+    assert!(hotspot_counts(&retained).is_empty(), "{retained}");
+
+    // A static field still counts. Neither the two-component constructor nor
+    // the list operation examines a component, getter or packet constructor.
+    let deferred = launch(
+        "deferred_stream_components",
+        r#"
+        record Motion(net.minecraft.world.phys.Vec3 pos, float strength) {}
+        var vector = net.minecraft.world.phys.Vec3.STREAM_CODEC;
+        var pair = StreamCodec.composite(vector, Motion::pos, ByteBufCodecs.FLOAT,
+                Motion::strength, Motion::new);
+        var again = StreamCodec.composite(vector, Motion::pos, ByteBufCodecs.FLOAT,
+                Motion::strength, Motion::new);
+        if (pair == again || !pair.getClass().getName().endsWith("StreamCodec$8"))
+            throw new AssertionError("pair identity");
+        var element = net.minecraft.world.item.component.SuspiciousStewEffects.Entry.STREAM_CODEC;
+        StreamCodec.CodecOperation<net.minecraft.network.RegistryFriendlyByteBuf,
+                net.minecraft.world.item.component.SuspiciousStewEffects.Entry,
+                java.util.List<net.minecraft.world.item.component.SuspiciousStewEffects.Entry>> op =
+                ByteBufCodecs.list();
+        var list = op.apply(element);
+        if (list == op.apply(element) || !list.getClass().getName().endsWith("ByteBufCodecs$26"))
+            throw new AssertionError("collection identity");
+        record Recipe(int a, int b, int c, int d, net.minecraft.core.component.DataComponentPatch patch) {}
+        var patch = net.minecraft.core.component.DataComponentPatch.STREAM_CODEC;
+        var recipe = StreamCodec.composite(ByteBufCodecs.INT, Recipe::a,
+                ByteBufCodecs.INT, Recipe::b, ByteBufCodecs.INT, Recipe::c,
+                ByteBufCodecs.INT, Recipe::d, patch, Recipe::patch, Recipe::new);
+        if (!recipe.getClass().getName().endsWith("StreamCodec$11"))
+            throw new AssertionError("component patch capture");
+        "#,
+        &facts,
+    );
+    assert_eq!(deferred["failed"], serde_json::json!([]), "{deferred}");
+    let counts = hotspot_counts(&deferred);
+    assert_eq!(counts.len(), 3, "{deferred}");
+    for key in [
+        "DataComponentPatch#STREAM_CODEC",
+        "Vec3#STREAM_CODEC",
+        "SuspiciousStewEffects$Entry#STREAM_CODEC",
+    ] {
+        assert!(
+            counts.iter().any(|(m, n)| m.contains(key) && *n == 1),
+            "{deferred}"
+        );
+    }
+    let unsupported = launch(
+        "ordinal_unsupported",
+        r#"
+        ByIdMap.continuous(getter, new State[]{State.A, State.A}, ZERO);
+        ByIdMap.continuous(getter, new State[]{State.A, State.C}, ZERO);
+        ByIdMap.continuous(getter, new State[]{}, WRAP);
+        ByIdMap.continuous(getter, new State[]{State.A, null}, ZERO);
+        ByIdMap.continuous(x -> { throw new AssertionError("unexpected callback"); }, State.values(), WRAP);
+        impure(State.values());
+        Duplicate.index();
+        Mutable.index();
+        ByIdMap.continuous(getter, State.values(), CLAMP);
+        ByIdMap.continuous(getter, State.values(), CLAMP);
+        "#,
+        &facts,
+    );
+    assert_eq!(
+        unsupported["failed"],
+        serde_json::json!([]),
+        "{unsupported}"
+    );
+    let counts = hotspot_counts(&unsupported);
+    // Each rejected call falls back to the normal model. Each distinct strategy
+    // first crosses as a counted static field, including the unsupported CLAMP.
+    assert_eq!(counts.len(), 4, "{unsupported}");
+    for (key, expected) in [
+        ("ByIdMap#continuous", 10),
+        ("ByIdMap$OutOfBoundsStrategy#ZERO", 1),
+        ("ByIdMap$OutOfBoundsStrategy#WRAP", 1),
+        ("ByIdMap$OutOfBoundsStrategy#CLAMP", 1),
+    ] {
+        assert!(
+            counts
+                .iter()
+                .any(|(m, n)| m.contains(key) && *n == expected),
+            "{unsupported}"
+        );
+    }
+
+    let altered = s.dir.join(tag).join("unverified.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&altered, text).unwrap();
+    for (name, body, member, surface) in [
+        (
+            "deferred_stream_component_use",
+            "net.minecraft.core.component.DataComponentPatch.STREAM_CODEC.getClass();",
+            "DataComponentPatch#STREAM_CODEC",
+            &facts,
+        ),
+        (
+            "deferred_stream_leaf_use",
+            "net.minecraft.world.phys.Vec3.STREAM_CODEC.getClass();",
+            "Vec3#STREAM_CODEC",
+            &facts,
+        ),
+        (
+            "deferred_stream_decode",
+            r#"record Motion(net.minecraft.world.phys.Vec3 pos, float strength) {}
+            StreamCodec.composite(net.minecraft.world.phys.Vec3.STREAM_CODEC,
+                Motion::pos, ByteBufCodecs.FLOAT, Motion::strength, Motion::new).decode(null).getClass();"#,
+            "#decode",
+            &facts,
+        ),
+        (
+            "deferred_stream_mixed",
+            r#"record Pair(net.minecraft.world.phys.Vec3 a, net.minecraft.world.phys.Vec3 b) {}
+            StreamCodec.composite(net.minecraft.world.phys.Vec3.STREAM_CODEC, Pair::a,
+                net.minecraft.world.phys.Vec3.LP_STREAM_CODEC, Pair::b, Pair::new).getClass();"#,
+            "StreamCodec#composite",
+            &facts,
+        ),
+        (
+            "deferred_stream_unpinned",
+            r#"record Motion(net.minecraft.world.phys.Vec3 pos, float strength) {}
+            StreamCodec.composite(net.minecraft.world.phys.Vec3.STREAM_CODEC,
+                Motion::pos, ByteBufCodecs.FLOAT, Motion::strength, Motion::new).getClass();"#,
+            "StreamCodec#composite",
+            &altered,
+        ),
+        (
+            "ordinal_unpinned",
+            "ByIdMap.continuous(getter, State.values(), ZERO).getClass();",
+            "ByIdMap#continuous",
+            &altered,
+        ),
+        (
+            "ordinal_decode",
+            "ByteBufCodecs.idMapper(ByIdMap.continuous(getter, State.values(), ZERO), getter).decode(null).getClass();",
+            "#decode",
+            &facts,
+        ),
+    ] {
+        let report = launch(name, body, surface);
+        assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+        assert!(
+            hotspot_counts(&report)
+                .iter()
+                .any(|(key, _)| key.contains(member)),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn pinned_or_compressed_keeps_the_anonymous_codec_and_counts_observations() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "or-compressed";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/CompressedCodec.java",
+            &format!(
+                r#"package probe;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.util.ExtraCodecs;
+
+public class CompressedCodec {{
+    public void onInitialize() {{
+        Codec<String> normal = Codec.STRING;
+        Codec<String> compressed = ExtraCodecs.idResolverCodec(s -> 0, i -> "test", -1);
+        Codec<String> codec = ExtraCodecs.orCompressed(normal, compressed);
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let report = launch(
+        "compressed_codec",
+        r#"
+        var second = ExtraCodecs.orCompressed(normal, compressed);
+        if (!"net.minecraft.util.ExtraCodecs$2".equals(codec.getClass().getName())
+                || second.getClass() != codec.getClass()
+                || codec == second || codec.equals(second) || !codec.equals(codec)
+                || codec.hashCode() != System.identityHashCode(codec))
+            throw new AssertionError("anonymous Codec identity");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert!(hotspot_counts(&report).is_empty(), "{report}");
+
+    let altered = s.dir.join(tag).join("unpinned.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&altered, text).unwrap();
+    for (name, body, member, path) in [
+        (
+            "compressed_unpinned",
+            "codec.getClass();",
+            "ExtraCodecs#orCompressed",
+            &altered,
+        ),
+        (
+            "compressed_to_string",
+            "codec.toString();",
+            "ExtraCodecs$2#toString",
+            &facts,
+        ),
+        (
+            "compressed_encode",
+            r#"codec.encodeStart(JsonOps.INSTANCE, "test");"#,
+            "ExtraCodecs$2#encode",
+            &facts,
+        ),
+        (
+            "compressed_decode",
+            "codec.parse(JsonOps.COMPRESSED, new JsonPrimitive(0));",
+            "ExtraCodecs$2#decode",
+            &facts,
+        ),
+        (
+            "compressed_map_sibling",
+            r#"ExtraCodecs.orCompressed(normal.fieldOf("x"), compressed.fieldOf("x")).getClass();"#,
+            "ExtraCodecs#orCompressed",
+            &facts,
+        ),
+    ] {
+        let report = launch(name, body, path);
+        assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 1, "{report}");
+        assert!(counts[0].0.contains(member), "{report}");
+        assert_eq!(counts[0].1, 1, "{report}");
+    }
+}
+
+/// An unresolved lookup is a real #705 placeholder. Only the integer resolver
+/// can retain this particular argument without evaluating it.
+#[test]
+fn counted_enum_lookup_is_deferred_only_as_a_resolver_capture() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-enum-lookup";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/CountedLookup.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JavaOps;
+import java.util.Arrays;
+import java.util.List;
+import java.util.function.ToIntFunction;
+import net.minecraft.util.ExtraCodecs;
+import net.minecraft.util.Util;
+
+public class CountedLookup {{
+    enum Mode {{ A, B, C }}
+    static ToIntFunction<Mode> held;
+    static Codec<Mode> stored;
+    static class Trap extends java.util.ArrayList<Mode> {{
+        public Object[] toArray() {{ throw new AssertionError("untrusted list read"); }}
+    }}
+    static ToIntFunction<Mode> lookup() {{
+        return Util.createIndexLookup(Arrays.asList(Mode.values()));
+    }}
+    static Codec<Mode> resolve(ToIntFunction<Mode> function) {{
+        Mode[] values = Mode.values();
+        return ExtraCodecs.idResolverCodec(function,
+                i -> i >= 0 && i < values.length ? values[i] : null, -1);
+    }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let verify = |report: &Value, member: &str, total: usize, success: bool| {
+        assert_eq!(
+            report["failed"].as_array().unwrap().len(),
+            usize::from(!success),
+            "{report}"
+        );
+        let counts = hotspot_counts(report);
+        assert_eq!(counts.len(), 1, "{report}");
+        assert!(counts[0].0.contains(member), "{report}");
+        assert_eq!(counts[0].1, total, "{report}");
+        if !success {
+            assert!(
+                report["failed"][0].as_str().unwrap().contains(member),
+                "{report}"
+            );
+        }
+    };
+    let result = launch(
+        "deferred_registration",
+        r#"
+        held = lookup();
+        stored = resolve(held);
+        Codec<Mode> other = resolve(lookup());
+        if (stored == other || stored.getClass() != other.getClass()
+                || stored.getClass() != ExtraCodecs.<Mode>idResolverCodec(m -> 0, i -> Mode.A, -1).getClass())
+            throw new AssertionError("real DFU factory");
+        if (!stored.fieldOf("key").keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("key"))
+                || !other.listOf().parse(JavaOps.INSTANCE, List.of()).getOrThrow().isEmpty())
+            throw new AssertionError("DFU defaults");
+        if (stored.parse(JavaOps.INSTANCE, 1).getOrThrow() != Mode.B)
+            throw new AssertionError("independent reverse callback");
+        "#,
+        &facts,
+    );
+    verify(&result, "Util#createIndexLookup", 2, true);
+
+    let altered = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&altered, text).unwrap();
+    let report = launch("deferred_unpinned", "stored = resolve(lookup());", &altered);
+    verify(&report, "Util#createIndexLookup", 1, false);
+    for (name, body, n) in [
+        ("deferred_apply", "lookup().applyAsInt(Mode.A);", 1),
+        (
+            "deferred_stream",
+            "List.of(Mode.A).stream().mapToInt(lookup()).sum();",
+            1,
+        ),
+        ("deferred_object", "lookup().toString();", 1),
+        (
+            "deferred_encode",
+            "resolve(lookup()).encodeStart(JavaOps.INSTANCE, Mode.B);",
+            1,
+        ),
+        (
+            "deferred_custom",
+            "stored = resolve(Util.createIndexLookup(new Trap()));",
+            1,
+        ),
+        (
+            "deferred_dupes",
+            "stored = resolve(Util.createIndexLookup(Arrays.asList(Mode.A, Mode.A)));",
+            1,
+        ),
+        (
+            "deferred_prior_invalid",
+            "held = Util.createIndexLookup(Arrays.asList(Mode.B)); stored = resolve(lookup());",
+            2,
+        ),
+        (
+            "deferred_prior_valid",
+            "held = lookup(); stored = resolve(Util.createIndexLookup(Arrays.asList(Mode.B)));",
+            2,
+        ),
+    ] {
+        let report = launch(name, body, &facts);
+        verify(&report, "Util#createIndexLookup", n, false);
+    }
+    let report = launch(
+        "deferred_identity",
+        "stored = resolve(Util.createIndexIdentityLookup(Arrays.asList(Mode.values())));",
+        &facts,
+    );
+    verify(&report, "Util#createIndexIdentityLookup", 1, false);
+    let report = launch(
+        "deferred_compressed",
+        r#"
+        Codec<Mode> normal = Codec.STRING.xmap(Mode::valueOf, Mode::name);
+        stored = ExtraCodecs.orCompressed(normal, resolve(lookup()));
+        if (!"net.minecraft.util.ExtraCodecs$2".equals(stored.getClass().getName())
+                || !stored.fieldOf("value").keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("value")))
+            throw new AssertionError("stored compressed field");
+        "#,
+        &facts,
+    );
+    verify(&report, "Util#createIndexLookup", 1, true);
+    let report = launch(
+        "deferred_compressed_encode",
+        r#"
+        Codec<Mode> normal = Codec.STRING.xmap(Mode::valueOf, Mode::name);
+        stored = ExtraCodecs.orCompressed(normal, resolve(lookup()));
+        stored.encodeStart(JavaOps.INSTANCE, Mode.A);
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+    let counts = hotspot_counts(&report);
+    assert_eq!(counts.len(), 2, "{report}");
+    for member in ["Util#createIndexLookup", "ExtraCodecs$2#encode"] {
+        assert!(
+            counts.iter().any(|(k, n)| k.contains(member) && *n == 1),
+            "{report}"
+        );
+    }
 }
 
 /// Codecs R1: `RegistryCodecs.holderSet`, `HolderSetCodec.create`, `GenerationStep$Decoration.CODEC`,

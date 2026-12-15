@@ -176,6 +176,8 @@ public final class DfuCodecs {
     private static final String CODEC_OPERATION =
             "net/minecraft/network/codec/StreamCodec$CodecOperation";
     private static final String BYTE_BUF_CODECS = "net/minecraft/network/codec/ByteBufCodecs";
+    private static final String BY_ID_MAP = "net/minecraft/util/ByIdMap";
+    private static final String BOUNDS_STRATEGY = BY_ID_MAP + "$OutOfBoundsStrategy";
     private static final String DATA_COMPONENT_TYPE = "net/minecraft/core/component/DataComponentType";
     private static final String DATA_COMPONENT_EXACT_PREDICATE =
             "net/minecraft/core/component/DataComponentExactPredicate";
@@ -301,6 +303,7 @@ public final class DfuCodecs {
         Function<Object, Object> weightedValueGetter;
         Function<Object, Object> weightedWeightGetter;
         Function<Object, Object> resourceKeyIdentifierGetter;
+        Function<Object, Object> streamKeyIdentifierGetter;
         Function<Object, Object> tagKeyLocationGetter;
         Function<Object, Object> structurePoolElementProjectionGetter;
         Function<Object, Object> commonInfoShowNotificationGetter;
@@ -309,7 +312,7 @@ public final class DfuCodecs {
         MethodHandle vec3iOffsetCheckCtor;
         MethodHandle intProviderValidateCtor;
         // Actual #705 placeholder objects only. Never compare their keys, classes or equals.
-        final IdentityHashMap<Object, Long> countedCodecFields = new IdentityHashMap<>();
+        final IdentityHashMap<Object, CodecField> countedCodecFields = new IdentityHashMap<>();
         Object identifierCodec;
         Object vec3iCodec;
         Object nonNegativeIntCodec;
@@ -353,6 +356,9 @@ public final class DfuCodecs {
         BiFunction<Object, Object, Object> mobEffectInstanceCtorFn;
 
         // Cached hidden-lambda constructors (one class per owner/indy-site per session).
+        MethodHandle streamKeyCtor;
+        MethodHandle ordinalZeroCtor;
+        MethodHandle ordinalWrapCtor;
         MethodHandle byteBufListBoundedCtor;
         MethodHandle byteBufCollectionOpCtor;
         MethodHandle byteBufCollectionBoundedOpCtor;
@@ -419,17 +425,19 @@ public final class DfuCodecs {
         }
     }
 
+    private record CodecField(long epoch, boolean compoundTag) {}
+
     /**
      * A field with an unknown DFU name cannot be safely materialized as a Codec$2.
      * Its read still counts. Rust admits the identity of the resulting placeholder
      * only after checking the original static route, surface and handle provenance.
      * This JNI upcall holds the bridge state, so it must never call mod code.
      */
-    private static void admitCodecField(Object receiver, long epoch) {
+    private static void admitCodecField(Object receiver, long epoch, boolean compoundTag) {
         if (Driver.loader == null || !(receiver instanceof Placeholder)) return;
         var fields = session().countedCodecFields;
         synchronized (fields) {
-            fields.put(receiver, epoch);
+            fields.put(receiver, new CodecField(epoch, compoundTag));
         }
     }
 
@@ -439,7 +447,8 @@ public final class DfuCodecs {
      * constructs OptionalFieldCodec, and listOf constructs ListCodec. The exact
      * receiver stays inside each wrapper. All data operations and any attempt to
      * stringify that receiver still reach the ordinary counted refusal. In
-     * particular xmap reads the receiver's name eagerly and cannot be included.
+     * particular xmap reads the receiver's name eagerly. The separate
+     * CompoundTag mapping path counts that operation and returns another #705.
      */
     static boolean pinnedRegistrationDefaults(Class<?> type) {
         // Once per placeholder class, with no class initialization or mod lookup.
@@ -484,15 +493,38 @@ public final class DfuCodecs {
         };
     }
 
-    static boolean admittedCodecField(Object receiver) {
+    /** Further pins for the real encoder and decoder captures. */
+    static boolean pinnedMappingDefaults() {
+        String pkg = "com.mojang.serialization.";
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        try {
+            return Carriers.pinnedClass(Class.forName(pkg + "Encoder$1", false, parent),
+                            "82af23a5705684c40832a3c7f67099b4e017e2a74758406459215bd90299920b")
+                    && Carriers.pinnedClass(Class.forName(pkg + "Encoder$2", false, parent),
+                            "e03100ed8b6d38f79e9ab1602b9be2262a22c31ca11620dd61e8619a583d4549")
+                    && Carriers.pinnedClass(Class.forName(pkg + "Decoder$1", false, parent),
+                            "f562f9949cca03af7ae1b2233ff4832c72262dac32408f2db37aa0d41c2ba9fd")
+                    && Carriers.pinnedClass(Class.forName(pkg + "Decoder$2", false, parent),
+                            "e435d6b725d0ef5b536e7b80cf342deae8798c2c479e08ecf044a29a323f33a4")
+                    && Carriers.pinnedClass(Class.forName(pkg + "MapEncoder", false, parent),
+                            "2054a55a26e3c83e3fdf3e64e199e52d11cf10843aca98c2a2c11e5024ada75c")
+                    && Carriers.pinnedClass(Class.forName(pkg + "MapDecoder", false, parent),
+                            "2f4f5da1623c7d2280cae804738354f1a5365f71a836a98cd3475b0c58e929c4");
+        } catch (Exception | LinkageError unavailable) {
+            return false;
+        }
+    }
+
+    static boolean admittedCodecField(Object receiver, boolean compoundTagOnly) {
         SessionSlot slot = activeSession;
         if (slot == null || slot.loader() != Driver.loader) return false;
         var fields = slot.state().countedCodecFields;
-        Long epoch;
+        CodecField field;
         synchronized (fields) {
-            epoch = fields.get(receiver);
+            field = fields.get(receiver);
         }
-        return epoch != null && epoch == Carriers.factsEpoch();
+        return field != null && (!compoundTagOnly || field.compoundTag())
+                && field.epoch() == Carriers.factsEpoch();
     }
 
     /**
@@ -652,6 +684,42 @@ public final class DfuCodecs {
     public static boolean isFactoryAvailable(String kind) {
         if (kind == null) return false;
         try {
+            if ("resourceKeyStreamCodec".equals(kind)) {
+                if (Driver.loader == null) return false;
+                Class<?> key = Driver.classFor(RESOURCE_KEY);
+                Class<?> id = Driver.classFor(IDENTIFIER);
+                Class<?> stream = Driver.classFor(STREAM_CODEC);
+                if (!Carriers.pinnedClass(key,
+                                "c5a5405d0f5c74dd16a209f2ebb5d56c23fb0c9efd80539d93899d6e7adae19f")
+                        || !Carriers.pinnedClass(id,
+                                "4ba62c19459f0540be61499fdc10469424ca4de7e1ad9a3146828e362aa86eae")
+                        || !Carriers.pinnedClass(stream,
+                                "672b1755d78f5661b0b9a85ad8a9c1d047f93552e33823e2b2e9dbd115b00b95")
+                        || !Carriers.pinnedClass(Driver.classFor(STREAM_CODEC + "$4"),
+                                "04227fdff477b04f96713bb7e5973983f08e632a990252c999cb51adbbbac582")) return false;
+                Method bind = key.getDeclaredMethod("lambda$streamCodec$0", key, id);
+                Method base = id.getMethod("$decaf$get$STREAM_CODEC");
+                Method create = key.getMethod("create", key, id);
+                Method get = key.getMethod("identifier");
+                Method map = stream.getMethod("map", Function.class, Function.class);
+                return bind.isSynthetic() && Modifier.isStatic(bind.getModifiers()) && bind.getReturnType() == key
+                        && base.isSynthetic() && Modifier.isStatic(base.getModifiers()) && base.getReturnType() == stream
+                        && Modifier.isStatic(create.getModifiers()) && create.getReturnType() == key
+                        && !Modifier.isStatic(get.getModifiers()) && get.getReturnType() == id
+                        && !Modifier.isStatic(map.getModifiers()) && map.getReturnType() == stream;
+            }
+            if ("byIdMapContinuous".equals(kind)) {
+                if (Driver.loader == null) return false;
+                Class<?> owner = Driver.classFor(BY_ID_MAP);
+                Class<?> bounds = Driver.classFor(BOUNDS_STRATEGY);
+                if (!Carriers.pinnedClass(owner,
+                                "c6ade54a04c42c2f75cbe0572747787e35957b3713e282e7665c8610a0debca7")
+                        || !Carriers.pinnedClass(bounds,
+                                "c0c416131f695fdb6b27411a148cffb28288b3d3bb67bc99271cbf6a414f3876")
+                        || !bounds.isEnum() || bounds.getSuperclass() != Enum.class) return false;
+                Method continuous = owner.getMethod("continuous", ToIntFunction.class, Object[].class, bounds);
+                return Modifier.isStatic(continuous.getModifiers()) && continuous.getReturnType() == IntFunction.class;
+            }
             if ("streamCodecApply".equals(kind)) {
                 if (Driver.loader == null) return false;
                 Class<?> scCls = Driver.classFor(STREAM_CODEC);
@@ -671,6 +739,9 @@ public final class DfuCodecs {
             }
             ClassLoader parent = DfuCodecs.class.getClassLoader();
             Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
+            if ("orCompressed".equals(kind)) {
+                return Driver.loader != null && Carriers.isCompressedCodecShim(Driver.classFor(EXTRA_CODECS + "$2"));
+            }
             if ("holderSetCodec".equals(kind)) {
                 if (!isShimCodecAvailable(HOLDER_SET_CODEC, codecCls, parent)) return false;
                 codecCls.getMethod("listOf");
@@ -1451,6 +1522,160 @@ public final class DfuCodecs {
         }
         return invokeUnwrapped(codec.getMethod("xmap", Function.class, Function.class),
                 getOrBuildIdentifierCodec(codec, result), toTag, fromTag);
+    }
+
+    /** The registry is captured by the pinned (ResourceKey, Identifier) -> ResourceKey
+     * stream mapper. Delegate to the existing model so it owns the exact fresh StreamCodec
+     * and all wire operations still pass through the normal bridge. */
+    private static Object resourceKeyStreamCodec(Object registryKey) throws Throwable {
+        Class<?> key = Driver.classFor(RESOURCE_KEY);
+        Class<?> id = Driver.classFor(IDENTIFIER);
+        Class<?> stream = Driver.classFor(STREAM_CODEC);
+        Object base = invokeUnwrapped(id.getMethod("$decaf$get$STREAM_CODEC"), null);
+        Placeholders.check(base, RESOURCE_KEY + "#streamCodec");
+        MethodHandle ctor;
+        Function<Object, Object> fromKey;
+        SessionState st = session();
+        synchronized (st) {
+            if (st.streamKeyCtor == null) {
+                ClassDesc keyDesc = ClassDesc.ofInternalName(RESOURCE_KEY);
+                ClassDesc idDesc = ClassDesc.ofInternalName(IDENTIFIER);
+                st.streamKeyCtor = defineExactLambda(RESOURCE_KEY, FN_DESC, "apply",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object),
+                        new ClassDesc[]{ keyDesc }, new Class<?>[]{ key },
+                        (self, mb) -> {
+                            mb.aload(0).getfield(self, "arg$1", keyDesc);
+                            mb.aload(1).checkcast(idDesc);
+                            mb.invokestatic(keyDesc, "create", MethodTypeDesc.of(keyDesc, keyDesc, idDesc));
+                            mb.areturn();
+                        }, true);
+            }
+            ctor = st.streamKeyCtor;
+            if (st.streamKeyIdentifierGetter == null) {
+                st.streamKeyIdentifierGetter = defineMethodRefGetter(RESOURCE_KEY, RESOURCE_KEY, key.getMethod("identifier"));
+            }
+            fromKey = st.streamKeyIdentifierGetter;
+        }
+        Object toKey = ctor.invoke(registryKey);
+        return invokeUnwrapped(stream.getMethod("map", Function.class, Function.class), base, toKey, fromKey);
+    }
+
+    // ---- ByIdMap.continuous for enum ordinal tables --------------------------------------
+
+    private record EnumIndex(Enum<?>[] values, int[] ids) {}
+
+    // The pinned continuous shim passes its Java arguments directly to Bridge.call.
+    // Prove only that factory's actual ZERO or WRAP singleton. Ordinary crossings
+    // and unsupported calls keep the normal enum-field dispatch and its accounting.
+    private static boolean supportedStrategy(Object strategy) throws ReflectiveOperationException {
+        if (!(strategy instanceof Enum<?> mode) || Placeholders.isPlaceholder(mode)) return false;
+        Class<?> bounds = Driver.classFor(BOUNDS_STRATEGY);
+        if (mode.getClass() != bounds || mode.getDeclaringClass() != bounds) return false;
+        String name = switch (mode.ordinal()) {
+            case 0 -> "ZERO";
+            case 1 -> "WRAP";
+            default -> null;
+        };
+        if (name == null || !name.equals(mode.name())) return false;
+        var field = bounds.getDeclaredField(name);
+        return field.isEnumConstant() && field.getType() == bounds
+                && Modifier.isPublic(field.getModifiers()) && Modifier.isStatic(field.getModifiers())
+                && Modifier.isFinal(field.getModifiers()) && field.get(null) == mode;
+    }
+
+    /**
+     * The bridge calls this under STATE. Use only final Enum methods and a
+     * certified direct GETFIELD. Never call the getter here. Unknown callbacks
+     * and IDs outside a dense permutation retain their counted path.
+     */
+    private static Object ordinalSnapshot(Object getter, Object input, Object strategy) throws Throwable {
+        if (!(input instanceof Enum<?>[] values)
+                || values.length == 0 || !values.getClass().componentType().isEnum()
+                || !supportedStrategy(strategy)) return null;
+        boolean ordinal = Lambdas.isEnumOrdinal(getter);
+        MethodHandle read = ordinal ? null : Lambdas.enumField(getter, values.getClass().componentType());
+        if (!ordinal && read == null) return null;
+        Enum<?>[] snapshot = values.clone();
+        boolean[] seen = new boolean[snapshot.length];
+        int[] ids = new int[snapshot.length];
+        for (int i = 0; i < snapshot.length; i++) {
+            Enum<?> value = snapshot[i];
+            if (value == null || Placeholders.isPlaceholder(value)) return null;
+            int id = ordinal ? value.ordinal() : (int) read.invoke(value);
+            if (id < 0 || id >= snapshot.length || seen[id]) return null;
+            ids[i] = id;
+            seen[id] = true;
+        }
+        return new EnumIndex(snapshot, ids);
+    }
+
+    /** Run the actual getter once per value with STATE released, retaining only the sorted copy. */
+    @SuppressWarnings("unchecked")
+    private static Object byIdMapContinuous(Object getter, Object snapshot, Object strategy) throws Throwable {
+        ToIntFunction<Object> toId = (ToIntFunction<Object>) getter;
+        EnumIndex index = (EnumIndex) snapshot;
+        Enum<?>[] values = index.values();
+        Enum<?>[] sorted = values.clone();
+        for (int i = 0; i < values.length; i++) {
+            Enum<?> value = values[i];
+            int id = toId.applyAsInt(value);
+            if (id != index.ids()[i]) {
+                throw Bridge.countAndRefuse(BY_ID_MAP, "continuous",
+                        "(Ljava/util/function/ToIntFunction;[Ljava/lang/Object;L" + BOUNDS_STRATEGY
+                                + ";)Ljava/util/function/IntFunction;", "java/util/function/ToIntFunction#applyAsInt");
+            }
+            sorted[id] = value;
+        }
+        boolean wrap = "WRAP".equals(((Enum<?>) strategy).name());
+        SessionState st = session();
+        MethodHandle ctor;
+        synchronized (st) {
+            if (wrap) {
+                if (st.ordinalWrapCtor == null) st.ordinalWrapCtor = ordinalLookupCtor(true);
+                ctor = st.ordinalWrapCtor;
+            } else {
+                if (st.ordinalZeroCtor == null) st.ordinalZeroCtor = ordinalLookupCtor(false);
+                ctor = st.ordinalZeroCtor;
+            }
+        }
+        return wrap ? ctor.invoke(sorted, sorted.length) : ctor.invoke(sorted.length, sorted, sorted[0]);
+    }
+
+    /** The shim retains private synthetic lambda descriptors. If these do not prove the
+     * capture layout, the normal unverified-hidden-class reflection guard remains active. */
+    private static MethodHandle ordinalLookupCtor(boolean wrap) throws Throwable {
+        ClassDesc array = ConstantDescs.CD_Object.arrayType();
+        Class<?>[] captures = wrap ? new Class<?>[] {Object[].class, int.class}
+                : new Class<?>[] {int.class, Object[].class, Object.class};
+        ClassDesc[] descs = wrap ? new ClassDesc[] {array, ConstantDescs.CD_int}
+                : new ClassDesc[] {ConstantDescs.CD_int, array, ConstantDescs.CD_Object};
+        int matching = 0;
+        Class<?>[] signature = java.util.Arrays.copyOf(captures, captures.length + 1);
+        signature[captures.length] = int.class;
+        for (Method method : Driver.classFor(BY_ID_MAP).getDeclaredMethods()) {
+            if (method.isSynthetic() && Modifier.isStatic(method.getModifiers())
+                    && method.getName().startsWith("lambda$continuous$")
+                    && method.getReturnType() == Object.class
+                    && java.util.Arrays.equals(method.getParameterTypes(), signature)) matching++;
+        }
+        return defineExactLambda(BY_ID_MAP, INT_FN_DESC, "apply",
+                MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_int), descs, captures,
+                (self, mb) -> {
+                    if (wrap) {
+                        mb.aload(0).getfield(self, "arg$1", array);
+                        mb.iload(1).aload(0).getfield(self, "arg$2", ConstantDescs.CD_int);
+                        mb.invokestatic(ClassDesc.of("java.lang.Math"), "floorMod",
+                                MethodTypeDesc.of(ConstantDescs.CD_int, ConstantDescs.CD_int, ConstantDescs.CD_int));
+                        mb.aaload().areturn();
+                    } else {
+                        Label outside = mb.newLabel();
+                        mb.iload(1).iflt(outside);
+                        mb.iload(1).aload(0).getfield(self, "arg$1", ConstantDescs.CD_int).if_icmpge(outside);
+                        mb.aload(0).getfield(self, "arg$2", array).iload(1).aaload().areturn();
+                        mb.labelBinding(outside);
+                        mb.aload(0).getfield(self, "arg$3", ConstantDescs.CD_Object).areturn();
+                    }
+                }, matching == (wrap ? 2 : 1));
     }
 
     // ---- StreamCodec#apply & ByteBufCodecs CodecOperation factories -----------------------

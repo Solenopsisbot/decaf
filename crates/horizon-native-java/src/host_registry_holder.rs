@@ -920,6 +920,41 @@ pub(crate) fn is_strongly_reachable(handle: &HostRef) -> bool {
     parts(&Value::Host(handle.clone())).is_some_and(|p| p.game_owned || p.bound)
 }
 
+impl StdHost {
+    /// The Java object in the built-in registry row just written by
+    /// `Registry.registerForHolder`. Require the actual bound holder payload
+    /// and the same allocation in the row. A parsed key cannot prove either.
+    pub fn current_holder_registration(&self, holder: &HostRef) -> Option<&Value> {
+        if holder.kind() != HostKind::RegistryHolder {
+            return None;
+        }
+        let [
+            key,
+            id,
+            Value::Host(value),
+            Value::Int(1),
+            Value::Int(0),
+            Value::Ref(None),
+        ] = holder.held()
+        else {
+            return None;
+        };
+        let (root, registry) = host_ids::resource_key_parts(key)?;
+        let row = self.registrations().last()?;
+        let Value::Host(recorded) = &row.value else {
+            return None;
+        };
+        (root == "minecraft:root"
+            && crate::vanilla_registries::is_built_in(&registry)
+            && registry == row.registry
+            && host_ids::identifier_key(id)? == row.id.as_str()
+            && value.kind() == HostKind::JarObject
+            && recorded == value
+            && recorded.origin() == value.origin())
+        .then_some(&row.value)
+    }
+}
+
 fn identity_equals(
     handle: &HostRef,
     other: &Value,
@@ -1366,6 +1401,69 @@ mod tests {
                 .all(|entry| entry.id != "demo:n"),
             "a null holder registration was recorded"
         );
+    }
+
+    #[test]
+    fn current_holder_registration_requires_the_observed_allocation() {
+        let mut host = StdHost::new();
+        let registry = crate::host_registry::registry("minecraft:particle_type");
+        let id = host_ids::identifier("probe", "particle");
+        let value = Value::Host(HostRef::new(HostKind::JarObject, "probe/Particle#01"));
+        let holder = host
+            .invoke(
+                &method(
+                    "registerForHolder",
+                    "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;",
+                ),
+                &[registry.clone(), id.clone(), value.clone()],
+            )
+            .unwrap();
+        let accepts = |host: &StdHost, holder: &Value| {
+            let Value::Host(h) = holder else {
+                panic!("expected holder")
+            };
+            host.current_holder_registration(h).is_some()
+        };
+        assert!(accepts(&host, &holder));
+        assert!(!accepts(&StdHost::new(), &holder));
+        let Value::Host(h) = &holder else {
+            unreachable!()
+        };
+        let text = Value::Host(HostRef::new(HostKind::RegistryHolder, h.key()));
+        assert!(!accepts(&host, &text));
+        for wrong in [
+            make_for_identifier(&registry, &id, &value, false).unwrap(),
+            vanilla("minecraft:particle_type", "probe:particle", value.clone()),
+            make_for_identifier(
+                &registry,
+                &host_ids::identifier("probe", "other"),
+                &value,
+                true,
+            )
+            .unwrap(),
+            make_for_identifier(
+                &registry,
+                &id,
+                &Value::Host(HostRef::new(HostKind::JarObject, "probe/Particle#01")),
+                true,
+            )
+            .unwrap(),
+            make_for_identifier(
+                &crate::host_registry::registry("minecraft:item"),
+                &id,
+                &value,
+                true,
+            )
+            .unwrap(),
+        ] {
+            assert!(!accepts(&host, &wrong), "{wrong:?}");
+        }
+        let custom = crate::host_registry::registry("probe:custom");
+        let other = make_for_identifier(&custom, &id, &value, true).unwrap();
+        host.record_observed_registry("probe:custom", "probe:particle".into(), value);
+        assert!(!accepts(&host, &other));
+        assert!(!accepts(&host, &holder));
+        assert_eq!(host.unknown_host_call_count(), 0);
     }
 
     #[test]
