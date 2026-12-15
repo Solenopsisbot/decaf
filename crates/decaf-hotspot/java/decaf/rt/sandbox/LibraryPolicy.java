@@ -762,6 +762,8 @@ final class LibraryPolicy {
         // Decaf's real MixinInfo instances.
         if (rest.equals("mixin/transformer/MixinInfo")) {
             return (name.equals("getState") && type.equals("()Lorg/spongepowered/asm/mixin/transformer/MixinInfo$State;")
+                    // SELECT resolves IMixinInfo#getClassName to this read of the final className field.
+                    || name.equals("getClassName") && type.equals("()Ljava/lang/String;")
                     || name.equals("remapClassName") && type.equals("(Ljava/lang/String;)Ljava/lang/String;"))
                     ? Action.PASS : Action.COUNT;
         }

@@ -646,10 +646,11 @@ fn config_plugin_runs_once_in_the_jvm() {
             "demo/Main.java",
             r#"package demo;
 public class Main {
-    public static String CONFIG;
+    public static String CONFIG, APPLIED;
     public static void run() {
         if (!"loaded demo.mixin".equals(CONFIG)) throw new AssertionError("plugin onLoad: " + CONFIG);
         if (Worker.value() != 2) throw new AssertionError("kept mixin not applied");
+        if (!"demo.mixin.KeepMixin".equals(APPLIED)) throw new AssertionError("plugin preApply: " + APPLIED);
         if (Worker.other() != 1) throw new AssertionError("vetoed mixin applied");
     }
 }"#,
@@ -666,7 +667,9 @@ public class InitPlugin implements IMixinConfigPlugin {
     public boolean shouldApplyMixin(String target, String mixin) { return !mixin.endsWith("VetoMixin"); }
     public void acceptTargets(Set<String> mine, Set<String> others) {}
     public List<String> getMixins() { return null; }
-    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {
+        Main.APPLIED = i.getClassName();
+    }
     public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
 }"#,
         ),
