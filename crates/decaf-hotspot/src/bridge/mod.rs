@@ -2948,6 +2948,10 @@ impl State {
         let Value::Host(handle) = value else {
             return false;
         };
+        // A generic fallback for a fresh set must never acquire a static pin.
+        if handle.kind() == HostKind::FeatureFlagSet {
+            return self.exact_shim_class(handle).is_some();
+        }
         if session_pinned_kind(self.loader_exact, handle.kind())
             || is_identity_hashed_registry_object(handle)
         {
@@ -3809,8 +3813,18 @@ impl State {
     /// verified-exact-shim allow-list (B2), and present in `facts` as a non-adapter shim.
     fn exact_shim_class<'a>(&mut self, handle: &'a HostRef) -> Option<&'a str> {
         let exact = handle.class()?;
+        // Only the two statics have audited roots. Never use this pin policy
+        // for a newly constructed set, even if its bit mask is the same.
+        if exact == FEATURE_FLAG_SET
+            && (handle.kind() != HostKind::FeatureFlagSet
+                || !matches!(handle.key(), "vanilla:1" | "empty:0")
+                || !self.facts.pinned_fabric_surface()
+                || !self.routes.uses_facts(&self.facts))
+        {
+            return None;
+        }
         if exact == PROVIDER_CHECK
-            && (!self.facts.pinned_command_surface()
+            && (!self.facts.pinned_fabric_surface()
                 || !self.routes.uses_facts(&self.facts)
                 || self.backend.host().registration_level(handle).is_none())
         {
@@ -4422,6 +4436,18 @@ impl State {
                 "bare alloc_object on unverified class {}",
                 class.class
             );
+            if carrier == FEATURE_FLAG_SET
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isFeatureFlagSetShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited FeatureFlagSet shim".into()));
+            }
             if carrier == PROVIDER_CHECK
                 && !env
                     .call_static_method(
@@ -5648,7 +5674,7 @@ impl Backend {
             self.host_calls += 1;
             if route.kind == RouteKind::Static
                 && receiver.is_none()
-                && self.facts.pinned_command_surface()
+                && self.facts.pinned_fabric_surface()
                 && let Some(value) = self.host().registration_predicate(r, args)
             {
                 return Ok(value);
@@ -7246,13 +7272,22 @@ fn is_identity_hashed_registry_object(handle: &HostRef) -> bool {
 const ANY_VERSION_PREDICATE: &str =
     "net/fabricmc/loader/impl/util/version/VersionPredicateParser$AnyVersionPredicate";
 
-/// Audited identity-`Object` exact shims whose real classes genuinely
-/// inherit `Object`'s identity `equals`/`hashCode` (and for `FMLLoader`, `AttachmentType`, and
-/// anonymous stream codecs, `Object#toString`). See [`REAL_INHERITED_DEFAULTS`] for inherited JDK defaults.
+const FEATURE_FLAG_SET: &str = "net/minecraft/world/flag/FeatureFlagSet";
+
+/// Audited exact shims that inherit at least one Object method. Most inherit
+/// identity equals and hashCode. FeatureFlagSet inherits only toString, which
+/// in turn calls its routed hashCode. See [`REAL_INHERITED_DEFAULTS`] for JDK defaults.
 ///
 /// Every entry carries an explicit [`PinPolicy`] stating where its real-game counterpart is
 /// strongly reachable (or why it is weak/unpinned in the real game).
 pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
+    ExactShimEntry {
+        class: FEATURE_FLAG_SET,
+        pin: PinPolicy::Always(
+            "only the static VANILLA_SET (also DEFAULT_FLAGS) and EMPTY handles cross",
+        ),
+        why: "Fabric fdcd7c055 only, final with Object superclass and no interfaces. Pinned equals/hashCode bridge stubs and inherited Object.toString verified by Carriers.isFeatureFlagSetShim",
+    },
     // The running server (`State::set_server_class`), H10 in-game round 2.
     ExactShimEntry {
         class: INTEGRATED_SERVER,

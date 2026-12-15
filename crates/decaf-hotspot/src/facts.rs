@@ -1446,7 +1446,7 @@ impl Facts {
         }
     }
 
-    pub(crate) fn pinned_command_surface(&self) -> bool {
+    pub(crate) fn pinned_fabric_surface(&self) -> bool {
         self.1
             && self.full_surface_digest()
                 == Some("c7d02f8d9c00c8cf17c54e7efd5bc67dc18f331bb140c76a0ae6fe20b8ec44cd")
@@ -1655,7 +1655,7 @@ mod tests {
         let cache = dir.path().join("cache");
         let other = Facts::read_with_cache(path.to_str().unwrap(), Some(cache.clone())).unwrap();
         assert!(matches!(other.0, FactsRepr::Mapped(_)));
-        assert!(!other.pinned_command_surface());
+        assert!(!other.pinned_fabric_surface());
         let digest = hex_digest(&Sha256::digest(text.as_bytes()).into());
         let index = cache.join(format!("{digest}.factsbin"));
         assert!(Facts::cached_index(&index, &digest).is_some());
@@ -1673,7 +1673,7 @@ mod tests {
             let mapped = setting.is_some();
             let facts = Facts::read_with_cache(path.to_str().unwrap(), setting).unwrap();
             assert_eq!(matches!(facts.0, FactsRepr::Mapped(_)), mapped);
-            assert!(facts.pinned_command_surface());
+            assert!(facts.pinned_fabric_surface());
             for (id, name) in [
                 (63954, "LEVEL_GAMEMASTERS"),
                 (63955, "LEVEL_ADMINS"),

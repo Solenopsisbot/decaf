@@ -270,6 +270,30 @@ Host → Java, by the declared type:
 - A Java array argument is read and imported into the runtime before a model call, so a varargs array a mod built reaches models that read its elements. `Component#translatable(String, Object[])` used to stop JEI with "array is not owned by this invocation".
 - An object the *interpreter's* model allocated from a library class has no carrier. Curios' `ModConfigSpec$Builder#configure` answers an `ImmutablePair` allocated in the interpreter's heap. Crossing it needs the model's object fields, which is H4's "no Java object field replication". It is a counted refusal, as before.
 
+### Fabric feature flags during menu registration
+
+The Fabric 26.3 bridge carries two static feature sets on the pinned `fdcd7c055`
+release. `FeatureFlags.DEFAULT_FLAGS` and `VANILLA_SET` share a host handle.
+`FeatureFlagSet.of()` returns the separate empty singleton. Each Java object stays
+pinned for one session. Fresh sets with the same bits have their own serials and
+do not qualify for this route.
+
+The check uses the verified Fabric facts and the route table built from them.
+Before allocation, `Carriers.isFeatureFlagSetShim` checks the shape of the set
+class and the SHA-256 pins for both the set and its static owner. The final set
+has no interfaces.
+The generated `equals` and `hashCode` call the host model. The inherited
+`Object.toString` calls that same hash function. When refreshing the release, run
+`feature_flag_set_static_identity` with the pinned shims and check both class files
+before changing either pin.
+
+The Runes test checks the menu registration and the later refusal of
+`BlockStateProperties.HORIZONTAL_FACING`. In the ordered 195-input replay,
+CreativeCore registered `creativecore:container` and then failed to load
+`ArgumentTypeInfosAccessor`. Easy Anvils reached a lookup on the unknown registry
+of registries. These advances added one menu, bringing the total to 280 registrations.
+Both entrypoints still failed, leaving 115 failures.
+
 ### Exact-class-or-placeholder allow-list and residual carrier gaps
 
 For the game-model families (`OpaqueCodec` and vanilla static `Codec` constants, `StreamCodec`/`ByteBufCodecs`, `StreamCodecOperation`, `Registry` for both `NeoForgeRegistries` and `BuiltInRegistries`, `ResourceKey`, `FabricVersion`, `ModelledCodec`, `DfuCodec`, and `DfuEither`), HotSpot enforces a strict allow-list (`bridge/mod.rs::requires_exact_shim` + `is_verified_exact_shim`, with both boxed and lane paths downgrading unshimmed answers to counted `#705` placeholders): a host value becomes a live Java object **only** when its exact runtime class is known, exists in `facts` as a concrete non-adapter shim with the real name and supertype hierarchy, and appears on the explicit audited `is_verified_exact_shim` allow-list:

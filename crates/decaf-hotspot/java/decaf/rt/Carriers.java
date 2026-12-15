@@ -208,6 +208,25 @@ public final class Carriers {
         }
     }
 
+    // Fabric fdcd7c055. Object.toString calls this class's routed hashCode.
+    // The two static sets are admitted separately from generic final shims.
+    static boolean isFeatureFlagSetShim(Class<?> cls) {
+        try {
+            String owner = "net/minecraft/world/flag/FeatureFlagSet";
+            return cls == load(owner) && isShim(cls)
+                    && cls.getModifiers() == (Modifier.PUBLIC | Modifier.FINAL)
+                    && cls.getSuperclass() == Object.class && cls.getInterfaces().length == 0
+                    && cls.getMethod("toString").getDeclaringClass() == Object.class
+                    && shimDeclaresMethod(owner, "equals", "(Ljava/lang/Object;)Z")
+                    && shimDeclaresMethod(owner, "hashCode", "()I")
+                    && pinnedClass(cls, "fb9d301e2d017a0ceba1059ab66aaa197d515793017968b5c2d17cb9f831c50d")
+                    && pinnedClass(load("net/minecraft/world/flag/FeatureFlags"),
+                            "288034ac7311cf87055c295c9d63b159fe3561b41ea52491d7a7c806df8571ea");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     private static boolean pinnedClass(Class<?> cls, String expected) throws Exception {
         if (cls == null || cls.getClassLoader() != Carriers.class.getClassLoader()) return false;
         try (var stream = cls.getResourceAsStream("/" + internal(cls) + ".class")) {

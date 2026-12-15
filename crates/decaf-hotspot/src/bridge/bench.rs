@@ -864,9 +864,7 @@ mod tests {
         super::super::EXACT_SHIM_OBJECT_OVERRIDDEN
             .iter()
             .map(|entry| entry.class)
-            .filter(|&class| {
-                class != super::super::PROVIDER_CHECK || facts.pinned_command_surface()
-            })
+            .filter(|&class| class != super::super::PROVIDER_CHECK || facts.pinned_fabric_surface())
             .collect()
     }
 
@@ -1100,6 +1098,122 @@ mod tests {
         drop(previous);
         attachment.detach().unwrap();
         // SAFETY: the last scope joined its reaper and the owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    fn feature_flag_set_needs_the_verified_fabric_table() {
+        let mut facts = Facts::default();
+        facts.insert_class(super::super::FEATURE_FLAG_SET, Shim::default());
+        facts.set_full_surface_digest(
+            "c7d02f8d9c00c8cf17c54e7efd5bc67dc18f331bb140c76a0ae6fe20b8ec44cd",
+        );
+        let mut state = State::new(StdHost::with_counted_history(), facts);
+        for key in ["vanilla:1", "empty:0"] {
+            let handle = HostRef::new(HostKind::FeatureFlagSet, key);
+            assert!(state.exact_shim_class(&handle).is_none());
+        }
+    }
+
+    /// Exercise the generated field getters and the actual Object methods on the
+    /// pinned class. Strong pins belong to this session, even across two starts.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn feature_flag_set_static_identity() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) =
+            bridge_fixture_with_shims("feature_flag_set_static_identity", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all JNI references stay within this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        let mut previous = Vec::new();
+        for _ in 0..2 {
+            super::super::scope(&mut env, |env| {
+                let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+                let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+                let flags = "net/minecraft/world/flag/FeatureFlags";
+                let set = "net/minecraft/world/flag/FeatureFlagSet";
+                let desc = "Lnet/minecraft/world/flag/FeatureFlagSet;";
+                // The mask alone never identifies a static. This includes fresh
+                // sets with the same vanilla bit as VANILLA_SET.
+                for key in ["n:1:1", "n:2:0", "vanilla:2", "empty:1"] {
+                    let handle = HostRef::new(HostKind::FeatureFlagSet, key);
+                    assert!(with(|s| s.exact_shim_class(&handle).is_none()));
+                    assert!(!with(|s| s.should_session_pin(&Value::Host(handle))));
+                }
+                let mut get = |class, name| {
+                    env.call_static_method(class, name, format!("(){desc}"), &[])
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))
+                };
+                let vanilla = get(flags, "$decaf$get$VANILLA_SET")?;
+                let other = get(flags, "$decaf$get$DEFAULT_FLAGS")?;
+                let empty = get(set, "of")?;
+                let again = get(set, "of")?;
+                assert!(env.is_same_object(&vanilla, &other).unwrap());
+                assert!(env.is_same_object(&empty, &again).unwrap());
+                assert!(!env.is_same_object(&vanilla, &empty).unwrap());
+                let mut held = Vec::new();
+                // 26.3 uses (int) HashCommon.mix(mask), masks 1 and 0.
+                for (object, is_empty, hash) in [(&vanilla, false, -1731926831), (&empty, true, 0)]
+                {
+                    assert!(env.is_instance_of(object, set).unwrap());
+                    assert_eq!(
+                        env.call_method(object, "isEmpty", "()Z", &[])
+                            .and_then(|v| v.z())
+                            .map_err(|_| crate::java_error(env))?,
+                        is_empty
+                    );
+                    assert_eq!(
+                        env.call_method(object, "hashCode", "()I", &[])
+                            .and_then(|v| v.i())
+                            .map_err(|_| crate::java_error(env))?,
+                        hash
+                    );
+                    assert_eq!(
+                        env.call_method(
+                            object,
+                            "equals",
+                            "(Ljava/lang/Object;)Z",
+                            &[JValue::Object(&vanilla)]
+                        )
+                        .and_then(|v| v.z())
+                        .map_err(|_| crate::java_error(env))?,
+                        !is_empty
+                    );
+                    let text = env
+                        .call_method(object, "toString", "()Ljava/lang/String;", &[])
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    let text: String = env.get_string((&text).into()).unwrap().into();
+                    assert_eq!(
+                        text,
+                        format!("net.minecraft.world.flag.FeatureFlagSet@{hash:x}")
+                    );
+                    with(|s| {
+                        let value = s.decode_value(env, object, desc).ok().unwrap();
+                        let id = s.handles.id(&value).unwrap();
+                        assert!(s.session_pins.contains_key(&id));
+                    });
+                    for old in &previous {
+                        assert!(!env.is_same_object(object, old).unwrap());
+                    }
+                    held.push(env.new_global_ref(object).unwrap());
+                }
+                previous = held;
+                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 0);
+                Ok(())
+            })
+            .unwrap();
+        }
+        drop(previous);
+        attachment.detach().unwrap();
+        // SAFETY: both sessions have closed and the owner detached.
         unsafe { vm.destroy() }.unwrap();
         std::fs::remove_dir_all(out).unwrap();
     }

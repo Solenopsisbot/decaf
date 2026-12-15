@@ -19,16 +19,12 @@ use sha2::{Digest, Sha512};
 use std::path::Path;
 use std::process::Command;
 
-/// The one bridge refusal the launch may make: `RuneCraftingScreenHandler.<clinit>` builds its
-/// `MenuType` with `FeatureFlags.VANILLA_SET`, and Decaf has no `FeatureFlagSet` shim class to
-/// hand it as (a carrier is r23 work). An honest refusal, never a wrong answer; any other
-/// refusal fails the test.
-const FEATURE_FLAG_SET_REFUSAL: &str = "encoding an answer: Host(HostRef { kind: FeatureFlagSet, \
-     key: \"vanilla:1\" }) declared Lnet/minecraft/world/flag/FeatureFlagSet;: no shim class";
+/// After registering the menu, Runes needs a concrete EnumProperty for its block.
+const FACING_REFUSAL: &str = "encoding an answer: Ref(Some(\"property/BlockStateProperties.HORIZONTAL_FACING\")) declared Lnet/minecraft/world/level/block/state/properties/EnumProperty;: no shim class";
 
 #[test]
 #[ignore = "requires external Runes jar, runtime libraries and matching generated shims"]
-fn runes_stops_only_on_counted_calls_and_the_feature_flag_set_refusal() {
+fn runes_registers_its_menu_before_the_horizontal_facing_refusal() {
     // `--include-ignored` runs this without the external inputs; say why instead of failing.
     let (Some(jar), Some(cp)) = (
         std::env::var_os("RUNES_JAR"),
@@ -120,7 +116,7 @@ fn runes_stops_only_on_counted_calls_and_the_feature_flag_set_refusal() {
     }
     // bundle-api registers its component and predicate types exactly, then stops on a game
     // value Decaf counts. Runes registers its crafting sound, recipe type and recipe serializer,
-    // then stops on the `FeatureFlagSet` refusal. Both stops name what Decaf cannot answer,
+    // registers the menu, then stops at HORIZONTAL_FACING. Both stops name what Decaf cannot answer,
     // never a wrong answer.
     //
     // The recipe type and serializer (hotspot-merge-gm21, r21's exact registries with codecs-r3's
@@ -131,7 +127,7 @@ fn runes_stops_only_on_counted_calls_and_the_feature_flag_set_refusal() {
     // from the recipe codecs codecs-r3 answers, so both registrations are made, as in the real
     // game. The next call, `registerScreenHandler()`, reads `RuneCraftingScreenHandler
     // .HANDLER_TYPE`, whose `<clinit>` is `new MenuType(supplier, FeatureFlags.VANILLA_SET)`:
-    // the refusal ([`FEATURE_FLAG_SET_REFUSAL`]), before `runes:crafting` reaches `MENU`.
+    // the pinned Fabric shim now carries that static set through to the menu registration.
     //
     // The sound (gamemodels r21, review F3): `BuiltInRegistries.SOUND_EVENT` crosses as its
     // exact `MappedRegistry` since r21, so the registration that real 26.3 + Fabric makes is
@@ -181,6 +177,7 @@ fn runes_stops_only_on_counted_calls_and_the_feature_flag_set_refusal() {
             ("minecraft:sound_event", "runes:crafting", false, None),
             ("minecraft:recipe_type", "runes:crafting", false, None),
             ("minecraft:recipe_serializer", "runes:crafting", false, None),
+            ("minecraft:menu", "runes:crafting", false, None),
         ],
         "{report}"
     );
@@ -190,12 +187,15 @@ fn runes_stops_only_on_counted_calls_and_the_feature_flag_set_refusal() {
         .iter()
         .map(|f| f.as_str().unwrap())
         .collect();
-    // codecs-r1: Fabric API's BiomeModifiersImpl now runs cleanly (all 19 Fabric API main
-    // entrypoints succeed). Runes clears all recipe codec/StreamCodec construction stops
-    // (Recipe$CommonInfo#MAP_CODEC, Ingredient#CODEC, ItemStackTemplate#CODEC, and their
-    // STREAM_CODECs + StreamCodec.composite(4)) and stops at Registry#register for RECIPE_TYPE;
-    // nested bundle-api clears ItemStackTemplate#CODEC and STREAM_CODEC and stops at
-    // StreamCodec#apply(ByteBufCodecs.list()).
+    // Neither the menu nor the static flag set should require a counted answer.
+    assert!(
+        !calls.iter().any(|row| {
+            let key = row[0].as_str().unwrap();
+            key.starts_with("net/minecraft/world/flag/FeatureFlags#VANILLA_SET")
+                || key.starts_with("net/minecraft/world/inventory/MenuType#<init>")
+        }),
+        "{report}"
+    );
     assert!(
         failed.iter().all(|f| !f.contains("NoSuchMethodError")),
         "{report}"
@@ -227,12 +227,12 @@ fn runes_stops_only_on_counted_calls_and_the_feature_flag_set_refusal() {
     // bridge refusal.
     assert_eq!(
         failed[1],
-        format!("main net.runes.fabric.FabricMod: {FEATURE_FLAG_SET_REFUSAL}"),
+        format!("main net.runes.fabric.FabricMod: {FACING_REFUSAL}"),
         "{report}"
     );
     assert_eq!(
         report["bridge_refusals"],
-        json!([FEATURE_FLAG_SET_REFUSAL]),
+        json!([FACING_REFUSAL]),
         "{report}"
     );
     assert_eq!(report["bridge_poisoned"], Value::Null, "{report}");
