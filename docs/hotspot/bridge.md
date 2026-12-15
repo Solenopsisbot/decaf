@@ -287,12 +287,29 @@ The generated `equals` and `hashCode` call the host model. The inherited
 `feature_flag_set_static_identity` with the pinned shims and check both class files
 before changing either pin.
 
-The Runes test checks the menu registration and the later refusal of
-`BlockStateProperties.HORIZONTAL_FACING`. In the ordered 195-input replay,
+The Runes test checks menu registration before the altar is constructed.
+In the ordered 195-input replay,
 CreativeCore registered `creativecore:container` and then failed to load
 `ArgumentTypeInfosAccessor`. Easy Anvils reached a lookup on the unknown registry
 of registries. These advances added one menu, bringing the total to 280 registrations.
 Both entrypoints still failed, leaving 115 failures.
+
+### Static block properties on Fabric
+
+The pinned 26.3 bridge returns typed handles for `HORIZONTAL_FACING`,
+`DOOR_HINGE` and `WATERLOGGED` on `BlockStateProperties`. A handle names the
+field, so a string spelling an old marker cannot impersonate it. The bridge
+checks the facts and routes, the declaring class, the base property class and
+the two concrete class files. Repeated reads share a Java object within one
+session. The recorded property names and values determine their string form.
+Self-equality and equality against null are known. Other comparisons and
+class-dependent hashes stay counted, and the bridge refuses a counted
+primitive result on both transports.
+
+In the pinned Runes 1.3.2 test, the crafting altar, its item, six stones and
+three pouches bring total registrations to 17. The nested Bundle API still
+fails at `ALL_MANIPULATORS`. The altar item's description ID remains incomplete.
+Registration alone does not establish that a game client can use the items.
 
 ### Exact-class-or-placeholder allow-list and residual carrier gaps
 

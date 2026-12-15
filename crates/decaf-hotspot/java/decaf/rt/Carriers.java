@@ -208,6 +208,31 @@ public final class Carriers {
         }
     }
 
+    // The Fabric fdcd7c055 concrete class, its routed superclass and the
+    // static field getters are all part of this identity contract.
+    static boolean isBlockStatePropertyShim(Class<?> cls) {
+        try {
+            String pkg = "net/minecraft/world/level/block/state/properties/";
+            Class<?> base = load(pkg + "Property");
+            return cls.getSuperclass() == base && base.getSuperclass() == Object.class
+                    && cls.getInterfaces().length == 0 && base.getInterfaces().length == 0
+                    && cls.getModifiers() == (Modifier.PUBLIC | Modifier.FINAL)
+                    && isShim(cls) && isShim(base)
+                    && shimChainDeclares(cls, "toString", "()Ljava/lang/String;")
+                    && shimChainDeclares(cls, "equals", "(Ljava/lang/Object;)Z")
+                    && shimChainDeclares(cls, "hashCode", "()I")
+                    && pinnedClass(base, "549dddf6f94ebf7e21ed3ecec6f9a41806775b9ae01825a8550580a4b34e8a6b")
+                    && pinnedClass(load(pkg + "BlockStateProperties"),
+                            "14741b62b4b463ad054cdb3581f0fdc37025419f816c88e0abdc79fe5514ee74")
+                    && ((cls == load(pkg + "EnumProperty")
+                            && pinnedClass(cls, "00867d97cdcbcd4ec71fc2f289da23def762d62712ecb65d11ae53cc56def478"))
+                        || (cls == load(pkg + "BooleanProperty")
+                            && pinnedClass(cls, "f4e38afce6151ed765cbe28d05d94f2d1ece92054a7a575696c8060b917e526c")));
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // Fabric fdcd7c055. Object.toString calls this class's routed hashCode.
     // The two static sets are admitted separately from generic final shims.
     static boolean isFeatureFlagSetShim(Class<?> cls) {

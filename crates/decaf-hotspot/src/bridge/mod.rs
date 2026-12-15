@@ -2948,8 +2948,11 @@ impl State {
         let Value::Host(handle) = value else {
             return false;
         };
-        // A generic fallback for a fresh set must never acquire a static pin.
-        if handle.kind() == HostKind::FeatureFlagSet {
+        // Neither a fresh set nor a jar object naming a property class
+        // may acquire a static pin.
+        if handle.kind() == HostKind::FeatureFlagSet
+            || matches!(handle.class(), Some(ENUM_PROPERTY | BOOLEAN_PROPERTY))
+        {
             return self.exact_shim_class(handle).is_some();
         }
         if session_pinned_kind(self.loader_exact, handle.kind())
@@ -3813,6 +3816,14 @@ impl State {
     /// verified-exact-shim allow-list (B2), and present in `facts` as a non-adapter shim.
     fn exact_shim_class<'a>(&mut self, handle: &'a HostRef) -> Option<&'a str> {
         let exact = handle.class()?;
+        if matches!(exact, ENUM_PROPERTY | BOOLEAN_PROPERTY)
+            && (handle.kind() != HostKind::BlockStateProperty
+                || !handle.canonical()
+                || !self.facts.pinned_fabric_surface()
+                || !self.routes.uses_facts(&self.facts))
+        {
+            return None;
+        }
         // Only the two statics have audited roots. Never use this pin policy
         // for a newly constructed set, even if its bit mask is the same.
         if exact == FEATURE_FLAG_SET
@@ -4204,6 +4215,12 @@ impl State {
         // Check before reuse as well as allocation, including direct host
         // crossings outside a producing route.
         if let Value::Host(handle) = &value
+            && handle.kind() == HostKind::BlockStateProperty
+            && self.exact_shim_class(handle).is_none()
+        {
+            return Err(Fail::Refuse("unverified block state property".into()));
+        }
+        if let Value::Host(handle) = &value
             && handle.kind() == HostKind::CommandRequirement
             && self.exact_shim_class(handle).is_none()
         {
@@ -4436,6 +4453,18 @@ impl State {
                 "bare alloc_object on unverified class {}",
                 class.class
             );
+            if matches!(carrier, ENUM_PROPERTY | BOOLEAN_PROPERTY)
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isBlockStatePropertyShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited BlockStateProperties shim".into()));
+            }
             if carrier == FEATURE_FLAG_SET
                 && !env
                     .call_static_method(
@@ -5695,7 +5724,12 @@ impl Backend {
                 r.descriptor.as_str(),
                 "(Ljava/lang/Object;)Z" | "(Lnet/fabricmc/loader/api/Version;)Z"
             );
-        let before = (route.reference_result() || predicate_test).then_some(counted_before);
+        // A counted property observation must not leak a neutral primitive
+        // (hashCode, equals or getInternalIndex) on either transport.
+        let property =
+            matches!(receiver, Some(Value::Host(h)) if h.kind() == HostKind::BlockStateProperty);
+        let before =
+            (route.reference_result() || predicate_test || property).then_some(counted_before);
         let (door, result) = match route.kind {
             RouteKind::StaticField => (Door::Host, self.static_field(r)),
             RouteKind::InstanceField => {
@@ -7058,6 +7092,7 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::FabricVersion
             | HostKind::FabricAnyVersionPredicate
             | HostKind::CommandRequirement
+            | HostKind::BlockStateProperty
             | HostKind::ModelledCodec
             | HostKind::DfuCodec
             | HostKind::DfuEither
@@ -7122,6 +7157,18 @@ pub(crate) struct ExactShimEntry {
 /// `ClassRule::Unknown` kind) is NEVER bare-allocated. The registries are on
 /// [`EXACT_SHIM_IDENTITY_OBJECT`].
 pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
+    ExactShimEntry {
+        class: ENUM_PROPERTY,
+        pin: PinPolicy::Always(
+            "static final BlockStateProperties.HORIZONTAL_FACING and DOOR_HINGE",
+        ),
+        why: "Fabric fdcd7c055 only, final, no interfaces, Property and EnumProperty route Object methods, verified by Carriers.isBlockStatePropertyShim",
+    },
+    ExactShimEntry {
+        class: BOOLEAN_PROPERTY,
+        pin: PinPolicy::Always("static final BlockStateProperties.WATERLOGGED"),
+        why: "Fabric fdcd7c055 only, final, no interfaces, Property routes Object methods, verified by Carriers.isBlockStatePropertyShim",
+    },
     ExactShimEntry {
         class: PROVIDER_CHECK,
         pin: PinPolicy::ValueObject("held by Brigadier while registered, no proven static root"),
@@ -7272,6 +7319,8 @@ fn is_identity_hashed_registry_object(handle: &HostRef) -> bool {
 const ANY_VERSION_PREDICATE: &str =
     "net/fabricmc/loader/impl/util/version/VersionPredicateParser$AnyVersionPredicate";
 
+const ENUM_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/EnumProperty";
+const BOOLEAN_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/BooleanProperty";
 const FEATURE_FLAG_SET: &str = "net/minecraft/world/flag/FeatureFlagSet";
 
 /// Audited exact shims that inherit at least one Object method. Most inherit

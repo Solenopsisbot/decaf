@@ -858,13 +858,20 @@ mod tests {
         Some((Vm::create(&config).unwrap(), out))
     }
 
-    // Only the pinned Fabric facts admit the registration record. Other
+    // Only the pinned Fabric facts admit these statics and the registration record. Other
     // releases still go through the generic scan and all existing checks.
     fn audited_object_classes(facts: &Facts) -> Vec<&'static str> {
         super::super::EXACT_SHIM_OBJECT_OVERRIDDEN
             .iter()
             .map(|entry| entry.class)
-            .filter(|&class| class != super::super::PROVIDER_CHECK || facts.pinned_fabric_surface())
+            .filter(|&class| {
+                !matches!(
+                    class,
+                    super::super::PROVIDER_CHECK
+                        | super::super::ENUM_PROPERTY
+                        | super::super::BOOLEAN_PROPERTY
+                ) || facts.pinned_fabric_surface()
+            })
             .collect()
     }
 
@@ -1098,6 +1105,140 @@ mod tests {
         drop(previous);
         attachment.detach().unwrap();
         // SAFETY: the last scope joined its reaper and the owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    fn block_state_property_needs_the_verified_fabric_table() {
+        let mut facts = Facts::default();
+        facts.insert_class(super::super::ENUM_PROPERTY, Shim::default());
+        facts.insert_class(super::super::BOOLEAN_PROPERTY, Shim::default());
+        facts.set_full_surface_digest(
+            "c7d02f8d9c00c8cf17c54e7efd5bc67dc18f331bb140c76a0ae6fe20b8ec44cd",
+        );
+        let mut state = State::new(StdHost::with_counted_history(), facts);
+        for key in [
+            "HORIZONTAL_FACING",
+            "DOOR_HINGE",
+            "WATERLOGGED",
+            "HALF",
+            "HAS_BOTTLE_0",
+        ] {
+            let handle = HostRef::new(HostKind::BlockStateProperty, key);
+            assert!(state.exact_shim_class(&handle).is_none());
+            assert!(!state.should_session_pin(&Value::Host(handle)));
+        }
+    }
+
+    /// The generated getters resolve the captured statics. Only those three
+    /// share session identity. A legacy marker remains ordinary Java text.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn block_state_property_static_identity() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) =
+            bridge_fixture_with_shims("block_state_property_static_identity", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all JNI references stay within this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        let mut previous = Vec::new();
+        for _ in 0..2 {
+            super::super::scope(&mut env, |env| {
+                let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+                let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+                let package = "net/minecraft/world/level/block/state/properties";
+                let owner = format!("{package}/BlockStateProperties");
+                with(|s| {
+                    for class in [super::super::ENUM_PROPERTY, super::super::BOOLEAN_PROPERTY] {
+                        let other = HostRef::new(HostKind::JarObject, format!("{class}#1"));
+                        assert_eq!(other.class(), Some(class));
+                        assert!(s.exact_shim_class(&other).is_none());
+                        assert!(!s.should_session_pin(&Value::Host(other)));
+                    }
+                    for key in ["HALF", "HAS_BOTTLE_0"] {
+                        let other = HostRef::new(HostKind::BlockStateProperty, key);
+                        assert!(s.exact_shim_class(&other).is_none());
+                        assert!(!s.should_session_pin(&Value::Host(other)));
+                    }
+                });
+                let mut held = Vec::new();
+                for (field, class, text) in [
+                    ("HORIZONTAL_FACING", "EnumProperty", "EnumProperty{name=facing, clazz=class net.minecraft.core.Direction, values=[north, south, west, east]}"),
+                    ("DOOR_HINGE", "EnumProperty", "EnumProperty{name=hinge, clazz=class net.minecraft.world.level.block.state.properties.DoorHingeSide, values=[left, right]}"),
+                    ("WATERLOGGED", "BooleanProperty", "BooleanProperty{name=waterlogged, clazz=class java.lang.Boolean, values=[true, false]}"),
+                ] {
+                    let class = format!("{package}/{class}");
+                    let desc = format!("L{class};");
+                    let mut get = || {
+                        env.call_static_method(&owner, format!("$decaf$get${field}"), format!("(){desc}"), &[])
+                            .and_then(|v| v.l())
+                            .map_err(|_| crate::java_error(env))
+                    };
+                    let object = get()?;
+                    let again = get()?;
+                    assert!(env.is_same_object(&object, &again).unwrap());
+                    assert!(env.is_instance_of(&object, &class).unwrap());
+                    assert!(env.is_instance_of(&object, format!("{package}/Property")).unwrap());
+                    for other in previous.iter().chain(&held) {
+                        assert!(!env.is_same_object(&object, other).unwrap());
+                    }
+                    let result = env
+                        .call_method(&object, "toString", "()Ljava/lang/String;", &[])
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    let actual: String = env.get_string((&result).into()).unwrap().into();
+                    assert_eq!(actual, text);
+                    assert!(env.call_method(&object, "equals", "(Ljava/lang/Object;)Z", &[JValue::Object(&again)])
+                        .and_then(|v| v.z()).map_err(|_| crate::java_error(env))?);
+                    with(|s| {
+                        let value = s.decode_value(env, &object, &desc).ok().unwrap();
+                        let id = s.handles.id(&value).unwrap();
+                        assert!(s.session_pins.contains_key(&id));
+                        let erased = s.encode_value(env, value, "Ljava/lang/Object;").ok().unwrap();
+                        assert!(env.is_same_object(&object, &erased).unwrap());
+                        let marker = Value::Ref(Some(format!("property/BlockStateProperties.{field}")));
+                        let string = s.encode_value(env, marker, "Ljava/lang/Object;").ok().unwrap();
+                        assert!(env.is_instance_of(&string, "java/lang/String").unwrap());
+                    });
+                    held.push(env.new_global_ref(&object).unwrap());
+                }
+                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 0);
+                // Property.hashCode uses a Class hash. No identity hash or
+                // key-derived substitute is valid here.
+                for object in &held {
+                    assert!(env.call_method(object, "hashCode", "()I", &[]).is_err());
+                    let error = crate::java_error(env);
+                    assert!(error.contains("counted opaque result"), "{error}");
+                }
+                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 3);
+                with(|s| {
+                    let hash = route(&format!("{package}/Property"), "hashCode", "()I", RouteKind::Virtual);
+                    let route = s.routes.link(hash).unwrap();
+                    for object in &held {
+                        let value = s.decode_value(env, object.as_obj(), "Ljava/lang/Object;").ok().unwrap();
+                        let recv = s.handles.id(&value).unwrap();
+                        assert!(matches!(lanes::invoke(s, None, route, recv, []), Err(Fail::Counted)));
+                    }
+                });
+                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 6);
+                for (field, class) in [("HALF", "EnumProperty"), ("HAS_BOTTLE_0", "BooleanProperty")] {
+                    assert!(env.call_static_method(&owner, format!("$decaf$get${field}"), format!("()L{package}/{class};"), &[]).is_err());
+                    let error = crate::java_error(env);
+                    assert!(error.contains("no shim class"), "{error}");
+                }
+                previous = held;
+                Ok(())
+            })
+            .unwrap();
+        }
+        drop(previous);
+        attachment.detach().unwrap();
+        // SAFETY: both sessions have closed and the owner detached.
         unsafe { vm.destroy() }.unwrap();
         std::fs::remove_dir_all(out).unwrap();
     }

@@ -19,12 +19,9 @@ use sha2::{Digest, Sha512};
 use std::path::Path;
 use std::process::Command;
 
-/// After registering the menu, Runes needs a concrete EnumProperty for its block.
-const FACING_REFUSAL: &str = "encoding an answer: Ref(Some(\"property/BlockStateProperties.HORIZONTAL_FACING\")) declared Lnet/minecraft/world/level/block/state/properties/EnumProperty;: no shim class";
-
 #[test]
 #[ignore = "requires external Runes jar, runtime libraries and matching generated shims"]
-fn runes_registers_its_menu_before_the_horizontal_facing_refusal() {
+fn runes_registers_its_menu_block_and_items() {
     // `--include-ignored` runs this without the external inputs; say why instead of failing.
     let (Some(jar), Some(cp)) = (
         std::env::var_os("RUNES_JAR"),
@@ -116,8 +113,10 @@ fn runes_registers_its_menu_before_the_horizontal_facing_refusal() {
     }
     // bundle-api registers its component and predicate types exactly, then stops on a game
     // value Decaf counts. Runes registers its crafting sound, recipe type and recipe serializer,
-    // registers the menu, then stops at HORIZONTAL_FACING. Both stops name what Decaf cannot answer,
-    // never a wrong answer.
+    // menu, crafting altar and items. In Runes 1.3.2, FabricMod.onInitialize offsets 9..20
+    // call registerBlocks, registerItems and BundleApiCompat.register in order. The first two
+    // register RuneCraftingBlock.INSTANCE, its ITEM and the RuneItems.entries list. The last
+    // registers the three pouches when the nested bundle-api is present.
     //
     // The recipe type and serializer (hotspot-merge-gm21, r21's exact registries with codecs-r3's
     // recipe codecs): `RunesMod.registerRecipeType()` is `RuneCrafting.registerRecipe()`, which
@@ -178,6 +177,42 @@ fn runes_registers_its_menu_before_the_horizontal_facing_refusal() {
             ("minecraft:recipe_type", "runes:crafting", false, None),
             ("minecraft:recipe_serializer", "runes:crafting", false, None),
             ("minecraft:menu", "runes:crafting", false, None),
+            (
+                "minecraft:block",
+                "runes:crafting_altar",
+                true,
+                Some("block")
+            ),
+            ("minecraft:item", "runes:crafting_altar", true, Some("item")),
+            ("minecraft:item", "runes:arcane_stone", true, Some("item")),
+            ("minecraft:item", "runes:fire_stone", true, Some("item")),
+            ("minecraft:item", "runes:frost_stone", true, Some("item")),
+            ("minecraft:item", "runes:healing_stone", true, Some("item")),
+            (
+                "minecraft:item",
+                "runes:lightning_stone",
+                true,
+                Some("item")
+            ),
+            ("minecraft:item", "runes:soul_stone", true, Some("item")),
+            (
+                "minecraft:item",
+                "runes:small_rune_pouch",
+                true,
+                Some("item")
+            ),
+            (
+                "minecraft:item",
+                "runes:medium_rune_pouch",
+                true,
+                Some("item")
+            ),
+            (
+                "minecraft:item",
+                "runes:large_rune_pouch",
+                true,
+                Some("item")
+            ),
         ],
         "{report}"
     );
@@ -187,12 +222,13 @@ fn runes_registers_its_menu_before_the_horizontal_facing_refusal() {
         .iter()
         .map(|f| f.as_str().unwrap())
         .collect();
-    // Neither the menu nor the static flag set should require a counted answer.
+    // The menu, flag set and facing field cross without a counted answer.
     assert!(
         !calls.iter().any(|row| {
             let key = row[0].as_str().unwrap();
             key.starts_with("net/minecraft/world/flag/FeatureFlags#VANILLA_SET")
                 || key.starts_with("net/minecraft/world/inventory/MenuType#<init>")
+                || key.starts_with("net/minecraft/world/level/block/state/properties/BlockStateProperties#HORIZONTAL_FACING")
         }),
         "{report}"
     );
@@ -205,10 +241,7 @@ fn runes_registers_its_menu_before_the_horizontal_facing_refusal() {
             .iter()
             .map(|f| f.split(": ").next().unwrap())
             .collect::<Vec<_>>(),
-        [
-            "main com.github.theredbrain.fabric.FabricMod",
-            "main net.runes.fabric.FabricMod",
-        ],
+        ["main com.github.theredbrain.fabric.FabricMod"],
         "{report}"
     );
     // bundle-api clears StreamCodec#apply + ByteBufCodecs.list() (codecs-r4) and the full
@@ -223,22 +256,16 @@ fn runes_registers_its_menu_before_the_horizontal_facing_refusal() {
         ),
         "{report}"
     );
-    // Runes stops on exactly the one refusal this test allows, and it is the launch's only
-    // bridge refusal.
-    assert_eq!(
-        failed[1],
-        format!("main net.runes.fabric.FabricMod: {FACING_REFUSAL}"),
-        "{report}"
-    );
-    assert_eq!(
-        report["bridge_refusals"],
-        json!([FACING_REFUSAL]),
-        "{report}"
-    );
+    assert_eq!(report["bridge_refusals"], json!([]), "{report}");
     assert_eq!(report["bridge_poisoned"], Value::Null, "{report}");
     assert_eq!(report["outside_context_refusals"], 0, "{report}");
     assert_eq!(report["reentrant_bridge_refusals"], 0, "{report}");
-    // Every `Registry.register` Runes and bundle-api reach is answered exactly: none counted.
+    // No Registry.register invocation is counted. Export of the altar item's
+    // description id remains incomplete and is counted separately.
+    assert!(calls.contains(&json!([
+        "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry the item's description id",
+        1
+    ])), "{report}");
     assert!(
         !calls.iter().any(|c| c[0]
             .as_str()

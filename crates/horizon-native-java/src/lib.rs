@@ -8226,6 +8226,28 @@ impl StdHost {
         }
     }
 
+    // Each of these statics has a different captured name and value domain.
+    // The captured declared classes are final in the 26.3 facts.
+    fn typed_property_class(field: &str) -> Option<&'static str> {
+        match field {
+            "HORIZONTAL_FACING" | "DOOR_HINGE" | "WATERLOGGED" => {
+                Self::captured_property_type(field)
+            }
+            _ => None,
+        }
+    }
+
+    fn property_field(value: &Value) -> Option<&str> {
+        if let Value::Host(h) = value
+            && h.kind() == HostKind::BlockStateProperty
+        {
+            return h.canonical().then_some(h.key());
+        }
+        // A Java string spelling a migrated marker never names a static.
+        let field = expect_ref(value)?.strip_prefix("property/BlockStateProperties.")?;
+        Self::typed_property_class(field).is_none().then_some(field)
+    }
+
     /// The declared class of a captured `BlockStateProperties` field (`EnumProperty`,
     /// `IntegerProperty`, `BooleanProperty`): a `getstatic` names the field by it.
     fn captured_property_type(field: &str) -> Option<&'static str> {
@@ -9524,11 +9546,7 @@ impl StdHost {
                     if matches!(args.first(), None | Some(Value::Ref(None))) {
                         return Ok(Some(Value::Int(0)));
                     }
-                    let Some(field) = args
-                        .first()
-                        .and_then(expect_ref)
-                        .and_then(|p| p.strip_prefix("property/BlockStateProperties."))
-                    else {
+                    let Some(field) = args.first().and_then(Self::property_field) else {
                         return Ok(None);
                     };
                     let has = self
@@ -9554,11 +9572,7 @@ impl StdHost {
                             frame: None,
                         });
                     }
-                    let Some(field) = args
-                        .first()
-                        .and_then(expect_ref)
-                        .and_then(|p| p.strip_prefix("property/BlockStateProperties."))
-                    else {
+                    let Some(field) = args.first().and_then(Self::property_field) else {
                         return Ok(None);
                     };
                     let Some((prop_name, info)) = self
@@ -9605,11 +9619,7 @@ impl StdHost {
                     if matches!(args.first(), None | Some(Value::Ref(None))) {
                         return Ok(Some(empty_optional()));
                     }
-                    let Some(field) = args
-                        .first()
-                        .and_then(expect_ref)
-                        .and_then(|p| p.strip_prefix("property/BlockStateProperties."))
-                    else {
+                    let Some(field) = args.first().and_then(Self::property_field) else {
                         return Ok(None);
                     };
                     let Some((prop_name, info)) = self
@@ -9644,11 +9654,7 @@ impl StdHost {
                     if self.unknown_block_state_definitions.contains(&block) {
                         return Ok(None);
                     }
-                    let Some(field) = args
-                        .first()
-                        .and_then(expect_ref)
-                        .and_then(|p| p.strip_prefix("property/BlockStateProperties."))
-                    else {
+                    let Some(field) = args.first().and_then(Self::property_field) else {
                         return Ok(None);
                     };
                     let Some((prop_name, info)) = self
@@ -9690,11 +9696,7 @@ impl StdHost {
                             frame: None,
                         });
                     }
-                    let Some(field) = args
-                        .first()
-                        .and_then(expect_ref)
-                        .and_then(|p| p.strip_prefix("property/BlockStateProperties."))
-                    else {
+                    let Some(field) = args.first().and_then(Self::property_field) else {
                         return Ok(None);
                     };
                     let Some(prop_str) = vanilla_block_state_properties::property_to_string(field)
@@ -10479,13 +10481,13 @@ impl Host for StdHost {
         builder: &Value,
         property: &Value,
     ) -> Result<(), NativeError> {
-        let (Some(builder), Some(property)) = (expect_ref(builder), expect_ref(property)) else {
+        let Some(builder) = expect_ref(builder) else {
             return Ok(());
         };
         let Some(block) = self.state_definition_builders.get(builder).cloned() else {
             return Ok(());
         };
-        let Some(field) = property.strip_prefix("property/BlockStateProperties.") else {
+        let Some(field) = Self::property_field(property) else {
             self.unknown_block_state_definitions.insert(block.clone());
             self.unknown_host_calls
                 .count("BlockStateProperties custom Property");
@@ -11985,6 +11987,12 @@ impl Host for StdHost {
             && Self::captured_property_type(&r.name)
                 .is_some_and(|class| r.descriptor == format!("L{class};"))
         {
+            if Self::typed_property_class(&r.name).is_some() {
+                return Ok(Value::Host(HostRef::new(
+                    HostKind::BlockStateProperty,
+                    &r.name,
+                )));
+            }
             return Ok(Value::Ref(Some(format!(
                 "property/BlockStateProperties.{}",
                 r.name
@@ -53182,6 +53190,39 @@ mod tests {
             ["0", "1", "2", "3", "4", "5", "6", "7"]
         );
         assert_eq!(captured["slot_0_occupied"].kind, "boolean");
+    }
+
+    #[test]
+    fn block_state_property_uses_typed_static_identity() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        for (field, class) in [
+            ("HORIZONTAL_FACING", "EnumProperty"),
+            ("DOOR_HINGE", "EnumProperty"),
+            ("WATERLOGGED", "BooleanProperty"),
+        ] {
+            let class = format!("net/minecraft/world/level/block/state/properties/{class}");
+            let mut member = MethodRef {
+                owner: "net/minecraft/world/level/block/state/properties/BlockStateProperties"
+                    .into(),
+                name: field.into(),
+                descriptor: format!("L{class};"),
+            };
+            let first = host.get_static(&member).unwrap();
+            let second = host.get_static(&member).unwrap();
+            let (Value::Host(a), Value::Host(b)) = (&first, &second) else {
+                panic!()
+            };
+            assert_eq!(a.class(), Some(class.as_str()));
+            assert_eq!(a.same_object(b), Some(true));
+            assert_eq!(StdHost::property_field(&first), Some(field));
+            let marker = Value::Ref(Some(format!("property/BlockStateProperties.{field}")));
+            assert_eq!(StdHost::property_field(&marker), None);
+            member.descriptor = "Ljava/lang/Object;".into();
+            assert!(matches!(
+                host.get_static(&member),
+                Err(NativeError::UnknownHostCall(_))
+            ));
+        }
     }
 
     #[test]

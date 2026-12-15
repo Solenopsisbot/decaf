@@ -757,6 +757,8 @@ pub enum HostKind {
     NeoForgePermissionType,
     /// Fabric Loader's single AnyVersionPredicate.INSTANCE, keyed by the empty string.
     FabricAnyVersionPredicate,
+    /// An audited static BlockStateProperties field, keyed by field name.
+    BlockStateProperty,
 }
 
 /// How a kind's Java class follows from its key.
@@ -3371,6 +3373,46 @@ const KINDS: &[KindInfo] = &[
         class: ClassRule::Fixed(crate::runtime::fabric_version::ANY_PREDICATE),
         canonical: canonical_when_empty,
         methods: &crate::runtime::fabric_version::PREDICATE_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::BlockStateProperty,
+        tag: "bsprop",
+        class: ClassRule::MaybeFromKey {
+            class_of: crate::runtime::StdHost::typed_property_class,
+            declared: |_| &[],
+        },
+        canonical: |key| crate::runtime::StdHost::typed_property_class(key).is_some(),
+        methods: &Methods {
+            to_string: |h, _| {
+                Ok(h.class().and_then(|_| {
+                    crate::runtime::vanilla_block_state_properties::property_to_string(h.key())
+                }))
+            },
+            // Property's hash depends on the JVM Class object. Never use a key hash.
+            hash_code: |_, _| Ok(None),
+            equals: |h, other, _| {
+                Ok(match other {
+                    Value::Host(other) if h == other && h.canonical() => Some(true),
+                    Value::Ref(None) => Some(false),
+                    _ => None,
+                })
+            },
+            instance_of: |h, wanted, hierarchy| {
+                let class = h.class()?;
+                if matches!(
+                    wanted,
+                    "java/lang/Object"
+                        | "net/minecraft/world/level/block/state/properties/Property"
+                ) || wanted == class
+                {
+                    Some(true)
+                } else {
+                    hierarchy.is_instance(class, wanted)
+                }
+            },
+            crosses_jars: |h, _| h.canonical(),
+            compare_to: None,
+        },
     },
 ];
 
